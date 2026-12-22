@@ -257,7 +257,7 @@ test fn lowersOpaqueHandles() {
     let pair = lowerItems("probe", [method], []);
     assert(pair.unsupported.length() == 0, "no unsupported");
     assert(pair.fns.length() == 2, "method plus destroy");
-    let opaques = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), []).opaques;
+    let opaques = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null).opaques;
     assert(opaques.has("StagingBelt"), "opaque registered");
 }
 
@@ -2315,4 +2315,116 @@ test fn methodGenericParametersNeedConcreteBinding() {
     method.typedSignature = sig([], RnxTy.I32);
     let pair = lowerItems("probe", [method], [["f32"], ["i64"]]);
     assert(unsupportedHas(pair, "method generic parameters U need a concrete binding"), "reason: " + unsupportedTexts(pair.unsupported));
+}
+
+fn externalValueStruct(name: String, defPath: Array<String>, fields: Array<NamedTy>, allPublic: Bool): RustItem {
+    let it = item(name, "", "", RustItemKind.Struct);
+    it.path = [name];
+    let parts: Array<String> = ["$external"];
+    let i = 0;
+    while i < defPath.length() {
+        parts.push(defPath[i]);
+        i = i + 1;
+    }
+    it.rustDefPath = parts;
+    it.shape = TypeShape.Struct([], fields, allPublic);
+    return it;
+}
+
+test fn externalOpaqueBareBorrowerNameKeepsDefiningPath() {
+    let defining = item("Device", "", "", RustItemKind.Struct);
+    defining.path = ["api", "device"];
+    defining.rustDefPath = ["$external", "wgpu", "api", "device", "Device"];
+    defining.shape = TypeShape.Struct([], [], false);
+    let referencing = item("poll", "", "", RustItemKind.Function);
+    referencing.typedSignature = sig([new NamedTy("device", named("Device"))], null);
+    let collect = collectOpaques("vello", [defining, referencing], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Device");
+    assert(info != null, "Device registered");
+    assert((info as OpaqueInfo).rustPath == "wgpu::api::device::Device", "defining path: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn opaqueExternalSameLeafAsPublicExternalIsStillCollected() {
+    let publicColor = externalValueStruct("Color", ["usvg", "Color"], [new NamedTy("red", RnxTy.U8), new NamedTy("green", RnxTy.U8), new NamedTy("blue", RnxTy.U8)], true);
+    publicColor.itemId = "usvg:1";
+    let opaqueColor = externalValueStruct("Color", ["tiny_skia", "Color"], [], false);
+    opaqueColor.itemId = "tiny_skia:2";
+    let collect = collectOpaques("resvg", [publicColor, opaqueColor], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let found = false;
+    let keys = collect.opaques.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = collect.opaques.get(keys[ki]) as OpaqueInfo;
+        if info.rustPath == "tiny_skia::Color" {
+            found = true;
+        }
+        ki = ki + 1;
+    }
+    assert(found, "tiny_skia Color collected: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn externalDeepPathDropIsReported() {
+    let f = item("use_deep", "", "", RustItemKind.Function);
+    f.typedSignature = sig([], RnxTy.Named(["host", "inner", "DeepType"], []));
+    let collect = collectOpaques("probe", [f], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    let found = false;
+    let ui = 0;
+    while ui < collect.unsupported.length() {
+        let u = collect.unsupported[ui];
+        if u.name == "DeepType" && u.reason == "external type has a deep definition path and cannot be named as an opaque class" {
+            found = true;
+        }
+        ui = ui + 1;
+    }
+    assert(found, "deep drop: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("DeepType"), "DeepType not registered");
+}
+
+test fn externalNoShapeDefDropIsReported() {
+    let f = item("take_thing", "", "", RustItemKind.Function);
+    f.typedSignature = sig([new NamedTy("t", named("SoloThing"))], null);
+    let collect = collectOpaques("probe", [f], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    let found = false;
+    let ui = 0;
+    while ui < collect.unsupported.length() {
+        let u = collect.unsupported[ui];
+        if u.name == "SoloThing" && u.reason == "external type has no shape definition or owner items and cannot be named as an opaque class" {
+            found = true;
+        }
+        ui = ui + 1;
+    }
+    assert(found, "no-shape drop: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("SoloThing"), "SoloThing not registered");
+}
+
+test fn externalShallowPathSkipsWithoutAPush() {
+    let holder = item("Holder", "", "", RustItemKind.Struct);
+    holder.path = ["Holder"];
+    holder.rustDefPath = ["Holder"];
+    holder.shape = TypeShape.Struct([], [new NamedTy("solo", named("SoloType"))], false);
+    let collect = collectOpaques("probe", [holder], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no push at the shallow site: " + unsupportedTexts(collect.unsupported));
+    assert(collect.opaques.has("Holder"), "Holder registered");
+    assert(!collect.opaques.has("SoloType"), "SoloType skipped");
+}
+
+test fn externalNonOpaqueDropIsReported() {
+    let hostType = item("HostType", "", "", RustItemKind.Function);
+    hostType.rustDefPath = ["$external", "host", "HostType"];
+    let f = item("use_host", "", "", RustItemKind.Function);
+    f.typedSignature = sig([new NamedTy("h", named("HostType"))], null);
+    let collect = collectOpaques("probe", [hostType, f], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    let found = false;
+    let ui = 0;
+    while ui < collect.unsupported.length() {
+        let u = collect.unsupported[ui];
+        if u.name == "HostType" && u.reason == "external type is not an opaque candidate and has no generated class" {
+            found = true;
+        }
+        ui = ui + 1;
+    }
+    assert(found, "non-opaque drop: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("HostType"), "HostType not registered");
 }

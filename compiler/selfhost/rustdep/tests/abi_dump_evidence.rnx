@@ -1887,6 +1887,16 @@ fn cat3CasesFor(which: String): Array<String> {
     } else if which == "harvestunbound" {
         let f = item("make", "", "", RustItemKind.Function, null, sig([], named("A")));
         out.push(cat3ModuleDump("harvestunbound", "probe", [f], [], [], null));
+    } else if which == "gatedeep" {
+        let f = item("use_deep", "", "", RustItemKind.Function, null, sig([], RnxTy.Named(["host", "inner", "DeepType"], [])));
+        out.push(cat3ModuleDump("gatedeep", "probe", [f], [], [], null));
+    } else if which == "gateshallow" {
+        let holder = cat3OpaqueStruct("Holder", "probe::Holder", "probe::Holder", false);
+        holder.shape = TypeShape.Struct([], [new NamedTy("solo", named("SoloType"))], false);
+        out.push(cat3ModuleDump("gateshallow", "probe", [holder], [], [], null));
+    } else if which == "gatenoshape" {
+        let f = item("take_thing", "", "", RustItemKind.Function, null, sig([new NamedTy("t", named("SoloThing"))], null));
+        out.push(cat3ModuleDump("gatenoshape", "probe", [f], [], [], null));
     }
     return out;
 }
@@ -1896,7 +1906,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);

@@ -65,6 +65,11 @@ import {
 import {
     defaultImplPathMatches
 } from "./docs";
+import {
+    MediaBinding,
+    MediaStateModel,
+    mediaStateFromItems
+} from "./media";
 
 export enum AbiSlot {
     Int,
@@ -5082,7 +5087,120 @@ fn genericDefFor(byId: Map<String, AbiGenericDef>, byName: Map<String, AbiGeneri
     return byName.get(name);
 }
 
-fn registerOpaqueSpecialization(module: String, name: String, itemId: String, itemPath: Array<String>, doc: String, def: AbiGenericDef, genericParams: Set<String>, traitBoundNames: Set<String>, monomorphs: Array<Array<String>>, externalArgs: Map<String, Array<Array<String>>>, ownerNames: Set<String>, byValueNames: Set<String>, valueShapeNames: Set<String>, exemptNames: Set<String>, indexes: TypeIndexes, definedRustPaths: Map<String, String>, out: Map<String, OpaqueInfo>, opaqueById: Map<String, String>, unsupported: Array<AbiUnsupportedItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>) {
+fn isPrimitiveName(name: String): Bool {
+    let t = trimStr(name);
+    return t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize"
+    || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize"
+    || t == "bool" || t == "char" || t == "f32" || t == "f64" || t == "str" || t == "()";
+}
+
+fn abiExemptHit(name: String, union: Set<String>, hints: AbiState?): Bool {
+    if union.has(name) {
+        return true;
+    }
+    if hints != null && seededBitflagsFor(hints as AbiState, [name]) != null {
+        return true;
+    }
+    return false;
+}
+
+fn abiLoudDropPush(module: String, name: String, exempt: Bool, hasAnyShape: Bool, hasSharedShape: Bool, ownerNames: Set<String>, byValueNames: Set<String>, unsupported: Array<AbiUnsupportedItem>, reason: String) {
+    if exempt || hasAnyShape || hasSharedShape {
+        return;
+    }
+    if ownerNames.has(name) || byValueNames.has(name) {
+        unsupported.push(new AbiUnsupportedItem([module], name, reason));
+    }
+}
+
+fn externalsLookupPath(externals: Map<String, String>?, name: String): String? {
+    if externals == null {
+        return null;
+    }
+    let ex = externals as Map<String, String>;
+    let direct = ex.get(name);
+    if direct != null {
+        return direct;
+    }
+    let keys = ex.sortedKeys();
+    let hits: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        let key: String = keys[i];
+        i = i + 1;
+        if key.length() > name.length() && key.endsWith(name) {
+            hits.push(ex.get(key) as String);
+            if hits.length() >= 2 {
+                return null;
+            }
+        }
+    }
+    if hits.length() == 1 {
+        return hits[0];
+    }
+    return null;
+}
+
+fn anyRnxNamePrefixHitStruct(structs: Map<String, StructInfo>, prefix: String): Bool {
+    let keys = structs.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let info = structs.get(keys[i]) as StructInfo;
+        if info.rnxName.startsWith(prefix) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn anyRnxNamePrefixHitEnum(enums: Map<String, EnumInfo>, prefix: String): Bool {
+    let keys = enums.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let info = enums.get(keys[i]) as EnumInfo;
+        if info.rnxName.startsWith(prefix) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn isExtOpaqueCandidateItem(item: RustItem, ownerCtorNames: Set<String>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>): Bool {
+    if itemExternalCrate(item) == null {
+        return false;
+    }
+    if item.shape == null {
+        return false;
+    }
+    let shape = item.shape as TypeShape;
+    if shapeTagOf(shape) != 0 {
+        return false;
+    }
+    if !shapeAllPublicOf(shape) {
+        return true;
+    }
+    if ownerCtorNames.has(item.name) {
+        return true;
+    }
+    let tparams = shapeTypeParamsOf(shape);
+    return tparams.length() == 0 && item.genericLifetimes == 0 && !hasPlatformImpl(item) && !structs.has(item.name) && !enums.has(item.name);
+}
+
+fn shapeDefPathFor(name: String, strict: Map<String, Array<String>>, anyMap: Map<String, Array<String>>): Array<String> {
+    let hit = strict.get(name);
+    if hit != null {
+        return hit as Array<String>;
+    }
+    let fall = anyMap.get(name);
+    if fall != null {
+        return fall as Array<String>;
+    }
+    return[];
+}
+
+fn registerOpaqueSpecialization(module: String, name: String, itemId: String, itemPath: Array<String>, doc: String, def: AbiGenericDef, genericParams: Set<String>, traitBoundNames: Set<String>, monomorphs: Array<Array<String>>, externalArgs: Map<String, Array<Array<String>>>, ownerNames: Set<String>, byValueNames: Set<String>, valueShapeNames: Set<String>, exemptNames: Set<String>, indexes: TypeIndexes, definedRustPaths: Map<String, String>, out: Map<String, OpaqueInfo>, opaqueById: Map<String, String>, unsupported: Array<AbiUnsupportedItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, hints: AbiState?) {
     let typeCount = def.typeCount;
     let lifetimes = def.lifetimes;
     let path = def.entryPath.length() != 0? def.entryPath: itemPath;
@@ -5174,7 +5292,7 @@ fn registerOpaqueSpecialization(module: String, name: String, itemId: String, it
         let isOwner = ownerNames.has(name);
         let hasValueShape = valueShapeNames.has(name);
         if !isOwner && !hasValueShape && !structs.has(name) && !enums.has(name) {
-            if !exemptNames.has(name) && (ownerNames.has(name) || byValueNames.has(name)) {
+            if !abiExemptHit(name, exemptNames, hints) && (ownerNames.has(name) || byValueNames.has(name)) {
                 unsupported.push(new AbiUnsupportedItem([module], name, "generic opaque type has no monomorph binding for its " + typeCount.toString() + " type parameter(s)"));
             }
         }
@@ -5380,18 +5498,22 @@ fn collectNamedRefTriplesInto(ty: RnxTy, out: Array<AbiNameRef>) {
     }
 }
 
-fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, monomorphs: Array<Array<String>>): OpaqueCollect {
+fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, monomorphs: Array<Array<String>>, externals: Map<String, String>?, hints: AbiState?, exemptNames: Set<String>?): OpaqueCollect {
     let out = new Map<String, OpaqueInfo>();
     let unsupported: Array<AbiUnsupportedItem> = [];
     let opaqueById = new Map<String, String>();
     let genericParams = new Set<String>();
     let traitBoundNames = new Set<String>();
+    let traitNames = new Set<String>();
     let gp = 0;
     while gp < items.length() {
         let gitem = items[gp];
         gp = gp + 1;
         if !gitem.reachable {
             continue;
+        }
+        if gitem.kind == RustItemKind.Trait {
+            traitNames.add(gitem.name);
         }
         let tpi = 0;
         while tpi < gitem.typeParams.length() {
@@ -5601,18 +5723,95 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             }
         }
     }
-    let exemptNames = new Set<String>();
+    let implTraitExempt = new Set<String>();
+    let ite = 0;
+    while ite < items.length() {
+        let item = items[ite];
+        ite = ite + 1;
+        if item.typedSignature != null {
+            let s = item.typedSignature as FnSig;
+            let pi = 0;
+            while pi < s.params.length() {
+                collectImplTraitNamesOf(s.params[pi].ty, implTraitExempt);
+                pi = pi + 1;
+            }
+            if s.result != null {
+                collectImplTraitNamesOf(s.result as RnxTy, implTraitExempt);
+            }
+        }
+    }
+    let ownerCtorNames = new Set<String>();
+    let ocn = 0;
+    while ocn < items.length() {
+        let item = items[ocn];
+        ocn = ocn + 1;
+        if item.name == "new" || item.name == "default" {
+            if item.owner != null {
+                ownerCtorNames.add(item.owner as String);
+            }
+        }
+    }
+    let mergedExtOpaques = new Set<String>();
+    let extUnidentified = new Set<String>();
+    let mei = 0;
+    while mei < items.length() {
+        let item = items[mei];
+        mei = mei + 1;
+        if isExtOpaqueCandidateItem(item, ownerCtorNames, structs, enums) {
+            mergedExtOpaques.add(item.name);
+        } else if itemExternalCrate(item) != null && item.itemId.length() == 0 {
+            extUnidentified.add(item.name);
+        }
+    }
+    let routedNames = new Set<String>();
+    let rn = 0;
+    while rn < items.length() {
+        let item = items[rn];
+        rn = rn + 1;
+        if item.routedPath.length() != 0 {
+            routedNames.add(item.owner != null? item.owner as String: item.name);
+        }
+    }
+    let exemptUnion = new Set<String>();
     let knownWrappers = ["Box", "Arc", "Rc", "Vec", "Option", "Result"];
     let wki = 0;
     while wki < knownWrappers.length() {
-        exemptNames.add(knownWrappers[wki]);
+        exemptUnion.add(knownWrappers[wki]);
         wki = wki + 1;
     }
     let tbKeys = traitBoundNames.sortedValues();
     let tbk = 0;
     while tbk < tbKeys.length() {
-        exemptNames.add(tbKeys[tbk]);
+        exemptUnion.add(tbKeys[tbk]);
         tbk = tbk + 1;
+    }
+    let tnKeys = traitNames.sortedValues();
+    let tnk = 0;
+    while tnk < tnKeys.length() {
+        exemptUnion.add(tnKeys[tnk]);
+        tnk = tnk + 1;
+    }
+    let iteKeys = implTraitExempt.sortedValues();
+    let itek = 0;
+    while itek < iteKeys.length() {
+        exemptUnion.add(iteKeys[itek]);
+        itek = itek + 1;
+    }
+    if externals != null {
+        let ekeys = (externals as Map<String, String>).sortedKeys();
+        let eki = 0;
+        while eki < ekeys.length() {
+            exemptUnion.add(ekeys[eki]);
+            eki = eki + 1;
+        }
+    }
+    if exemptNames != null {
+        let xkeys = (exemptNames as Set<String>).sortedValues();
+        let xki = 0;
+        while xki < xkeys.length() {
+            exemptUnion.add(xkeys[xki]);
+            xki = xki + 1;
+        }
     }
     let ii = 0;
     while ii < items.length() {
@@ -5628,7 +5827,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             }
             let def = genericDefFor(genericDefsById, genericDefs, item.itemId, item.name);
             if def != null && ((def as AbiGenericDef).typeCount != 0 || (def as AbiGenericDef).lifetimes != 0) {
-                registerOpaqueSpecialization(module, item.name, item.itemId, item.path, item.doc, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptNames, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums);
+                registerOpaqueSpecialization(module, item.name, item.itemId, item.path, item.doc, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
                 continue;
             }
             if item.itemId.length() != 0 {
@@ -5687,7 +5886,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         let def = genericDefFor(genericDefsById, genericDefs, item.ownerId != null? item.ownerId as String: "", owner);
         if def != null && ((def as AbiGenericDef).typeCount != 0 || (def as AbiGenericDef).lifetimes != 0) {
             let oid = item.ownerId != null? item.ownerId as String: "";
-            registerOpaqueSpecialization(module, owner, oid, item.path, "", def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptNames, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums);
+            registerOpaqueSpecialization(module, owner, oid, item.path, "", def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
             continue;
         }
         if item.ownerId != null && (item.ownerId as String).length() != 0 {
@@ -5718,10 +5917,17 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
     let definedNames = new Set<String>();
     let reachableOwners = new Set<String>();
     let shapeDefNames = new Set<String>();
+    let canonicalNames = new Set<String>();
+    let shapedAny = new Set<String>();
+    let shapeDefStrict = new Map<String, Array<String>>();
+    let shapeDefAny = new Map<String, Array<String>>();
     let di = 0;
     while di < items.length() {
         let item = items[di];
         di = di + 1;
+        if item.shape != null {
+            shapedAny.add(item.name);
+        }
         if !item.reachable {
             continue;
         }
@@ -5731,11 +5937,24 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             }
             if item.rustDefPath.length() != 0 {
                 shapeDefNames.add(item.name);
+                if !shapeDefAny.has(item.name) {
+                    shapeDefAny.set(item.name, copyList(item.rustDefPath));
+                }
+                if itemExternalCrate(item) == null && !hasPlatformImpl(item) && !shapeDefStrict.has(item.name) {
+                    shapeDefStrict.set(item.name, copyList(item.rustDefPath));
+                }
+            }
+            if item.owner == null && item.rustDefPath.length() != 0 && itemExternalCrate(item) == null {
+                canonicalNames.add(item.name);
             }
         }
         if item.owner != null {
             reachableOwners.add(item.owner as String);
         }
+    }
+    let mediaModel: MediaStateModel? = null;
+    if hints != null && (hints as AbiState).mediaModules.has(module) {
+        mediaModel = mediaStateFromItems(items);
     }
     let refNames: Array<AbiNameRef> = [];
     let hi = 0;
@@ -5794,13 +6013,39 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             }
         }
         let name = entry.name;
-        let external = !definedNames.has(name);
-        let firstSeg: String = path.length() != 0? path[0]: "";
-        let publicStdPath = external && (firstSeg == "core" || firstSeg == "std" || firstSeg == "alloc");
-        if external && !publicStdPath && path.length() > 2 {
+        if hints != null && seededBitflagsFor(hints as AbiState, [name]) != null {
             continue;
         }
-        if external && !publicStdPath && path.length() < 2 && !entryNames.has(name) {
+        if mediaModel != null && (mediaModel as MediaStateModel).get(name) == MediaBinding.QueueState {
+            unsupported.push(new AbiUnsupportedItem([module], name, "stateful Rust type needs an explicit handle model"));
+            continue;
+        }
+        let external = !definedNames.has(name);
+        if extUnidentified.has(name) {
+            abiLoudDropPush(module, name, abiExemptHit(name, exemptUnion, hints), shapedAny.has(name), anyRnxNamePrefixHitStruct(structs, name) || anyRnxNamePrefixHitEnum(enums, name), ownerNames, byValueNames, unsupported, "external type is not an opaque candidate and has no generated class");
+            continue;
+        }
+        if !external && containsText(shapeDefPathFor(name, shapeDefStrict, shapeDefAny), "platform_impl") {
+            continue;
+        }
+        let firstSeg: String = path.length() != 0? path[0]: "";
+        let publicStdPath = external && (firstSeg == "core" || firstSeg == "std" || firstSeg == "alloc");
+        let bitflagsIter = external && (name == "Iter" || name == "IterNames") && path.length() >= 2 && path[0] == "bitflags" && path[1] == "iter";
+        if external && containsText(path, "platform_impl") {
+            continue;
+        }
+        let exemptHit = abiExemptHit(name, exemptUnion, hints);
+        let mergedHit = mergedExtOpaques.has(name);
+        let routedHit = routedNames.has(name);
+        let cacheHit = externalsLookupPath(externals, name) != null;
+        let shapeHit = shapedAny.has(name);
+        let sharedHit = anyRnxNamePrefixHitStruct(structs, name) || anyRnxNamePrefixHitEnum(enums, name);
+        if external && !mergedHit && !routedHit && !cacheHit && path.length() > 2 && !bitflagsIter && !publicStdPath {
+            abiLoudDropPush(module, name, exemptHit, shapeHit, sharedHit, ownerNames, byValueNames, unsupported, "external type has a deep definition path and cannot be named as an opaque class");
+            continue;
+        }
+        if external && !mergedHit && !routedHit && !cacheHit && !publicStdPath && !bitflagsIter && path.length() < 2 && !entryNames.has(name) {
+            abiLoudDropPush(module, name, exemptHit, shapeHit, sharedHit, ownerNames, byValueNames, unsupported, "external type has no public re-export path and cannot be named as an opaque class");
             continue;
         }
         if genericParams.has(name) {
@@ -5810,7 +6055,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             unsupported.push(new AbiUnsupportedItem([module], name, "opaque type cannot be named in generated Rust: unbound generic parameter `" + name + "`"));
             continue;
         }
-        if name == "String" || name == "Result" || name == "Option" || name == "Self" || traitBoundNames.has(name) {
+        if name == "String" || name == "Result" || name == "Option" || name == "Self" || traitBoundNames.has(name) || isPrimitiveName(name) {
             continue;
         }
         if !publicStdPath && (firstSeg == "core" || firstSeg == "std" || firstSeg == "alloc" || firstSeg == "crate") {
@@ -5825,11 +6070,12 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         let def = genericDefs.get(name);
         let hasDef = def != null && ((def as AbiGenericDef).typeCount != 0 || (def as AbiGenericDef).lifetimes != 0);
         let regPath: Array<String> = hasDef && (def as AbiGenericDef).entryPath.length() != 0? (def as AbiGenericDef).entryPath: path;
-        if external && regPath.length() < 2 && !shapeDefNames.has(name) && !reachableOwners.has(name) {
+        if external && !mergedHit && !routedHit && !canonicalNames.has(name) && !publicStdPath && !bitflagsIter && regPath.length() < 2 && !shapeDefNames.has(name) && !reachableOwners.has(name) {
+            abiLoudDropPush(module, name, exemptHit, shapeHit, sharedHit, ownerNames, byValueNames, unsupported, "external type has no shape definition or owner items and cannot be named as an opaque class");
             continue;
         }
         if hasDef {
-            registerOpaqueSpecialization(module, name, "", path, "", def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptNames, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums);
+            registerOpaqueSpecialization(module, name, "", path, "", def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
             continue;
         }
         let cleanParts: Array<String>;
@@ -12083,7 +12329,16 @@ export class AbiPromisePair {
 fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?, asyncPromise: Bool, emitTrailing: Bool, traits: Array<TraitDef>?, externals: Map<String, String>?, constructors: Map<String, Map<String, String>>?, methods: Map<String, Map<String, String>>?): AbiPromisePair {
     let enums = collectEnums(module, items);
     let structsPair = collectStructs(module, items, monomorphs, enums);
-    let opaqueCollect = collectOpaques(module, items, structsPair.structs, enums, monomorphs);
+    let callerExempt = new Set<String>();
+    if traits != null {
+        let tlist = traits as Array<TraitDef>;
+        let tli = 0;
+        while tli < tlist.length() {
+            callerExempt.add(tlist[tli].name);
+            tli = tli + 1;
+        }
+    }
+    let opaqueCollect = collectOpaques(module, items, structsPair.structs, enums, monomorphs, externals, hints, callerExempt);
     let opaques = opaqueCollect.opaques;
     let fns: Array<BridgeFn> = [];
     let unsupported: Array<AbiUnsupportedItem> = [];

@@ -157,13 +157,18 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   ref-name harvest is ported: names referenced from struct fields,
   enum variant payloads, and signature parameters and results enter
   registration after the shaped and owner passes, with the
-  associated-type path filter, the deep and shallow path skips, the
-  generic-parameter skip, the single-uppercase `unbound generic
-  parameter` report, the known-name skip chain (well-known names,
-  trait bounds, crate-root paths, std wrapper names, and collected
-  struct and enum names), generic-def delegation to the
-  specialization pass, and the plain registration branch. See
-  Deviations for the narrowed edges. The
+  associated-type path filter, the generic-parameter skip, the
+  single-uppercase `unbound generic parameter` report, the
+  known-name skip chain (well-known names, trait bounds, primitive
+  names, crate-root paths, std wrapper names, and collected struct
+  and enum names), the external-type gate family with the full
+  exempt union (well-known wrappers, externals keys, caller exempt
+  names, impl-trait names, trait names, trait-bound names, seeded
+  bitflags) and the loud-drop pushes for the external non-opaque,
+  deep-path, shallow-path, and no-shape-definition reasons, plus the
+  `platform_impl`, media-state, and seeded-bitflag rejects,
+  generic-def delegation to the specialization pass, and the plain
+  registration branch. See Deviations for the narrowed edges. The
   `facadeSpecializationUnsupported` stays deferred with the
   rustdoc pipeline. See Deviations for the boundary.
 - `wrapper.rnx` - the legacy C export lowering from
@@ -659,6 +664,34 @@ generic destroy export report and skip (1:1 with the Rust
 `unbound_generic_destroy_exports_are_reported_and_skipped`). Perf
 bytes are unchanged at 1186513 and 220521.
 
+The external-type gate family slice extends the probe with `gatedeep`,
+`gateshallow`, and `gatenoshape` (45 mirrored fixtures, all
+byte-identical), a copy of the oracle probe crate in
+`target/abi13-out/oracle-probe/`, with dumps in
+`target/abi13-out/evidence-oracle/` and
+`target/abi13-out/evidence-rnx/`; the 42 prior fixture dumps
+regenerate byte-identical on both sides against the untouched
+`target/abi12-out/` baseline. The three cases pin the gate family end
+to end: `gatedeep` reports `external type has a deep definition path
+and cannot be named as an opaque class` for the by-value
+three-segment reference and drops the caller with the marshalling
+reason; `gateshallow` pins the shallow site's observable effect (the
+name is neither registered nor pushed, because the owner/by-value gate
+cannot fire for a name outside `entry_names`); `gatenoshape` reports
+`external type has no shape definition or owner items and cannot be
+named as an opaque class` for the single-segment by-value parameter.
+Ported `#[cfg(test)]` cases added to `tests/abi.rnx`: the
+bare-borrower defining-path and same-leaf external collection tests
+(1:1 with the Rust
+`external_opaque_bare_borrower_name_keeps_defining_path` and
+`opaque_external_same_leaf_as_public_external_is_still_collected`
+false-push guards), plus reason-pinning tests for the deep,
+no-shape, shallow-skip, and external-non-opaque pushes (no Rust test
+asserts these reason strings; the Rust suite asserts
+`unsupported.is_empty()` around the sites, so the reason pins are
+port-side additions in the Rust test shape). Perf bytes are unchanged
+at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -922,39 +955,46 @@ Deferred to later Phase 7 slices, with their tests:
   dedup and single-variant collapse, suffixed registration with
   `(item_id, suffix)` by-id keys, the `generic opaque type has
   no monomorph binding` report, and the owner-class resolution
-  through the landed gates. The ref-name harvest is ported too:
-  names referenced from struct fields, enum variant payloads, and
-  signature parameters and results enter registration in the
-  oracle's order after the shaped and owner passes, with the
-  associated-type path filter, the deep and shallow path skip
-  conditions, the generic-parameter skip, the single-uppercase
-  report, the known-name skip chain (well-known names, trait
-  bounds, crate-root paths, std wrapper names, and collected
-  struct and enum names), generic-def delegation to the
+  through the landed gates. The ref-name harvest is ported too,
+  with the external-type gate family: names referenced from struct
+  fields, enum variant payloads, and signature parameters and
+  results enter registration in the oracle's order after the shaped
+  and owner passes, with the associated-type path filter, the
+  generic-parameter skip, the single-uppercase report, the
+  known-name skip chain (well-known names, trait bounds, primitive
+  names, crate-root paths, std wrapper names, and collected struct
+  and enum names), the full exempt union (well-known wrappers,
+  externals keys, caller exempt names, impl-trait names, trait
+  names, trait-bound names, seeded bitflags), the loud-drop pushes
+  for the external non-opaque, deep-path, shallow-path, and
+  no-shape-definition reasons, the `platform_impl` skips, and the
+  media-state and seeded-bitflag rejects (state-driven through
+  `AbiState`; the workspace wiring that populates them stays with
+  the workspace slice), generic-def delegation to the
   specialization pass, and the plain registration branch. What
-  stays unported around it: the loud-drop pushes of the
-  external-type gate family (deep-path, shallow-path, and
-  no-shape-definition reasons; only their skip conditions are
-  computed), the harvest loop's owner push for non-method owners,
-  the `alias_reexports` resolved id and the by-id definition
-  lookups it feeds, the canonical/ambiguous/alias resolution
-  inside registration, the borrower-path and defining-external
-  rust_path arms (the plain branch uses the clean-path join and
-  the crate-rooted single-segment form), the local-canonical path
-  rewrite, the trait and type-alias reason gates, the
-  primitive-name skip, the `externals_cache`, merged-opaque, and
-  routed conditions inside the drop skips, and the external
-  non-opaque, `platform_impl`, media-state, and seeded-bitflag
-  rejects.
-  Two narrowings stay inside the specialization: an owner-only
+  stays unported around it: the harvest loop's owner push for
+  non-method owners, the `alias_reexports` resolved id and the by-id
+  definition lookups it feeds, the canonical/ambiguous/alias
+  resolution inside registration, the borrower-path and
+  defining-external rust_path arms (the plain branch uses the
+  clean-path join and the crate-rooted single-segment form), the
+  local-canonical path rewrite (the no-shape gate approximates it
+  with a name-keyed canonical check), the trait and type-alias
+  reason gates, the `std_predefined_name` skip, and the item-id-keyed
+  `external_type_ids` arm of the non-opaque reject (unreachable
+  while harvest names carry no resolved id).
+  The shallow-path loud-drop push is dead in the oracle: its
+  `!entry_names` condition contradicts the loud_drop owner/by-value
+  gate, because `owner_names` and `by_value_names` are subsets of
+  `entry_names`; the port mirrors the site verbatim and
+  `gateshallow` pins the skip-without-push behavior.
+  One narrowing stays inside the specialization: an owner-only
   generic opaque with no local shape item registers under the
   local key branch instead of the oracle's external
-  `{name}{arg_suffix}` key (no fixture asserts that key), and
-  the report's exempt set covers the well-known wrappers and
-  trait-bound names rather than the oracle's full exempt
-  union. The method alias uses the resolved opaque class
-  name but falls back to the raw owner name for struct/enum
-  owners whose rnx name differs from the owner segment.
+  `{name}{arg_suffix}` key (no fixture asserts that key). The
+  method alias uses the resolved opaque class name but falls back
+  to the raw owner name for struct/enum owners whose rnx name
+  differs from the owner segment.
 - Borrowed struct results (`&Named` without a Copy/Clone trait
   record) are rejected with the generic marshalling reason,
   because the trait-impl registry behind the oracle's
@@ -1227,9 +1267,9 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 395 listed across the eighteen test files, run with a
+Test count: 401 listed across the eighteen test files, run with a
 hard timeout on every invocation. The largest files are docs (56),
-abi (112), build_layout (53), infer (30), bridge (29), and
+abi (118), build_layout (53), infer (30), bridge (29), and
 lowering (26); the gated
 harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,
 `lowering_dump_evidence`, and `validator_dump_evidence` and are
