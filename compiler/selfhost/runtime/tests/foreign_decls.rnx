@@ -1,0 +1,57 @@
+//! Phase 10al directed tests: RtForeignDecls declaration
+//! data for the io/clock/env/print cluster. Signatures are
+//! pinned verbatim against the Rust extern definitions in
+//! native/io.rs and native/pretty.rs by the differential
+//! oracle in foreigndecl_oracle.rnx; these tests pin the
+//! lookup surface and the one unsafe/non-unsafe split.
+import { RtForeignDecls } from "../lib";
+
+test fn foreignDeclCountAndOrder(): Void {
+    assert(RtForeignDecls.count() == 15, "cluster holds 15 declarations");
+    assert(RtForeignDecls.indexOfSymbol("rnx_clock_monotonic_nanos") == 0, "first symbol alphabetical");
+    assert(RtForeignDecls.indexOfSymbol("rnx_sleep_nanos") == 14, "last symbol alphabetical");
+    assert(RtForeignDecls.indexOfSymbol("rnx_io_is_tty") == 6, "tty index");
+    assert(RtForeignDecls.indexOfSymbol("rnx_not_a_symbol") == -1, "missing symbol index");
+}
+
+test fn foreignDeclSignaturesVerbatim(): Void {
+    assert(RtForeignDecls.signatureOf("rnx_print_str") == "pub unsafe extern \"C\" fn rnx_print_str(ptr: *const u8, len: usize)", "print_str signature");
+    assert(RtForeignDecls.signatureOf("rnx_print_i64") == "pub extern \"C\" fn rnx_print_i64(val: i64)", "print_i64 is the non-unsafe spelling");
+    assert(RtForeignDecls.signatureOf("rnx_io_read_line") == "pub unsafe extern \"C\" fn rnx_io_read_line() -> *mut u8", "read_line signature");
+    assert(RtForeignDecls.signatureOf("rnx_io_pretty") == "pub unsafe extern \"C\" fn rnx_io_pretty(any: u64, fd: i64) -> *mut u8", "io_pretty signature");
+    assert(RtForeignDecls.signatureOf("rnx_not_a_symbol") == "", "missing signature empty");
+}
+
+test fn foreignDeclUnsafeSplit(): Void {
+    assert(!RtForeignDecls.isUnsafe("rnx_print_i64"), "print_i64 declared safe in Rust");
+    assert(RtForeignDecls.isUnsafe("rnx_print_str"), "print_str declared unsafe");
+    assert(RtForeignDecls.isUnsafe("rnx_io_set_raw"), "set_raw declared unsafe");
+    assert(RtForeignDecls.isUnsafe("rnx_clock_wall_ms"), "clock declared unsafe");
+    assert(!RtForeignDecls.isUnsafe("rnx_not_a_symbol"), "missing symbol not unsafe");
+}
+
+test fn foreignDeclUnderlyingMapping(): Void {
+    assert(RtForeignDecls.underlyingOf("rnx_io_is_tty") == "libc:isatty", "tty underlying isatty");
+    assert(RtForeignDecls.underlyingOf("rnx_io_read_line") == "libc:read", "read_line underlying read");
+    assert(RtForeignDecls.underlyingOf("rnx_io_winsize") == "libc:ioctl", "winsize underlying ioctl");
+    assert(RtForeignDecls.underlyingOf("rnx_io_set_raw") == "libc:isatty,tcgetattr,tcsetattr,atexit", "set_raw underlying termios calls");
+    assert(RtForeignDecls.underlyingOf("rnx_env_get") == "std-env-var", "env_get underlying std env");
+    assert(RtForeignDecls.underlyingOf("rnx_not_a_symbol") == "", "missing underlying empty");
+}
+
+test fn foreignDeclDumpShape(): Void {
+    let dump = RtForeignDecls.dumpText();
+    assert(dump.length() > 0, "dump non-empty");
+    assert(dump.charCodeAt(dump.length() - 1) == 10, "dump ends with newline");
+    let lines = dump.split("\n");
+    assert(lines.length() == 16, "15 records plus trailing empty segment");
+    assert(lines[0].indexOf("rnx_clock_monotonic_nanos\t") == 0, "first record symbol");
+    assert(lines[14].indexOf("rnx_sleep_nanos\t") == 0, "last record symbol");
+    let i = 0;
+    while i < 15 {
+        let parts = lines[i].split("\t");
+        assert(parts.length() == 3, "record has symbol signature underlying at " + i.toString());
+        assert(parts[0].length() > 0, "symbol non-empty at " + i.toString());
+        i = i + 1;
+    }
+}

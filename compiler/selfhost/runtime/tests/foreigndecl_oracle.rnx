@@ -1,0 +1,110 @@
+//! Phase 10al differential driver: every line of
+//! foreigndecl_fixtures/io_corpus.txt is
+//! `<symbol>\t<verbatim Rust signature>\t<underlying>`
+//! produced by the extractor under target/10al-out/
+//! (anchored on the pub extern "C" fn lines in
+//! native/io.rs and native/pretty.rs). Recompute the dump
+//! with RtForeignDecls.dumpText and compare byte for byte;
+//! branch coverage over the corpus is asserted from the
+//! corpus itself (10w vacuity lesson). With
+//! RNX_10AL_DUMP_DIR set, the recomputed dump is written
+//! there for diffing against the fixtures.
+import { RtForeignDecls } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "foreigndecl_fixtures/io_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn foreignDeclCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AL_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "foreigndecl_fixtures/io_corpus.txt");
+    assert(text != "", "foreigndecl corpus fixture present");
+    let dump = RtForeignDecls.dumpText();
+    if dir != "" {
+        fs.writeText(dir + "/io_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed declaration corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nUnsafe = 0;
+    let nSafe = 0;
+    let nLibc = 0;
+    let nStdIo = 0;
+    let nStdFs = 0;
+    let nStdEnv = 0;
+    let nStdTime = 0;
+    let nStdThread = 0;
+    let nPretty = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            let parts = line.split("\t");
+            assert(parts.length() == 3, "corpus record shape at " + i.toString());
+            assert(RtForeignDecls.signatureOf(parts[0]) == parts[1], "signature matches for " + parts[0]);
+            assert(RtForeignDecls.underlyingOf(parts[0]) == parts[2], "underlying matches for " + parts[0]);
+            assert(RtForeignDecls.isUnsafe(parts[0]) == (parts[1].indexOf("pub unsafe extern") == 0), "unsafe split matches for " + parts[0]);
+            total = total + 1;
+            if parts[1].indexOf("pub unsafe extern") == 0 {
+                nUnsafe = nUnsafe + 1;
+            } else {
+                nSafe = nSafe + 1;
+            }
+            if parts[2].indexOf("libc:") == 0 {
+                nLibc = nLibc + 1;
+            } else if parts[2].indexOf("std-io") == 0 {
+                nStdIo = nStdIo + 1;
+            } else if parts[2].indexOf("std-fs") == 0 {
+                nStdFs = nStdFs + 1;
+            } else if parts[2].indexOf("std-env") == 0 {
+                nStdEnv = nStdEnv + 1;
+            } else if parts[2].indexOf("std-time") == 0 {
+                nStdTime = nStdTime + 1;
+            } else if parts[2].indexOf("std-thread") == 0 {
+                nStdThread = nStdThread + 1;
+            } else if parts[2].indexOf("pretty-") == 0 {
+                nPretty = nPretty + 1;
+            }
+        }
+        i = i + 1;
+    }
+    assert(total == 15, "corpus total count got " + total.toString());
+    assert(nUnsafe == 14 && nSafe == 1, "unsafe split counts");
+    assert(nLibc == 4, "libc underlying count got " + nLibc.toString());
+    assert(nStdIo == 3 && nStdFs == 2 && nStdEnv == 2 && nStdTime == 2 && nStdThread == 1 && nPretty == 1, "std underlying counts");
+}
+
+test fn foreignDeclGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AL_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

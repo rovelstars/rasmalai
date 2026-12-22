@@ -9543,3 +9543,247 @@ to close the 619 count once the parallel load clears,
 then ranked item 6 (type-name registry decisions) if a
 consumer needs the registry surface, or ranked item 7
 (box-identity unification in the 10x/10z sims).
+
+## Slice 10al boundary: Stage B substrate inventory (recorded before coding)
+
+Stage A (10a-10ak) landed modeled decision pockets over a
+frozen `__rnx_*` ABI with the Rust substrate underneath.
+Stage B shrinks that substrate to libc/kernel foreign
+declarations plus a trampoline. Stage C (optional RootASM
+`_start`) is out of scope here. This inventory maps every
+modeled substrate seam in `lib.rnx` to its Rust substrate
+function(s) in `compiler/runtime/src/native/**` (plus
+`reactor.rs`, `scheduler.rs`, `tls.rs`, `guard.rs`,
+`machine/exec.rs`), the real operation underneath, and the
+foreign declaration Stage B needs. Symbol spellings are
+copied verbatim from Rust `extern` sites and
+`compiler/runtime/host_exports.txt` (452 names); no symbol
+is invented. Classes: B1 foreign-decl-able now (declaration
+plus signature fully determined), B2 needs a compiler
+intrinsic or trampoline beyond declarations, B3 pure logic
+still modeled-scripted (port candidate instead), B4 needs a
+Rust-side decision first.
+
+| Seam (landed pocket) | Rust substrate | Real operation | Foreign declaration needed | Class |
+|---|---|---|---|---|
+| Arena/freelist allocation decisions (`RtArena`, `RtFreelist*`, `RtBumpArena`, 10d/10h) | `native/common.rs` `rnx_arena_*`, `rnx_freelist_*` | allocator (`malloc` family under the landed `#[GlobalAllocator]`, 10g) plus pure chain logic | none named in Rust text; allocator intrinsic already landed | B3 landed decisions; B2 allocator entry |
+| Native map/array/bytes/gmap tables (`RtNativeMap`, `RtNativeArray`, `RtByteBuffer`, `RtGenericMapTable`, 10k-10m) | `native/collections.rs` map/array/bytes impls | pure logic over modeled cells | none | B3 landed; real cell memory B2 |
+| Shared/native string header (`RtShared`, `RtNativeStr`, 10m) | `native/common.rs` shared header, `native/string.rs` `rnx_string_*` | pure header logic; string memory alloc/free | none named in Rust text | B3 landed; memory B2 |
+| Stdio cache, fd map, read_line loop (`RtStdioCache`, `RtStdioFdMap`, 10o/10p) | `native/io.rs` stdio serial cache, `read_line_impl` -> `read_stdin_chunk` | `libc::read(0, ...)` at io.rs:721 under a std stdin lock | `read` (signature verified in `/usr/include/unistd.h:371`) | B1, landed as declaration data in 10al (below) |
+| Print/file/clock/env/tty/winsize/raw io (`RtIoLogic` text arms; substrate under every pocket) | `native/io.rs` `rnx_print_*`, `rnx_file_open/close`, `rnx_clock_*`, `rnx_sleep_nanos`, `rnx_env_*`, `rnx_io_is_tty/winsize/set_raw` | `libc::isatty` io.rs:1134, `libc::ioctl(TIOCGWINSZ)` io.rs:1155, `libc::tcgetattr/tcsetattr/atexit` in `io_set_raw_unix`, `std::fs`/`std::time`/`std::env` elsewhere | `isatty`, `ioctl`, `tcgetattr`, `tcsetattr`, `atexit` (headers verified on this machine) | B1, landed as declaration data in 10al |
+| Pretty profile and tty cache (`RtPrettyProfile` 10ah, `RtPrettyCache` 10ai) | `native/pretty.rs` `pretty_profile`, `tty_cache_probe`, `cached_is_tty`, `rnx_io_pretty` (pretty.rs:876) | env reads via `std::env`, isatty syscall via `io_is_tty_impl` | `isatty` plus env read (`std::env` in Rust text; `getenv` itself is not named) | B3 landed decisions; execution B1 data (10al cluster), fd write B2 |
+| Pretty plain/colored decode, untrack write (`RtPrettyPlain`, `RtValuePretty`, 10ac/10ai) | `native/pretty.rs`, `native/collections.rs` `heap_untrack` | pure logic over modeled kind notes | none | B3 landed; real pointer memory B2 |
+| Sync entry state machines (`RtSyncSim`, 10s) | `native/sync.rs` `rnx_mutex_*`, `rnx_rwlock_*`, `rnx_condvar_*`, `rnx_barrier_wait`, channel send/recv over `std::sync` | `pthread_mutex_*`/futex internals inside std; no `libc::pthread_mutex_*` call site in Rust text | `pthread_mutex_lock` family is header-determinable but not Rust-named | B2 trampoline over std sync substrate; decisions B3 landed |
+| Thread spawn/pool/job execution (`RtThreadSim`, `RtThreadPoolSim`, `RtThreadJobSim`, 10t/10z) | `native/sync.rs` `rnx_thread_spawn*`, `rnx_thread_pool_*` over `std::thread::spawn`; `libc::pthread_*` only in the stack-size helper (sync.rs:2044) | `clone`/`pthread_create` inside std | `pthread_create` (header) | B1 declaration data determinable; execution B2 |
+| Scheduler root-word pocket (`RtSchedSim`, 10u) | `scheduler.rs` `__rnx_sched_*` | pure root-word decisions; waker/driver loop | none direct | B3 landed decisions; driver B2 |
+| Reactor request table (`RtReactorSim`, 10v) | `reactor.rs` mio `Poll`, `TcpStream`/`TcpListener`; `libc::socket` reactor.rs:2099, `libc::listen/bind/setsockopt` | kernel readiness (`epoll_wait` inside mio), socket syscalls | `epoll_create1`, `epoll_ctl`, `epoll_wait`, `socket`, `connect`, `accept`, `bind`, `listen` (headers; mio hides the epoll shape) | B1 declaration data determinable; B2 the mio driver proper blocks execution wiring |
+| Futures/waker sim (`RtFutureSim`, 10w) | `native/futures.rs`, `scheduler.rs` | pure state machines | none | B3 landed |
+| Drain and dispatch sims (`RtDrainSim` 10x, `RtDispatchSim` 10y) | `machine/exec.rs` `run_fn_drained`, Promise dispatch | JIT/interpreter body execution; rustdep poll-trampoline registration (owned outside this package, parallel work) | none | B2 body execution; B4 poll-trampoline ownership sits in `rustdep/` |
+| Heap track/BoxSet (`RtHeapTrack`, `RtBoxSet`, `RtHeapModel`, 10aa) | `native/collections.rs` `HEAP_TRACK`, BoxSet | real heap words (modeled cells stand in), dtor execution | none | B3 landed modeled; B2 real memory and dtors |
+| Any decode / gval / gkey (`RtAnyDecode`, 10ab) | `native/collections.rs` `rnx_any_tag`, `gkey_of`, `gval_of` | pure logic | none (`rnx_any_tag` is host_exports.txt:58) | B3 landed; B4 heap-boxed uint arm question from 10ai (iii) |
+| Closure descriptors/captures/invoke/code cache (`RtClosureDescs` 10ad, `RtInterpInvoke` 10af, `RtBoxCaptures*` 10ag, `RtClosureCodeCache` 10aj) | `native/collections.rs` `closure_box_of`, `rnx_closure_register`; `machine/exec.rs` interpreter invoke | pure decisions; real code addresses behind the cache | none | B3 landed; code addresses B2; B4 nested-build leak question from 10ag |
+| GenRef slot table (`RtGenRefs`, 10ae) | `native/collections.rs` genref chunks | chunk memory with seqlock/pin concurrency | none | B3 landed decisions; B2 chunk memory |
+| Float spelling (`RtFloatSpelling`, 10ak) | `native/common.rs` `fmt_float_into` hosted/freestanding arms | hosted `Float.toString()` substrate; freestanding owned algorithm | none | B3 landed; hosted path B2 |
+| JSON writer/scanner (10a/10r) | `native/collections.rs` JSON writer, scanner | pure logic | none | B3 landed; B4 one invalid-input mask rule across SIMD/scalar/wasm32 paths (10ai (iii)) |
+| Type-name registry (ranked item 6, no landed consumer) | `native/collections.rs` lines 4231-4578 `type_name_insert/get/try_get`; export `rnx_type_name` (host_exports.txt:450) | pure logic (first-wins insert, pending-error stash) | declaration is the existing `rnx_type_name` export itself | B3 port candidate, deferred: pretty walkers already carry the explicit 10ac table, so no consumer needs it yet |
+| Box identity inside 10x/10z sims (ranked item 7) | drain/thread-job sims | scripted modeled boxes | none | B3 deferred: unification re-keys gated fixtures for no decision gain |
+| Filesystem operations with no pocket yet | `native/fs.rs` over `std::fs::*` (`read_dir`, `canonicalize`, `copy`, `rename`, `OpenOptions`, ...) | `open/read/write/stat/mkdir/rename/unlink` inside std | those names are header-determinable, not Rust-named | B1 declaration data determinable; execution B2. Next B1 cluster candidate after 10al |
+| Filesystem mmap (no pocket) | `native/fs.rs` `rnx_fs_mmap*` over `memmap2::Mmap/MmapMut::map_anon` | `mmap/munmap/msync` inside the memmap2 crate | `mmap`, `munmap`, `msync` from `sys/mman.h`; memmap2 does not name them in Rust text here | B1 via headers; B2 handle tracking |
+| Net/TLS/DNS (`RtReactorSim` records only) | `native/net.rs` wrappers over `reactor.rs`; `tls.rs` over rustls | socket syscalls; rustls sessions (no libc TLS) | `socket/connect/accept/send/recv` (headers) | B1 socket declaration data; B2 TLS/DNS worker execution |
+| Crypto, regex (no pocket) | `native/crypto.rs` over `ring` (AES-GCM, ed25519), `native/regex.rs` over the regex crate | crate-internal computation | none at libc level | B2/B3 port candidates; not B1 |
+| Process spawn/kill (partial in `RtIoLogic`) | `native/io.rs` `std::process::Command`; `kill` declared verbatim in io.rs:1988 extern block (`fn kill(pid: i32, sig: i32) -> i32;`) | fork/exec/wait inside std; `kill` direct | `kill` verbatim from the Rust extern block | B1 ready-made for `kill`; process execution B2 |
+| Dynamic loading (no pocket) | `native/io.rs` `libc::dlopen/dlsym/dlclose` (io.rs:3350), Windows `LoadLibraryA/GetProcAddress` extern block io.rs:3387 | `RTLD_NOW\|RTLD_LOCAL` load and lookup | `dlopen`, `dlsym`, `dlclose` (headers) | B1 declaration data; B2 handle management |
+| Panic/longjmp path (no pocket) | `native/export.rs`:131-138 extern blocks `fn longjmp(env: *mut u8, val: i32) -> !;` and `fn _longjmp(...)` | libc `setjmp/longjmp` | `longjmp`, `_longjmp` verbatim from Rust extern blocks | B1 ready-made, small cluster; future slice |
+| Signal guard/stack check | `guard.rs` `libc::sigaltstack/sigaction` (guard.rs:64,93), `native/sync.rs` stack helper | signal stack and guard zone | `sigaction`, `sigaltstack`, `raise` (headers) | B1 declaration data; B2 machinery |
+| Freestanding/interrupt/ISR stubs | `native/freestanding_stub.rs`, `native/interrupt.rs`, `native/isr_stubs.rs` (inline asm, ports, MSR, vectors; `rnx_a64_vectors` extern static interrupt.rs:787) | bare-metal kernel operations | n/a at libc level | B2 Stage C material (RootASM), not a Stage B entry |
+
+Chosen first Stage B pocket: the io/clock/env/print cluster
+of `native/io.rs` (`rnx_print_str`, `rnx_print_i64`,
+`rnx_print_val`, `rnx_io_read_line`, `rnx_io_is_tty`,
+`rnx_io_winsize`, `rnx_io_set_raw`, `rnx_io_pretty`,
+`rnx_clock_monotonic_nanos`, `rnx_clock_wall_ms`,
+`rnx_sleep_nanos`, `rnx_file_open`, `rnx_file_close`,
+`rnx_env_get`, `rnx_env_has`). It is the highest-consumer
+B1 cluster: the pretty tty probe (10ai item 1), the
+read_line loop (10o), the stdio cache (10o/10p) and print
+output under every pocket all script their substrate
+inputs against these symbols, and it is the only B1
+cluster whose underlying libc calls appear verbatim as
+`libc::` call sites in Rust (`isatty`, `ioctl`,
+`tcgetattr`, `tcsetattr`, `atexit`, `read`, `flock`).
+The mmap cluster is second in line but its Rust text
+names no libc symbol (memmap2 hides `mmap/munmap/msync`),
+so its declaration corpus cannot be diffed against
+Rust-extracted text byte for byte.
+
+Landing shape (declarations-as-data, per the prompt): no
+call-site rewiring into landed pockets and no Rust edits.
+`RtForeignDecls` in `lib.rnx` records, per symbol, the
+verbatim Rust signature line (trailing body brace
+dropped), the underlying real operation token, and
+lookup helpers. Equivalence is a fixture corpus under
+`tests/foreigndecl_fixtures/` generated by an oracle
+extractor (`target/10al-out/extract.py`, kept out of git)
+that anchors on each `pub extern "C" fn` line in
+`native/io.rs`/`native/pretty.rs`, plus a differential
+oracle test recomputing the corpus from `RtForeignDecls`
+with in-test coverage counts. One signature subtlety is
+pinned on purpose: `rnx_print_i64` is `pub extern "C"
+fn` while the rest of the cluster is `pub unsafe extern
+"C" fn`, exactly as Rust spells them. The two
+`rnx_clock_*` symbols each have two cfg-gated Rust
+definitions (wasm32 and native) with identical signature
+text; the native line is used.
+
+Out: actual linking or execution against foreign
+symbols, Rust substrate edits, machine/exec rewiring,
+any `rustdep/`, `linker/` or `cli/` change, and invented
+ABI names. Execution wiring later needs a trampoline
+that maps each recorded `rnx_*` signature onto its
+underlying operation (the `std::*` arms become direct
+`libc` calls such as `isatty`/`read`/`ioctl`); the
+recorded underlying tokens name that mapping per symbol.
+
+## Slice 10al: Stage B inventory and first foreign-declaration pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtForeignDecl` and `RtForeignDecls` in `lib.rnx`
+   (+89 lines, additive at end of file): declaration
+   records for the 15-symbol io/clock/env/print cluster.
+   Each record carries the symbol verbatim, the verbatim
+   Rust signature line with the trailing body brace
+   dropped (`pub unsafe extern "C" fn ...`), and the
+   underlying-operation token (`libc:isatty`,
+   `libc:read`, `libc:ioctl`,
+   `libc:isatty,tcgetattr,tcsetattr,atexit`, `std-io-*`,
+   `std-fs-*`, `std-env-*`, `std-time-*`, `std-thread-*`,
+   `pretty-profile-isatty-env`). Lookup surface:
+   `count`, `indexOfSymbol`, `signatureOf`,
+   `underlyingOf`, `isUnsafe`, `dumpText` (parts-buffer
+   join, trailing newline). One deliberate pin:
+   `rnx_print_i64` records the safe spelling
+   `pub extern "C" fn` while the other 14 record
+   `pub unsafe extern "C" fn`, exactly as Rust spells
+   them. No landed pocket was rewired; the records are
+   data for the future trampoline.
+2. No Rust source was touched and no minimal hook was
+   needed. The parallel `rustdep/` work and the
+   `benches/*.rnx` tweaks in the tree are untouched.
+
+Equivalence evidence:
+
+- The oracle (`target/10al-out/extract.py`, kept out of
+  git; probe and dump scratch removed after the run)
+  anchors on each `pub extern "C" fn` line in
+  `native/io.rs` and `native/pretty.rs`, asserts all
+  cfg twins agree (the two `rnx_clock_*` symbols have
+  wasm32 and native definitions with identical text),
+  strips the trailing body brace, and pairs the
+  signature with the underlying token derived from the
+  `libc::` call sites and `std::*` impls cited in the
+  boundary table. It generated
+  `tests/foreigndecl_fixtures/io_corpus.txt` (15 lines,
+  `<symbol>\t<signature>\t<underlying>`); generation ran
+  twice byte-identical (md5 `7960f3547242aba3a3c6164b87b36452`
+  both runs). All 15 symbols verified present verbatim
+  in `compiler/runtime/host_exports.txt`.
+  `tests/foreigndecl_oracle.rnx` recomputes the dump
+  from `RtForeignDecls` byte for byte and asserts
+  coverage classified from the corpus itself: 15 total,
+  14 unsafe and 1 safe (`rnx_print_i64`), underlying
+  families 4 `libc:` (isatty, read, ioctl, set_raw
+  termios set), 3 `std-io`, 2 `std-fs`, 2 `std-env`,
+  2 `std-time`, 1 `std-thread`, 1 `pretty-*`. The gated
+  direction (`RNX_10AL_DUMP_DIR`) diffed identical
+  before cleanup.
+- Directed tests in `tests/foreign_decls.rnx` (5):
+  count/order/missing-symbol arms, verbatim signature
+  pins (including the safe `rnx_print_i64` spelling),
+  the unsafe split, the underlying mapping for the
+  four `libc:` symbols, and the dump shape (15 records,
+  3 fields each, trailing newline).
+- Regression: bounded `foreign` subset passes 8 tests
+  (5 directed, 2 oracle, 1 bench); bounded `pretty`
+  subset passes 56 (10ac/10ah/10ai corpora unchanged,
+  gated dumps identical); bounded `io` subset passes
+  56; bounded `read` subset passes 79. The full bounded
+  `rnx test` from the package directory produced no
+  summary inside its 120 s bound on two attempts under
+  load averaging 19-73 (both tail outputs held only the
+  usual vendor warnings, no failures recorded); the
+  expected count is 627 (619 prior + 5 directed + 2
+  oracle + 1 bench). Rerun it when the machine is quiet
+  before relying on the full count.
+
+Perf: n/a for declaration data; no hot path was touched
+and no pocket was rewired. `tests/bench_foreign_decls.rnx`
+smokes registry construction (20,000 rounds over
+`all()`/`dumpText()`, about 127 ms single-test time on
+this machine under load) only to catch accidental
+quadratic blowups in the registry itself.
+
+Deviations and findings:
+
+- The natural first corpus (raw Rust lines including
+  the body brace) is unusable as rnx string data at
+  reasonable cost in this dialect (`{` handling needs
+  `\u{7b}` concatenation per sign), so the record drops
+  exactly the trailing ` {`. That normalization is
+  applied identically by the extractor and asserted by
+  the oracle test; every other byte of the signature
+  line is verbatim.
+- `rnx_print_i64` is the only safe (non-`unsafe`)
+  extern in the cluster. A registry built by pattern
+  (`pub unsafe extern`) would silently misrecord it;
+  the anchor extraction catches it by construction.
+- The `rnx_clock_*` cfg twins mean a naive
+  first-match extractor could bind the wasm32 line;
+  the texts are identical today, and the extractor now
+  asserts twin agreement so a future divergence fails
+  loudly instead of silently picking one.
+- Underlying tokens for the `std::*` arms name the Rust
+  impl (`std::fs::OpenOptions`, `std::time::Instant`,
+  `std::env::var`, ...), not a libc symbol, because the
+  Rust text names no libc symbol there. Stage B
+  execution wiring will need the trampoline to lower
+  those arms to direct libc calls (`open`/`read`/
+  `write`, `clock_gettime`, `getenv`); the tokens mark
+  exactly where that lowering is still owed.
+
+Files: `lib.rnx` (+89 lines: `RtForeignDecl`,
+`RtForeignDecls`), `tests/foreign_decls.rnx` (57),
+`tests/foreigndecl_oracle.rnx` (110),
+`tests/bench_foreign_decls.rnx` (23),
+`tests/foreigndecl_fixtures/io_corpus.txt` (15 lines),
+this README section (boundary plus landed).
+Verification: bounded foreign subset (8 passed), pretty
+subset (56 passed), io subset (56 passed), read subset
+(79 passed), oracle generation twice byte-identical,
+gated 10al dump identical, all 15 symbols present in
+host_exports.txt, `rnx fmt --check` clean on touched
+rnx files. Full suite: two 120 s attempts produced no
+summary under load (see above); no Rust tiers were
+needed (no Rust touched).
+
+Deferred, named: the fs cluster (`rnx_fs_*` over
+`std::fs`) and the mmap cluster (`rnx_fs_mmap*` over
+memmap2) as the next B1 declaration pockets, the
+`longjmp`/`_longjmp` and `kill` verbatim-extern clusters
+(B1 ready-made, small), socket/epoll declaration data
+(B1) behind the B2 mio-driver blocker, ranked item 6
+(type-name registry decisions, still no consumer),
+ranked item 7 (box-identity unification in the 10x/10z
+sims), and the substrate/decision items (ii)/(iii) in
+the 10ai boundary. Execution wiring (actually calling
+foreign symbols) stays out until a trampoline shape is
+chosen; declarations-as-data with equivalence tests is
+the landing pattern until then.
+
+Recommended 10am: rerun the full bounded runtime suite
+to close the 627 count once the parallel load clears,
+then the fs/mmap B1 declaration pocket
+(`rnx_fs_mmap*` signatures are single-line Rust externs;
+the underlying `mmap/munmap/msync` tokens come from
+`sys/mman.h` since memmap2 hides them), or the
+`longjmp` pocket if a smaller slice is preferred.
