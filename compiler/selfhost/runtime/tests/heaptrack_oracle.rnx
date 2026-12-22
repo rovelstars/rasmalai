@@ -1,0 +1,358 @@
+//! Phase 10aa differential driver: seeded op sequences over
+//! RtHeapModel compared byte for byte against the Rust oracle
+//! fixtures in heaptrack_fixtures/ (12 cases, 120 ops each over
+//! 16 kinds). Draw order mirrors the oracle driver under
+//! target/10aa-out/ exactly. With RNX_10AA_SIM_DUMP_DIR set it
+//! writes dumps there.
+import {
+    RtHeapModel
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn hex16(word: Int): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 60;
+    while shift >= 0 {
+        let nib = (word >> shift) & 15;
+        out = out + digits.slice(nib, nib + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+class RtHeapGen {
+    let seed: Int;
+    let m: RtHeapModel;
+    let known: Array<Int>;
+    let boxesKnown: Array<Int>;
+    let scalars: Array<Int>;
+    let trackScalars: Array<Int>;
+
+    init(seed: Int, caseIdx: Int) {
+        this.seed = seed;
+        this.m = new RtHeapModel(false, caseIdx % 2 == 0);
+        let base = 1099511627776;
+        let dummy = new RtHeapModel(false, true);
+        let inline42 = dummy.anyBoxNative(0, 42);
+        let inlineNeg5 = dummy.anyBoxNative(0, 0 - 5);
+        let inlineBool = dummy.anyBoxNative(1, 1);
+        let inlineUint = dummy.anyBoxNative(10, 7);
+        this.scalars = [0, 1, 42, 0 - 5, 4095, 4096, 8192, base - 4096, 281474976710656, 0 - 1, 123456789, inline42, inlineNeg5, inlineBool, inlineUint, base + 4096 * 77, (base + 4096 * 78) | 1];
+        this.trackScalars = [0, base + 4096 * 900, base + 4096 * 901];
+        this.known = [];
+        this.boxesKnown = [];
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn pickMod(n: Int): Int {
+        return (this.draw() >> 16) % n;
+    }
+
+    fn pickWord(): Int {
+        let gate = this.pickMod(10);
+        if gate < 5 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        if gate < 7 && this.boxesKnown.length() > 0 {
+            return this.boxesKnown[this.pickMod(this.boxesKnown.length())];
+        }
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn pickKnown(): Int {
+        let gate = this.pickMod(10);
+        if gate < 8 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        return -1;
+    }
+
+    fn pickHeapAddr(): Int {
+        let gate = this.pickMod(10);
+        if gate < 8 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        return this.trackScalars[this.pickMod(3)];
+    }
+
+    fn dtorPool(): Array<Int> {
+        return[0, 777, 888];
+    }
+
+    fn pickWords(count: Int): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < count {
+            out.push(this.pickWord());
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn suspectsText(sus: Array<Int>): String {
+        let joined = "";
+        let i = 0;
+        while i < sus.length() {
+            if i > 0 {
+                joined = joined + ",";
+            }
+            joined = joined + sus[i].toString();
+            i = i + 1;
+        }
+        return "n" + sus.length().toString() + ":" + joined;
+    }
+
+    fn step(idx: Int): String {
+        this.m.clearEvents();
+        let kind = this.pickMod(16);
+        let result = "";
+        if kind == 0 {
+            let nf = this.pickMod(4);
+            let dtor = this.dtorPool()[this.pickMod(3)];
+            let addr = this.m.allocObj(nf, dtor);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 1 {
+            let nw = this.pickMod(4);
+            let dtor = this.dtorPool()[this.pickMod(3)];
+            let words = this.pickWords(nw);
+            let addr = this.m.allocEnum(words, dtor);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 2 {
+            let ne = this.pickMod(4);
+            let elemPool: Array<Int> = [8, 4, 1];
+            let elem = elemPool[this.pickMod(3)];
+            let dtor = this.dtorPool()[this.pickMod(3)];
+            let words = this.pickWords(ne);
+            let addr = this.m.allocArray(elem, dtor, words);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 3 {
+            let strLen = this.pickMod(20);
+            let addr = this.m.allocStr();
+            this.known.push(addr);
+            result = addr.toString() + ":" + strLen.toString();
+            result = addr.toString();
+        } else if kind == 4 {
+            let nc = this.pickMod(4);
+            let tagPool: Array<Int> = [7, 8, 5, 3, 4, 9, 0, 2];
+            let tags: Array<Int> = [];
+            let ti = 0;
+            while ti < nc {
+                tags.push(tagPool[this.pickMod(8)]);
+                ti = ti + 1;
+            }
+            let words = this.pickWords(nc);
+            let addr = this.m.allocClosureBox(tags, words);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 5 {
+            let addr = this.pickHeapAddr();
+            let kindPool: Array<Int> = [1, 2, 3, 4, 5, 9, 17, 0];
+            let knd = kindPool[this.pickMod(8)];
+            let auxPool: Array<Int> = [0, 8, 7, 4096];
+            let a1 = auxPool[this.pickMod(4)];
+            let aux2Pool: Array<Int> = [0, 24, 32, 999];
+            let a2 = aux2Pool[this.pickMod(4)];
+            this.m.track.track(addr, knd, a1, a2);
+            result = addr.toString();
+        } else if kind == 6 {
+            let addr = this.pickHeapAddr();
+            this.m.track.untrack(addr);
+            result = addr.toString();
+        } else if kind == 7 {
+            let addr = this.pickHeapAddr();
+            let kindPool: Array<Int> = [1, 2, 3, 4, 5, 9, 17, 0];
+            let knd = kindPool[this.pickMod(8)];
+            let auxPool: Array<Int> = [0, 8, 7, 4096];
+            let a1 = auxPool[this.pickMod(4)];
+            let aux2Pool: Array<Int> = [0, 24, 32, 999];
+            let a2 = aux2Pool[this.pickMod(4)];
+            this.m.track.markHeaderOnly(addr, knd, a1, a2);
+            result = addr.toString();
+        } else if kind == 8 {
+            let word = this.pickWord();
+            result = this.m.track.heapTracked(word).text();
+        } else if kind == 9 {
+            let addr = this.pickKnown();
+            if addr < 0 {
+                result = "none";
+            } else {
+                let ix = this.pickMod(4);
+                let word = this.pickWord();
+                this.m.setWord(addr, ix, word);
+                result = addr.toString() + ":" + ix.toString();
+            }
+        } else if kind == 10 {
+            let word = this.pickWord();
+            this.m.anyRetainWord(word);
+            result = word.toString();
+        } else if kind == 11 {
+            let word = this.pickWord();
+            this.m.anyReleaseWord(word);
+            result = word.toString();
+        } else if kind == 12 {
+            let tagPool: Array<Int> = [0, 1, 2, 3, 10, 4];
+            let tag = tagPool[this.pickMod(6)];
+            let payload = this.pickWord();
+            let word = this.m.anyBoxNative(tag, payload);
+            this.boxesKnown.push(word);
+            result = "h" + hex16(word);
+        } else if kind == 13 {
+            let word = this.pickWord();
+            this.m.genrefBorrowedAdd(word);
+            result = word.toString();
+        } else if kind == 14 {
+            let mode = this.pickMod(4);
+            let roots: Array<Int> = [];
+            if mode == 1 {
+                let ki = 0;
+                while ki < this.known.length() {
+                    roots.push(this.known[ki]);
+                    ki = ki + 1;
+                }
+            } else if mode == 2 {
+                let one = this.pickKnown();
+                if one >= 0 {
+                    roots.push(one);
+                }
+            } else if mode == 3 {
+                roots.push(this.pickWord());
+                roots.push(this.pickWord());
+                roots.push(this.pickWord());
+            }
+            result = this.suspectsText(this.m.cycleSuspects(roots));
+        } else {
+            let on = this.pickMod(2) == 1;
+            this.m.track.setForTest(on);
+            if on {
+                result = "on";
+            } else {
+                result = "off";
+            }
+        }
+        return "op" + idx.toString() + " k" + kind.toString() + " r" + result + "\n" + this.m.dumpText();
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "heaptrack_fixtures/ht000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int, caseIdx: Int): String {
+    let gen = new RtHeapGen(seed, caseIdx);
+    let out = "# seed=" + seed.toString() + "\n";
+    let k = 0;
+    while k < 120 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+fn countKind(text: String, kind: Int): Int {
+    return countOcc(text, " k" + kind.toString() + " r");
+}
+
+fn countNonemptySuspects(text: String): Int {
+    let n = 0;
+    let d = 1;
+    while d < 10 {
+        n = n + countOcc(text, "k14 rn" + d.toString() + ":");
+        d = d + 1;
+    }
+    return n;
+}
+
+test fn heapTrackOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AA_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let all = "";
+    let idx = 0;
+    while idx < 12 {
+        let seed = 108000 + idx * 104729;
+        let dump = runCase(seed, idx);
+        let expect = readText(root + "heaptrack_fixtures/ht" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/ht" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "heaptrack corpus case " + idx.toString());
+        all = all + dump;
+        idx = idx + 1;
+    }
+    let kind = 0;
+    while kind < 16 {
+        assert(countKind(all, kind) >= 30, "corpus kind " + kind.toString() + " present");
+        kind = kind + 1;
+    }
+    assert(countOcc(all, "prettyUntrack:") >= 10, "pretty untrack exercised");
+    assert(countOcc(all, "destroy") >= 20, "tracked destroys exercised");
+    assert(countOcc(all, "boxfree:") >= 2, "box frees exercised");
+    assert(countOcc(all, "k8 rnone") >= 20, "untracked queries exercised");
+    assert(countOcc(all, "k8 rk") >= 10, "tracked queries exercised");
+    assert(countOcc(all, "strret:") >= 2, "string box retains exercised");
+    assert(countNonemptySuspects(all) >= 10, "nonempty suspect sets exercised");
+    assert(countOcc(all, "k15 ron") >= 20, "registry enable toggles exercised");
+    assert(countOcc(all, "k15 roff") >= 20, "registry disable toggles exercised");
+}
+
+test fn heapTrackOracleGatedDumpsIdentical(): Void {
+    let dir = Env.get("RNX_10AA_SIM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

@@ -1,0 +1,45 @@
+//! Phase 10aa perf smoke: register/query/release and
+//! cycle-suspect throughput against the Rust oracle bench mode
+//! under target/10aa-out/. 5 rounds, 1000 obj+array pairs per
+//! round on one continuing model, suspects per round.
+import {
+    RtHeapModel
+} from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchHeapTrackThroughput(): Void {
+    let start = Clock.mono();
+    let m = new RtHeapModel(false, true);
+    let checksum = 0;
+    let round = 0;
+    while round < 5 {
+        let kept: Array<Int> = [];
+        let i = 0;
+        while i < 1000 {
+            let a = m.allocObj(2, 7);
+            let elems: Array<Int> = [a, 0];
+            let b = m.allocArray(8, 0, elems);
+            m.setWord(a, 0, b);
+            m.setWord(b, 0, a);
+            m.anyRetainWord(b);
+            m.anyReleaseWord(a);
+            kept.push(a);
+            kept.push(b);
+            checksum = checksum + a;
+            checksum = checksum + b;
+            i = i + 1;
+        }
+        let sus = m.cycleSuspects([]);
+        checksum = checksum + sus.length();
+        let k = 0;
+        while k < kept.length() {
+            m.anyReleaseWord(kept[k]);
+            k = k + 1;
+        }
+        m.clearEvents();
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_heaptrack ms=" + elapsed.toString() + " checksum=" + checksum.toString());
+    assert(checksum == 10995321057280000, "bench checksum stable");
+}

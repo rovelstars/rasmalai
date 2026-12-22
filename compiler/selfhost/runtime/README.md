@@ -6015,3 +6015,360 @@ since the heap-cycle marking completion and this slice's
 registration item both wait on it; or the `native/sync` dep
 stack completion if the shared-pool modeled counter needs
 its mutex before concurrent callers lean on the sims.
+
+## Slice 10aa boundary (recorded before coding)
+
+Survey of `HEAP_TRACK` and `BoxSet` in hosted
+`compiler/runtime/src/native/collections.rs` (plus `mark_tracked`
+in `native/common.rs`) at HEAD 4aad206c. Two registries, different
+jobs. `Any` scalar boxes live in `ANY_BOXES`: 64 `RwLock<BoxSet>`
+shards chosen by `box_hash(addr) & 63`. A `BoxSet` is open
+addressing over a power-of-two table starting at 16 slots, empty
+0, tombstone `usize::MAX`; linear probing; `insert` grows
+(doubling, reinsertion in old slot order) before `insert_raw`
+whenever `(len + tomb) * 4 >= cap * 3`, which keeps at least one
+empty slot alive because tombstones count toward the load;
+`insert_raw` takes the first tombstone or empty slot and stops
+on a duplicate; `contains`/`remove` stop only on empty or a
+match (0 and the tombstone value are never members). Membership
+in this set is the whole soundness argument for the `Any` path:
+`any_box_addr` only dereferences addresses the set contains, so
+arbitrary scalars are never dereferenced (the comment at the
+mask constants says exactly this).
+
+Heap-tracked native objects live in `HEAP_TRACK`: 64
+`RwLock<HashMap<usize, TrackInfo, SplitMixBuild>>` shards, same
+`box_hash` shard choice (the splitmix64 finalizer over
+`addr >> 4` with the fixed golden seed, so shard choice is
+deterministic; hash iteration order surfaces nowhere because
+the cycle pass sorts its nodes by address). `TrackInfo` is
+`(kind, aux1, aux2)` with kinds array 1, str 2, obj 3, enum 4,
+closure box 5. Registration (`rnx_heap_track`) is two writes:
+`mark_tracked` unconditionally stamps the allocation header
+word at `ptr - 8` (tracked bit 63, kind in bits 56..59 masked
+to four bits, size in the low 48 bits, align exponent at
+48..55) and the aux words at `ptr - 24` and `ptr - 16`; then,
+only when the registry is enabled, it inserts into the shard
+map. `heap_tracked(any)` is therefore header first: after the
+inline, below-`MIN_HEAP_ADDR` (0x1000), low-three-bits, and
+(top-bits and, on 64-bit hosted targets, below-2^40) guards, it
+reads the header word at `any - 8` - for any aligned scalar in
+the accepted range, real Rust dereferences whatever is there -
+and returns the header info when the tracked bit is set, the
+kind is 1..=5, the align exponent is 3..=10, and the size is at
+least 16; otherwise it falls through to the registry map, which
+stores the full unmasked kind. Registry enablement: a test
+override atomic wins once set; otherwise a lazily computed
+default that is on off-64-bit unconditionally and on 64-bit
+only when `RNX_HEAP_TRACK` is `1` or case-insensitive `true`.
+On the 64-bit host the registry is off by default and the
+header word carries the decision; the map exists for the
+targets where headers cannot be trusted. `heap_untrack`
+removes the registry row only when enabled (a stale row
+survives a later disable), asks whether the header or the
+removed row was an array (the pretty-printing untrack side
+effect), and clears the tracked bit and kind bits (aux words
+stay). `rnx_free` untracks only header-tracked blocks. The
+freestanding copy is a different shape: one `SpinMutex<BTreeMap>`
+keyed by address, no header path and no enable gate in
+`heap_tracked`, registration always inserts, iteration is
+address order.
+
+Registration sites. In the Rust runtime itself:
+`tape_to_any` and `tape_upgrade` register json arrays
+(`HEAP_ARRAY`, aux1 8, aux2 the element or proxy dtor) and the
+json proxy array. In compiled products, both backends call
+`rnx_heap_track` at allocation: cranelift `lower_obj_new`
+(`HEAP_OBJ`, class dtor, instance size), enum creation
+(`HEAP_ENUM`, enum dtor, enum size), closure creation
+(`HEAP_BOX`, 0, 0), array creation and array literals
+(`HEAP_ARRAY`, element size, element dtor), with the same
+sites in LLVM; `ObjNewArena` does not heap-track (it uses
+`rnx_arena_alloc` plus the generation-scoped `rnx_arena_track`
+in `common.rs`, a separate registry). String creation never
+registers in these paths; `HEAP_STR` appears in tests and in
+the freestanding mirror. The interpreter tables from 10d
+(`value.rs` `Arena`/`ArrayTable` behind `Shared<T>`) never call
+`rnx_heap_track`: there is no registration to wire into
+`RtArena` or `RtArrayTable`, and inventing one there would
+change behavior. The 10l `RtNativeArray` creation path
+(`rnx_array_new`) likewise does not register; registration
+over native arrays happens at the codegen and json sites
+above. Consumers that consult the registry: `rnx_any_retain` /
+`rnx_any_release` (the tracked arms, both membership gated:
+release requires a tracked/relevant hit before it decrements,
+untracks, and destroys by kind), `gval_*`/`gkey_*`
+retain/release (box-or-tracked gated), `rnx_json_unwrap` (the
+proxy-array test), and the 10q release-box path (box membership
+in `ANY_BOXES` gates the decrement and removal).
+
+Trial walks. `heap_cycle_suspects_dry_run_with_roots` iterates
+only the registry shards (every shard locked in index order,
+nodes collected then sorted by address, immortal-refcount and
+below-minimum nodes filtered), builds edges per kind (array
+elements only when aux1 is 8, object words from offset 16 to
+aux2, enum payload words from offset 24, closure captures as
+tag/word pairs skipping the GenRef tag and admitting only the
+obj/array/closure/str/ptr tags), decrements a trial count per
+edge with saturation, marks live nodes reachable from the
+supplied roots, and reports nodes whose trial count reached
+zero while the real count is positive and that are not live.
+`trial_edge_target` resolves a word in order: zero and inline
+words are not edges; a word that is itself a registered node
+is; a word whose GenRef borrow resolves (`genref_get_borrowed`
+non-null) is not (the weak edge does not save a suspect); a
+boxed word whose box payload is a registered node is. The
+10t/10u models already carry this shape over the ad-hoc heap
+lists in `RtNativeJsonContext` (registration as list append,
+no shards, no header cells, no aux validation, kinds recorded
+but edges scanned uniformly); those corpora stay untouched
+and the models are not reworked here.
+
+Modeling boundary for this slice, stated plainly. Real Rust
+tracks real addresses: the header word lives at `ptr - 8` in
+real allocation memory, and `heap_tracked` dereferences it for
+any in-range aligned scalar. The port cannot and does not
+reproduce that dereference. Instead, modeled allocations get
+explicit header cells (size, align exponent, kind bits,
+tracked flag, aux pair) keyed by synthetic address, assigned
+deterministically in allocation order from 2^40 upward in
+4096 steps (which also passes the hosted below-2^40 guard the
+way real heap addresses do). A header hit is possible only at
+an address with a modeled header cell; an in-range scalar with
+no cell is a registry candidate only, where real Rust would
+read unrelated memory. Equivalence is therefore at the
+decision and dump level (10d/10p precedent): identical seeded
+op sequences over identical synthetic addresses must give
+identical membership answers, registry contents, box-table
+layouts, and suspect sets. The header-versus-registry
+precedence, the four-bit header kind mask against the full
+registry kind, the enable gate and its override, the stale-row
+survival across a disable, and the `BoxSet` probing/growth
+mechanics all port as decision logic. Deferred, named: the
+real pointer registry and header memory (Rust substrate), the
+GenRef slot table proper (only the borrowed-or-not decision
+the trial walk consumes is modeled, as an explicit borrowed
+word set), `heap_destroy` freeing and dtor execution (modeled
+as destroy log events), `pretty_untrack` (sink event),
+concurrent shard locking (shard choice is modeled; contention
+is not observable in dumps), the freestanding cycle pass
+beyond parity of its registry shape, and machine/exec
+integration.
+
+Plan, top-down: (1) `RtBoxSet` transcribed branch for branch
+and `RtAnyBoxRegistry` over 64 shards; `RtHeapTrack` with
+header cells, sharded registry, enable/override state, and
+`track`/`untrack`/`heapTracked`/`markTracked`/`clearTracked`
+decisions for both hosted and freestanding shapes. (2)
+`RtHeapModel`, the modeled allocation pocket: creation helpers
+mirroring the codegen/json registration sites (obj, enum,
+array, str, closure box, any-box), refcount retain/release
+decisions, `anyRetainWord`/`anyReleaseWord` membership-gated
+arms over both registries, a sync helper that registers a
+snapshot of a 10l `RtNativeArray` the way the json array sites
+register theirs, and the cycle-suspect pass over the
+registered set with the trial-edge rules above. `RtArena` and
+`RtArrayTable` are intentionally not extended (no Rust
+registration exists there; see the survey). (3) Equivalence:
+a Rust oracle under `target/10aa-out/` extracting `BoxSet`,
+the shard maps, and the suspect pass verbatim with the header
+and modeled-memory dereferences replaced by the explicit cell
+table (each transform named in the oracle), seeded
+register/unregister/query/suspect corpora interleaved with
+creation, retain/release, and box operations, byte-identical
+dumps with coverage counts asserted, the deterministic Rust
+tests (`insert_remove_cycles_keep_an_empty_slot`,
+`heap_track_parallel_balance` reduced to its sequential
+decision sequence, the cycle-suspect scenarios) ported 1:1
+where deterministic, and a throughput comparison.
+
+## Slice 10aa: HEAP_TRACK registration and BoxSet substrate (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtBoxSet` in `lib.rnx` transcribed branch for branch (16
+   slots, empty 0, tombstone `usize::MAX` as the signed word
+   -1, probing bounded at one full table cycle where Rust
+   loops only on a full table the growth rule already
+   prevents), `splitmix64`-identical `rtHeapBoxHash` (logical
+   shifts, wrapping multiplies), and `RtAnyBoxRegistry` over
+   the 64 hash shards. `RtHeapTrack` carries explicit header
+   cells (size, align exponent, four-bit kind bits, tracked
+   flag, aux pair), the 64-shard registry, enable/override
+   state with the exact env default (`registryDefault`:
+   non-64-bit on, else `RNX_HEAP_TRACK` is `1` or
+   case-insensitive `true`), and `track`/`untrack`/
+   `heapTracked`/`markTracked`/`clearTracked` decisions for
+   both shapes: hosted header-first with registry fallback
+   (kind 1..=5, align exponent 3..=10, size at least 16, the
+   below-minimum, masked, 2^48, and below-2^40 guards), the
+   registry storing the full unmasked kind, stale rows
+   surviving a disable because `untrack` removes only when
+   enabled, and the freestanding shape (always-registering
+   map, no header path, no range guards). The array untrack
+   side effect is the `prettyUntrack:` sink event.
+2. `RtHeapModel`, the modeled allocation pocket, wires
+   registration at the sites Rust wires it: object, enum,
+   array, string, and closure-box creation helpers mirroring
+   the codegen and json registration calls (kinds, aux pairs,
+   and size formulas from those sites), modeled refcounts
+   with the `release_count` ladder (immortal stays, zero is
+   the modeled panic text, never a negative wrap),
+   membership-gated `anyRetainWord`/`anyReleaseWord`/
+   `anyBoxNative`/`releaseBoxWord` arms over both registries
+   (the 10q release-box semantics: box membership gates the
+   decrement, removal, and str-payload release), and
+   `syncNativeArray`, which registers a snapshot of a 10l
+   `RtNativeArray` element words the way the json array sites
+   register theirs. `RtArena` and `RtArrayTable` are not
+   extended, per the survey: Rust registers nothing there,
+   and the directed `arenaStaysUnregistered` test pins that
+   the 10d forms behave exactly as before. Destroys are log
+   events (`destroyArr:` and friends) naming the kind and aux
+   pair `heap_destroy` would dispatch on; dtor execution and
+   freeing stay substrate.
+3. Heap-cycle completion over the registered set:
+   `RtHeapModel.cycleSuspects` transcribes
+   `heap_cycle_suspects_dry_run_with_roots` over registry
+   nodes only (sorted by address, immortal filtered, trial
+   decrements saturating at zero, per-kind edge sources:
+   array elements only at aux1 8, object words bounded by
+   aux2 from offset 16, enum payloads from offset 24,
+   closure captures as tag/word pairs skipping the GenRef
+   tag and admitting obj/array/closure/str/ptr tags), with
+   `RtHeapRoots.heapCycleSuspectsTracked` and
+   `trialEdgeTargetTracked` as the entry points.
+   `trialEdgeTarget` keeps the Rust order (node, then the
+   GenRef-borrowed exclusion, then the box-payload arm); the
+   borrowed decision is an explicit modeled word set and the
+   GenRef slot table proper remains deferred named. The 10t/
+   10u `RtNativeJsonContext` heap lists and their corpora are
+   untouched.
+
+Modeled versus proven, explicitly: equivalence is over
+identical seeded op sequences driving identical synthetic
+addresses (base 2^40, 4096 steps, allocation order) on both
+sides. A header hit exists only at a modeled header cell; an
+in-range scalar with no cell reads as untracked-registry
+only, where real Rust dereferences `any - 8`. Real pointer
+registration, header memory, shard contention, dtor calls,
+and the pretty-printing untrack body stay Rust. One oracle
+bug found and fixed during bring-up is worth recording:
+trial counts in Rust are `u32`, so saturation is at zero; an
+`i64` transcription decremented below zero and hid suspects
+with multiple incoming edges. The port's `if trial > 0`
+decrement is the u32 semantics.
+
+Equivalence evidence:
+
+- The oracle (`target/10aa-out/`, sources kept, binary and
+  generated dumps removed) extracts `BoxSet`, `box_hash`,
+  the splitmix hasher and shard maps, the inline encoders,
+  and the suspect pass verbatim from `collections.rs`, with
+  the named modeled-memory transforms at the header load,
+  `mark_tracked`/`clear_tracked`, refcount reads, cell word
+  reads, box payloads, and the GenRef borrowed check.
+  Generation ran twice byte-identical.
+- Corpus: `tests/heaptrack_fixtures/` (12 cases, seeds
+  `108000 + i * 104729`, 120 seeded ops each over 16 kinds:
+  five creation kinds mirroring the registration sites,
+  raw track, untrack, header-only mark, query, set-word,
+  any-retain, any-release, any-box, GenRef-borrowed add,
+  cycle suspects, registry toggle; every other case enables
+  the registry by default). Every op line pins the result
+  and the full dump (registry rows with shard indices,
+  header cells, box tables with slot layout, modeled cells
+  with counts and words, any-box cells, borrowed set, panic
+  text, both event streams). Coverage counted from the
+  fixtures and asserted in the oracle test: every kind
+  fires 71-112 times; 33 tracked queries hit and 41 miss;
+  27 pretty-untracks, 33 tracked destroys (10 array, 10 str,
+  4 obj, 4 enum, 5 box), 47 retains, 3 box frees, 7 string
+  box retains, 31 nonempty suspect ops with 86 suspect
+  incidences, and
+  58 enable / 50 disable toggles. `tests/heaptrack_oracle.rnx`
+  recomputes all 12 cases; the gated direction
+  (`RNX_10AA_SIM_DUMP_DIR`) diffed identical against the
+  committed fixtures and a fresh oracle generation.
+- Directed tests in `tests/heaptrack.rnx` (18 tests): the
+  Rust `insert_remove_cycles_keep_an_empty_slot` 1:1, the
+  `heap_track_parallel_balance` body reduced to its
+  sequential register/query/untrack decision sequence (the
+  parallel churn itself is substrate), header-versus-
+  registry precedence including the four-bit kind mask
+  (kind 17 reads back as header kind 1, and only an invalid
+  header falls through to the unmasked registry kind),
+  guard rejections, enable/override/stale-row semantics,
+  the freestanding shape, and the cycle-suspect scenarios
+  (`two_object_cycle`, `acyclic_chain`, `self_cycle`,
+  GenRef weak edge, boxed string payload, array and closure
+  edges, enum payload edge, rooted exclusion, 64-ring)
+  rebuilt over modeled cells with the Rust retain/release
+  counts. The Rust 512-object ring runs at 64 modeled
+  objects; the shape is identical.
+- Regression: bounded `rnx test` in the package passes 443
+  tests (422 prior + 18 directed + oracle corpus and gated
+  + bench). Gated 10t (`RNX_10T_SIM_DUMP_DIR`) and 10u
+  (`RNX_10U_SIM_DUMP_DIR`) dumps diffed identical against
+  their committed fixtures; the always-on 10b/10d oracle
+  suites pass unchanged in the full run.
+
+Perf: same op sequence on both sides with equal checksums
+(5 rounds on one continuing model: 1000 obj+array pairs per
+round with link, retain, release, per-round cycle suspects,
+then releasing every kept word; checksum
+`10995321057280000` both sides). Rust oracle bench mode:
+156-171 ms. rnx bench (`tests/bench_heaptrack.rnx`, JIT):
+about 5.4 s single-test time, roughly 33x the oracle. The
+gap is the model's linear cell/registry scans and per-op
+dump-free event strings against in-place Rust tables; the
+registration decisions and trial walk are identical work,
+and suspect order follows the Rust sorted-node order.
+
+Deviations and findings:
+
+- Kinds above 15 mask to four bits in the header word, so a
+  `track` with kind 17 is indistinguishable from kind 1 on
+  the header path; the full kind only surfaces when the
+  header fails validation. Transcribed, not special-cased.
+- `heap_tracked` on hosted 64-bit reads the header word at
+  `any - 8` for every aligned in-range scalar before ever
+  consulting the registry; the modeled form only answers
+  from modeled header cells. Any Rust caller relying on
+  header words written by non-registration paths is outside
+  the modeled boundary and stated as such above.
+- `RtArena`/`RtArrayTable` registration does not exist in
+  Rust and was not invented here, reversing the brief's
+  example list on survey evidence (see the boundary).
+- No Rust sources were touched and no minimal hook was
+  needed.
+
+Files: `lib.rnx` (+1,285 lines: `RtTrackInfo`, `RtBoxSet`,
+`RtAnyBoxRegistry`, `RtHeapTrack`, `RtHeapModel`, two
+`RtHeapRoots` delegators), `tests/heaptrack.rnx` (390),
+`tests/heaptrack_oracle.rnx` (358), `tests/bench_heaptrack.rnx`
+(45), `tests/heaptrack_fixtures/` (12 files), this README
+section (boundary plus landed).
+Verification: bounded `rnx test` in the package (443
+passed), gated 10aa/10t/10u dumps identical, `rnx fmt
+--check` clean on touched files. No Rust tiers were needed
+(no Rust touched).
+
+Deferred, named: the real pointer registry and header
+memory, `heap_destroy` execution (modeled as log events),
+the GenRef slot table proper beyond the borrowed decision,
+shard locking and parallel balance under real threads,
+`pretty_untrack` body, immortal-refcount nodes in the
+corpus (the filter is transcribed and exercised by the
+existing 10u model shape, reachable here only through
+retains past 2^32), and machine/exec integration of the
+tracked release cascade.
+
+Recommended 10ab: the `Any` box/unbox decode surface over
+`RtAnyBoxRegistry` (`rnx_any_box`/`unbox`/`unbox_heap`/
+`tag` decision tables and the gval/gkey retain-release
+gates over both registries), since the box membership this
+slice lands is the gate those entries consult; or the
+`native/collections` closure capture descriptor pocket
+(`CLOSURE_DESCS`) if the capture-release cascade is the
+nearer consumer.

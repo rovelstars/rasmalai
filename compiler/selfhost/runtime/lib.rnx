@@ -15764,6 +15764,14 @@ export class RtHeapRoots {
         return -1;
     }
 
+    static fn heapCycleSuspectsTracked(model: RtHeapModel, roots: Array<Int>): Array<Int> {
+        return model.cycleSuspects(roots);
+    }
+
+    static fn trialEdgeTargetTracked(model: RtHeapModel, nodeAddrs: Array<Int>, word: Int): Int {
+        return model.trialEdgeTarget(word, nodeAddrs);
+    }
+
     static fn heapCycleSuspects(ctx: RtNativeJsonContext, roots: Array<Int>): Array<Int> {
         let nodeAddr: Array<Int> = [];
         let nodeKind: Array<Int> = [];
@@ -21486,6 +21494,1283 @@ export class RtThreadJobSim {
             ri = ri + 1;
         }
         s = s + "]";
+        return s;
+    }
+}
+
+const RT_HEAP_ARRAY: Int = 1;
+const RT_HEAP_STR: Int = 2;
+const RT_HEAP_OBJ: Int = 3;
+const RT_HEAP_ENUM: Int = 4;
+const RT_HEAP_BOX: Int = 5;
+const RT_HEAP_MIN_ADDR: Int = 4096;
+const RT_HEAP_TRACK_SHARDS: Int = 64;
+const RT_HEAP_ADDR_BASE: Int = 1099511627776;
+const RT_HEAP_ADDR_STEP: Int = 4096;
+const RT_BOX_EMPTY: Int = 0;
+const RT_BOX_TOMBSTONE: Int = -1;
+const RT_HEAP_TWO48: Int = 281474976710656;
+
+fn rtHeapShrU(x: Int, n: Int): Int {
+    if n == 0 {
+        return x;
+    }
+    let shifted = x >> n;
+    let mask = 0;
+    let bits = 64 - n;
+    let i = 0;
+    while i < bits {
+        mask = (mask << 1) | 1;
+        i = i + 1;
+    }
+    return shifted & mask;
+}
+
+fn rtHeapBoxHash(addr: Int): Int {
+    let x0 = rtHeapShrU(addr, 4) + 0 - 7046029254386353131;
+    let x1 = x0 ^ rtHeapShrU(x0, 30);
+    let x2 = x1 * (0 - 4658895280553007687);
+    let x3 = x2 ^ rtHeapShrU(x2, 27);
+    let x4 = x3 * (0 - 7723592293110705685);
+    return x4 ^ rtHeapShrU(x4, 31);
+}
+
+fn rtHeapEqIgnoreTrue(text: String): Bool {
+    if text.length() != 4 {
+        return false;
+    }
+    let a = text.charCodeAt(0);
+    let b = text.charCodeAt(1);
+    let c = text.charCodeAt(2);
+    let d = text.charCodeAt(3);
+    let okA = a == 116 || a == 84;
+    let okB = b == 114 || b == 82;
+    let okC = c == 117 || c == 85;
+    let okD = d == 101 || d == 69;
+    return okA && okB && okC && okD;
+}
+
+fn rtHeapWordLt(word: Int, limit: Int): Bool {
+    return word >= 0 && word < limit;
+}
+
+export class RtTrackInfo {
+    let has: Bool;
+    let kind: Int;
+    let aux1: Int;
+    let aux2: Int;
+
+    init(has: Bool, kind: Int, aux1: Int, aux2: Int) {
+        this.has = has;
+        this.kind = kind;
+        this.aux1 = aux1;
+        this.aux2 = aux2;
+    }
+
+    static fn noneOf(): RtTrackInfo {
+        return new RtTrackInfo(false, 0, 0, 0);
+    }
+
+    static fn ofInfo(kind: Int, aux1: Int, aux2: Int): RtTrackInfo {
+        return new RtTrackInfo(true, kind, aux1, aux2);
+    }
+
+    fn text(): String {
+        if !this.has {
+            return "none";
+        }
+        return "k" + this.kind.toString() + ",a1=" + this.aux1.toString() + ",a2=" + this.aux2.toString();
+    }
+}
+
+export class RtBoxSet {
+    let table: Array<Int>;
+    let len: Int;
+    let tomb: Int;
+
+    init() {
+        this.table = [];
+        let i = 0;
+        while i < 16 {
+            this.table.push(0);
+            i = i + 1;
+        }
+        this.len = 0;
+        this.tomb = 0;
+    }
+
+    fn slotOf(addr: Int): Int {
+        return rtHeapBoxHash(addr) & (this.table.length() - 1);
+    }
+
+    fn contains(addr: Int): Bool {
+        if addr == RT_BOX_EMPTY || addr == RT_BOX_TOMBSTONE {
+            return false;
+        }
+        let i = this.slotOf(addr);
+        let steps = 0;
+        while steps < this.table.length() {
+            let v = this.table[i];
+            if v == RT_BOX_EMPTY {
+                return false;
+            }
+            if v == addr {
+                return true;
+            }
+            i = (i + 1) & (this.table.length() - 1);
+            steps = steps + 1;
+        }
+        return false;
+    }
+
+    fn grow(): Void {
+        let newLen = this.table.length() * 2;
+        let old = this.table;
+        let fresh: Array<Int> = [];
+        let k = 0;
+        while k < newLen {
+            fresh.push(0);
+            k = k + 1;
+        }
+        this.table = fresh;
+        this.len = 0;
+        this.tomb = 0;
+        let i = 0;
+        while i < old.length() {
+            let v = old[i];
+            if v != RT_BOX_EMPTY && v != RT_BOX_TOMBSTONE {
+                this.insertRaw(v);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn insertRaw(addr: Int): Void {
+        let i0 = this.slotOf(addr);
+        let i = i0;
+        let steps = 0;
+        while steps < this.table.length() {
+            let v = this.table[i];
+            if v == RT_BOX_TOMBSTONE {
+                this.table[i] = addr;
+                this.len = this.len + 1;
+                this.tomb = this.tomb - 1;
+                return;
+            }
+            if v == RT_BOX_EMPTY {
+                this.table[i] = addr;
+                this.len = this.len + 1;
+                return;
+            }
+            if v == addr {
+                return;
+            }
+            i = (i + 1) & (this.table.length() - 1);
+            steps = steps + 1;
+        }
+    }
+
+    fn insert(addr: Int): Void {
+        if addr == RT_BOX_EMPTY || addr == RT_BOX_TOMBSTONE {
+            return;
+        }
+        if (this.len + this.tomb) * 4 >= this.table.length() * 3 {
+            this.grow();
+        }
+        this.insertRaw(addr);
+    }
+
+    fn remove(addr: Int): Void {
+        if addr == RT_BOX_EMPTY || addr == RT_BOX_TOMBSTONE {
+            return;
+        }
+        let i = this.slotOf(addr);
+        let steps = 0;
+        while steps < this.table.length() {
+            let v = this.table[i];
+            if v == RT_BOX_EMPTY {
+                return;
+            }
+            if v == addr {
+                this.table[i] = RT_BOX_TOMBSTONE;
+                this.len = this.len - 1;
+                this.tomb = this.tomb + 1;
+                return;
+            }
+            i = (i + 1) & (this.table.length() - 1);
+            steps = steps + 1;
+        }
+    }
+
+    fn emptyPresent(): Bool {
+        let i = 0;
+        while i < this.table.length() {
+            if this.table[i] == RT_BOX_EMPTY {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn dumpText(): String {
+        let s = "cap=" + this.table.length().toString() + ",len=" + this.len.toString() + ",tomb=" + this.tomb.toString() + ",[";
+        let i = 0;
+        while i < this.table.length() {
+            if i > 0 {
+                s = s + ",";
+            }
+            s = s + this.table[i].toString();
+            i = i + 1;
+        }
+        return s + "]";
+    }
+}
+
+export class RtAnyBoxRegistry {
+    let shards: Array<RtBoxSet>;
+
+    init() {
+        this.shards = [];
+        let i = 0;
+        while i < RT_HEAP_TRACK_SHARDS {
+            this.shards.push(new RtBoxSet());
+            i = i + 1;
+        }
+    }
+
+    fn shardIndexOf(addr: Int): Int {
+        return rtHeapBoxHash(addr) & 63;
+    }
+
+    fn contains(addr: Int): Bool {
+        return this.shards[this.shardIndexOf(addr)].contains(addr);
+    }
+
+    fn insert(addr: Int): Void {
+        this.shards[this.shardIndexOf(addr)].insert(addr);
+    }
+
+    fn remove(addr: Int): Void {
+        this.shards[this.shardIndexOf(addr)].remove(addr);
+    }
+
+    fn totalLen(): Int {
+        let n = 0;
+        let i = 0;
+        while i < this.shards.length() {
+            n = n + this.shards[i].len;
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn dumpText(): String {
+        let s = "BOXREG[";
+        let first = true;
+        let i = 0;
+        while i < this.shards.length() {
+            if this.shards[i].len > 0 || this.shards[i].table.length() > 16 {
+                if !first {
+                    s = s + ";";
+                }
+                first = false;
+                s = s + i.toString() + ":" + this.shards[i].dumpText();
+            }
+            i = i + 1;
+        }
+        return s + "]";
+    }
+}
+
+export class RtHeapTrack {
+    let freestanding: Bool;
+    let regDefault: Bool;
+    let regOverrideSet: Bool;
+    let regOverride: Bool;
+    let hdrAddr: Array<Int>;
+    let hdrSize: Array<Int>;
+    let hdrAlignExp: Array<Int>;
+    let hdrKindBits: Array<Int>;
+    let hdrTracked: Array<Bool>;
+    let hdrAux1: Array<Int>;
+    let hdrAux2: Array<Int>;
+    let shardAddr: Array<Array<Int>>;
+    let shardKind: Array<Array<Int>>;
+    let shardAux1: Array<Array<Int>>;
+    let shardAux2: Array<Array<Int>>;
+    let events: Array<String>;
+
+    init(freestanding: Bool, defaultEnabled: Bool) {
+        this.freestanding = freestanding;
+        this.regDefault = defaultEnabled;
+        this.regOverrideSet = false;
+        this.regOverride = false;
+        this.hdrAddr = [];
+        this.hdrSize = [];
+        this.hdrAlignExp = [];
+        this.hdrKindBits = [];
+        this.hdrTracked = [];
+        this.hdrAux1 = [];
+        this.hdrAux2 = [];
+        this.shardAddr = [];
+        this.shardKind = [];
+        this.shardAux1 = [];
+        this.shardAux2 = [];
+        let i = 0;
+        while i < RT_HEAP_TRACK_SHARDS {
+            this.shardAddr.push([]);
+            this.shardKind.push([]);
+            this.shardAux1.push([]);
+            this.shardAux2.push([]);
+            i = i + 1;
+        }
+        this.events = [];
+    }
+
+    static fn registryDefault(is64: Bool, envVal: String): Bool {
+        if !is64 {
+            return true;
+        }
+        if envVal == "1" {
+            return true;
+        }
+        return rtHeapEqIgnoreTrue(envVal);
+    }
+
+    fn enabled(): Bool {
+        if this.regOverrideSet {
+            return this.regOverride;
+        }
+        return this.regDefault;
+    }
+
+    fn setForTest(on: Bool): Void {
+        this.regOverride = on;
+        this.regOverrideSet = true;
+    }
+
+    fn shardIndexOf(addr: Int): Int {
+        return rtHeapBoxHash(addr) & 63;
+    }
+
+    fn hdrIndexOf(addr: Int): Int {
+        let i = 0;
+        while i < this.hdrAddr.length() {
+            if this.hdrAddr[i] == addr {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn ensureHeader(addr: Int, size: Int, alignExp: Int): Int {
+        let at = this.hdrIndexOf(addr);
+        if at >= 0 {
+            this.hdrSize[at] = size;
+            this.hdrAlignExp[at] = alignExp;
+            return at;
+        }
+        this.hdrAddr.push(addr);
+        this.hdrSize.push(size);
+        this.hdrAlignExp.push(alignExp);
+        this.hdrKindBits.push(0);
+        this.hdrTracked.push(false);
+        this.hdrAux1.push(0);
+        this.hdrAux2.push(0);
+        return this.hdrAddr.length() - 1;
+    }
+
+    fn markTracked(addr: Int, kind: Int, aux1: Int, aux2: Int): Void {
+        let at = this.hdrIndexOf(addr);
+        let idx = 0;
+        if at >= 0 {
+            idx = at;
+        } else {
+            idx = this.ensureHeader(addr, 16, 3);
+        }
+        this.hdrAux1[idx] = aux1;
+        this.hdrAux2[idx] = aux2;
+        this.hdrTracked[idx] = true;
+        this.hdrKindBits[idx] = kind & 15;
+    }
+
+    fn clearTracked(addr: Int): Void {
+        let at = this.hdrIndexOf(addr);
+        if at >= 0 {
+            this.hdrTracked[at] = false;
+            this.hdrKindBits[at] = 0;
+        }
+    }
+
+    fn trackedKindOf(addr: Int): Int {
+        let at = this.hdrIndexOf(addr);
+        if at >= 0 && this.hdrTracked[at] {
+            return this.hdrKindBits[at];
+        }
+        return 0;
+    }
+
+    fn registryGet(addr: Int): RtTrackInfo {
+        let sh = this.shardIndexOf(addr);
+        let list = this.shardAddr[sh];
+        let i = 0;
+        while i < list.length() {
+            if list[i] == addr {
+                return RtTrackInfo.ofInfo(this.shardKind[sh][i], this.shardAux1[sh][i], this.shardAux2[sh][i]);
+            }
+            i = i + 1;
+        }
+        return RtTrackInfo.noneOf();
+    }
+
+    fn registryInsert(addr: Int, kind: Int, aux1: Int, aux2: Int): Void {
+        let sh = this.shardIndexOf(addr);
+        let list = this.shardAddr[sh];
+        let i = 0;
+        while i < list.length() {
+            if list[i] == addr {
+                this.shardKind[sh][i] = kind;
+                this.shardAux1[sh][i] = aux1;
+                this.shardAux2[sh][i] = aux2;
+                return;
+            }
+            i = i + 1;
+        }
+        list.push(addr);
+        this.shardKind[sh].push(kind);
+        this.shardAux1[sh].push(aux1);
+        this.shardAux2[sh].push(aux2);
+    }
+
+    fn registryRemove(addr: Int): RtTrackInfo {
+        let got = this.registryGet(addr);
+        if !got.has {
+            return got;
+        }
+        let sh = this.shardIndexOf(addr);
+        let keptA: Array<Int> = [];
+        let keptK: Array<Int> = [];
+        let kept1: Array<Int> = [];
+        let kept2: Array<Int> = [];
+        let i = 0;
+        while i < this.shardAddr[sh].length() {
+            if this.shardAddr[sh][i] != addr {
+                keptA.push(this.shardAddr[sh][i]);
+                keptK.push(this.shardKind[sh][i]);
+                kept1.push(this.shardAux1[sh][i]);
+                kept2.push(this.shardAux2[sh][i]);
+            }
+            i = i + 1;
+        }
+        this.shardAddr[sh] = keptA;
+        this.shardKind[sh] = keptK;
+        this.shardAux1[sh] = kept1;
+        this.shardAux2[sh] = kept2;
+        return got;
+    }
+
+    fn registryCount(): Int {
+        let n = 0;
+        let sh = 0;
+        while sh < this.shardAddr.length() {
+            n = n + this.shardAddr[sh].length();
+            sh = sh + 1;
+        }
+        return n;
+    }
+
+    fn track(addr: Int, kind: Int, aux1: Int, aux2: Int): Void {
+        if addr == 0 || kind == 0 {
+            return;
+        }
+        this.markTracked(addr, kind, aux1, aux2);
+        if this.freestanding || this.enabled() {
+            this.registryInsert(addr, kind, aux1, aux2);
+        }
+    }
+
+    fn markHeaderOnly(addr: Int, kind: Int, aux1: Int, aux2: Int): Void {
+        if addr == 0 || kind == 0 {
+            return;
+        }
+        this.markTracked(addr, kind, aux1, aux2);
+    }
+
+    fn untrack(addr: Int): Void {
+        if addr == 0 {
+            return;
+        }
+        let wasArray = this.trackedKindOf(addr) == RT_HEAP_ARRAY;
+        if this.freestanding || this.enabled() {
+            let removed = this.registryRemove(addr);
+            if removed.has && removed.kind == RT_HEAP_ARRAY {
+                wasArray = true;
+            }
+        }
+        if wasArray {
+            this.events.push("prettyUntrack:" + hexWord16(addr));
+        }
+        this.clearTracked(addr);
+    }
+
+    fn heapTracked(word: Int): RtTrackInfo {
+        if rtJsonInlineTag(word) >= 0 {
+            return RtTrackInfo.noneOf();
+        }
+        if rtHeapWordLt(word, RT_HEAP_MIN_ADDR) {
+            return RtTrackInfo.noneOf();
+        }
+        if (word & 7) != 0 {
+            return RtTrackInfo.noneOf();
+        }
+        if this.freestanding {
+            return this.registryGet(word);
+        }
+        if word < 0 || word >= RT_HEAP_TWO48 {
+            return RtTrackInfo.noneOf();
+        }
+        if rtHeapWordLt(word, RT_HEAP_ADDR_BASE) {
+            return RtTrackInfo.noneOf();
+        }
+        let at = this.hdrIndexOf(word);
+        if at >= 0 && this.hdrTracked[at] {
+            let kindOk = this.hdrKindBits[at] >= 1 && this.hdrKindBits[at] <= 5;
+            let alignOk = this.hdrAlignExp[at] >= 3 && this.hdrAlignExp[at] <= 10;
+            if kindOk && alignOk && this.hdrSize[at] >= 16 {
+                return RtTrackInfo.ofInfo(this.hdrKindBits[at], this.hdrAux1[at], this.hdrAux2[at]);
+            }
+        }
+        if this.enabled() {
+            return this.registryGet(word);
+        }
+        return RtTrackInfo.noneOf();
+    }
+
+    fn heapKindOf(word: Int): Int {
+        let info = this.heapTracked(word);
+        if info.has {
+            return info.kind;
+        }
+        return 0;
+    }
+
+    fn registryAddrsSorted(): Array<Int> {
+        let out: Array<Int> = [];
+        let sh = 0;
+        while sh < this.shardAddr.length() {
+            let i = 0;
+            while i < this.shardAddr[sh].length() {
+                out.push(this.shardAddr[sh][i]);
+                i = i + 1;
+            }
+            sh = sh + 1;
+        }
+        return rtThreadSortedUnsigned(out);
+    }
+
+    fn flagText(flag: Bool): String {
+        if flag {
+            return "1";
+        }
+        return "0";
+    }
+
+    fn dumpText(): String {
+        let s = "HT en=" + this.flagText(this.enabled()) + ",def=" + this.flagText(this.regDefault);
+        s = s + ",ovSet=" + this.flagText(this.regOverrideSet) + ",ov=" + this.flagText(this.regOverride);
+        s = s + ",fs=" + this.flagText(this.freestanding) + ",regN=" + this.registryCount().toString() + "\n";
+        let sortedAddrs = this.registryAddrsSorted();
+        s = s + "REG[";
+        let i = 0;
+        while i < sortedAddrs.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            let info = this.registryGet(sortedAddrs[i]);
+            s = s + sortedAddrs[i].toString() + "=" + info.text() + ",sh" + this.shardIndexOf(sortedAddrs[i]).toString();
+            i = i + 1;
+        }
+        s = s + "]\nHDR[";
+        let h = 0;
+        while h < this.hdrAddr.length() {
+            if h > 0 {
+                s = s + ";";
+            }
+            s = s + this.hdrAddr[h].toString() + ":" + this.hdrSize[h].toString() + "," + this.hdrAlignExp[h].toString() + "," + this.hdrKindBits[h].toString() + "," + this.flagText(this.hdrTracked[h]) + "," + this.hdrAux1[h].toString() + "," + this.hdrAux2[h].toString();
+            h = h + 1;
+        }
+        s = s + "]\n";
+        return s;
+    }
+}
+
+export class RtHeapModel {
+    let track: RtHeapTrack;
+    let boxes: RtAnyBoxRegistry;
+    let nextAddr: Int;
+    let cellAddr: Array<Int>;
+    let cellCount: Array<Int>;
+    let cellNcps: Array<Int>;
+    let cellWords: Array<Array<Int>>;
+    let boxCellAddr: Array<Int>;
+    let boxCellMarker: Array<Int>;
+    let boxCellPayload: Array<Int>;
+    let boxCellCount: Array<Int>;
+    let genBorrowed: Array<Int>;
+    let events: Array<String>;
+    let panicMsg: String;
+
+    init(freestanding: Bool, defaultEnabled: Bool) {
+        this.track = new RtHeapTrack(freestanding, defaultEnabled);
+        this.boxes = new RtAnyBoxRegistry();
+        this.nextAddr = RT_HEAP_ADDR_BASE;
+        this.cellAddr = [];
+        this.cellCount = [];
+        this.cellNcps = [];
+        this.cellWords = [];
+        this.boxCellAddr = [];
+        this.boxCellMarker = [];
+        this.boxCellPayload = [];
+        this.boxCellCount = [];
+        this.genBorrowed = [];
+        this.events = [];
+        this.panicMsg = "";
+    }
+
+    fn reserveAddr(): Int {
+        let addr = this.nextAddr;
+        this.nextAddr = this.nextAddr + RT_HEAP_ADDR_STEP;
+        return addr;
+    }
+
+    fn cellIndexOf(addr: Int): Int {
+        let i = 0;
+        while i < this.cellAddr.length() {
+            if this.cellAddr[i] == addr {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn countOf(addr: Int): Int {
+        let at = this.cellIndexOf(addr);
+        if at >= 0 {
+            return this.cellCount[at];
+        }
+        return 0;
+    }
+
+    fn appendCell(addr: Int, words: Array<Int>, ncps: Int): Void {
+        this.cellAddr.push(addr);
+        this.cellCount.push(1);
+        this.cellNcps.push(ncps);
+        let copy: Array<Int> = [];
+        let i = 0;
+        while i < words.length() {
+            copy.push(words[i]);
+            i = i + 1;
+        }
+        this.cellWords.push(copy);
+    }
+
+    fn allocObj(nfields: Int, dtorCode: Int): Int {
+        let addr = this.reserveAddr();
+        let size = 16 + nfields * 8;
+        this.track.ensureHeader(addr, size, 3);
+        let words: Array<Int> = [];
+        let i = 0;
+        while i < nfields {
+            words.push(0);
+            i = i + 1;
+        }
+        this.appendCell(addr, words, 0);
+        this.track.track(addr, RT_HEAP_OBJ, dtorCode, size);
+        return addr;
+    }
+
+    fn allocEnum(payloadWords: Array<Int>, dtorCode: Int): Int {
+        let addr = this.reserveAddr();
+        let size = 24 + payloadWords.length() * 8;
+        this.track.ensureHeader(addr, size, 3);
+        this.appendCell(addr, payloadWords, 0);
+        this.track.track(addr, RT_HEAP_ENUM, dtorCode, size);
+        return addr;
+    }
+
+    fn allocArray(elemSize: Int, dtorCode: Int, elems: Array<Int>): Int {
+        let addr = this.reserveAddr();
+        let size = 40 + elemSize * elems.length();
+        this.track.ensureHeader(addr, size, 3);
+        this.appendCell(addr, elems, 0);
+        this.track.track(addr, RT_HEAP_ARRAY, elemSize, dtorCode);
+        return addr;
+    }
+
+    fn allocStr(): Int {
+        let addr = this.reserveAddr();
+        this.track.ensureHeader(addr, 32, 3);
+        let words: Array<Int> = [];
+        this.appendCell(addr, words, 0);
+        this.track.track(addr, RT_HEAP_STR, 0, 0);
+        return addr;
+    }
+
+    fn allocClosureBox(tags: Array<Int>, words: Array<Int>): Int {
+        let addr = this.reserveAddr();
+        let pairs: Array<Int> = [];
+        let i = 0;
+        while i < tags.length() {
+            pairs.push(tags[i]);
+            if i < words.length() {
+                pairs.push(words[i]);
+            } else {
+                pairs.push(0);
+            }
+            i = i + 1;
+        }
+        let size = 32 + tags.length() * 16;
+        this.track.ensureHeader(addr, size, 3);
+        this.appendCell(addr, pairs, tags.length());
+        this.track.track(addr, RT_HEAP_BOX, 0, 0);
+        return addr;
+    }
+
+    fn syncNativeArray(arr: RtNativeArray, elemSize: Int, dtorCode: Int): Int {
+        if arr.isNull || arr.released {
+            return -1;
+        }
+        let addr = this.reserveAddr();
+        let words: Array<Int> = [];
+        let i = 0;
+        while i < arr.lenVal {
+            words.push(arr.getUnchecked(i, 8));
+            i = i + 1;
+        }
+        let size = 40 + elemSize * words.length();
+        this.track.ensureHeader(addr, size, 3);
+        this.appendCell(addr, words, 0);
+        this.track.track(addr, RT_HEAP_ARRAY, elemSize, dtorCode);
+        return addr;
+    }
+
+    fn setWord(addr: Int, idx: Int, word: Int): Bool {
+        if idx < 0 {
+            return false;
+        }
+        let at = this.cellIndexOf(addr);
+        if at < 0 {
+            let fresh: Array<Int> = [];
+            this.appendCell(addr, fresh, 0);
+            at = this.cellAddr.length() - 1;
+        }
+        let words = this.cellWords[at];
+        while words.length() < idx {
+            words.push(0);
+        }
+        if words.length() == idx {
+            words.push(word);
+        } else {
+            words[idx] = word;
+        }
+        return true;
+    }
+
+    fn retainAddr(addr: Int): Void {
+        let at = this.cellIndexOf(addr);
+        if at >= 0 && this.cellCount[at] != RT_HEAP_IMMORTAL {
+            this.cellCount[at] = this.cellCount[at] + 1;
+        }
+    }
+
+    fn releaseCountStep(addr: Int): Bool {
+        let at = this.cellIndexOf(addr);
+        if at < 0 {
+            return false;
+        }
+        if this.cellCount[at] == RT_HEAP_IMMORTAL {
+            return false;
+        }
+        let prev = this.cellCount[at];
+        if prev == 0 {
+            this.panicMsg = "rnx_release on zero count";
+            return false;
+        }
+        this.cellCount[at] = prev - 1;
+        return prev == 1;
+    }
+
+    fn removeCell(addr: Int): Void {
+        let keptA: Array<Int> = [];
+        let keptC: Array<Int> = [];
+        let keptN: Array<Int> = [];
+        let keptW: Array<Array<Int>> = [];
+        let i = 0;
+        while i < this.cellAddr.length() {
+            if this.cellAddr[i] != addr {
+                keptA.push(this.cellAddr[i]);
+                keptC.push(this.cellCount[i]);
+                keptN.push(this.cellNcps[i]);
+                keptW.push(this.cellWords[i]);
+            }
+            i = i + 1;
+        }
+        this.cellAddr = keptA;
+        this.cellCount = keptC;
+        this.cellNcps = keptN;
+        this.cellWords = keptW;
+    }
+
+    fn boxIndexOfAddr(addr: Int): Int {
+        let i = 0;
+        while i < this.boxCellAddr.length() {
+            if this.boxCellAddr[i] == addr {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn boxAddrOf(word: Int): Int {
+        if rtHeapWordLt(word, RT_HEAP_MIN_ADDR) {
+            return -1;
+        }
+        if (word & 7) == 0 {
+            return -1;
+        }
+        if rtJsonInlineTag(word) >= 0 {
+            return -2;
+        }
+        let addr = word & (0 - 8);
+        if this.boxes.contains(addr) {
+            return addr;
+        }
+        return -1;
+    }
+
+    fn boxPayloadOfAddr(addr: Int): Int {
+        let at = this.boxIndexOfAddr(addr);
+        if at >= 0 {
+            return this.boxCellPayload[at];
+        }
+        return 0;
+    }
+
+    fn destroyLog(word: Int, info: RtTrackInfo): Void {
+        let head = "destroy";
+        if info.kind == RT_HEAP_ARRAY {
+            head = "destroyArr";
+        } else if info.kind == RT_HEAP_STR {
+            head = "destroyStr";
+        } else if info.kind == RT_HEAP_OBJ {
+            head = "destroyObj";
+        } else if info.kind == RT_HEAP_ENUM {
+            head = "destroyEnum";
+        } else if info.kind == RT_HEAP_BOX {
+            head = "destroyBox";
+        } else {
+            head = "destroyOther";
+        }
+        this.events.push(head + ":" + hexWord16(word) + ":k" + info.kind.toString() + ",a1=" + info.aux1.toString() + ",a2=" + info.aux2.toString());
+    }
+
+    fn anyRetainWord(word: Int): Void {
+        if rtHeapWordLt(word, RT_HEAP_MIN_ADDR) || (word & 7) == 0 {
+            let info = this.track.heapTracked(word);
+            if info.has {
+                this.retainAddr(word);
+                this.events.push("ret:" + hexWord16(word));
+            }
+            return;
+        }
+        if rtJsonInlineTag(word) >= 0 {
+            return;
+        }
+        let ba = this.boxAddrOf(word);
+        if ba >= 0 {
+            let at = this.boxIndexOfAddr(ba);
+            if at >= 0 {
+                this.boxCellCount[at] = this.boxCellCount[at] + 1;
+            }
+            this.events.push("ret:" + hexWord16(word));
+            return;
+        }
+        let info2 = this.track.heapTracked(word);
+        if info2.has {
+            this.retainAddr(word);
+            this.events.push("ret:" + hexWord16(word));
+        }
+    }
+
+    fn releaseBoxWord(word: Int): Void {
+        if rtJsonInlineTag(word) >= 0 {
+            return;
+        }
+        let ba = this.boxAddrOf(word);
+        if ba < 0 {
+            return;
+        }
+        let at = this.boxIndexOfAddr(ba);
+        if at < 0 {
+            return;
+        }
+        this.events.push("rel:" + hexWord16(word));
+        let prev = this.boxCellCount[at];
+        if prev == 0 {
+            this.boxCellCount[at] = -1;
+        } else {
+            this.boxCellCount[at] = prev - 1;
+        }
+        if prev == 1 {
+            if (word & 7) == 4 {
+                let payload = this.boxCellPayload[at];
+                if payload != 0 && (payload & 7) == 0 {
+                    this.events.push("strrel:" + hexWord16(payload));
+                }
+            }
+            this.events.push("boxfree:" + hexWord16(ba));
+            this.boxes.remove(ba);
+            let keptA: Array<Int> = [];
+            let keptM: Array<Int> = [];
+            let keptP: Array<Int> = [];
+            let keptC: Array<Int> = [];
+            let i = 0;
+            while i < this.boxCellAddr.length() {
+                if this.boxCellAddr[i] != ba {
+                    keptA.push(this.boxCellAddr[i]);
+                    keptM.push(this.boxCellMarker[i]);
+                    keptP.push(this.boxCellPayload[i]);
+                    keptC.push(this.boxCellCount[i]);
+                }
+                i = i + 1;
+            }
+            this.boxCellAddr = keptA;
+            this.boxCellMarker = keptM;
+            this.boxCellPayload = keptP;
+            this.boxCellCount = keptC;
+        }
+    }
+
+    fn releaseTrackedWord(word: Int, info: RtTrackInfo): Bool {
+        if !this.releaseCountStep(word) {
+            return false;
+        }
+        this.track.untrack(word);
+        this.destroyLog(word, info);
+        this.removeCell(word);
+        return true;
+    }
+
+    fn anyReleaseWord(word: Int): Void {
+        if !rtHeapWordLt(word, RT_HEAP_MIN_ADDR) && (word & 7) == 0 {
+            let info = this.track.heapTracked(word);
+            if !info.has {
+                return;
+            }
+            this.releaseTrackedWord(word, info);
+            return;
+        }
+        if rtJsonInlineTag(word) >= 0 {
+            return;
+        }
+        if this.boxAddrOf(word) >= 0 {
+            this.releaseBoxWord(word);
+            return;
+        }
+        let info2 = this.track.heapTracked(word);
+        if !info2.has {
+            return;
+        }
+        this.releaseTrackedWord(word, info2);
+    }
+
+    fn anyBoxNative(tag: Int, payload: Int): Int {
+        let wantInline = -1;
+        let marker = 0;
+        if tag == 0 {
+            wantInline = RTJSON_INLINE_INT;
+            marker = 1;
+        } else if tag == 1 {
+            wantInline = RTJSON_INLINE_BOOL;
+            marker = 2;
+        } else if tag == 2 {
+            marker = 3;
+        } else if tag == 3 {
+            marker = 4;
+        } else if tag == 10 {
+            wantInline = RTJSON_INLINE_UINT;
+            marker = 5;
+        }
+        if wantInline >= 0 && rtJsonInlineTag(payload) == wantInline {
+            return payload;
+        }
+        if rtJsonInlineTag(payload) < 0 && this.boxAddrOf(payload) >= 0 {
+            this.anyRetainWord(payload);
+            return payload;
+        }
+        if marker == 0 {
+            return payload;
+        }
+        if wantInline >= 0 {
+            let encoded = rtJsonInlineEncode(wantInline, payload);
+            if encoded != 0 {
+                return encoded;
+            }
+        }
+        let addr = this.reserveAddr();
+        if marker == 4 && payload != 0 && (payload & 7) == 0 {
+            this.events.push("strret:" + hexWord16(payload));
+        }
+        this.boxes.insert(addr);
+        this.boxCellAddr.push(addr);
+        this.boxCellMarker.push(marker);
+        this.boxCellPayload.push(payload);
+        this.boxCellCount.push(1);
+        return addr | marker;
+    }
+
+    fn genrefBorrowedAdd(word: Int): Void {
+        if rtSyncFindInt(this.genBorrowed, word) < 0 {
+            this.genBorrowed.push(word);
+        }
+    }
+
+    fn genrefIsBorrowed(word: Int): Bool {
+        return rtSyncFindInt(this.genBorrowed, word) >= 0;
+    }
+
+    fn trialEdgeTarget(word: Int, nodeAddrs: Array<Int>): Int {
+        if word == 0 || rtJsonInlineTag(word) >= 0 {
+            return -1;
+        }
+        if rtSyncFindInt(nodeAddrs, word) >= 0 {
+            return word;
+        }
+        if this.genrefIsBorrowed(word) {
+            return -1;
+        }
+        let ba = this.boxAddrOf(word);
+        if ba < 0 {
+            return -1;
+        }
+        if (word & 7) == 0 {
+            return -1;
+        }
+        let payload = this.boxPayloadOfAddr(ba);
+        if rtSyncFindInt(nodeAddrs, payload) >= 0 {
+            return payload;
+        }
+        return -1;
+    }
+
+    fn trialVisit(word: Int, nodeAddrs: Array<Int>, trial: Array<Int>, edges: Array<Array<Int>>, src: Int): Void {
+        let target = this.trialEdgeTarget(word, nodeAddrs);
+        if target >= 0 {
+            let ti = rtSyncFindInt(nodeAddrs, target);
+            if ti >= 0 {
+                if trial[ti] > 0 {
+                    trial[ti] = trial[ti] - 1;
+                }
+                edges[src].push(ti);
+            }
+        }
+    }
+
+    fn cycleSuspects(roots: Array<Int>): Array<Int> {
+        let allAddrs = this.track.registryAddrsSorted();
+        let nodeAddr: Array<Int> = [];
+        let nodeKind: Array<Int> = [];
+        let nodeAux1: Array<Int> = [];
+        let nodeAux2: Array<Int> = [];
+        let nodeReal: Array<Int> = [];
+        let i = 0;
+        while i < allAddrs.length() {
+            let addr = allAddrs[i];
+            if !rtHeapWordLt(addr, RT_HEAP_MIN_ADDR) && this.countOf(addr) != RT_HEAP_IMMORTAL {
+                let info = this.track.registryGet(addr);
+                nodeAddr.push(addr);
+                nodeKind.push(info.kind);
+                nodeAux1.push(info.aux1);
+                nodeAux2.push(info.aux2);
+                nodeReal.push(this.countOf(addr));
+            }
+            i = i + 1;
+        }
+        let n = nodeAddr.length();
+        let trial: Array<Int> = [];
+        let edges: Array<Array<Int>> = [];
+        let t = 0;
+        while t < n {
+            trial.push(nodeReal[t]);
+            edges.push([]);
+            t = t + 1;
+        }
+        let src = 0;
+        while src < n {
+            let at = this.cellIndexOf(nodeAddr[src]);
+            let emptyWords: Array<Int> = [];
+            let words = emptyWords;
+            let ncps = 0;
+            if at >= 0 {
+                words = this.cellWords[at];
+                ncps = this.cellNcps[at];
+            }
+            if nodeKind[src] == RT_HEAP_ARRAY && nodeAux1[src] == 8 {
+                let ei = 0;
+                while ei < words.length() {
+                    this.trialVisit(words[ei], nodeAddr, trial, edges, src);
+                    ei = ei + 1;
+                }
+            } else if nodeKind[src] == RT_HEAP_OBJ {
+                let limit = 0;
+                if nodeAux2[src] >= 16 {
+                    limit = (nodeAux2[src] - 16) / 8;
+                }
+                let cnt = words.length();
+                if limit < cnt {
+                    cnt = limit;
+                }
+                let oi = 0;
+                while oi < cnt {
+                    this.trialVisit(words[oi], nodeAddr, trial, edges, src);
+                    oi = oi + 1;
+                }
+            } else if nodeKind[src] == RT_HEAP_ENUM {
+                let limit2 = 0;
+                if nodeAux2[src] >= 24 {
+                    limit2 = (nodeAux2[src] - 24) / 8;
+                }
+                let cnt2 = words.length();
+                if limit2 < cnt2 {
+                    cnt2 = limit2;
+                }
+                let ni = 0;
+                while ni < cnt2 {
+                    this.trialVisit(words[ni], nodeAddr, trial, edges, src);
+                    ni = ni + 1;
+                }
+            } else if nodeKind[src] == RT_HEAP_BOX {
+                if ncps <= 65536 {
+                    let ci = 0;
+                    while ci < ncps && ci * 2 + 1 < words.length() {
+                        let tag = words[ci * 2];
+                        if tag != 9 {
+                            if tag == 7 || tag == 8 || tag == 5 || tag == 3 || tag == 4 {
+                                this.trialVisit(words[ci * 2 + 1], nodeAddr, trial, edges, src);
+                            }
+                        }
+                        ci = ci + 1;
+                    }
+                }
+            }
+            src = src + 1;
+        }
+        let live: Array<Bool> = [];
+        let stack: Array<Int> = [];
+        let u = 0;
+        while u < n {
+            live.push(false);
+            u = u + 1;
+        }
+        let ri = 0;
+        while ri < roots.length() {
+            let rTarget = this.trialEdgeTarget(roots[ri], nodeAddr);
+            if rTarget >= 0 {
+                let tia = rtSyncFindInt(nodeAddr, rTarget);
+                if tia >= 0 {
+                    stack.push(tia);
+                }
+            }
+            ri = ri + 1;
+        }
+        while stack.length() > 0 {
+            let top = stack.length() - 1;
+            let cur = stack[top];
+            stack = rtSyncRemoveIntAt(stack, top);
+            if !live[cur] {
+                live[cur] = true;
+                let ei2 = 0;
+                while ei2 < edges[cur].length() {
+                    stack.push(edges[cur][ei2]);
+                    ei2 = ei2 + 1;
+                }
+            }
+        }
+        let out: Array<Int> = [];
+        let oi2 = 0;
+        while oi2 < n {
+            if trial[oi2] == 0 && nodeReal[oi2] > 0 && !live[oi2] {
+                out.push(nodeAddr[oi2]);
+            }
+            oi2 = oi2 + 1;
+        }
+        return out;
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+        this.track.events = [];
+    }
+
+    fn wordsText(words: Array<Int>): String {
+        let s = "[";
+        let i = 0;
+        while i < words.length() {
+            if i > 0 {
+                s = s + ",";
+            }
+            s = s + words[i].toString();
+            i = i + 1;
+        }
+        return s + "]";
+    }
+
+    fn dumpText(): String {
+        let s = this.track.dumpText();
+        s = s + this.boxes.dumpText() + "\n";
+        s = s + "CELL[";
+        let i = 0;
+        while i < this.cellAddr.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            s = s + this.cellAddr[i].toString() + ":cnt=" + this.cellCount[i].toString() + ",nc=" + this.cellNcps[i].toString() + ",w=" + this.wordsText(this.cellWords[i]);
+            i = i + 1;
+        }
+        s = s + "]\nANYBOX[";
+        let b = 0;
+        while b < this.boxCellAddr.length() {
+            if b > 0 {
+                s = s + ";";
+            }
+            let word = this.boxCellAddr[b] | this.boxCellMarker[b];
+            s = s + word.toString() + ":pay=" + this.boxCellPayload[b].toString() + ",cnt=" + this.boxCellCount[b].toString();
+            b = b + 1;
+        }
+        s = s + "]\nGEN" + this.wordsText(this.genBorrowed) + "\nPM=" + this.panicMsg + "\n";
+        s = s + "EV[";
+        let e = 0;
+        while e < this.events.length() {
+            if e > 0 {
+                s = s + ";";
+            }
+            s = s + this.events[e];
+            e = e + 1;
+        }
+        s = s + "]\nTEV[";
+        let e2 = 0;
+        while e2 < this.track.events.length() {
+            if e2 > 0 {
+                s = s + ";";
+            }
+            s = s + this.track.events[e2];
+            e2 = e2 + 1;
+        }
+        s = s + "]\n";
         return s;
     }
 }

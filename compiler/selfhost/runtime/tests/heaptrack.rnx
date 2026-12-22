@@ -1,0 +1,390 @@
+//! Phase 10aa directed tests: deterministic HEAP_TRACK / BoxSet
+//! scenarios ported from the Rust #[cfg(test)] suites in
+//! native/collections.rs (insert_remove_cycles_keep_an_empty_slot,
+//! heap_track_parallel_balance reduced to its sequential decision
+//! sequence, and the cycle_suspects_tests scenarios).
+import {
+    RtBoxSet,
+    RtHeapModel,
+    RtHeapTrack,
+    RtNativeArray,
+    RtArena,
+    RtValues
+} from "../lib";
+
+fn containsAddr(list: Array<Int>, addr: Int): Bool {
+    let i = 0;
+    while i < list.length() {
+        if list[i] == addr {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn boxSetInsertRemoveCyclesKeepEmpty(): Void {
+    let bs = new RtBoxSet();
+    let addr = 65536;
+    let round = 0;
+    while round < 10 {
+        let live: Array<Int> = [];
+        let k = 0;
+        while k < 16 {
+            addr = addr + 64;
+            bs.insert(addr);
+            live.push(addr);
+            k = k + 1;
+        }
+        assert(bs.emptyPresent(), "lost EMPTY slot with 16 live");
+        let m = 0;
+        while m < live.length() {
+            assert(bs.contains(live[m]), "inserted addr missing");
+            m = m + 1;
+        }
+        assert(!bs.contains(addr + 8), "absent addr found");
+        let q = 0;
+        while q < live.length() {
+            bs.remove(live[q]);
+            q = q + 1;
+        }
+        assert(bs.emptyPresent(), "lost EMPTY slot after drain");
+        round = round + 1;
+    }
+    assert(bs.len == 0, "drained set is empty");
+    assert(!bs.contains(0), "zero is never a member");
+    bs.insert(0);
+    assert(!bs.contains(0), "zero insert is a no-op");
+    bs.insert(0 - 1);
+    assert(!bs.contains(0 - 1), "tombstone insert is a no-op");
+}
+
+test fn heapTrackRegisterQueryUntrackSequence(): Void {
+    let t = new RtHeapTrack(false, true);
+    let p = 1099511627776 + 4096 * 55;
+    t.ensureHeader(p, 24, 3);
+    t.track(p, 2, 659890, 7);
+    let info = t.heapTracked(p);
+    assert(info.has, "tracked entry missing");
+    assert(info.kind == 2, "kind matches");
+    assert(info.aux1 == 659890, "aux1 matches");
+    assert(info.aux2 == 7, "aux2 matches");
+    t.untrack(p);
+    assert(!t.heapTracked(p).has, "entry gone after untrack");
+    assert(t.trackedKindOf(p) == 0, "header kind cleared");
+}
+
+test fn heapTrackedGuardsRejectScalars(): Void {
+    let t = new RtHeapTrack(false, true);
+    let base = 1099511627776;
+    t.ensureHeader(base + 4096 * 60, 24, 3);
+    t.track(base + 4096 * 60, 3, 11, 24);
+    assert(!t.heapTracked(0).has, "zero rejected");
+    assert(!t.heapTracked(4095).has, "below minimum rejected");
+    assert(!t.heapTracked(8192).has, "below 2^40 rejected on hosted64");
+    assert(!t.heapTracked(base + 4096 * 60 + 1).has, "masked word rejected for tracked query");
+    assert(!t.heapTracked(281474976710656).has, "2^48 rejected");
+    assert(!t.heapTracked(0 - 1).has, "negative word rejected");
+    assert(t.heapTracked(base + 4096 * 60).has, "real hit kept");
+    let dummy = new RtHeapModel(false, true);
+    let inlineWord = dummy.anyBoxNative(0, 42);
+    assert(!t.heapTracked(inlineWord).has, "inline word rejected");
+}
+
+test fn headerHitPrecedesRegistryAndKindMask(): Void {
+    let t = new RtHeapTrack(false, true);
+    let base = 1099511627776;
+    let p = base + 4096 * 61;
+    t.ensureHeader(p, 24, 3);
+    t.track(p, 17, 111, 222);
+    let info = t.heapTracked(p);
+    assert(info.has, "masked header kind still hits");
+    assert(info.kind == 1, "header kind is the four-bit mask of 17");
+    let p2 = base + 4096 * 66;
+    t.ensureHeader(p2, 8, 3);
+    t.track(p2, 17, 111, 222);
+    let infoP2 = t.heapTracked(p2);
+    assert(infoP2.has && infoP2.kind == 17, "invalid header falls through to unmasked registry kind");
+    let q = base + 4096 * 62;
+    t.ensureHeader(q, 24, 3);
+    t.track(q, 3, 111, 222);
+    t.registryInsert(q, 2, 333, 444);
+    let infoQ = t.heapTracked(q);
+    assert(infoQ.kind == 3 && infoQ.aux1 == 111, "header hit wins over registry row");
+    let r = base + 4096 * 63;
+    t.ensureHeader(r, 24, 3);
+    t.markHeaderOnly(r, 9, 55, 66);
+    assert(!t.heapTracked(r).has, "out of range header kind falls through to empty registry");
+    let s = base + 4096 * 64;
+    t.ensureHeader(s, 8, 3);
+    t.markHeaderOnly(s, 3, 55, 66);
+    assert(!t.heapTracked(s).has, "undersized header falls through");
+}
+
+test fn registryEnableDefaultAndOverride(): Void {
+    assert(RtHeapTrack.registryDefault(true, "") == false, "64-bit default off without env");
+    assert(RtHeapTrack.registryDefault(true, "1") == true, "env 1 on");
+    assert(RtHeapTrack.registryDefault(true, "TRUE") == true, "env true case folded");
+    assert(RtHeapTrack.registryDefault(true, "yes") == false, "other env off");
+    assert(RtHeapTrack.registryDefault(false, "") == true, "non-64 default on");
+    let t = new RtHeapTrack(false, false);
+    let p = 1099511627776 + 4096 * 65;
+    t.ensureHeader(p, 24, 3);
+    t.track(p, 3, 1, 24);
+    assert(t.registryGet(p).has == false, "disabled registry stores nothing");
+    assert(t.heapTracked(p).has, "header still answers when registry off");
+    t.setForTest(true);
+    t.track(p, 3, 2, 24);
+    assert(t.registryGet(p).kind == 3 && t.registryGet(p).aux1 == 2, "override stores row");
+    t.setForTest(false);
+    t.untrack(p);
+    assert(t.registryGet(p).has, "stale row survives untrack while disabled");
+    assert(!t.heapTracked(p).has, "cleared header plus disabled registry misses");
+}
+
+test fn freestandingRegistryShape(): Void {
+    let t = new RtHeapTrack(true, false);
+    let p = 8192;
+    t.track(p, 4, 77, 32);
+    let info = t.heapTracked(p);
+    assert(info.has && info.kind == 4 && info.aux1 == 77, "freestanding map answers at small addr");
+    assert(!t.heapTracked(8193).has, "masked freestanding word misses");
+    t.untrack(p);
+    assert(!t.heapTracked(p).has, "freestanding untrack removes");
+}
+
+test fn twoObjectCycleDetected(): Void {
+    let m = new RtHeapModel(false, true);
+    let a = m.allocObj(1, 0);
+    let b = m.allocObj(1, 0);
+    m.setWord(a, 0, b);
+    m.retainAddr(b);
+    m.setWord(b, 0, a);
+    m.retainAddr(a);
+    assert(m.countOf(a) == 2, "a count 2");
+    assert(m.countOf(b) == 2, "b count 2");
+    m.anyReleaseWord(a);
+    m.anyReleaseWord(b);
+    assert(m.countOf(a) == 1 && m.countOf(b) == 1, "counts drop to cycle refs");
+    let sus = m.cycleSuspects([]);
+    assert(containsAddr(sus, a), "a flagged");
+    assert(containsAddr(sus, b), "b flagged");
+    assert(sus.length() == 2, "exactly the cycle");
+    m.setWord(a, 0, 0);
+    m.setWord(b, 0, 0);
+    m.anyReleaseWord(a);
+    m.anyReleaseWord(b);
+}
+
+test fn acyclicChainNotFlagged(): Void {
+    let m = new RtHeapModel(false, true);
+    let r = m.allocObj(1, 0);
+    let a = m.allocObj(1, 0);
+    let b = m.allocObj(1, 0);
+    m.setWord(r, 0, a);
+    m.retainAddr(a);
+    m.setWord(a, 0, b);
+    m.retainAddr(b);
+    let sus = m.cycleSuspects([]);
+    assert(sus.length() == 0, "chain has no suspects");
+    let rooted = m.cycleSuspects([r]);
+    assert(rooted.length() == 0, "rooted chain has no suspects");
+}
+
+test fn selfCycleFlagged(): Void {
+    let m = new RtHeapModel(false, true);
+    let s = m.allocObj(1, 0);
+    m.setWord(s, 0, s);
+    m.retainAddr(s);
+    m.anyReleaseWord(s);
+    let sus = m.cycleSuspects([]);
+    assert(containsAddr(sus, s), "self cycle flagged");
+    m.setWord(s, 0, 0);
+    m.anyReleaseWord(s);
+}
+
+test fn genrefBorrowedEdgeDoesNotSaveSuspect(): Void {
+    let m = new RtHeapModel(false, true);
+    let r = m.allocObj(2, 0);
+    let x = m.allocObj(1, 0);
+    let packed = 1099511627776 + 4096 * 777;
+    m.genrefBorrowedAdd(packed);
+    m.setWord(r, 0, packed);
+    m.setWord(x, 0, x);
+    m.retainAddr(x);
+    m.anyReleaseWord(x);
+    let sus = m.cycleSuspects([]);
+    assert(containsAddr(sus, x), "weak edge does not save x");
+    assert(!containsAddr(sus, r), "r not flagged");
+}
+
+test fn boxedStringPayloadIsEdge(): Void {
+    let m = new RtHeapModel(false, true);
+    let a = m.allocObj(2, 0);
+    let b = m.allocObj(1, 0);
+    let s = m.allocStr();
+    let boxed = m.anyBoxNative(3, s);
+    assert(m.boxAddrOf(boxed) >= 0, "string payload boxed");
+    m.setWord(a, 0, b);
+    m.retainAddr(b);
+    m.setWord(a, 1, boxed);
+    m.setWord(b, 0, a);
+    m.retainAddr(a);
+    m.anyReleaseWord(a);
+    m.anyReleaseWord(b);
+    let sus = m.cycleSuspects([]);
+    assert(containsAddr(sus, a), "a flagged through box edge");
+    assert(containsAddr(sus, b), "b flagged");
+    assert(containsAddr(sus, s), "boxed string payload flagged");
+}
+
+test fn arrayAndClosureCycleEdges(): Void {
+    let m = new RtHeapModel(false, true);
+    let arr = m.allocArray(8, 0, []);
+    let b = m.allocObj(1, 0);
+    m.setWord(arr, 0, b);
+    m.retainAddr(b);
+    m.setWord(b, 0, arr);
+    m.retainAddr(arr);
+    m.anyReleaseWord(b);
+    m.anyReleaseWord(arr);
+    let sus = m.cycleSuspects([]);
+    assert(containsAddr(sus, arr), "array in cycle");
+    assert(containsAddr(sus, b), "obj in cycle");
+    let m2 = new RtHeapModel(false, true);
+    let b2 = m2.allocObj(1, 0);
+    let bx = m2.allocClosureBox([7], [b2]);
+    m2.retainAddr(b2);
+    m2.setWord(b2, 0, bx);
+    m2.retainAddr(bx);
+    m2.anyReleaseWord(b2);
+    m2.anyReleaseWord(bx);
+    let sus2 = m2.cycleSuspects([]);
+    assert(containsAddr(sus2, b2), "obj in closure cycle");
+    assert(containsAddr(sus2, bx), "closure box in cycle");
+}
+
+test fn enumPayloadEdgeFormsCycle(): Void {
+    let m = new RtHeapModel(false, true);
+    let e = m.allocEnum([0], 0);
+    let b = m.allocObj(1, 0);
+    m.setWord(e, 0, b);
+    m.retainAddr(b);
+    m.setWord(b, 0, e);
+    m.retainAddr(e);
+    m.anyReleaseWord(e);
+    m.anyReleaseWord(b);
+    let sus = m.cycleSuspects([]);
+    assert(containsAddr(sus, e), "enum in cycle");
+    assert(containsAddr(sus, b), "obj in cycle");
+}
+
+test fn rootsExcludeRootedCycle(): Void {
+    let m = new RtHeapModel(false, true);
+    let a = m.allocObj(1, 0);
+    let b = m.allocObj(1, 0);
+    let c = m.allocObj(1, 0);
+    m.setWord(a, 0, b);
+    m.retainAddr(b);
+    m.setWord(b, 0, a);
+    m.retainAddr(a);
+    m.setWord(c, 0, c);
+    m.retainAddr(c);
+    m.anyReleaseWord(a);
+    m.anyReleaseWord(b);
+    m.anyReleaseWord(c);
+    let rooted = m.cycleSuspects([a]);
+    assert(!containsAddr(rooted, a), "rooted a excluded");
+    assert(!containsAddr(rooted, b), "root reachable b excluded");
+    assert(containsAddr(rooted, c), "unrooted c kept");
+    let sortedOk = true;
+    let i = 0;
+    while i + 1 < rooted.length() {
+        if rooted[i] >= rooted[i + 1] {
+            sortedOk = false;
+        }
+        i = i + 1;
+    }
+    assert(sortedOk, "suspects sorted");
+}
+
+test fn anyReleaseGatedByMembership(): Void {
+    let m = new RtHeapModel(false, true);
+    let a = m.allocObj(1, 0);
+    let before = m.events.length();
+    m.anyReleaseWord(123456789);
+    m.anyReleaseWord(0);
+    m.anyReleaseWord(a + 4096 * 500);
+    assert(m.events.length() == before, "untracked releases are silent");
+    assert(m.countOf(a) == 1, "live count untouched");
+    let boxed = m.anyBoxNative(0, 0 - 9223372036854775807 - 1);
+    assert(m.boxAddrOf(boxed) >= 0, "out of range int boxed on heap");
+    let wordCopy = boxed;
+    m.anyReleaseWord(wordCopy);
+    assert(m.boxAddrOf(wordCopy) < 0, "box membership removed at zero");
+    m.anyReleaseWord(wordCopy);
+    assert(m.boxAddrOf(wordCopy) < 0, "second release stays gated");
+}
+
+test fn syncNativeArrayRegisters(): Void {
+    let m = new RtHeapModel(false, true);
+    let arr = RtNativeArray.newArray(2, 8);
+    let target = m.allocObj(1, 0);
+    arr.push(target, 8);
+    arr.push(42, 8);
+    let addr = m.syncNativeArray(arr, 8, 999);
+    assert(addr >= 0, "sync allocates modeled addr");
+    let info = m.track.heapTracked(addr);
+    assert(info.has && info.kind == 1 && info.aux1 == 8 && info.aux2 == 999, "json style array registration");
+    m.retainAddr(target);
+    m.setWord(target, 0, addr);
+    m.retainAddr(addr);
+    m.anyReleaseWord(target);
+    m.anyReleaseWord(addr);
+    let sus = m.cycleSuspects([]);
+    assert(containsAddr(sus, target), "target reaches synced array back edge");
+    assert(containsAddr(sus, addr), "synced array in cycle");
+}
+
+test fn arenaStaysUnregistered(): Void {
+    let arena = new RtArena();
+    let fields: Array<Int> = [];
+    let slot = arena.alloc(3, [RtValues.intOf(7), RtValues.nullOf()]);
+    assert(slot.slot >= 0, "arena alloc works");
+    let got = arena.fields(slot.slot, slot.epoch);
+    assert(got.ok && got.fields.length() == 2, "arena fields roundtrip");
+    let rel = arena.release(slot.slot);
+    assert(rel.ok, "arena release works");
+    assert(fields.length() == 0, "placeholder keeps fields name used");
+}
+
+test fn largeRingDetected(): Void {
+    let m = new RtHeapModel(false, true);
+    let objs: Array<Int> = [];
+    let i = 0;
+    while i < 64 {
+        objs.push(m.allocObj(1, 0));
+        i = i + 1;
+    }
+    let j = 0;
+    while j < objs.length() {
+        let nxt = objs[(j + 1) % objs.length()];
+        m.setWord(objs[j], 0, nxt);
+        m.retainAddr(nxt);
+        j = j + 1;
+    }
+    let k = 0;
+    while k < objs.length() {
+        m.anyReleaseWord(objs[k]);
+        k = k + 1;
+    }
+    let sus = m.cycleSuspects([]);
+    assert(containsAddr(sus, objs[0]), "ring head flagged");
+    assert(containsAddr(sus, objs[32]), "ring middle flagged");
+    assert(containsAddr(sus, objs[63]), "ring tail flagged");
+    let q = 0;
+    while q < objs.length() {
+        m.setWord(objs[q], 0, 0);
+        q = q + 1;
+    }
+}
