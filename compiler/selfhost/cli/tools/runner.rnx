@@ -39,6 +39,8 @@ fn Main(): Int {
         "RNX_SYSROOT_OCI",
         "RNX_WORKER",
         "RNX_MESH",
+        "RNX_SELFHOST_DRIVER",
+        "RNX_SEAM_REQUEST_OUT",
         "NO_COLOR",
         "TERM",
         "CLICOLOR"];

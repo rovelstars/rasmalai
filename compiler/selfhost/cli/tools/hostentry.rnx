@@ -1,0 +1,79 @@
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import {
+    CliInput,
+    runCli
+} from "../lib";
+
+fn Main(): Int {
+    let names: Array<String> = [
+        "RNX_SYSROOT",
+        "RNX_JOBS",
+        "RNX_MEMORY_CAP",
+        "RNX_CPU_VERSIONS",
+        "RNX_REGISTRY",
+        "RNX_TOKEN",
+        "RNX_DENY_PERF_LINTS",
+        "RNX_SHOW_PERF_NOTES",
+        "RNX_VENDOR_DIR",
+        "RNX_BACKTRACE",
+        "RNX_PREFER_NATIVE",
+        "RNX_RUST_LTO",
+        "RNX_RUST_LTO_MODE",
+        "RNX_MESH_TOKEN",
+        "RNX_OCI_PUSH_TOKEN",
+        "RNX_OCI_PUSH_USERNAME",
+        "RNX_RUST_BRIDGE_OCI",
+        "RNX_OCI_PUSH_URL",
+        "RNX_SYSROOT_OCI",
+        "RNX_WORKER",
+        "RNX_MESH",
+        "RNX_SELFHOST_DRIVER",
+        "RNX_SEAM_REQUEST_OUT",
+        "NO_COLOR",
+        "TERM",
+        "CLICOLOR"];
+        let presentNames: Array<String> = [];
+        let presentVals: Array<String> = [];
+        let i = 0;
+        while i < names.length() {
+            if Env.has(names[i]) {
+                presentNames.push(names[i]);
+                presentVals.push(Env.get(names[i]));
+            }
+            i = i + 1;
+        }
+    let all = Env.args();
+    if all.length() < 14 {
+        return 70;
+    }
+    let binaryPath = all[1];
+    let stdlibKind = all[2];
+    let stdlibPath = all[3];
+    let commitText = all[4];
+    let builtText = all[5];
+    let installReason = all[6];
+    let targetTriple = all[7];
+    let llvmVersion = all[8];
+    let hostSysroot = all[9];
+    let stdinTty = all[10] == "1";
+    let stdoutPath = all[11];
+    let stderrPath = all[12];
+    let argv: Array<String> = [binaryPath];
+    let j = 13;
+    while j < all.length() {
+        argv.push(all[j]);
+        j = j + 1;
+    }
+    let input = new CliInput(argv, Env.cwd(), stdinTty, presentNames, presentVals, binaryPath, stdlibKind, stdlibPath, commitText, builtText, installReason, targetTriple, llvmVersion, hostSysroot);
+    let outcome = runCli(input);
+    let w1 = fs.writeText(stdoutPath, outcome.stdout, .Overwrite);
+    if w1.isErr() {
+        pass;
+    }
+    let w2 = fs.writeText(stderrPath, outcome.stderr, .Overwrite);
+    if w2.isErr() {
+        pass;
+    }
+    return outcome.code;
+}

@@ -238,9 +238,103 @@ fn install_resolved_config(
     }
 }
 
+fn locate_host_entry() -> Option<std::path::PathBuf> {
+    if let Ok(entry) = std::env::var("RNX_SELFHOST_ENTRY")
+        && !entry.is_empty()
+    {
+        let path = std::path::PathBuf::from(entry);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let mut anchors: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        anchors.push(dir.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        anchors.push(cwd);
+    }
+    for anchor in anchors {
+        let mut dir = Some(anchor.as_path());
+        while let Some(current) = dir {
+            for rel in [
+                "compiler/selfhost/cli/tools/hostentry.rnx",
+                "selfhost/cli/tools/hostentry.rnx",
+            ] {
+                let candidate = current.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            dir = current.parent();
+        }
+    }
+    None
+}
+
+fn run_via_selfhost_driver(raw: Vec<String>) {
+    use std::io::Write;
+    let Some(entry) = locate_host_entry() else {
+        eprintln!(
+            "error[E108]: selfhost driver entry `tools/hostentry.rnx` not found; set RNX_SELFHOST_ENTRY or run from a source checkout"
+        );
+        std::process::exit(1);
+    };
+    let binary_path = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| raw.first().cloned().unwrap_or_else(|| "rnx".to_string()));
+    let vendor = std::env::var(frontend::fetch::LOCAL_VENDOR_ENV).ok();
+    let checkout = cli::checkout::source_stdlib();
+    let stdlib = cli::version::stdlib_label(vendor.as_deref(), checkout.as_deref());
+    let facts = cli::host_exec::DriverFacts {
+        binary_path,
+        stdlib_kind: stdlib.kind.to_string(),
+        stdlib_path: stdlib.path.unwrap_or_default(),
+        commit: cli::version::COMMIT.to_string(),
+        built: cli::version::BUILD_TIMESTAMP.to_string(),
+        install_reason: cli::version::INSTALL_REASON.to_string(),
+        target_triple: cli::version::TARGET_TRIPLE.to_string(),
+        llvm_version: llvm::LLVM_VERSION.to_string(),
+        host_sysroot: sysroot::Sysroot::discover(None).display_root(),
+        stdin_tty: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+    };
+    match cli::host_exec::run_embedded_driver(&entry, &raw, &facts) {
+        Ok(outcome) => {
+            if outcome.request.is_some() {
+                run_stock_main(raw);
+                return;
+            }
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(outcome.stdout.as_bytes());
+            let _ = stdout.flush();
+            let mut stderr = std::io::stderr().lock();
+            let _ = stderr.write_all(outcome.stderr.as_bytes());
+            let _ = stderr.flush();
+            std::process::exit(outcome.code as i32);
+        }
+        Err(e) => {
+            eprint!("{e}");
+            if !e.ends_with('\n') {
+                eprintln!();
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
-    registry::install_transports();
     let raw: Vec<String> = std::env::args().collect();
+    if cli::host_exec::driver_selected() {
+        run_via_selfhost_driver(raw);
+        return;
+    }
+    run_stock_main(raw);
+}
+
+fn run_stock_main(raw: Vec<String>) {
+    registry::install_transports();
     let color_mode = cli::term::detect_color_mode(&raw);
     diagnostics::theme::set_color_mode(color_mode);
     let no_color_flag = raw.iter().any(|a| a == "--no-color");

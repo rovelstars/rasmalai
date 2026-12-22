@@ -466,6 +466,74 @@ fn optCountsForUsage(o: OptSpec, includeFlags: Bool): Bool {
     return o.kind != 0;
 }
 
+fn isGlobalOptName(name: String): Bool {
+    let globals = globalOptions();
+    let i = 0;
+    while i < globals.length() {
+        if globals[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn suppliedOnlyAtRoot(parsed: ParsedArgs, name: String): Bool {
+    let seenRoot = false;
+    let seenSub = false;
+    let i = 0;
+    while i < parsed.optNames.length() {
+        if parsed.optNames[i] == name {
+            let lvl = "";
+            if i < parsed.optLevels.length() {
+                lvl = parsed.optLevels[i];
+            }
+            if lvl.length() == 0 {
+                seenRoot = true;
+            } else {
+                seenSub = true;
+            }
+        }
+        i = i + 1;
+    }
+    return seenRoot && !seenSub;
+}
+
+fn conflictUsage(parsed: ParsedArgs, specs: Array<OptSpec>, levelPath: String, otherName: String): String {
+    let parts: Array<String> = ["rnx"];
+    if levelPath.length() > 0 {
+        parts.push(levelPath);
+    }
+    let seen: Array<String> = [];
+    let i = 0;
+    while i < parsed.optNames.length() {
+        let name = parsed.optNames[i];
+        let lvl = "";
+        if i < parsed.optLevels.length() {
+            lvl = parsed.optLevels[i];
+        }
+        if lvl == levelPath && name != otherName {
+            let dup = false;
+            let j = 0;
+            while j < seen.length() {
+                if seen[j] == name {
+                    dup = true;
+                }
+                j = j + 1;
+            }
+            if !dup {
+                seen.push(name);
+                let spec = specByName(specs, name);
+                if spec != null {
+                    parts.push(optUsageForm(spec as OptSpec));
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return parts.join(" ");
+}
+
 fn smartUsage(cmd: CmdSpec, isRoot: Bool, parsed: ParsedArgs, extraOpt: OptSpec?, includeFlags: Bool): String {
     let parts: Array<String> = ["rnx"];
     if !isRoot && cmd.path.length() > 0 {
@@ -482,7 +550,8 @@ fn smartUsage(cmd: CmdSpec, isRoot: Bool, parsed: ParsedArgs, extraOpt: OptSpec?
         if isExtra {
             foundExtra = true;
         }
-        if (hasOpt(parsed, o.name) && optCountsForUsage(o, includeFlags)) || isExtra {
+        let skipRootGlobal = !isRoot && isGlobalOptName(o.name) && suppliedOnlyAtRoot(parsed, o.name);
+        if !skipRootGlobal && ((hasOpt(parsed, o.name) && optCountsForUsage(o, includeFlags)) || isExtra) {
             anyUsed = true;
             optParts.push(optUsageForm(o));
         }
@@ -1209,11 +1278,7 @@ fn finishParse(parsed: ParsedArgs, current: CmdSpec, isRootLevel: Bool, levelCho
                     if oi < parsed.optLevels.length() {
                         levelPath = parsed.optLevels[oi];
                     }
-                    let prefix = "rnx";
-                    if levelPath.length() > 0 {
-                        prefix = prefix + " " + levelPath;
-                    }
-                    return errOutcome(parsed, current, "error: the argument '--" + spec1.longName + "' cannot be used with '--" + o2.longName + "'\n\nUsage: " + prefix + " " + optUsageForm(spec1) + "\n" + footer());
+                    return errOutcome(parsed, current, "error: the argument '--" + spec1.longName + "' cannot be used with '--" + o2.longName + "'\n\nUsage: " + conflictUsage(parsed, specs, levelPath, otherName) + "\n" + footer());
                 }
             }
         }

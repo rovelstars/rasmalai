@@ -18,8 +18,15 @@ import {
     HostRequest,
     unsupportedOutcome,
     renderRequest,
+    hostSentinelCode,
     modeOf
 } from "./seam";
+import {
+    colorAlwaysFor,
+    styleStdoutText,
+    styleStderrText,
+    hasNoColorIn
+} from "./color";
 import {
     BuildRecord,
     shortLine,
@@ -106,6 +113,36 @@ fn hasEnvInput(input: CliInput, key: String): Bool {
         i = i + 1;
     }
     return false;
+}
+
+fn hostMode(input: CliInput): Bool {
+    let v = envOfInput(input, "RNX_SELFHOST_DRIVER");
+    return v == "1" || v == "true";
+}
+
+fn emitHostRequest(input: CliInput, req: HostRequest): CliOutcome {
+    let out = envOfInput(input, "RNX_SEAM_REQUEST_OUT");
+    if out.length() > 0 {
+        let w = fs.writeText(out, renderRequest(req), .Overwrite);
+        if w.isErr() {
+            pass;
+        }
+    }
+    return new CliOutcome(hostSentinelCode(), "", "");
+}
+
+fn styledOutcome(input: CliInput, outcome: CliOutcome): CliOutcome {
+    if !colorAlwaysFor(input.argv) {
+        return outcome;
+    }
+    return new CliOutcome(outcome.code, styleStdoutText(outcome.stdout), styleStderrText(outcome.stderr));
+}
+
+fn styledVersionOutcome(input: CliInput, outcome: CliOutcome): CliOutcome {
+    if hasNoColorIn(input.argv) || !colorAlwaysFor(input.argv) {
+        return outcome;
+    }
+    return new CliOutcome(outcome.code, styleStdoutText(outcome.stdout), outcome.stderr);
 }
 
 fn withPrefix(outcome: CliOutcome, prefix: String): CliOutcome {
@@ -219,7 +256,11 @@ fn planBuild(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
         lines.push(rest[i]);
         i = i + 1;
     }
-    return unsupportedOutcome(new HostRequest("codegen", "build", lines));
+    let buildReq = new HostRequest("codegen", "build", lines);
+    if hostMode(input) {
+        return emitHostRequest(input, buildReq);
+    }
+    return unsupportedOutcome(buildReq);
 }
 
 fn planRun(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
@@ -245,7 +286,11 @@ fn planRun(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
         lines.push(rest[i]);
         i = i + 1;
     }
-    return unsupportedOutcome(new HostRequest("codegen", "run", lines));
+    let runReq = new HostRequest("codegen", "run", lines);
+    if hostMode(input) {
+        return emitHostRequest(input, runReq);
+    }
+    return unsupportedOutcome(runReq);
 }
 
 fn planTest(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
@@ -275,6 +320,9 @@ fn planTest(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
         i = i + 1;
     }
     let req = new HostRequest("schedule", "test", lines);
+    if hostMode(input) {
+        return emitHostRequest(input, req);
+    }
     let out = unsupportedOutcome(req);
     return new CliOutcome(out.code, out.stdout, prefixText + out.stderr);
 }
@@ -296,19 +344,19 @@ fn runCli(input: CliInput): CliOutcome {
     }
     let result = parseArgv(argv, input.envNames, input.envVals);
     if result.status == "help" {
-        return new CliOutcome(0, result.stdout, "");
+        return styledOutcome(input, new CliOutcome(0, result.stdout, ""));
     }
     if result.status == "version-long" {
-        return new CliOutcome(0, longVersionText(recordOf(input)), "");
+        return styledVersionOutcome(input, new CliOutcome(0, longVersionText(recordOf(input)), ""));
     }
     if result.status == "version-short" {
         return new CliOutcome(0, shortLine() + "\n", "");
     }
     if result.status == "error" {
-        return new CliOutcome(2, "", result.stderr);
+        return styledOutcome(input, new CliOutcome(2, "", result.stderr));
     }
     if result.status == "missing-sub" {
-        return new CliOutcome(2, "", result.stderr);
+        return styledOutcome(input, new CliOutcome(2, "", result.stderr));
     }
     let parsed = result.parsed;
     let leaf = result.leaf as CmdSpec;
@@ -364,6 +412,8 @@ fn runCli(input: CliInput): CliOutcome {
         outcome = runLint(parsed, input.cwd, hasEnvInput(input, "NO_COLOR"));
     } else if path == "check" {
         outcome = runCheck(parsed, input.cwd, verbose, quiet);
+    } else if path == "doc" && hostMode(input) {
+        outcome = emitHostRequest(input, new HostRequest("doc", "doc", planLines(parsed, leaf)));
     } else if path == "doc" {
         let docOut = runDoc(parsed, input.cwd);
         if quiet {
@@ -374,7 +424,12 @@ fn runCli(input: CliInput): CliOutcome {
     } else if path == "explain" {
         outcome = runExplain(posFirst(parsed, "code"));
     } else if path == "cpu-features" {
-        outcome = unsupportedOutcome(new HostRequest("cpu-features", "cpu-features", []));
+        let cpuReq = new HostRequest("cpu-features", "cpu-features", []);
+        if hostMode(input) {
+            outcome = emitHostRequest(input, cpuReq);
+        } else {
+            outcome = unsupportedOutcome(cpuReq);
+        }
     } else if path == "target list" {
         outcome = runTargetList(parsed);
     } else if path == "build" {
@@ -392,7 +447,7 @@ fn runCli(input: CliInput): CliOutcome {
     } else {
         outcome = unsupportedOutcome(new HostRequest(seamKindFor(path), path, planLines(parsed, leaf)));
     }
-    return withPrefix(outcome as CliOutcome, prefix);
+    return styledOutcome(input, withPrefix(outcome as CliOutcome, prefix));
 }
 
 fn renderPlanForTest(input: CliInput): String {

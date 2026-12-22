@@ -1,0 +1,203 @@
+use crate::{CompileConfig, RunOutcome, TestBackend, Value, run_files_cfg};
+use std::path::Path;
+
+pub const SELECT_ENV: &str = "RNX_SELFHOST_DRIVER";
+pub const REQUEST_ENV: &str = "RNX_SEAM_REQUEST_OUT";
+
+pub fn driver_selected_from(value: Option<&str>) -> bool {
+    matches!(value, Some("1") | Some("true"))
+}
+
+pub fn driver_selected() -> bool {
+    driver_selected_from(std::env::var(SELECT_ENV).ok().as_deref())
+}
+
+pub struct DriverFacts {
+    pub binary_path: String,
+    pub stdlib_kind: String,
+    pub stdlib_path: String,
+    pub commit: String,
+    pub built: String,
+    pub install_reason: String,
+    pub target_triple: String,
+    pub llvm_version: String,
+    pub host_sysroot: String,
+    pub stdin_tty: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SeamRequest {
+    pub kind: String,
+    pub command: String,
+    pub lines: Vec<(String, String)>,
+}
+
+pub fn parse_seam_request(text: &str) -> Option<SeamRequest> {
+    let mut lines = text.lines();
+    let first = lines.next()?;
+    let kind = first.strip_prefix("host-request kind=")?.to_string();
+    if kind.is_empty() {
+        return None;
+    }
+    let second = lines.next()?;
+    let command = second.strip_prefix("command=")?.to_string();
+    let mut pairs = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        match line.split_once('=') {
+            Some((key, value)) => pairs.push((key.to_string(), value.to_string())),
+            None => pairs.push((line.to_string(), String::new())),
+        }
+    }
+    Some(SeamRequest {
+        kind,
+        command,
+        lines: pairs,
+    })
+}
+
+pub struct EmbeddedOutcome {
+    pub code: i64,
+    pub stdout: String,
+    pub stderr: String,
+    pub request: Option<SeamRequest>,
+}
+
+fn set_env(key: &str, value: &str) {
+    unsafe { std::env::set_var(key, value) }
+}
+
+fn restore_env(key: &str, previous: Option<String>) {
+    match previous {
+        Some(value) => set_env(key, &value),
+        None => unsafe { std::env::remove_var(key) },
+    }
+}
+
+pub fn run_embedded_driver(
+    entry: &Path,
+    argv: &[String],
+    facts: &DriverFacts,
+) -> Result<EmbeddedOutcome, String> {
+    let dir = std::env::temp_dir().join(format!("rnx-selfhost-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let stdout_path = dir.join("stdout.txt");
+    let stderr_path = dir.join("stderr.txt");
+    let request_path = dir.join("request.txt");
+    let _ = std::fs::remove_file(&request_path);
+    let previous_select = std::env::var(SELECT_ENV).ok();
+    let previous_request = std::env::var(REQUEST_ENV).ok();
+    set_env(SELECT_ENV, "1");
+    set_env(REQUEST_ENV, &request_path.to_string_lossy());
+    let mut raw_args: Vec<String> = vec![
+        facts.binary_path.clone(),
+        facts.stdlib_kind.clone(),
+        facts.stdlib_path.clone(),
+        facts.commit.clone(),
+        facts.built.clone(),
+        facts.install_reason.clone(),
+        facts.target_triple.clone(),
+        facts.llvm_version.clone(),
+        facts.host_sysroot.clone(),
+        if facts.stdin_tty { "1" } else { "0" }.to_string(),
+        stdout_path.to_string_lossy().into_owned(),
+        stderr_path.to_string_lossy().into_owned(),
+    ];
+    raw_args.extend(argv.iter().skip(1).cloned());
+    let args: Vec<Value> = raw_args
+        .iter()
+        .map(|a| Value::Str(std::sync::Arc::from(a.clone())))
+        .collect();
+    let cfg = CompileConfig::default();
+    let prefer = frontend::native::NativePrefer::from_env();
+    frontend::fetch::suppress_local_override_warnings(true);
+    let result = run_files_cfg(
+        &entry.to_string_lossy(),
+        "Main",
+        args,
+        1,
+        TestBackend::Interpreter,
+        &cfg,
+        prefer,
+    );
+    frontend::fetch::suppress_local_override_warnings(false);
+    restore_env(SELECT_ENV, previous_select);
+    restore_env(REQUEST_ENV, previous_request);
+    let request = std::fs::read_to_string(&request_path)
+        .ok()
+        .and_then(|text| parse_seam_request(&text));
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    match result.outcome {
+        RunOutcome::Value(Value::Int(code)) => Ok(EmbeddedOutcome {
+            code,
+            stdout,
+            stderr,
+            request,
+        }),
+        RunOutcome::Value(other) => Err(format!(
+            "embedded driver returned non-integer status `{}`",
+            other.display()
+        )),
+        RunOutcome::Compile(failure) => {
+            let mut message = String::from("embedded driver failed to compile:\n");
+            for diag in &failure.diags {
+                message.push_str(&diag.message);
+                message.push('\n');
+            }
+            Err(message)
+        }
+        RunOutcome::Thrown(value) => Err(format!(
+            "embedded driver threw `{}`",
+            value.display()
+        )),
+        RunOutcome::Uncaught { message, .. } => {
+            Err(format!("embedded driver raised uncaught error: {message}"))
+        }
+        RunOutcome::Fatal { message, .. } => {
+            Err(format!("embedded driver fatal error: {message}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_values() {
+        assert!(driver_selected_from(Some("1")));
+        assert!(driver_selected_from(Some("true")));
+        assert!(!driver_selected_from(Some("0")));
+        assert!(!driver_selected_from(Some("")));
+        assert!(!driver_selected_from(None));
+    }
+
+    #[test]
+    fn seam_request_parses_rendered_plan() {
+        let text = "host-request kind=codegen\ncommand=build\nmode=release\nentry=Main\n--entry=<x>\n";
+        let req = parse_seam_request(text).expect("request parses");
+        assert_eq!(req.kind, "codegen");
+        assert_eq!(req.command, "build");
+        assert_eq!(
+            req.lines,
+            vec![
+                ("mode".to_string(), "release".to_string()),
+                ("entry".to_string(), "Main".to_string()),
+                ("--entry".to_string(), "<x>".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn seam_request_rejects_other_text() {
+        assert!(parse_seam_request("").is_none());
+        assert!(parse_seam_request("host-request kind=\ncommand=build\n").is_none());
+        assert!(parse_seam_request("host-request kind=codegen\n").is_none());
+        assert!(parse_seam_request("Checked cli (ok)\n").is_none());
+    }
+}

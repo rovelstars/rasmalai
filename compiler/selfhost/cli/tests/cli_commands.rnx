@@ -140,3 +140,38 @@ test fn seamPlanningAndFailLoud() {
     let deferred = runCli(makeInput(["rnx", "publish"], "."));
     assert(deferred.code == 1 && deferred.stderr.indexOf("'transport'") >= 0, "publish seam: " + deferred.stderr);
 }
+
+test fn hostModeCpuFeaturesEmitsRequest() {
+    let dir = scratchDir("hostcpu");
+    let reqPath = dir + "/request.txt";
+    let input = new CliInput(["rnx", "cpu-features"], Env.cwd(), false, ["RNX_SELFHOST_DRIVER", "RNX_SEAM_REQUEST_OUT"], ["1", reqPath], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+    let out = runCli(input);
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "host cpu sentinel: " + out.code.toString());
+    let text = fs.readText(reqPath).unwrap();
+    assert(text == "host-request kind=cpu-features\ncommand=cpu-features\n", "host cpu request: " + text);
+}
+
+test fn hostModeBuildEmitsCodegenRequest() {
+    let dir = scratchDir("hostbuild");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    return 0;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let input = new CliInput(["rnx", "build", "--debug"], dir, false, ["RNX_SELFHOST_DRIVER", "RNX_SEAM_REQUEST_OUT"], ["1", reqPath], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+    let out = runCli(input);
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "host build sentinel: " + out.code.toString() + " " + out.stderr);
+    let text = fs.readText(reqPath).unwrap();
+    assert(text.startsWith("host-request kind=codegen\ncommand=build\nmode=debug\nprofile=debug\n"), "host build request: " + text);
+    assert(text.indexOf("entry=Main") >= 0, "host build entry line: " + text);
+}
+
+test fn colorAlwaysBogusStyledAndPlainUnstyled() {
+    let esc = "\u{1b}";
+    let styled = runCli(makeInput(["rnx", "--color=always", "--bogus"], "."));
+    let expected = esc + "[1m" + esc + "[31merror:" + esc + "[0m unexpected argument '" + esc + "[31m--bogus" + esc + "[0m' found\n\n" + esc + "[1m" + esc + "[95mUsage:" + esc + "[0m " + esc + "[36mrnx" + esc + "[0m " + esc + "[36m--color" + esc + "[0m" + esc + "[35m " + esc + "[0m" + esc + "[35m<WHEN>" + esc + "[0m\n\nFor more information, try '" + esc + "[36m--help" + esc + "[0m'.\n";
+    assert(styled.code == 2 && styled.stderr == expected, "color bogus styled: " + styled.stderr);
+    let plain = runCli(makeInput(["rnx", "--bogus"], "."));
+    assert(plain.code == 2 && plain.stderr.indexOf(esc) < 0, "plain bogus unstyled");
+    let help = runCli(makeInput(["rnx", "--color=always", "--help"], "."));
+    assert(help.code == 0 && help.stdout.indexOf(esc + "[1m" + esc + "[95mUsage:" + esc + "[0m " + esc + "[36mrnx" + esc + "[0m " + esc + "[35m[OPTIONS]" + esc + "[0m") >= 0, "color help usage styled");
+    assert(help.stdout.indexOf(esc + "[1m" + esc + "[95mCommands:" + esc + "[0m") >= 0, "color help commands header styled");
+}

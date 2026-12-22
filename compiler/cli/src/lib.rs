@@ -12,6 +12,7 @@ pub mod delta;
 pub mod dev;
 pub mod fix;
 pub mod fmt;
+pub mod host_exec;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod mesh_proto;

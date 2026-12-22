@@ -17,9 +17,18 @@ export {
     HostRequest,
     renderRequest,
     unsupportedOutcome,
+    hostSentinelCode,
     modeOf,
     profileOf
 } from "./seam";
+export {
+    colorAlwaysFor,
+    styleStdoutText,
+    styleStderrText,
+    styleHelpText,
+    styleErrorText,
+    styleVersionText
+} from "./color";
 export {
     ParsedArgs,
     ParseResult,

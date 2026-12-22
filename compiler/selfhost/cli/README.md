@@ -274,3 +274,162 @@ bootstrap fixed-point run) is in the phase report.
 - `rnx build` on the tools runner fails with S201 (large entry),
   so transcripts run through one batched JIT invocation plus
   single `rnx run` fixture invocations.
+
+## Phase 9b: the Rust host executor
+
+Selection is the `RNX_SELFHOST_DRIVER` environment variable (`1`
+or `true`). An argv flag was rejected because it would change the
+clap surface this port reproduces byte for byte. With the variable
+unset, the stock binary runs its original `main` body unchanged.
+
+### How the stock binary executes the rnx driver
+
+AOT building the driver entry was tried first and is blocked.
+`rnx build` on `tools/runner.rnx` and on the thinner
+`tools/hostentry.rnx` both fail with:
+
+```
+error[S201]: untrusted path mutation: delegated argument modified before reaching `fs:write` sink `__rnx_fs_write_text`
+```
+
+Splitting the entry does not fix this. The capability trace runs
+over the whole import graph, and the mutated-delegated-path sink
+sits inside the landed fmt and doc writers, not in the entry file.
+An ambient `fs:write` grant for the driver package is the other
+route, but that is a capability decision for a later phase, not
+entry surgery.
+
+The host therefore embeds the driver with the interpreter backend
+through the library entry point `run_files_cfg` (the same loader
+`rnx run --backend interpreter` uses), executing
+`tools/hostentry.rnx`. The interpreter backend was chosen over
+cranelift/llvm JIT embedding for two measured reasons: captured
+driver output stays separated into stdout and stderr files (the
+JIT path writes both to the real file descriptors, which is fine
+for a terminal but gives the host nothing to suppress when a seam
+request follows), and interpreter startup avoids compiling the
+whole driver graph to native code inside the host process. Warm
+startup is about 0.09s per invocation against 0.01s for the stock
+binary on help and error paths; the first load in a cold package
+cache measured 1.85s. Determinism is unaffected: the interpreter
+is the reference backend.
+
+Protocol: in host mode the driver writes the rendered
+`HostRequest` (the `renderRequest` format from `seam.rnx`) to the
+file named by `RNX_SEAM_REQUEST_OUT` and returns the sentinel
+outcome (exit code 71, empty stdout and stderr). `hostentry.rnx`
+writes the driver outcome stdout and stderr to host-chosen files
+and returns the outcome code. The Rust side
+(`compiler/cli/src/host_exec.rs`, selected in `main.rs`) then
+either prints the captured text and exits with that code, or, when
+a request file is present, re-enters the stock main path with the
+original argv. Re-entry runs the existing clap parse, resolved
+config installation, and `cmd::dispatch`, so codegen (cranelift
+and llvm pipelines in the cli library), linking (the cc/mmap
+linker half), test scheduling (`test_runner`), and process spawns
+(cargo, rustc, clang) are the stock implementations, byte for
+byte. The request `kind` and `command` fields decide routing; the
+`key=value` lines are carried for audit and future use. The driver
+has already validated planning (mode, opt level, backend,
+deny-perf-lints, context root, no-project) before emitting, and
+those errors keep driver-produced text and exit codes.
+
+Host facts (binary path, stdlib label, commit, built stamp,
+install reason, target triple, llvm version, host sysroot, stdin
+tty) are computed in `main.rs` from the same sources the stock
+version record uses (`cli::version` constants, `stdlib_label`,
+`checkout::source_stdlib`), so `--version` and `--print sysroot`
+stay byte-identical.
+
+### Seam disposition in 9b
+
+Executed by the host: `codegen` for `build` and `run`, `schedule`
+for `test`, `cpu-features`, and `doc`. The doc case is the ambient
+grant: the runtime protected-path check (`is_protected_path` in
+`compiler/runtime/src/native/io.rs`) has no grant API the cli
+crate can call, and it traps any write under a `target` segment
+below a manifest root, which is where doc output lives by
+definition. The host grant is structural: in host mode the driver
+emits a `doc` request and the stock dispatch performs the writes
+in the host process, outside the interpreter fs sandbox. A pure
+`rnx run` of the driver still hits S301 for `doc`; that is
+recorded here rather than worked around with a chdir trick.
+
+Still fail-loud with the 9a named seam errors: `bench` and
+`timings` (`schedule`), `check --expand-macros` and
+`check --package` (`spawn`), and the whole transport and
+deferred-whole families from the 9a boundary table (repl, dev,
+watch, lsp, mcp, node, publish family, registry commands,
+sysroot actions, cache, init, setup, permissions, completions,
+pack, unpack, audit, bridge, task execution, x). In host mode
+`doc --serve`, `--open`, `--stdlib`, and `--package` ride the
+whole-command doc request to the stock handlers.
+
+`cpu-features` in pure driver mode stays a seam request. Answering
+it in rnx was tried: `import { fn __rnx_cpu_features(): Int } from
+runtime "core"` is rejected with E108 because `__rnx_*` runtime
+internals may only be imported from registry-verified `@std/*`
+packages, and the cli driver is not one. The host answers it
+through the stock handler (`runtime::native::cpu_features`).
+
+### Aura coloring in 9b
+
+`color.rnx` styles driver output when the raw-argv scan resolves
+to always (the `term::detect_color_mode` rules, last wins, with
+the yes/true and no/false synonyms). The clap styles from
+`compiler/cli/src/styles.rs` map to: headers bold bright magenta,
+literals cyan, placeholders magenta, the `error:` label bold red,
+valid suggestions bright green, invalid values red. The long
+version record uses the diagnostics theme 256-color codes
+(purple 141 for the version, muted 242 for field names, cyan 117
+for commit, green 122 for a non-registry stdlib kind), matching
+`version.rs` field rendering. Styling is a post-processor over
+the plain driver text, applied centrally in `runCli` to stdout
+(help and version shapes) and stderr (clap error templates and
+help-on-stderr shapes). Custom errors that merely start with
+`error:` (for example the deny-perf-lints and no-project texts)
+are left plain, as the stock binary leaves them plain.
+
+Two parse-side usage fixes landed with this so the styled output
+also matches where `--color=always` itself is a supplied
+argument: subcommand error usages no longer list global options
+supplied at the root level (clap positions them by level), and
+conflict usages list the supplied options at that level in argv
+order, excluding the conflicting partner.
+
+Remaining known color deviations: `rnx --help=x` at the root
+prints a clap alternation usage (`<--no-color|--color <WHEN>|...>`)
+that the port renders as a smart usage instead, and diagnostic
+rendering for `check` and `lint` under `--color=always` stays
+plain because `checkdoc.rnx` renders with `AuraTheme.plain()`.
+
+### 9b verification summary
+
+Pure runner matrix against the 9a oracle: 202 of 203 comparable
+cases byte-identical (stdout, stderr, and exit code). The two
+excluded cases (`fmt` and `lint` with cwd `/tmp`) walk the whole
+temp directory and their oracle bytes depend on unrelated temp
+state. The one remaining diff is `cpu-features`, seam by design
+in pure mode; it is identical through the host path. The two
+`--color=always` matrix cases now match.
+
+Host path transcripts against the stock binary: help, version,
+cpu-features, parse errors, target list, and explain cases are
+byte-identical. `run` fixtures (default, llvm, and interpreter
+backends) are identical including exit code. `build` fixtures
+produce byte-identical artifacts in release mode (debug artifacts
+differ run to run even oracle against oracle; the host matters
+not) and identical product behavior; build and test transcripts
+differ only in per-pass millisecond timings, which vary between
+two stock runs as well. `doc` and `doc --json` produce identical
+output files. Evidence is under `target/9b-out/` in the working
+tree (not committed).
+
+### Remaining for 9c
+
+The bootstrap fixed point: AOT-build the rnx driver with a driver
+built by the rnx driver, which needs the S201 ambient grant
+decision above. After that, the still-fail-loud families (bench
+timings execution, check package mode, transport commands) move
+over the same seam, and diagnostics coloring under
+`--color=always` replaces the plain theme in `checkdoc.rnx`.

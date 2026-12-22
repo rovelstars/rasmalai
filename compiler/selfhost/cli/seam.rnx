@@ -40,6 +40,10 @@ fn unsupportedOutcome(req: HostRequest): CliOutcome {
     return new CliOutcome(1, "", "error[E108]: host seam request '" + req.kind + "' for '" + req.commandPath + "' is not supported in this build\n");
 }
 
+export fn hostSentinelCode(): Int {
+    return 71;
+}
+
 fn modeOf(path: String, flagPresent: Bool): String {
     if path == "dev" {
         return "dev";

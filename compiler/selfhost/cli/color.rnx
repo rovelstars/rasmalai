@@ -1,0 +1,552 @@
+fn escSeq(): String {
+    return "\u{1b}";
+}
+
+fn wrapCode(code: String, text: String): String {
+    return code + text + escSeq() + "[0m";
+}
+
+fn hdrCode(): String {
+    return escSeq() + "[1m" + escSeq() + "[95m";
+}
+
+fn litCode(): String {
+    return escSeq() + "[36m";
+}
+
+fn plhCode(): String {
+    return escSeq() + "[35m";
+}
+
+fn errCode(): String {
+    return escSeq() + "[1m" + escSeq() + "[31m";
+}
+
+fn invCode(): String {
+    return escSeq() + "[31m";
+}
+
+fn valCode(): String {
+    return escSeq() + "[92m";
+}
+
+fn chAt(s: String, i: Int): String {
+    return s.slice(i, i + 1);
+}
+
+fn startsAt(s: String, prefix: String, i: Int): Bool {
+    return s.slice(i, i + prefix.length()) == prefix;
+}
+
+fn foldCode(c: Int): Int {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+fn eqFold(s: String, target: String): Bool {
+    if s.length() != target.length() {
+        return false;
+    }
+    let i = 0;
+    while i < s.length() {
+        if foldCode(s.charCodeAt(i)) != foldCode(target.charCodeAt(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn trimSpaces(s: String): String {
+    let start = 0;
+    let end = s.length();
+    while start < end && s.charCodeAt(start) == 32 {
+        start = start + 1;
+    }
+    while end > start && s.charCodeAt(end - 1) == 32 {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+
+fn colorModeOf(value: String): String {
+    let v = trimSpaces(value);
+    if eqFold(v, "auto") {
+        return "auto";
+    }
+    if eqFold(v, "always") || eqFold(v, "yes") || eqFold(v, "true") {
+        return "always";
+    }
+    if eqFold(v, "never") || eqFold(v, "no") || eqFold(v, "false") {
+        return "never";
+    }
+    return "";
+}
+
+fn detectMode(argv: Array<String>): String {
+    let mode = "auto";
+    let i = 1;
+    while i < argv.length() {
+        let arg = argv[i];
+        if arg == "--no-color" {
+            mode = "never";
+        } else if arg.startsWith("--color=") {
+            let m = colorModeOf(arg.slice(8, arg.length()));
+            if m.length() > 0 {
+                mode = m;
+            }
+        } else if arg == "--color" {
+            if i + 1 < argv.length() {
+                let m2 = colorModeOf(argv[i + 1]);
+                if m2.length() > 0 {
+                    mode = m2;
+                }
+                i = i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return mode;
+}
+
+fn hasNoColorToken(argv: Array<String>): Bool {
+    let i = 0;
+    while i < argv.length() {
+        if argv[i] == "--no-color" {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn colorAlwaysFor(argv: Array<String>): Bool {
+    return detectMode(argv) == "always";
+}
+
+fn scanPlaceholderEnd(s: String, i: Int): Int {
+    let closeCh = ">";
+    if chAt(s, i) == "[" {
+        closeCh = "]";
+    }
+    let j = i;
+    while j < s.length() && chAt(s, j) != closeCh {
+        j = j + 1;
+    }
+    if j < s.length() {
+        j = j + 1;
+    }
+    while j < s.length() && chAt(s, j) == "." {
+        j = j + 1;
+    }
+    return j;
+}
+
+fn styleValueForm(s: String, i: Int, out: Array<String>): Int {
+    if startsAt(s, "[=", i) {
+        out.push(wrapCode(plhCode(), "[="));
+        i = i + 2;
+        let j = scanPlaceholderEnd(s, i);
+        out.push(wrapCode(plhCode(), s.slice(i, j)));
+        i = j;
+        if i < s.length() && chAt(s, i) == "]" {
+            out.push(wrapCode(plhCode(), "]"));
+            i = i + 1;
+        }
+        return i;
+    }
+    if i < s.length() && chAt(s, i) == " " && i + 1 < s.length() && chAt(s, i + 1) == "<" {
+        out.push(wrapCode(plhCode(), " "));
+        i = i + 1;
+        let j2 = scanPlaceholderEnd(s, i);
+        out.push(wrapCode(plhCode(), s.slice(i, j2)));
+        i = j2;
+        return i;
+    }
+    return i;
+}
+
+fn styleUsageRest(rest: String): String {
+    let out: Array<String> = [];
+    let n = rest.length();
+    let i = 0;
+    let pathStart = 0;
+    let pathEnd = 0;
+    while i < n {
+        let j = i;
+        while j < n && chAt(rest, j) != " " {
+            j = j + 1;
+        }
+        let w = rest.slice(i, j);
+        if w.length() > 0 && chAt(w, 0) != "-" && chAt(w, 0) != "<" && chAt(w, 0) != "[" {
+            pathEnd = j;
+            if j < n {
+                let k = j + 1;
+                let m = k;
+                while m < n && chAt(rest, m) != " " {
+                    m = m + 1;
+                }
+                if m > k && chAt(rest, k) != "-" && chAt(rest, k) != "<" && chAt(rest, k) != "[" {
+                    i = j + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        break;
+    }
+    if pathEnd > pathStart {
+        out.push(wrapCode(litCode(), rest.slice(pathStart, pathEnd)));
+        i = pathEnd;
+    }
+    while i < n {
+        let c = chAt(rest, i);
+        if c == " " {
+            out.push(" ");
+            i = i + 1;
+            continue;
+        }
+        if startsAt(rest, "[--", i) {
+            out.push(wrapCode(litCode(), "[--"));
+            i = i + 3;
+            if i < n && chAt(rest, i) == " " {
+                out.push(wrapCode(plhCode(), " "));
+                i = i + 1;
+            }
+            let j2 = scanPlaceholderEnd(rest, i);
+            out.push(wrapCode(plhCode(), rest.slice(i, j2)));
+            i = j2;
+            if i < n && chAt(rest, i) == "]" {
+                out.push(wrapCode(litCode(), "]"));
+                i = i + 1;
+            }
+            continue;
+        }
+        if c == "<" || c == "[" {
+            let j3 = scanPlaceholderEnd(rest, i);
+            out.push(wrapCode(plhCode(), rest.slice(i, j3)));
+            i = j3;
+            continue;
+        }
+        if c == "-" {
+            let j4 = i;
+            while j4 < n && chAt(rest, j4) != " " && chAt(rest, j4) != "<" && chAt(rest, j4) != "[" {
+                j4 = j4 + 1;
+            }
+            out.push(wrapCode(litCode(), rest.slice(i, j4)));
+            i = j4;
+            i = styleValueForm(rest, i, out);
+            continue;
+        }
+        let j5 = i;
+        while j5 < n && chAt(rest, j5) != " " {
+            j5 = j5 + 1;
+        }
+        out.push(wrapCode(litCode(), rest.slice(i, j5)));
+        i = j5;
+    }
+    return out.join("");
+}
+
+fn styleUsageLine(line: String): String {
+    return wrapCode(hdrCode(), "Usage:") + " " + styleUsageRest(line.slice(7, line.length()));
+}
+
+fn styleOptionLine(line: String): String {
+    let out: Array<String> = [];
+    let n = line.length();
+    let i = 0;
+    while i < n && chAt(line, i) == " " {
+        i = i + 1;
+    }
+    out.push(line.slice(0, i));
+    while i < n {
+        if startsAt(line, "  ", i) {
+            break;
+        }
+        let c = chAt(line, i);
+        if c == "-" {
+            let j = i;
+            while j < n && chAt(line, j) != " " && chAt(line, j) != "<" && chAt(line, j) != "[" && chAt(line, j) != "," {
+                j = j + 1;
+            }
+            out.push(wrapCode(litCode(), line.slice(i, j)));
+            i = j;
+            i = styleValueForm(line, i, out);
+            continue;
+        }
+        if startsAt(line, ", ", i) {
+            out.push(", ");
+            i = i + 2;
+            continue;
+        }
+        break;
+    }
+    out.push(line.slice(i, n));
+    return out.join("");
+}
+
+fn leadingSpaces(s: String): Int {
+    let i = 0;
+    while i < s.length() && s.charCodeAt(i) == 32 {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn styleHelpText(text: String): String {
+    let lines = text.split("\n");
+    let out: Array<String> = [];
+    let section = "";
+    let idx = 0;
+    while idx < lines.length() {
+        let line = lines[idx];
+        if line.startsWith("Usage: ") {
+            out.push(styleUsageLine(line));
+            section = "";
+        } else if line == "Commands:" || line == "Options:" || line == "Arguments:" {
+            out.push(wrapCode(hdrCode(), line));
+            section = line.slice(0, line.length() - 1);
+        } else if line == "Examples:" {
+            section = "";
+            out.push(line);
+        } else if section == "Commands" && leadingSpaces(line) == 2 && trimSpaces(line).length() > 0 {
+            let j = 2;
+            while j < line.length() && chAt(line, j) != " " {
+                j = j + 1;
+            }
+            out.push("  " + wrapCode(litCode(), line.slice(2, j)) + line.slice(j, line.length()));
+        } else if section == "Arguments" && leadingSpaces(line) == 2 && trimSpaces(line).length() > 0 {
+            let j2 = 2;
+            while j2 < line.length() && chAt(line, j2) != " " {
+                j2 = j2 + 1;
+            }
+            out.push("  " + wrapCode(plhCode(), line.slice(2, j2)) + line.slice(j2, line.length()));
+        } else if section == "Options" && leadingSpaces(line) <= 6 && trimSpaces(line).startsWith("-") {
+            out.push(styleOptionLine(line));
+        } else {
+            out.push(line);
+        }
+        idx = idx + 1;
+    }
+    return out.join("\n");
+}
+
+fn quotedSpans(line: String): Array<Int> {
+    let marks: Array<Int> = [];
+    let i = 0;
+    while i < line.length() {
+        if chAt(line, i) == "'" {
+            marks.push(i);
+            let j = i + 1;
+            while j < line.length() && chAt(line, j) != "'" {
+                j = j + 1;
+            }
+            if j < line.length() {
+                marks.push(j);
+                i = j + 1;
+                continue;
+            }
+            break;
+        }
+        i = i + 1;
+    }
+    return marks;
+}
+
+fn restyleQuoted(line: String, marks: Array<Int>, secondLiteral: Bool, firstInvalid: Bool): String {
+    let parts: Array<String> = [];
+    let prev = 0;
+    let s = 0;
+    while s + 1 < marks.length() {
+        let a = marks[s];
+        let b = marks[s + 1];
+        parts.push(line.slice(prev, a + 1));
+        let code = invCode();
+        if secondLiteral && s == 2 {
+            code = litCode();
+        }
+        if !firstInvalid && s == 0 {
+            code = valCode();
+        }
+        parts.push(wrapCode(code, line.slice(a + 1, b)));
+        prev = b;
+        s = s + 2;
+    }
+    parts.push(line.slice(prev, line.length()));
+    return parts.join("");
+}
+
+fn errorTemplateKind(first: String): String {
+    if first.startsWith("error: unexpected argument '") {
+        return "unexpected-argument";
+    }
+    if first.startsWith("error: unrecognized subcommand '") {
+        return "unrecognized-subcommand";
+    }
+    if first.startsWith("error: invalid value '") {
+        return "invalid-value";
+    }
+    if first.startsWith("error: a value is required for '") {
+        return "value-required";
+    }
+    if first.startsWith("error: the argument '") {
+        return "argument";
+    }
+    if first.startsWith("error: unexpected value '") {
+        return "unexpected-value";
+    }
+    if first.startsWith("error: the following required arguments were not provided:") {
+        return "required";
+    }
+    return "";
+}
+
+fn styleErrorText(text: String): String {
+    let lines = text.split("\n");
+    if lines.length() == 0 {
+        return text;
+    }
+    let first = lines[0];
+    let kind = errorTemplateKind(first);
+    if kind.length() == 0 {
+        return text;
+    }
+    let marks = quotedSpans(first);
+    let secondLit = kind == "invalid-value" || kind == "unexpected-value";
+    let restyled = restyleQuoted(first, marks, secondLit, true);
+    lines[0] = errCode() + "error:" + escSeq() + "[0m" + restyled.slice(6, restyled.length());
+    let inRequired = kind == "required";
+    let idx = 1;
+    while idx < lines.length() {
+        let line = lines[idx];
+        if inRequired && leadingSpaces(line) == 2 && trimSpaces(line).length() > 0 && !line.startsWith("  tip:") {
+            lines[idx] = "  " + wrapCode(valCode(), line.slice(2, line.length()));
+        } else if line.startsWith("Usage: ") {
+            lines[idx] = styleUsageLine(line);
+            inRequired = false;
+        } else if line == "For more information, try '--help'." {
+            lines[idx] = "For more information, try '" + wrapCode(litCode(), "--help") + "'.";
+        } else if line.startsWith("  [possible values: ") && line.endsWith("]") {
+            let inner = line.slice(20, line.length() - 1);
+            let vals = inner.split(", ");
+            let wrapped: Array<String> = [];
+            let vi = 0;
+            while vi < vals.length() {
+                wrapped.push(wrapCode(valCode(), vals[vi]));
+                vi = vi + 1;
+            }
+            lines[idx] = "  [possible values: " + wrapped.join(", ") + "]";
+        } else if line.startsWith("  tip:") {
+            let body = line.slice(6, line.length());
+            let marks2 = quotedSpans(body);
+            let toPass = body.startsWith(" to pass");
+            let parts: Array<String> = [];
+            let prev = 0;
+            let s2 = 0;
+            let spanIdx = 0;
+            while s2 + 1 < marks2.length() {
+                let a2 = marks2[s2];
+                let b2 = marks2[s2 + 1];
+                let content = body.slice(a2 + 1, b2);
+                parts.push(body.slice(prev, a2 + 1));
+                let code2 = valCode();
+                if toPass && spanIdx == 0 {
+                    code2 = invCode();
+                }
+                if content == "--" {
+                    code2 = invCode();
+                }
+                parts.push(wrapCode(code2, content));
+                prev = b2;
+                s2 = s2 + 2;
+                spanIdx = spanIdx + 1;
+            }
+            parts.push(body.slice(prev, body.length()));
+            lines[idx] = "  " + wrapCode(valCode(), "tip:") + parts.join("");
+        } else {
+            inRequired = false;
+        }
+        idx = idx + 1;
+    }
+    return lines.join("\n");
+}
+
+fn mutCode(): String {
+    return escSeq() + "[38;5;242m";
+}
+
+fn purCode(): String {
+    return escSeq() + "[38;5;141m";
+}
+
+fn cyan256Code(): String {
+    return escSeq() + "[38;5;117m";
+}
+
+fn grnCode(): String {
+    return escSeq() + "[38;5;122m";
+}
+
+fn styleVersionText(text: String): String {
+    let lines = text.split("\n");
+    let out: Array<String> = [];
+    let idx = 0;
+    while idx < lines.length() {
+        let line = lines[idx];
+        if idx == 0 && line.startsWith("rnx ") {
+            out.push("rnx " + wrapCode(purCode(), line.slice(4, line.length())));
+        } else if leadingSpaces(line) == 10 && line.length() > 10 {
+            out.push("          " + wrapCode(mutCode(), line.slice(10, line.length())));
+        } else if leadingSpaces(line) == 2 && line.length() >= 9 {
+            let name = line.slice(2, 9);
+            let trimmed = trimSpaces(name);
+            let value = line.slice(10, line.length());
+            if trimmed == "commit" {
+                value = wrapCode(cyan256Code(), value);
+            } else if trimmed == "stdlib" {
+                if value == "registry cache" {
+                    value = wrapCode(mutCode(), value);
+                } else {
+                    value = wrapCode(grnCode(), value);
+                }
+            }
+            out.push("  " + wrapCode(mutCode(), name) + " " + value);
+        } else {
+            out.push(line);
+        }
+        idx = idx + 1;
+    }
+    return out.join("\n");
+}
+
+fn looksLikeVersion(text: String): Bool {
+    return text.startsWith("rnx ") && text.contains("\n\n  commit");
+}
+
+fn looksLikeHelp(text: String): Bool {
+    return (text.contains("\nUsage: rnx") || text.startsWith("Usage: rnx")) && (text.contains("\nCommands:") || text.contains("\nOptions:") || text.contains("\nArguments:"));
+}
+
+fn styleStdoutText(text: String): String {
+    if looksLikeVersion(text) {
+        return styleVersionText(text);
+    }
+    if looksLikeHelp(text) {
+        return styleHelpText(text);
+    }
+    return text;
+}
+
+fn styleStderrText(text: String): String {
+    if looksLikeHelp(text) {
+        return styleHelpText(text);
+    }
+    return styleErrorText(text);
+}
+
+fn hasNoColorIn(argv: Array<String>): Bool {
+    return hasNoColorToken(argv);
+}
