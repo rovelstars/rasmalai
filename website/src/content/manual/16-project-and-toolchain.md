@@ -1648,6 +1648,27 @@ RNX_MESH=1 rnx build
 
 The coordinator speaks TLS with the certificate fingerprint from the node's beacon, unless `RNX_MESH_INSECURE=1` selects plaintext. The shared token comes from `RNX_MESH_TOKEN` only. Scheduling estimates local and remote time from past runs stored in `.rnx-cache/mesh-stats.json`, measured bandwidth, and chunks the node already holds; small actions below 300 ms estimated local time stay local. After the artifact line, the build prints one summary line, for example `mesh: 1 remote, 0 local, 0 cache hits · 1.2 MiB transferred · 1 nodes used`. When no node answers discovery the line is `mesh: no nodes found, building locally` on stderr. Per-action lines appear with `--verbose`. A node that fails three times is dropped for the rest of the build, with a warning naming the node.
 
+#### Current limits
+
+Be clear about what mesh does not do, because the name sounds bigger than the feature:
+
+- Only missing standard library products move. The coordinator compares the seeded `@std/*` pin against the local product cache and distributes what is missing. Your project packages, workspace members, Rust bridge builds, and test runs are never sent to a node. They build and run locally, in parallel, with `--jobs`.
+- The standard library set is fixed for a given pin, so this is a one-time cost per machine. Once the products are in the local cache (built locally, fetched from a node, or installed from a release), every later build is a cache hit and mesh has no work left to do. Mesh saves repeated cold-start compiles across machines; it does not speed up a warm machine.
+- One build at a time per coordinator. Missing products are dispatched one after another (each to the node whose estimate is best), with one exception: if that node runs well past its estimate, the same build is duplicated on a second node and the slower attempt is cancelled when the first finishes. Ten nodes on the LAN do not give one build ten-way parallelism. A node's `--slots` limit caps its concurrent actions, not how one coordinator fans out.
+- Remote only when the estimate says so. If transfer plus remote build time is not clearly better than building locally, the product stays local. Any mesh failure (no nodes, bad token, timeout, worker error) also falls back to a local build. Mesh can never fail your build.
+- Storage is per node and short-lived by default. RAM mode discards everything when the daemon stops. Disk mode persists under `~/.cache/rnx/mesh-cas` until the idle sweep removes it. There is no shared cache across nodes beyond what a coordinator transfers during a build.
+- LAN trust only. A node runs accepted build actions with your user privileges on that machine. Token and TLS limit who can ask; they do not sandbox what an accepted action does.
+
+#### Future goals
+
+Mesh today is a cold-start aid for standard library products. The larger goal, not yet implemented or scheduled, is a general distributed build:
+
+- Every build action becomes distributable, not only `@std` products: workspace packages and Rust bridge builds included, since those are the costs that grow without bound as a project grows.
+- Slot-aware scheduling across nodes, so one build fans its independent actions out over all reachable nodes instead of sending them one at a time.
+- A shared content-addressed cache, so an artifact built anywhere is fetched (not rebuilt) everywhere, and nodes warm each other instead of each cold-starting alone.
+
+Nothing here is committed to a release. The current limits are the honest description of what ships: mesh removes duplicate first-build compiles of a fixed product set across trusted machines, and nothing more.
+
 ## Summary
 
 - `Project.config` (`project`, `registry`, `dependencies`) with SemVer 2.0 requirements; `Project.deplock` plus `--locked` for repeatable builds; `workspace` for monorepos.
@@ -1657,3 +1678,4 @@ The coordinator speaks TLS with the certificate fingerprint from the node's beac
 - `-O/--opt-level` plus `--time-passes`/`--trace`/`--perf-map`; mold then LLD then system linker; `--release` is byte-identical.
 - `rnx lsp` plus Neovim/Helix/VS Code/Zed presets plus the Tree-sitter grammar; tests validate every preset file.
 - Every diagnostic has a code, a span, and a fix hint; the registry is specified in [Diagnostics Directory](/manual/17-diagnostics-directory).
+- `rnx node` plus `rnx build --mesh` distribute missing `@std` products only; see [Mesh build nodes](#mesh-build-nodes) for the current limits.
