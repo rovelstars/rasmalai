@@ -149,8 +149,9 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   monomorph-driven variant table with `suffix_for_rust_type`
   naming, adjacent dedup and single-variant suffix collapse,
   per-variant suffixed registration (key, rnx name, destroy
-  symbol, and `(item_id, suffix)` by-id keys), the `generic
-  opaque type has no monomorph binding` report behind the
+  symbol, and `(item_id, suffix)` by-id keys) with the oracle's
+  external `{name}{arg_suffix}` key branch for external entries,
+  the `generic opaque type has no monomorph binding` report behind the
   owner/value-shape/by-value gate, and the owner-class resolution
   the landed fn-loop gates consume (instance-suffix by-id lookup,
   def-path hit, and the `owner + suffix` key fallback). The
@@ -739,6 +740,36 @@ test for the ambiguous or alias registration arms, so these four are
 port-side additions in the Rust test shape (the gate-slice precedent).
 Perf bytes are unchanged at 1186513 and 220521.
 
+The external-key slice extends the probe with `extkeyowner`,
+`extkeysets`, and `harvestowner` (51 mirrored fixtures, all
+byte-identical), a copy of the oracle probe crate in
+`target/abi15-out/oracle-probe/`, with dumps in
+`target/abi15-out/evidence-oracle/` and
+`target/abi15-out/evidence-rnx/`; the 48 prior fixture dumps
+regenerate byte-identical on both sides against the untouched
+`target/abi14-out/` baseline. The three cases pin the owner-side
+registration end to end: `extkeyowner` registers an owner-only
+generic opaque with no local shape item under the external
+`{name}{arg_suffix}` key (`Box2String`, fed by the single `String`
+monomorph) with the base class name, the defining rust path, and
+the `(owner-id, suffix)` by-id key value; `extkeysets` pins the
+external-args sets feeding the generics independently of the
+monomorph pool (the `f32` monomorph collapses to the base suffix
+while the key and generic text carry `String` from the qualified
+`host::Box2<String>` reference); `harvestowner` registers a
+non-method owner through the owner push (the owner pass covers
+every reachable owned item, not just methods) under the bare
+external key with an empty arg suffix, and its associated `new`
+lowers as the owner-class static exactly as the oracle does. The
+fn-loop owner gate now keys on owner presence instead of item
+kind, matching the oracle for owned associated functions. Ported
+`#[cfg(test)]` cases added to `tests/abi.rnx`: the external
+arg-suffix owner key with its by-id value, and the non-method
+owner push registration (the Rust suite has no direct test for
+either arm, so these are port-side additions in the Rust test
+shape, the gate-slice precedent). Perf bytes are unchanged at
+1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1018,19 +1049,19 @@ Deferred to later Phase 7 slices, with their tests:
   media-state and seeded-bitflag rejects (state-driven through
   `AbiState`; the workspace wiring that populates them stays with
   the workspace slice), generic-def delegation to the
-  specialization pass, and the plain registration branch. What
-  stays unported around it: the harvest loop's owner push for
-  non-method owners (the owner pass still filters `kind == Method`),
+  specialization pass, and the plain registration branch. The owner
+  pass covers every reachable owned item, so the harvest loop's owner
+  push registers non-method owners too (associated functions and
+  consts), deduped against the earlier registrations exactly as the
+  oracle's `out.contains_key` does. What stays unported around it:
   the routed clean-parts arm and the routed-twin machinery (routing
   stays with the workspace slice), the borrower-path and
   defining-external rust_path arms (the plain branch uses the
   clean-path join and the crate-rooted single-segment form), the
   externals-lookup rust_path arm and the `externals_match_is_twin`
   exemption (a struct or enum match skips without the twin
-  exemption), the owner-only external key branch (owner entries keep
-  the bare owner key; the `{name}{arg_suffix}` form differs only when
-  external args feed the owner's generics), the trait and type-alias
-  reason gates in the variant loop, and the local-canonical rewrite
+  exemption), the trait and type-alias reason gates in the variant
+  loop, and the local-canonical rewrite
   inside the specialization body (it stays module-plus-clean-path
   there). The canonical/ambiguous/alias resolution, the
   `defined_by_id` and `alias_reexports` plumbing, the `local_canonical`
@@ -1047,13 +1078,20 @@ Deferred to later Phase 7 slices, with their tests:
   gate, because `owner_names` and `by_value_names` are subsets of
   `entry_names`; the port mirrors the site verbatim and
   `gateshallow` pins the skip-without-push behavior.
-  One narrowing stays inside the specialization: an owner-only
-  generic opaque with no local shape item registers under the
-  local key branch instead of the oracle's external
-  `{name}{arg_suffix}` key (no fixture asserts that key). The
-  method alias uses the resolved opaque class name but falls back
-  to the raw owner name for struct/enum owners whose rnx name
-  differs from the owner segment.
+  The specialization carries the oracle's external key branch: an
+  external entry registers under `{name}{arg_suffix}` (the suffix
+  over the generics list, with the external-args sets feeding the
+  generics when they exist, per the oracle's unfiltered sets loop)
+  and the `(item_id, suffix)` by-id value follows the same key. The
+  external clean-parts and rust_path arms mirror the owner pass
+  (module-free clean path, defining-crate single-segment form, plain
+  join). Remaining narrowing inside the specialization: the routed,
+  externals-lookup, defining-external, and borrower rust_path arms,
+  the local-canonical rewrite (stays module-plus-clean-path there),
+  the ambiguous-name qualified key, and the bitflags class-suffix
+  form. The method alias uses the resolved opaque class name but
+  falls back to the raw owner name for struct/enum owners whose rnx
+  name differs from the owner segment.
 - Borrowed struct results (`&Named` without a Copy/Clone trait
   record) are rejected with the generic marshalling reason,
   because the trait-impl registry behind the oracle's
@@ -1326,7 +1364,7 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 405 listed across the eighteen test files, run with a
+Test count: 407 listed across the eighteen test files, run with a
 hard timeout on every invocation. The largest files are docs (56),
 abi (122), build_layout (53), infer (30), bridge (29), and
 lowering (26); the gated

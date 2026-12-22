@@ -2513,3 +2513,42 @@ test fn ownerOnlyRegistrationKeepsModuleRootedPath() {
     assert(info.destroyAlias == "rustHostDestroy", "owner destroy alias: " + info.destroyAlias);
     assert(info.facadeName == "Host", "owner facade: " + info.facadeName);
 }
+
+test fn externalArgOwnerRegistersSuffixedKey() {
+    let holder = item("Holder", "", "", RustItemKind.Function);
+    holder.typedSignature = new FnSig([new NamedTy("value", RnxTy.Named(["Box2"], [named("String")]))], RnxTy.I32);
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "Box2";
+    method.ownerId = "0:70";
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    method.typedSignature = sig([], named("String"));
+    let collect = collectOpaques("probe", [holder, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [["String"]], null, null, null);
+    assert(collect.unsupported.length() == 0, "external-key unsupported: " + unsupportedTexts(collect.unsupported));
+    let suffixed = collect.opaques.get("Box2String");
+    assert(suffixed != null, "external arg-suffix key registered");
+    assert(!collect.opaques.has("Box2"), "bare owner key not registered");
+    let info = suffixed as OpaqueInfo;
+    assert(info.rnxName == "Box2", "class keeps the base name: " + info.rnxName);
+    assert(info.rustPath == "probe::Box2<String>", "external rust path: " + info.rustPath);
+    assert(info.destroySymbol == "rnx_Box2_destroy", "destroy symbol: " + info.destroySymbol);
+    assert(info.destroyAlias == "rustBox2Destroy", "destroy alias: " + info.destroyAlias);
+    assert(info.facadeName == "Box2", "facade: " + info.facadeName);
+    assert(collect.opaqueById.get(tupleKey2("0:70", "")) == "Box2String", "by-id key value");
+}
+
+test fn nonMethodOwnerPushRegistersOwnerKey() {
+    let ctor = item("new", "", "", RustItemKind.Function);
+    ctor.owner = "Line";
+    ctor.ownerId = "0:71";
+    ctor.typedSignature = sig([], RnxTy.I32);
+    let collect = collectOpaques("probe", [ctor], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "owner-push unsupported: " + unsupportedTexts(collect.unsupported));
+    let registered = collect.opaques.get("Line");
+    assert(registered != null, "non-method owner registered");
+    let info = registered as OpaqueInfo;
+    assert(info.rustPath == "probe::Line", "owner rust path: " + info.rustPath);
+    assert(info.rnxName == "Line", "owner rnx name: " + info.rnxName);
+    assert(info.destroyAlias == "rustLineDestroy", "owner destroy alias: " + info.destroyAlias);
+    assert(collect.opaqueById.get(tupleKey2("0:71", "")) == "Line", "by-id key value");
+}
