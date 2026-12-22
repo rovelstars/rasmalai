@@ -12892,3 +12892,228 @@ Recommended next slice: the fd-handle file family
 (`rnx_file_open` et al. over the io.rs FILES table
 shape), or `rnx_dns_lookup_start` if the reactor
 request-table pocket is preferred first.
+
+## Slice 10be: fd-handle file family wrappers; cli COVERED extended all-or-nothing (gate green)
+
+Survey of the complete handle family in `native/io.rs`
+(host_exports.txt:179-192): exactly 14 exports carry or
+consume a file handle. `rnx_file_open` and
+`rnx_file_close` are the two lowering records;
+`rnx_file_flush`, `rnx_file_seek`, `rnx_file_tell`,
+`rnx_file_lock`, `rnx_file_unlock`, `rnx_file_lock_err`,
+`rnx_file_read_text`, `rnx_file_read_text_err`,
+`rnx_file_write_text`, `rnx_file_read_bytes`,
+`rnx_file_write_bytes`, and `rnx_file_from_handle` are
+the other twelve. There are no handle-borne truncate,
+fsync, len, or stat exports: those stdlib File methods
+run their path-based `rnx_fs_*` entries (landed in 10av)
+plus `rnx_file_flush`, and `native/fs.rs` never touches
+a file handle (mmap opens its own File by path inside
+`fs_mmap_impl`). Freestanding twins answer
+null/0/-1 per symbol and change nothing here (the
+trampoline archive is hosted ELF Linux only).
+
+Handle encoding and ownership (io.rs:588-800, 1609):
+`rnx_file_open` returns a `Box<fs::File>` pointer
+registered in 64 `FILES` shards (`HashMap<usize, bool>`
+readable flag; re-registering merges readable=true and
+never downgrades). `file_of` rejects null and any
+pointer not live in the shards, so foreign pointers are
+never dereferenced. `rnx_file_from_handle` dups the fd,
+registers the dup'd Box, records the source fd in
+`STDIO_HANDLES` for every fd, and for fds 0..2 reuses
+one cached handle per (fd, readable) key with a
+refcount in `STDIO_CACHE`; the dup fd really closes
+only when the count reaches zero. `rnx_file_close`
+order: cache decrement returns at once, then unregister
+(false means a no-op for foreign or already-closed
+handles), then the stdio-map removal, then the Box
+drop. `std::fs::File` is an unbuffered fd wrapper (no
+LineWriter), so handle writes go straight to the
+kernel and ordering against one-shot path writes is
+kernel ordering only; the probe interleave arm below
+confirms it. Reads are single `read` calls (bytes) or
+read-to-EOF with UTF-8 validation (text, answering the
+empty string at the C entry on any error); writes are
+`write_all` (text uses raw `str_bytes`, not the lossy
+`native_str` the path ops use). Seek rejects negative
+positions before the handle check; tell clamps at
+i64::MAX; lock/unlock are `flock` with the thread-local
+`FILE_LOCK_ERR` text, where only a nonblocking
+EWOULDBLOCK (errno 11) returns 1.
+
+Consumer list outside the family (the split-brain
+audit): `machine/builtin.rs` calls the `*_impl`
+functions directly (open, seek, tell, lock, unlock,
+from_handle, read/write bytes and text) and reads
+`stdio_fd_of` for its fd-1/2 output capture; that is
+compiler-process interpreter state, handles never
+cross into a linked product, and the comptime counter
+in 10bb set the named-limit shape for it. In a linked
+product the only remaining handle-adjacent Rust code
+is `rnx_io_read_line`, which shares the fd-0 leftover
+buffer and read serial lock with stdin file reads;
+in a weakened link that symbol is the direct-class
+wrapper (10ap), which never touches the Rust leftover,
+so the Rust producer is unreachable there. No other
+Rust code calls `rnx_file_*` or the impls: fs.rs has
+none, mmap takes paths, and the print trio goes
+through `__rnx_stdout_write_all`. Verdict: option (a),
+wrappers own the table over raw fds and all 14 symbols
+weaken together; no substrate export is needed, so no
+`compiler/runtime/` change landed. The leftover
+substrate entries that a mixed Rust-read_line link
+would need are named below instead.
+
+Landed, in order:
+
+1. Decision pocket `RtLoweringFileHandles` (+ table
+   class) in `lib.rnx` (+531 lines): `openPlan` (trap
+   for modes 1..5, Rust OpenOptions flags with
+   O_CLOEXEC, readable merge rule inputs),
+   `readTextErrPlan`, `bytesRangePlan` (both panic
+   checks in Rust order), `seekPlan`, `tellPlan`,
+   `lockPlan`/`unlockPlan` (wouldblock only on
+   nonblocking errno 11), `fromHandlePlan`, and
+   `RtLoweringFileTable` modeling FILES register
+   merge, the stdio fd map, the StdioCache refcount
+   lifecycle, and the `rnx_file_close` step order
+   over explicit fake handles.
+2. Wrappers appended to `trampoline_lowering.rnx`
+   (now 7,022 lines; +6 native imports: `dup`,
+   `lseek`, `flock`, `rnx_mutex_lock`,
+   `rnx_mutex_unlock`, `rnx_panic`): the 14 exports
+   over a malloc cell per handle (fd, readable,
+   stdio fd, cache fd) returned as its address and
+   tracked in a live table behind substrate mutex id
+   910102, with stdin serial id 910104 and the
+   lock-error text in TLS slot 910103. Open runs the
+   protected verdict/pop/check sequence before the
+   NUL reject and the open, exactly like
+   `file_open_impl`. The stdio cache mirrors the
+   Rust refcount (same cell returned for repeated
+   from_handle on fds 0..2 with the same readable
+   flag, dup fd closed only at zero). Byte-buffer
+   null and range violations pop this export's own
+   boundary and call `rnx_panic`, so plain callers
+   abort with the Rust text and export callers trap
+   with the same `rnx_last_error`, verified by probe.
+   One masking correction over the 10av pattern:
+   read/write/lseek results are full-width `ssize_t`
+   and are not i32-masked here (the probe caught a
+   4e18 seek truncated negative).
+3. Cli COVERED extended (`compiler/cli/src/cmd/
+   trampoline.rs` only): `LOWERING_COVERED` names all
+   57 lowering exports (43 prior plus these 14), so
+   the archive weakening covers the whole family
+   together; the filter test asserts the six new
+   imports survive. The build cache key already
+   hashes the lowering source (10aw) and this slice
+   appends to that file, so no build.rs change was
+   needed. New integration test
+   `trampoline_archive_file_handles_match_stock_and_defines_once`
+   in `trampoline_archive.rs`.
+
+Evidence: the oracle extractor (kept under
+`target/10be-out/oracle/`, transcribing the io.rs
+helpers with the StdioCache copied verbatim) generated
+`tests/loweringfilehandles_fixtures/loweringfilehandles_decision_corpus.txt`
+(71 lines: open 12, readerr 3, range 8, seek 5, tell 4,
+lock 6, unlock 3, fromhandle 8, reg 7, cache 11,
+close 4) twice byte-identical (md5
+`3825546fe6f5d07d7ee84204ec248e3a`); the gated dump
+diffs byte-identical against the fixture. Directed
+tests (8) pin every branch, including the Rust
+register-merge and StdioCache lifecycle sequences
+ported 1:1 over the pocket table. Targeted subsets
+on the stable binary copy: `loweringFileHandles` 10
+passed, `loweringFs` 18, `loweringFs2` 8,
+`loweringPrint` 10, `loweringClock` 8, `stagebMmap`
+6, `trampoline` 14, all passed.
+
+Hand-linked probe (`target/10be-out/probe/`, one C
+source against the Rust shared runtime and against
+the wrapper `user.o` ahead of it with
+`--allow-multiple-definition`): the main arm (modes
+0/1/2/3/4/5/6/negative, read/write text and bytes at
+offsets, seek/tell including the 4e18 seek, flush,
+lock contention with the exact wouldblock text,
+invalid UTF-8, NUL paths, null and foreign handles,
+double close, from_handle cache identity and dup
+semantics, handle writes interleaved with one-shot
+append writes, 200 open/close cycles with the fd
+count unchanged at 4) is byte-identical between the
+two binaries (md5
+`d59f2a9841fd9adddb97464ed94a7c51` for both outputs,
+final file bytes identical). `nm` on the wrapper
+`user.o`: exactly 57 `T` exports (the prior 43 plus
+the 14), `U` imports are libc plus substrate only
+(`dup`, `flock`, `lseek`, `rnx_mutex_lock/unlock`,
+`rnx_panic` new). The protected and panic arms
+(probe2) match Rust exactly per arm in stdout,
+stderr, and exit/signal: plain protected open exits
+1 with the S301 text, the export-boundary arm catches
+the longjmp with byte-equal `rnx_last_error`, read
+and negative-mode opens of the protected path do not
+trap, and the byte-range/null-buffer arms abort with
+`rnx panic: ...` plain and trap with the same text
+under an export boundary. The stdin arm
+(from_handle(0) twice, read to EOF, close decrements
+then final) and the four-thread hammer arm (50
+open/write/seek/read/close cycles per thread over
+own and shared files, no deadlock on the table
+mutex) are likewise identical between the binaries.
+
+Cli tier: `cargo nextest run -p cli --profile ci
+--cargo-profile ci-test -E 'test(trampoline)'`
+passes 18/18, including the weakening assertion over
+all 57 names and the new file-handle integration
+test (stock and trampoline stdout byte-identical,
+a.txt/b.txt/c.bin bytes identical, each family
+symbol defined once). `rnx fmt --check` is clean on
+every touched `.rnx` file; rustfmt shows only
+pre-existing diffs outside the touched hunks. No
+full suite run, per the targeted verification
+policy for this slice.
+
+Accepted limits, named: the interpreter dispatch in
+`machine/builtin.rs` keeps the Rust impls and its
+own FILES registry (compiler-process only, handles
+never cross); stdin leftover sharing with a Rust
+`rnx_io_read_line` in a hand-mixed link is split
+(the exact missing substrate surface, if a parent
+slice wants it, is a leftover take/splice pair plus
+a serial-lock pair in io.rs, which is not the small
+10at verdict shape, so it did not land here), and in
+a weakened link the direct read_line wrapper already
+sets that divergence (10ap); concurrent close racing
+an in-flight operation on the same handle is a
+caller-contract race in both implementations (the
+wrapper snapshots the fd under the table mutex and
+then does IO unlocked, like the Rust shard checks);
+`off + want` overflowing i64 wraps in the release
+Rust checks and then dies in slice indexing with a
+different panic text, where the wrapper range check
+wraps the same way and reads or writes through the
+computed end (caller-contract path); handle cells
+are freed on final close, so a stale handle value
+recycled by malloc aliases a new live cell exactly
+as a freed Rust Box address can.
+
+Deferred, named: the stdin leftover/serial substrate
+entries above; `rnx_dns_lookup_start` (reactor) and
+the reactor classes behind the net trio. No
+`compiler/runtime/` export was missing for this
+family under the all-or-nothing move.
+
+Stage B remaining lowering classes after 10be:
+`rnx_dns_lookup_start` (reactor) and the reactor
+classes behind the net trio (`rnx_net_*`). The
+direct, stageb, fs one-shot (pool depth included),
+clock, sleep, env, print, io_pretty, and fd-handle
+file families are covered: 45 of the 46 lowering
+records, the remaining one being dns.
+
+Recommended next slice: `rnx_dns_lookup_start` and
+the reactor request-table pocket, or the net trio
+binding class behind it.

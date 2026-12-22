@@ -61,6 +61,20 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_print_val",
     "rnx_fs_pool_depth",
     "rnx_io_pretty",
+    "rnx_file_open",
+    "rnx_file_close",
+    "rnx_file_flush",
+    "rnx_file_seek",
+    "rnx_file_tell",
+    "rnx_file_lock",
+    "rnx_file_unlock",
+    "rnx_file_lock_err",
+    "rnx_file_read_text",
+    "rnx_file_read_text_err",
+    "rnx_file_write_text",
+    "rnx_file_read_bytes",
+    "rnx_file_write_bytes",
+    "rnx_file_from_handle",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";
@@ -586,6 +600,19 @@ mod tests {
             out.contains("as lowerReleaseArray"),
             "lowerReleaseArray aliased import must survive filtering"
         );
+        for name in [
+            "dup",
+            "lseek",
+            "flock",
+            "rnx_mutex_lock",
+            "rnx_mutex_unlock",
+            "rnx_panic",
+        ] {
+            assert!(
+                out.contains(&format!("fn {name}(")),
+                "{name} import must survive filtering"
+            );
+        }
         assert!(out.contains("export class LowerTable"));
         assert!(!out.contains("export fn rnx_fs_mmap("));
         assert!(!out.contains("export fn rnx_io_is_tty("));

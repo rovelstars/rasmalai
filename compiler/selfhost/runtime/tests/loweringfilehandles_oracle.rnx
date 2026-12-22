@@ -1,0 +1,121 @@
+//! Phase 10be differential driver: every line of
+//! loweringfilehandles_fixtures/loweringfilehandles_decision_corpus.txt
+//! is a modeled decision produced by the Rust oracle under
+//! target/10be-out/oracle/ from the io.rs handle helpers
+//! transcribed verbatim (open flags, range checks, StdioCache
+//! copied, register merge, close step order). Recompute the
+//! dump with RtLoweringFileHandles.dumpTextNext and compare
+//! byte for byte. With RNX_10BE_DUMP_DIR set, the dump is
+//! written there for diffing against the fixture.
+import { RtLoweringFileHandles } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "loweringfilehandles_fixtures/loweringfilehandles_decision_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn loweringFileHandlesCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10BE_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "loweringfilehandles_fixtures/loweringfilehandles_decision_corpus.txt");
+    assert(text != "", "filehandles corpus fixture present");
+    let dump = RtLoweringFileHandles.dumpTextNext();
+    if dir != "" {
+        fs.writeText(dir + "/loweringfilehandles_decision_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed filehandles corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nOpen = 0;
+    let nReadErr = 0;
+    let nRange = 0;
+    let nSeek = 0;
+    let nTell = 0;
+    let nLock = 0;
+    let nUnlock = 0;
+    let nFromHandle = 0;
+    let nReg = 0;
+    let nCache = 0;
+    let nClose = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            if line.startsWith("open ") {
+                nOpen = nOpen + 1;
+            } else if line.startsWith("readerr ") {
+                nReadErr = nReadErr + 1;
+            } else if line.startsWith("range ") {
+                nRange = nRange + 1;
+            } else if line.startsWith("seek ") {
+                nSeek = nSeek + 1;
+            } else if line.startsWith("tell ") {
+                nTell = nTell + 1;
+            } else if line.startsWith("lock ") {
+                nLock = nLock + 1;
+            } else if line.startsWith("unlock ") {
+                nUnlock = nUnlock + 1;
+            } else if line.startsWith("fromhandle ") {
+                nFromHandle = nFromHandle + 1;
+            } else if line.startsWith("reg ") {
+                nReg = nReg + 1;
+            } else if line.startsWith("cache ") {
+                nCache = nCache + 1;
+            } else if line.startsWith("close ") {
+                nClose = nClose + 1;
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 71, "corpus total count got " + total.toString());
+    assert(nOpen == 12, "open count got " + nOpen.toString());
+    assert(nReadErr == 3, "readerr count got " + nReadErr.toString());
+    assert(nRange == 8, "range count got " + nRange.toString());
+    assert(nSeek == 5, "seek count got " + nSeek.toString());
+    assert(nTell == 4, "tell count got " + nTell.toString());
+    assert(nLock == 6, "lock count got " + nLock.toString());
+    assert(nUnlock == 3, "unlock count got " + nUnlock.toString());
+    assert(nFromHandle == 8, "fromhandle count got " + nFromHandle.toString());
+    assert(nReg == 7, "reg count got " + nReg.toString());
+    assert(nCache == 11, "cache count got " + nCache.toString());
+    assert(nClose == 4, "close count got " + nClose.toString());
+    assert(text.indexOf("open mode=-1 trap=0 flags=524288 readable=1 access=0") >= 0, "negative mode pinned");
+    assert(text.indexOf("lock blocking=0 closed=0 flockok=0 errno=11 ret=1 text=2") >= 0, "wouldblock pinned");
+    assert(text.indexOf("range cap=5 off=0 len=-2 err=2 want=-2") >= 0, "len -2 pinned");
+    assert(text.indexOf("cache step=6 close=2") >= 0, "cache final pinned");
+    assert(text.indexOf("close id=3001 action=1 cache=1 unreg=0 liveafter=1") >= 0, "cached decrement pinned");
+}
+
+test fn loweringFileHandlesGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10BE_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

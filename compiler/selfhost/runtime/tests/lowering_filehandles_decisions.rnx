@@ -1,0 +1,171 @@
+//! Phase 10be directed tests: RtLoweringFileHandles modeled
+//! decisions transcribed from native/io.rs (file_open_impl,
+//! file_read_text_err_impl, file_read/write_bytes_impl range
+//! checks, file_seek_impl, file_tell_impl, file_lock_impl,
+//! file_unlock_impl, file_from_handle_impl, FILES register
+//! merge, StdioCache lifecycle, rnx_file_close step order).
+import {
+    RtLoweringFileHandles,
+    RtLoweringFileTable
+} from "../lib";
+
+test fn loweringFileHandlesOpenPlanModes(): Void {
+    let m0 = RtLoweringFileHandles.openPlan(0);
+    assert(m0.err == 0, "mode 0 no trap");
+    assert(m0.out0 == 524288, "mode 0 read only cloexec");
+    assert(m0.out1 == 1, "mode 0 readable");
+    assert(m0.out2 == 0, "mode 0 access read");
+    let m1 = RtLoweringFileHandles.openPlan(1);
+    assert(m1.err == 1, "mode 1 traps");
+    assert(m1.out0 == 524865, "mode 1 write create trunc cloexec");
+    assert(m1.out1 == 0, "mode 1 not readable");
+    assert(m1.out2 == 1, "mode 1 access write");
+    let m2 = RtLoweringFileHandles.openPlan(2);
+    assert(m2.err == 1 && m2.out0 == 525377 && m2.out1 == 0 && m2.out2 == 1, "mode 2 append");
+    let m3 = RtLoweringFileHandles.openPlan(3);
+    assert(m3.err == 1 && m3.out0 == 524290 && m3.out1 == 1 && m3.out2 == 2, "mode 3 readwrite");
+    let m4 = RtLoweringFileHandles.openPlan(4);
+    assert(m4.err == 1 && m4.out0 == 524481 && m4.out1 == 0, "mode 4 create new");
+    let m5 = RtLoweringFileHandles.openPlan(5);
+    assert(m5.err == 1 && m5.out0 == 524353 && m5.out1 == 0, "mode 5 create");
+    let m6 = RtLoweringFileHandles.openPlan(6);
+    assert(m6.err == 0 && m6.out0 == 524288 && m6.out1 == 1, "mode 6 falls to read");
+    let mNeg = RtLoweringFileHandles.openPlan(0 - 1);
+    assert(mNeg.err == 0 && mNeg.out0 == 524288 && mNeg.out1 == 1, "negative mode as u64 falls to read, no trap");
+    let mMax = RtLoweringFileHandles.openPlan(9223372036854775807);
+    assert(mMax.err == 0 && mMax.out1 == 1, "huge mode falls to read");
+}
+
+test fn loweringFileHandlesReadTextErrPlan(): Void {
+    let closed = RtLoweringFileHandles.readTextErrPlan(1, 0 - 1);
+    assert(closed.err == 1, "null handle code closed");
+    assert(RtLoweringFileHandles.readTextErrText(closed.err) == "readText failed: closed handle", "null text");
+    let notReading = RtLoweringFileHandles.readTextErrPlan(0, 0);
+    assert(notReading.err == 2, "write only code");
+    assert(RtLoweringFileHandles.readTextErrText(notReading.err) == "readText failed: handle not open for reading", "write only text");
+    let foreign = RtLoweringFileHandles.readTextErrPlan(0, 0 - 1);
+    assert(foreign.err == 2, "foreign non-null also not reading");
+    let okPlan = RtLoweringFileHandles.readTextErrPlan(0, 1);
+    assert(okPlan.err == 0, "readable empty");
+    assert(RtLoweringFileHandles.readTextErrText(0) == "", "empty text");
+}
+
+test fn loweringFileHandlesBytesRangePlan(): Void {
+    let a = RtLoweringFileHandles.bytesRangePlan(5, 0 - 1, 1);
+    assert(a.err == 1, "negative off panics first");
+    let b = RtLoweringFileHandles.bytesRangePlan(5, 6, 1);
+    assert(b.err == 1, "off past cap panics first");
+    let c = RtLoweringFileHandles.bytesRangePlan(5, 0, -1);
+    assert(c.err == 0 && c.out0 == 5, "len -1 means rest");
+    let d = RtLoweringFileHandles.bytesRangePlan(5, 5, -1);
+    assert(d.err == 0 && d.out0 == 0, "at cap len -1 is zero");
+    let e = RtLoweringFileHandles.bytesRangePlan(5, 5, 0);
+    assert(e.err == 0 && e.out0 == 0, "at cap len 0 ok");
+    let f = RtLoweringFileHandles.bytesRangePlan(5, 3, 2);
+    assert(f.err == 0 && f.out0 == 2, "exact tail ok");
+    let g = RtLoweringFileHandles.bytesRangePlan(5, 3, 3);
+    assert(g.err == 2, "past end panics second");
+    let h = RtLoweringFileHandles.bytesRangePlan(5, 0, -2);
+    assert(h.err == 2 && h.out0 == 0 - 2, "len -2 panics second with negative want");
+    let i2 = RtLoweringFileHandles.bytesRangePlan(0, 0, -1);
+    assert(i2.err == 0 && i2.out0 == 0, "empty buffer rest is zero");
+}
+
+test fn loweringFileHandlesSeekTellLockPlans(): Void {
+    assert(RtLoweringFileHandles.seekPlan(0 - 1).err == 1, "seek negative rejected");
+    assert(RtLoweringFileHandles.seekPlan(0).err == 0, "seek zero ok");
+    assert(RtLoweringFileHandles.seekPlan(9223372036854775807).err == 0, "seek max passes plan");
+    assert(RtLoweringFileHandles.tellPlan(0, 7).out0 == 0 - 1, "tell failure -1");
+    assert(RtLoweringFileHandles.tellPlan(1, 42).out0 == 42, "tell ok");
+    let closedLock = RtLoweringFileHandles.lockPlan(1, 1, 0, 0);
+    assert(closedLock.err == 1 && closedLock.out0 == 0 - 1, "lock closed");
+    let okLock = RtLoweringFileHandles.lockPlan(0, 0, 1, 0);
+    assert(okLock.err == 0 && okLock.out0 == 0, "lock ok clears text");
+    let blocked = RtLoweringFileHandles.lockPlan(0, 0, 0, 11);
+    assert(blocked.err == 2 && blocked.out0 == 1, "try lock wouldblock returns 1");
+    let eintrTry = RtLoweringFileHandles.lockPlan(0, 0, 0, 4);
+    assert(eintrTry.err == 3 && eintrTry.out0 == 0 - 1, "nonblocking eintr is not wouldblock, only errno 11 is");
+    let blockingFail = RtLoweringFileHandles.lockPlan(1, 0, 0, 11);
+    assert(blockingFail.err == 3 && blockingFail.out0 == 0 - 1, "blocking lock failure never returns 1");
+    let badLock = RtLoweringFileHandles.lockPlan(1, 0, 0, 22);
+    assert(badLock.err == 3 && badLock.out0 == 0 - 1, "lock other errno -1 with os text");
+    let closedUnlock = RtLoweringFileHandles.unlockPlan(1, 0, 0);
+    assert(closedUnlock.err == 1 && closedUnlock.out0 == 0 - 1, "unlock closed");
+    let okUnlock = RtLoweringFileHandles.unlockPlan(0, 1, 0);
+    assert(okUnlock.err == 0 && okUnlock.out0 == 0, "unlock ok");
+    let badUnlock = RtLoweringFileHandles.unlockPlan(0, 0, 9);
+    assert(badUnlock.err == 2 && badUnlock.out0 == 0 - 1, "unlock failure os text");
+}
+
+test fn loweringFileHandlesFromHandlePlan(): Void {
+    assert(RtLoweringFileHandles.fromHandlePlan(0 - 1, 1, 0).err == 2, "negative fd rejected");
+    assert(RtLoweringFileHandles.fromHandlePlan(2147483648, 1, 0).err == 2, "fd past i32 max rejected");
+    assert(RtLoweringFileHandles.fromHandlePlan(1099511627776, 1, 0).err == 2, "huge fd rejected");
+    assert(RtLoweringFileHandles.fromHandlePlan(1, 1, 1).err == 0, "cache hit");
+    assert(RtLoweringFileHandles.fromHandlePlan(7, 1, 0).err == 1, "dup ok");
+    assert(RtLoweringFileHandles.fromHandlePlan(7, 0, 0).err == 3, "dup failure null");
+    assert(RtLoweringFileHandles.fromHandlePlan(3, 0, 1).err == 0, "cache hit wins over dup state");
+}
+
+test fn loweringFileHandlesRegisterMergeAndStdioMap(): Void {
+    let table = new RtLoweringFileTable();
+    assert(table.isLive(1001) == 0, "not live before register");
+    table.register(1001, 0);
+    assert(table.isLive(1001) == 1 && table.isReadable(1001) == 0, "registered write only");
+    table.register(1001, 1);
+    assert(table.isReadable(1001) == 1, "re-register readable upgrades");
+    table.register(1001, 0);
+    assert(table.isReadable(1001) == 1, "re-register write only keeps readable");
+    assert(table.unregister(1001) == 1, "first unregister");
+    assert(table.isLive(1001) == 0 && table.isReadable(1001) == 0, "gone after unregister");
+    assert(table.unregister(1001) == 0, "second unregister false");
+    table.register(1002, 1);
+    table.setStdioFd(1002, 0);
+    assert(table.stdioFdOf(1002) == 0 && table.isStdin(1002) == 1, "stdin map");
+    table.removeStdioFd(1002);
+    assert(table.stdioFdOf(1002) == 0 - 1 && table.isStdin(1002) == 0, "stdin map removed");
+    assert(table.stdioFdOf(9999) == 0 - 1, "foreign stdio none");
+}
+
+test fn loweringFileHandlesStdioCacheLifecycle(): Void {
+    let cache = new RtLoweringFileTable();
+    let h1: Int = 70001;
+    let h2: Int = 70002;
+    assert(cache.cacheDup(1, 0) == 0 - 1, "dup before insert misses");
+    assert(cache.cacheClose(h1) == 0, "close before insert not cached");
+    cache.cacheInsert(1, 0, h1);
+    cache.cacheInsert(2, 0, h2);
+    assert(cache.cacheDup(1, 0) == h1, "dup existing fd1");
+    assert(cache.cacheClose(h1) == 1, "close decrements");
+    assert(cache.cacheDup(1, 0) == h1, "dup after decrement still live");
+    assert(cache.cacheClose(h1) == 1, "close decrements again");
+    assert(cache.cacheClose(h1) == 2, "close final");
+    assert(cache.cacheClose(h1) == 0, "close after final not cached");
+    assert(cache.cacheDup(1, 0) == 0 - 1, "dup after final misses");
+    assert(cache.cacheDup(2, 0) == h2, "other key untouched");
+    assert(cache.cacheClose(h2) == 1, "other decrements");
+}
+
+test fn loweringFileHandlesCloseSteps(): Void {
+    let table = new RtLoweringFileTable();
+    let nilPlan = table.closeStep(0);
+    assert(nilPlan.out0 == 0 && nilPlan.out1 == 0 && nilPlan.out2 == 0, "null close noop");
+    let foreignPlan = table.closeStep(424242);
+    assert(foreignPlan.out0 == 0 && foreignPlan.out2 == 0, "foreign close noop");
+    table.register(2001, 1);
+    table.setStdioFd(2001, 5);
+    let dropPlan = table.closeStep(2001);
+    assert(dropPlan.out0 == 2 && dropPlan.out1 == 0 && dropPlan.out2 == 1, "live close drops");
+    assert(table.isLive(2001) == 0 && table.stdioFdOf(2001) == 0 - 1, "live and stdio gone");
+    let againPlan = table.closeStep(2001);
+    assert(againPlan.out0 == 0 && againPlan.out2 == 0, "double close noop");
+    table.register(3001, 0);
+    table.cacheInsert(1, 0, 3001);
+    table.cacheDup(1, 0);
+    let decPlan = table.closeStep(3001);
+    assert(decPlan.out0 == 1 && decPlan.out1 == 1 && decPlan.out2 == 0, "cached close decrements only");
+    assert(table.isLive(3001) == 1, "cached handle still live after decrement");
+    let finPlan = table.closeStep(3001);
+    assert(finPlan.out0 == 2 && finPlan.out1 == 2 && finPlan.out2 == 1, "cached final close drops");
+    assert(table.isLive(3001) == 0, "cached handle gone after final");
+}

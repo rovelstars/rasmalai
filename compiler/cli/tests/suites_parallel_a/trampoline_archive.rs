@@ -232,6 +232,126 @@ fn trampoline_archive_io_pretty_matches_stock_and_defines_once() {
 }
 
 #[test]
+fn trampoline_archive_file_handles_match_stock_and_defines_once() {
+    // The whole rnx_file_* family weakens together: stdlib File
+    // handles created by the wrapper cells are only ever consumed
+    // by wrapper entries in a weakened link, so stock and
+    // trampoline builds print identical lines and leave identical
+    // file bytes for open/write/seek/tell/read/bytes/lock/close,
+    // double-close, closed-handle errors, fromHandle stdout
+    // refcounting, one-shot interleave, and truncate-by-path.
+    let build = |tag: &str| {
+        let dir = crate::scratch::dir(&format!("trampoline-{tag}"));
+        let text = dir.path().to_string_lossy().replace('\\', "/");
+        let source = format!(
+            "import fs from \"@std/fs\";\nimport {{ File }} from \"@std/fs\";\nimport {{ ByteBuffer }} from \"@std/bytes\";\n\nfn Main(): Int {{\n    let dir: String = \"{text}\";\n    let p: String = dir + \"/a.txt\";\n    let w = File.create(p, .Overwrite);\n    println!(\"wopen:\", w.isOpen);\n    println!(\"wwrite:\", w.writeText(\"hello\").unwrapOr(0 - 1));\n    println!(\"wtell:\", w.tell());\n    println!(\"wseek:\", w.seek(2).isOk(), w.tell());\n    println!(\"wwrite2:\", w.writeText(\"XY\").unwrapOr(0 - 1));\n    w.flush();\n    w.close();\n    println!(\"wclosed_write_ok:\", w.writeText(\"z\").isOk());\n    println!(\"wclosed_tell:\", w.tell());\n    let r = File.open(p, .Read);\n    println!(\"ropen:\", r.isOpen);\n    println!(\"rtext:\", r.readText().unwrapOr(\"?\"));\n    println!(\"rseek:\", r.seek(0).isOk());\n    let buf = ByteBuffer.allocate(3);\n    println!(\"rreadbytes:\", r.readBytes(buf, 0, 3).unwrapOr(0 - 1));\n    println!(\"rbytes:\", buf.readString(0, 3));\n    println!(\"rtell:\", r.tell());\n    let buf2 = ByteBuffer.allocate(8);\n    println!(\"rreadbytes2:\", r.readBytes(buf2, 0, -1).unwrapOr(0 - 1));\n    println!(\"rbytes2:\", buf2.readString(0, 2));\n    println!(\"rlen:\", r.len().unwrapOr(0 - 1));\n    r.close();\n    r.close();\n    let h1 = File.open(p, .ReadWrite);\n    let other = File.open(p, .ReadWrite);\n    println!(\"locka:\", h1.tryLockExclusive().unwrapOr(false));\n    println!(\"lockb_blocked:\", other.tryLockExclusive().unwrapOr(true));\n    println!(\"unlocka:\", h1.unlockExclusive().isOk());\n    println!(\"lockb_after:\", other.tryLockExclusive().unwrapOr(false));\n    println!(\"unlockb:\", other.unlockExclusive().isOk());\n    other.close();\n    let p2: String = dir + \"/b.txt\";\n    let a = File.create(p2, .Append);\n    println!(\"awrite1:\", a.writeText(\"-H1\").unwrapOr(0 - 1));\n    println!(\"oneshot_tmp:\", fs.writeText(p2 + \".tmp\", \"tmp\", .Overwrite).isOk());\n    println!(\"awrite2:\", a.writeText(\"-H2\").unwrapOr(0 - 1));\n    a.close();\n    let wb = ByteBuffer.fromString(\"WB\");\n    let bw = File.create(dir + \"/c.bin\", .Overwrite);\n    println!(\"wbwrite:\", bw.writeBytes(wb, 0, -1).unwrapOr(0 - 1));\n    bw.close();\n    h1.close();\n    let t = File.open(p, .ReadWrite);\n    println!(\"trunc:\", t.truncate(4).isOk());\n    t.close();\n    println!(\"final_a:\", fs.readText(p).unwrapOr(\"?\"));\n    println!(\"final_b:\", fs.readText(p2).unwrapOr(\"?\"));\n    let out = File.fromHandle(1, \"stdout\", .Write);\n    println!(\"fhwrite:\", out.writeText(\"FH-LINE\\n\").unwrapOr(0 - 1));\n    out.close();\n    out.close();\n    println!(\"after_fh\");\n    let missing = File.open(dir + \"/missing.txt\", .Read);\n    println!(\"missing_open:\", missing.isOpen);\n    println!(\"missing_read_ok:\", missing.readText().isOk());\n    return 42;\n}}\n"
+        );
+        let src = dir.join("main.rnx");
+        std::fs::write(&src, source).unwrap();
+        let rnx = env!("CARGO_BIN_EXE_rnx");
+        let built = std::process::Command::new(rnx)
+            .arg("build")
+            .arg("--trampoline-archive")
+            .arg("--debug")
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "trampoline build failed: {} {}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let bin = String::from_utf8_lossy(&built.stdout)
+            .lines()
+            .rev()
+            .find_map(|l| {
+                l.strip_prefix("artifact: ")
+                    .map(|s| s.trim().trim_end_matches(" (fresh)").to_string())
+            })
+            .expect("build prints artifact path");
+        (std::path::PathBuf::from(bin), dir)
+    };
+    let build_stock_file = |tag: &str, tramp_dir: &crate::scratch::Scratch| {
+        let dir = crate::scratch::dir(&format!("trampoline-{tag}"));
+        let text = dir.path().to_string_lossy().replace('\\', "/");
+        let source = std::fs::read_to_string(tramp_dir.join("main.rnx"))
+            .unwrap()
+            .replace(
+                &tramp_dir.path().to_string_lossy().replace('\\', "/"),
+                &text,
+            );
+        let src = dir.join("main.rnx");
+        std::fs::write(&src, source).unwrap();
+        let rnx = env!("CARGO_BIN_EXE_rnx");
+        let built = std::process::Command::new(rnx)
+            .arg("build")
+            .arg("--debug")
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "stock build failed: {} {}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let bin = String::from_utf8_lossy(&built.stdout)
+            .lines()
+            .rev()
+            .find_map(|l| {
+                l.strip_prefix("artifact: ")
+                    .map(|s| s.trim().trim_end_matches(" (fresh)").to_string())
+            })
+            .expect("build prints artifact path");
+        (std::path::PathBuf::from(bin), dir)
+    };
+    let (bin, dir) = build("filehandles");
+    let (stock_bin, stock_dir) = build_stock_file("filehandles-stock", &dir);
+    let tramp = std::process::Command::new(&bin).output().unwrap();
+    let stock = std::process::Command::new(&stock_bin).output().unwrap();
+    assert_eq!(tramp.status.code().unwrap(), 42);
+    assert_eq!(stock.status.code().unwrap(), 42);
+    assert_eq!(
+        tramp.stdout,
+        stock.stdout,
+        "trampoline bytes differ from stock: {}",
+        String::from_utf8_lossy(&tramp.stdout)
+    );
+    let text = String::from_utf8(tramp.stdout).unwrap();
+    assert!(text.contains("rtext: heXYo"), "read landed: {text}");
+    assert!(text.contains("lockb_blocked: false"), "lock landed: {text}");
+    assert!(text.contains("final_a: heXY"), "truncate landed: {text}");
+    assert!(text.contains("final_b: -H1-H2"), "append landed: {text}");
+    for name in ["a.txt", "b.txt", "c.bin"] {
+        assert_eq!(
+            std::fs::read(dir.path().join(name)).unwrap(),
+            std::fs::read(stock_dir.path().join(name)).unwrap(),
+            "{name} bytes differ"
+        );
+    }
+    let nm = nm_defined(&bin);
+    for symbol in [
+        "rnx_file_open",
+        "rnx_file_close",
+        "rnx_file_flush",
+        "rnx_file_seek",
+        "rnx_file_tell",
+        "rnx_file_lock",
+        "rnx_file_unlock",
+        "rnx_file_lock_err",
+        "rnx_file_read_text",
+        "rnx_file_read_text_err",
+        "rnx_file_write_text",
+        "rnx_file_read_bytes",
+        "rnx_file_write_bytes",
+        "rnx_file_from_handle",
+    ] {
+        assert_eq!(defined_once(&nm, symbol), 1, "{symbol} defined once");
+    }
+}
+
+#[test]
 fn trampoline_archive_mmap_read_runs_and_protected_write_traps() {
     let dir = crate::scratch::dir("trampoline-mmap");
     let normal = dir.path().join("normal.bin");

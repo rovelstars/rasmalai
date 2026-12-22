@@ -1,0 +1,71 @@
+open mode=0 trap=0 flags=524288 readable=1 access=0
+open mode=1 trap=1 flags=524865 readable=0 access=1
+open mode=2 trap=1 flags=525377 readable=0 access=1
+open mode=3 trap=1 flags=524290 readable=1 access=2
+open mode=4 trap=1 flags=524481 readable=0 access=1
+open mode=5 trap=1 flags=524353 readable=0 access=1
+open mode=6 trap=0 flags=524288 readable=1 access=0
+open mode=99 trap=0 flags=524288 readable=1 access=0
+open mode=-1 trap=0 flags=524288 readable=1 access=0
+open mode=-7 trap=0 flags=524288 readable=1 access=0
+open mode=9223372036854775807 trap=0 flags=524288 readable=1 access=0
+open mode=-9223372036854775808 trap=0 flags=524288 readable=1 access=0
+readerr null=1 readable=-1 code=1 text=readText failed: closed handle
+readerr null=0 readable=0 code=2 text=readText failed: handle not open for reading
+readerr null=0 readable=1 code=0 text=
+range cap=5 off=-1 len=1 err=1 want=0
+range cap=5 off=0 len=-1 err=0 want=5
+range cap=5 off=1 len=2 err=0 want=2
+range cap=5 off=5 len=0 err=0 want=0
+range cap=5 off=6 len=1 err=1 want=0
+range cap=5 off=3 len=2 err=0 want=2
+range cap=5 off=0 len=-2 err=2 want=-2
+range cap=5 off=5 len=-1 err=0 want=0
+seek pos=-1 err=1
+seek pos=0 err=0
+seek pos=5 err=0
+seek pos=9223372036854775807 err=0
+seek pos=-9223372036854775808 err=1
+tell ok=1 pos=0 out=0
+tell ok=1 pos=42 out=42
+tell ok=0 pos=7 out=-1
+tell ok=1 pos=9223372036854775807 out=9223372036854775807
+lock blocking=1 closed=1 flockok=0 errno=0 ret=-1 text=1
+lock blocking=0 closed=0 flockok=0 errno=11 ret=1 text=2
+lock blocking=0 closed=0 flockok=1 errno=0 ret=0 text=0
+lock blocking=1 closed=0 flockok=1 errno=22 ret=0 text=0
+lock blocking=1 closed=0 flockok=1 errno=4 ret=0 text=0
+lock blocking=1 closed=0 flockok=1 errno=0 ret=0 text=0
+unlock closed=1 flockok=0 errno=0 ret=-1 text=1
+unlock closed=0 flockok=1 errno=0 ret=0 text=0
+unlock closed=0 flockok=0 errno=9 ret=-1 text=2
+fromhandle fd=-1 dupok=1 cachehit=0 code=2
+fromhandle fd=0 dupok=1 cachehit=1 code=0
+fromhandle fd=1 dupok=1 cachehit=0 code=1
+fromhandle fd=2 dupok=1 cachehit=1 code=0
+fromhandle fd=7 dupok=1 cachehit=0 code=1
+fromhandle fd=2147483647 dupok=0 cachehit=0 code=3
+fromhandle fd=2147483648 dupok=0 cachehit=0 code=2
+fromhandle fd=1099511627776 dupok=0 cachehit=0 code=2
+reg step=0 id=1001 op=reg0 live=1 readable=0
+reg step=1 id=1001 op=reg1 live=1 readable=1
+reg step=2 id=1001 op=reg0 live=1 readable=1
+reg step=3 id=1001 op=unreg unreg=1 live=0 readable=0
+reg step=4 id=1001 op=unreg unreg=0 live=0 readable=0
+reg step=5 id=1002 stdiofd=0 isstdin=1
+reg step=6 id=1002 stdiofd=-1 isstdin=0
+cache step=0 dup=-1
+cache step=1 close=0
+cache step=2 dup=70001
+cache step=3 close=1
+cache step=4 dup=70001
+cache step=5 close=1
+cache step=6 close=2
+cache step=7 close=0
+cache step=8 dup=-1
+cache step=9 dup2=70002
+cache step=10 close=1
+close id=2001 action=2 cache=0 unreg=1 liveafter=0
+close id=2001 action=0 cache=0 unreg=0 liveafter=0
+close id=0 action=0 cache=0 unreg=0
+close id=3001 action=1 cache=1 unreg=0 liveafter=1

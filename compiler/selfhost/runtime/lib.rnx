@@ -29662,3 +29662,534 @@ export class RtLoweringPoolDepthTable {
         return plan.out0;
     }
 }
+
+export class RtLoweringFilePlan {
+    let err: Int;
+    let out0: Int;
+    let out1: Int;
+    let out2: Int;
+
+    init(errIn: Int, o0: Int, o1: Int, o2: Int) {
+        this.err = errIn;
+        this.out0 = o0;
+        this.out1 = o1;
+        this.out2 = o2;
+    }
+}
+
+// Phase 10be decision pocket for the fd-handle file family
+// (all 14 rnx_file_* exports in native/io.rs), transcribed
+// branch for branch. Handles are Box<File> pointers in Rust,
+// registered in the FILES shards with a readable flag; the
+// wrapper owns the same table shape over raw fds. Plan fields
+// per method are documented on each method. RtLoweringFileTable
+// is the explicit-state analogue of FILES plus STDIO_CACHE
+// plus STDIO_HANDLES.
+export class RtLoweringFileHandles {
+    static fn openPlan(mode: Int): RtLoweringFilePlan {
+        let trap: Int = 0;
+        if mode == 1 || mode == 2 || mode == 3 || mode == 4 || mode == 5 {
+            trap = 1;
+        }
+        let flags: Int = 524288;
+        let access: Int = 0;
+        if mode == 1 {
+            flags = 524865;
+            access = 1;
+        } else if mode == 2 {
+            flags = 525377;
+            access = 1;
+        } else if mode == 3 {
+            flags = 524290;
+            access = 2;
+        } else if mode == 4 {
+            flags = 524481;
+            access = 1;
+        } else if mode == 5 {
+            flags = 524353;
+            access = 1;
+        }
+        let readable: Int = 1;
+        if mode == 1 || mode == 2 || mode == 4 || mode == 5 {
+            readable = 0;
+        }
+        return new RtLoweringFilePlan(trap, flags, readable, access);
+    }
+
+    static fn readTextErrPlan(isNull: Int, readable: Int): RtLoweringFilePlan {
+        if isNull == 1 {
+            return new RtLoweringFilePlan(1, 0, 0, 0);
+        }
+        if readable != 1 {
+            return new RtLoweringFilePlan(2, 0, 0, 0);
+        }
+        return new RtLoweringFilePlan(0, 0, 0, 0);
+    }
+
+    static fn bytesRangePlan(cap: Int, off: Int, len: Int): RtLoweringFilePlan {
+        if off < 0 || off > cap {
+            return new RtLoweringFilePlan(1, 0, cap, off);
+        }
+        let want: Int = len;
+        if len == 0 - 1 {
+            want = cap - off;
+        }
+        if want < 0 || off + want > cap {
+            return new RtLoweringFilePlan(2, want, cap, off);
+        }
+        return new RtLoweringFilePlan(0, want, cap, off);
+    }
+
+    static fn seekPlan(pos: Int): RtLoweringFilePlan {
+        if pos < 0 {
+            return new RtLoweringFilePlan(1, 0, 0, 0);
+        }
+        return new RtLoweringFilePlan(0, pos, 0, 0);
+    }
+
+    static fn tellPlan(ok: Int, pos: Int): RtLoweringFilePlan {
+        if ok == 0 {
+            return new RtLoweringFilePlan(1, 0 - 1, pos, 0);
+        }
+        let out: Int = pos;
+        if pos > 9223372036854775807 {
+            out = 9223372036854775807;
+        }
+        return new RtLoweringFilePlan(0, out, pos, 0);
+    }
+
+    static fn lockPlan(blocking: Int, closed: Int, flockOk: Int, errnum: Int): RtLoweringFilePlan {
+        if closed == 1 {
+            return new RtLoweringFilePlan(1, 0 - 1, 0, 0);
+        }
+        if flockOk == 1 {
+            return new RtLoweringFilePlan(0, 0, 0, 0);
+        }
+        if blocking == 0 && errnum == 11 {
+            return new RtLoweringFilePlan(2, 1, errnum, 0);
+        }
+        return new RtLoweringFilePlan(3, 0 - 1, errnum, 0);
+    }
+
+    static fn unlockPlan(closed: Int, flockOk: Int, errnum: Int): RtLoweringFilePlan {
+        if closed == 1 {
+            return new RtLoweringFilePlan(1, 0 - 1, 0, 0);
+        }
+        if flockOk == 1 {
+            return new RtLoweringFilePlan(0, 0, 0, 0);
+        }
+        return new RtLoweringFilePlan(2, 0 - 1, errnum, 0);
+    }
+
+    static fn fromHandlePlan(fd: Int, dupOk: Int, cacheHit: Int): RtLoweringFilePlan {
+        if fd < 0 || fd > 2147483647 {
+            return new RtLoweringFilePlan(2, 0, 0, 0);
+        }
+        if cacheHit == 1 {
+            return new RtLoweringFilePlan(0, 1, 0, 0);
+        }
+        if dupOk == 0 {
+            return new RtLoweringFilePlan(3, 0, 0, 0);
+        }
+        return new RtLoweringFilePlan(1, 0, 0, 0);
+    }
+
+    static fn readTextErrText(code: Int): String {
+        if code == 1 {
+            return "readText failed: closed handle";
+        }
+        if code == 2 {
+            return "readText failed: handle not open for reading";
+        }
+        return "";
+    }
+
+    static fn dumpTextNext(): String {
+        let parts: Array<String> = [];
+        let modes: Array<Int> = [0, 1, 2, 3, 4, 5, 6, 99, 0 - 1, 0 - 7, 9223372036854775807, 0 - 9223372036854775807 - 1];
+        let mi: Int = 0;
+        while mi < modes.length() {
+            let plan = RtLoweringFileHandles.openPlan(modes[mi]);
+            parts.push("open mode=" + modes[mi].toString() + " trap=" + plan.err.toString() + " flags=" + plan.out0.toString() + " readable=" + plan.out1.toString() + " access=" + plan.out2.toString());
+            mi = mi + 1;
+        }
+        let nulls: Array<Int> = [1, 0, 0];
+        let reads: Array<Int> = [0 - 1, 0, 1];
+        let ri: Int = 0;
+        while ri < nulls.length() {
+            let plan2 = RtLoweringFileHandles.readTextErrPlan(nulls[ri], reads[ri]);
+            parts.push("readerr null=" + nulls[ri].toString() + " readable=" + reads[ri].toString() + " code=" + plan2.err.toString() + " text=" + RtLoweringFileHandles.readTextErrText(plan2.err));
+            ri = ri + 1;
+        }
+        let offs: Array<Int> = [0 - 1, 0, 1, 5, 6, 3, 0, 5];
+        let lens: Array<Int> = [1, 0 - 1, 2, 0, 1, 2, 0 - 2, 0 - 1];
+        let bi: Int = 0;
+        while bi < offs.length() {
+            let plan3 = RtLoweringFileHandles.bytesRangePlan(5, offs[bi], lens[bi]);
+            parts.push("range cap=5 off=" + offs[bi].toString() + " len=" + lens[bi].toString() + " err=" + plan3.err.toString() + " want=" + plan3.out0.toString());
+            bi = bi + 1;
+        }
+        let secks: Array<Int> = [];
+        secks.push(0 - 1);
+        secks.push(0);
+        secks.push(5);
+        secks.push(9223372036854775807);
+        secks.push(0 - 9223372036854775807 - 1);
+        let si: Int = 0;
+        while si < secks.length() {
+            let plan4 = RtLoweringFileHandles.seekPlan(secks[si]);
+            parts.push("seek pos=" + secks[si].toString() + " err=" + plan4.err.toString());
+            si = si + 1;
+        }
+        let telOks: Array<Int> = [1, 1, 0, 1];
+        let telPoss: Array<Int> = [0, 42, 7, 9223372036854775807];
+        let ti: Int = 0;
+        while ti < telOks.length() {
+            let plan5 = RtLoweringFileHandles.tellPlan(telOks[ti], telPoss[ti]);
+            parts.push("tell ok=" + telOks[ti].toString() + " pos=" + telPoss[ti].toString() + " out=" + plan5.out0.toString());
+            ti = ti + 1;
+        }
+        let lkB: Array<Int> = [1, 0, 0];
+        let lkC: Array<Int> = [1, 0, 0];
+        let lkOk: Array<Int> = [0, 0, 1];
+        let lkE: Array<Int> = [0, 11, 0];
+        let li: Int = 0;
+        while li < lkB.length() {
+            let plan6 = RtLoweringFileHandles.lockPlan(lkB[li], lkC[li], lkOk[li], lkE[li]);
+            parts.push("lock blocking=" + lkB[li].toString() + " closed=" + lkC[li].toString() + " flockok=" + lkOk[li].toString() + " errno=" + lkE[li].toString() + " ret=" + plan6.out0.toString() + " text=" + plan6.err.toString());
+            li = li + 1;
+        }
+        let lk2B: Array<Int> = [1, 1, 1];
+        let lk2E: Array<Int> = [22, 4, 0];
+        let lj: Int = 0;
+        while lj < lk2B.length() {
+            let plan7 = RtLoweringFileHandles.lockPlan(lk2B[lj], 0, 1, lk2E[lj]);
+            parts.push("lock blocking=" + lk2B[lj].toString() + " closed=0 flockok=1 errno=" + lk2E[lj].toString() + " ret=" + plan7.out0.toString() + " text=" + plan7.err.toString());
+            lj = lj + 1;
+        }
+        let ukC: Array<Int> = [1, 0, 0];
+        let ukOk: Array<Int> = [0, 1, 0];
+        let ukE: Array<Int> = [0, 0, 9];
+        let ui: Int = 0;
+        while ui < ukC.length() {
+            let plan8 = RtLoweringFileHandles.unlockPlan(ukC[ui], ukOk[ui], ukE[ui]);
+            parts.push("unlock closed=" + ukC[ui].toString() + " flockok=" + ukOk[ui].toString() + " errno=" + ukE[ui].toString() + " ret=" + plan8.out0.toString() + " text=" + plan8.err.toString());
+            ui = ui + 1;
+        }
+        let fhFds: Array<Int> = [];
+        fhFds.push(0 - 1);
+        fhFds.push(0);
+        fhFds.push(1);
+        fhFds.push(2);
+        fhFds.push(7);
+        fhFds.push(2147483647);
+        fhFds.push(2147483648);
+        fhFds.push(1099511627776);
+        let fhOk: Array<Int> = [1, 1, 1, 1, 1, 0, 0, 0];
+        let fhHit: Array<Int> = [0, 1, 0, 1, 0, 0, 0, 0];
+        let fi: Int = 0;
+        while fi < fhFds.length() {
+            let plan9 = RtLoweringFileHandles.fromHandlePlan(fhFds[fi], fhOk[fi], fhHit[fi]);
+            parts.push("fromhandle fd=" + fhFds[fi].toString() + " dupok=" + fhOk[fi].toString() + " cachehit=" + fhHit[fi].toString() + " code=" + plan9.err.toString());
+            fi = fi + 1;
+        }
+        let table = new RtLoweringFileTable();
+        table.register(1001, 0);
+        parts.push("reg step=0 id=1001 op=reg0 live=" + table.isLive(1001).toString() + " readable=" + table.isReadable(1001).toString());
+        table.register(1001, 1);
+        parts.push("reg step=1 id=1001 op=reg1 live=" + table.isLive(1001).toString() + " readable=" + table.isReadable(1001).toString());
+        table.register(1001, 0);
+        parts.push("reg step=2 id=1001 op=reg0 live=" + table.isLive(1001).toString() + " readable=" + table.isReadable(1001).toString());
+        let un1: Int = table.unregister(1001);
+        parts.push("reg step=3 id=1001 op=unreg unreg=" + un1.toString() + " live=" + table.isLive(1001).toString() + " readable=" + table.isReadable(1001).toString());
+        let un2: Int = table.unregister(1001);
+        parts.push("reg step=4 id=1001 op=unreg unreg=" + un2.toString() + " live=" + table.isLive(1001).toString() + " readable=" + table.isReadable(1001).toString());
+        table.register(1002, 1);
+        table.setStdioFd(1002, 0);
+        parts.push("reg step=5 id=1002 stdiofd=" + table.stdioFdOf(1002).toString() + " isstdin=" + table.isStdin(1002).toString());
+        table.removeStdioFd(1002);
+        parts.push("reg step=6 id=1002 stdiofd=" + table.stdioFdOf(1002).toString() + " isstdin=" + table.isStdin(1002).toString());
+        let cache = new RtLoweringFileTable();
+        let h1: Int = 70001;
+        let h2: Int = 70002;
+        parts.push("cache step=0 dup=" + cache.cacheDup(1, 0).toString());
+        parts.push("cache step=1 close=" + cache.cacheClose(h1).toString());
+        cache.cacheInsert(1, 0, h1);
+        cache.cacheInsert(2, 0, h2);
+        parts.push("cache step=2 dup=" + cache.cacheDup(1, 0).toString());
+        parts.push("cache step=3 close=" + cache.cacheClose(h1).toString());
+        parts.push("cache step=4 dup=" + cache.cacheDup(1, 0).toString());
+        parts.push("cache step=5 close=" + cache.cacheClose(h1).toString());
+        parts.push("cache step=6 close=" + cache.cacheClose(h1).toString());
+        parts.push("cache step=7 close=" + cache.cacheClose(h1).toString());
+        parts.push("cache step=8 dup=" + cache.cacheDup(1, 0).toString());
+        parts.push("cache step=9 dup2=" + cache.cacheDup(2, 0).toString());
+        parts.push("cache step=10 close=" + cache.cacheClose(h2).toString());
+        let ct = new RtLoweringFileTable();
+        ct.register(2001, 1);
+        ct.setStdioFd(2001, 5);
+        let cp1 = ct.closeStep(2001);
+        parts.push("close id=2001 action=" + cp1.out0.toString() + " cache=" + cp1.out1.toString() + " unreg=" + cp1.out2.toString() + " liveafter=" + ct.isLive(2001).toString());
+        let cp2 = ct.closeStep(2001);
+        parts.push("close id=2001 action=" + cp2.out0.toString() + " cache=" + cp2.out1.toString() + " unreg=" + cp2.out2.toString() + " liveafter=" + ct.isLive(2001).toString());
+        let cp3 = ct.closeStep(0);
+        parts.push("close id=0 action=" + cp3.out0.toString() + " cache=" + cp3.out1.toString() + " unreg=" + cp3.out2.toString());
+        ct.register(3001, 0);
+        ct.cacheInsert(1, 0, 3001);
+        ct.cacheDup(1, 0);
+        let cp4 = ct.closeStep(3001);
+        parts.push("close id=3001 action=" + cp4.out0.toString() + " cache=" + cp4.out1.toString() + " unreg=" + cp4.out2.toString() + " liveafter=" + ct.isLive(3001).toString());
+        return parts.join("\n") + "\n";
+    }
+}
+
+export class RtLoweringFileTable {
+    let handles: Array<Int>;
+    let readables: Array<Int>;
+    let stdioIds: Array<Int>;
+    let stdioFds: Array<Int>;
+    let cacheKeys: Array<Int>;
+    let cacheHandles: Array<Int>;
+    let cacheCounts: Array<Int>;
+
+    init() {
+        this.handles = [];
+        this.readables = [];
+        this.stdioIds = [];
+        this.stdioFds = [];
+        this.cacheKeys = [];
+        this.cacheHandles = [];
+        this.cacheCounts = [];
+    }
+
+    fn indexOf(id: Int): Int {
+        let i: Int = 0;
+        while i < this.handles.length() {
+            if this.handles[i] == id {
+                return i;
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn dropAt(arr: Array<Int>, at: Int): Void {
+        let rebuilt: Array<Int> = [];
+        let j: Int = 0;
+        while j < arr.length() {
+            if j != at {
+                rebuilt.push(arr[j]);
+            }
+            j = j + 1;
+        }
+        let k: Int = 0;
+        while k < rebuilt.length() {
+            arr[k] = rebuilt[k];
+            k = k + 1;
+        }
+        while arr.length() > rebuilt.length() {
+            arr.pop();
+        }
+    }
+
+    fn register(id: Int, readable: Int): Void {
+        let idx: Int = this.indexOf(id);
+        if idx < 0 {
+            this.handles.push(id);
+            this.readables.push(readable);
+            return;
+        }
+        if readable == 1 {
+            this.readables[idx] = 1;
+        }
+    }
+
+    fn unregister(id: Int): Int {
+        let idx: Int = this.indexOf(id);
+        if idx < 0 {
+            return 0;
+        }
+        this.dropAt(this.handles, idx);
+        this.dropAt(this.readables, idx);
+        return 1;
+    }
+
+    fn isLive(id: Int): Int {
+        if this.indexOf(id) >= 0 {
+            return 1;
+        }
+        return 0;
+    }
+
+    fn isReadable(id: Int): Int {
+        let idx: Int = this.indexOf(id);
+        if idx >= 0 && this.readables[idx] == 1 {
+            return 1;
+        }
+        return 0;
+    }
+
+    fn setStdioFd(id: Int, fd: Int): Void {
+        let i: Int = 0;
+        while i < this.stdioIds.length() {
+            if this.stdioIds[i] == id {
+                this.stdioFds[i] = fd;
+                return;
+            }
+            i = i + 1;
+        }
+        this.stdioIds.push(id);
+        this.stdioFds.push(fd);
+    }
+
+    fn removeStdioFd(id: Int): Void {
+        let i: Int = 0;
+        while i < this.stdioIds.length() {
+            if this.stdioIds[i] == id {
+                this.dropAt(this.stdioIds, i);
+                this.dropAt(this.stdioFds, i);
+                return;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn stdioFdOf(id: Int): Int {
+        let i: Int = 0;
+        while i < this.stdioIds.length() {
+            if this.stdioIds[i] == id {
+                return this.stdioFds[i];
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn isStdin(id: Int): Int {
+        if this.stdioFdOf(id) == 0 {
+            return 1;
+        }
+        return 0;
+    }
+
+    fn cacheKey(fd: Int, readable: Int): Int {
+        return fd * 2 + readable;
+    }
+
+    fn cacheIndex(key: Int): Int {
+        let i: Int = 0;
+        while i < this.cacheKeys.length() {
+            if this.cacheKeys[i] == key {
+                return i;
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn cacheHandleIndex(handle: Int): Int {
+        let i: Int = 0;
+        while i < this.cacheHandles.length() {
+            if this.cacheHandles[i] == handle {
+                return i;
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn cacheDup(fd: Int, readable: Int): Int {
+        let idx: Int = this.cacheIndex(this.cacheKey(fd, readable));
+        if idx < 0 {
+            return 0 - 1;
+        }
+        this.cacheCounts[idx] = this.cacheCounts[idx] + 1;
+        return this.cacheHandles[idx];
+    }
+
+    fn cacheInsert(fd: Int, readable: Int, handle: Int): Int {
+        let key: Int = this.cacheKey(fd, readable);
+        let keyIdx: Int = this.cacheIndex(key);
+        if keyIdx >= 0 {
+            let oldHandle: Int = this.cacheHandles[keyIdx];
+            if oldHandle != handle {
+                let hIdx: Int = this.cacheHandleIndex(oldHandle);
+                if hIdx >= 0 && this.cacheKeys[hIdx] == key {
+                    this.dropAt(this.cacheKeys, hIdx);
+                    this.dropAt(this.cacheHandles, hIdx);
+                    this.dropAt(this.cacheCounts, hIdx);
+                }
+            }
+        }
+        let hIdx2: Int = this.cacheHandleIndex(handle);
+        if hIdx2 >= 0 {
+            let oldKey: Int = this.cacheKeys[hIdx2];
+            if oldKey != key {
+                let kIdx: Int = this.cacheIndex(oldKey);
+                if kIdx >= 0 && this.cacheHandles[kIdx] == handle {
+                    this.dropAt(this.cacheKeys, kIdx);
+                    this.dropAt(this.cacheHandles, kIdx);
+                    this.dropAt(this.cacheCounts, kIdx);
+                }
+            }
+        }
+        let again: Int = this.cacheIndex(key);
+        if again >= 0 {
+            this.cacheHandles[again] = handle;
+            this.cacheCounts[again] = 1;
+            return handle;
+        }
+        this.cacheKeys.push(key);
+        this.cacheHandles.push(handle);
+        this.cacheCounts.push(1);
+        return handle;
+    }
+
+    fn cacheClose(handle: Int): Int {
+        let hIdx: Int = this.cacheHandleIndex(handle);
+        if hIdx < 0 {
+            return 0;
+        }
+        let key: Int = this.cacheKeys[hIdx];
+        let kIdx: Int = this.cacheIndex(key);
+        if kIdx >= 0 && this.cacheHandles[kIdx] == handle {
+            if this.cacheCounts[kIdx] > 1 {
+                this.cacheCounts[kIdx] = this.cacheCounts[kIdx] - 1;
+                return 1;
+            }
+            this.dropAt(this.cacheKeys, kIdx);
+            this.dropAt(this.cacheHandles, kIdx);
+            this.dropAt(this.cacheCounts, kIdx);
+            let hIdx2: Int = this.cacheHandleIndex(handle);
+            if hIdx2 >= 0 {
+                this.dropAt(this.cacheKeys, hIdx2);
+                this.dropAt(this.cacheHandles, hIdx2);
+                this.dropAt(this.cacheCounts, hIdx2);
+            }
+            return 2;
+        }
+        let hIdx3: Int = this.cacheHandleIndex(handle);
+        if hIdx3 >= 0 {
+            this.dropAt(this.cacheKeys, hIdx3);
+            this.dropAt(this.cacheHandles, hIdx3);
+            this.dropAt(this.cacheCounts, hIdx3);
+        }
+        return 0;
+    }
+
+    fn closeStep(id: Int): RtLoweringFilePlan {
+        if id == 0 {
+            return new RtLoweringFilePlan(0, 0, 0, 0);
+        }
+        let cache: Int = this.cacheClose(id);
+        if cache == 1 {
+            return new RtLoweringFilePlan(1, 1, 1, 0);
+        }
+        let unreg: Int = this.unregister(id);
+        if unreg == 0 {
+            return new RtLoweringFilePlan(0, 0, cache, 0);
+        }
+        this.removeStdioFd(id);
+        return new RtLoweringFilePlan(2, 2, cache, 1);
+    }
+}

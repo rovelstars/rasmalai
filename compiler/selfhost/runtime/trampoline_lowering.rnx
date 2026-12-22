@@ -28,11 +28,13 @@
 //! contains an array literal, so this file spells every
 //! fixed byte sequence as put calls and reaches the
 //! substrate constructors through the aliases. The one
-//! fd-handle family, rnx_file_open/rnx_file_close, is not
-//! in this pocket: its handle is a Box<std::fs::File>
-//! pointer registered in the Rust FILES table (io.rs), so
-//! a raw fd or a wrapper cell would fail file_is_live in
-//! the remaining rnx_file_* entries; both stay deferred.
+//! fd-handle family (rnx_file_open/rnx_file_close as first
+//! landed here in 10av) was not in this pocket then: its
+//! handle is a Box<std::fs::File> pointer registered in
+//! the Rust FILES table (io.rs), so a raw fd or a wrapper
+//! cell would fail file_is_live in the remaining
+//! rnx_file_* entries; both stayed deferred until the
+//! whole family could move together (phase 10be below).
 //!
 //! Decision fidelity (fs.rs): write modes follow
 //! fs_write_opts (0 create_new, 1 create, 3 append, any
@@ -209,6 +211,33 @@
 //! invalid, exactly native_str. The result is built in
 //! the ctx buffer and returned through
 //! rnx_string_from_utf8, like alloc_str in Rust.
+//!
+//! Phase 10be adds the complete fd-handle family (all 14
+//! rnx_file_* exports from native/io.rs): open, close,
+//! flush, seek, tell, lock, unlock, lock_err, read_text,
+//! read_text_err, write_text, read_bytes, write_bytes,
+//! and from_handle. The family moves all or nothing: the
+//! handle is a wrapper-owned cell (fd, readable flag,
+//! stdio fd, cache fd) returned as its malloc address,
+//! tracked in a live table behind the substrate mutex id
+//! 910102, with the fd-0 serial id 910104 for stdin reads
+//! and the lock-error text in substrate TLS slot 910103,
+//! mirroring the Rust FILES shards, STDIO_CACHE refcount
+//! (fds 0..2 keyed by readable), STDIO_HANDLES map, and
+//! the per-thread FILE_LOCK_ERR. Open modes follow
+//! file_open_impl (protected trap for modes 1..5 first,
+//! then the Rust OpenOptions flags with O_CLOEXEC; other
+//! modes including negative read only). Writes are raw
+//! substrate-string bytes like str_bytes (no lossy step);
+//! read_text validates UTF-8 and answers empty on any
+//! error like the Rust C entry. Byte-buffer range and
+//! null-buffer violations pop this export boundary and
+//! call rnx_panic, exactly matching the Rust panic and
+//! export-trap outcomes. The stdio cache returns the
+//! same cell for repeated from_handle calls on fds 0..2
+//! with the same readable flag, decrements on close, and
+//! only really closes the dup fd at zero. Accepted
+//! limits are named in the 10be README section.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -270,7 +299,13 @@ import {
     fn rnx_obj_class(ptr: Int): Int,
     fn rnx_type_name(idx: Int): Int,
     fn rnx_any_release(anyBits: Int): Void,
-    fn rnx_release_array(arr: Int, elem: Int, dtor: Int): Void as lowerReleaseArray
+    fn rnx_release_array(arr: Int, elem: Int, dtor: Int): Void as lowerReleaseArray,
+    fn dup(fd: Int): Int,
+    fn lseek(fd: Int, offset: Int, whence: Int): Int,
+    fn flock(fd: Int, op: Int): Int,
+    fn rnx_mutex_lock(id: Int): Void,
+    fn rnx_mutex_unlock(id: Int): Void,
+    fn rnx_panic(ptr: Int, len: Int): Void
 } from native "c";
 
 export class LowerTable {
@@ -1164,7 +1199,7 @@ fn lowerReadCore(path: Int, isText: Int): Int {
             }
         } else {
             let n: Int = unsafe {
-                lowerI32(read(fd, buf + len, cap - len))
+                read(fd, buf + len, cap - len)
             };
             if n < 0 {
                 if lowerErrno() == 4 {
@@ -5851,4 +5886,1137 @@ export fn rnx_io_pretty(anyBits: Int, fd: Int): Int {
         }
     }
     return made;
+}
+
+class LowerFileTable {
+    let buf: Int;
+    let count: Int;
+    let cap: Int;
+    let cacheH: Int;
+    let cacheN: Int;
+    let leftBuf: Int;
+    let leftLen: Int;
+    let leftCap: Int;
+
+    init() {
+        this.buf = 0;
+        this.count = 0;
+        this.cap = 0;
+        this.cacheH = 0;
+        this.cacheN = 0;
+        this.leftBuf = 0;
+        this.leftLen = 0;
+        this.leftCap = 0;
+    }
+}
+
+fn lowerFileTable(): LowerFileTable {
+    static let shared: LowerFileTable = new LowerFileTable();
+    return shared;
+}
+
+fn lowerFileLockTable(): Void {
+    unsafe {
+        rnx_mutex_lock(910102);
+    }
+}
+
+fn lowerFileUnlockTable(): Void {
+    unsafe {
+        rnx_mutex_unlock(910102);
+    }
+}
+
+fn lowerFileLockSerial(): Void {
+    unsafe {
+        rnx_mutex_lock(910104);
+    }
+}
+
+fn lowerFileUnlockSerial(): Void {
+    unsafe {
+        rnx_mutex_unlock(910104);
+    }
+}
+
+fn lowerFileEnsureLocked(table: LowerFileTable): Int {
+    if table.buf == 0 {
+        table.buf = unsafe {
+            calloc(16, 8)
+        };
+        if table.buf == 0 {
+            return 0;
+        }
+        table.cap = 16;
+    }
+    if table.cacheH == 0 {
+        table.cacheH = unsafe {
+            calloc(6, 8)
+        };
+        table.cacheN = unsafe {
+            calloc(6, 8)
+        };
+        if table.cacheH == 0 || table.cacheN == 0 {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+fn lowerFileIndexLocked(table: LowerFileTable, handle: Int): Int {
+    let i: Int = 0;
+    while i < table.count {
+        if lowerSlotAt(table.buf + i * 8) == handle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn lowerFileAppendLocked(table: LowerFileTable, cell: Int): Int {
+    if table.count >= table.cap {
+        let newCap: Int = 16;
+        if table.cap > 0 {
+            newCap = table.cap * 2;
+        }
+        if newCap < table.cap {
+            return 0;
+        }
+        let next: Int = unsafe {
+            malloc(newCap * 8)
+        };
+        if next == 0 {
+            return 0;
+        }
+        let i: Int = 0;
+        while i < table.count {
+            lowerPutSlot(next + i * 8, lowerSlotAt(table.buf + i * 8));
+            i = i + 1;
+        }
+        if table.buf != 0 {
+            unsafe {
+                free(table.buf);
+            }
+        }
+        table.buf = next;
+        table.cap = newCap;
+    }
+    lowerPutSlot(table.buf + table.count * 8, cell);
+    table.count = table.count + 1;
+    return 1;
+}
+
+fn lowerFileRemoveLocked(table: LowerFileTable, index: Int): Void {
+    let last: Int = table.count - 1;
+    if index != last {
+        lowerPutSlot(table.buf + index * 8, lowerSlotAt(table.buf + last * 8));
+    }
+    table.count = last;
+}
+
+fn lowerFileLookup(handle: Int): Int {
+    if handle == 0 {
+        return 0;
+    }
+    let table = lowerFileTable();
+    lowerFileLockTable();
+    let idx: Int = lowerFileIndexLocked(table, handle);
+    let cell: Int = 0;
+    if idx >= 0 {
+        cell = lowerSlotAt(table.buf + idx * 8);
+    }
+    lowerFileUnlockTable();
+    return cell;
+}
+
+fn lowerFileNewCell(fd: Int, readable: Int, stdioFd: Int, cacheFd: Int): Int {
+    let cell: Int = unsafe {
+        calloc(1, 40)
+    };
+    if cell == 0 {
+        return 0;
+    }
+    lowerPutSlot(cell, fd);
+    lowerPutSlot(cell + 8, readable);
+    lowerPutSlot(cell + 16, stdioFd);
+    lowerPutSlot(cell + 24, cacheFd);
+    return cell;
+}
+
+fn lowerFileRegisterFd(fd: Int, readable: Int, stdioFd: Int, cacheFd: Int): Int {
+    let cell: Int = lowerFileNewCell(fd, readable, stdioFd, cacheFd);
+    if cell == 0 {
+        return 0;
+    }
+    let table = lowerFileTable();
+    lowerFileLockTable();
+    let ok: Int = 0;
+    if lowerFileEnsureLocked(table) == 1 {
+        ok = lowerFileAppendLocked(table, cell);
+    }
+    lowerFileUnlockTable();
+    if ok == 0 {
+        unsafe {
+            free(cell);
+        }
+        return 0;
+    }
+    return cell;
+}
+
+fn lowerFilePutCodes(buf: Int, pos: Int, kind: Int): Int {
+    let p: Int = pos;
+    if kind == 0 {
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 84);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 120);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 58);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 104);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+    } else if kind == 1 {
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 84);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 120);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 58);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 104);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 112);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 103);
+    } else if kind == 2 {
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 107);
+        p = lowerPut(buf, p, 69);
+        p = lowerPut(buf, p, 120);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 118);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 58);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 104);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+    } else if kind == 3 {
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 107);
+        p = lowerPut(buf, p, 69);
+        p = lowerPut(buf, p, 120);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 118);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 58);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 104);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+    } else if kind == 4 {
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 98);
+        p = lowerPut(buf, p, 121);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 98);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 114);
+    } else if kind == 5 {
+        p = lowerPut(buf, p, 98);
+        p = lowerPut(buf, p, 121);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 98);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 98);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 115);
+    } else if kind == 6 {
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 107);
+        p = lowerPut(buf, p, 69);
+        p = lowerPut(buf, p, 120);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 118);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 58);
+        p = lowerPut(buf, p, 32);
+    } else if kind == 7 {
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 107);
+        p = lowerPut(buf, p, 69);
+        p = lowerPut(buf, p, 120);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 118);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 58);
+        p = lowerPut(buf, p, 32);
+    } else if kind == 8 {
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 40);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 32);
+    }
+    return p;
+}
+
+fn lowerFileStaticText(kind: Int): Int {
+    let total: Int = 30;
+    if kind == 1 {
+        total = 44;
+    } else if kind == 2 {
+        total = 35;
+    } else if kind == 3 {
+        total = 37;
+    }
+    let scratch: Int = lowerScratch(total);
+    if scratch == 0 {
+        return lowerEmptyString();
+    }
+    let p: Int = lowerFilePutCodes(scratch + 32, 0, kind);
+    return lowerFinishString(scratch, p);
+}
+
+fn lowerFileOsText(kind: Int, errnum: Int): Int {
+    let prefixLen: Int = 22;
+    if kind == 1 {
+        prefixLen = 24;
+    }
+    let strPtr: Int = unsafe {
+        strerror(errnum)
+    };
+    let strLen: Int = 0;
+    if strPtr != 0 {
+        strLen = lowerCStrLen(strPtr);
+    }
+    let total: Int = prefixLen + strLen + 11 + lowerDigitsOf(errnum) + 1;
+    let scratch: Int = lowerScratch(total);
+    if scratch == 0 {
+        return lowerEmptyString();
+    }
+    let dest: Int = scratch + 32;
+    let p: Int = 0;
+    if kind == 0 {
+        p = lowerFilePutCodes(dest, p, 6);
+    } else {
+        p = lowerFilePutCodes(dest, p, 7);
+    }
+    p = lowerPutBytes(dest, p, strPtr, strLen);
+    p = lowerFilePutCodes(dest, p, 8);
+    p = lowerPutI64(dest, p, errnum);
+    p = lowerPut(dest, p, 41);
+    return lowerFinishString(scratch, p);
+}
+
+fn lowerFileSetLockErr(kind: Int, errnum: Int): Void {
+    let made: Int = 0;
+    if kind == 0 {
+        made = lowerFileStaticText(2);
+    } else if kind == 1 {
+        made = lowerFileStaticText(3);
+    } else if kind == 2 {
+        made = lowerFileOsText(0, errnum);
+    } else if kind == 3 {
+        made = lowerFileOsText(1, errnum);
+    } else {
+        made = lowerEmptyString();
+    }
+    let old: Int = unsafe {
+        __rnx_tls_load(910103)
+    };
+    unsafe {
+        __rnx_tls_store(910103, made);
+    }
+    if old != 0 {
+        unsafe {
+            lowerStrFree(old);
+        }
+    }
+}
+
+fn lowerFilePanicNull(): Void {
+    let buf: Int = unsafe {
+        malloc(16)
+    };
+    if buf == 0 {
+        return;
+    }
+    let p: Int = lowerFilePutCodes(buf, 0, 4);
+    unsafe {
+        rnx_export_pop();
+    }
+    unsafe {
+        rnx_panic(buf, p);
+    }
+    unsafe {
+        free(buf);
+    }
+}
+
+fn lowerFilePanicOob(): Void {
+    let buf: Int = unsafe {
+        malloc(25)
+    };
+    if buf == 0 {
+        return;
+    }
+    let p: Int = lowerFilePutCodes(buf, 0, 5);
+    unsafe {
+        rnx_export_pop();
+    }
+    unsafe {
+        rnx_panic(buf, p);
+    }
+    unsafe {
+        free(buf);
+    }
+}
+
+fn lowerFileWriteAllFd(fd: Int, data: Int, len: Int): Int {
+    let off: Int = 0;
+    let stuck: Int = 0;
+    while off < len {
+        let n: Int = unsafe {
+            write(fd, data + off, len - off)
+        };
+        if n < 0 {
+            if lowerErrno() == 4 {
+                stuck = stuck + 1;
+                if stuck > 1048576 {
+                    return 0;
+                }
+            } else {
+                return 0;
+            }
+        } else if n == 0 {
+            return 0;
+        } else {
+            off = off + n;
+            stuck = 0;
+        }
+    }
+    return 1;
+}
+
+fn lowerFileReadOnce(fd: Int, dest: Int, len: Int): Int {
+    let stuck: Int = 0;
+    while stuck < 1048576 {
+        let n: Int = unsafe {
+            read(fd, dest, len)
+        };
+        if n < 0 && lowerErrno() == 4 {
+            stuck = stuck + 1;
+        } else {
+            return n;
+        }
+    }
+    return 0 - 1;
+}
+
+fn lowerFileCloseCore(handle: Int): Void {
+    if handle == 0 {
+        return;
+    }
+    let table = lowerFileTable();
+    lowerFileLockTable();
+    let idx: Int = lowerFileIndexLocked(table, handle);
+    if idx < 0 {
+        lowerFileUnlockTable();
+        return;
+    }
+    let cell: Int = lowerSlotAt(table.buf + idx * 8);
+    let cacheFd: Int = lowerSlotAt(cell + 24);
+    let readable: Int = lowerSlotAt(cell + 8);
+    let fd: Int = lowerSlotAt(cell);
+    let decremented: Int = 0;
+    if cacheFd >= 0 && table.cacheH != 0 {
+        let cidx: Int = cacheFd * 2 + readable;
+        if lowerSlotAt(table.cacheH + cidx * 8) == cell {
+            if lowerSlotAt(table.cacheN + cidx * 8) > 1 {
+                lowerPutSlot(table.cacheN + cidx * 8, lowerSlotAt(table.cacheN + cidx * 8) - 1);
+                decremented = 1;
+            } else {
+                lowerPutSlot(table.cacheH + cidx * 8, 0);
+                lowerPutSlot(table.cacheN + cidx * 8, 0);
+            }
+        }
+    }
+    if decremented == 1 {
+        lowerFileUnlockTable();
+        return;
+    }
+    lowerFileRemoveLocked(table, idx);
+    lowerFileUnlockTable();
+    unsafe {
+        close(fd);
+    }
+    unsafe {
+        free(cell);
+    }
+}
+
+fn lowerFileOpenCore(path: Int, mode: Int): Int {
+    if mode == 1 || mode == 2 || mode == 3 || mode == 4 || mode == 5 {
+        lowerProtected(path);
+    }
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let flags: Int = 524288;
+    if mode == 1 {
+        flags = 524865;
+    } else if mode == 2 {
+        flags = 525377;
+    } else if mode == 3 {
+        flags = 524290;
+    } else if mode == 4 {
+        flags = 524481;
+    } else if mode == 5 {
+        flags = 524353;
+    }
+    let fd: Int = unsafe {
+        lowerI32(open(cpath, flags, 438))
+    };
+    unsafe {
+        free(cpath);
+    }
+    if fd < 0 {
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let readable: Int = 1;
+    if mode == 1 || mode == 2 || mode == 4 || mode == 5 {
+        readable = 0;
+    }
+    let cell: Int = lowerFileRegisterFd(fd, readable, 0 - 1, 0 - 1);
+    if cell == 0 {
+        unsafe {
+            close(fd);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    lowerFreeNorm(norm);
+    return cell;
+}
+
+export fn rnx_file_open(path: Int, mode: Int): Int {
+    return lowerFileOpenCore(path, mode);
+}
+
+export fn rnx_file_close(handle: Int): Void {
+    lowerFileCloseCore(handle);
+}
+
+export fn rnx_file_flush(handle: Int): Void {
+    let cell: Int = lowerFileLookup(handle);
+    let ignored: Int = cell;
+}
+
+fn lowerFileReadTextCore(handle: Int): Int {
+    let cell: Int = lowerFileLookup(handle);
+    if cell == 0 {
+        return lowerEmptyString();
+    }
+    let fd: Int = lowerSlotAt(cell);
+    let stdinFlag: Int = 0;
+    if lowerSlotAt(cell + 16) == 0 {
+        stdinFlag = 1;
+    }
+    let table = lowerFileTable();
+    if stdinFlag == 1 {
+        lowerFileLockSerial();
+    }
+    let cap: Int = 8192;
+    let buf: Int = unsafe {
+        malloc(cap)
+    };
+    let len: Int = 0;
+    let failed: Int = 0;
+    let done: Int = 0;
+    let stuck: Int = 0;
+    if buf == 0 {
+        failed = 1;
+        done = 1;
+    }
+    while done == 0 {
+        if len >= cap {
+            let newCap: Int = cap * 2;
+            let next: Int = unsafe {
+                realloc(buf, newCap)
+            };
+            if next == 0 {
+                failed = 1;
+                done = 1;
+            } else {
+                buf = next;
+                cap = newCap;
+            }
+        } else {
+            let n: Int = unsafe {
+                read(fd, buf + len, cap - len)
+            };
+            if n < 0 {
+                if lowerErrno() == 4 {
+                    stuck = stuck + 1;
+                    if stuck > 1048576 {
+                        failed = 1;
+                        done = 1;
+                    }
+                } else {
+                    failed = 1;
+                    done = 1;
+                }
+            } else if n == 0 {
+                done = 1;
+            } else {
+                len = len + n;
+                stuck = 0;
+            }
+        }
+    }
+    let result: Int = 0;
+    if failed == 1 {
+        if buf != 0 {
+            unsafe {
+                free(buf);
+            }
+        }
+        result = lowerEmptyString();
+    } else if stdinFlag == 1 && table.leftLen > 0 {
+        let total: Int = table.leftLen + len;
+        let combined: Int = unsafe {
+            malloc(total)
+        };
+        if combined == 0 {
+            unsafe {
+                free(buf);
+            }
+            result = lowerEmptyString();
+        } else {
+            let ci: Int = 0;
+            while ci < table.leftLen {
+                lowerPutByte(combined + ci, lowerByteAt(table.leftBuf + ci));
+                ci = ci + 1;
+            }
+            let cj: Int = 0;
+            while cj < len {
+                lowerPutByte(combined + table.leftLen + cj, lowerByteAt(buf + cj));
+                cj = cj + 1;
+            }
+            table.leftLen = 0;
+            result = unsafe {
+                rnx_string_from_utf8(combined, total)
+            };
+            unsafe {
+                free(combined);
+                free(buf);
+            }
+        }
+    } else {
+        if lowerUtf8ValidAddr(buf, len) == 0 {
+            result = lowerEmptyString();
+        } else {
+            result = unsafe {
+                rnx_string_from_utf8(buf, len)
+            };
+        }
+        unsafe {
+            free(buf);
+        }
+    }
+    if stdinFlag == 1 {
+        lowerFileUnlockSerial();
+    }
+    return result;
+}
+
+export fn rnx_file_read_text(handle: Int): Int {
+    return lowerFileReadTextCore(handle);
+}
+
+export fn rnx_file_read_text_err(handle: Int): Int {
+    if handle == 0 {
+        return lowerFileStaticText(0);
+    }
+    let cell: Int = lowerFileLookup(handle);
+    if cell == 0 {
+        return lowerFileStaticText(1);
+    }
+    if lowerSlotAt(cell + 8) != 1 {
+        return lowerFileStaticText(1);
+    }
+    return lowerEmptyString();
+}
+
+export fn rnx_file_write_text(handle: Int, text: Int): Int {
+    let cell: Int = lowerFileLookup(handle);
+    if cell == 0 {
+        return 0 - 1;
+    }
+    let fd: Int = lowerSlotAt(cell);
+    let tlen: Int = lowerRawLen(text);
+    let data: Int = 0;
+    if text != 0 {
+        data = text + 32;
+    }
+    if lowerFileWriteAllFd(fd, data, tlen) == 1 {
+        return tlen;
+    }
+    return 0 - 1;
+}
+
+export fn rnx_file_read_bytes(fhandle: Int, buf: Int, off: Int, len: Int): Int {
+    let cell: Int = lowerFileLookup(fhandle);
+    if cell == 0 {
+        return 0 - 1;
+    }
+    if buf == 0 {
+        lowerFilePanicNull();
+        return 0 - 1;
+    }
+    let cap: Int = unsafe {
+        lowerBytesLen(buf)
+    };
+    if off < 0 || off > cap {
+        lowerFilePanicOob();
+        return 0 - 1;
+    }
+    let want: Int = len;
+    if len == 0 - 1 {
+        want = cap - off;
+    }
+    if want < 0 || off + want > cap {
+        lowerFilePanicOob();
+        return 0 - 1;
+    }
+    if want == 0 {
+        return 0;
+    }
+    let fd: Int = lowerSlotAt(cell);
+    let dest: Int = unsafe {
+        lowerBytesData(buf)
+    };
+    if lowerSlotAt(cell + 16) == 0 {
+        let table = lowerFileTable();
+        lowerFileLockSerial();
+        let result: Int = 0;
+        if table.leftLen > 0 {
+            let fromLeft: Int = table.leftLen;
+            if want < fromLeft {
+                fromLeft = want;
+            }
+            let ci: Int = 0;
+            while ci < fromLeft {
+                lowerPutByte(dest + off + ci, lowerByteAt(table.leftBuf + ci));
+                ci = ci + 1;
+            }
+            let rem: Int = table.leftLen - fromLeft;
+            let cj: Int = 0;
+            while cj < rem {
+                lowerPutByte(table.leftBuf + cj, lowerByteAt(table.leftBuf + fromLeft + cj));
+                cj = cj + 1;
+            }
+            table.leftLen = rem;
+            if fromLeft == want {
+                result = want;
+            } else {
+                let n: Int = lowerFileReadOnce(fd, dest + off + fromLeft, want - fromLeft);
+                if n < 0 {
+                    result = fromLeft;
+                } else {
+                    result = fromLeft + n;
+                }
+            }
+        } else {
+            result = lowerFileReadOnce(fd, dest + off, want);
+        }
+        lowerFileUnlockSerial();
+        return result;
+    }
+    return lowerFileReadOnce(fd, dest + off, want);
+}
+
+export fn rnx_file_write_bytes(fhandle: Int, buf: Int, off: Int, len: Int): Int {
+    let cell: Int = lowerFileLookup(fhandle);
+    if cell == 0 {
+        return 0 - 1;
+    }
+    if buf == 0 {
+        lowerFilePanicNull();
+        return 0 - 1;
+    }
+    let have: Int = unsafe {
+        lowerBytesLen(buf)
+    };
+    if off < 0 || off > have {
+        lowerFilePanicOob();
+        return 0 - 1;
+    }
+    let want: Int = len;
+    if len == 0 - 1 {
+        want = have - off;
+    }
+    if want < 0 || off + want > have {
+        lowerFilePanicOob();
+        return 0 - 1;
+    }
+    if want == 0 {
+        return 0;
+    }
+    let fd: Int = lowerSlotAt(cell);
+    let src: Int = unsafe {
+        lowerBytesData(buf)
+    };
+    if lowerFileWriteAllFd(fd, src + off, want) == 1 {
+        return want;
+    }
+    return 0 - 1;
+}
+
+export fn rnx_file_seek(handle: Int, pos: Int): Int {
+    if pos < 0 {
+        return 0 - 1;
+    }
+    let cell: Int = lowerFileLookup(handle);
+    if cell == 0 {
+        return 0 - 1;
+    }
+    let fd: Int = lowerSlotAt(cell);
+    let stuck: Int = 0;
+    while stuck < 1048576 {
+        let rc: Int = unsafe {
+            lseek(fd, pos, 0)
+        };
+        if rc >= 0 {
+            return 0;
+        }
+        if lowerErrno() == 4 {
+            stuck = stuck + 1;
+        } else {
+            return 0 - 1;
+        }
+    }
+    return 0 - 1;
+}
+
+export fn rnx_file_tell(handle: Int): Int {
+    let cell: Int = lowerFileLookup(handle);
+    if cell == 0 {
+        return 0 - 1;
+    }
+    let fd: Int = lowerSlotAt(cell);
+    let stuck: Int = 0;
+    while stuck < 1048576 {
+        let rc: Int = unsafe {
+            lseek(fd, 0, 1)
+        };
+        if rc >= 0 {
+            return rc;
+        }
+        if lowerErrno() == 4 {
+            stuck = stuck + 1;
+        } else {
+            return 0 - 1;
+        }
+    }
+    return 0 - 1;
+}
+
+export fn rnx_file_lock(handle: Int, blocking: Int): Int {
+    let cell: Int = lowerFileLookup(handle);
+    if cell == 0 {
+        lowerFileSetLockErr(0, 0);
+        return 0 - 1;
+    }
+    let fd: Int = lowerSlotAt(cell);
+    let op: Int = 2;
+    if blocking == 0 {
+        op = 6;
+    }
+    let stuck: Int = 0;
+    while stuck < 1048576 {
+        let rc: Int = unsafe {
+            lowerI32(flock(fd, op))
+        };
+        if rc == 0 {
+            lowerFileSetLockErr(4, 0);
+            return 0;
+        }
+        let errnum: Int = lowerErrno();
+        if blocking != 0 && errnum == 4 {
+            stuck = stuck + 1;
+        } else {
+            if blocking == 0 && errnum == 11 {
+                lowerFileSetLockErr(2, errnum);
+                return 1;
+            }
+            lowerFileSetLockErr(2, errnum);
+            return 0 - 1;
+        }
+    }
+    lowerFileSetLockErr(2, lowerErrno());
+    return 0 - 1;
+}
+
+export fn rnx_file_unlock(handle: Int): Int {
+    let cell: Int = lowerFileLookup(handle);
+    if cell == 0 {
+        lowerFileSetLockErr(1, 0);
+        return 0 - 1;
+    }
+    let fd: Int = lowerSlotAt(cell);
+    let rc: Int = unsafe {
+        lowerI32(flock(fd, 8))
+    };
+    if rc == 0 {
+        lowerFileSetLockErr(4, 0);
+        return 0;
+    }
+    lowerFileSetLockErr(3, lowerErrno());
+    return 0 - 1;
+}
+
+export fn rnx_file_lock_err(handle: Int): Int {
+    let ignored: Int = handle;
+    let cur: Int = unsafe {
+        __rnx_tls_load(910103)
+    };
+    if cur == 0 {
+        return lowerEmptyString();
+    }
+    return unsafe {
+        rnx_string_from_utf8(cur + 32, lowerRawLen(cur))
+    };
+}
+
+export fn rnx_file_from_handle(fd: Int, readable: Int, writable: Int): Int {
+    let ignored: Int = writable;
+    if fd < 0 || fd > 2147483647 {
+        return 0;
+    }
+    let readFlag: Int = 0;
+    if readable != 0 {
+        readFlag = 1;
+    }
+    let table = lowerFileTable();
+    lowerFileLockTable();
+    if lowerFileEnsureLocked(table) == 0 {
+        lowerFileUnlockTable();
+        return 0;
+    }
+    let cacheFd: Int = 0 - 1;
+    let cidx: Int = 0;
+    if fd <= 2 {
+        cacheFd = fd;
+        cidx = fd * 2 + readFlag;
+        let cached: Int = lowerSlotAt(table.cacheH + cidx * 8);
+        if cached != 0 {
+            lowerPutSlot(table.cacheN + cidx * 8, lowerSlotAt(table.cacheN + cidx * 8) + 1);
+            lowerFileUnlockTable();
+            return cached;
+        }
+    }
+    let dupFd: Int = unsafe {
+        lowerI32(dup(fd))
+    };
+    if dupFd < 0 {
+        lowerFileUnlockTable();
+        return 0;
+    }
+    let cell: Int = lowerFileNewCell(dupFd, readFlag, fd, cacheFd);
+    if cell == 0 {
+        unsafe {
+            close(dupFd);
+        }
+        lowerFileUnlockTable();
+        return 0;
+    }
+    if lowerFileAppendLocked(table, cell) == 0 {
+        unsafe {
+            close(dupFd);
+            free(cell);
+        }
+        lowerFileUnlockTable();
+        return 0;
+    }
+    if cacheFd >= 0 {
+        lowerPutSlot(table.cacheH + cidx * 8, cell);
+        lowerPutSlot(table.cacheN + cidx * 8, 1);
+    }
+    lowerFileUnlockTable();
+    return cell;
 }
