@@ -1,0 +1,105 @@
+//! Differential test against the real Rust module.
+//!
+//! Fixtures in `fixtures/caseNNNN.bin` are byte strings and the sibling
+//! `.txt` files hold the offsets printed by a Rust oracle binary that
+//! `include!`s `compiler/runtime/src/json_scanner.rs` verbatim and calls
+//! `scan_structurals` (regenerate with the commands in `../README.md`).
+//! The corpus covers the Rust tests' fixed expectations, a filler-by-escape
+//! sweep across every 16/32-byte chunk boundary, trailing backslash runs,
+//! generated JSON documents, byte soup, and raw non-UTF-8 bytes.
+import {
+    JsonScanner
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+
+fn prefix(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/fixtures/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/fixtures/");
+    candidates.push(Env.cwd() + "/runtime/tests/fixtures/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "case0000.bin");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/fixtures/";
+}
+
+fn parseOffsets(data: ByteBuffer): Array<Int> {
+    let out: Array<Int> = [];
+    let cur = 0;
+    let seen = false;
+    let i = 0;
+    while i < data.length() {
+        let b = data.readUInt8(i);
+        if b == 44 {
+            if seen {
+                out.push(cur);
+            }
+            cur = 0;
+            seen = false;
+        } else {
+            if b >= 48 && b <= 57 {
+                cur = cur * 10 + (b - 48);
+                seen = true;
+            }
+        }
+        i = i + 1;
+    }
+    if seen {
+        out.push(cur);
+    }
+    return out;
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    let tail = digits.slice(idx % 10, idx % 10 + 1);
+    let n = idx / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    return tail;
+}
+
+test fn matchesRustOracleOnFixtureCorpus() {
+    let dir = prefix();
+    let idx = 0;
+    let checked = 0;
+    let more = true;
+    while more {
+        let binResult = fs.readBytes(dir + "case" + caseName(idx) + ".bin");
+        if binResult.isOk() {
+            let input = binResult.unwrap();
+            let expResult = fs.readBytes(dir + "case" + caseName(idx) + ".txt");
+            assert(expResult.isOk(), "missing expected offsets for case " + idx.toString());
+            let expected = parseOffsets(expResult.unwrap());
+            let actual = JsonScanner.scanStructurals(input).offsets;
+            assert(actual.length() == expected.length(), "case " + idx.toString() + " length");
+            let j = 0;
+            while j < expected.length() {
+                assert(actual[j] == expected[j], "case " + idx.toString() + " offset " + j.toString());
+                j = j + 1;
+            }
+            let streamed = JsonScanner.scanStructuralsStreamed(input).offsets;
+            assert(streamed.length() == expected.length(), "case " + idx.toString() + " streamed length");
+            let k = 0;
+            while k < expected.length() {
+                assert(streamed[k] == expected[k], "case " + idx.toString() + " streamed offset " + k.toString());
+                k = k + 1;
+            }
+            checked = checked + 1;
+            idx = idx + 1;
+        } else {
+            more = false;
+        }
+    }
+    assert(checked == 667, "fixture count changed: " + checked.toString());
+}

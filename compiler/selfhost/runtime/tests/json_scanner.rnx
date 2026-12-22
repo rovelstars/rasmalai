@@ -1,0 +1,273 @@
+//! Tests ported 1:1 from the `#[cfg(test)]` module in
+//! `compiler/runtime/src/json_scanner.rs` (8 tests). Two naming adaptations:
+//! `avx2PathMatchesScalarAtBoundaries` becomes
+//! `chunkBoundariesMatchScalar` because this port has no SIMD path, and the
+//! fuzz generator uses a 31-bit LCG (see `FuzzState`) instead of bit-exact
+//! u64 wrapping arithmetic. Expected offsets in the fixed tests are the
+//! Rust test expectations unchanged.
+import {
+    ScanCarry,
+    StreamCursor,
+    JsonScanner
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn structsOf(text: String): Array<Int> {
+    return JsonScanner.scanStructurals(ByteBuffer.fromString(text)).offsets;
+}
+
+fn assertOffsets(actual: Array<Int>, expected: Array<Int>, label: String): Void {
+    assert(actual.length() == expected.length(), label + ": length " + actual.length().toString() + " != " + expected.length().toString());
+    let i = 0;
+    while i < expected.length() {
+        assert(actual[i] == expected[i], label + ": offset " + i.toString());
+        i = i + 1;
+    }
+}
+
+fn scalarOf(text: String): Array<Int> {
+    let input = ByteBuffer.fromString(text);
+    let out: Array<Int> = [];
+    let carry = new ScanCarry(false, false, false);
+    JsonScanner.scanTail(input, 0, carry, out, 0, input.length());
+    return out;
+}
+
+fn repeat(text: String, n: Int): String {
+    let out = "";
+    let i = 0;
+    while i < n {
+        out = out + text;
+        i = i + 1;
+    }
+    return out;
+}
+
+class FuzzState {
+    let state: Int;
+
+    init(state: Int) {
+        this.state = state;
+    }
+
+    fn next(): Int {
+        this.state = (this.state * 1103515245 + 12345) % 2147483648;
+        if this.state < 0 {
+            this.state = this.state + 2147483648;
+        }
+        return this.state;
+    }
+}
+
+fn escText(s: String): String {
+    let out = "";
+    let i = 0;
+    while i < s.length() {
+        let c = s.slice(i, i + 1);
+        if c == "\"" {
+            out = out + "\\\"";
+        } else {
+            if c == "\\" {
+                out = out + "\\\\";
+            } else {
+                if c == "\t" {
+                    out = out + "\\t";
+                } else {
+                    if c == "\n" {
+                        out = out + "\\n";
+                    } else {
+                        out = out + c;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn genDoc(depth: Int, st: FuzzState, keys: Array<String>, vals: Array<String>): String {
+    let kinds = 5;
+    if depth > 0 {
+        kinds = 7;
+    }
+    if depth >= 6 {
+        kinds = 5;
+    }
+    let kind = st.next() % kinds;
+    if kind == 0 {
+        return "null";
+    }
+    if kind == 1 {
+        if st.next() % 2 == 0 {
+            return "true";
+        }
+        return "false";
+    }
+    if kind == 2 {
+        return (st.next() % 200000 - 100000).toString();
+    }
+    if kind == 3 {
+        return ((st.next() % 10000) / 7).toString();
+    }
+    if kind == 4 {
+        return "\"" + escText(vals[st.next() % vals.length()]) + "\"";
+    }
+    if kind == 5 {
+        let n = st.next() % 4;
+        let parts: Array<String> = [];
+        parts.push("\u{7b}");
+        let i = 0;
+        while i < n {
+            if i > 0 {
+                parts.push(",");
+            }
+            parts.push("\"");
+            parts.push(escText(keys[st.next() % keys.length()]));
+            parts.push("\":");
+            parts.push(genDoc(depth + 1, st, keys, vals));
+            i = i + 1;
+        }
+        parts.push("\u{7d}");
+        return parts.join("");
+    }
+    let n2 = st.next() % 4;
+    let parts2: Array<String> = [];
+    parts2.push("[");
+    let j = 0;
+    while j < n2 {
+        if j > 0 {
+            parts2.push(",");
+        }
+        parts2.push(genDoc(depth + 1, st, keys, vals));
+        j = j + 1;
+    }
+    parts2.push("]");
+    return parts2.join("");
+}
+
+test fn emptyAndPlain() {
+    assertOffsets(structsOf(""), [], "empty");
+    assertOffsets(structsOf("   "), [], "spaces");
+    assertOffsets(structsOf("123"), [], "number");
+}
+
+test fn objectBoundaries() {
+    assertOffsets(structsOf("\u{7b}\u{7d}"), [0, 1], "empty object");
+    assertOffsets(structsOf("\u{7b}\"a\":1\u{7d}"), [0, 4, 6], "one pair");
+}
+
+test fn stringsHideStructurals() {
+    assertOffsets(structsOf("\"\u{7b},[,}\""), [], "structural chars in string");
+    assertOffsets(structsOf("[\"a,b\",\u{7b}\"c\":}]"), [0, 6, 7, 11, 12, 13], "mixed");
+}
+
+test fn escapedQuotesBranchFree() {
+    assertOffsets(structsOf("\"a\\\"\u{7b}b\""), [], "escaped quote hides brace");
+    assertOffsets(structsOf("\u{7b}\"q\":\"a\\\"b\\\\c\"\u{7d}"), [0, 4, 14], "escaped quote and backslash");
+    assertOffsets(structsOf("\"\\\\\\\\\""), [], "four backslashes");
+    assertOffsets(structsOf("[\"\\\\\\\\\"},]"), [0, 7, 8, 9], "backslash string then close");
+}
+
+test fn escapesAcrossChunkEdge() {
+    let pad = repeat(" ", 15);
+    let doc = pad + "\"\\\\\"" + pad + ",";
+    assertOffsets(structsOf(doc), [34], "backslash pair at edge");
+    let doc2 = pad + "\"a\\\"\"," + pad;
+    assertOffsets(structsOf(doc2), [20], "escaped quote at edge");
+}
+
+test fn longRunMatchesScalar() {
+    let parts: Array<String> = [];
+    parts.push("[");
+    let i = 0;
+    while i < 64 {
+        if i > 0 {
+            parts.push(",");
+        }
+        parts.push("\u{7b}\"id\":");
+        parts.push(i.toString());
+        parts.push(",\"v\":\"x\\\\\\\"y\"\u{7d}");
+        i = i + 1;
+    }
+    parts.push("]");
+    let doc = parts.join("");
+    let actual = JsonScanner.scanStructurals(ByteBuffer.fromString(doc)).offsets;
+    let expected = scalarOf(doc);
+    assertOffsets(actual, expected, "long run vs scalar");
+}
+
+test fn chunkBoundariesMatchScalar() {
+    let escs: Array<String> = [];
+    escs.push("\\\"");
+    escs.push("\\\\");
+    escs.push("\\");
+    escs.push("\"");
+    let filler = 24;
+    while filler < 40 {
+        let e = 0;
+        while e < escs.length() {
+            let doc = "[\"" + repeat("a", filler) + escs[e] + "\",\u{7b}\"k\":1\u{7d}]";
+            let actual = JsonScanner.scanStructurals(ByteBuffer.fromString(doc)).offsets;
+            let expected = scalarOf(doc);
+            assertOffsets(actual, expected, "filler " + filler.toString() + " esc " + e.toString());
+            let streamed = JsonScanner.scanStructuralsStreamed(ByteBuffer.fromString(doc)).offsets;
+            assertOffsets(streamed, expected, "streamed filler " + filler.toString() + " esc " + e.toString());
+            e = e + 1;
+        }
+        filler = filler + 1;
+    }
+}
+
+test fn fuzzAgainstScalar() {
+    let keys: Array<String> = [];
+    keys.push("a");
+    keys.push("id");
+    keys.push("x y");
+    keys.push("q\"");
+    keys.push("bs\\");
+    keys.push("uni");
+    keys.push("k,}");
+    keys.push("\u{7b}\"");
+    keys.push("longkeyname");
+    let vals: Array<String> = [];
+    vals.push("a b");
+    vals.push("x\"y");
+    vals.push("p\\q");
+    vals.push("a,b:c\u{7b}\u{7d}[]");
+    vals.push("");
+    vals.push("tab\there");
+    vals.push("nl\nhere");
+    let st = new FuzzState(0x12345);
+    let round = 0;
+    while round < 500 {
+        let doc = genDoc(0, st, keys, vals);
+        let input = ByteBuffer.fromString(doc);
+        let actual = JsonScanner.scanStructurals(input).offsets;
+        let expected = scalarOf(doc);
+        assertOffsets(actual, expected, "round " + round.toString());
+        let streamed = JsonScanner.scanStructuralsStreamed(input).offsets;
+        assertOffsets(streamed, expected, "streamed round " + round.toString());
+        round = round + 1;
+    }
+}
+
+test fn maskRuleEscapesQuoteOutsideString() {
+    let doc = "9} \\u \\[u\\\"ba\u{7b}[}";
+    assertOffsets(structsOf(doc), [1, 7, 13, 14, 15], "mask rule");
+    let streamed = JsonScanner.scanStructuralsStreamed(ByteBuffer.fromString(doc)).offsets;
+    assertOffsets(streamed, [1, 7, 13, 14, 15], "mask rule streamed");
+}
+
+test fn streamNextReportsEndOfInput() {
+    let input = ByteBuffer.fromString("[1,2]");
+    let cur = new StreamCursor();
+    let out: Array<Int> = [];
+    let more = JsonScanner.streamNext(input, cur, out);
+    while more {
+        more = JsonScanner.streamNext(input, cur, out);
+    }
+    assertOffsets(out, [0, 2, 4], "streamed offsets");
+    assert(cur.pos == 5, "cursor consumed the input");
+    assert(cur.carry.inString == false, "cursor not in string");
+}

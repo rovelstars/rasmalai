@@ -1,0 +1,187 @@
+//! JSON structural scanner, ported from `compiler/runtime/src/json_scanner.rs`.
+//!
+//! The Rust module has two implementations of the same contract: a scalar
+//! scan (`scan_tail`) and SIMD chunk scans (SSE 16-byte, AVX2 32-byte) whose
+//! mask classification (`classify_masks` / `classify_masks_wide`) is meant
+//! to agree with the scalar scan. On inputs where a backslash run precedes
+//! a quote outside any string the two paths disagree: the mask rule escapes
+//! that quote (a quote is escaped when the backslash run immediately before
+//! it has odd length, whatever the string state), the scalar rule does not.
+//! Valid JSON never has a backslash outside a string, so the Rust tests do
+//! not see the difference. `scanStructurals` and `streamNext` below follow
+//! the mask rule, which is what hosted Rust callers observe through
+//! `scan_structurals` and `stream_next`; `scanTail` keeps the scalar rule
+//! verbatim as the reference the ported Rust tests compare against. The
+//! differential oracle test in `tests/json_scanner_oracle.rnx` pins the
+//! mask behavior against the real Rust module, byte soup included.
+//!
+//! Byte codes used below: 34 is `"`, 92 is `\`, 123 and 125 are the object
+//! braces, 91 and 93 are the array brackets, 58 is `:`, 44 is `,`.
+import { ByteBuffer } from "@std/bytes";
+
+export class ScanCarry {
+    let inString: Bool;
+    let endsBackslash: Bool;
+    let trailingOdd: Bool;
+
+    init(inString: Bool, endsBackslash: Bool, trailingOdd: Bool) {
+        this.inString = inString;
+        this.endsBackslash = endsBackslash;
+        this.trailingOdd = trailingOdd;
+    }
+}
+
+export class StructuralIndex {
+    let offsets: Array<Int>;
+
+    init(offsets: Array<Int>) {
+        this.offsets = offsets;
+    }
+}
+
+export class StreamCursor {
+    let pos: Int;
+    let carry: ScanCarry;
+
+    init() {
+        this.pos = 0;
+        this.carry = new ScanCarry(false, false, false);
+    }
+}
+
+fn isStructural(b: Int): Bool {
+    if b == 123 {
+        return true;
+    }
+    if b == 125 {
+        return true;
+    }
+    if b == 91 {
+        return true;
+    }
+    if b == 93 {
+        return true;
+    }
+    if b == 58 {
+        return true;
+    }
+    if b == 44 {
+        return true;
+    }
+    return false;
+}
+
+fn scanTail(input: ByteBuffer, base: Int, carry: ScanCarry, out: Array<Int>, start: Int, end: Int): Void {
+    let escaped = carry.endsBackslash && carry.trailingOdd;
+    let i = start;
+    while i < end {
+        let b = input.readUInt8(i);
+        if escaped {
+            escaped = false;
+            i = i + 1;
+            continue;
+        }
+        if carry.inString {
+            if b == 92 {
+                escaped = true;
+            }
+            if b == 34 {
+                carry.inString = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if b == 34 {
+            carry.inString = true;
+        }
+        if isStructural(b) {
+            out.push(base + (i - start));
+        }
+        i = i + 1;
+    }
+    carry.endsBackslash = false;
+    carry.trailingOdd = false;
+}
+
+fn scanChunkScalar(input: ByteBuffer, base: Int, carry: ScanCarry, out: Array<Int>, start: Int, end: Int): Void {
+    let runOdd = carry.trailingOdd;
+    if !carry.endsBackslash {
+        runOdd = false;
+    }
+    let i = start;
+    while i < end {
+        let b = input.readUInt8(i);
+        if b == 34 {
+            if !runOdd {
+                carry.inString = !carry.inString;
+            }
+        }
+        if isStructural(b) {
+            if !carry.inString {
+                out.push(base + (i - start));
+            }
+        }
+        if b == 92 {
+            runOdd = !runOdd;
+        } else {
+            runOdd = false;
+        }
+        i = i + 1;
+    }
+    carry.trailingOdd = runOdd;
+    carry.endsBackslash = false;
+    if end > start {
+        if input.readUInt8(end - 1) == 92 {
+            carry.endsBackslash = true;
+        }
+    }
+}
+
+fn streamNext(input: ByteBuffer, cur: StreamCursor, out: Array<Int>): Bool {
+    let len = input.length();
+    if cur.pos >= len {
+        return false;
+    }
+    let end = cur.pos + 16;
+    if end > len {
+        end = len;
+    }
+    scanChunkScalar(input, cur.pos, cur.carry, out, cur.pos, end);
+    cur.pos = end;
+    return true;
+}
+
+fn scanStructurals(input: ByteBuffer): StructuralIndex {
+    let out: Array<Int> = [];
+    let carry = new ScanCarry(false, false, false);
+    scanChunkScalar(input, 0, carry, out, 0, input.length());
+    return new StructuralIndex(out);
+}
+
+fn scanStructuralsStreamed(input: ByteBuffer): StructuralIndex {
+    let out: Array<Int> = [];
+    let cur = new StreamCursor();
+    let more = streamNext(input, cur, out);
+    while more {
+        more = streamNext(input, cur, out);
+    }
+    return new StructuralIndex(out);
+}
+
+export class JsonScanner {
+    static fn scanStructurals(input: ByteBuffer): StructuralIndex {
+        return scanStructurals(input);
+    }
+
+    static fn scanStructuralsStreamed(input: ByteBuffer): StructuralIndex {
+        return scanStructuralsStreamed(input);
+    }
+
+    static fn scanTail(input: ByteBuffer, base: Int, carry: ScanCarry, out: Array<Int>, start: Int, end: Int): Void {
+        scanTail(input, base, carry, out, start, end);
+    }
+
+    static fn streamNext(input: ByteBuffer, cur: StreamCursor, out: Array<Int>): Bool {
+        return streamNext(input, cur, out);
+    }
+}

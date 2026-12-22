@@ -1,0 +1,31 @@
+//! Perf smoke for `JsonScanner.scanStructurals` against the Rust oracle
+//! numbers in `../README.md`. Reads `target/10a-out/bench.json` (a roughly
+//! 512 KiB JSON document) when present and skips silently otherwise, so
+//! the suite stays green on a clean checkout.
+import { JsonScanner } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Clock } from "@std/time";
+
+test fn benchScanStructurals() {
+    let path = Env.cwd() + "/../../../target/10a-out/bench.json";
+    let read = fs.readBytes(path);
+    if !read.isOk() {
+        println!("bench skipped: bench.json missing");
+        assert(true, "skip");
+        return;
+    }
+    let input = read.unwrap();
+    let iters = 20;
+    let start = Clock.mono();
+    let acc = 0;
+    let i = 0;
+    while i < iters {
+        let idx = JsonScanner.scanStructurals(input);
+        acc = acc + idx.offsets.length();
+        i = i + 1;
+    }
+    let elapsed = Clock.mono().nanos - start.nanos;
+    println!("rnx scanStructurals iters=20 bytes=" + input.length().toString() + " offsets_acc=" + acc.toString() + " elapsed_ms=" + (elapsed / 1000000).toString());
+    assert(acc > 0, "empty scan");
+}
