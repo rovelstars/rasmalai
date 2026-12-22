@@ -13,7 +13,9 @@ import {
     AsmOperand,
     InlineAsmData,
     CallTarget,
-    CallData
+    CallData,
+    instrTag,
+    callDataOf
 } from "./instr";
 
 // Ported from `instr_dst` in `compiler/lir/src/opt.rs` (lines 384-441)
@@ -94,6 +96,22 @@ fn instrDst(ins: Instr): Int {
         case.StaticStore(_, _, _): return -1;
         case.InlineAsm(_): return -1;
         case.AsmLabel(_, _): return -1;
+    }
+}
+
+fn instrDsts(ins: Instr, out: Array<Int>): Void {
+    if instrTag(ins) == 38 {
+        let call = callDataOf(ins);
+        let di = 0;
+        while di < call.dsts.length() {
+            out.push(call.dsts[di]);
+            di = di + 1;
+        }
+    } else {
+        let single = instrDst(ins);
+        if single >= 0 {
+            out.push(single);
+        }
     }
 }
 
@@ -352,18 +370,23 @@ fn callReads(target: CallTarget, args: Array<Int>, out: Array<Int>): Void {
     switch target {
         case.Value(l):
         out.push(l);
-        return;
+        pass;
         case.Dyn(obj, _):
         out.push(obj);
-        return;
+        pass;
         case.Fn(_):
-        return;
+        pass;
         case.Method(_, _):
-        return;
+        pass;
         case.Builtin(_):
-        return;
+        pass;
         case.Foreign(_, _):
-        return;
+        pass;
+    }
+    let i = 0;
+    while i < args.length() {
+        out.push(args[i]);
+        i = i + 1;
     }
 }
 

@@ -1,0 +1,260 @@
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    BlockSet,
+    unknownSpan,
+    lowerModule,
+    analyzeLoopDependences,
+    analyzeLoopDependencesText,
+    permutationValid,
+    interchangeValid,
+    headerCheck,
+    incrementAt,
+    incrementOk,
+    buildDefMap,
+    DIR_EQ,
+    DIR_LT,
+    DIR_GT,
+    DIR_STAR,
+    dumpModule,
+    diagLine
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn lowerMain(src: String): Function {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        if res.hasErr {
+            assert(false, "lowering clean: " + diagLine(res.errDiag));
+        }
+        let id = res.module.fnId("Main");
+        assert(id >= 0, "Main exists");
+        return res.module.functions[id];
+        case.Err(d):
+        assert(false, "parse clean: " + diagLine(d));
+        pass;
+    }
+    pass;
+    return new Function("", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [], []);
+}
+
+test fn loopdepMatmul() {
+    let src = "fn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return 0;\n}\n";
+    let f = lowerMain(src);
+    let facts = analyzeLoopDependences(f);
+    let kernelIdx = -1;
+    let fi = 0;
+    while fi < facts.length() {
+        if facts[fi].ivs.length() == 3 {
+            kernelIdx = fi;
+        }
+        fi = fi + 1;
+    }
+    assert(kernelIdx >= 0, "3-deep kernel facts");
+    let kernel = facts[kernelIdx];
+    assert(kernel.accesses.length() == 3, "3 accesses");
+    assert(kernel.dependences.length() == 1, "1 dependence");
+    let dep = kernel.dependences[0];
+    assert(dep.dirs.length() == 3, "3 dirs");
+    assert(dep.dirs[0] == DIR_EQ && dep.dirs[1] == DIR_EQ && dep.dirs[2] == DIR_EQ, "all Eq dirs");
+    assert(kernel.accesses[dep.src].isWrite, "src is write");
+    assert(dep.src == dep.dst, "src == dst");
+    assert(interchangeValid(kernel, 1, 2), "interchange 1 2 valid");
+    let perm: Array<Int> = [0, 1, 2];
+    assert(permutationValid(kernel, perm), "identity perm valid");
+    pass;
+}
+
+test fn loopdepNonAffine() {
+    let src = "fn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            s = s + a[b[j]];\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\n";
+    let f = lowerMain(src);
+    assert(analyzeLoopDependences(f).length() == 0, "non-affine yields no facts");
+    pass;
+}
+
+test fn loopdepCallInBody() {
+    let src = "fn sink(n: Int): Int \{\n    return n;\n}\nfn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            s = s + a[j];\n            sink(s);\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\n";
+    let f = lowerMain(src);
+    assert(analyzeLoopDependences(f).length() == 0, "call in body yields no facts");
+    pass;
+}
+
+test fn loopdepCarriedC() {
+    let src = "fn Main(): Int \{\n    let n = 8;\n    let c: Array<Int> = [];\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let z = 0;\n            while z < n \{\n                c[z + 1] = c[z] + 1;\n                z = z + 1;\n            }\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return 0;\n}\n";
+    let f = lowerMain(src);
+    let facts = analyzeLoopDependences(f);
+    let kernelIdx = -1;
+    let fi = 0;
+    while fi < facts.length() {
+        if facts[fi].ivs.length() == 3 {
+            kernelIdx = fi;
+        }
+        fi = fi + 1;
+    }
+    assert(kernelIdx >= 0, "3-deep facts");
+    let kernel = facts[kernelIdx];
+    assert(kernel.dependences.length() > 0, "deps nonempty");
+    let anyCarried = false;
+    let di = 0;
+    while di < kernel.dependences.length() {
+        let ki = 0;
+        while ki < kernel.dependences[di].dirs.length() {
+            let d = kernel.dependences[di].dirs[ki];
+            if d == DIR_GT || d == DIR_LT || d == DIR_STAR {
+                anyCarried = true;
+            }
+            ki = ki + 1;
+        }
+        di = di + 1;
+    }
+    assert(anyCarried, "carried dir present");
+    assert(!interchangeValid(kernel, 1, 2), "interchange blocked");
+    pass;
+}
+
+test fn loopdepFloatReduction() {
+    let src = "fn Main(): Int \{\n    let n = 4;\n    let s = 0.5;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            s = s + 0.5;\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return 0;\n}\n";
+    let f = lowerMain(src);
+    assert(analyzeLoopDependences(f).length() == 0, "float yields no facts");
+    pass;
+}
+
+test fn loopdepNestTooDeep() {
+    let src = "fn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            let k = 0;\n            while k < n \{\n                let m = 0;\n                while m < n \{\n                    s = s + a[m];\n                    m = m + 1;\n                }\n                k = k + 1;\n            }\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\n";
+    let f = lowerMain(src);
+    assert(analyzeLoopDependences(f).length() == 0, "4-deep yields no facts");
+    pass;
+}
+
+test fn loopdepPairCap() {
+    let parts: Array<String> = [];
+    parts.push("fn Main(): Int \{\n    let n = 8;\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n \{\n");
+    let k = 0;
+    while k < 6 {
+        parts.push("        c[i + " + k.toString() + "] = " + k.toString() + ";\n");
+        k = k + 1;
+    }
+    parts.push("        i = i + 1;\n    }\n    return 0;\n}\n");
+    let f = lowerMain(parts.join(""));
+    assert(analyzeLoopDependences(f).length() == 0, "pair cap yields no facts");
+    pass;
+}
+
+test fn loopdepGcdParity() {
+    let src = "fn Main(): Int \{\n    let n = 8;\n    let a: Array<Int> = [];\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + a[2 * i] + a[2 * i + 1];\n        i = i + 1;\n    }\n    return s;\n}\n";
+    let f = lowerMain(src);
+    let facts = analyzeLoopDependences(f);
+    assert(facts.length() == 1, "one nest");
+    assert(facts[0].dependences.length() == 0, "no dependences");
+    pass;
+}
+
+test fn loopdepBanerjee() {
+    let src = "fn Main(): Int \{\n    let n = 8;\n    let a: Array<Int> = [];\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        a[i] = a[i + 300];\n        i = i + 1;\n    }\n    return s;\n}\n";
+    let f = lowerMain(src);
+    let facts = analyzeLoopDependences(f);
+    assert(facts.length() == 1, "one nest");
+    assert(facts[0].dependences.length() == 1, "one dependence");
+    let dirs = facts[0].dependences[0].dirs;
+    assert(dirs.length() == 1 && dirs[0] == DIR_EQ, "Eq dir");
+    pass;
+}
+
+fn loopdepWrap(f: Function): Module {
+    let m = new Module();
+    m.functions.push(f);
+    return m;
+}
+
+test fn loopdepAnalysisPure() {
+    let src = "fn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return 0;\n}\n";
+    let f = lowerMain(src);
+    let before = dumpModule(loopdepWrap(f));
+    let facts = analyzeLoopDependences(f);
+    assert(facts.length() > 0, "facts nonempty");
+    let after = dumpModule(loopdepWrap(f));
+    assert(before == after, "function unchanged by analysis");
+    pass;
+}
+
+fn headerCheckFixture(): Function {
+    let b0: Array<Instr> = [Instr.Const(unknownSpan(), 1, Lit.Int(0))];
+    let b1: Array<Instr> = [
+        Instr.Const(unknownSpan(), 2, Lit.Int(4)),
+        Instr.Const(unknownSpan(), 5, Lit.Int(1)),
+        Instr.Cmp(unknownSpan(), CmpOp.Lt, NumKind.Int, 3, 1, 2)];
+        let b2: Array<Instr> = [
+            Instr.Arith(unknownSpan(), ArithOp.Add, NumKind.Int, 4, 1, 5),
+            Instr.Copy(unknownSpan(), 1, 4)];
+            let blocks: Array<Block> = [
+                new Block(b0, Terminator.Br(1)),
+                new Block(b1, Terminator.BrIf(unknownSpan(), 3, 2, 3)),
+                new Block(b2, Terminator.Br(1)),
+                new Block([], Terminator.Ret([1]))];
+                let locals: Array<LirType> = [LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64];
+                return new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+test fn loopcoreHeaderCheck() {
+    let f = headerCheckFixture();
+    let hc = headerCheck(f, 1);
+    assert(hc.has, "header check found");
+    assert(hc.iv == 1 && hc.bound == 2 && hc.thenBb == 2, "iv/bound/then");
+    let defs = buildDefMap(f);
+    let blocks = new BlockSet();
+    blocks.insertB(1);
+    blocks.insertB(2);
+    let inc = incrementAt(defs, blocks, 1);
+    assert(inc.has, "increment found");
+    assert(incrementOk(f, defs, inc.b, inc.i, 1), "increment ok");
+    pass;
+}
+
+test fn loopcoreHeaderCheckRejects() {
+    let f = headerCheckFixture();
+    f.blocks[1].term = Terminator.Br(2);
+    assert(!headerCheck(f, 1).has, "missing check rejected");
+    pass;
+}
+
+fn loopdepMatmulSrc(): String {
+    return "fn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return 0;\n}\n";
+}
+
+test fn loopdepEvidence() {
+    let dir = Env.get("RNX_8H_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let cases: Array<Array<String>> = [
+            ["loopdep_matmul", loopdepMatmulSrc()],
+            ["loopdep_carried", "fn Main(): Int \{\n    let n = 8;\n    let c: Array<Int> = [];\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let z = 0;\n            while z < n \{\n                c[z + 1] = c[z] + 1;\n                z = z + 1;\n            }\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return 0;\n}\n"],
+            ["loopdep_gcd", "fn Main(): Int \{\n    let n = 8;\n    let a: Array<Int> = [];\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + a[2 * i] + a[2 * i + 1];\n        i = i + 1;\n    }\n    return s;\n}\n"],
+            ["loopdep_banerjee", "fn Main(): Int \{\n    let n = 8;\n    let a: Array<Int> = [];\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        a[i] = a[i + 300];\n        i = i + 1;\n    }\n    return s;\n}\n"],
+            ["loopdep_nonaffine", "fn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            s = s + a[b[j]];\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\n"],
+            ["loopdep_float", "fn Main(): Int \{\n    let n = 4;\n    let s = 0.5;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            s = s + 0.5;\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return 0;\n}\n"],
+            ["loopdep_call", "fn sink(n: Int): Int \{\n    return n;\n}\nfn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            s = s + a[j];\n            sink(s);\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\n"]];
+            let ci = 0;
+            while ci < cases.length() {
+                let f = lowerMain(cases[ci][1]);
+                let text = analyzeLoopDependencesText(f);
+                let r = fs.writeText(dir + "/" + cases[ci][0], text, .Overwrite);
+                assert(r.isOk(), "write " + cases[ci][0]);
+                ci = ci + 1;
+            }
+        pass;
+    }
+}

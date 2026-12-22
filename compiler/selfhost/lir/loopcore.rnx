@@ -1,0 +1,2717 @@
+//! BCE analysis core, ported from the analysis half of
+//! `compiler/lir/src/bce.rs` (phase 8h): `DefMap`, `AliasClasses`,
+//! `CleanCache`, `CountedLoop` recognition, `iv_range`, `AffineForm`
+//! and `idx_affine`. This is the shared substrate `loopdep.rs`
+//! consumes. The BCE transforms (`elide_loop`, `elide_affine_loops`,
+//! loop versioning, `nonnull_locals`, exact-count loops,
+//! `index_stride_facts`) stay deferred whole to a later slice.
+//! `i128` ranges and affine coefficients ride in rnx `Int` (i64);
+//! the Rust checked `i128` arithmetic becomes plain `Int` arithmetic
+//! (values here are loop indices and bounds).
+import {
+    Instr,
+    Terminator,
+    Block,
+    Function,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    Lit,
+    instrTag,
+    callDataOf,
+    deferBodyOf,
+    INSTR_TAG_DEFER
+} from "./instr";
+import {
+    instrDst,
+    callErrLocal
+} from "./reads";
+import { Span } from "../diagnostics/lib";
+import {
+    DominatorTree,
+    BlockSet,
+    NaturalLoop,
+    termTargets
+} from "./cfg";
+
+export const DEF_TERM: Int = 1000000000;
+
+export class LcIntRes {
+    let has: Bool;
+    let v: Int;
+
+    init(has: Bool, v: Int) {
+        this.has = has;
+        this.v = v;
+    }
+}
+
+export class LcPairRes {
+    let has: Bool;
+    let b: Int;
+    let i: Int;
+
+    init(has: Bool, b: Int, i: Int) {
+        this.has = has;
+        this.b = b;
+        this.i = i;
+    }
+}
+
+export class LcRangeRes {
+    let has: Bool;
+    let lo: Int;
+    let hi: Int;
+
+    init(has: Bool, lo: Int, hi: Int) {
+        this.has = has;
+        this.lo = lo;
+        this.hi = hi;
+    }
+}
+
+export class DefMap {
+    let byB: Array<Array<Int>>;
+    let byI: Array<Array<Int>>;
+
+    init(byB: Array<Array<Int>>, byI: Array<Array<Int>>) {
+        this.byB = byB;
+        this.byI = byI;
+    }
+
+    fn getB(local: Int): Array<Int> {
+        if local < 0 || local >= this.byB.length() {
+            let empty: Array<Int> = [];
+            return empty;
+        }
+        return this.byB[local];
+    }
+
+    fn getI(local: Int): Array<Int> {
+        if local < 0 || local >= this.byI.length() {
+            let empty: Array<Int> = [];
+            return empty;
+        }
+        return this.byI[local];
+    }
+
+    fn lenOf(local: Int): Int {
+        if local < 0 || local >= this.byB.length() {
+            return 0;
+        }
+        return this.byB[local].length();
+    }
+}
+
+fn lcWidestBump(widest: Int, local: Int): Int {
+    if local + 1 > widest {
+        return local + 1;
+    }
+    return widest;
+}
+
+fn buildDefMap(func: Function): DefMap {
+    let entryLocal: Array<Int> = [];
+    let entryB: Array<Int> = [];
+    let entryI: Array<Int> = [];
+    let widest = func.locals.length();
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins: Instr = block.instrs[ii];
+            let dst = instrDst(ins);
+            if dst >= 0 {
+                entryLocal.push(dst);
+                entryB.push(bi);
+                entryI.push(ii);
+                widest = lcWidestBump(widest, dst);
+            }
+            if instrTag(ins) == 38 {
+                let call = callDataOf(ins);
+                let seenHere: Array<Int> = [];
+                let di = 0;
+                while di < call.dsts.length() {
+                    let d0 = call.dsts[di];
+                    let dup = false;
+                    let si = 0;
+                    while si < seenHere.length() {
+                        if seenHere[si] == d0 {
+                            dup = true;
+                        }
+                        si = si + 1;
+                    }
+                    if !dup {
+                        seenHere.push(d0);
+                        entryLocal.push(d0);
+                        entryB.push(bi);
+                        entryI.push(ii);
+                        widest = lcWidestBump(widest, d0);
+                    }
+                    di = di + 1;
+                }
+                let errLocal = callErrLocal(call);
+                if errLocal >= 0 {
+                    let dup2 = false;
+                    let si2 = 0;
+                    while si2 < seenHere.length() {
+                        if seenHere[si2] == errLocal {
+                            dup2 = true;
+                        }
+                        si2 = si2 + 1;
+                    }
+                    if !dup2 {
+                        entryLocal.push(errLocal);
+                        entryB.push(bi);
+                        entryI.push(ii);
+                        widest = lcWidestBump(widest, errLocal);
+                    }
+                }
+            }
+            if instrTag(ins) == INSTR_TAG_DEFER {
+                let body = deferBodyOf(ins);
+                let ni = 0;
+                while ni < body.length() {
+                    let ndst = instrDst(body[ni]);
+                    if ndst >= 0 {
+                        entryLocal.push(ndst);
+                        entryB.push(bi);
+                        entryI.push(ii);
+                        widest = lcWidestBump(widest, ndst);
+                    }
+                    ni = ni + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        let bind = lcBrErrCatchBind(block.term);
+        if bind >= 0 {
+            entryLocal.push(bind);
+            entryB.push(bi);
+            entryI.push(DEF_TERM);
+            widest = lcWidestBump(widest, bind);
+        }
+        bi = bi + 1;
+    }
+    let byB: Array<Array<Int>> = [];
+    let byI: Array<Array<Int>> = [];
+    let wi = 0;
+    while wi < widest {
+        let rowB: Array<Int> = [];
+        let rowI: Array<Int> = [];
+        byB.push(rowB);
+        byI.push(rowI);
+        wi = wi + 1;
+    }
+    let ei = 0;
+    while ei < entryLocal.length() {
+        let local = entryLocal[ei];
+        if local >= 0 && local < byB.length() {
+            byB[local].push(entryB[ei]);
+            byI[local].push(entryI[ei]);
+        }
+        ei = ei + 1;
+    }
+    return new DefMap(byB, byI);
+}
+
+fn lcBrErrCatchBind(term: Terminator): Int {
+    switch term {
+        case.Ret(_):
+        return -1;
+        case.Br(_):
+        return -1;
+        case.BrIf(_, _, _, _):
+        return -1;
+        case.BrErr(_, _, _, bind, _, _):
+        return bind;
+        case.Switch(_, _, _, _):
+        return -1;
+        case.Throw(_, _, _):
+        return -1;
+        case.Rethrow(_, _, _, _):
+        return -1;
+        case.Unreachable(_):
+        return -1;
+    }
+}
+
+fn lcHasLocal(list: Array<Int>, local: Int): Bool {
+    let i = 0;
+    while i < list.length() {
+        if list[i] == local {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class AliasClasses {
+    let parent: Array<Int>;
+    let members: Array<Array<Int>>;
+    let canon: Array<Int>;
+
+    init(parent: Array<Int>, members: Array<Array<Int>>, canon: Array<Int>) {
+        this.parent = parent;
+        this.members = members;
+        this.canon = canon;
+    }
+
+    fn findRoot(x0: Int): Int {
+        let root = x0;
+        while root >= 0 && root < this.parent.length() && this.parent[root] != root {
+            root = this.parent[root];
+        }
+        let x = x0;
+        while x >= 0 && x < this.parent.length() && this.parent[x] != x {
+            let next = this.parent[x];
+            this.parent[x] = root;
+            x = next;
+        }
+        return root;
+    }
+
+    fn union(a: Int, b: Int): Void {
+        let ra = this.findRoot(a);
+        let rb = this.findRoot(b);
+        if ra == rb {
+            return;
+        }
+        let root = ra;
+        let other = rb;
+        if rb < ra {
+            root = rb;
+            other = ra;
+        }
+        this.parent[other] = root;
+        let moved = this.members[other];
+        let all = this.members[root];
+        let mi = 0;
+        while mi < moved.length() {
+            all.push(moved[mi]);
+            mi = mi + 1;
+        }
+        this.members[other] = [];
+        let sorted = lcSortInts(all);
+        this.members[root] = sorted;
+        this.canon[root] = sorted[0];
+    }
+
+    fn root(arr: Int): Int {
+        if arr < 0 || arr >= this.parent.length() {
+            return arr;
+        }
+        let root = arr;
+        while this.parent[root] != root {
+            root = this.parent[root];
+        }
+        return this.canon[root];
+    }
+
+    fn sameClass(a: Int, b: Int): Bool {
+        if a == b {
+            return true;
+        }
+        if a >= 0 && a < this.parent.length() && b >= 0 && b < this.parent.length() {
+            return this.root(a) == this.root(b);
+        }
+        return false;
+    }
+
+    fn aliasMembers(arr: Int): Array<Int> {
+        if arr < 0 || arr >= this.parent.length() {
+            let empty: Array<Int> = [];
+            return empty;
+        }
+        let root = arr;
+        while this.parent[root] != root {
+            root = this.parent[root];
+        }
+        return this.members[root];
+    }
+}
+
+fn lcSortInts(values: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < values.length() {
+        out.push(values[i]);
+        i = i + 1;
+    }
+    let si = 1;
+    while si < out.length() {
+        let cur = out[si];
+        let sj = si - 1;
+        while sj >= 0 && out[sj] > cur {
+            out[sj + 1] = out[sj];
+            sj = sj - 1;
+        }
+        out[sj + 1] = cur;
+        si = si + 1;
+    }
+    return out;
+}
+
+fn lcCopyPairOf(ins: Instr): LcPairRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Copy(_, dst, src):
+        return new LcPairRes(true, dst, src);
+        case.Cast(_, dst, src):
+        return new LcPairRes(true, dst, src);
+        case.Convert(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Arith(_, _, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Fma(_, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Cmp(_, _, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Not(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Neg(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Concat(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ToStr(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Range(_, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Stride(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ArrayNew(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ArrayPush(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ArrayPop(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ArrayLen(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ArraySet(_, _, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ObjNew(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.StackAlloc(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.EnumNew(_, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.EnumPayload(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.EnumTag(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Extract(_, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.AddrOf(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.PtrLoad(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.PtrStore(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.RangeLo(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.RangeHi(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.RangeStep(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.GetField(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.GetFieldByName(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.SetField(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.SetFieldByName(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Call(_):
+        return new LcPairRes(false, -1, -1);
+        case.GenRefOf(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.GenRefEmpty(_, _):
+        return new LcPairRes(false, -1, -1);
+        case.GenRefGet(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.GenRefInvalidate(_, _):
+        return new LcPairRes(false, -1, -1);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ThreadJoin(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.PoolInit(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.PoolJoin(_, _):
+        return new LcPairRes(false, -1, -1);
+        case.PoolShutdown(_, _):
+        return new LcPairRes(false, -1, -1);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.VecSplat(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.VecExtract(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.VecInsert(_, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.VecArith(_, _, _, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.VecUnary(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.VecDot(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ReleaseField(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Retain(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Release(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.ReleaseAs(_, _, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Defer(_, _):
+        return new LcPairRes(false, -1, -1);
+        case.RunDefers(_, _):
+        return new LcPairRes(false, -1, -1);
+        case.Assert(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.Panic(_, _):
+        return new LcPairRes(false, -1, -1);
+        case.StaticLoad(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.StaticStore(_, _, _):
+        return new LcPairRes(false, -1, -1);
+        case.InlineAsm(_):
+        return new LcPairRes(false, -1, -1);
+        case.AsmLabel(_, _):
+        return new LcPairRes(false, -1, -1);
+    }
+}
+
+fn buildAliasClasses(func: Function): AliasClasses {
+    let widest = func.locals.length();
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let pair = lcCopyPairOf(block.instrs[ii]);
+            if pair.has {
+                widest = lcWidestBump(widest, pair.b);
+                widest = lcWidestBump(widest, pair.i);
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    let parent: Array<Int> = [];
+    let members: Array<Array<Int>> = [];
+    let canon: Array<Int> = [];
+    let wi = 0;
+    while wi < widest {
+        parent.push(wi);
+        let row: Array<Int> = [wi];
+        members.push(row);
+        canon.push(wi);
+        wi = wi + 1;
+    }
+    let uf = new AliasClasses(parent, members, canon);
+    let bi2 = 0;
+    while bi2 < func.blocks.length() {
+        let block2 = func.blocks[bi2];
+        let ii2 = 0;
+        while ii2 < block2.instrs.length() {
+            let pair2 = lcCopyPairOf(block2.instrs[ii2]);
+            if pair2.has {
+                uf.union(pair2.b, pair2.i);
+            }
+            ii2 = ii2 + 1;
+        }
+        bi2 = bi2 + 1;
+    }
+    return uf;
+}
+
+fn definesIn(instrs: Array<Instr>, local: Int): Bool {
+    let i = 0;
+    while i < instrs.length() {
+        let ins: Instr = instrs[i];
+        if instrDst(ins) == local {
+            return true;
+        }
+        if instrTag(ins) == 38 {
+            let call = callDataOf(ins);
+            if lcHasLocal(call.dsts, local) {
+                return true;
+            }
+            if callErrLocal(call) == local {
+                return true;
+            }
+        }
+        if instrTag(ins) == INSTR_TAG_DEFER {
+            let body = deferBodyOf(ins);
+            if definesIn(body, local) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class CleanEntry {
+    let present: Bool;
+    let stop: Int;
+    let start: Int;
+    let clean: Array<Bool>;
+    let dirty: Array<Bool>;
+
+    init(present: Bool, stop: Int, start: Int, clean: Array<Bool>, dirty: Array<Bool>) {
+        this.present = present;
+        this.stop = stop;
+        this.start = start;
+        this.clean = clean;
+        this.dirty = dirty;
+    }
+}
+
+export class CleanCache {
+    let rows: Array<Array<CleanEntry>>;
+    let blocks: Int;
+
+    init(rows: Array<Array<CleanEntry>>, blocks: Int) {
+        this.rows = rows;
+        this.blocks = blocks;
+    }
+}
+
+fn newCleanCache(): CleanCache {
+    return new CleanCache([], 0);
+}
+
+fn lcCleanSets(cache: CleanCache, func: Function, start: Int, stop: Int, iv: Int): CleanEntry {
+    let n = func.blocks.length();
+    if cache.blocks != n {
+        cache.rows = [];
+        cache.blocks = n;
+    }
+    let dim = n + 1;
+    let stopKey = stop;
+    if stopKey < 0 || stopKey > n {
+        stopKey = n;
+    }
+    let startKey = start;
+    if startKey < 0 || startKey > n {
+        startKey = n;
+    }
+    let row = stopKey * dim + startKey;
+    while row >= cache.rows.length() {
+        let emptyRow: Array<CleanEntry> = [];
+        cache.rows.push(emptyRow);
+    }
+    let slot = cache.rows[row];
+    while iv >= slot.length() {
+        slot.push(new CleanEntry(false, -1, -1, [], []));
+    }
+    let hit = slot[iv].present && slot[iv].stop == stop && slot[iv].start == start;
+    if !hit {
+        let clean: Array<Bool> = [];
+        let dirty: Array<Bool> = [];
+        let seenClean: Array<Bool> = [];
+        let seenDirty: Array<Bool> = [];
+        let wi = 0;
+        while wi < n {
+            clean.push(false);
+            dirty.push(false);
+            seenClean.push(false);
+            seenDirty.push(false);
+            wi = wi + 1;
+        }
+        let stackB: Array<Int> = [start];
+        let stackD: Array<Bool> = [false];
+        while stackB.length() > 0 {
+            let top = stackB.length() - 1;
+            let b = stackB[top];
+            let d = stackD[top];
+            let nb: Array<Int> = [];
+            let nd: Array<Bool> = [];
+            let si = 0;
+            while si < top {
+                nb.push(stackB[si]);
+                nd.push(stackD[si]);
+                si = si + 1;
+            }
+            stackB = nb;
+            stackD = nd;
+            if b >= n || (stop >= 0 && stop == b) {
+                pass;
+            } else {
+                let skip = false;
+                if d {
+                    if seenDirty[b] {
+                        skip = true;
+                    } else {
+                        seenDirty[b] = true;
+                    }
+                } else if seenClean[b] {
+                    skip = true;
+                } else {
+                    seenClean[b] = true;
+                }
+                if !skip {
+                    let dirtyHere = d || definesIn(func.blocks[b].instrs, iv);
+                    if dirtyHere {
+                        dirty[b] = true;
+                    } else {
+                        clean[b] = true;
+                    }
+                    let targets = termTargets(func.blocks[b].term);
+                    let ti = 0;
+                    while ti < targets.length() {
+                        stackB.push(targets[ti]);
+                        stackD.push(dirtyHere);
+                        ti = ti + 1;
+                    }
+                }
+            }
+        }
+        slot[iv] = new CleanEntry(true, stop, start, clean, dirty);
+    }
+    return slot[iv];
+}
+
+fn lcCleanReachableSlow(func: Function, stop: Int, start: Int, iv: Int, target: Int, prefix: Int, gated: Bool): Bool {
+    if gated && start == stop {
+        return false;
+    }
+    let n = func.blocks.length();
+    let clean: Array<Bool> = [];
+    let dirty: Array<Bool> = [];
+    let seenClean: Array<Bool> = [];
+    let seenDirty: Array<Bool> = [];
+    let wi = 0;
+    while wi < n {
+        clean.push(false);
+        dirty.push(false);
+        seenClean.push(false);
+        seenDirty.push(false);
+        wi = wi + 1;
+    }
+    let stackB: Array<Int> = [start];
+    let stackD: Array<Bool> = [false];
+    while stackB.length() > 0 {
+        let top = stackB.length() - 1;
+        let b = stackB[top];
+        let d = stackD[top];
+        let nb: Array<Int> = [];
+        let nd: Array<Bool> = [];
+        let si = 0;
+        while si < top {
+            nb.push(stackB[si]);
+            nd.push(stackD[si]);
+            si = si + 1;
+        }
+        stackB = nb;
+        stackD = nd;
+        if b >= n || (stop >= 0 && stop == b) {
+            pass;
+        } else {
+            let skip = false;
+            if d {
+                if seenDirty[b] {
+                    skip = true;
+                } else {
+                    seenDirty[b] = true;
+                }
+            } else if seenClean[b] {
+                skip = true;
+            } else {
+                seenClean[b] = true;
+            }
+            if !skip {
+                let dirtyHere = d;
+                if b != target && definesIn(func.blocks[b].instrs, iv) {
+                    dirtyHere = true;
+                }
+                if dirtyHere {
+                    dirty[b] = true;
+                } else {
+                    clean[b] = true;
+                }
+                let targets = termTargets(func.blocks[b].term);
+                let ti = 0;
+                while ti < targets.length() {
+                    stackB.push(targets[ti]);
+                    stackD.push(dirtyHere);
+                    ti = ti + 1;
+                }
+            }
+        }
+    }
+    if target >= 0 && target < n && dirty[target] {
+        return false;
+    }
+    if target < 0 || target >= n || !clean[target] {
+        return false;
+    }
+    let instrs = func.blocks[target].instrs;
+    let plen = prefix;
+    if plen > instrs.length() {
+        plen = instrs.length();
+    }
+    let head: Array<Instr> = [];
+    let hi = 0;
+    while hi < plen {
+        head.push(instrs[hi]);
+        hi = hi + 1;
+    }
+    return !definesIn(head, iv);
+}
+
+fn lcCleanQuery(cache: CleanCache, func: Function, start: Int, stop: Int, iv: Int, target: Int, prefix: Int, gated: Bool): Bool {
+    if target >= 0 && target < func.blocks.length() && definesIn(func.blocks[target].instrs, iv) {
+        return lcCleanReachableSlow(func, stop, start, iv, target, prefix, gated);
+    }
+    let entry = lcCleanSets(cache, func, start, stop, iv);
+    if target < 0 || target >= entry.clean.length() || target >= entry.dirty.length() {
+        return false;
+    }
+    if entry.dirty[target] || !entry.clean[target] {
+        return false;
+    }
+    let instrs = func.blocks[target].instrs;
+    let plen = prefix;
+    if plen > instrs.length() {
+        plen = instrs.length();
+    }
+    let head: Array<Instr> = [];
+    let hi = 0;
+    while hi < plen {
+        head.push(instrs[hi]);
+        hi = hi + 1;
+    }
+    return !definesIn(head, iv);
+}
+
+fn cleanReachable(cache: CleanCache, func: Function, header: Int, thenBb: Int, iv: Int, target: Int, prefix: Int): Bool {
+    if thenBb == header {
+        return false;
+    }
+    return lcCleanQuery(cache, func, thenBb, header, iv, target, prefix, true);
+}
+
+fn cleanReachableEntry(cache: CleanCache, func: Function, header: Int, iv: Int, target: Int, prefix: Int): Bool {
+    return lcCleanQuery(cache, func, header, -1, iv, target, prefix, false);
+}
+
+export class LcHeaderRes {
+    let has: Bool;
+    let iv: Int;
+    let bound: Int;
+    let thenBb: Int;
+    let le: Bool;
+
+    init(has: Bool, iv: Int, bound: Int, thenBb: Int, le: Bool) {
+        this.has = has;
+        this.iv = iv;
+        this.bound = bound;
+        this.thenBb = thenBb;
+        this.le = le;
+    }
+}
+
+export class LcBrIfRes {
+    let has: Bool;
+    let cond: Int;
+    let thenBb: Int;
+    let elseBb: Int;
+
+    init(has: Bool, cond: Int, thenBb: Int, elseBb: Int) {
+        this.has = has;
+        this.cond = cond;
+        this.thenBb = thenBb;
+        this.elseBb = elseBb;
+    }
+}
+
+export class LcCmpRes {
+    let has: Bool;
+    let opCode: Int;
+    let dst: Int;
+    let lhs: Int;
+    let rhs: Int;
+
+    init(has: Bool, opCode: Int, dst: Int, lhs: Int, rhs: Int) {
+        this.has = has;
+        this.opCode = opCode;
+        this.dst = dst;
+        this.lhs = lhs;
+        this.rhs = rhs;
+    }
+}
+
+fn lcCmpCodeOf(op: CmpOp): Int {
+    switch op {
+        case.Eq:
+        return 0;
+        case.NotEq:
+        return 1;
+        case.Lt:
+        return 2;
+        case.LtEq:
+        return 3;
+        case.Gt:
+        return 4;
+        case.GtEq:
+        return 5;
+    }
+}
+
+fn lcBrIfOf(term: Terminator): LcBrIfRes {
+    switch term {
+        case.Ret(_):
+        return new LcBrIfRes(false, -1, -1, -1);
+        case.Br(_):
+        return new LcBrIfRes(false, -1, -1, -1);
+        case.BrIf(_, cond, thenBb, elseBb):
+        return new LcBrIfRes(true, cond, thenBb, elseBb);
+        case.BrErr(_, _, _, _, _, _):
+        return new LcBrIfRes(false, -1, -1, -1);
+        case.Switch(_, _, _, _):
+        return new LcBrIfRes(false, -1, -1, -1);
+        case.Throw(_, _, _):
+        return new LcBrIfRes(false, -1, -1, -1);
+        case.Rethrow(_, _, _, _):
+        return new LcBrIfRes(false, -1, -1, -1);
+        case.Unreachable(_):
+        return new LcBrIfRes(false, -1, -1, -1);
+    }
+}
+
+fn lcCmpOf(ins: Instr): LcCmpRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Copy(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Cast(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Convert(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Arith(_, _, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Fma(_, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Cmp(_, op, _, dst, lhs, rhs):
+        return new LcCmpRes(true, lcCmpCodeOf(op), dst, lhs, rhs);
+        case.Not(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Neg(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Concat(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ToStr(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Range(_, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Stride(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ArrayNew(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ArrayPush(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ArrayPop(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ArrayLen(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ArraySet(_, _, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ObjNew(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.StackAlloc(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.EnumNew(_, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.EnumPayload(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.EnumTag(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Extract(_, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.AddrOf(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.PtrLoad(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.PtrStore(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.RangeLo(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.RangeHi(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.RangeStep(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.GetField(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.GetFieldByName(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.SetField(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.SetFieldByName(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Call(_):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.GenRefOf(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.GenRefEmpty(_, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.GenRefGet(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.GenRefInvalidate(_, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ThreadJoin(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.PoolInit(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.PoolJoin(_, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.PoolShutdown(_, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.VecSplat(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.VecExtract(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.VecInsert(_, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.VecArith(_, _, _, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.VecUnary(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.VecDot(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ReleaseField(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Retain(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Release(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.ReleaseAs(_, _, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Defer(_, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.RunDefers(_, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Assert(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.Panic(_, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.StaticLoad(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.StaticStore(_, _, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.InlineAsm(_):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+        case.AsmLabel(_, _):
+        return new LcCmpRes(false, -1, -1, -1, -1);
+    }
+}
+
+fn headerCheck(func: Function, header: Int): LcHeaderRes {
+    if header < 0 || header >= func.blocks.length() {
+        return new LcHeaderRes(false, -1, -1, -1, false);
+    }
+    let brif = lcBrIfOf(func.blocks[header].term);
+    if !brif.has {
+        return new LcHeaderRes(false, -1, -1, -1, false);
+    }
+    let ii = 0;
+    while ii < func.blocks[header].instrs.length() {
+        let cmp = lcCmpOf(func.blocks[header].instrs[ii]);
+        if cmp.has && cmp.dst == brif.cond {
+            if cmp.opCode == 2 {
+                return new LcHeaderRes(true, cmp.lhs, cmp.rhs, brif.thenBb, false);
+            }
+            if cmp.opCode == 4 {
+                return new LcHeaderRes(true, cmp.rhs, cmp.lhs, brif.thenBb, false);
+            }
+            if cmp.opCode == 3 {
+                return new LcHeaderRes(true, cmp.lhs, cmp.rhs, brif.thenBb, true);
+            }
+            if cmp.opCode == 5 {
+                return new LcHeaderRes(true, cmp.rhs, cmp.lhs, brif.thenBb, true);
+            }
+        }
+        ii = ii + 1;
+    }
+    return new LcHeaderRes(false, -1, -1, -1, false);
+}
+
+export class LcRotatedRes {
+    let has: Bool;
+    let iv: Int;
+    let bound: Int;
+    let latch: Int;
+    let exitBb: Int;
+    let le: Bool;
+
+    init(has: Bool, iv: Int, bound: Int, latch: Int, exitBb: Int, le: Bool) {
+        this.has = has;
+        this.iv = iv;
+        this.bound = bound;
+        this.latch = latch;
+        this.exitBb = exitBb;
+        this.le = le;
+    }
+}
+
+fn headerCheckRotated(func: Function, lp: NaturalLoop): LcRotatedRes {
+    let none = new LcRotatedRes(false, -1, -1, -1, -1, false);
+    let found = none;
+    let members = lp.blocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        let brif = lcBrIfOf(func.blocks[b].term);
+        if brif.has && brif.thenBb == lp.header && !lp.blocks.containsB(brif.elseBb) {
+            let ii = 0;
+            while ii < func.blocks[b].instrs.length() {
+                let cmp = lcCmpOf(func.blocks[b].instrs[ii]);
+                if cmp.has && cmp.dst == brif.cond {
+                    let candHas = false;
+                    let candIv = -1;
+                    let candBound = -1;
+                    let candLe = false;
+                    if cmp.opCode == 2 {
+                        candHas = true;
+                        candIv = cmp.lhs;
+                        candBound = cmp.rhs;
+                    }
+                    if cmp.opCode == 4 {
+                        candHas = true;
+                        candIv = cmp.rhs;
+                        candBound = cmp.lhs;
+                    }
+                    if cmp.opCode == 3 {
+                        candHas = true;
+                        candIv = cmp.lhs;
+                        candBound = cmp.rhs;
+                        candLe = true;
+                    }
+                    if cmp.opCode == 5 {
+                        candHas = true;
+                        candIv = cmp.rhs;
+                        candBound = cmp.lhs;
+                        candLe = true;
+                    }
+                    if candHas {
+                        if found.has {
+                            return none;
+                        }
+                        found = new LcRotatedRes(true, candIv, candBound, b, brif.elseBb, candLe);
+                    }
+                }
+                ii = ii + 1;
+            }
+        }
+        mi = mi + 1;
+    }
+    return found;
+}
+
+fn lcLitIntOf(lit: Lit): LcIntRes {
+    switch lit {
+        case.Int(n):
+        return new LcIntRes(true, n);
+        case.UInt(_):
+        return new LcIntRes(false, 0);
+        case.Float(_, _):
+        return new LcIntRes(false, 0);
+        case.Bool(_):
+        return new LcIntRes(false, 0);
+        case.Str(_):
+        return new LcIntRes(false, 0);
+        case.Null:
+        return new LcIntRes(false, 0);
+    }
+}
+
+fn lcConstIntInstr(ins: Instr): LcIntRes {
+    switch ins {
+        case.Const(_, dst, lit):
+        return lcLitIntOf(lit);
+        case.Copy(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Cast(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Convert(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Arith(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Fma(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Cmp(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Not(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Neg(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Concat(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ToStr(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Range(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Stride(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ArrayNew(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ArrayPush(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ArrayPop(_, _, _):
+        return new LcIntRes(false, 0);
+        case.ArrayLen(_, _, _):
+        return new LcIntRes(false, 0);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ArraySet(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ObjNew(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.StackAlloc(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.EnumNew(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.EnumPayload(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.EnumTag(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Extract(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.AddrOf(_, _, _):
+        return new LcIntRes(false, 0);
+        case.PtrLoad(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.PtrStore(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.RangeLo(_, _, _):
+        return new LcIntRes(false, 0);
+        case.RangeHi(_, _, _):
+        return new LcIntRes(false, 0);
+        case.RangeStep(_, _, _):
+        return new LcIntRes(false, 0);
+        case.GetField(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.GetFieldByName(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.SetField(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.SetFieldByName(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Call(_):
+        return new LcIntRes(false, 0);
+        case.GenRefOf(_, _, _):
+        return new LcIntRes(false, 0);
+        case.GenRefEmpty(_, _):
+        return new LcIntRes(false, 0);
+        case.GenRefGet(_, _, _):
+        return new LcIntRes(false, 0);
+        case.GenRefInvalidate(_, _):
+        return new LcIntRes(false, 0);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ThreadJoin(_, _, _):
+        return new LcIntRes(false, 0);
+        case.PoolInit(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.PoolJoin(_, _):
+        return new LcIntRes(false, 0);
+        case.PoolShutdown(_, _):
+        return new LcIntRes(false, 0);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecSplat(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecExtract(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecInsert(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecArith(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecUnary(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecDot(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ReleaseField(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Retain(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Release(_, _, _):
+        return new LcIntRes(false, 0);
+        case.ReleaseAs(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Defer(_, _):
+        return new LcIntRes(false, 0);
+        case.RunDefers(_, _):
+        return new LcIntRes(false, 0);
+        case.Assert(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Panic(_, _):
+        return new LcIntRes(false, 0);
+        case.StaticLoad(_, _, _):
+        return new LcIntRes(false, 0);
+        case.StaticStore(_, _, _):
+        return new LcIntRes(false, 0);
+        case.InlineAsm(_):
+        return new LcIntRes(false, 0);
+        case.AsmLabel(_, _):
+        return new LcIntRes(false, 0);
+    }
+}
+
+fn instrAt(func: Function, bi: Int, ii: Int, found: Array<Bool>): Instr {
+    found[0] = bi >= 0 && bi < func.blocks.length() && ii >= 0 && ii < func.blocks[bi].instrs.length();
+    if found[0] {
+        return func.blocks[bi].instrs[ii];
+    }
+    return Instr.Assert(Span(0, 0), -1, -1);
+}
+
+fn lcResolveInit(func: Function, defs: DefMap, blocks: BlockSet, iv: Int): LcPairRes {
+    let none = new LcPairRes(false, -1, -1);
+    let outB: Array<Int> = [];
+    let outI: Array<Int> = [];
+    let defBs = defs.getB(iv);
+    let defIs = defs.getI(iv);
+    let di = 0;
+    while di < defBs.length() {
+        if !blocks.containsB(defBs[di]) {
+            outB.push(defBs[di]);
+            outI.push(defIs[di]);
+        }
+        di = di + 1;
+    }
+    if outB.length() != 1 {
+        return none;
+    }
+    let seen: Array<Bool> = [];
+    let s0 = 0;
+    while s0 < func.locals.length() {
+        seen.push(false);
+        s0 = s0 + 1;
+    }
+    while iv >= seen.length() {
+        seen.push(false);
+    }
+    seen[iv] = true;
+    let biHold = outB[0];
+    let iiHold = outI[0];
+    let guardLeft = 100000;
+    while guardLeft > 0 {
+        guardLeft = guardLeft - 1;
+        let found: Array<Bool> = [false];
+        let ins: Instr = instrAt(func, biHold, iiHold, found);
+        if !found[0] {
+            return none;
+        }
+        let cres = lcConstIntInstr(ins);
+        if cres.has {
+            if cres.v >= 0 {
+                return new LcPairRes(true, biHold, cres.v);
+            }
+            return none;
+        }
+        let copyRes = lcCopyPairOf(ins);
+        let isCopy = lcIsCopyInstr(ins);
+        if isCopy {
+            let src = copyRes.i;
+            while src >= seen.length() {
+                seen.push(false);
+            }
+            if seen[src] {
+                return none;
+            }
+            seen[src] = true;
+            if defs.lenOf(src) != 1 || blocks.containsB(defs.getB(src)[0]) {
+                return none;
+            }
+            biHold = defs.getB(src)[0];
+            iiHold = defs.getI(src)[0];
+        } else {
+            return none;
+        }
+    }
+    return none;
+}
+
+fn constPositive(func: Function, defs: DefMap, local: Int): Bool {
+    if defs.lenOf(local) != 1 {
+        return false;
+    }
+    let bi = defs.getB(local)[0];
+    let ii = defs.getI(local)[0];
+    let found: Array<Bool> = [false];
+    let ins: Instr = instrAt(func, bi, ii, found);
+    if !found[0] {
+        return false;
+    }
+    let cres = lcConstIntInstr(ins);
+    return cres.has && cres.v > 0;
+}
+
+fn incrementAt(defs: DefMap, blocks: BlockSet, iv: Int): LcPairRes {
+    let none = new LcPairRes(false, -1, -1);
+    if defs.lenOf(iv) != 2 {
+        return none;
+    }
+    let inB: Array<Int> = [];
+    let inI: Array<Int> = [];
+    let defBs = defs.getB(iv);
+    let defIs = defs.getI(iv);
+    let di = 0;
+    while di < defBs.length() {
+        if blocks.containsB(defBs[di]) {
+            inB.push(defBs[di]);
+            inI.push(defIs[di]);
+        }
+        di = di + 1;
+    }
+    if inB.length() != 1 {
+        return none;
+    }
+    return new LcPairRes(true, inB[0], inI[0]);
+}
+
+export class LcArithRes {
+    let has: Bool;
+    let opCode: Int;
+    let kindIsInt: Bool;
+    let dst: Int;
+    let lhs: Int;
+    let rhs: Int;
+
+    init(has: Bool, opCode: Int, kindIsInt: Bool, dst: Int, lhs: Int, rhs: Int) {
+        this.has = has;
+        this.opCode = opCode;
+        this.kindIsInt = kindIsInt;
+        this.dst = dst;
+        this.lhs = lhs;
+        this.rhs = rhs;
+    }
+}
+
+fn lcArithCodeOf(op: ArithOp): Int {
+    switch op {
+        case.Add:
+        return 0;
+        case.Sub:
+        return 1;
+        case.Mul:
+        return 2;
+        case.Div:
+        return 3;
+        case.Mod:
+        return 4;
+        case.BitAnd:
+        return 5;
+        case.BitOr:
+        return 5;
+        case.BitXor:
+        return 5;
+        case.Shl:
+        return 5;
+        case.Shr:
+        return 5;
+        case.Zshr:
+        return 5;
+    }
+}
+
+fn lcKindIsInt(kind: NumKind): Bool {
+    switch kind {
+        case.Int:
+        return true;
+        case.UInt:
+        return false;
+        case.Float(_):
+        return false;
+    }
+}
+
+fn lcArithOf(ins: Instr): LcArithRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Copy(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Cast(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Convert(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Arith(_, op, kind, dst, lhs, rhs):
+        return new LcArithRes(true, lcArithCodeOf(op), lcKindIsInt(kind), dst, lhs, rhs);
+        case.Fma(_, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Cmp(_, _, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Not(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Neg(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Concat(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ToStr(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Range(_, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Stride(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ArrayNew(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ArrayPush(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ArrayPop(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ArrayLen(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ArraySet(_, _, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ObjNew(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.StackAlloc(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.EnumNew(_, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.EnumPayload(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.EnumTag(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Extract(_, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.AddrOf(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.PtrLoad(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.PtrStore(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.RangeLo(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.RangeHi(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.RangeStep(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.GetField(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.GetFieldByName(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.SetField(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.SetFieldByName(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Call(_):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.GenRefOf(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.GenRefEmpty(_, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.GenRefGet(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.GenRefInvalidate(_, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ThreadJoin(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.PoolInit(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.PoolJoin(_, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.PoolShutdown(_, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.VecSplat(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.VecExtract(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.VecInsert(_, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.VecArith(_, _, _, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.VecUnary(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.VecDot(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ReleaseField(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Retain(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Release(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.ReleaseAs(_, _, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Defer(_, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.RunDefers(_, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Assert(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.Panic(_, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.StaticLoad(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.StaticStore(_, _, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.InlineAsm(_):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+        case.AsmLabel(_, _):
+        return new LcArithRes(false, -1, false, -1, -1, -1);
+    }
+}
+
+fn lcIsCopyInstr(ins: Instr): Bool {
+    switch ins {
+        case.Const(_, _, _):
+        return false;
+        case.Copy(_, _, _):
+        return true;
+        case.Cast(_, _, _):
+        return false;
+        case.Convert(_, _, _, _):
+        return false;
+        case.Arith(_, _, _, _, _, _):
+        return false;
+        case.Fma(_, _, _, _, _):
+        return false;
+        case.Cmp(_, _, _, _, _, _):
+        return false;
+        case.Not(_, _, _):
+        return false;
+        case.Neg(_, _, _, _):
+        return false;
+        case.Concat(_, _, _, _):
+        return false;
+        case.ToStr(_, _, _):
+        return false;
+        case.Range(_, _, _, _, _):
+        return false;
+        case.Stride(_, _, _, _):
+        return false;
+        case.ArrayNew(_, _, _, _):
+        return false;
+        case.ArrayPush(_, _, _, _):
+        return false;
+        case.ArrayPop(_, _, _):
+        return false;
+        case.ArrayLen(_, _, _):
+        return false;
+        case.ArrayGet(_, _, _, _, _, _):
+        return false;
+        case.ArraySet(_, _, _, _, _, _):
+        return false;
+        case.ObjNew(_, _, _, _):
+        return false;
+        case.ObjNewArena(_, _, _, _, _):
+        return false;
+        case.StackAlloc(_, _, _, _):
+        return false;
+        case.EnumNew(_, _, _, _, _):
+        return false;
+        case.EnumPayload(_, _, _, _):
+        return false;
+        case.EnumTag(_, _, _):
+        return false;
+        case.Extract(_, _, _, _, _):
+        return false;
+        case.AddrOf(_, _, _):
+        return false;
+        case.PtrLoad(_, _, _, _):
+        return false;
+        case.PtrStore(_, _, _, _):
+        return false;
+        case.RangeLo(_, _, _):
+        return false;
+        case.RangeHi(_, _, _):
+        return false;
+        case.RangeStep(_, _, _):
+        return false;
+        case.GetField(_, _, _, _):
+        return false;
+        case.GetFieldByName(_, _, _, _):
+        return false;
+        case.SetField(_, _, _, _):
+        return false;
+        case.SetFieldByName(_, _, _, _):
+        return false;
+        case.ClosureNew(_, _, _, _, _, _):
+        return false;
+        case.Call(_):
+        return false;
+        case.GenRefOf(_, _, _):
+        return false;
+        case.GenRefEmpty(_, _):
+        return false;
+        case.GenRefGet(_, _, _):
+        return false;
+        case.GenRefInvalidate(_, _):
+        return false;
+        case.ThreadSpawn(_, _, _, _, _):
+        return false;
+        case.ThreadJoin(_, _, _):
+        return false;
+        case.PoolInit(_, _, _, _):
+        return false;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return false;
+        case.PoolJoin(_, _):
+        return false;
+        case.PoolShutdown(_, _):
+        return false;
+        case.VecNew(_, _, _, _, _, _, _):
+        return false;
+        case.VecSplat(_, _, _, _):
+        return false;
+        case.VecExtract(_, _, _, _):
+        return false;
+        case.VecInsert(_, _, _, _, _):
+        return false;
+        case.VecArith(_, _, _, _, _, _):
+        return false;
+        case.VecUnary(_, _, _, _):
+        return false;
+        case.VecDot(_, _, _, _):
+        return false;
+        case.ReleaseField(_, _, _, _):
+        return false;
+        case.Retain(_, _, _):
+        return false;
+        case.Release(_, _, _):
+        return false;
+        case.ReleaseAs(_, _, _, _):
+        return false;
+        case.Defer(_, _):
+        return false;
+        case.RunDefers(_, _):
+        return false;
+        case.Assert(_, _, _):
+        return false;
+        case.Panic(_, _):
+        return false;
+        case.StaticLoad(_, _, _):
+        return false;
+        case.StaticStore(_, _, _):
+        return false;
+        case.InlineAsm(_):
+        return false;
+        case.AsmLabel(_, _):
+        return false;
+    }
+}
+
+fn incrementOk(func: Function, defs: DefMap, bi: Int, ii: Int, iv: Int): Bool {
+    if bi < 0 || bi >= func.blocks.length() {
+        return false;
+    }
+    let found: Array<Bool> = [false];
+    let ins: Instr = instrAt(func, bi, ii, found);
+    if !found[0] {
+        return false;
+    }
+    let copyRes = lcCopyPairOf(ins);
+    let isCopyDstIv = copyRes.has && lcIsCopyInstr(ins) && copyRes.b == iv;
+    if isCopyDstIv {
+        let src = copyRes.i;
+        if defs.lenOf(src) != 1 {
+            return false;
+        }
+        let found2: Array<Bool> = [false];
+        let tins: Instr = instrAt(func, defs.getB(src)[0], defs.getI(src)[0], found2);
+        if !found2[0] {
+            return false;
+        }
+        let ar = lcArithOf(tins);
+        if !ar.has || ar.opCode != 0 {
+            return false;
+        }
+        return (ar.lhs == iv && constPositive(func, defs, ar.rhs)) || (ar.rhs == iv && constPositive(func, defs, ar.lhs));
+    }
+    let ar2 = lcArithOf(ins);
+    if ar2.has && ar2.opCode == 0 && ar2.dst == iv {
+        return (ar2.lhs == iv && constPositive(func, defs, ar2.rhs)) || (ar2.rhs == iv && constPositive(func, defs, ar2.lhs));
+    }
+    return false;
+}
+
+fn lcSeenInsert(seen: Array<Bool>, local: Int): Bool {
+    if local < 0 {
+        return false;
+    }
+    while local >= seen.length() {
+        seen.push(false);
+    }
+    if seen[local] {
+        return false;
+    }
+    seen[local] = true;
+    return true;
+}
+
+fn lcArrayLenOf(ins: Instr): LcIntRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Copy(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Cast(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Convert(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Arith(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Fma(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Cmp(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Not(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Neg(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Concat(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ToStr(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Range(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Stride(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ArrayNew(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ArrayPush(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ArrayPop(_, _, _):
+        return new LcIntRes(false, 0);
+        case.ArrayLen(_, _, arr):
+        return new LcIntRes(true, arr);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ArraySet(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ObjNew(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.StackAlloc(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.EnumNew(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.EnumPayload(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.EnumTag(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Extract(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.AddrOf(_, _, _):
+        return new LcIntRes(false, 0);
+        case.PtrLoad(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.PtrStore(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.RangeLo(_, _, _):
+        return new LcIntRes(false, 0);
+        case.RangeHi(_, _, _):
+        return new LcIntRes(false, 0);
+        case.RangeStep(_, _, _):
+        return new LcIntRes(false, 0);
+        case.GetField(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.GetFieldByName(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.SetField(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.SetFieldByName(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Call(_):
+        return new LcIntRes(false, 0);
+        case.GenRefOf(_, _, _):
+        return new LcIntRes(false, 0);
+        case.GenRefEmpty(_, _):
+        return new LcIntRes(false, 0);
+        case.GenRefGet(_, _, _):
+        return new LcIntRes(false, 0);
+        case.GenRefInvalidate(_, _):
+        return new LcIntRes(false, 0);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ThreadJoin(_, _, _):
+        return new LcIntRes(false, 0);
+        case.PoolInit(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.PoolJoin(_, _):
+        return new LcIntRes(false, 0);
+        case.PoolShutdown(_, _):
+        return new LcIntRes(false, 0);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecSplat(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecExtract(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecInsert(_, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecArith(_, _, _, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecUnary(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.VecDot(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.ReleaseField(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Retain(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Release(_, _, _):
+        return new LcIntRes(false, 0);
+        case.ReleaseAs(_, _, _, _):
+        return new LcIntRes(false, 0);
+        case.Defer(_, _):
+        return new LcIntRes(false, 0);
+        case.RunDefers(_, _):
+        return new LcIntRes(false, 0);
+        case.Assert(_, _, _):
+        return new LcIntRes(false, 0);
+        case.Panic(_, _):
+        return new LcIntRes(false, 0);
+        case.StaticLoad(_, _, _):
+        return new LcIntRes(false, 0);
+        case.StaticStore(_, _, _):
+        return new LcIntRes(false, 0);
+        case.InlineAsm(_):
+        return new LcIntRes(false, 0);
+        case.AsmLabel(_, _):
+        return new LcIntRes(false, 0);
+    }
+}
+
+fn resolveLen(func: Function, defs: DefMap, local0: Int): LcIntRes {
+    let seen: Array<Bool> = [];
+    let local = local0;
+    let cur = local;
+    while true {
+        if !lcSeenInsert(seen, cur) {
+            return new LcIntRes(false, 0);
+        }
+        if defs.lenOf(cur) != 1 {
+            return new LcIntRes(false, 0);
+        }
+        let found: Array<Bool> = [false];
+        let ins: Instr = instrAt(func, defs.getB(cur)[0], defs.getI(cur)[0], found);
+        if !found[0] {
+            return new LcIntRes(false, 0);
+        }
+        let lenRes = lcArrayLenOf(ins);
+        if lenRes.has {
+            return lenRes;
+        }
+        let copyRes = lcCopyPairOf(ins);
+        let isCopy = lcIsCopyInstr(ins);
+        if isCopy {
+            cur = copyRes.i;
+        } else {
+            return new LcIntRes(false, 0);
+        }
+    }
+    return new LcIntRes(false, 0);
+}
+
+fn externalPreds(func: Function, header: Int, blocks: BlockSet): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < func.blocks.length() {
+        if !blocks.containsB(i) {
+            let targets = termTargets(func.blocks[i].term);
+            if lcHasLocal(targets, header) {
+                out.push(i);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn externalPredSingle(func: Function, header: Int, blocks: BlockSet): LcIntRes {
+    let foundLocal = -1;
+    let hasFound = false;
+    let i = 0;
+    while i < func.blocks.length() {
+        if !blocks.containsB(i) {
+            let targets = termTargets(func.blocks[i].term);
+            if lcHasLocal(targets, header) {
+                if hasFound {
+                    return new LcIntRes(false, 0);
+                }
+                hasFound = true;
+                foundLocal = i;
+            }
+        }
+        i = i + 1;
+    }
+    return new LcIntRes(hasFound, foundLocal);
+}
+
+fn constOf(func: Function, defs: DefMap, local0: Int): LcIntRes {
+    let seen: Array<Bool> = [];
+    let cur = local0;
+    while true {
+        if !lcSeenInsert(seen, cur) {
+            return new LcIntRes(false, 0);
+        }
+        if defs.lenOf(cur) != 1 {
+            return new LcIntRes(false, 0);
+        }
+        let found: Array<Bool> = [false];
+        let ins: Instr = instrAt(func, defs.getB(cur)[0], defs.getI(cur)[0], found);
+        if !found[0] {
+            return new LcIntRes(false, 0);
+        }
+        let cres = lcConstIntInstr(ins);
+        if cres.has {
+            return new LcIntRes(true, cres.v);
+        }
+        let copyRes = lcCopyPairOf(ins);
+        let isCopy = lcIsCopyInstr(ins);
+        if isCopy {
+            cur = copyRes.i;
+        } else {
+            return new LcIntRes(false, 0);
+        }
+    }
+    return new LcIntRes(false, 0);
+}
+
+fn constBoundDepth(func: Function, defs: DefMap, local0: Int, depth: Int): LcIntRes {
+    if depth > 32 {
+        return new LcIntRes(false, 0);
+    }
+    let seen: Array<Bool> = [];
+    let cur = local0;
+    while true {
+        if !lcSeenInsert(seen, cur) {
+            return new LcIntRes(false, 0);
+        }
+        if defs.lenOf(cur) != 1 {
+            return new LcIntRes(false, 0);
+        }
+        let found: Array<Bool> = [false];
+        let ins: Instr = instrAt(func, defs.getB(cur)[0], defs.getI(cur)[0], found);
+        if !found[0] {
+            return new LcIntRes(false, 0);
+        }
+        let cres = lcConstIntInstr(ins);
+        if cres.has {
+            return new LcIntRes(true, cres.v);
+        }
+        let ar = lcArithOf(ins);
+        if ar.has && ar.kindIsInt {
+            let a = constBoundDepth(func, defs, ar.lhs, depth + 1);
+            if !a.has {
+                return new LcIntRes(false, 0);
+            }
+            let b = constBoundDepth(func, defs, ar.rhs, depth + 1);
+            if !b.has {
+                return new LcIntRes(false, 0);
+            }
+            if ar.opCode == 0 {
+                return new LcIntRes(true, a.v + b.v);
+            }
+            if ar.opCode == 1 {
+                return new LcIntRes(true, a.v - b.v);
+            }
+            if ar.opCode == 2 {
+                return new LcIntRes(true, a.v * b.v);
+            }
+            return new LcIntRes(false, 0);
+        }
+        let copyRes = lcCopyPairOf(ins);
+        let isCopy = lcIsCopyInstr(ins);
+        if isCopy {
+            cur = copyRes.i;
+        } else {
+            return new LcIntRes(false, 0);
+        }
+    }
+    return new LcIntRes(false, 0);
+}
+
+fn constBoundOf(func: Function, defs: DefMap, local: Int): LcIntRes {
+    return constBoundDepth(func, defs, local, 0);
+}
+
+export class InitShape {
+    let kind: Int;
+    let c: Int;
+    let outer: Int;
+    let add: Int;
+
+    init(kind: Int, c: Int, outer: Int, add: Int) {
+        this.kind = kind;
+        this.c = c;
+        this.outer = outer;
+        this.add = add;
+    }
+}
+
+fn initShape(func: Function, defs: DefMap, local: Int, depth: Int): InitShape? {
+    if depth > 8 {
+        return null;
+    }
+    let cres = constOf(func, defs, local);
+    if cres.has {
+        return new InitShape(0, cres.v, -1, 0);
+    }
+    if defs.lenOf(local) != 1 {
+        return new InitShape(1, 0, local, 0);
+    }
+    let found: Array<Bool> = [false];
+    let ins: Instr = instrAt(func, defs.getB(local)[0], defs.getI(local)[0], found);
+    if !found[0] {
+        return null;
+    }
+    let cres2 = lcConstIntInstr(ins);
+    if cres2.has {
+        return new InitShape(0, cres2.v, -1, 0);
+    }
+    let copyRes = lcCopyPairOf(ins);
+    let isCopy = lcIsCopyInstr(ins);
+    if isCopy {
+        return initShape(func, defs, copyRes.i, depth + 1);
+    }
+    let ar = lcArithOf(ins);
+    if ar.has && ar.opCode == 0 {
+        let lhsConst = constOf(func, defs, ar.lhs);
+        if lhsConst.has {
+            return new InitShape(1, 0, ar.rhs, lhsConst.v);
+        }
+        let rhsConst = constOf(func, defs, ar.rhs);
+        if rhsConst.has {
+            return new InitShape(1, 0, ar.lhs, rhsConst.v);
+        }
+        return null;
+    }
+    return null;
+}
+
+export class CountedLoop {
+    let header: Int;
+    let thenBb: Int;
+    let iv: Int;
+    let initKind: Int;
+    let initC: Int;
+    let initOuter: Int;
+    let initAdd: Int;
+    let bound: Int;
+    let blocks: BlockSet;
+    let rotated: Bool;
+
+    init(header: Int, thenBb: Int, iv: Int, initKind: Int, initC: Int, initOuter: Int, initAdd: Int, bound: Int, blocks: BlockSet, rotated: Bool) {
+        this.header = header;
+        this.thenBb = thenBb;
+        this.iv = iv;
+        this.initKind = initKind;
+        this.initC = initC;
+        this.initOuter = initOuter;
+        this.initAdd = initAdd;
+        this.bound = bound;
+        this.blocks = blocks;
+        this.rotated = rotated;
+    }
+}
+
+fn loopStepValue(func: Function, defs: DefMap, blocks: BlockSet, iv: Int): LcIntRes {
+    let none = new LcIntRes(false, 0);
+    if defs.lenOf(iv) != 2 {
+        return none;
+    }
+    let inB: Array<Int> = [];
+    let inI: Array<Int> = [];
+    let defBs = defs.getB(iv);
+    let defIs = defs.getI(iv);
+    let di = 0;
+    while di < defBs.length() {
+        if blocks.containsB(defBs[di]) {
+            inB.push(defBs[di]);
+            inI.push(defIs[di]);
+        }
+        di = di + 1;
+    }
+    if inB.length() != 1 {
+        return none;
+    }
+    let found: Array<Bool> = [false];
+    let ins: Instr = instrAt(func, inB[0], inI[0], found);
+    if !found[0] {
+        return none;
+    }
+    let copyRes = lcCopyPairOf(ins);
+    let isCopyDstIv = copyRes.has && lcIsCopyInstr(ins) && copyRes.b == iv;
+    if isCopyDstIv {
+        let src = copyRes.i;
+        if defs.lenOf(src) != 1 {
+            return none;
+        }
+        let found2: Array<Bool> = [false];
+        let tins: Instr = instrAt(func, defs.getB(src)[0], defs.getI(src)[0], found2);
+        if !found2[0] {
+            return none;
+        }
+        let ar = lcArithOf(tins);
+        if !ar.has || ar.opCode != 0 {
+            return none;
+        }
+        if ar.lhs == iv {
+            return constOf(func, defs, ar.rhs);
+        }
+        if ar.rhs == iv {
+            return constOf(func, defs, ar.lhs);
+        }
+        return none;
+    }
+    let ar2 = lcArithOf(ins);
+    if ar2.has && ar2.opCode == 0 && ar2.dst == iv {
+        if ar2.lhs == iv {
+            return constOf(func, defs, ar2.rhs);
+        }
+        if ar2.rhs == iv {
+            return constOf(func, defs, ar2.lhs);
+        }
+        return none;
+    }
+    return none;
+}
+
+fn analyzeCountedWithDefmap(func: Function, defs: DefMap, lp: NaturalLoop): CountedLoop? {
+    let hc = headerCheck(func, lp.header);
+    let iv = -1;
+    let boundLocal = -1;
+    let thenBb = -1;
+    let rotated = false;
+    let boundLe = false;
+    if hc.has {
+        iv = hc.iv;
+        boundLocal = hc.bound;
+        thenBb = hc.thenBb;
+        boundLe = hc.le;
+    } else {
+        let rot = headerCheckRotated(func, lp);
+        if !rot.has {
+            return null;
+        }
+        iv = rot.iv;
+        boundLocal = rot.bound;
+        thenBb = lp.header;
+        rotated = true;
+        boundLe = rot.le;
+    }
+    let thenPreds: Array<Int> = [];
+    let pi = 0;
+    while pi < func.blocks.length() {
+        let targets = termTargets(func.blocks[pi].term);
+        if lcHasLocal(targets, thenBb) {
+            thenPreds.push(pi);
+        }
+        pi = pi + 1;
+    }
+    if !rotated && !(thenPreds.length == 1 && thenPreds[0] == lp.header) {
+        return null;
+    }
+    let boundRawRes = constBoundOf(func, defs, boundLocal);
+    if !boundRawRes.has {
+        return null;
+    }
+    let bound = boundRawRes.v;
+    if boundLe {
+        bound = bound + 1;
+    }
+    if bound <= 0 {
+        return null;
+    }
+    let step = loopStepValue(func, defs, lp.blocks, iv);
+    if !step.has || step.v != 1 {
+        return null;
+    }
+    let outB: Array<Int> = [];
+    let outI: Array<Int> = [];
+    let defBs = defs.getB(iv);
+    let defIs = defs.getI(iv);
+    let di = 0;
+    while di < defBs.length() {
+        if !lp.blocks.containsB(defBs[di]) {
+            outB.push(defBs[di]);
+            outI.push(defIs[di]);
+        }
+        di = di + 1;
+    }
+    if outB.length() != 1 {
+        return null;
+    }
+    let found: Array<Bool> = [false];
+    let ins: Instr = instrAt(func, outB[0], outI[0], found);
+    if !found[0] {
+        return null;
+    }
+    let initKind = 0;
+    let initC = 0;
+    let initOuter = -1;
+    let initAdd = 0;
+    let cres = lcConstIntInstr(ins);
+    let copyRes = lcCopyPairOf(ins);
+    let isCopy = lcIsCopyInstr(ins);
+    let ar = lcArithOf(ins);
+    if cres.has {
+        initKind = 0;
+        initC = cres.v;
+    } else if isCopy {
+        let shape: InitShape? = initShape(func, defs, copyRes.i, 0);
+        if shape == null {
+            return null;
+        }
+        let sh = shape as InitShape;
+        initKind = sh.kind;
+        initC = sh.c;
+        initOuter = sh.outer;
+        initAdd = sh.add;
+    } else if ar.has && ar.opCode == 0 {
+        let lhsConst = constOf(func, defs, ar.lhs);
+        if lhsConst.has {
+            initKind = 1;
+            initOuter = ar.rhs;
+            initAdd = lhsConst.v;
+        } else {
+            let rhsConst = constOf(func, defs, ar.rhs);
+            if !rhsConst.has {
+                return null;
+            }
+            initKind = 1;
+            initOuter = ar.lhs;
+            initAdd = rhsConst.v;
+        }
+    } else {
+        return null;
+    }
+    return new CountedLoop(lp.header, thenBb, iv, initKind, initC, initOuter, initAdd, bound, lp.blocks.cloneSet(), rotated);
+}
+
+fn analyzeCounted(func: Function, lp: NaturalLoop): CountedLoop? {
+    return analyzeCountedWithDefmap(func, buildDefMap(func), lp);
+}
+
+fn ivRangeDepth(nest: Array<CountedLoop>, iv: Int, depth: Int, upto: Int): LcRangeRes {
+    let none = new LcRangeRes(false, 0, 0);
+    if depth > 16 {
+        return none;
+    }
+    let pos = -1;
+    let lim = upto;
+    if lim > nest.length() {
+        lim = nest.length();
+    }
+    let pi = lim - 1;
+    while pi >= 0 {
+        if nest[pi].iv == iv && pos < 0 {
+            pos = pi;
+        }
+        pi = pi - 1;
+    }
+    if pos < 0 {
+        return none;
+    }
+    let lp = nest[pos];
+    let lo = 0;
+    if lp.initKind == 0 {
+        lo = lp.initC;
+    } else {
+        let outerRes = ivRangeDepth(nest, lp.initOuter, depth + 1, pos);
+        if !outerRes.has {
+            return none;
+        }
+        lo = outerRes.lo + lp.initAdd;
+    }
+    let hi = lp.bound - 1;
+    if lo > hi {
+        return none;
+    }
+    return new LcRangeRes(true, lo, hi);
+}
+
+fn ivRange(nest: Array<CountedLoop>, iv: Int): LcRangeRes {
+    return ivRangeDepth(nest, iv, 0, nest.length());
+}
+
+export class AffineForm {
+    let c0: Int;
+    let locs: Array<Int>;
+    let vals: Array<Int>;
+
+    init(c0: Int, locs: Array<Int>, vals: Array<Int>) {
+        this.c0 = c0;
+        this.locs = locs;
+        this.vals = vals;
+    }
+
+    fn getCoeff(local: Int): Int {
+        let i = 0;
+        while i < this.locs.length() {
+            if this.locs[i] == local {
+                return this.vals[i];
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn hasCoeff(local: Int): Bool {
+        let i = 0;
+        while i < this.locs.length() {
+            if this.locs[i] == local {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn coeffCount(): Int {
+        return this.locs.length;
+    }
+}
+
+export class LcCoeffs {
+    let locs: Array<Int>;
+    let vals: Array<Int>;
+
+    init(locs: Array<Int>, vals: Array<Int>) {
+        this.locs = locs;
+        this.vals = vals;
+    }
+}
+
+fn affineInsertCoeff(locs: Array<Int>, vals: Array<Int>, local: Int, delta: Int, subtract: Bool): LcCoeffs {
+    let addVal = delta;
+    if subtract {
+        addVal = 0 - delta;
+    }
+    let idx = 0;
+    while idx < locs.length() && locs[idx] < local {
+        idx = idx + 1;
+    }
+    let nl: Array<Int> = [];
+    let nv: Array<Int> = [];
+    let wi = 0;
+    while wi < locs.length() {
+        if wi == idx && locs[wi] == local {
+            let e = vals[wi] + addVal;
+            if e != 0 {
+                nl.push(locs[wi]);
+                nv.push(e);
+            }
+        } else {
+            if wi == idx {
+                nl.push(local);
+                nv.push(addVal);
+            }
+            nl.push(locs[wi]);
+            nv.push(vals[wi]);
+        }
+        wi = wi + 1;
+    }
+    if idx >= locs.length() {
+        nl.push(local);
+        nv.push(addVal);
+    }
+    return new LcCoeffs(nl, nv);
+}
+
+fn affineAdd(a: AffineForm, b: AffineForm): AffineForm {
+    let locs: Array<Int> = [];
+    let vals: Array<Int> = [];
+    let i = 0;
+    while i < a.locs.length() {
+        locs.push(a.locs[i]);
+        vals.push(a.vals[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < b.locs.length() {
+        let merged = affineInsertCoeff(locs, vals, b.locs[j], b.vals[j], false);
+        locs = merged.locs;
+        vals = merged.vals;
+        j = j + 1;
+    }
+    return new AffineForm(a.c0 + b.c0, locs, vals);
+}
+
+fn affineSub(a: AffineForm, b: AffineForm): AffineForm {
+    let locs: Array<Int> = [];
+    let vals: Array<Int> = [];
+    let i = 0;
+    while i < a.locs.length() {
+        locs.push(a.locs[i]);
+        vals.push(a.vals[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < b.locs.length() {
+        let merged = affineInsertCoeff(locs, vals, b.locs[j], b.vals[j], true);
+        locs = merged.locs;
+        vals = merged.vals;
+        j = j + 1;
+    }
+    return new AffineForm(a.c0 - b.c0, locs, vals);
+}
+
+fn affineScale(a: AffineForm, k: Int): AffineForm? {
+    let locs: Array<Int> = [];
+    let vals: Array<Int> = [];
+    let i = 0;
+    while i < a.locs.length() {
+        let s = a.vals[i] * k;
+        if s != 0 {
+            locs.push(a.locs[i]);
+            vals.push(s);
+        }
+        i = i + 1;
+    }
+    return new AffineForm(a.c0 * k, locs, vals);
+}
+
+fn idxAffineWithDefmap(func: Function, defs: DefMap, nest: Array<CountedLoop>, dom: DominatorTree, accessB: Int, accessIi: Int, local: Int, depth: Int): AffineForm? {
+    if depth > 32 {
+        return null;
+    }
+    let ni = 0;
+    while ni < nest.length() {
+        if nest[ni].iv == local {
+            let oneLocs: Array<Int> = [local];
+            let oneVals: Array<Int> = [1];
+            return new AffineForm(0, oneLocs, oneVals);
+        }
+        ni = ni + 1;
+    }
+    if defs.lenOf(local) != 1 {
+        return null;
+    }
+    let bi = defs.getB(local)[0];
+    let ii = defs.getI(local)[0];
+    let dominates = false;
+    if bi == accessB && ii < accessIi {
+        dominates = true;
+    }
+    if bi != accessB && dom.dominates(bi, accessB) {
+        dominates = true;
+    }
+    if !dominates {
+        return null;
+    }
+    let found: Array<Bool> = [false];
+    let ins: Instr = instrAt(func, bi, ii, found);
+    if !found[0] {
+        return null;
+    }
+    let cres = lcConstIntInstr(ins);
+    if cres.has {
+        return new AffineForm(cres.v, [], []);
+    }
+    let copyRes = lcCopyPairOf(ins);
+    let isCopy = lcIsCopyInstr(ins);
+    if isCopy {
+        return idxAffineWithDefmap(func, defs, nest, dom, accessB, accessIi, copyRes.i, depth + 1);
+    }
+    let ar = lcArithOf(ins);
+    if ar.has && ar.kindIsInt {
+        let a: AffineForm? = idxAffineWithDefmap(func, defs, nest, dom, accessB, accessIi, ar.lhs, depth + 1);
+        if a == null {
+            return null;
+        }
+        let b: AffineForm? = idxAffineWithDefmap(func, defs, nest, dom, accessB, accessIi, ar.rhs, depth + 1);
+        if b == null {
+            return null;
+        }
+        let af = a as AffineForm;
+        let bf = b as AffineForm;
+        if ar.opCode == 0 {
+            return affineAdd(af, bf);
+        }
+        if ar.opCode == 1 {
+            return affineSub(af, bf);
+        }
+        if ar.opCode == 2 {
+            if af.coeffCount() == 0 {
+                return affineScale(bf, af.c0);
+            }
+            if bf.coeffCount() == 0 {
+                return affineScale(af, bf.c0);
+            }
+            return null;
+        }
+        return null;
+    }
+    return null;
+}
+
+fn idxAffine(func: Function, nest: Array<CountedLoop>, dom: DominatorTree, accessB: Int, accessIi: Int, local: Int, depth: Int): AffineForm? {
+    return idxAffineWithDefmap(func, buildDefMap(func), nest, dom, accessB, accessIi, local, depth);
+}
+
+fn loopLatches(func: Function, lpBlocks: BlockSet, header: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let members = lpBlocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        if b != header && b >= 0 && b < func.blocks.length() {
+            let targets = termTargets(func.blocks[b].term);
+            if lcHasLocal(targets, header) {
+                out.push(b);
+            }
+        }
+        mi = mi + 1;
+    }
+    return out;
+}
+
+fn loopLatchesCount(func: Function, lpBlocks: BlockSet, header: Int): Int {
+    let out = 0;
+    let members = lpBlocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        if b != header && b >= 0 && b < func.blocks.length() {
+            let targets = termTargets(func.blocks[b].term);
+            if lcHasLocal(targets, header) {
+                out = out + 1;
+            }
+        }
+        mi = mi + 1;
+    }
+    return out;
+}
+
+fn loopLatchSingle(func: Function, lpBlocks: BlockSet, header: Int): LcIntRes {
+    let foundLocal = -1;
+    let hasFound = false;
+    let members = lpBlocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        if b != header && b >= 0 && b < func.blocks.length() {
+            let targets = termTargets(func.blocks[b].term);
+            if lcHasLocal(targets, header) {
+                if hasFound {
+                    return new LcIntRes(false, 0);
+                }
+                hasFound = true;
+                foundLocal = b;
+            }
+        }
+        mi = mi + 1;
+    }
+    return new LcIntRes(hasFound, foundLocal);
+}
+
+fn lcIsExitTerm(term: Terminator): Bool {
+    switch term {
+        case.Ret(_):
+        return true;
+        case.Br(_):
+        return false;
+        case.BrIf(_, _, _, _):
+        return false;
+        case.BrErr(_, _, _, _, _, _):
+        return true;
+        case.Switch(_, _, _, _):
+        return false;
+        case.Throw(_, _, _):
+        return true;
+        case.Rethrow(_, _, _, _):
+        return true;
+        case.Unreachable(_):
+        return true;
+    }
+}
+
+fn nestHasExitsPred(func: Function, unionBlocks: BlockSet, headers: Array<Int>): Bool {
+    let members = unionBlocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        if b < 0 || b >= func.blocks.length() {
+            return true;
+        }
+        let block = func.blocks[b];
+        if lcIsExitTerm(block.term) {
+            return true;
+        }
+        let targets = termTargets(block.term);
+        let ti = 0;
+        while ti < targets.length() {
+            let t = targets[ti];
+            if !unionBlocks.containsB(t) && !lcHasLocal(headers, b) {
+                return true;
+            }
+            ti = ti + 1;
+        }
+        mi = mi + 1;
+    }
+    return false;
+}
+
+fn nestHasExitsSlice(func: Function, unionBlocks: BlockSet, headers: Array<Int>): Bool {
+    return nestHasExitsPred(func, unionBlocks, headers);
+}
+
+fn nestHasExits(func: Function, unionBlocks: BlockSet, headers: BlockSet): Bool {
+    return nestHasExitsPred(func, unionBlocks, headers.iterList());
+}

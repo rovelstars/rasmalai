@@ -1,0 +1,1218 @@
+//! Loop dependence analysis, ported from `compiler/lir/src/loopdep.rs`
+//! (phase 8h), on the BCE analysis core in `loopcore.rnx` and the CFG
+//! facts in `cfg.rnx`. Direction codes: 0 = Lt, 1 = Eq, 2 = Gt,
+//! 3 = Star. `i128` values ride in rnx `Int` (see `loopcore.rnx`).
+import {
+    Instr,
+    Function,
+    NumKind,
+    lirTypeTag,
+    TAG_ARRAY,
+    flattenInstrs
+} from "./instr";
+import {
+    DominatorTree,
+    BlockSet,
+    NaturalLoop,
+    computeDominators,
+    findNaturalLoops
+} from "./cfg";
+import {
+    DefMap,
+    AliasClasses,
+    CleanCache,
+    CountedLoop,
+    AffineForm,
+    LcIntRes,
+    LcRangeRes,
+    buildDefMap,
+    buildAliasClasses,
+    newCleanCache,
+    cleanReachable,
+    analyzeCountedWithDefmap,
+    ivRange,
+    idxAffineWithDefmap,
+    loopLatchesCount,
+    nestHasExitsSlice,
+    externalPredSingle
+} from "./loopcore";
+import { freshArrayRoots } from "./escape";
+
+export const MAX_NEST_DEPTH: Int = 3;
+export const MAX_ACCESS_PAIRS: Int = 16;
+export const DIR_LT: Int = 0;
+export const DIR_EQ: Int = 1;
+export const DIR_GT: Int = 2;
+export const DIR_STAR: Int = 3;
+
+fn dirText(d: Int): String {
+    if d == DIR_LT {
+        return "Lt";
+    }
+    if d == DIR_EQ {
+        return "Eq";
+    }
+    if d == DIR_GT {
+        return "Gt";
+    }
+    return "Star";
+}
+
+export class AccessFact {
+    let block: Int;
+    let instr: Int;
+    let arr: Int;
+    let root: Int;
+    let isWrite: Bool;
+    let form: AffineForm;
+
+    init(block: Int, instr: Int, arr: Int, root: Int, isWrite: Bool, form: AffineForm) {
+        this.block = block;
+        this.instr = instr;
+        this.arr = arr;
+        this.root = root;
+        this.isWrite = isWrite;
+        this.form = form;
+    }
+}
+
+export class Dependence {
+    let src: Int;
+    let dst: Int;
+    let dirs: Array<Int>;
+
+    init(src: Int, dst: Int, dirs: Array<Int>) {
+        this.src = src;
+        this.dst = dst;
+        this.dirs = dirs;
+    }
+}
+
+export class NestFacts {
+    let innermostHeader: Int;
+    let ivs: Array<Int>;
+    let headers: Array<Int>;
+    let blocks: Array<BlockSet>;
+    let boundsLo: Array<Int>;
+    let boundsHi: Array<Int>;
+    let accesses: Array<AccessFact>;
+    let dependences: Array<Dependence>;
+
+    init(innermostHeader: Int, ivs: Array<Int>, headers: Array<Int>, blocks: Array<BlockSet>, boundsLo: Array<Int>, boundsHi: Array<Int>, accesses: Array<AccessFact>, dependences: Array<Dependence>) {
+        this.innermostHeader = innermostHeader;
+        this.ivs = ivs;
+        this.headers = headers;
+        this.blocks = blocks;
+        this.boundsLo = boundsLo;
+        this.boundsHi = boundsHi;
+        this.accesses = accesses;
+        this.dependences = dependences;
+    }
+}
+
+fn ldAbs(v: Int): Int {
+    if v < 0 {
+        return 0 - v;
+    }
+    return v;
+}
+
+fn gcdI128(a0: Int, b0: Int): Int {
+    let a = ldAbs(a0);
+    let b = ldAbs(b0);
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+fn floorDivRes(a: Int, b: Int): LcIntRes {
+    if b == 0 {
+        return new LcIntRes(false, 0);
+    }
+    if b > 0 {
+        let q = a / b;
+        let r = a % b;
+        if r != 0 && a < 0 {
+            q = q - 1;
+        }
+        return new LcIntRes(true, q);
+    }
+    let nb = 0 - b;
+    let q2 = a / nb;
+    let r2 = a % nb;
+    if r2 != 0 && ((a < 0) != (nb < 0)) {
+        q2 = q2 - 1;
+    }
+    return new LcIntRes(true, q2);
+}
+
+fn ceilDivRes(a: Int, b: Int): LcIntRes {
+    let f = floorDivRes(0 - a, b);
+    if !f.has {
+        return f;
+    }
+    return new LcIntRes(true, 0 - f.v);
+}
+
+fn rangeAdd(a: LcRangeRes, b: LcRangeRes): LcRangeRes {
+    return new LcRangeRes(true, a.lo + b.lo, a.hi + b.hi);
+}
+
+fn rangeScale(r: LcRangeRes, k: Int): LcRangeRes {
+    if k == 0 {
+        return new LcRangeRes(true, 0, 0);
+    }
+    if k > 0 {
+        return new LcRangeRes(true, r.lo * k, r.hi * k);
+    }
+    return new LcRangeRes(true, r.hi * k, r.lo * k);
+}
+
+fn rangeOfIv(boundsLo: Array<Int>, boundsHi: Array<Int>, ivs: Array<Int>, iv: Int): LcRangeRes {
+    let none = new LcRangeRes(false, 0, 0);
+    let i = 0;
+    while i < ivs.length() {
+        if ivs[i] == iv {
+            if i < boundsLo.length() && i < boundsHi.length() {
+                return new LcRangeRes(true, boundsLo[i], boundsHi[i]);
+            }
+            return none;
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+export class LdLevelRes {
+    let kind: Int;
+    let lo: Int;
+    let hi: Int;
+
+    init(kind: Int, lo: Int, hi: Int) {
+        this.kind = kind;
+        this.lo = lo;
+        this.hi = hi;
+    }
+}
+
+fn levelDiff(srcForm: AffineForm, dstForm: AffineForm, ivs: Array<Int>, boundsLo: Array<Int>, boundsHi: Array<Int>, k: Int, eq: Array<Bool>, rhs: Int): LdLevelRes {
+    let unknown = new LdLevelRes(1, 0, 0);
+    let c = srcForm.getCoeff(ivs[k]);
+    if c == 0 {
+        return unknown;
+    }
+    let accLo = rhs;
+    let accHi = rhs;
+    let j = 0;
+    while j < ivs.length() {
+        if j != k {
+            let a = srcForm.getCoeff(ivs[j]);
+            let b = dstForm.getCoeff(ivs[j]);
+            if !(a == 0 && b == 0) {
+                let r = rangeOfIv(boundsLo, boundsHi, ivs, ivs[j]);
+                if !r.has {
+                    return unknown;
+                }
+                let partLo = 0;
+                let partHi = 0;
+                if eq[j] {
+                    let p = rangeScale(r, a - b);
+                    partLo = p.lo;
+                    partHi = p.hi;
+                } else {
+                    let pos = rangeScale(r, a);
+                    let neg = rangeScale(r, 0 - b);
+                    let merged = rangeAdd(pos, neg);
+                    partLo = merged.lo;
+                    partHi = merged.hi;
+                }
+                let nlo = accLo - partHi;
+                let nhi = accHi - partLo;
+                accLo = nlo;
+                accHi = nhi;
+            }
+        }
+        j = j + 1;
+    }
+    let lo = 0;
+    let hi = 0;
+    if c > 0 {
+        let clo = ceilDivRes(accLo, c);
+        let fhi = floorDivRes(accHi, c);
+        if !clo.has || !fhi.has {
+            return unknown;
+        }
+        lo = clo.v;
+        hi = fhi.v;
+    } else {
+        let clo = ceilDivRes(accHi, c);
+        let flo = floorDivRes(accLo, c);
+        if !clo.has || !flo.has {
+            return unknown;
+        }
+        lo = clo.v;
+        hi = flo.v;
+    }
+    let rk = rangeOfIv(boundsLo, boundsHi, ivs, ivs[k]);
+    if !rk.has {
+        return unknown;
+    }
+    let feasibleLo = rk.lo - rk.hi;
+    let feasibleHi = rk.hi - rk.lo;
+    if feasibleLo > lo {
+        lo = feasibleLo;
+    }
+    if feasibleHi < hi {
+        hi = feasibleHi;
+    }
+    if lo > hi {
+        return new LdLevelRes(0, 0, 0);
+    }
+    return new LdLevelRes(2, lo, hi);
+}
+
+export class LdPairRes {
+    let dependent: Bool;
+    let dirs: Array<Int>;
+
+    init(dependent: Bool, dirs: Array<Int>) {
+        this.dependent = dependent;
+        this.dirs = dirs;
+    }
+}
+
+fn solvePair(srcForm: AffineForm, dstForm: AffineForm, ivs: Array<Int>, boundsLo: Array<Int>, boundsHi: Array<Int>): LdPairRes {
+    let independent = new LdPairRes(false, []);
+    if srcForm.coeffCount() == 0 && dstForm.coeffCount() == 0 {
+        if srcForm.c0 == dstForm.c0 {
+            let dirs0: Array<Int> = [];
+            let di = 0;
+            while di < ivs.length() {
+                dirs0.push(DIR_STAR);
+                di = di + 1;
+            }
+            return new LdPairRes(true, dirs0);
+        }
+        return independent;
+    }
+    let rhs = dstForm.c0 - srcForm.c0;
+    let g = 0;
+    let gi = 0;
+    while gi < ivs.length() {
+        g = gcdI128(g, srcForm.getCoeff(ivs[gi]));
+        g = gcdI128(g, dstForm.getCoeff(ivs[gi]));
+        gi = gi + 1;
+    }
+    if g != 0 && rhs % g != 0 {
+        return independent;
+    }
+    let eq: Array<Bool> = [];
+    let ei = 0;
+    while ei < ivs.length() {
+        let a0 = srcForm.getCoeff(ivs[ei]);
+        let b0 = dstForm.getCoeff(ivs[ei]);
+        eq.push(a0 == 0 && b0 == 0);
+        ei = ei + 1;
+    }
+    let grown = true;
+    while grown {
+        grown = false;
+        let k = 0;
+        while k < ivs.length() {
+            if !eq[k] {
+                let a1 = srcForm.getCoeff(ivs[k]);
+                let b1 = dstForm.getCoeff(ivs[k]);
+                if a1 == b1 && a1 != 0 {
+                    let out = levelDiff(srcForm, dstForm, ivs, boundsLo, boundsHi, k, eq, rhs);
+                    if out.kind == 2 && out.lo == 0 && out.hi == 0 {
+                        eq[k] = true;
+                        grown = true;
+                    }
+                }
+            }
+            k = k + 1;
+        }
+    }
+    let dirs: Array<Int> = [];
+    let k2 = 0;
+    while k2 < ivs.length() {
+        if eq[k2] {
+            dirs.push(DIR_EQ);
+        } else {
+            let a2 = srcForm.getCoeff(ivs[k2]);
+            let b2 = dstForm.getCoeff(ivs[k2]);
+            if a2 != b2 {
+                dirs.push(DIR_STAR);
+            } else {
+                let out2 = levelDiff(srcForm, dstForm, ivs, boundsLo, boundsHi, k2, eq, rhs);
+                if out2.kind == 0 {
+                    return independent;
+                }
+                if out2.kind == 1 {
+                    dirs.push(DIR_STAR);
+                } else if out2.lo == 0 && out2.hi == 0 {
+                    dirs.push(DIR_EQ);
+                } else if out2.hi < 0 {
+                    dirs.push(DIR_LT);
+                } else if out2.lo > 0 {
+                    dirs.push(DIR_GT);
+                } else {
+                    dirs.push(DIR_STAR);
+                }
+            }
+        }
+        k2 = k2 + 1;
+    }
+    return new LdPairRes(true, dirs);
+}
+
+fn ldKindIsFloat(kind: NumKind): Bool {
+    switch kind {
+        case.Int:
+        return false;
+        case.UInt:
+        return false;
+        case.Float(_):
+        return true;
+    }
+}
+
+fn ldIsBanned(ins: Instr): Bool {
+    switch ins {
+        case.Const(_, _, _):
+        return false;
+        case.Copy(_, _, _):
+        return false;
+        case.Cast(_, _, _):
+        return false;
+        case.Convert(_, _, _, _):
+        return false;
+        case.Arith(_, _, kind, _, _, _):
+        return ldKindIsFloat(kind);
+        case.Fma(_, _, _, _, _):
+        return true;
+        case.Cmp(_, _, _, _, _, _):
+        return false;
+        case.Not(_, _, _):
+        return false;
+        case.Neg(_, _, _, _):
+        return false;
+        case.Concat(_, _, _, _):
+        return false;
+        case.ToStr(_, _, _):
+        return false;
+        case.Range(_, _, _, _, _):
+        return false;
+        case.Stride(_, _, _, _):
+        return false;
+        case.ArrayNew(_, _, _, _):
+        return false;
+        case.ArrayPush(_, _, _, _):
+        return true;
+        case.ArrayPop(_, _, _):
+        return true;
+        case.ArrayLen(_, _, _):
+        return false;
+        case.ArrayGet(_, _, _, _, _, _):
+        return false;
+        case.ArraySet(_, _, _, _, _, _):
+        return false;
+        case.ObjNew(_, _, _, _):
+        return false;
+        case.ObjNewArena(_, _, _, _, _):
+        return false;
+        case.StackAlloc(_, _, _, _):
+        return false;
+        case.EnumNew(_, _, _, _, _):
+        return false;
+        case.EnumPayload(_, _, _, _):
+        return false;
+        case.EnumTag(_, _, _):
+        return false;
+        case.Extract(_, _, _, _, _):
+        return false;
+        case.AddrOf(_, _, _):
+        return false;
+        case.PtrLoad(_, _, _, _):
+        return false;
+        case.PtrStore(_, _, _, _):
+        return false;
+        case.RangeLo(_, _, _):
+        return false;
+        case.RangeHi(_, _, _):
+        return false;
+        case.RangeStep(_, _, _):
+        return false;
+        case.GetField(_, _, _, _):
+        return false;
+        case.GetFieldByName(_, _, _, _):
+        return false;
+        case.SetField(_, _, _, _):
+        return false;
+        case.SetFieldByName(_, _, _, _):
+        return false;
+        case.ClosureNew(_, _, _, _, _, _):
+        return false;
+        case.Call(_):
+        return true;
+        case.GenRefOf(_, _, _):
+        return false;
+        case.GenRefEmpty(_, _):
+        return false;
+        case.GenRefGet(_, _, _):
+        return false;
+        case.GenRefInvalidate(_, _):
+        return false;
+        case.ThreadSpawn(_, _, _, _, _):
+        return false;
+        case.ThreadJoin(_, _, _):
+        return false;
+        case.PoolInit(_, _, _, _):
+        return false;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return false;
+        case.PoolJoin(_, _):
+        return false;
+        case.PoolShutdown(_, _):
+        return false;
+        case.VecNew(_, _, _, _, _, _, _):
+        return false;
+        case.VecSplat(_, _, _, _):
+        return false;
+        case.VecExtract(_, _, _, _):
+        return false;
+        case.VecInsert(_, _, _, _, _):
+        return false;
+        case.VecArith(_, _, _, _, _, _):
+        return false;
+        case.VecUnary(_, _, _, _):
+        return false;
+        case.VecDot(_, _, _, _):
+        return false;
+        case.ReleaseField(_, _, _, _):
+        return false;
+        case.Retain(_, _, _):
+        return false;
+        case.Release(_, _, _):
+        return false;
+        case.ReleaseAs(_, _, _, _):
+        return false;
+        case.Defer(_, _):
+        return false;
+        case.RunDefers(_, _):
+        return false;
+        case.Assert(_, _, _):
+        return false;
+        case.Panic(_, _):
+        return false;
+        case.StaticLoad(_, _, _):
+        return false;
+        case.StaticStore(_, _, _):
+        return false;
+        case.InlineAsm(_):
+        return false;
+        case.AsmLabel(_, _):
+        return false;
+    }
+}
+
+fn unionHasBanned(func: Function, unionBlocks: BlockSet): Bool {
+    let members = unionBlocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        if b < 0 || b >= func.blocks.length() {
+            return true;
+        }
+        let flat = flattenInstrs(func.blocks[b].instrs);
+        let fi = 0;
+        while fi < flat.length() {
+            if ldIsBanned(flat[fi]) {
+                return true;
+            }
+            fi = fi + 1;
+        }
+        mi = mi + 1;
+    }
+    return false;
+}
+
+fn ldTermIsBrTo(func: Function, pred: Int, header: Int): Bool {
+    if pred < 0 || pred >= func.blocks.length() {
+        return false;
+    }
+    switch func.blocks[pred].term {
+        case.Ret(_):
+        return false;
+        case.Br(t):
+        return t == header;
+        case.BrIf(_, _, _, _):
+        return false;
+        case.BrErr(_, _, _, _, _, _):
+        return false;
+        case.Switch(_, _, _, _):
+        return false;
+        case.Throw(_, _, _):
+        return false;
+        case.Rethrow(_, _, _, _):
+        return false;
+        case.Unreachable(_):
+        return false;
+    }
+}
+
+fn singleBrPred(func: Function, header: Int, blocks: BlockSet): Bool {
+    let pred = externalPredSingle(func, header, blocks);
+    if !pred.has {
+        return false;
+    }
+    return ldTermIsBrTo(func, pred.v, header);
+}
+
+export class LdAccessRes {
+    let has: Bool;
+    let arr: Int;
+    let index: Int;
+    let isWrite: Bool;
+
+    init(has: Bool, arr: Int, index: Int, isWrite: Bool) {
+        this.has = has;
+        this.arr = arr;
+        this.index = index;
+        this.isWrite = isWrite;
+    }
+}
+
+fn ldAccessOf(ins: Instr): LdAccessRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Copy(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Cast(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Convert(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Arith(_, _, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Fma(_, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Cmp(_, _, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Not(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Neg(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Concat(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ToStr(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Range(_, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Stride(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ArrayNew(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ArrayPush(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ArrayPop(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ArrayLen(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ArrayGet(_, _, arr, index, _, _):
+        return new LdAccessRes(true, arr, index, false);
+        case.ArraySet(_, arr, index, _, _, _):
+        return new LdAccessRes(true, arr, index, true);
+        case.ObjNew(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.StackAlloc(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.EnumNew(_, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.EnumPayload(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.EnumTag(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Extract(_, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.AddrOf(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.PtrLoad(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.PtrStore(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.RangeLo(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.RangeHi(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.RangeStep(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.GetField(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.GetFieldByName(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.SetField(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.SetFieldByName(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Call(_):
+        return new LdAccessRes(false, -1, -1, false);
+        case.GenRefOf(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.GenRefEmpty(_, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.GenRefGet(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.GenRefInvalidate(_, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ThreadJoin(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.PoolInit(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.PoolJoin(_, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.PoolShutdown(_, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.VecSplat(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.VecExtract(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.VecInsert(_, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.VecArith(_, _, _, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.VecUnary(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.VecDot(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ReleaseField(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Retain(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Release(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.ReleaseAs(_, _, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Defer(_, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.RunDefers(_, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Assert(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.Panic(_, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.StaticLoad(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.StaticStore(_, _, _):
+        return new LdAccessRes(false, -1, -1, false);
+        case.InlineAsm(_):
+        return new LdAccessRes(false, -1, -1, false);
+        case.AsmLabel(_, _):
+        return new LdAccessRes(false, -1, -1, false);
+    }
+}
+
+fn ldIsArrayAccess(ins: Instr): Bool {
+    return ldAccessOf(ins).has;
+}
+
+fn ldContainsInt(list: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < list.length() {
+        if list[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ldSortDescsizes(sizes: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < sizes.length() {
+        out.push(sizes[i]);
+        i = i + 1;
+    }
+    let si = 1;
+    while si < out.length() {
+        let cur = out[si];
+        let sj = si - 1;
+        while sj >= 0 && out[sj] < cur {
+            out[sj + 1] = out[sj];
+            sj = sj - 1;
+        }
+        out[sj + 1] = cur;
+        si = si + 1;
+    }
+    return out;
+}
+
+fn ldFreshOf(fresh: Array<Int>, local: Int): Int {
+    if local < 0 || local >= fresh.length() {
+        return -1;
+    }
+    return fresh[local];
+}
+
+fn analyzeNest(func: Function, dom: DominatorTree, nest: Array<CountedLoop>, fresh: Array<Int>, defs: DefMap, classes: AliasClasses, cache: CleanCache): NestFacts? {
+    if nest.length == 0 || nest.length > MAX_NEST_DEPTH {
+        return null;
+    }
+    let sizesRaw: Array<Int> = [];
+    let ni = 0;
+    while ni < nest.length() {
+        sizesRaw.push(nest[ni].blocks.lenB());
+        ni = ni + 1;
+    }
+    let sizes = ldSortDescsizes(sizesRaw);
+    let wi = 0;
+    while wi + 1 < sizes.length() {
+        if sizes[wi] <= sizes[wi + 1] {
+            return null;
+        }
+        wi = wi + 1;
+    }
+    let unionBlocks = nest[0].blocks.cloneSet();
+    let ui = 1;
+    while ui < nest.length() {
+        unionBlocks.unionWith(nest[ui].blocks);
+        ui = ui + 1;
+    }
+    let headerIds: Array<Int> = [];
+    let hi = 0;
+    while hi < nest.length() {
+        headerIds.push(nest[hi].header);
+        hi = hi + 1;
+    }
+    if nestHasExitsSlice(func, unionBlocks, headerIds) {
+        return null;
+    }
+    if unionHasBanned(func, unionBlocks) {
+        return null;
+    }
+    let li = 0;
+    while li < nest.length() {
+        if loopLatchesCount(func, nest[li].blocks, nest[li].header) != 1 {
+            return null;
+        }
+        li = li + 1;
+    }
+    let inner = nest[nest.length() - 1];
+    if !singleBrPred(func, inner.header, inner.blocks) {
+        return null;
+    }
+    let ivs: Array<Int> = [];
+    let vi = 0;
+    while vi < nest.length() {
+        ivs.push(nest[vi].iv);
+        vi = vi + 1;
+    }
+    let boundsLo: Array<Int> = [];
+    let boundsHi: Array<Int> = [];
+    let bi2 = 0;
+    while bi2 < ivs.length() {
+        let r = ivRange(nest, ivs[bi2]);
+        if !r.has {
+            return null;
+        }
+        boundsLo.push(r.lo);
+        boundsHi.push(r.hi);
+        bi2 = bi2 + 1;
+    }
+    let accesses: Array<AccessFact> = [];
+    let members = unionBlocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        if ldContainsInt(headerIds, b) {
+            if b < 0 || b >= func.blocks.length() {
+                return null;
+            }
+            let hinstrs = func.blocks[b].instrs;
+            let hii = 0;
+            while hii < hinstrs.length() {
+                if ldIsArrayAccess(hinstrs[hii]) {
+                    return null;
+                }
+                hii = hii + 1;
+            }
+        } else {
+            let count = 0;
+            if b >= 0 && b < func.blocks.length() {
+                count = func.blocks[b].instrs.length();
+            }
+            let ii = 0;
+            while ii < count {
+                let acc = ldAccessOf(func.blocks[b].instrs[ii]);
+                if acc.has {
+                    let arr = acc.arr;
+                    let idxLocal = acc.index;
+                    let isWrite = acc.isWrite;
+                    if arr < 0 || arr >= func.locals.length() {
+                        return null;
+                    }
+                    if lirTypeTag(func.locals[arr]) != TAG_ARRAY {
+                        return null;
+                    }
+                    let defBs = defs.getB(arr);
+                    let di2 = 0;
+                    let definedInUnion = false;
+                    while di2 < defBs.length() {
+                        if unionBlocks.containsB(defBs[di2]) {
+                            definedInUnion = true;
+                        }
+                        di2 = di2 + 1;
+                    }
+                    if definedInUnion {
+                        return null;
+                    }
+                    let form: AffineForm? = idxAffineWithDefmap(func, defs, nest, dom, b, ii, idxLocal, 0);
+                    if form == null {
+                        return null;
+                    }
+                    let af = form as AffineForm;
+                    let ci = 0;
+                    let badCoeff = false;
+                    while ci < af.locs.length() {
+                        if !ldContainsInt(ivs, af.locs[ci]) {
+                            badCoeff = true;
+                        }
+                        ci = ci + 1;
+                    }
+                    if badCoeff {
+                        return null;
+                    }
+                    let li2 = 0;
+                    let badReach = false;
+                    while li2 < nest.length() {
+                        let lp2 = nest[li2];
+                        if af.hasCoeff(lp2.iv) && !cleanReachable(cache, func, lp2.header, lp2.thenBb, lp2.iv, b, ii) {
+                            badReach = true;
+                        }
+                        li2 = li2 + 1;
+                    }
+                    if badReach {
+                        return null;
+                    }
+                    let root = classes.root(arr);
+                    accesses.push(new AccessFact(b, ii, arr, root, isWrite, af));
+                }
+                ii = ii + 1;
+            }
+        }
+        mi = mi + 1;
+    }
+    let pairCount = 0;
+    let pi1 = 0;
+    while pi1 < accesses.length() {
+        let pj1 = pi1;
+        while pj1 < accesses.length() {
+            if accesses[pi1].isWrite || accesses[pj1].isWrite {
+                let sameClass = classes.sameClass(accesses[pi1].arr, accesses[pj1].arr);
+                let alias = sameClass;
+                if !sameClass {
+                    let ra = ldFreshOf(fresh, accesses[pi1].arr);
+                    let rb = ldFreshOf(fresh, accesses[pj1].arr);
+                    if ra >= 0 && rb >= 0 {
+                        alias = ra == rb;
+                    } else {
+                        alias = true;
+                    }
+                }
+                if alias {
+                    pairCount = pairCount + 1;
+                }
+            }
+            pj1 = pj1 + 1;
+        }
+        pi1 = pi1 + 1;
+    }
+    if pairCount > MAX_ACCESS_PAIRS {
+        return null;
+    }
+    let dependences: Array<Dependence> = [];
+    let pi2 = 0;
+    while pi2 < accesses.length() {
+        let pj2 = pi2;
+        while pj2 < accesses.length() {
+            if accesses[pi2].isWrite || accesses[pj2].isWrite {
+                let sameClass2 = classes.sameClass(accesses[pi2].arr, accesses[pj2].arr);
+                let alias2 = sameClass2;
+                if !sameClass2 {
+                    let ra2 = ldFreshOf(fresh, accesses[pi2].arr);
+                    let rb2 = ldFreshOf(fresh, accesses[pj2].arr);
+                    if ra2 >= 0 && rb2 >= 0 {
+                        alias2 = ra2 == rb2;
+                    } else {
+                        alias2 = true;
+                    }
+                }
+                if alias2 {
+                    let verdict = solvePair(accesses[pi2].form, accesses[pj2].form, ivs, boundsLo, boundsHi);
+                    if verdict.dependent {
+                        dependences.push(new Dependence(pi2, pj2, verdict.dirs));
+                    }
+                }
+            }
+            pj2 = pj2 + 1;
+        }
+        pi2 = pi2 + 1;
+    }
+    let blocksOut: Array<BlockSet> = [];
+    let bi3 = 0;
+    while bi3 < nest.length() {
+        blocksOut.push(nest[bi3].blocks);
+        bi3 = bi3 + 1;
+    }
+    return new NestFacts(inner.header, ivs, headerIds, blocksOut, boundsLo, boundsHi, accesses, dependences);
+}
+
+fn analyzeLoopDependencesWithFacts(func: Function, dom: DominatorTree, loops: Array<NaturalLoop>): Array<NestFacts> {
+    let out: Array<NestFacts> = [];
+    if loops.length == 0 {
+        return out;
+    }
+    let defs = buildDefMap(func);
+    let counted: Array<CountedLoop> = [];
+    let li = 0;
+    while li < loops.length() {
+        let cl: CountedLoop? = analyzeCountedWithDefmap(func, defs, loops[li]);
+        if cl != null {
+            counted.push(cl as CountedLoop);
+        }
+        li = li + 1;
+    }
+    let si = 1;
+    while si < counted.length() {
+        let cur = counted[si];
+        let sj = si - 1;
+        while sj >= 0 && counted[sj].header > cur.header {
+            counted[sj + 1] = counted[sj];
+            sj = sj - 1;
+        }
+        counted[sj + 1] = cur;
+        si = si + 1;
+    }
+    if counted.length > 0 {
+        let fresh = freshArrayRoots(func);
+        let classes = buildAliasClasses(func);
+        let cache = newCleanCache();
+        let ii2 = 0;
+        while ii2 < counted.length() {
+            let inner = counted[ii2];
+            let nestRaw: Array<CountedLoop> = [];
+            let overflow = false;
+            let oi = 0;
+            while oi < counted.length() && !overflow {
+                let o = counted[oi];
+                if o.blocks.isSupersetOf(inner.blocks) {
+                    if nestRaw.length == MAX_NEST_DEPTH {
+                        overflow = true;
+                    } else {
+                        nestRaw.push(o);
+                    }
+                }
+                oi = oi + 1;
+            }
+            if !overflow {
+                let nest = ldSortNest(nestRaw);
+                if nest.length > 0 && nest[nest.length() - 1].header == inner.header {
+                    let facts: NestFacts? = analyzeNest(func, dom, nest, fresh, defs, classes, cache);
+                    if facts != null {
+                        out.push(facts as NestFacts);
+                    }
+                }
+            }
+            ii2 = ii2 + 1;
+        }
+    }
+    let oi2 = 1;
+    while oi2 < out.length() {
+        let cur2 = out[oi2];
+        let sj2 = oi2 - 1;
+        while sj2 >= 0 && out[sj2].innermostHeader > cur2.innermostHeader {
+            out[sj2 + 1] = out[sj2];
+            sj2 = sj2 - 1;
+        }
+        out[sj2 + 1] = cur2;
+        oi2 = oi2 + 1;
+    }
+    return out;
+}
+
+fn ldSortNest(nest: Array<CountedLoop>): Array<CountedLoop> {
+    let out: Array<CountedLoop> = [];
+    let i = 0;
+    while i < nest.length() {
+        out.push(nest[i]);
+        i = i + 1;
+    }
+    let si = 1;
+    while si < out.length() {
+        let cur = out[si];
+        let sj = si - 1;
+        let done = false;
+        while sj >= 0 && !done {
+            let otherLen = out[sj].blocks.lenB();
+            let curLen = cur.blocks.lenB();
+            let shift = false;
+            if otherLen < curLen {
+                shift = true;
+            }
+            if otherLen == curLen && out[sj].header > cur.header {
+                shift = true;
+            }
+            if shift {
+                out[sj + 1] = out[sj];
+                sj = sj - 1;
+            } else {
+                done = true;
+            }
+        }
+        out[sj + 1] = cur;
+        si = si + 1;
+    }
+    return out;
+}
+
+fn analyzeLoopDependences(func: Function): Array<NestFacts> {
+    let dom = computeDominators(func);
+    let loops = findNaturalLoops(func, dom);
+    return analyzeLoopDependencesWithFacts(func, dom, loops);
+}
+
+fn permutationValid(facts: NestFacts, perm: Array<Int>): Bool {
+    if perm.length != facts.ivs.length {
+        return false;
+    }
+    let i = 0;
+    while i < perm.length() {
+        let p = perm[i];
+        if p < 0 || p >= perm.length() {
+            return false;
+        }
+        let j = 0;
+        while j < i {
+            if perm[j] == p {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let di = 0;
+    while di < facts.dependences.length() {
+        let dep = facts.dependences[di];
+        if dep.dirs.length != facts.ivs.length {
+            return false;
+        }
+        let k = 0;
+        while k < perm.length() {
+            if perm[k] != k && dep.dirs[k] != DIR_EQ {
+                return false;
+            }
+            k = k + 1;
+        }
+        di = di + 1;
+    }
+    return true;
+}
+
+fn interchangeValid(facts: NestFacts, a: Int, b: Int): Bool {
+    if a < 0 || a >= facts.ivs.length || b < 0 || b >= facts.ivs.length {
+        return false;
+    }
+    let perm: Array<Int> = [];
+    let i = 0;
+    while i < facts.ivs.length() {
+        perm.push(i);
+        i = i + 1;
+    }
+    let tmp = perm[a];
+    perm[a] = perm[b];
+    perm[b] = tmp;
+    return permutationValid(facts, perm);
+}
+
+fn nestFactsText(facts: NestFacts): String {
+    let text = "nest header=" + facts.innermostHeader.toString() + " ivs=";
+    let text2 = text;
+    let i = 0;
+    while i < facts.ivs.length() {
+        if i > 0 {
+            text2 = text2 + ",";
+        }
+        text2 = text2 + facts.ivs[i].toString();
+        i = i + 1;
+    }
+    text2 = text2 + " bounds=";
+    let bi = 0;
+    while bi < facts.boundsLo.length() {
+        if bi > 0 {
+            text2 = text2 + ",";
+        }
+        text2 = text2 + "[" + facts.boundsLo[bi].toString() + "," + facts.boundsHi[bi].toString() + "]";
+        bi = bi + 1;
+    }
+    text2 = text2 + " accesses=";
+    let ai = 0;
+    while ai < facts.accesses.length() {
+        let acc = facts.accesses[ai];
+        let accText = "r";
+        if acc.isWrite {
+            accText = "w";
+        }
+        text2 = text2 + "\n  acc " + ai.toString() + " b=" + acc.block.toString() + " i=" + acc.instr.toString() + " arr=" + acc.arr.toString() + " root=" + acc.root.toString() + accText + " c0=" + acc.form.c0.toString();
+        let ci = 0;
+        while ci < acc.form.locs.length() {
+            text2 = text2 + " " + acc.form.locs[ci].toString() + "*" + acc.form.vals[ci].toString();
+            ci = ci + 1;
+        }
+        ai = ai + 1;
+    }
+    text2 = text2 + "\n deps=" + facts.dependences.length().toString();
+    let di2 = 0;
+    while di2 < facts.dependences.length() {
+        let dep = facts.dependences[di2];
+        text2 = text2 + "\n  dep " + dep.src.toString() + "->" + dep.dst.toString() + " dirs=";
+        let ki = 0;
+        while ki < dep.dirs.length() {
+            if ki > 0 {
+                text2 = text2 + ",";
+            }
+            text2 = text2 + dirText(dep.dirs[ki]);
+            ki = ki + 1;
+        }
+        di2 = di2 + 1;
+    }
+    return text2 + "\n";
+}
+
+fn analyzeLoopDependencesText(func: Function): String {
+    let facts = analyzeLoopDependences(func);
+    let text = "LOOPDEP func=" + func.name + " nests=" + facts.length().toString() + "\n";
+    let fi = 0;
+    while fi < facts.length() {
+        text = text + nestFactsText(facts[fi]);
+        fi = fi + 1;
+    }
+    return text;
+}

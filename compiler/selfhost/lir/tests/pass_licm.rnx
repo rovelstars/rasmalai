@@ -1,0 +1,164 @@
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    unknownSpan,
+    computeDominators,
+    findNaturalLoops,
+    loopInvariantCodeMotion,
+    instrTag,
+    instrDst,
+    dumpModule,
+    verify,
+    dumpDiags
+} from "../lib";
+import { Env } from "@std/env";
+import { Map } from "@std/collections";
+import fs from "@std/fs";
+
+fn licmLoopFunc(): Function {
+    let b0Instrs: Array<Instr> = [
+        Instr.Const(unknownSpan(), 2, Lit.Int(10)),
+        Instr.Const(unknownSpan(), 3, Lit.Int(20))];
+        let b1Instrs: Array<Instr> = [
+            Instr.Const(unknownSpan(), 4, Lit.Int(0)),
+            Instr.Cmp(unknownSpan(), CmpOp.Lt, NumKind.Int, 5, 0, 4)];
+            let b2Instrs: Array<Instr> = [
+                Instr.Arith(unknownSpan(), ArithOp.Add, NumKind.Int, 6, 2, 3)];
+                let blocks: Array<Block> = [
+                    new Block(b0Instrs, Terminator.Br(1)),
+                    new Block(b1Instrs, Terminator.BrIf(unknownSpan(), 5, 2, 3)),
+                    new Block(b2Instrs, Terminator.Br(1)),
+                    new Block([], Terminator.Ret([6]))];
+                    let locals: Array<LirType> = [LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64];
+                    return new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+fn licmHeapFunc(): Function {
+    let b0Instrs: Array<Instr> = [Instr.Const(unknownSpan(), 1, Lit.Int(10))];
+    let b1Instrs: Array<Instr> = [Instr.Const(unknownSpan(), 2, Lit.Int(0))];
+    let b2Instrs: Array<Instr> = [
+        Instr.Copy(unknownSpan(), 3, 4),
+        Instr.Copy(unknownSpan(), 5, 1),
+        Instr.Arith(unknownSpan(), ArithOp.Add, NumKind.Int, 6, 5, 1)];
+        let blocks: Array<Block> = [
+            new Block(b0Instrs, Terminator.Br(1)),
+            new Block(b1Instrs, Terminator.BrIf(unknownSpan(), 2, 2, 3)),
+            new Block(b2Instrs, Terminator.Br(1)),
+            new Block([], Terminator.Ret([]))];
+            let locals: Array<LirType> = [LirType.I64, LirType.I64, LirType.I64, LirType.Obj("C"), LirType.Obj("C"), LirType.I64, LirType.I64];
+            return new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+fn licmHasArith(f: Function, bi: Int): Bool {
+    let ii = 0;
+    while ii < f.blocks[bi].instrs.length() {
+        if instrTag(f.blocks[bi].instrs[ii]) == 5 {
+            return true;
+        }
+        ii = ii + 1;
+    }
+    return false;
+}
+
+fn licmHasCopy(f: Function, bi: Int, dstLocal: Int): Bool {
+    let ii = 0;
+    while ii < f.blocks[bi].instrs.length() {
+        let ins: Instr = f.blocks[bi].instrs[ii];
+        if instrTag(ins) == 2 {
+            let dst = instrDst(ins);
+            if dst == dstLocal {
+                return true;
+            }
+        }
+        ii = ii + 1;
+    }
+    return false;
+}
+
+test fn licmFindsBackEdgeLoop() {
+    let f = licmLoopFunc();
+    let dom = computeDominators(f);
+    assert(dom.dominates(1, 2), "1 dominates 2");
+    assert(!dom.dominates(2, 1), "2 does not dominate 1");
+    let loops = findNaturalLoops(f, dom);
+    assert(loops.length() == 1, "one loop");
+    assert(loops[0].header == 1, "header 1");
+    assert(loops[0].blocks.containsB(2), "loop contains 2");
+    pass;
+}
+
+test fn licmHoistsInvariantAdd() {
+    let f = licmLoopFunc();
+    assert(loopInvariantCodeMotion(f), "licm changed");
+    assert(licmHasArith(f, 0), "add hoisted to block 0");
+    assert(!licmHasArith(f, 2), "add gone from block 2");
+    pass;
+}
+
+test fn licmKeepsGuardedDivInLoop() {
+    let f = licmLoopFunc();
+    f.blocks[2].instrs.push(Instr.Arith(unknownSpan(), ArithOp.Div, NumKind.Int, 7, 6, 0));
+    assert(loopInvariantCodeMotion(f), "licm changed");
+    assert(licmHasArith(f, 2), "div stays in loop");
+    pass;
+}
+
+test fn licmKeepsHeapCopyInLoop() {
+    let f = licmHeapFunc();
+    assert(loopInvariantCodeMotion(f), "licm changed");
+    assert(licmHasCopy(f, 2, 3), "heap copy stays in loop");
+    assert(!licmHasCopy(f, 2, 5), "pure copy hoisted");
+    pass;
+}
+
+fn licmWrap(f: Function): Module {
+    let m = new Module();
+    m.functions.push(f);
+    let fidx = new Map<String, Int>();
+    fidx.set("Main", 0);
+    m.fnIndex = fidx;
+    return m;
+}
+
+test fn licmHandEvidence() {
+    let dir = Env.get("RNX_8H_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let cases: Array<Function> = [];
+        let f1 = licmLoopFunc();
+        let m1 = licmWrap(f1);
+        let before1 = dumpModule(m1);
+        let changed1 = loopInvariantCodeMotion(f1);
+        let text1 = before1 + "---after-licm---\n" + dumpModule(m1) + "changed=" + changed1.toString() + "\nverify:\n" + dumpDiags(verify(m1));
+        let w1 = fs.writeText(dir + "/licm_hand_add", text1, .Overwrite);
+        assert(w1.isOk(), "write licm_hand_add");
+
+        let f2 = licmLoopFunc();
+        f2.blocks[2].instrs.push(Instr.Arith(unknownSpan(), ArithOp.Div, NumKind.Int, 7, 6, 0));
+        let m2 = licmWrap(f2);
+        let before2 = dumpModule(m2);
+        let changed2 = loopInvariantCodeMotion(f2);
+        let text2 = before2 + "---after-licm---\n" + dumpModule(m2) + "changed=" + changed2.toString() + "\nverify:\n" + dumpDiags(verify(m2));
+        let w2 = fs.writeText(dir + "/licm_hand_div", text2, .Overwrite);
+        assert(w2.isOk(), "write licm_hand_div");
+
+        let f3 = licmHeapFunc();
+        let m3 = licmWrap(f3);
+        let before3 = dumpModule(m3);
+        let changed3 = loopInvariantCodeMotion(f3);
+        let text3 = before3 + "---after-licm---\n" + dumpModule(m3) + "changed=" + changed3.toString() + "\nverify:\n" + dumpDiags(verify(m3));
+        let w3 = fs.writeText(dir + "/licm_hand_heap", text3, .Overwrite);
+        assert(w3.isOk(), "write licm_hand_heap");
+        pass;
+    }
+}

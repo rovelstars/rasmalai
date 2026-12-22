@@ -1,0 +1,122 @@
+import {
+    Module,
+    lowerModule,
+    verify,
+    dumpModule,
+    dumpDiags,
+    diagLine,
+    loopInvariantCodeMotion,
+    optimizeStackAllocations,
+    scalarReplaceAggregates,
+    analyzeLoopDependences
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import { Clock } from "@std/time";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn stageText(tag: String, mod: Module): String {
+    return "---" + tag + "---\n" + dumpModule(mod) + "---verify---\n" + dumpDiags(verify(mod));
+}
+
+fn lowerSrc(src: String): Module {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        assert(!res.hasErr, "lowering clean");
+        return res.module;
+        case.Err(d):
+        assert(false, "parse clean: " + diagLine(d));
+        pass;
+    }
+    pass;
+    return new Module();
+}
+
+fn licmCorpusText(src: String): String {
+    let mod = lowerSrc(src);
+    let text = stageText("stage0-lowered", mod);
+    let fi = 0;
+    while fi < mod.functions.length() {
+        loopInvariantCodeMotion(mod.functions[fi]);
+        fi = fi + 1;
+    }
+    text = text + stageText("stage1-licm", mod);
+    return text;
+}
+
+fn sroaCorpusText(src: String): String {
+    let mod = lowerSrc(src);
+    let text = stageText("stage0-lowered", mod);
+    let fi = 0;
+    while fi < mod.functions.length() {
+        optimizeStackAllocations(mod, fi);
+        fi = fi + 1;
+    }
+    text = text + stageText("stage1-escape", mod);
+    fi = 0;
+    while fi < mod.functions.length() {
+        scalarReplaceAggregates(mod, fi);
+        fi = fi + 1;
+    }
+    text = text + stageText("stage2-sroa", mod);
+    return text;
+}
+
+fn matmulSrc(): String {
+    return "fn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return 0;\n}\n";
+}
+
+test fn loopCorpusEvidence() {
+    let dir = Env.get("RNX_8H_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let licmSrc = "fn Main(): Int \{\n    let a = 10;\n    let b = 20;\n    let s = 0;\n    let i = 0;\n    while i < 5 \{\n        let t = a + b;\n        s = s + t;\n        i = i + 1;\n    }\n    return s;\n}\n";
+        let text1 = licmCorpusText(licmSrc);
+        let w1 = fs.writeText(dir + "/corpus_licm_invariant", text1, .Overwrite);
+        assert(w1.isOk(), "write corpus_licm_invariant");
+
+        let sroaSrc = "class Pair \{\n    let x: Int;\n    let y: Int;\n}\nfn Main(): Int \{\n    let p = new Pair();\n    p.x = 3;\n    p.y = 4;\n    return p.x + p.y;\n}\n";
+        let text2 = sroaCorpusText(sroaSrc);
+        let w2 = fs.writeText(dir + "/corpus_sroa_pair", text2, .Overwrite);
+        assert(w2.isOk(), "write corpus_sroa_pair");
+
+        let text3 = licmCorpusText(matmulSrc());
+        let w3 = fs.writeText(dir + "/corpus_licm_matmul", text3, .Overwrite);
+        assert(w3.isOk(), "write corpus_licm_matmul");
+        pass;
+    }
+}
+
+test fn loopPerfEvidence() {
+    let dir = Env.get("RNX_8H_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        let src = matmulSrc();
+        let totalNs = 0;
+        let iters = 10;
+        let it = 0;
+        while it < iters {
+            let mod = lowerSrc(src);
+            let t0 = Clock.mono().nanos;
+            let fi = 0;
+            while fi < mod.functions.length() {
+                loopInvariantCodeMotion(mod.functions[fi]);
+                scalarReplaceAggregates(mod, fi);
+                analyzeLoopDependences(mod.functions[fi]);
+                fi = fi + 1;
+            }
+            let t1 = Clock.mono().nanos;
+            totalNs = totalNs + (t1 - t0);
+            it = it + 1;
+        }
+        let ms = totalNs / 1000000;
+        let rw = fs.writeText(dir + "/pass_perf8h.txt", "passPerf8h iters=10 ms=" + ms.toString() + "\n", .Overwrite);
+        assert(rw.isOk(), "perf write");
+        pass;
+    }
+}

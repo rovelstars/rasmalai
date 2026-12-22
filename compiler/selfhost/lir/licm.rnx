@@ -1,0 +1,1582 @@
+//! Loop-invariant code motion, ported from `compiler/lir/src/licm.rs`
+//! (the pass half; the CFG infrastructure half lives in `cfg.rnx`).
+//! Sets are `Array<Bool>` flag rows grown on demand, worklists are
+//! flattened pair arrays with a head index (no `pop()`), and instruction
+//! dispatch goes through per-instruction helpers that take the
+//! instruction as a parameter.
+import {
+    Instr,
+    Terminator,
+    Block,
+    Function,
+    ArithOp,
+    Lit,
+    lirTypeTag,
+    TAG_OBJ,
+    TAG_STR,
+    TAG_ARRAY,
+    TAG_ENUM,
+    TAG_ANY,
+    TAG_ERROR,
+    TAG_CLOSURE,
+    instrTag,
+    callDataOf
+} from "./instr";
+import {
+    instrDst,
+    instrReads,
+    termReads,
+    callErrLocal
+} from "./reads";
+import {
+    DominatorTree,
+    BlockSet,
+    NaturalLoop,
+    CfgFacts,
+    CfgSlot,
+    computeCfgFacts,
+    ensureCfgFacts,
+    rewriteTermTarget,
+    termTargets
+} from "./cfg";
+
+export class LicmIntRes {
+    let has: Bool;
+    let value: Int;
+    let dst: Int;
+
+    init(has: Bool, value: Int, dst: Int) {
+        this.has = has;
+        this.value = value;
+        this.dst = dst;
+    }
+}
+
+export class LicmCopyRes {
+    let has: Bool;
+    let dst: Int;
+    let src: Int;
+
+    init(has: Bool, dst: Int, src: Int) {
+        this.has = has;
+        this.dst = dst;
+        this.src = src;
+    }
+}
+
+export class LicmArithRes {
+    let has: Bool;
+    let isDivMod: Bool;
+    let dst: Int;
+    let lhs: Int;
+    let rhs: Int;
+
+    init(has: Bool, isDivMod: Bool, dst: Int, lhs: Int, rhs: Int) {
+        this.has = has;
+        this.isDivMod = isDivMod;
+        this.dst = dst;
+        this.lhs = lhs;
+        this.rhs = rhs;
+    }
+}
+
+export class LicmSitePairs {
+    let bs: Array<Int>;
+    let idxs: Array<Int>;
+
+    init(bs: Array<Int>, idxs: Array<Int>) {
+        this.bs = bs;
+        this.idxs = idxs;
+    }
+}
+
+fn licmFlagInsert(flags: Array<Bool>, idx: Int): Bool {
+    if idx < 0 {
+        return false;
+    }
+    while idx >= flags.length() {
+        flags.push(false);
+    }
+    if flags[idx] {
+        return false;
+    }
+    flags[idx] = true;
+    return true;
+}
+
+fn licmFlagHas(flags: Array<Bool>, idx: Int): Bool {
+    if idx < 0 || idx >= flags.length() {
+        return false;
+    }
+    return flags[idx];
+}
+
+fn licmCountBump(counts: Array<Int>, local: Int): Void {
+    if local < 0 {
+        return;
+    }
+    while local >= counts.length() {
+        counts.push(0);
+    }
+    counts[local] = counts[local] + 1;
+}
+
+fn licmCountOf(counts: Array<Int>, local: Int): Int {
+    if local < 0 || local >= counts.length() {
+        return 0;
+    }
+    return counts[local];
+}
+
+fn licmLitIntOf(lit: Lit, dst: Int): LicmIntRes {
+    switch lit {
+        case.Int(n):
+        return new LicmIntRes(true, n, dst);
+        case.UInt(_):
+        return new LicmIntRes(false, 0, -1);
+        case.Float(_, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Bool(_):
+        return new LicmIntRes(false, 0, -1);
+        case.Str(_):
+        return new LicmIntRes(false, 0, -1);
+        case.Null:
+        return new LicmIntRes(false, 0, -1);
+    }
+}
+
+fn licmConstIntOf(ins: Instr): LicmIntRes {
+    switch ins {
+        case.Const(_, dst, lit):
+        return licmLitIntOf(lit, dst);
+        case.Copy(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Cast(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Convert(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Arith(_, _, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Fma(_, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Cmp(_, _, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Not(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Neg(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Concat(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ToStr(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Range(_, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Stride(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ArrayNew(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ArrayPush(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ArrayPop(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ArrayLen(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ArraySet(_, _, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ObjNew(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.StackAlloc(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.EnumNew(_, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.EnumPayload(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.EnumTag(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Extract(_, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.AddrOf(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.PtrLoad(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.PtrStore(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.RangeLo(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.RangeHi(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.RangeStep(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.GetField(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.GetFieldByName(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.SetField(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.SetFieldByName(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Call(_):
+        return new LicmIntRes(false, 0, -1);
+        case.GenRefOf(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.GenRefEmpty(_, _):
+        return new LicmIntRes(false, 0, -1);
+        case.GenRefGet(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.GenRefInvalidate(_, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ThreadJoin(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.PoolInit(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.PoolJoin(_, _):
+        return new LicmIntRes(false, 0, -1);
+        case.PoolShutdown(_, _):
+        return new LicmIntRes(false, 0, -1);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.VecSplat(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.VecExtract(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.VecInsert(_, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.VecArith(_, _, _, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.VecUnary(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.VecDot(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ReleaseField(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Retain(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Release(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.ReleaseAs(_, _, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Defer(_, _):
+        return new LicmIntRes(false, 0, -1);
+        case.RunDefers(_, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Assert(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.Panic(_, _):
+        return new LicmIntRes(false, 0, -1);
+        case.StaticLoad(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.StaticStore(_, _, _):
+        return new LicmIntRes(false, 0, -1);
+        case.InlineAsm(_):
+        return new LicmIntRes(false, 0, -1);
+        case.AsmLabel(_, _):
+        return new LicmIntRes(false, 0, -1);
+    }
+}
+
+fn licmConstDstOf(ins: Instr): Int {
+    switch ins {
+        case.Const(_, dst, _):
+        return dst;
+        case.Copy(_, _, _):
+        return -1;
+        case.Cast(_, _, _):
+        return -1;
+        case.Convert(_, _, _, _):
+        return -1;
+        case.Arith(_, _, _, _, _, _):
+        return -1;
+        case.Fma(_, _, _, _, _):
+        return -1;
+        case.Cmp(_, _, _, _, _, _):
+        return -1;
+        case.Not(_, _, _):
+        return -1;
+        case.Neg(_, _, _, _):
+        return -1;
+        case.Concat(_, _, _, _):
+        return -1;
+        case.ToStr(_, _, _):
+        return -1;
+        case.Range(_, _, _, _, _):
+        return -1;
+        case.Stride(_, _, _, _):
+        return -1;
+        case.ArrayNew(_, _, _, _):
+        return -1;
+        case.ArrayPush(_, _, _, _):
+        return -1;
+        case.ArrayPop(_, _, _):
+        return -1;
+        case.ArrayLen(_, _, _):
+        return -1;
+        case.ArrayGet(_, _, _, _, _, _):
+        return -1;
+        case.ArraySet(_, _, _, _, _, _):
+        return -1;
+        case.ObjNew(_, _, _, _):
+        return -1;
+        case.ObjNewArena(_, _, _, _, _):
+        return -1;
+        case.StackAlloc(_, _, _, _):
+        return -1;
+        case.EnumNew(_, _, _, _, _):
+        return -1;
+        case.EnumPayload(_, _, _, _):
+        return -1;
+        case.EnumTag(_, _, _):
+        return -1;
+        case.Extract(_, _, _, _, _):
+        return -1;
+        case.AddrOf(_, _, _):
+        return -1;
+        case.PtrLoad(_, _, _, _):
+        return -1;
+        case.PtrStore(_, _, _, _):
+        return -1;
+        case.RangeLo(_, _, _):
+        return -1;
+        case.RangeHi(_, _, _):
+        return -1;
+        case.RangeStep(_, _, _):
+        return -1;
+        case.GetField(_, _, _, _):
+        return -1;
+        case.GetFieldByName(_, _, _, _):
+        return -1;
+        case.SetField(_, _, _, _):
+        return -1;
+        case.SetFieldByName(_, _, _, _):
+        return -1;
+        case.ClosureNew(_, _, _, _, _, _):
+        return -1;
+        case.Call(_):
+        return -1;
+        case.GenRefOf(_, _, _):
+        return -1;
+        case.GenRefEmpty(_, _):
+        return -1;
+        case.GenRefGet(_, _, _):
+        return -1;
+        case.GenRefInvalidate(_, _):
+        return -1;
+        case.ThreadSpawn(_, _, _, _, _):
+        return -1;
+        case.ThreadJoin(_, _, _):
+        return -1;
+        case.PoolInit(_, _, _, _):
+        return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return -1;
+        case.PoolJoin(_, _):
+        return -1;
+        case.PoolShutdown(_, _):
+        return -1;
+        case.VecNew(_, _, _, _, _, _, _):
+        return -1;
+        case.VecSplat(_, _, _, _):
+        return -1;
+        case.VecExtract(_, _, _, _):
+        return -1;
+        case.VecInsert(_, _, _, _, _):
+        return -1;
+        case.VecArith(_, _, _, _, _, _):
+        return -1;
+        case.VecUnary(_, _, _, _):
+        return -1;
+        case.VecDot(_, _, _, _):
+        return -1;
+        case.ReleaseField(_, _, _, _):
+        return -1;
+        case.Retain(_, _, _):
+        return -1;
+        case.Release(_, _, _):
+        return -1;
+        case.ReleaseAs(_, _, _, _):
+        return -1;
+        case.Defer(_, _):
+        return -1;
+        case.RunDefers(_, _):
+        return -1;
+        case.Assert(_, _, _):
+        return -1;
+        case.Panic(_, _):
+        return -1;
+        case.StaticLoad(_, _, _):
+        return -1;
+        case.StaticStore(_, _, _):
+        return -1;
+        case.InlineAsm(_):
+        return -1;
+        case.AsmLabel(_, _):
+        return -1;
+    }
+}
+
+fn licmCopyOf(ins: Instr): LicmCopyRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Copy(_, dst, src):
+        return new LicmCopyRes(true, dst, src);
+        case.Cast(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Convert(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Arith(_, _, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Fma(_, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Cmp(_, _, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Not(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Neg(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Concat(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ToStr(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Range(_, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Stride(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ArrayNew(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ArrayPush(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ArrayPop(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ArrayLen(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ArraySet(_, _, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ObjNew(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.StackAlloc(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.EnumNew(_, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.EnumPayload(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.EnumTag(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Extract(_, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.AddrOf(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.PtrLoad(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.PtrStore(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.RangeLo(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.RangeHi(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.RangeStep(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.GetField(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.GetFieldByName(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.SetField(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.SetFieldByName(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Call(_):
+        return new LicmCopyRes(false, -1, -1);
+        case.GenRefOf(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.GenRefEmpty(_, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.GenRefGet(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.GenRefInvalidate(_, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ThreadJoin(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.PoolInit(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.PoolJoin(_, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.PoolShutdown(_, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.VecSplat(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.VecExtract(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.VecInsert(_, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.VecArith(_, _, _, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.VecUnary(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.VecDot(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ReleaseField(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Retain(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Release(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.ReleaseAs(_, _, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Defer(_, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.RunDefers(_, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Assert(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.Panic(_, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.StaticLoad(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.StaticStore(_, _, _):
+        return new LicmCopyRes(false, -1, -1);
+        case.InlineAsm(_):
+        return new LicmCopyRes(false, -1, -1);
+        case.AsmLabel(_, _):
+        return new LicmCopyRes(false, -1, -1);
+    }
+}
+
+fn licmIsDivModOp(op: ArithOp): Bool {
+    switch op {
+        case.Add:
+        return false;
+        case.Sub:
+        return false;
+        case.Mul:
+        return false;
+        case.Div:
+        return true;
+        case.Mod:
+        return true;
+        case.BitAnd:
+        return false;
+        case.BitOr:
+        return false;
+        case.BitXor:
+        return false;
+        case.Shl:
+        return false;
+        case.Shr:
+        return false;
+        case.Zshr:
+        return false;
+    }
+}
+
+fn licmArithOf(ins: Instr): LicmArithRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Copy(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Cast(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Convert(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Arith(_, op, _, dst, lhs, rhs):
+        return new LicmArithRes(true, licmIsDivModOp(op), dst, lhs, rhs);
+        case.Fma(_, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Cmp(_, _, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Not(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Neg(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Concat(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ToStr(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Range(_, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Stride(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ArrayNew(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ArrayPush(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ArrayPop(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ArrayLen(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ArraySet(_, _, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ObjNew(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.StackAlloc(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.EnumNew(_, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.EnumPayload(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.EnumTag(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Extract(_, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.AddrOf(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.PtrLoad(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.PtrStore(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.RangeLo(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.RangeHi(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.RangeStep(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.GetField(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.GetFieldByName(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.SetField(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.SetFieldByName(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Call(_):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.GenRefOf(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.GenRefEmpty(_, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.GenRefGet(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.GenRefInvalidate(_, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ThreadJoin(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.PoolInit(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.PoolJoin(_, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.PoolShutdown(_, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.VecSplat(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.VecExtract(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.VecInsert(_, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.VecArith(_, _, _, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.VecUnary(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.VecDot(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ReleaseField(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Retain(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Release(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.ReleaseAs(_, _, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Defer(_, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.RunDefers(_, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Assert(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.Panic(_, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.StaticLoad(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.StaticStore(_, _, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.InlineAsm(_):
+        return new LicmArithRes(false, false, -1, -1, -1);
+        case.AsmLabel(_, _):
+        return new LicmArithRes(false, false, -1, -1, -1);
+    }
+}
+
+fn licmDeferBodyOf(ins: Instr): LicmSitePairs {
+    switch ins {
+        case.Const(_, _, _):
+        return new LicmSitePairs([], []);
+        case.Copy(_, _, _):
+        return new LicmSitePairs([], []);
+        case.Cast(_, _, _):
+        return new LicmSitePairs([], []);
+        case.Convert(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.Arith(_, _, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.Fma(_, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.Cmp(_, _, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.Not(_, _, _):
+        return new LicmSitePairs([], []);
+        case.Neg(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.Concat(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ToStr(_, _, _):
+        return new LicmSitePairs([], []);
+        case.Range(_, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.Stride(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ArrayNew(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ArrayPush(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ArrayPop(_, _, _):
+        return new LicmSitePairs([], []);
+        case.ArrayLen(_, _, _):
+        return new LicmSitePairs([], []);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ArraySet(_, _, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ObjNew(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ObjNewArena(_, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.StackAlloc(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.EnumNew(_, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.EnumPayload(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.EnumTag(_, _, _):
+        return new LicmSitePairs([], []);
+        case.Extract(_, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.AddrOf(_, _, _):
+        return new LicmSitePairs([], []);
+        case.PtrLoad(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.PtrStore(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.RangeLo(_, _, _):
+        return new LicmSitePairs([], []);
+        case.RangeHi(_, _, _):
+        return new LicmSitePairs([], []);
+        case.RangeStep(_, _, _):
+        return new LicmSitePairs([], []);
+        case.GetField(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.GetFieldByName(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.SetField(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.SetFieldByName(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.Call(_):
+        return new LicmSitePairs([], []);
+        case.GenRefOf(_, _, _):
+        return new LicmSitePairs([], []);
+        case.GenRefEmpty(_, _):
+        return new LicmSitePairs([], []);
+        case.GenRefGet(_, _, _):
+        return new LicmSitePairs([], []);
+        case.GenRefInvalidate(_, _):
+        return new LicmSitePairs([], []);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ThreadJoin(_, _, _):
+        return new LicmSitePairs([], []);
+        case.PoolInit(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.PoolJoin(_, _):
+        return new LicmSitePairs([], []);
+        case.PoolShutdown(_, _):
+        return new LicmSitePairs([], []);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.VecSplat(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.VecExtract(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.VecInsert(_, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.VecArith(_, _, _, _, _, _):
+        return new LicmSitePairs([], []);
+        case.VecUnary(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.VecDot(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.ReleaseField(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.Retain(_, _, _):
+        return new LicmSitePairs([], []);
+        case.Release(_, _, _):
+        return new LicmSitePairs([], []);
+        case.ReleaseAs(_, _, _, _):
+        return new LicmSitePairs([], []);
+        case.Defer(_, body):
+        let bs: Array<Int> = [];
+        return new LicmSitePairs(body, bs);
+        case.RunDefers(_, _):
+        return new LicmSitePairs([], []);
+        case.Assert(_, _, _):
+        return new LicmSitePairs([], []);
+        case.Panic(_, _):
+        return new LicmSitePairs([], []);
+        case.StaticLoad(_, _, _):
+        return new LicmSitePairs([], []);
+        case.StaticStore(_, _, _):
+        return new LicmSitePairs([], []);
+        case.InlineAsm(_):
+        return new LicmSitePairs([], []);
+        case.AsmLabel(_, _):
+        return new LicmSitePairs([], []);
+    }
+}
+
+fn licmHasDefer(ins: Instr): Bool {
+    switch ins {
+        case.Const(_, _, _):
+        return false;
+        case.Copy(_, _, _):
+        return false;
+        case.Cast(_, _, _):
+        return false;
+        case.Convert(_, _, _, _):
+        return false;
+        case.Arith(_, _, _, _, _, _):
+        return false;
+        case.Fma(_, _, _, _, _):
+        return false;
+        case.Cmp(_, _, _, _, _, _):
+        return false;
+        case.Not(_, _, _):
+        return false;
+        case.Neg(_, _, _, _):
+        return false;
+        case.Concat(_, _, _, _):
+        return false;
+        case.ToStr(_, _, _):
+        return false;
+        case.Range(_, _, _, _, _):
+        return false;
+        case.Stride(_, _, _, _):
+        return false;
+        case.ArrayNew(_, _, _, _):
+        return false;
+        case.ArrayPush(_, _, _, _):
+        return false;
+        case.ArrayPop(_, _, _):
+        return false;
+        case.ArrayLen(_, _, _):
+        return false;
+        case.ArrayGet(_, _, _, _, _, _):
+        return false;
+        case.ArraySet(_, _, _, _, _, _):
+        return false;
+        case.ObjNew(_, _, _, _):
+        return false;
+        case.ObjNewArena(_, _, _, _, _):
+        return false;
+        case.StackAlloc(_, _, _, _):
+        return false;
+        case.EnumNew(_, _, _, _, _):
+        return false;
+        case.EnumPayload(_, _, _, _):
+        return false;
+        case.EnumTag(_, _, _):
+        return false;
+        case.Extract(_, _, _, _, _):
+        return false;
+        case.AddrOf(_, _, _):
+        return false;
+        case.PtrLoad(_, _, _, _):
+        return false;
+        case.PtrStore(_, _, _, _):
+        return false;
+        case.RangeLo(_, _, _):
+        return false;
+        case.RangeHi(_, _, _):
+        return false;
+        case.RangeStep(_, _, _):
+        return false;
+        case.GetField(_, _, _, _):
+        return false;
+        case.GetFieldByName(_, _, _, _):
+        return false;
+        case.SetField(_, _, _, _):
+        return false;
+        case.SetFieldByName(_, _, _, _):
+        return false;
+        case.ClosureNew(_, _, _, _, _, _):
+        return false;
+        case.Call(_):
+        return false;
+        case.GenRefOf(_, _, _):
+        return false;
+        case.GenRefEmpty(_, _):
+        return false;
+        case.GenRefGet(_, _, _):
+        return false;
+        case.GenRefInvalidate(_, _):
+        return false;
+        case.ThreadSpawn(_, _, _, _, _):
+        return false;
+        case.ThreadJoin(_, _, _):
+        return false;
+        case.PoolInit(_, _, _, _):
+        return false;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return false;
+        case.PoolJoin(_, _):
+        return false;
+        case.PoolShutdown(_, _):
+        return false;
+        case.VecNew(_, _, _, _, _, _, _):
+        return false;
+        case.VecSplat(_, _, _, _):
+        return false;
+        case.VecExtract(_, _, _, _):
+        return false;
+        case.VecInsert(_, _, _, _, _):
+        return false;
+        case.VecArith(_, _, _, _, _, _):
+        return false;
+        case.VecUnary(_, _, _, _):
+        return false;
+        case.VecDot(_, _, _, _):
+        return false;
+        case.ReleaseField(_, _, _, _):
+        return false;
+        case.Retain(_, _, _):
+        return false;
+        case.Release(_, _, _):
+        return false;
+        case.ReleaseAs(_, _, _, _):
+        return false;
+        case.Defer(_, _):
+        return true;
+        case.RunDefers(_, _):
+        return false;
+        case.Assert(_, _, _):
+        return false;
+        case.Panic(_, _):
+        return false;
+        case.StaticLoad(_, _, _):
+        return false;
+        case.StaticStore(_, _, _):
+        return false;
+        case.InlineAsm(_):
+        return false;
+        case.AsmLabel(_, _):
+        return false;
+    }
+}
+
+fn licmBrErrCatchBind(term: Terminator): Int {
+    switch term {
+        case.Ret(_):
+        return -1;
+        case.Br(_):
+        return -1;
+        case.BrIf(_, _, _, _):
+        return -1;
+        case.BrErr(_, _, _, bind, _, _):
+        return bind;
+        case.Switch(_, _, _, _):
+        return -1;
+        case.Throw(_, _, _):
+        return -1;
+        case.Rethrow(_, _, _, _):
+        return -1;
+        case.Unreachable(_):
+        return -1;
+    }
+}
+
+fn licmTermIsBrTo(term: Terminator, header: Int): Bool {
+    switch term {
+        case.Ret(_):
+        return false;
+        case.Br(t):
+        return t == header;
+        case.BrIf(_, _, _, _):
+        return false;
+        case.BrErr(_, _, _, _, _, _):
+        return false;
+        case.Switch(_, _, _, _):
+        return false;
+        case.Throw(_, _, _):
+        return false;
+        case.Rethrow(_, _, _, _):
+        return false;
+        case.Unreachable(_):
+        return false;
+    }
+}
+
+fn licmLoopDefs(func: Function, blocks: BlockSet): Array<Int> {
+    let defs: Array<Int> = [];
+    let members = blocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        let block = func.blocks[b];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins: Instr = block.instrs[ii];
+            let dst = instrDst(ins);
+            if dst >= 0 {
+                licmCountBump(defs, dst);
+            }
+            if instrTag(ins) == 38 {
+                let call = callDataOf(ins);
+                let di = 0;
+                while di < call.dsts.length() {
+                    licmCountBump(defs, call.dsts[di]);
+                    di = di + 1;
+                }
+                let errLocal = callErrLocal(call);
+                if errLocal >= 0 {
+                    licmCountBump(defs, errLocal);
+                }
+            }
+            if licmHasDefer(ins) {
+                let body = licmDeferBodyOf(ins).bs;
+                let ni = 0;
+                while ni < body.length() {
+                    let ndst = instrDst(body[ni]);
+                    if ndst >= 0 {
+                        licmCountBump(defs, ndst);
+                    }
+                    ni = ni + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        let bind = licmBrErrCatchBind(block.term);
+        if bind >= 0 {
+            licmCountBump(defs, bind);
+        }
+        mi = mi + 1;
+    }
+    return defs;
+}
+
+fn licmDivisorNonzeroMap(func: Function, blocks: BlockSet): Array<Bool> {
+    let count: Array<Int> = [];
+    let nonzero: Array<Bool> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins: Instr = block.instrs[ii];
+            let dst = instrDst(ins);
+            if dst >= 0 {
+                licmCountBump(count, dst);
+                if !blocks.containsB(bi) {
+                    let cres = licmConstIntOf(ins);
+                    if cres.has && cres.value != 0 {
+                        licmFlagInsert(nonzero, dst);
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    let out: Array<Bool> = [];
+    let li = 0;
+    while li < count.length() {
+        out.push(count[li] == 1 && licmFlagHas(nonzero, li));
+        li = li + 1;
+    }
+    return out;
+}
+
+fn provenNonzeroLocals(func: Function): Array<Bool> {
+    return licmDivisorNonzeroMap(func, new BlockSet());
+}
+
+fn licmSiteListsGrow(bs: Array<Array<Int>>, is2: Array<Array<Int>>, local: Int): Void {
+    while local >= bs.length() {
+        let emptyB: Array<Int> = [];
+        let emptyI: Array<Int> = [];
+        bs.push(emptyB);
+        is2.push(emptyI);
+    }
+}
+
+fn licmOperandsDefinedOutside(defs: Array<Int>, defSiteB: Array<Array<Int>>, defSiteI: Array<Array<Int>>, marked: Array<Array<Bool>>, bi: Int, ii: Int, operands: Array<Int>): Bool {
+    let oi = 0;
+    while oi < operands.length() {
+        let o = operands[oi];
+        if licmCountOf(defs, o) > 0 {
+            let okFlag = false;
+            if o >= 0 && o < defSiteB.length() {
+                let sitesB = defSiteB[o];
+                let sitesI = defSiteI[o];
+                let si = 0;
+                while si < sitesB.length() {
+                    let sb = sitesB[si];
+                    let sIdx = sitesI[si];
+                    let markedHere = false;
+                    if sb >= 0 && sb < marked.length() && sIdx >= 0 && sIdx < marked[sb].length() {
+                        markedHere = marked[sb][sIdx];
+                    }
+                    if markedHere && (sb < bi || (sb == bi && sIdx < ii)) {
+                        okFlag = true;
+                    }
+                    si = si + 1;
+                }
+            }
+            if !okFlag {
+                return false;
+            }
+        }
+        oi = oi + 1;
+    }
+    return true;
+}
+
+fn licmCopyCarriesOwnership(func: Function, dstLocal: Int, srcLocal: Int): Bool {
+    let dstHeap = false;
+    let srcHeap = false;
+    if dstLocal >= 0 && dstLocal < func.locals.length() {
+        let tag = lirTypeTag(func.locals[dstLocal]);
+        if tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_ANY || tag == TAG_ERROR || tag == TAG_CLOSURE {
+            dstHeap = true;
+        }
+    }
+    if srcLocal >= 0 && srcLocal < func.locals.length() {
+        let tag2 = lirTypeTag(func.locals[srcLocal]);
+        if tag2 == TAG_OBJ || tag2 == TAG_STR || tag2 == TAG_ARRAY || tag2 == TAG_ENUM || tag2 == TAG_ANY || tag2 == TAG_ERROR || tag2 == TAG_CLOSURE {
+            srcHeap = true;
+        }
+    }
+    return dstHeap || srcHeap;
+}
+
+fn licmIsInvariant(func: Function, defs: Array<Int>, defSiteB: Array<Array<Int>>, defSiteI: Array<Array<Int>>, marked: Array<Array<Bool>>, divisors: Array<Bool>, bi: Int, ii: Int, ins: Instr): Bool {
+    let constDst = licmConstDstOf(ins);
+    if constDst >= 0 {
+        return licmCountOf(defs, constDst) == 1;
+    }
+    let copyRes = licmCopyOf(ins);
+    if copyRes.has {
+        if licmCopyCarriesOwnership(func, copyRes.dst, copyRes.src) {
+            return false;
+        }
+        if licmCountOf(defs, copyRes.dst) > 1 {
+            return false;
+        }
+        let ops: Array<Int> = [copyRes.src];
+        return licmOperandsDefinedOutside(defs, defSiteB, defSiteI, marked, bi, ii, ops);
+    }
+    let arithRes = licmArithOf(ins);
+    if arithRes.has {
+        if licmCountOf(defs, arithRes.dst) != 1 {
+            return false;
+        }
+        if arithRes.isDivMod && !licmFlagHas(divisors, arithRes.rhs) {
+            return false;
+        }
+        let ops2: Array<Int> = [arithRes.lhs, arithRes.rhs];
+        return licmOperandsDefinedOutside(defs, defSiteB, defSiteI, marked, bi, ii, ops2);
+    }
+    return false;
+}
+
+fn licmInvariantCandidates(func: Function, blocks: BlockSet, defs: Array<Int>): LicmSitePairs {
+    let divisors = licmDivisorNonzeroMap(func, blocks);
+    let defSiteB: Array<Array<Int>> = [];
+    let defSiteI: Array<Array<Int>> = [];
+    let userB: Array<Array<Int>> = [];
+    let userI: Array<Array<Int>> = [];
+    let qB: Array<Int> = [];
+    let qI: Array<Int> = [];
+    let members = blocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        let block = func.blocks[b];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins: Instr = block.instrs[ii];
+            qB.push(b);
+            qI.push(ii);
+            let dst = instrDst(ins);
+            if dst >= 0 {
+                licmSiteListsGrow(defSiteB, defSiteI, dst);
+                defSiteB[dst].push(b);
+                defSiteI[dst].push(ii);
+            }
+            let copyRes = licmCopyOf(ins);
+            if copyRes.has {
+                licmSiteListsGrow(userB, userI, copyRes.src);
+                userB[copyRes.src].push(b);
+                userI[copyRes.src].push(ii);
+            }
+            let arithRes = licmArithOf(ins);
+            if arithRes.has {
+                licmSiteListsGrow(userB, userI, arithRes.lhs);
+                userB[arithRes.lhs].push(b);
+                userI[arithRes.lhs].push(ii);
+                if arithRes.rhs != arithRes.lhs {
+                    licmSiteListsGrow(userB, userI, arithRes.rhs);
+                    userB[arithRes.rhs].push(b);
+                    userI[arithRes.rhs].push(ii);
+                }
+            }
+            ii = ii + 1;
+        }
+        mi = mi + 1;
+    }
+    let marked: Array<Array<Bool>> = [];
+    let inQueue: Array<Array<Bool>> = [];
+    let bi3 = 0;
+    while bi3 < func.blocks.length() {
+        let mrow: Array<Bool> = [];
+        let qrow: Array<Bool> = [];
+        let ii2 = 0;
+        while ii2 < func.blocks[bi3].instrs.length() {
+            mrow.push(false);
+            qrow.push(false);
+            ii2 = ii2 + 1;
+        }
+        marked.push(mrow);
+        inQueue.push(qrow);
+        bi3 = bi3 + 1;
+    }
+    let qi0 = 0;
+    while qi0 < qB.length() {
+        inQueue[qB[qi0]][qI[qi0]] = true;
+        qi0 = qi0 + 1;
+    }
+    let head = 0;
+    while head < qB.length() {
+        let bi = qB[head];
+        let ii = qI[head];
+        head = head + 1;
+        inQueue[bi][ii] = false;
+        if marked[bi][ii] {
+            pass;
+        } else {
+            let ins: Instr = func.blocks[bi].instrs[ii];
+            if licmIsInvariant(func, defs, defSiteB, defSiteI, marked, divisors, bi, ii, ins) {
+                marked[bi][ii] = true;
+                let dst = instrDst(ins);
+                if dst >= 0 && dst < userB.length() {
+                    let usB = userB[dst];
+                    let usI = userI[dst];
+                    let ui = 0;
+                    while ui < usB.length() {
+                        let ub = usB[ui];
+                        let uIdx = usI[ui];
+                        if !marked[ub][uIdx] && !inQueue[ub][uIdx] {
+                            inQueue[ub][uIdx] = true;
+                            qB.push(ub);
+                            qI.push(uIdx);
+                        }
+                        ui = ui + 1;
+                    }
+                }
+            }
+        }
+    }
+    let resB: Array<Int> = [];
+    let resI: Array<Int> = [];
+    let bi4 = 0;
+    while bi4 < marked.length() {
+        let ii3 = 0;
+        while ii3 < marked[bi4].length() {
+            if marked[bi4][ii3] {
+                resB.push(bi4);
+                resI.push(ii3);
+            }
+            ii3 = ii3 + 1;
+        }
+        bi4 = bi4 + 1;
+    }
+    return new LicmSitePairs(resB, resI);
+}
+
+fn licmHoistBlock(func: Function, header: Int, blocks: BlockSet): Int {
+    let external: Array<Int> = [];
+    let pi = 0;
+    while pi < func.blocks.length() {
+        if !blocks.containsB(pi) {
+            let targets = termTargets(func.blocks[pi].term);
+            let ti = 0;
+            while ti < targets.length() {
+                if targets[ti] == header {
+                    external.push(pi);
+                }
+                ti = ti + 1;
+            }
+        }
+        pi = pi + 1;
+    }
+    if external.length() == 0 {
+        return -1;
+    }
+    if external.length() == 1 {
+        let p = external[0];
+        if licmTermIsBrTo(func.blocks[p].term, header) {
+            return p;
+        }
+    }
+    if header == 0 {
+        return -1;
+    }
+    let pre = func.blocks.length();
+    func.blocks.push(new Block([], Terminator.Br(header)));
+    let ei = 0;
+    while ei < external.length() {
+        let p2 = external[ei];
+        func.blocks[p2].term = rewriteTermTarget(func.blocks[p2].term, header, pre);
+        ei = ei + 1;
+    }
+    return pre;
+}
+
+fn licmAllUsesDominated(func: Function, blocks: BlockSet, local: Int, scratch: Array<Int>, dom: DominatorTree, defBlock: Int): Bool {
+    let members = blocks.iterList();
+    let mi = 0;
+    while mi < members.length() {
+        let b = members[mi];
+        let block = func.blocks[b];
+        let found = false;
+        let ii = 0;
+        while ii < block.instrs.length() && !found {
+            scratch = [];
+            instrReads(block.instrs[ii], scratch);
+            let si = 0;
+            while si < scratch.length() {
+                if scratch[si] == local {
+                    found = true;
+                }
+                si = si + 1;
+            }
+            ii = ii + 1;
+        }
+        if !found {
+            scratch = [];
+            termReads(block.term, scratch);
+            let si2 = 0;
+            while si2 < scratch.length() {
+                if scratch[si2] == local {
+                    found = true;
+                }
+                si2 = si2 + 1;
+            }
+        }
+        if found && !dom.dominates(defBlock, b) {
+            return false;
+        }
+        mi = mi + 1;
+    }
+    return true;
+}
+
+fn licmDefinedOutside(func: Function, blocks: BlockSet): Array<Bool> {
+    let out: Array<Bool> = [];
+    let pi = 0;
+    while pi < func.params.length() {
+        licmFlagInsert(out, pi);
+        pi = pi + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        if !blocks.containsB(bi) {
+            let block = func.blocks[bi];
+            let ii = 0;
+            while ii < block.instrs.length() {
+                let ins: Instr = block.instrs[ii];
+                let dst = instrDst(ins);
+                if dst >= 0 {
+                    licmFlagInsert(out, dst);
+                }
+                if instrTag(ins) == 38 {
+                    let call = callDataOf(ins);
+                    let di = 0;
+                    while di < call.dsts.length() {
+                        licmFlagInsert(out, call.dsts[di]);
+                        di = di + 1;
+                    }
+                    let errLocal = callErrLocal(call);
+                    if errLocal >= 0 {
+                        licmFlagInsert(out, errLocal);
+                    }
+                }
+                if licmHasDefer(ins) {
+                    let body = licmDeferBodyOf(ins).bs;
+                    let ni = 0;
+                    while ni < body.length() {
+                        let ndst = instrDst(body[ni]);
+                        if ndst >= 0 {
+                            licmFlagInsert(out, ndst);
+                        }
+                        ni = ni + 1;
+                    }
+                }
+                ii = ii + 1;
+            }
+            let bind = licmBrErrCatchBind(block.term);
+            if bind >= 0 {
+                licmFlagInsert(out, bind);
+            }
+        }
+        bi = bi + 1;
+    }
+    return out;
+}
+
+fn licmHoistLoop(func: Function, dom: DominatorTree, lp: NaturalLoop): Bool {
+    let pre = licmHoistBlock(func, lp.header, lp.blocks);
+    if pre < 0 {
+        return false;
+    }
+    let defs = licmLoopDefs(func, lp.blocks);
+    let outside = licmDefinedOutside(func, lp.blocks);
+    let cand = licmInvariantCandidates(func, lp.blocks, defs);
+    if cand.bs.length() == 0 {
+        return false;
+    }
+    let hoistedB: Array<Int> = [];
+    let hoistedI: Array<Int> = [];
+    let scratch: Array<Int> = [];
+    let ci = 0;
+    while ci < cand.bs.length() {
+        let bi = cand.bs[ci];
+        let ii = cand.idxs[ci];
+        let dst = instrDst(func.blocks[bi].instrs[ii]);
+        if dst >= 0 && !licmFlagHas(outside, dst) {
+            if licmAllUsesDominated(func, lp.blocks, dst, scratch, dom, bi) {
+                hoistedB.push(bi);
+                hoistedI.push(ii);
+            }
+        }
+        ci = ci + 1;
+    }
+    if hoistedB.length() == 0 {
+        return false;
+    }
+    let stash: Array<Instr> = [];
+    let seenBlocks: Array<Int> = [];
+    let bi2 = 0;
+    while bi2 < hoistedB.length() {
+        let b = hoistedB[bi2];
+        let already = false;
+        let sei = 0;
+        while sei < seenBlocks.length() {
+            if seenBlocks[sei] == b {
+                already = true;
+            }
+            sei = sei + 1;
+        }
+        if !already {
+            seenBlocks.push(b);
+            let block = func.blocks[b];
+            let kept: Array<Instr> = [];
+            let ii2 = 0;
+            while ii2 < block.instrs.length() {
+                let skip = false;
+                let hi = 0;
+                while hi < hoistedB.length() {
+                    if hoistedB[hi] == b && hoistedI[hi] == ii2 {
+                        skip = true;
+                    }
+                    hi = hi + 1;
+                }
+                if skip {
+                    stash.push(block.instrs[ii2]);
+                } else {
+                    kept.push(block.instrs[ii2]);
+                }
+                ii2 = ii2 + 1;
+            }
+            block.instrs = kept;
+        }
+        bi2 = bi2 + 1;
+    }
+    let preBlock = func.blocks[pre];
+    let si = 0;
+    while si < stash.length() {
+        preBlock.instrs.push(stash[si]);
+        si = si + 1;
+    }
+    return true;
+}
+
+fn loopInvariantCodeMotion(func: Function): Bool {
+    let facts = computeCfgFacts(func);
+    return loopInvariantCodeMotionWithFacts2(func, facts);
+}
+
+fn loopInvariantCodeMotionWithFacts2(func: Function, facts: CfgFacts): Bool {
+    if facts.loops.length() == 0 {
+        return false;
+    }
+    let changed = false;
+    let li = 0;
+    while li < facts.loops.length() {
+        if licmHoistLoop(func, facts.dom, facts.loops[li]) {
+            changed = true;
+        }
+        li = li + 1;
+    }
+    return changed;
+}
+
+fn loopInvariantCodeMotionWithFacts(func: Function, slot: CfgSlot): Bool {
+    let facts = ensureCfgFacts(slot, func);
+    return loopInvariantCodeMotionWithFacts2(func, facts);
+}

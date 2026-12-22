@@ -1238,3 +1238,162 @@ requires C-ABI signatures; an `Int?` local passed into the
 `PoolSubmit` constructor reads back garbage in the test
 harness, while the literal passed directly at construction is
 correct (the 8f ThreadSpawn finding, reconfirmed).
+
+## Survey of the loop passes (phase 8h, recorded before coding)
+
+Dependency edges in the Rust crate at HEAD `3d9afad`, from the call
+sites in `opt.rs` and the pass files' imports:
+
+- `loopdep.rs` is not standalone. It consumes the BCE analysis core
+  (`AffineForm`, `AliasClasses`, `CleanCache`, `CountedLoop`,
+  `DefMap`, `analyze_counted_with_defmap`, `external_pred_single`,
+  `idx_affine_with_defmap`, `iv_range`, `loop_latches_count`,
+  `nest_has_exits_slice`, all from `bce.rs`) plus `licm`'s
+  `BlockSet`/`DominatorTree`/`find_natural_loops`, and
+  `escape::fresh_array_roots` (landed in 8g). `accum.rs` is the
+  downstream consumer of `loopdep::analyze_function_with_facts`.
+- `licm.rs` needs more than the 8g dominator subset: `find_natural_loops`
+  (needs `BlockSet`), `CfgFacts` (dom + loops + edges, reused by
+  `opt.rs` across `accum`/`licm`/`bce`/`arc_opt`), and
+  `opt::rewrite_target`. The pass itself depends only on
+  `instr_dst`/`instr_reads`/`term_reads` (landed in `reads.rnx`).
+- `sroa.rs` is standalone given `reads.rnx` plus
+  `escape::is_trivial_dtor`. Its `sroa_blocked_classes` is the same
+  predicate as 8g's `blockedClasses`, so the port reuses that.
+- `bce.rs` splits cleanly into an analysis core (lines 1 across
+  1637: `DefMap`, `AliasClasses`, `CleanCache`, header/increment
+  recognition, `CountedLoop`, `AffineForm`) and the transforms
+  (`elide_loop`, `elide_affine_loops`, loop versioning,
+  `nonnull_locals`, exact-count loops, `index_stride_facts`, the
+  remaining roughly 2300 lines plus their tests). `loopdep` needs
+  only the core; `accum` additionally needs the exact-count and
+  index-stride analysis APIs, which stay with the transforms slice.
+
+## Phase 8h boundary
+
+In, landed byte-verified (the preference order inverted by the
+survey: the CFG infrastructure and BCE analysis core land first,
+because `loopdep` cannot land without them):
+
+1. `cfg.rnx` extension: `BlockSet`, `NaturalLoop`, `termTargets`,
+   `findNaturalLoops`, `rewriteTermTarget` (from `opt.rs`),
+   `CfgFacts`/`CfgSlot`/`computeCfgFacts`/`ensureCfgFacts`.
+2. `licm.rs` whole pass in `licm.rnx` (`loopInvariantCodeMotion`,
+   `loopInvariantCodeMotionWithFacts`, `provenNonzeroLocals`):
+   candidate marking over `Array<Bool>` rows, worklist as flattened
+   pair arrays (no `pop()`), per-instruction extractor helpers.
+3. The BCE analysis core in `loopcore.rnx`: `DefMap`, `AliasClasses`,
+   `CleanCache` (with the slow-path query), `headerCheck`/
+   `headerCheckRotated`, `resolveInit`, `incrementAt`/`incrementOk`,
+   `resolveLen`, `externalPreds`/`externalPredSingle`, `constOf`/
+   `constBoundOf`, `initShape`, `CountedLoop` recognition,
+   `ivRange`, `AffineForm` (add/sub/scale) and `idxAffine`.
+4. `loopdep.rs` whole in `loopdep.rnx` (`analyzeLoopDependences`,
+   `analyzeLoopDependencesWithFacts`, `permutationValid`,
+   `interchangeValid`, plus the deterministic `nestFactsText` /
+   `analyzeLoopDependencesText` dump surface that defines the
+   byte-equivalence oracle for the analysis-only output).
+5. `sroa.rs` whole in `sroa.rnx` (`scalarReplaceAggregates`,
+   `scalarReplaceAggregatesP`, `sroaBlockedClasses`).
+
+Out, deferred whole to later 8x slices, named: the BCE transforms
+(`elide_loop`, `elide_affine_loops`, `version_counted_loops` and the
+versioning machinery, `nonnull_locals`, `exact_count_loops`,
+`index_stride_facts`, and with them `idx_interval_d`), `opt.rs`
+driver/core transforms, `accum`, `tco`, `temp_sweep`, `perflint`
+logic, `parallel`. The BCE transform deferral is deliberate, not a
+size fallback: the core is the shared substrate `loopdep` (and
+later `accum`) consumes, while the transforms mutate IR through
+versioning clones and exit-block rewriting, which is a slice of its
+own. `idx_interval_d` goes with `elide_affine_loops`, its only
+consumer.
+
+Representation notes: bitsets are `Array<Bool>` flag rows grown on
+demand; `BlockSet` additionally carries a count for `len()` parity
+with the Rust sort keys. Sets of locals in `sroa` facts are flag
+rows indexed once per pass. Alias parents are `Int` with -1 for
+none. `i128` ranges and affine coefficients ride in rnx `Int`
+(i64); the Rust checked `i128` arithmetic becomes plain `Int`
+arithmetic (values here are loop indices and bounds). `DefMap`
+stores block/instruction indices in parallel rows; the Rust
+`usize::MAX` terminator index for `BrErr` catch binds is the
+`DEF_TERM` sentinel. `AliasClasses.aliasMembers` returns an empty
+array for out-of-range locals instead of `Option` (no landed
+consumer needs the distinction). `CfgFacts` is held in a `CfgSlot`
+holder with a `has` flag instead of `Option<CfgFacts>`.
+
+## Phase 8h results (licm, BCE analysis core, loopdep, sroa)
+
+Landed: `cfg.rnx` (465 lines, up from 154), `licm.rnx` (1582),
+`loopcore.rnx` (2717), `loopdep.rnx` (1218), `sroa.rnx` (2162),
+`reads.rnx` gains (`instrDsts` from `opt.rs`, and the `callReads`
+args fix below), `lib.rnx` exports for all of the above. Tests:
+`tests/pass_licm.rnx` (164), `tests/pass_sroa.rnx` (210),
+`tests/pass_loopdep.rnx` (260), `tests/pass_loop_corpus.rnx` (122).
+The Rust `#[cfg(test)]` suites are ported 1:1 as always-on tests:
+licm (4: back-edge loop, hoisted add, guarded div kept, heap copy
+kept), sroa (5: decompose, call-arg disqualifies, ref fields
+disqualify, u64/i8 decompose, scalar-subset split), loopdep (9:
+matmul kernel, non-affine, call-in-body, carried C subscript,
+float reduction, 4-deep nest, pair cap, gcd parity, Banerjee
+range, plus analysis purity), and the two `header_check` tests
+from `bce.rs` (detects, rejects-missing). `loopdepCallInBody`
+substitutes a `sink(s)` call for the Rust fixture's `println!`
+macro call, which the single-file harness cannot spell; the ban
+trigger (a `Call` in the loop union) is identical.
+
+Equivalence: gated dumps under `target/8h-out/` (`rnx-dumps/` vs
+`rust-dumps/` from a purpose-built oracle in `target/8h-out/oracle`,
+path dependencies on `compiler/lir` and `compiler/frontend`). All
+18 dump files are byte-identical: the hand-built licm fixtures
+(add/div/heap, before + after + verify), the hand-built sroa
+variants (base/call/ref/u64/split, same stages), the loopdep
+analysis texts for the seven lowered fixtures, and the lowered
+corpus stages (`corpus_licm_invariant`, `corpus_licm_matmul` through
+licm; `corpus_sroa_pair` through escape promotion then sroa, with
+verify output compared at every stage). `rnx test --project lir`
+passes (66 tests: 40 prior + 26 new). The 8g gated harness was
+re-run against the 8g oracle dumps after the `reads.rnx` changes
+below and is still byte-identical on every non-perf file.
+
+Perf (passes only, largest fixture = lowered 3-deep matmul `Main`,
+10 iterations, lowering/clone outside the timer, dump outside):
+Rust oracle 340-526 us total, rnx (JIT, gated `loopPerfEvidence`)
+12-17 ms total, roughly 25-40x slower, in line with the 8g
+25-40x baseline. The timed work per iteration is licm + sroa +
+loopdep on the one function, on both sides.
+
+Deviations specific to 8h: `sroaBlockedClasses` reuses 8g's
+`blockedClasses` (identical predicate; the Rust duplicate is not
+ported twice). `sroaDeferBodyOf` returns the `deferBodyOf` copy
+instead of a reference into the instruction (callers only read).
+`LicmSitePairs` field is named `idxs` (the Rust `is` field name is
+a keyword here). `callReads` in `reads.rnx` now pushes call args
+after the receiver, matching `opt.rs` (`out.extend(args)`); the 8a
+port omitted the args, which made the tuple-escape check and any
+arg-sensitive consumer see a smaller read set than Rust's. The 8g
+dumps are unchanged by the fix (verified above), but `verify` on
+modules with tuple values flowing into call arguments now matches
+the oracle where it previously could not. `analyzeNest` follows
+Rust's early-null order exactly, including the Rust quirk that
+`licm` creates the preheader block before discovering there are no
+candidates.
+
+New stage-0 findings: statement switches must be exhaustive in this
+checker, including inside single-purpose extractor helpers (a
+one-case `switch` over `Instr` is rejected as non-exhaustive); the
+landed files' exhaustive style is required, which makes extractor
+helpers verbose (generated case lists copied from the `instrTag`
+table). A 68-case switch returning `Array<Instr>` tripped an
+`array element type mismatch` error with a misattributed location
+in an unrelated package file; routing that helper through
+`instrTag`/`deferBodyOf` avoided it. A stray `pass;` after a
+`return;` is flagged unreachable, also with a misattributed
+location (it pointed into `escape.rnx`). `ArraySet` has no dst
+payload: the fields are `(span, arr, index, value, elem_size,
+unchecked)`, so patterns written dst-first bind `arr` to the index
+and silently misbehave (this broke `ldAccessOf` until fixed; the
+checker does not catch the type-mismatched bindings because the
+slots are all `Int`). Bare `return [];` is rejected where the
+element type matters; typed empty-array helpers are the workaround.
+`is`, `from`, and `guard` remain unusable as identifiers.

@@ -1,0 +1,210 @@
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    Lit,
+    CallData,
+    CallTarget,
+    ClassDesc,
+    FieldDesc,
+    MethodRef,
+    unknownSpan,
+    scalarReplaceAggregates,
+    instrTag,
+    dumpModule,
+    verify,
+    dumpDiags
+} from "../lib";
+import { Map } from "@std/collections";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn sroaTestModule(): Module {
+    let m = new Module();
+    let fields: Array<FieldDesc> = [
+        new FieldDesc("x", LirType.I64, false, "C"),
+        new FieldDesc("y", LirType.I64, false, "C")];
+        let fidx = new Map<String, Int>();
+        fidx.set("x", 0);
+        fidx.set("y", 1);
+        m.classes.push(new ClassDesc("C", false, [], fields, fidx, new Map<String, MethodRef>(), null, null, [], null));
+        let instrs: Array<Instr> = [
+            Instr.StackAlloc(unknownSpan(), 0, 0, 32),
+            Instr.Const(unknownSpan(), 1, Lit.Int(10)),
+            Instr.SetFieldByName(unknownSpan(), 0, "x", 1),
+            Instr.GetFieldByName(unknownSpan(), 2, 0, "x")];
+            let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([2]))];
+            let locals: Array<LirType> = [LirType.Obj("C"), LirType.I64, LirType.I64];
+            let f = new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+            m.functions.push(f);
+            let fnidx = new Map<String, Int>();
+            fnidx.set("Main", 0);
+            m.fnIndex = fnidx;
+            return m;
+}
+
+fn sroaHasTag(m: Module, tag: Int): Bool {
+    let bi = 0;
+    while bi < m.functions[0].blocks.length() {
+        let ii = 0;
+        while ii < m.functions[0].blocks[bi].instrs.length() {
+            if instrTag(m.functions[0].blocks[bi].instrs[ii]) == tag {
+                return true;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return false;
+}
+
+fn sroaHasNamedField(m: Module, tag: Int, fieldName: String): Bool {
+    let text = dumpModule(m);
+    let kindWord = "GetFieldByName";
+    if tag == 36 {
+        kindWord = "SetFieldByName";
+    }
+    let needle = "field=" + fieldName;
+    let startAt = 0;
+    let found = false;
+    while !found {
+        let idx = text.indexOf(kindWord, startAt);
+        if idx < 0 {
+            return false;
+        }
+        let lineEnd = text.indexOf("\n", idx);
+        if lineEnd < 0 {
+            lineEnd = text.length();
+        }
+        let seg = text.slice(idx, lineEnd);
+        if seg.indexOf(needle) >= 0 {
+            found = true;
+        }
+        startAt = idx + 1;
+    }
+    return true;
+}
+
+test fn sroaDecomposesFieldAccesses() {
+    let m = sroaTestModule();
+    assert(scalarReplaceAggregates(m, 0), "sroa changed");
+    let f = m.functions[0];
+    assert(!sroaHasTag(m, 22), "no StackAlloc");
+    assert(!sroaHasTag(m, 20), "no ObjNew");
+    assert(!sroaHasTag(m, 33), "no GetField");
+    assert(!sroaHasTag(m, 34), "no GetFieldByName");
+    assert(!sroaHasTag(m, 35), "no SetField");
+    assert(!sroaHasTag(m, 36), "no SetFieldByName");
+    assert(sroaHasTag(m, 2), "has Copy");
+    pass;
+}
+
+test fn sroaDisqualifiesOnCallArg() {
+    let m = sroaTestModule();
+    let call = new CallData(unknownSpan(), [], null, CallTarget.Builtin("__rnx_io_pretty"), [0]);
+    m.functions[0].blocks[0].instrs.push(Instr.Call(call));
+    assert(!scalarReplaceAggregates(m, 0), "sroa unchanged");
+    assert(sroaHasTag(m, 22), "StackAlloc remains");
+    pass;
+}
+
+test fn sroaDisqualifiesRefFields() {
+    let m = sroaTestModule();
+    m.classes[0].fields[0].ty = LirType.Obj("D");
+    m.classes[0].fields[1].ty = LirType.Obj("D");
+    assert(!scalarReplaceAggregates(m, 0), "sroa unchanged");
+    pass;
+}
+
+test fn sroaDecomposesU64AndI8Fields() {
+    let m = sroaTestModule();
+    m.classes[0].fields[0].ty = LirType.U64;
+    m.classes[0].fields[1].ty = LirType.I8;
+    m.functions[0].locals[1] = LirType.U64;
+    assert(scalarReplaceAggregates(m, 0), "sroa changed");
+    assert(!sroaHasTag(m, 22), "no StackAlloc");
+    assert(!sroaHasTag(m, 34), "no GetFieldByName");
+    assert(!sroaHasTag(m, 36), "no SetFieldByName");
+    pass;
+}
+
+test fn sroaSplitsScalarSubsetWithRefField() {
+    let m = sroaTestModule();
+    m.classes[0].fields[1].ty = LirType.U64;
+    m.classes[0].fields.push(new FieldDesc("r", LirType.Obj("D"), false, "C"));
+    m.classes[0].fieldIndex.set("r", 2);
+    m.functions[0].blocks[0].instrs.push(Instr.SetFieldByName(unknownSpan(), 0, "y", 1));
+    m.functions[0].blocks[0].instrs.push(Instr.SetFieldByName(unknownSpan(), 0, "r", 1));
+    m.functions[0].blocks[0].instrs.push(Instr.GetFieldByName(unknownSpan(), 2, 0, "r"));
+    assert(scalarReplaceAggregates(m, 0), "sroa changed");
+    assert(sroaHasTag(m, 22), "StackAlloc remains");
+    assert(sroaHasNamedField(m, 36, "r"), "SetFieldByName r remains");
+    assert(sroaHasNamedField(m, 34, "r"), "GetFieldByName r remains");
+    assert(!sroaHasNamedField(m, 36, "x"), "SetFieldByName x gone");
+    assert(!sroaHasNamedField(m, 36, "y"), "SetFieldByName y gone");
+    assert(!sroaHasNamedField(m, 34, "x"), "GetFieldByName x gone");
+    assert(sroaHasTag(m, 2), "has Copy");
+    pass;
+}
+
+fn sroaCallVariant(): Module {
+    let m = sroaTestModule();
+    let call = new CallData(unknownSpan(), [], null, CallTarget.Builtin("__rnx_io_pretty"), [0]);
+    m.functions[0].blocks[0].instrs.push(Instr.Call(call));
+    return m;
+}
+
+fn sroaRefVariant(): Module {
+    let m = sroaTestModule();
+    m.classes[0].fields[0].ty = LirType.Obj("D");
+    m.classes[0].fields[1].ty = LirType.Obj("D");
+    return m;
+}
+
+fn sroaU64Variant(): Module {
+    let m = sroaTestModule();
+    m.classes[0].fields[0].ty = LirType.U64;
+    m.classes[0].fields[1].ty = LirType.I8;
+    m.functions[0].locals[1] = LirType.U64;
+    return m;
+}
+
+fn sroaSplitVariant(): Module {
+    let m = sroaTestModule();
+    m.classes[0].fields[1].ty = LirType.U64;
+    m.classes[0].fields.push(new FieldDesc("r", LirType.Obj("D"), false, "C"));
+    m.classes[0].fieldIndex.set("r", 2);
+    m.functions[0].blocks[0].instrs.push(Instr.SetFieldByName(unknownSpan(), 0, "y", 1));
+    m.functions[0].blocks[0].instrs.push(Instr.SetFieldByName(unknownSpan(), 0, "r", 1));
+    m.functions[0].blocks[0].instrs.push(Instr.GetFieldByName(unknownSpan(), 2, 0, "r"));
+    return m;
+}
+
+fn sroaEvidenceText(m: Module): String {
+    let before = dumpModule(m);
+    let changed = scalarReplaceAggregates(m, 0);
+    return before + "---after-sroa---\n" + dumpModule(m) + "changed=" + changed.toString() + "\nverify:\n" + dumpDiags(verify(m));
+}
+
+test fn sroaHandEvidence() {
+    let dir = Env.get("RNX_8H_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let w1 = fs.writeText(dir + "/sroa_hand_base", sroaEvidenceText(sroaTestModule()), .Overwrite);
+        assert(w1.isOk(), "write sroa_hand_base");
+        let w2 = fs.writeText(dir + "/sroa_hand_call", sroaEvidenceText(sroaCallVariant()), .Overwrite);
+        assert(w2.isOk(), "write sroa_hand_call");
+        let w3 = fs.writeText(dir + "/sroa_hand_ref", sroaEvidenceText(sroaRefVariant()), .Overwrite);
+        assert(w3.isOk(), "write sroa_hand_ref");
+        let w4 = fs.writeText(dir + "/sroa_hand_u64", sroaEvidenceText(sroaU64Variant()), .Overwrite);
+        assert(w4.isOk(), "write sroa_hand_u64");
+        let w5 = fs.writeText(dir + "/sroa_hand_split", sroaEvidenceText(sroaSplitVariant()), .Overwrite);
+        assert(w5.isOk(), "write sroa_hand_split");
+        pass;
+    }
+}

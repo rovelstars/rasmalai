@@ -1,13 +1,16 @@
-//! CFG facts subset ported from `compiler/lir/src/licm.rs` (phase 8g):
-//! `DominatorTree` and `compute_dominators`. The LICM pass itself stays
-//! deferred; `arc_opt.rs` is the consumer that needs dominators. The
-//! Rust bitsets become `Array<Bool>` rows with identical membership
-//! semantics.
+//! CFG facts ported from `compiler/lir/src/licm.rs`: `DominatorTree`,
+//! `compute_dominators` (phase 8g), plus `BlockSet`, `NaturalLoop`,
+//! `find_natural_loops`, `CfgFacts` and the `rewrite_target` terminator
+//! rewrite (phase 8h, for the LICM pass and the loop-analysis consumers
+//! in `loopcore.rnx`/`loopdep.rnx`). The Rust bitsets become
+//! `Array<Bool>` flag rows with identical membership and iteration
+//! (ascending index) semantics.
 import {
     Terminator,
     Block,
     Function,
-    CatchBinding
+    CatchBinding,
+    SwitchCase
 } from "./instr";
 
 export class DominatorTree {
@@ -151,4 +154,312 @@ fn computeDominators(func: Function): DominatorTree {
         }
     }
     return new DominatorTree(dom);
+}
+
+fn termTargets(t: Terminator): Array<Int> {
+    return cfgTermTargets(t);
+}
+
+export class BlockSet {
+    let flags: Array<Bool>;
+    let count: Int;
+
+    init() {
+        this.flags = [];
+        this.count = 0;
+    }
+
+    fn containsB(b: Int): Bool {
+        if b < 0 || b >= this.flags.length() {
+            return false;
+        }
+        return this.flags[b];
+    }
+
+    fn insertB(b: Int): Bool {
+        if b < 0 {
+            return false;
+        }
+        while b >= this.flags.length() {
+            this.flags.push(false);
+        }
+        if this.flags[b] {
+            return false;
+        }
+        this.flags[b] = true;
+        this.count = this.count + 1;
+        return true;
+    }
+
+    fn lenB(): Int {
+        return this.count;
+    }
+
+    fn isEmptyB(): Bool {
+        return this.count == 0;
+    }
+
+    fn iterList(): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.flags.length() {
+            if this.flags[i] {
+                out.push(i);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn cloneSet(): BlockSet {
+        let out = new BlockSet();
+        let i = 0;
+        while i < this.flags.length() {
+            out.flags.push(this.flags[i]);
+            i = i + 1;
+        }
+        out.count = this.count;
+        return out;
+    }
+
+    fn unionWith(other: BlockSet): Void {
+        let i = 0;
+        while i < other.flags.length() {
+            if other.flags[i] {
+                this.insertB(i);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn isSubsetOf(other: BlockSet): Bool {
+        let i = 0;
+        while i < this.flags.length() {
+            if this.flags[i] && !other.containsB(i) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    fn isSupersetOf(other: BlockSet): Bool {
+        return other.isSubsetOf(this);
+    }
+
+    fn isDisjoint(other: BlockSet): Bool {
+        let i = 0;
+        while i < this.flags.length() {
+            if this.flags[i] && other.containsB(i) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+}
+
+export class NaturalLoop {
+    let header: Int;
+    let blocks: BlockSet;
+
+    init(header: Int, blocks: BlockSet) {
+        this.header = header;
+        this.blocks = blocks;
+    }
+}
+
+fn findNaturalLoops(func: Function, dom: DominatorTree): Array<NaturalLoop> {
+    let n = func.blocks.length();
+    let preds: Array<Array<Int>> = [];
+    let pi = 0;
+    while pi < n {
+        let prow: Array<Int> = [];
+        preds.push(prow);
+        pi = pi + 1;
+    }
+    let byHeader: Array<Array<Int>> = [];
+    let bi2 = 0;
+    while bi2 < n {
+        let brow: Array<Int> = [];
+        byHeader.push(brow);
+        bi2 = bi2 + 1;
+    }
+    let i = 0;
+    while i < n {
+        let targets = cfgTermTargets(func.blocks[i].term);
+        let ti = 0;
+        while ti < targets.length() {
+            let t = targets[ti];
+            if t >= 0 && t < n {
+                preds[t].push(i);
+                if dom.dominates(t, i) {
+                    byHeader[t].push(i);
+                }
+            }
+            ti = ti + 1;
+        }
+        i = i + 1;
+    }
+    let loops: Array<NaturalLoop> = [];
+    let header = 0;
+    while header < n {
+        let latches = byHeader[header];
+        if latches.length() > 0 {
+            let blocks = new BlockSet();
+            blocks.insertB(header);
+            let stack: Array<Int> = [];
+            let li = 0;
+            while li < latches.length() {
+                let latch = latches[li];
+                if blocks.insertB(latch) {
+                    stack.push(latch);
+                }
+                li = li + 1;
+            }
+            while stack.length() > 0 {
+                let top = stack.length() - 1;
+                let b = stack[top];
+                let nt: Array<Int> = [];
+                let si = 0;
+                while si < top {
+                    nt.push(stack[si]);
+                    si = si + 1;
+                }
+                stack = nt;
+                let pj = 0;
+                while pj < preds[b].length() {
+                    let p = preds[b][pj];
+                    if blocks.insertB(p) {
+                        stack.push(p);
+                    }
+                    pj = pj + 1;
+                }
+            }
+            loops.push(new NaturalLoop(header, blocks));
+        }
+        header = header + 1;
+    }
+    let si2 = 1;
+    while si2 < loops.length() {
+        let cur = loops[si2];
+        let curLen = cur.blocks.lenB();
+        let sj = si2 - 1;
+        let shifted: Array<NaturalLoop> = [];
+        let wi = 0;
+        while wi < loops.length() {
+            shifted.push(loops[wi]);
+            wi = wi + 1;
+        }
+        while sj >= 0 && shifted[sj].blocks.lenB() > curLen {
+            shifted[sj + 1] = shifted[sj];
+            sj = sj - 1;
+        }
+        shifted[sj + 1] = cur;
+        loops = shifted;
+        si2 = si2 + 1;
+    }
+    return loops;
+}
+
+fn rewriteOneTarget(t: Int, fromB: Int, toB: Int): Int {
+    if t == fromB {
+        return toB;
+    }
+    return t;
+}
+
+fn rewriteTermTarget(term: Terminator, fromB: Int, toB: Int): Terminator {
+    switch term {
+        case.Ret(v): return Terminator.Ret(v);
+        case.Unreachable(s): return Terminator.Unreachable(s);
+        case.Br(t): return Terminator.Br(rewriteOneTarget(t, fromB, toB));
+        case.BrIf(s, c, thenBb, elseBb):
+        return Terminator.BrIf(s, c, rewriteOneTarget(thenBb, fromB, toB), rewriteOneTarget(elseBb, fromB, toB));
+        case.BrErr(s, e, catchBb, bind, nextBb, depth):
+        return Terminator.BrErr(s, e, rewriteOneTarget(catchBb, fromB, toB), bind, rewriteOneTarget(nextBb, fromB, toB), depth);
+        case.Switch(s, scrut, cases, defaultBb):
+        let nc: Array<SwitchCase> = [];
+        let ci = 0;
+        while ci < cases.length() {
+            let one = cases[ci];
+            nc.push(new SwitchCase(one.pat, rewriteOneTarget(one.bb, fromB, toB)));
+            ci = ci + 1;
+        }
+        return Terminator.Switch(s, scrut, nc, rewriteOneTarget(defaultBb, fromB, toB));
+        case.Throw(s, src, catchB):
+        if catchB != null {
+            let cb = catchB as CatchBinding;
+            return Terminator.Throw(s, src, new CatchBinding(rewriteOneTarget(cb.bb, fromB, toB), cb.local, cb.depth));
+        }
+        return Terminator.Throw(s, src, null);
+        case.Rethrow(s, e, catchBb2, depth2):
+        return Terminator.Rethrow(s, e, rewriteOneTarget(catchBb2, fromB, toB), depth2);
+    }
+    pass;
+}
+
+export class CfgFacts {
+    let dom: DominatorTree;
+    let loops: Array<NaturalLoop>;
+    let edges: Array<Array<Int>>;
+
+    init(dom: DominatorTree, loops: Array<NaturalLoop>, edges: Array<Array<Int>>) {
+        this.dom = dom;
+        this.loops = loops;
+        this.edges = edges;
+    }
+
+    fn validFor(func: Function): Bool {
+        if this.edges.length() != func.blocks.length() {
+            return false;
+        }
+        let i = 0;
+        while i < func.blocks.length() {
+            let targets = cfgTermTargets(func.blocks[i].term);
+            let expected = this.edges[i];
+            if targets.length() != expected.length() {
+                return false;
+            }
+            let ti = 0;
+            while ti < targets.length() {
+                if targets[ti] != expected[ti] {
+                    return false;
+                }
+                ti = ti + 1;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+}
+
+export class CfgSlot {
+    let has: Bool;
+    let facts: CfgFacts;
+
+    init() {
+        this.has = false;
+        this.facts = new CfgFacts(new DominatorTree([]), [], []);
+    }
+}
+
+fn computeCfgFacts(func: Function): CfgFacts {
+    let dom = computeDominators(func);
+    let loops = findNaturalLoops(func, dom);
+    let edges: Array<Array<Int>> = [];
+    let i = 0;
+    while i < func.blocks.length() {
+        edges.push(cfgTermTargets(func.blocks[i].term));
+        i = i + 1;
+    }
+    return new CfgFacts(dom, loops, edges);
+}
+
+fn ensureCfgFacts(slot: CfgSlot, func: Function): CfgFacts {
+    if !slot.has || !slot.facts.validFor(func) {
+        slot.facts = computeCfgFacts(func);
+        slot.has = true;
+    }
+    return slot.facts;
 }

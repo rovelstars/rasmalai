@@ -157,6 +157,7 @@ export {
     instrReads,
     termReads,
     instrDst,
+    instrDsts,
     callErrLocal
 } from "./reads";
 export {
@@ -185,8 +186,103 @@ export {
 } from "./escape";
 export {
     DominatorTree,
-    computeDominators
+    computeDominators,
+    BlockSet,
+    NaturalLoop,
+    termTargets,
+    findNaturalLoops,
+    rewriteTermTarget,
+    CfgFacts,
+    CfgSlot,
+    computeCfgFacts,
+    ensureCfgFacts
 } from "./cfg";
+export {
+    LicmIntRes,
+    LicmCopyRes,
+    LicmArithRes,
+    LicmSitePairs,
+    provenNonzeroLocals,
+    loopInvariantCodeMotion,
+    loopInvariantCodeMotionWithFacts
+} from "./licm";
+export {
+    DEF_TERM,
+    LcIntRes,
+    LcPairRes,
+    LcRangeRes,
+    DefMap,
+    buildDefMap,
+    AliasClasses,
+    buildAliasClasses,
+    definesIn,
+    CleanEntry,
+    CleanCache,
+    newCleanCache,
+    cleanReachable,
+    cleanReachableEntry,
+    LcHeaderRes,
+    headerCheck,
+    LcRotatedRes,
+    headerCheckRotated,
+    constPositive,
+    incrementAt,
+    incrementOk,
+    resolveLen,
+    externalPreds,
+    externalPredSingle,
+    constOf,
+    constBoundOf,
+    InitShape,
+    initShape,
+    CountedLoop,
+    loopStepValue,
+    analyzeCounted,
+    analyzeCountedWithDefmap,
+    ivRange,
+    AffineForm,
+    affineAdd,
+    affineSub,
+    affineScale,
+    idxAffine,
+    idxAffineWithDefmap,
+    loopLatches,
+    loopLatchesCount,
+    loopLatchSingle,
+    nestHasExits,
+    nestHasExitsSlice
+} from "./loopcore";
+export {
+    MAX_NEST_DEPTH,
+    MAX_ACCESS_PAIRS,
+    DIR_LT,
+    DIR_EQ,
+    DIR_GT,
+    DIR_STAR,
+    AccessFact,
+    Dependence,
+    NestFacts,
+    analyzeLoopDependences,
+    analyzeLoopDependencesWithFacts,
+    permutationValid,
+    interchangeValid,
+    nestFactsText,
+    analyzeLoopDependencesText
+} from "./loopdep";
+export {
+    SroaFact,
+    SroaAccessRes,
+    SroaFacts,
+    SroaLitRes,
+    SroaCopyRes,
+    SroaKindRes,
+    SroaIntRes,
+    SroaStackRes,
+    SroaActRes,
+    sroaBlockedClasses,
+    scalarReplaceAggregates,
+    scalarReplaceAggregatesP
+} from "./sroa";
 export {
     analyzeArc,
     applyArc,

@@ -1,0 +1,2162 @@
+//! Scalar replacement of aggregates, ported from
+//! `compiler/lir/src/sroa.rs` (phase 8h). Depends only on the
+//! `reads.rnx` helpers and `escape::blockedClasses` (the Rust
+//! `sroa_blocked_classes` is the same predicate over sentinel-aware
+//! deinit/dtor slots; `isTrivialDtor` landed in 8g). Alias parents are
+//! `Int` with -1 for none; instruction facts are holder rows; sets are
+//! `Array<Bool>` flag rows.
+import {
+    Instr,
+    Terminator,
+    Function,
+    Module,
+    ClassDesc,
+    LirType,
+    Lit,
+    FloatKind,
+    lirTypeTag,
+    TAG_I64,
+    TAG_U64,
+    TAG_I8,
+    TAG_F64,
+    TAG_F32,
+    TAG_BOOL,
+    TAG_NULL,
+    instrTag,
+    callDataOf,
+    deferBodyOf
+} from "./instr";
+import { Span } from "../diagnostics/lib";
+import {
+    instrDst,
+    instrReads,
+    instrDsts,
+    termReads,
+    callErrLocal
+} from "./reads";
+import { blockedClasses } from "./escape";
+
+export const DEF_ALLOC: Int = 0;
+export const DEF_ALIAS_COPY: Int = 1;
+export const DEF_OTHER: Int = 2;
+
+export const FACT_OK: Int = 0;
+export const FACT_RETAIN_RELEASE: Int = 1;
+export const FACT_ACCESS: Int = 2;
+export const FACT_GENERIC: Int = 3;
+
+export class SroaFact {
+    let kind: Int;
+    let obj: Int;
+    let fieldKind: Int;
+    let fieldIndex: Int;
+    let fieldName: String;
+    let hasValue: Bool;
+    let value: Int;
+    let locals: Array<Int>;
+
+    init(kind: Int, obj: Int, fieldKind: Int, fieldIndex: Int, fieldName: String, hasValue: Bool, value: Int, locals: Array<Int>) {
+        this.kind = kind;
+        this.obj = obj;
+        this.fieldKind = fieldKind;
+        this.fieldIndex = fieldIndex;
+        this.fieldName = fieldName;
+        this.hasValue = hasValue;
+        this.value = value;
+        this.locals = locals;
+    }
+}
+
+export class SroaAccessRes {
+    let has: Bool;
+    let obj: Int;
+    let fieldKind: Int;
+    let fieldIndex: Int;
+    let fieldName: String;
+
+    init(has: Bool, obj: Int, fieldKind: Int, fieldIndex: Int, fieldName: String) {
+        this.has = has;
+        this.obj = obj;
+        this.fieldKind = fieldKind;
+        this.fieldIndex = fieldIndex;
+        this.fieldName = fieldName;
+    }
+}
+
+export class SroaFacts {
+    let alias: Array<Int>;
+    let groups: Array<Array<Bool>>;
+    let defs: Array<Array<Int>>;
+    let instrFacts: Array<Array<SroaFact>>;
+    let termBad: Array<Array<Int>>;
+    let deferAccessRoots: Array<Bool>;
+    let affected: Array<Array<Int>>;
+
+    init(alias: Array<Int>, groups: Array<Array<Bool>>, defs: Array<Array<Int>>, instrFacts: Array<Array<SroaFact>>, termBad: Array<Array<Int>>, deferAccessRoots: Array<Bool>, affected: Array<Array<Int>>) {
+        this.alias = alias;
+        this.groups = groups;
+        this.defs = defs;
+        this.instrFacts = instrFacts;
+        this.termBad = termBad;
+        this.deferAccessRoots = deferAccessRoots;
+        this.affected = affected;
+    }
+}
+
+fn isScalarFieldTy(ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_F64 || tag == TAG_F32 || tag == TAG_BOOL || tag == TAG_NULL;
+}
+
+export class SroaLitRes {
+    let has: Bool;
+    let lit: Lit;
+
+    init(has: Bool, lit: Lit) {
+        this.has = has;
+        this.lit = lit;
+    }
+}
+
+export class SroaFloatKindRes {
+    let has: Bool;
+    let kind: FloatKind;
+
+    init(has: Bool, kind: FloatKind) {
+        this.has = has;
+        this.kind = kind;
+    }
+}
+
+fn floatKindOfTy(ty: LirType): SroaFloatKindRes {
+    switch ty {
+        case.I64:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.U64:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.I8:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.F64(k):
+        return new SroaFloatKindRes(true, k);
+        case.F32(k):
+        return new SroaFloatKindRes(true, k);
+        case.Bool:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Str:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Null:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Any:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Obj(_):
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Enum(_):
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Pointer(_):
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Pool:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Vec4f:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Vec4i:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Array(_):
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Tuple(_):
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Closure:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.GenRef(_):
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Range:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Error:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+        case.Void:
+        return new SroaFloatKindRes(false, FloatKind.Strict);
+    }
+}
+
+fn zeroLitOf(ty: LirType): SroaLitRes {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_I64 || tag == TAG_I8 {
+        return new SroaLitRes(true, Lit.Int(0));
+    }
+    if tag == TAG_U64 {
+        return new SroaLitRes(true, Lit.UInt(0));
+    }
+    if tag == TAG_F64 || tag == TAG_F32 {
+        let kres = floatKindOfTy(ty);
+        return new SroaLitRes(true, Lit.Float(0.0, kres.kind));
+    }
+    if tag == TAG_BOOL {
+        return new SroaLitRes(true, Lit.Bool(false));
+    }
+    if tag == TAG_NULL {
+        return new SroaLitRes(true, Lit.Null);
+    }
+    return new SroaLitRes(false, Lit.Null);
+}
+
+fn sroaEnsureLists(lists: Array<Array<Int>>, idx: Int): Void {
+    while idx >= lists.length() {
+        let row: Array<Int> = [];
+        lists.push(row);
+    }
+}
+
+fn sroaGrowIntList(list: Array<Int>, idx: Int): Void {
+    while idx >= list.length() {
+        list.push(-1);
+    }
+}
+
+fn sroaFindRoot(alias: Array<Int>, x0: Int): Int {
+    let x = x0;
+    while x >= 0 && x < alias.length() {
+        let p = alias[x];
+        if p < 0 || p == x {
+            return x;
+        }
+        x = p;
+    }
+    return x;
+}
+
+fn sroaUnionAlias(alias: Array<Int>, a: Int, b: Int): Void {
+    let ra = sroaFindRoot(alias, a);
+    let rb = sroaFindRoot(alias, b);
+    if ra != rb {
+        sroaGrowIntList(alias, ra);
+        alias[ra] = rb;
+    }
+}
+
+export class SroaCopyRes {
+    let has: Bool;
+    let dst: Int;
+    let src: Int;
+
+    init(has: Bool, dst: Int, src: Int) {
+        this.has = has;
+        this.dst = dst;
+        this.src = src;
+    }
+}
+
+fn sroaCopyCastOf(ins: Instr): SroaCopyRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Copy(_, dst, src):
+        return new SroaCopyRes(true, dst, src);
+        case.Cast(_, dst, src):
+        return new SroaCopyRes(true, dst, src);
+        case.Convert(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Arith(_, _, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Fma(_, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Cmp(_, _, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Not(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Neg(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Concat(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ToStr(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Range(_, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Stride(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ArrayNew(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ArrayPush(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ArrayPop(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ArrayLen(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ArraySet(_, _, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ObjNew(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ObjNewArena(_, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.StackAlloc(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.EnumNew(_, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.EnumPayload(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.EnumTag(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Extract(_, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.AddrOf(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.PtrLoad(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.PtrStore(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.RangeLo(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.RangeHi(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.RangeStep(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.GetField(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.GetFieldByName(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.SetField(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.SetFieldByName(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Call(_):
+        return new SroaCopyRes(false, -1, -1);
+        case.GenRefOf(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.GenRefEmpty(_, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.GenRefGet(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.GenRefInvalidate(_, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ThreadJoin(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.PoolInit(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.PoolJoin(_, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.PoolShutdown(_, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.VecSplat(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.VecExtract(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.VecInsert(_, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.VecArith(_, _, _, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.VecUnary(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.VecDot(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ReleaseField(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Retain(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Release(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.ReleaseAs(_, _, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Defer(_, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.RunDefers(_, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Assert(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.Panic(_, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.StaticLoad(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.StaticStore(_, _, _):
+        return new SroaCopyRes(false, -1, -1);
+        case.InlineAsm(_):
+        return new SroaCopyRes(false, -1, -1);
+        case.AsmLabel(_, _):
+        return new SroaCopyRes(false, -1, -1);
+    }
+}
+
+fn sroaEmptyInstrs(): Array<Instr> {
+    let empty: Array<Instr> = [];
+    return empty;
+}
+
+fn sroaDeferBodyOf(ins: Instr): Array<Instr> {
+    return deferBodyOf(ins);
+}
+
+fn sroaHasDefer(ins: Instr): Bool {
+    switch ins {
+        case.Const(_, _, _):
+        return false;
+        case.Copy(_, _, _):
+        return false;
+        case.Cast(_, _, _):
+        return false;
+        case.Convert(_, _, _, _):
+        return false;
+        case.Arith(_, _, _, _, _, _):
+        return false;
+        case.Fma(_, _, _, _, _):
+        return false;
+        case.Cmp(_, _, _, _, _, _):
+        return false;
+        case.Not(_, _, _):
+        return false;
+        case.Neg(_, _, _, _):
+        return false;
+        case.Concat(_, _, _, _):
+        return false;
+        case.ToStr(_, _, _):
+        return false;
+        case.Range(_, _, _, _, _):
+        return false;
+        case.Stride(_, _, _, _):
+        return false;
+        case.ArrayNew(_, _, _, _):
+        return false;
+        case.ArrayPush(_, _, _, _):
+        return false;
+        case.ArrayPop(_, _, _):
+        return false;
+        case.ArrayLen(_, _, _):
+        return false;
+        case.ArrayGet(_, _, _, _, _, _):
+        return false;
+        case.ArraySet(_, _, _, _, _, _):
+        return false;
+        case.ObjNew(_, _, _, _):
+        return false;
+        case.ObjNewArena(_, _, _, _, _):
+        return false;
+        case.StackAlloc(_, _, _, _):
+        return false;
+        case.EnumNew(_, _, _, _, _):
+        return false;
+        case.EnumPayload(_, _, _, _):
+        return false;
+        case.EnumTag(_, _, _):
+        return false;
+        case.Extract(_, _, _, _, _):
+        return false;
+        case.AddrOf(_, _, _):
+        return false;
+        case.PtrLoad(_, _, _, _):
+        return false;
+        case.PtrStore(_, _, _, _):
+        return false;
+        case.RangeLo(_, _, _):
+        return false;
+        case.RangeHi(_, _, _):
+        return false;
+        case.RangeStep(_, _, _):
+        return false;
+        case.GetField(_, _, _, _):
+        return false;
+        case.GetFieldByName(_, _, _, _):
+        return false;
+        case.SetField(_, _, _, _):
+        return false;
+        case.SetFieldByName(_, _, _, _):
+        return false;
+        case.ClosureNew(_, _, _, _, _, _):
+        return false;
+        case.Call(_):
+        return false;
+        case.GenRefOf(_, _, _):
+        return false;
+        case.GenRefEmpty(_, _):
+        return false;
+        case.GenRefGet(_, _, _):
+        return false;
+        case.GenRefInvalidate(_, _):
+        return false;
+        case.ThreadSpawn(_, _, _, _, _):
+        return false;
+        case.ThreadJoin(_, _, _):
+        return false;
+        case.PoolInit(_, _, _, _):
+        return false;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return false;
+        case.PoolJoin(_, _):
+        return false;
+        case.PoolShutdown(_, _):
+        return false;
+        case.VecNew(_, _, _, _, _, _, _):
+        return false;
+        case.VecSplat(_, _, _, _):
+        return false;
+        case.VecExtract(_, _, _, _):
+        return false;
+        case.VecInsert(_, _, _, _, _):
+        return false;
+        case.VecArith(_, _, _, _, _, _):
+        return false;
+        case.VecUnary(_, _, _, _):
+        return false;
+        case.VecDot(_, _, _, _):
+        return false;
+        case.ReleaseField(_, _, _, _):
+        return false;
+        case.Retain(_, _, _):
+        return false;
+        case.Release(_, _, _):
+        return false;
+        case.ReleaseAs(_, _, _, _):
+        return false;
+        case.Defer(_, _):
+        return true;
+        case.RunDefers(_, _):
+        return false;
+        case.Assert(_, _, _):
+        return false;
+        case.Panic(_, _):
+        return false;
+        case.StaticLoad(_, _, _):
+        return false;
+        case.StaticStore(_, _, _):
+        return false;
+        case.InlineAsm(_):
+        return false;
+        case.AsmLabel(_, _):
+        return false;
+    }
+}
+
+fn collectAliases(func: Function): Array<Int> {
+    let alias: Array<Int> = [];
+    let ai = 0;
+    while ai < func.locals.length() {
+        alias.push(-1);
+        ai = ai + 1;
+    }
+    let copyDst: Array<Int> = [];
+    let copySrc: Array<Int> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins: Instr = block.instrs[ii];
+            let cc = sroaCopyCastOf(ins);
+            if cc.has {
+                copyDst.push(cc.dst);
+                copySrc.push(cc.src);
+            }
+            if sroaHasDefer(ins) {
+                let body = sroaDeferBodyOf(ins);
+                let ni = 0;
+                while ni < body.length() {
+                    let cc2 = sroaCopyCastOf(body[ni]);
+                    if cc2.has {
+                        copyDst.push(cc2.dst);
+                        copySrc.push(cc2.src);
+                    }
+                    ni = ni + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    let ci = 0;
+    while ci < copyDst.length() {
+        sroaUnionAlias(alias, copyDst[ci], copySrc[ci]);
+        ci = ci + 1;
+    }
+    return alias;
+}
+
+fn sroaMentioned(ins: Instr, out: Array<Int>): Void {
+    instrDsts(ins, out);
+    instrReads(ins, out);
+    if instrTag(ins) == 38 {
+        let call = callDataOf(ins);
+        let errLocal = callErrLocal(call);
+        if errLocal >= 0 {
+            out.push(errLocal);
+        }
+    }
+    if sroaHasDefer(ins) {
+        let body = sroaDeferBodyOf(ins);
+        let ni = 0;
+        while ni < body.length() {
+            let nested: Instr = body[ni];
+            let dst = instrDst(nested);
+            if dst >= 0 {
+                out.push(dst);
+            }
+            instrReads(nested, out);
+            ni = ni + 1;
+        }
+    }
+}
+
+fn accessFieldOf(ins: Instr): SroaAccessRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Copy(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Cast(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Convert(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Arith(_, _, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Fma(_, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Cmp(_, _, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Not(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Neg(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Concat(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ToStr(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Range(_, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Stride(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ArrayNew(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ArrayPush(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ArrayPop(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ArrayLen(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ArrayGet(_, _, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ArraySet(_, _, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ObjNew(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ObjNewArena(_, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.StackAlloc(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.EnumNew(_, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.EnumPayload(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.EnumTag(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Extract(_, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.AddrOf(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.PtrLoad(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.PtrStore(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.RangeLo(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.RangeHi(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.RangeStep(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.GetField(_, _, obj, field):
+        return new SroaAccessRes(true, obj, 0, field, "");
+        case.GetFieldByName(_, _, obj, field):
+        return new SroaAccessRes(true, obj, 1, -1, field);
+        case.SetField(_, obj, field, _):
+        return new SroaAccessRes(true, obj, 0, field, "");
+        case.SetFieldByName(_, obj, field, _):
+        return new SroaAccessRes(true, obj, 1, -1, field);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Call(_):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.GenRefOf(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.GenRefEmpty(_, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.GenRefGet(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.GenRefInvalidate(_, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ThreadSpawn(_, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ThreadJoin(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.PoolInit(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.PoolJoin(_, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.PoolShutdown(_, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.VecNew(_, _, _, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.VecSplat(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.VecExtract(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.VecInsert(_, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.VecArith(_, _, _, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.VecUnary(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.VecDot(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ReleaseField(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Retain(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Release(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.ReleaseAs(_, _, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Defer(_, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.RunDefers(_, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Assert(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.Panic(_, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.StaticLoad(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.StaticStore(_, _, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.InlineAsm(_):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+        case.AsmLabel(_, _):
+        return new SroaAccessRes(false, -1, 0, -1, "");
+    }
+}
+
+fn sroaSetValueOf(ins: Instr): Int {
+    switch ins {
+        case.Const(_, _, _):
+        return -1;
+        case.Copy(_, _, _):
+        return -1;
+        case.Cast(_, _, _):
+        return -1;
+        case.Convert(_, _, _, _):
+        return -1;
+        case.Arith(_, _, _, _, _, _):
+        return -1;
+        case.Fma(_, _, _, _, _):
+        return -1;
+        case.Cmp(_, _, _, _, _, _):
+        return -1;
+        case.Not(_, _, _):
+        return -1;
+        case.Neg(_, _, _, _):
+        return -1;
+        case.Concat(_, _, _, _):
+        return -1;
+        case.ToStr(_, _, _):
+        return -1;
+        case.Range(_, _, _, _, _):
+        return -1;
+        case.Stride(_, _, _, _):
+        return -1;
+        case.ArrayNew(_, _, _, _):
+        return -1;
+        case.ArrayPush(_, _, _, _):
+        return -1;
+        case.ArrayPop(_, _, _):
+        return -1;
+        case.ArrayLen(_, _, _):
+        return -1;
+        case.ArrayGet(_, _, _, _, _, _):
+        return -1;
+        case.ArraySet(_, _, _, _, _, _):
+        return -1;
+        case.ObjNew(_, _, _, _):
+        return -1;
+        case.ObjNewArena(_, _, _, _, _):
+        return -1;
+        case.StackAlloc(_, _, _, _):
+        return -1;
+        case.EnumNew(_, _, _, _, _):
+        return -1;
+        case.EnumPayload(_, _, _, _):
+        return -1;
+        case.EnumTag(_, _, _):
+        return -1;
+        case.Extract(_, _, _, _, _):
+        return -1;
+        case.AddrOf(_, _, _):
+        return -1;
+        case.PtrLoad(_, _, _, _):
+        return -1;
+        case.PtrStore(_, _, _, _):
+        return -1;
+        case.RangeLo(_, _, _):
+        return -1;
+        case.RangeHi(_, _, _):
+        return -1;
+        case.RangeStep(_, _, _):
+        return -1;
+        case.GetField(_, _, _, _):
+        return -1;
+        case.GetFieldByName(_, _, _, _):
+        return -1;
+        case.SetField(_, _, _, value):
+        return value;
+        case.SetFieldByName(_, _, _, value):
+        return value;
+        case.ClosureNew(_, _, _, _, _, _):
+        return -1;
+        case.Call(_):
+        return -1;
+        case.GenRefOf(_, _, _):
+        return -1;
+        case.GenRefEmpty(_, _):
+        return -1;
+        case.GenRefGet(_, _, _):
+        return -1;
+        case.GenRefInvalidate(_, _):
+        return -1;
+        case.ThreadSpawn(_, _, _, _, _):
+        return -1;
+        case.ThreadJoin(_, _, _):
+        return -1;
+        case.PoolInit(_, _, _, _):
+        return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return -1;
+        case.PoolJoin(_, _):
+        return -1;
+        case.PoolShutdown(_, _):
+        return -1;
+        case.VecNew(_, _, _, _, _, _, _):
+        return -1;
+        case.VecSplat(_, _, _, _):
+        return -1;
+        case.VecExtract(_, _, _, _):
+        return -1;
+        case.VecInsert(_, _, _, _, _):
+        return -1;
+        case.VecArith(_, _, _, _, _, _):
+        return -1;
+        case.VecUnary(_, _, _, _):
+        return -1;
+        case.VecDot(_, _, _, _):
+        return -1;
+        case.ReleaseField(_, _, _, _):
+        return -1;
+        case.Retain(_, _, _):
+        return -1;
+        case.Release(_, _, _):
+        return -1;
+        case.ReleaseAs(_, _, _, _):
+        return -1;
+        case.Defer(_, _):
+        return -1;
+        case.RunDefers(_, _):
+        return -1;
+        case.Assert(_, _, _):
+        return -1;
+        case.Panic(_, _):
+        return -1;
+        case.StaticLoad(_, _, _):
+        return -1;
+        case.StaticStore(_, _, _):
+        return -1;
+        case.InlineAsm(_):
+        return -1;
+        case.AsmLabel(_, _):
+        return -1;
+    }
+}
+
+fn sroaAccessFact(ins: Instr): SroaFact {
+    let acc = accessFieldOf(ins);
+    let val = sroaSetValueOf(ins);
+    let hasVal = val >= 0;
+    return new SroaFact(FACT_ACCESS, acc.obj, acc.fieldKind, acc.fieldIndex, acc.fieldName, hasVal, val, []);
+}
+
+fn sroaGenericFact(ins: Instr): SroaFact {
+    let locals: Array<Int> = [];
+    sroaMentioned(ins, locals);
+    return new SroaFact(FACT_GENERIC, -1, 0, -1, "", false, -1, locals);
+}
+
+fn factOf(ins: Instr): SroaFact {
+    switch ins {
+        case.Const(_, _, _):
+        return sroaGenericFact(ins);
+        case.Copy(_, _, _):
+        return new SroaFact(FACT_OK, -1, 0, -1, "", false, -1, []);
+        case.Cast(_, _, _):
+        return sroaGenericFact(ins);
+        case.Convert(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.Arith(_, _, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.Fma(_, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.Cmp(_, _, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.Not(_, _, _):
+        return sroaGenericFact(ins);
+        case.Neg(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.Concat(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.ToStr(_, _, _):
+        return sroaGenericFact(ins);
+        case.Range(_, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.Stride(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.ArrayNew(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.ArrayPush(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.ArrayPop(_, _, _):
+        return sroaGenericFact(ins);
+        case.ArrayLen(_, _, _):
+        return sroaGenericFact(ins);
+        case.ArrayGet(_, _, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.ArraySet(_, _, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.ObjNew(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.ObjNewArena(_, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.StackAlloc(_, _, _, _):
+        return new SroaFact(FACT_OK, -1, 0, -1, "", false, -1, []);
+        case.EnumNew(_, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.EnumPayload(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.EnumTag(_, _, _):
+        return sroaGenericFact(ins);
+        case.Extract(_, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.AddrOf(_, _, _):
+        return sroaGenericFact(ins);
+        case.PtrLoad(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.PtrStore(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.RangeLo(_, _, _):
+        return sroaGenericFact(ins);
+        case.RangeHi(_, _, _):
+        return sroaGenericFact(ins);
+        case.RangeStep(_, _, _):
+        return sroaGenericFact(ins);
+        case.GetField(_, _, _, _):
+        return sroaAccessFact(ins);
+        case.GetFieldByName(_, _, _, _):
+        return sroaAccessFact(ins);
+        case.SetField(_, _, _, _):
+        return sroaAccessFact(ins);
+        case.SetFieldByName(_, _, _, _):
+        return sroaAccessFact(ins);
+        case.ClosureNew(_, _, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.Call(_):
+        return sroaGenericFact(ins);
+        case.GenRefOf(_, _, _):
+        return sroaGenericFact(ins);
+        case.GenRefEmpty(_, _):
+        return sroaGenericFact(ins);
+        case.GenRefGet(_, _, _):
+        return sroaGenericFact(ins);
+        case.GenRefInvalidate(_, _):
+        return sroaGenericFact(ins);
+        case.ThreadSpawn(_, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.ThreadJoin(_, _, _):
+        return sroaGenericFact(ins);
+        case.PoolInit(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.PoolJoin(_, _):
+        return sroaGenericFact(ins);
+        case.PoolShutdown(_, _):
+        return sroaGenericFact(ins);
+        case.VecNew(_, _, _, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.VecSplat(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.VecExtract(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.VecInsert(_, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.VecArith(_, _, _, _, _, _):
+        return sroaGenericFact(ins);
+        case.VecUnary(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.VecDot(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.ReleaseField(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.Retain(_, obj, _):
+        return new SroaFact(FACT_RETAIN_RELEASE, obj, 0, -1, "", false, -1, []);
+        case.Release(_, obj, _):
+        return new SroaFact(FACT_RETAIN_RELEASE, obj, 0, -1, "", false, -1, []);
+        case.ReleaseAs(_, _, _, _):
+        return sroaGenericFact(ins);
+        case.Defer(_, _):
+        return sroaGenericFact(ins);
+        case.RunDefers(_, _):
+        return sroaGenericFact(ins);
+        case.Assert(_, _, _):
+        return sroaGenericFact(ins);
+        case.Panic(_, _):
+        return sroaGenericFact(ins);
+        case.StaticLoad(_, _, _):
+        return sroaGenericFact(ins);
+        case.StaticStore(_, _, _):
+        return sroaGenericFact(ins);
+        case.InlineAsm(_):
+        return sroaGenericFact(ins);
+        case.AsmLabel(_, _):
+        return sroaGenericFact(ins);
+    }
+}
+
+export class SroaKindRes {
+    let has: Bool;
+    let kind: Int;
+
+    init(has: Bool, kind: Int) {
+        this.has = has;
+        this.kind = kind;
+    }
+}
+
+fn sroaIsCopyInstr(ins: Instr): Bool {
+    switch ins {
+        case.Const(_, _, _):
+        return false;
+        case.Copy(_, _, _):
+        return true;
+        case.Cast(_, _, _):
+        return false;
+        case.Convert(_, _, _, _):
+        return false;
+        case.Arith(_, _, _, _, _, _):
+        return false;
+        case.Fma(_, _, _, _, _):
+        return false;
+        case.Cmp(_, _, _, _, _, _):
+        return false;
+        case.Not(_, _, _):
+        return false;
+        case.Neg(_, _, _, _):
+        return false;
+        case.Concat(_, _, _, _):
+        return false;
+        case.ToStr(_, _, _):
+        return false;
+        case.Range(_, _, _, _, _):
+        return false;
+        case.Stride(_, _, _, _):
+        return false;
+        case.ArrayNew(_, _, _, _):
+        return false;
+        case.ArrayPush(_, _, _, _):
+        return false;
+        case.ArrayPop(_, _, _):
+        return false;
+        case.ArrayLen(_, _, _):
+        return false;
+        case.ArrayGet(_, _, _, _, _, _):
+        return false;
+        case.ArraySet(_, _, _, _, _, _):
+        return false;
+        case.ObjNew(_, _, _, _):
+        return false;
+        case.ObjNewArena(_, _, _, _, _):
+        return false;
+        case.StackAlloc(_, _, _, _):
+        return false;
+        case.EnumNew(_, _, _, _, _):
+        return false;
+        case.EnumPayload(_, _, _, _):
+        return false;
+        case.EnumTag(_, _, _):
+        return false;
+        case.Extract(_, _, _, _, _):
+        return false;
+        case.AddrOf(_, _, _):
+        return false;
+        case.PtrLoad(_, _, _, _):
+        return false;
+        case.PtrStore(_, _, _, _):
+        return false;
+        case.RangeLo(_, _, _):
+        return false;
+        case.RangeHi(_, _, _):
+        return false;
+        case.RangeStep(_, _, _):
+        return false;
+        case.GetField(_, _, _, _):
+        return false;
+        case.GetFieldByName(_, _, _, _):
+        return false;
+        case.SetField(_, _, _, _):
+        return false;
+        case.SetFieldByName(_, _, _, _):
+        return false;
+        case.ClosureNew(_, _, _, _, _, _):
+        return false;
+        case.Call(_):
+        return false;
+        case.GenRefOf(_, _, _):
+        return false;
+        case.GenRefEmpty(_, _):
+        return false;
+        case.GenRefGet(_, _, _):
+        return false;
+        case.GenRefInvalidate(_, _):
+        return false;
+        case.ThreadSpawn(_, _, _, _, _):
+        return false;
+        case.ThreadJoin(_, _, _):
+        return false;
+        case.PoolInit(_, _, _, _):
+        return false;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return false;
+        case.PoolJoin(_, _):
+        return false;
+        case.PoolShutdown(_, _):
+        return false;
+        case.VecNew(_, _, _, _, _, _, _):
+        return false;
+        case.VecSplat(_, _, _, _):
+        return false;
+        case.VecExtract(_, _, _, _):
+        return false;
+        case.VecInsert(_, _, _, _, _):
+        return false;
+        case.VecArith(_, _, _, _, _, _):
+        return false;
+        case.VecUnary(_, _, _, _):
+        return false;
+        case.VecDot(_, _, _, _):
+        return false;
+        case.ReleaseField(_, _, _, _):
+        return false;
+        case.Retain(_, _, _):
+        return false;
+        case.Release(_, _, _):
+        return false;
+        case.ReleaseAs(_, _, _, _):
+        return false;
+        case.Defer(_, _):
+        return false;
+        case.RunDefers(_, _):
+        return false;
+        case.Assert(_, _, _):
+        return false;
+        case.Panic(_, _):
+        return false;
+        case.StaticLoad(_, _, _):
+        return false;
+        case.StaticStore(_, _, _):
+        return false;
+        case.InlineAsm(_):
+        return false;
+        case.AsmLabel(_, _):
+        return false;
+    }
+}
+
+fn recordDefOnce(ins: Instr, alias: Array<Int>, defs: Array<Array<Int>>, top: Bool): Void {
+    let stackRes = sroaStackAllocOf(ins);
+    if stackRes.has {
+        sroaEnsureLists(defs, stackRes.dst);
+        defs[stackRes.dst].push(DEF_ALLOC);
+        return;
+    }
+    let cc = sroaCopyCastOf(ins);
+    let isCopy = sroaIsCopyInstr(ins);
+    if isCopy {
+        let kind = DEF_OTHER;
+        if top && sroaFindRoot(alias, cc.dst) == sroaFindRoot(alias, cc.src) {
+            kind = DEF_ALIAS_COPY;
+        }
+        sroaEnsureLists(defs, cc.dst);
+        defs[cc.dst].push(kind);
+        return;
+    }
+    if instrTag(ins) == 38 {
+        let call = callDataOf(ins);
+        let di = 0;
+        while di < call.dsts.length() {
+            let d0 = call.dsts[di];
+            sroaEnsureLists(defs, d0);
+            defs[d0].push(DEF_OTHER);
+            di = di + 1;
+        }
+        let errLocal = callErrLocal(call);
+        if errLocal >= 0 {
+            sroaEnsureLists(defs, errLocal);
+            defs[errLocal].push(DEF_OTHER);
+        }
+        return;
+    }
+    let dst = instrDst(ins);
+    if dst >= 0 {
+        sroaEnsureLists(defs, dst);
+        defs[dst].push(DEF_OTHER);
+    }
+}
+
+fn sroaEnsureBoolLists(lists: Array<Array<Bool>>, idx: Int): Void {
+    while idx >= lists.length() {
+        let row: Array<Bool> = [];
+        lists.push(row);
+    }
+}
+
+fn sroaGroupInsert(groups: Array<Array<Bool>>, root: Int, local: Int): Void {
+    sroaEnsureBoolLists(groups, root);
+    while local >= groups[root].length() {
+        groups[root].push(false);
+    }
+    groups[root][local] = true;
+}
+
+fn sroaAffectedNote(affected: Array<Array<Int>>, root: Int, bi: Int): Void {
+    sroaEnsureLists(affected, root);
+    let li = 0;
+    let dup = false;
+    while li < affected[root].length() {
+        if affected[root][li] == bi {
+            dup = true;
+        }
+        li = li + 1;
+    }
+    if !dup {
+        affected[root].push(bi);
+    }
+}
+
+fn sroaBrErrBindOf(term: Terminator): Int {
+    switch term {
+        case.Ret(_):
+        return -1;
+        case.Br(_):
+        return -1;
+        case.BrIf(_, _, _, _):
+        return -1;
+        case.BrErr(_, _, _, bind, _, _):
+        return bind;
+        case.Switch(_, _, _, _):
+        return -1;
+        case.Throw(_, _, _):
+        return -1;
+        case.Rethrow(_, _, _, _):
+        return -1;
+        case.Unreachable(_):
+        return -1;
+    }
+}
+
+fn sroaCopyIntList(v: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let vi = 0;
+    while vi < v.length() {
+        out.push(v[vi]);
+        vi = vi + 1;
+    }
+    return out;
+}
+
+fn sroaEmptyInts(): Array<Int> {
+    let empty: Array<Int> = [];
+    return empty;
+}
+
+fn sroaTermBadList(term: Terminator): Array<Int> {
+    switch term {
+        case.Ret(v):
+        return sroaCopyIntList(v);
+        case.Br(_):
+        return sroaEmptyInts();
+        case.BrIf(_, _, _, _):
+        return sroaEmptyInts();
+        case.BrErr(_, e1, _, bind1, _, _):
+        let two: Array<Int> = [e1, bind1];
+        return two;
+        case.Switch(_, _, _, _):
+        return sroaEmptyInts();
+        case.Throw(_, src, _):
+        let one: Array<Int> = [src];
+        return one;
+        case.Rethrow(_, e0, _, _):
+        let one2: Array<Int> = [e0];
+        return one2;
+        case.Unreachable(_):
+        return sroaEmptyInts();
+    }
+}
+
+fn collectSroaFacts(func: Function): SroaFacts {
+    let alias = collectAliases(func);
+    let groups: Array<Array<Bool>> = [];
+    let defs: Array<Array<Int>> = [];
+    let instrFacts: Array<Array<SroaFact>> = [];
+    let termBad: Array<Array<Int>> = [];
+    let deferAccessRoots: Array<Bool> = [];
+    let affected: Array<Array<Int>> = [];
+    let raw = 0;
+    while raw < func.locals.length() {
+        let grow: Array<Bool> = [];
+        deferAccessRoots.push(false);
+        raw = raw + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let facts: Array<SroaFact> = [];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins: Instr = block.instrs[ii];
+            facts.push(factOf(ins));
+            recordDefOnce(ins, alias, defs, true);
+            let stackRes2 = sroaStackAllocOf(ins);
+            if stackRes2.has {
+                sroaAffectedNote(affected, sroaFindRoot(alias, stackRes2.dst), bi);
+            }
+            let acc = accessFieldOf(ins);
+            if acc.has {
+                sroaAffectedNote(affected, sroaFindRoot(alias, acc.obj), bi);
+            }
+            let tmp: Array<Int> = [];
+            sroaMentioned(ins, tmp);
+            let ti = 0;
+            while ti < tmp.length() {
+                sroaGroupInsert(groups, sroaFindRoot(alias, tmp[ti]), tmp[ti]);
+                ti = ti + 1;
+            }
+            if sroaHasDefer(ins) {
+                let body = sroaDeferBodyOf(ins);
+                let ni = 0;
+                while ni < body.length() {
+                    let nested: Instr = body[ni];
+                    recordDefOnce(nested, alias, defs, false);
+                    let acc2 = accessFieldOf(nested);
+                    if acc2.has {
+                        let root2 = sroaFindRoot(alias, acc2.obj);
+                        while root2 >= deferAccessRoots.length() {
+                            deferAccessRoots.push(false);
+                        }
+                        deferAccessRoots[root2] = true;
+                    }
+                    ni = ni + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        instrFacts.push(facts);
+        let tmp2: Array<Int> = [];
+        termReads(block.term, tmp2);
+        let ti2 = 0;
+        while ti2 < tmp2.length() {
+            sroaGroupInsert(groups, sroaFindRoot(alias, tmp2[ti2]), tmp2[ti2]);
+            ti2 = ti2 + 1;
+        }
+        let bindLocal = sroaBrErrBindOf(block.term);
+        if bindLocal >= 0 {
+            sroaGroupInsert(groups, sroaFindRoot(alias, bindLocal), bindLocal);
+            sroaEnsureLists(defs, bindLocal);
+            defs[bindLocal].push(DEF_OTHER);
+        }
+        let bad = sroaTermBadList(block.term);
+        termBad.push(bad);
+        bi = bi + 1;
+    }
+    return new SroaFacts(alias, groups, defs, instrFacts, termBad, deferAccessRoots, affected);
+}
+
+fn sroaBlockedClasses(module: Module): Array<Bool> {
+    return blockedClasses(module);
+}
+
+export class SroaIntRes {
+    let has: Bool;
+    let v: Int;
+
+    init(has: Bool, v: Int) {
+        this.has = has;
+        this.v = v;
+    }
+}
+
+fn fieldOf(classes: Array<ClassDesc>, classIdx: Int, fieldKind: Int, fieldIndex: Int, fieldName: String): SroaIntRes {
+    if classIdx < 0 || classIdx >= classes.length() {
+        return new SroaIntRes(false, -1);
+    }
+    let desc = classes[classIdx];
+    if fieldKind == 0 {
+        if fieldIndex >= 0 && fieldIndex < desc.fields.length() {
+            return new SroaIntRes(true, fieldIndex);
+        }
+        return new SroaIntRes(false, -1);
+    }
+    if desc.fieldIndex.has(fieldName) {
+        let v = desc.fieldIndex.get(fieldName);
+        if v == null {
+            return new SroaIntRes(false, -1);
+        }
+        return new SroaIntRes(true, v as Int);
+    }
+    return new SroaIntRes(false, -1);
+}
+
+fn sroaGroupHas(group: Array<Bool>, local: Int): Bool {
+    return local >= 0 && local < group.length() && group[local];
+}
+
+fn sroaSpanOf(ins: Instr): Span {
+    switch ins {
+        case.Const(s, _, _):
+        return s;
+        case.Copy(s, _, _):
+        return s;
+        case.Cast(_, _, _):
+        return Span(0, 0);
+        case.Convert(_, _, _, _):
+        return Span(0, 0);
+        case.Arith(_, _, _, _, _, _):
+        return Span(0, 0);
+        case.Fma(_, _, _, _, _):
+        return Span(0, 0);
+        case.Cmp(_, _, _, _, _, _):
+        return Span(0, 0);
+        case.Not(_, _, _):
+        return Span(0, 0);
+        case.Neg(_, _, _, _):
+        return Span(0, 0);
+        case.Concat(_, _, _, _):
+        return Span(0, 0);
+        case.ToStr(_, _, _):
+        return Span(0, 0);
+        case.Range(_, _, _, _, _):
+        return Span(0, 0);
+        case.Stride(_, _, _, _):
+        return Span(0, 0);
+        case.ArrayNew(_, _, _, _):
+        return Span(0, 0);
+        case.ArrayPush(_, _, _, _):
+        return Span(0, 0);
+        case.ArrayPop(_, _, _):
+        return Span(0, 0);
+        case.ArrayLen(_, _, _):
+        return Span(0, 0);
+        case.ArrayGet(_, _, _, _, _, _):
+        return Span(0, 0);
+        case.ArraySet(_, _, _, _, _, _):
+        return Span(0, 0);
+        case.ObjNew(_, _, _, _):
+        return Span(0, 0);
+        case.ObjNewArena(_, _, _, _, _):
+        return Span(0, 0);
+        case.StackAlloc(s, _, _, _):
+        return s;
+        case.EnumNew(_, _, _, _, _):
+        return Span(0, 0);
+        case.EnumPayload(_, _, _, _):
+        return Span(0, 0);
+        case.EnumTag(_, _, _):
+        return Span(0, 0);
+        case.Extract(_, _, _, _, _):
+        return Span(0, 0);
+        case.AddrOf(_, _, _):
+        return Span(0, 0);
+        case.PtrLoad(_, _, _, _):
+        return Span(0, 0);
+        case.PtrStore(_, _, _, _):
+        return Span(0, 0);
+        case.RangeLo(_, _, _):
+        return Span(0, 0);
+        case.RangeHi(_, _, _):
+        return Span(0, 0);
+        case.RangeStep(_, _, _):
+        return Span(0, 0);
+        case.GetField(s, _, _, _):
+        return s;
+        case.GetFieldByName(s, _, _, _):
+        return s;
+        case.SetField(s, _, _, _):
+        return s;
+        case.SetFieldByName(s, _, _, _):
+        return s;
+        case.ClosureNew(_, _, _, _, _, _):
+        return Span(0, 0);
+        case.Call(_):
+        return Span(0, 0);
+        case.GenRefOf(_, _, _):
+        return Span(0, 0);
+        case.GenRefEmpty(_, _):
+        return Span(0, 0);
+        case.GenRefGet(_, _, _):
+        return Span(0, 0);
+        case.GenRefInvalidate(_, _):
+        return Span(0, 0);
+        case.ThreadSpawn(_, _, _, _, _):
+        return Span(0, 0);
+        case.ThreadJoin(_, _, _):
+        return Span(0, 0);
+        case.PoolInit(_, _, _, _):
+        return Span(0, 0);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return Span(0, 0);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return Span(0, 0);
+        case.PoolJoin(_, _):
+        return Span(0, 0);
+        case.PoolShutdown(_, _):
+        return Span(0, 0);
+        case.VecNew(_, _, _, _, _, _, _):
+        return Span(0, 0);
+        case.VecSplat(_, _, _, _):
+        return Span(0, 0);
+        case.VecExtract(_, _, _, _):
+        return Span(0, 0);
+        case.VecInsert(_, _, _, _, _):
+        return Span(0, 0);
+        case.VecArith(_, _, _, _, _, _):
+        return Span(0, 0);
+        case.VecUnary(_, _, _, _):
+        return Span(0, 0);
+        case.VecDot(_, _, _, _):
+        return Span(0, 0);
+        case.ReleaseField(_, _, _, _):
+        return Span(0, 0);
+        case.Retain(_, _, _):
+        return Span(0, 0);
+        case.Release(_, _, _):
+        return Span(0, 0);
+        case.ReleaseAs(_, _, _, _):
+        return Span(0, 0);
+        case.Defer(_, _):
+        return Span(0, 0);
+        case.RunDefers(_, _):
+        return Span(0, 0);
+        case.Assert(_, _, _):
+        return Span(0, 0);
+        case.Panic(_, _):
+        return Span(0, 0);
+        case.StaticLoad(_, _, _):
+        return Span(0, 0);
+        case.StaticStore(_, _, _):
+        return Span(0, 0);
+        case.InlineAsm(_):
+        return Span(0, 0);
+        case.AsmLabel(_, _):
+        return Span(0, 0);
+    }
+}
+
+export class SroaStackRes {
+    let has: Bool;
+    let dst: Int;
+    let cls: Int;
+
+    init(has: Bool, dst: Int, cls: Int) {
+        this.has = has;
+        this.dst = dst;
+        this.cls = cls;
+    }
+}
+
+fn sroaStackAllocOf(ins: Instr): SroaStackRes {
+    switch ins {
+        case.Const(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Copy(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Cast(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Convert(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Arith(_, _, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Fma(_, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Cmp(_, _, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Not(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Neg(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Concat(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ToStr(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Range(_, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Stride(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ArrayNew(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ArrayPush(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ArrayPop(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ArrayLen(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ArrayGet(_, _, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ArraySet(_, _, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ObjNew(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ObjNewArena(_, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.StackAlloc(_, dst, cls, _):
+        return new SroaStackRes(true, dst, cls);
+        case.EnumNew(_, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.EnumPayload(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.EnumTag(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Extract(_, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.AddrOf(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.PtrLoad(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.PtrStore(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.RangeLo(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.RangeHi(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.RangeStep(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.GetField(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.GetFieldByName(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.SetField(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.SetFieldByName(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ClosureNew(_, _, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Call(_):
+        return new SroaStackRes(false, -1, -1);
+        case.GenRefOf(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.GenRefEmpty(_, _):
+        return new SroaStackRes(false, -1, -1);
+        case.GenRefGet(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.GenRefInvalidate(_, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ThreadSpawn(_, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ThreadJoin(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.PoolInit(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.PoolJoin(_, _):
+        return new SroaStackRes(false, -1, -1);
+        case.PoolShutdown(_, _):
+        return new SroaStackRes(false, -1, -1);
+        case.VecNew(_, _, _, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.VecSplat(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.VecExtract(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.VecInsert(_, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.VecArith(_, _, _, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.VecUnary(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.VecDot(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ReleaseField(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Retain(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Release(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.ReleaseAs(_, _, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Defer(_, _):
+        return new SroaStackRes(false, -1, -1);
+        case.RunDefers(_, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Assert(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.Panic(_, _):
+        return new SroaStackRes(false, -1, -1);
+        case.StaticLoad(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.StaticStore(_, _, _):
+        return new SroaStackRes(false, -1, -1);
+        case.InlineAsm(_):
+        return new SroaStackRes(false, -1, -1);
+        case.AsmLabel(_, _):
+        return new SroaStackRes(false, -1, -1);
+    }
+}
+
+fn scalarReplaceAggregatesP(classes: Array<ClassDesc>, blocked: Array<Bool>, func: Function): Bool {
+    let candDst: Array<Int> = [];
+    let candCls: Array<Int> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let sr = sroaStackAllocOf(block.instrs[ii]);
+            if sr.has {
+                candDst.push(sr.dst);
+                candCls.push(sr.cls);
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    let facts = collectSroaFacts(func);
+    let changed = false;
+    let ci = 0;
+    while ci < candDst.length() {
+        if scalarReplaceOne(classes, blocked, func, facts, candDst[ci], candCls[ci]) {
+            changed = true;
+        }
+        ci = ci + 1;
+    }
+    return changed;
+}
+
+fn scalarReplaceAggregates(module: Module, fi: Int): Bool {
+    let blocked = sroaBlockedClasses(module);
+    return scalarReplaceAggregatesP(module.classes, blocked, module.functions[fi]);
+}
+
+fn sroaDefsOk(defs: Array<Array<Int>>, group: Array<Bool>, alloc: Int): Bool {
+    let member = 0;
+    while member < group.length() {
+        if group[member] {
+            let kinds: Array<Int> = [];
+            if member < defs.length() {
+                kinds = defs[member];
+            }
+            let ok = false;
+            if kinds.length == 1 && kinds[0] == DEF_ALLOC && member == alloc {
+                ok = true;
+            }
+            if kinds.length >= 1 && kinds[0] == DEF_ALLOC && member == alloc {
+                let allAlias = true;
+                let ki = 1;
+                while ki < kinds.length() {
+                    if kinds[ki] != DEF_ALIAS_COPY {
+                        allAlias = false;
+                    }
+                    ki = ki + 1;
+                }
+                if allAlias {
+                    ok = true;
+                }
+            }
+            if kinds.length == 1 && kinds[0] == DEF_ALIAS_COPY {
+                ok = true;
+            }
+            if !ok {
+                return false;
+            }
+        }
+        member = member + 1;
+    }
+    return true;
+}
+
+export class SroaActRes {
+    let act: Int;
+    let ins: Instr;
+    let consts: Array<Instr>;
+
+    init(act: Int, ins: Instr, consts: Array<Instr>) {
+        this.act = act;
+        this.ins = ins;
+        this.consts = consts;
+    }
+}
+
+fn sroaNoneAct(): SroaActRes {
+    return new SroaActRes(0, Instr.Assert(Span(0, 0), -1, -1), []);
+}
+
+fn sroaActFor(ins: Instr, alloc: Int, allScalar: Bool, group: Array<Bool>, classes: Array<ClassDesc>, classIdx: Int, fieldLocals: Array<Int>, fieldTypes: Array<LirType>): SroaActRes {
+    switch ins {
+        case.Const(_, _, _):
+        return sroaNoneAct();
+        case.Copy(_, _, _):
+        return sroaNoneAct();
+        case.Cast(_, _, _):
+        return sroaNoneAct();
+        case.Convert(_, _, _, _):
+        return sroaNoneAct();
+        case.Arith(_, _, _, _, _, _):
+        return sroaNoneAct();
+        case.Fma(_, _, _, _, _):
+        return sroaNoneAct();
+        case.Cmp(_, _, _, _, _, _):
+        return sroaNoneAct();
+        case.Not(_, _, _):
+        return sroaNoneAct();
+        case.Neg(_, _, _, _):
+        return sroaNoneAct();
+        case.Concat(_, _, _, _):
+        return sroaNoneAct();
+        case.ToStr(_, _, _):
+        return sroaNoneAct();
+        case.Range(_, _, _, _, _):
+        return sroaNoneAct();
+        case.Stride(_, _, _, _):
+        return sroaNoneAct();
+        case.ArrayNew(_, _, _, _):
+        return sroaNoneAct();
+        case.ArrayPush(_, _, _, _):
+        return sroaNoneAct();
+        case.ArrayPop(_, _, _):
+        return sroaNoneAct();
+        case.ArrayLen(_, _, _):
+        return sroaNoneAct();
+        case.ArrayGet(_, _, _, _, _, _):
+        return sroaNoneAct();
+        case.ArraySet(_, _, _, _, _, _):
+        return sroaNoneAct();
+        case.ObjNew(_, _, _, _):
+        return sroaNoneAct();
+        case.ObjNewArena(_, _, _, _, _):
+        return sroaNoneAct();
+        case.StackAlloc(s, dst0, _, _):
+        if dst0 == alloc {
+            if allScalar {
+                return new SroaActRes(1, sroaNoneAct().ins, []);
+            }
+            let consts: Array<Instr> = [];
+            let span0 = sroaSpanOf(ins);
+            let fidx = 0;
+            while fidx < fieldTypes.length() {
+                if fieldLocals[fidx] >= 0 {
+                    let zl = zeroLitOf(fieldTypes[fidx]);
+                    if zl.has {
+                        consts.push(Instr.Const(span0, fieldLocals[fidx], zl.lit));
+                    }
+                }
+                fidx = fidx + 1;
+            }
+            return new SroaActRes(2, sroaNoneAct().ins, consts);
+        }
+        return sroaNoneAct();
+        case.EnumNew(_, _, _, _, _):
+        return sroaNoneAct();
+        case.EnumPayload(_, _, _, _):
+        return sroaNoneAct();
+        case.EnumTag(_, _, _):
+        return sroaNoneAct();
+        case.Extract(_, _, _, _, _):
+        return sroaNoneAct();
+        case.AddrOf(_, _, _):
+        return sroaNoneAct();
+        case.PtrLoad(_, _, _, _):
+        return sroaNoneAct();
+        case.PtrStore(_, _, _, _):
+        return sroaNoneAct();
+        case.RangeLo(_, _, _):
+        return sroaNoneAct();
+        case.RangeHi(_, _, _):
+        return sroaNoneAct();
+        case.RangeStep(_, _, _):
+        return sroaNoneAct();
+        case.GetField(s, dst, obj, field):
+        if sroaGroupHas(group, obj) && field >= 0 && field < fieldLocals.length() && fieldLocals[field] >= 0 {
+            return new SroaActRes(3, Instr.Copy(s, dst, fieldLocals[field]), []);
+        }
+        return sroaNoneAct();
+        case.GetFieldByName(s, dst, obj, field):
+        if sroaGroupHas(group, obj) {
+            let fo = fieldOf(classes, classIdx, 1, -1, field);
+            if fo.has && fo.v >= 0 && fo.v < fieldLocals.length() && fieldLocals[fo.v] >= 0 {
+                return new SroaActRes(3, Instr.Copy(s, dst, fieldLocals[fo.v]), []);
+            }
+        }
+        return sroaNoneAct();
+        case.SetField(s, obj, field, value):
+        if sroaGroupHas(group, obj) && field >= 0 && field < fieldLocals.length() && fieldLocals[field] >= 0 {
+            return new SroaActRes(3, Instr.Copy(s, fieldLocals[field], value), []);
+        }
+        return sroaNoneAct();
+        case.SetFieldByName(s, obj, field, value):
+        if sroaGroupHas(group, obj) {
+            let fo2 = fieldOf(classes, classIdx, 1, -1, field);
+            if fo2.has && fo2.v >= 0 && fo2.v < fieldLocals.length() && fieldLocals[fo2.v] >= 0 {
+                return new SroaActRes(3, Instr.Copy(s, fieldLocals[fo2.v], value), []);
+            }
+        }
+        return sroaNoneAct();
+        case.ClosureNew(_, _, _, _, _, _):
+        return sroaNoneAct();
+        case.Call(_):
+        return sroaNoneAct();
+        case.GenRefOf(_, _, _):
+        return sroaNoneAct();
+        case.GenRefEmpty(_, _):
+        return sroaNoneAct();
+        case.GenRefGet(_, _, _):
+        return sroaNoneAct();
+        case.GenRefInvalidate(_, _):
+        return sroaNoneAct();
+        case.ThreadSpawn(_, _, _, _, _):
+        return sroaNoneAct();
+        case.ThreadJoin(_, _, _):
+        return sroaNoneAct();
+        case.PoolInit(_, _, _, _):
+        return sroaNoneAct();
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return sroaNoneAct();
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return sroaNoneAct();
+        case.PoolJoin(_, _):
+        return sroaNoneAct();
+        case.PoolShutdown(_, _):
+        return sroaNoneAct();
+        case.VecNew(_, _, _, _, _, _, _):
+        return sroaNoneAct();
+        case.VecSplat(_, _, _, _):
+        return sroaNoneAct();
+        case.VecExtract(_, _, _, _):
+        return sroaNoneAct();
+        case.VecInsert(_, _, _, _, _):
+        return sroaNoneAct();
+        case.VecArith(_, _, _, _, _, _):
+        return sroaNoneAct();
+        case.VecUnary(_, _, _, _):
+        return sroaNoneAct();
+        case.VecDot(_, _, _, _):
+        return sroaNoneAct();
+        case.ReleaseField(_, _, _, _):
+        return sroaNoneAct();
+        case.Retain(_, _, _):
+        return sroaNoneAct();
+        case.Release(_, _, _):
+        return sroaNoneAct();
+        case.ReleaseAs(_, _, _, _):
+        return sroaNoneAct();
+        case.Defer(_, _):
+        return sroaNoneAct();
+        case.RunDefers(_, _):
+        return sroaNoneAct();
+        case.Assert(_, _, _):
+        return sroaNoneAct();
+        case.Panic(_, _):
+        return sroaNoneAct();
+        case.StaticLoad(_, _, _):
+        return sroaNoneAct();
+        case.StaticStore(_, _, _):
+        return sroaNoneAct();
+        case.InlineAsm(_):
+        return sroaNoneAct();
+        case.AsmLabel(_, _):
+        return sroaNoneAct();
+    }
+}
+
+fn scalarReplaceOne(classes: Array<ClassDesc>, blocked: Array<Bool>, func: Function, facts: SroaFacts, alloc: Int, classIdx: Int): Bool {
+    if classIdx < 0 || classIdx >= blocked.length() || blocked[classIdx] {
+        if classIdx >= 0 && classIdx < blocked.length() && blocked[classIdx] {
+            return false;
+        }
+        if classIdx < 0 || classIdx >= classes.length() {
+            return false;
+        }
+    }
+    let desc = classes[classIdx];
+    let anyScalar = false;
+    let allScalar = true;
+    let fieldTypes: Array<LirType> = [];
+    let fi0 = 0;
+    while fi0 < desc.fields.length() {
+        let fty = desc.fields[fi0].ty;
+        fieldTypes.push(fty);
+        if isScalarFieldTy(fty) {
+            anyScalar = true;
+        } else {
+            allScalar = false;
+        }
+        fi0 = fi0 + 1;
+    }
+    if !anyScalar {
+        return false;
+    }
+    if desc.fields.length == 0 {
+        allScalar = true;
+    }
+    let root = sroaFindRoot(facts.alias, alloc);
+    let group: Array<Bool> = [];
+    if root >= 0 && root < facts.groups.length() {
+        let src = facts.groups[root];
+        let gi = 0;
+        while gi < src.length() {
+            group.push(src[gi]);
+            gi = gi + 1;
+        }
+    }
+    while alloc >= group.length() {
+        group.push(false);
+    }
+    group[alloc] = true;
+    if !sroaDefsOk(facts.defs, group, alloc) {
+        return false;
+    }
+    let bf = 0;
+    while bf < facts.instrFacts.length() {
+        let row = facts.instrFacts[bf];
+        let fi = 0;
+        while fi < row.length() {
+            let fact = row[fi];
+            let ok = true;
+            if fact.kind == FACT_OK {
+                ok = true;
+            }
+            if fact.kind == FACT_RETAIN_RELEASE {
+                ok = !sroaGroupHas(group, fact.obj);
+            }
+            if fact.kind == FACT_ACCESS {
+                if sroaGroupHas(group, fact.obj) {
+                    let fo = fieldOf(classes, classIdx, fact.fieldKind, fact.fieldIndex, fact.fieldName);
+                    ok = fo.has;
+                } else if fact.hasValue {
+                    ok = !sroaGroupHas(group, fact.value);
+                } else {
+                    ok = true;
+                }
+            }
+            if fact.kind == FACT_GENERIC {
+                ok = true;
+                let li = 0;
+                while li < fact.locals.length() {
+                    if sroaGroupHas(group, fact.locals[li]) {
+                        ok = false;
+                    }
+                    li = li + 1;
+                }
+            }
+            if !ok {
+                return false;
+            }
+            fi = fi + 1;
+        }
+        bf = bf + 1;
+    }
+    let tb = 0;
+    while tb < facts.termBad.length() {
+        let bad = facts.termBad[tb];
+        let bi2 = 0;
+        while bi2 < bad.length() {
+            if sroaGroupHas(group, bad[bi2]) {
+                return false;
+            }
+            bi2 = bi2 + 1;
+        }
+        tb = tb + 1;
+    }
+    if root >= 0 && root < facts.deferAccessRoots.length() && facts.deferAccessRoots[root] {
+        return false;
+    }
+    let fieldLocals: Array<Int> = [];
+    let fidx2 = 0;
+    while fidx2 < fieldTypes.length() {
+        if isScalarFieldTy(fieldTypes[fidx2]) {
+            let id = func.locals.length();
+            func.locals.push(fieldTypes[fidx2]);
+            fieldLocals.push(id);
+        } else {
+            fieldLocals.push(-1);
+        }
+        fidx2 = fidx2 + 1;
+    }
+    let affected: Array<Int> = [];
+    if root >= 0 && root < facts.affected.length() {
+        affected = facts.affected[root];
+    }
+    let ai = 0;
+    while ai < affected.length() {
+        let bi3 = affected[ai];
+        if bi3 >= 0 && bi3 < func.blocks.length() {
+            let block = func.blocks[bi3];
+            let i = block.instrs.length() - 1;
+            while i >= 0 {
+                let act = sroaActFor(block.instrs[i], alloc, allScalar, group, classes, classIdx, fieldLocals, fieldTypes);
+                if act.act == 1 {
+                    let kept: Array<Instr> = [];
+                    let ki = 0;
+                    while ki < block.instrs.length() {
+                        if ki != i {
+                            kept.push(block.instrs[ki]);
+                        }
+                        ki = ki + 1;
+                    }
+                    block.instrs = kept;
+                }
+                if act.act == 2 {
+                    let kept2: Array<Instr> = [];
+                    let ki2 = 0;
+                    while ki2 < block.instrs.length() {
+                        kept2.push(block.instrs[ki2]);
+                        if ki2 == i {
+                            let ci2 = 0;
+                            while ci2 < act.consts.length() {
+                                kept2.push(act.consts[ci2]);
+                                ci2 = ci2 + 1;
+                            }
+                        }
+                        ki2 = ki2 + 1;
+                    }
+                    block.instrs = kept2;
+                }
+                if act.act == 3 {
+                    block.instrs[i] = act.ins;
+                }
+                i = i - 1;
+            }
+        }
+        ai = ai + 1;
+    }
+    return true;
+}
