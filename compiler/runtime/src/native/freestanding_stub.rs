@@ -1825,6 +1825,10 @@ pub unsafe extern "C" fn rnx_path_exists(path: *const u8) -> bool { false }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_path_remove(path: *const u8) -> bool { false }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_is_protected_path(path: *const u8) -> bool { let _ = path; false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_check_protected_write(path: *const u8) { let _ = path; }
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_panic_str(s: *const u8) -> ! { loop {} }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_env_args_count() -> i64 { 0 }

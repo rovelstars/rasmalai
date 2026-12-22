@@ -4,6 +4,7 @@ __rnx_asm_dsb
 __rnx_asm_isb
 __rnx_asm_pause
 __rnx_asm_wait
+__rnx_check_protected_write
 __rnx_cpuid
 __rnx_cr3_read
 __rnx_cr3_write
@@ -19,6 +20,7 @@ __rnx_hw_register
 __rnx_hw_register_code
 __rnx_ic_ivau
 __rnx_invlpg
+__rnx_is_protected_path
 __rnx_msr_read
 __rnx_msr_write
 __rnx_port_in

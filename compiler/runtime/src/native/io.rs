@@ -1605,6 +1605,16 @@ pub(crate) fn check_protected_write(path: &str) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_is_protected_path(path: *const u8) -> bool {
+    is_protected_path(&native_str(path))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_check_protected_write(path: *const u8) {
+    check_protected_write(&native_str(path));
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_panic_str(s: *const u8) -> ! {
     let msg = native_str(s);
     unsafe {
@@ -3028,6 +3038,140 @@ mod io_tests {
         assert!(is_protected_path(&format!("{base}/sub/Project.config")));
         assert!(!is_protected_path(&format!("{base}/src/main.rs")));
         assert!(!is_protected_path(&format!("{base}/gitignore")));
+    }
+
+    #[test]
+    fn protected_path_export_verdict_matrix() {
+        fn verdict(text: &str) -> bool {
+            let p = alloc_str(text);
+            assert!(!p.is_null());
+            unsafe { __rnx_is_protected_path(p) }
+        }
+        fn verdict_bytes(bytes: &[u8]) -> bool {
+            let p = str_alloc(bytes.len());
+            assert!(!p.is_null());
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(STR_HEADER), bytes.len());
+                p.add(STR_HEADER).add(bytes.len()).write(0);
+            }
+            unsafe { __rnx_is_protected_path(p) }
+        }
+        let dir = scratch_dir("export-prot");
+        let base = dir.join("proj").to_string_lossy().into_owned();
+        let bare = dir.join("bare").to_string_lossy().into_owned();
+        let mani = dir.join("mani");
+        std::fs::create_dir_all(&mani).unwrap();
+        std::fs::write(mani.join("Project.config"), "").unwrap();
+        let mani = mani.to_string_lossy().into_owned();
+
+        for path in [
+            "Project.config",
+            "sub/Project.deplock",
+            "PROJECT.CONFIG",
+            "sub/../Project.config",
+            ".git/refs/heads/main",
+        ] {
+            assert!(verdict(path), "{path}");
+        }
+        for path in [
+            format!("{base}/.git/config"),
+            format!("{base}/.GiT/config"),
+            format!("{base}/.rnx/cache/x"),
+            format!("{base}/sub/Project.config"),
+            format!("{base}/src/../.git/config"),
+            format!("{base}/src/../../.git/config"),
+            format!("{mani}/target/out.bin"),
+        ] {
+            assert!(verdict(&path), "{path}");
+        }
+        for path in [
+            "notes.txt".to_string(),
+            "Project.config.bak".to_string(),
+            ".gitignore".to_string(),
+            format!("{base}/src/main.rs"),
+            format!("{base}/gitignore"),
+            format!("{base}/.gitignore"),
+            format!("{base}/.git/../src/main.rs"),
+            format!("{base}/target/out.bin"),
+            format!("{base}/targetx/out.bin"),
+            format!("{base}/other/out.bin"),
+            format!("{bare}/target/out.bin"),
+        ] {
+            assert!(!verdict(&path), "{path}");
+        }
+
+        assert_eq!(unsafe { __rnx_is_protected_path(std::ptr::null()) }, is_protected_path(""));
+        assert_eq!(verdict(""), is_protected_path(""));
+        assert!(!verdict("Project.config\u{0}.bak"));
+        assert!(!verdict("notes\u{0}.txt"));
+        assert!(verdict_bytes(b".git/\xff"));
+        assert!(!verdict_bytes(b"\xff.txt"));
+        assert!(verdict_bytes(b"Project.config"));
+
+        unsafe { __rnx_check_protected_write(alloc_str("notes.txt")) };
+    }
+
+    #[test]
+    fn s301_trap_child_process() {
+        let mode = std::env::var("RNX_10AT_S301_CHILD").unwrap_or_default();
+        if !mode.is_empty() {
+            let display = std::env::var("RNX_10AT_S301_DISPLAY").unwrap_or_default();
+            let p = alloc_str(&display);
+            #[cfg(target_os = "linux")]
+            if mode == "export" {
+                let expected = format!("panic [S301]: Protected Path Violation\n  Attempted modifying access to protected file or directory: '{display}'\n  Protected project configurations and VCS metadata cannot be modified at runtime.");
+                unsafe extern "C" {
+                    fn setjmp(env: *mut u8) -> i32;
+                }
+                let mut buf = [0u64; 32];
+                let env_ptr = buf.as_mut_ptr() as *mut u8;
+                unsafe {
+                    if setjmp(env_ptr) == 0 {
+                        crate::native::export::rnx_export_push(env_ptr);
+                        __rnx_check_protected_write(p);
+                        std::process::exit(97);
+                    }
+                    let last = crate::native::export::rnx_last_error();
+                    let text = std::ffi::CStr::from_ptr(last as *const std::ffi::c_char).to_str().unwrap();
+                    assert_eq!(text, expected);
+                    println!("RNX10AT-S301-EXPORT-OK");
+                }
+                return;
+            }
+            unsafe { __rnx_check_protected_write(p) };
+            return;
+        }
+        let dir = scratch_dir("s301trap");
+        let display = dir.join("proj/.git/config").to_string_lossy().into_owned();
+        let expected = format!("panic [S301]: Protected Path Violation\n  Attempted modifying access to protected file or directory: '{display}'\n  Protected project configurations and VCS metadata cannot be modified at runtime.");
+        let exe = std::env::current_exe().unwrap();
+        let plain = std::process::Command::new(&exe)
+            .args(["s301_trap_child_process", "--nocapture"])
+            .env("RNX_10AT_S301_CHILD", "plain")
+            .env("RNX_10AT_S301_DISPLAY", &display)
+            .output()
+            .unwrap();
+        assert_eq!(
+            plain.status.code(),
+            Some(1),
+            "plain child: stdout `{}` stderr `{}`",
+            String::from_utf8_lossy(&plain.stdout),
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&plain.stderr), format!("{expected}\n"));
+        #[cfg(target_os = "linux")]
+        {
+            let export = std::process::Command::new(&exe)
+                .args(["s301_trap_child_process", "--nocapture"])
+                .env("RNX_10AT_S301_CHILD", "export")
+                .env("RNX_10AT_S301_DISPLAY", &display)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&export.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&export.stderr).into_owned();
+            assert!(export.status.success(), "export child: stdout `{stdout}` stderr `{stderr}`");
+            assert!(stdout.contains("RNX10AT-S301-EXPORT-OK"), "export child: stdout `{stdout}` stderr `{stderr}`");
+        }
     }
 
     #[test]
