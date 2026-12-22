@@ -1,0 +1,2854 @@
+//! Performance lint pass, ported from `compiler/lir/src/perflint.rs`
+//! (phase 8j). Receipt and missed-reduction notes come from the
+//! records `Module` already stores (populated by the opt driver,
+//! deferred whole); the search-and-accumulator scan and
+//! `subscriptMissed` run on the landed substrates (`loopcore.rnx`
+//! counted loops and affine forms, `cfg.rnx` facts, `loopaccum.rnx`
+//! located nest triples). The tracked accum wrapper lives here
+//! because it is the one caller of `subscriptMissed`, which keeps
+//! the file import graph acyclic.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Instr,
+    Terminator,
+    Block,
+    Function,
+    Module,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    LirType,
+    CallTarget,
+    ReceiptKind,
+    TransformReceipt,
+    PerfCode,
+    MissedReason,
+    MissedReduction,
+    PerfLint,
+    unknownSpan,
+    spanEq,
+    instrTag,
+    instrSpan,
+    callDataOf,
+    lirTypeTag,
+    TAG_ARRAY,
+    TAG_STR,
+    innerOf,
+    deferBodyOf
+} from "./instr";
+import {
+    instrDst,
+    instrReads,
+    termReads,
+    callErrLocal
+} from "./reads";
+import {
+    DominatorTree,
+    BlockSet,
+    CfgFacts,
+    CfgSlot,
+    computeCfgFacts,
+    ensureCfgFacts,
+    computeDominators
+} from "./cfg";
+import {
+    DEF_TERM,
+    LcIntRes,
+    CountedLoop,
+    AffineForm,
+    analyzeCounted,
+    idxAffine
+} from "./loopcore";
+import {
+    MIN_ACCUM_TRIP,
+    LoopFacts,
+    AcNest3,
+    AcCoreRes,
+    ACCUM_UNTOUCHED,
+    ACCUM_V1,
+    ACCUM_PEEL,
+    accumulateInterchangeCoreWithDom
+} from "./loopaccum";
+
+export const P202_SCALE_PRODUCT: Int = 1024;
+export const P202_LARGE_TRIP: Int = 256;
+export const P202_MIN_TRIP: Int = 4;
+export const P202_INDEXOF_MIN_OUTER: Int = 64;
+const P202_MAX_BODY_INSTRS: Int = 128;
+const MAX_INDEXED_LOCAL: Int = 1000000;
+
+fn pfCodeOrd(code: PerfCode): Int {
+    switch code {
+        case.P101: return 0;
+        case.P102: return 1;
+        case.P201: return 2;
+        case.P202: return 3;
+        case.P203: return 4;
+    }
+}
+
+fn pfCodeOfDiag(code: PerfCode): Code {
+    switch code {
+        case.P101: return Code.P101;
+        case.P102: return Code.P102;
+        case.P201: return Code.P201;
+        case.P202: return Code.P202;
+        case.P203: return Code.P203;
+    }
+}
+
+fn pfNote(func: String, code: PerfCode, span: Span, message: String, hint: String): PerfLint {
+    return new PerfLint(func, code, span, message, hint);
+}
+
+export class PfTextRes {
+    let message: String;
+    let hint: String;
+
+    init(message: String, hint: String) {
+        this.message = message;
+        this.hint = hint;
+    }
+}
+
+fn pfFailText(reason: MissedReason, extra: String): PfTextRes {
+    switch reason {
+        case.Alias:
+        return new PfTextRes("reduction nest kept scalar (ijx order) because the input and output arrays may alias; the compiler cannot hoist the load. If aliasing is intended, ignore this. Otherwise use distinct arrays (or copy) so each input is read-only in the nest.", "give each input array a distinct allocation, or copy the input before the nest");
+        case.ZeroInit:
+        let message = "reduction nest kept scalar order because zero-initialization of the output could not be proven";
+        if extra.length() == 0 {
+            message = message + "; the allocation site is not provably zero-filled";
+        } else {
+            message = message + " (allocation site at " + extra + " not provably zero-filled)";
+        }
+        message = message + ". Zero-fill the output before the nest (or fill it in a counted loop) to enable accumulation form.";
+        return new PfTextRes(message, "zero-fill the output array in a counted loop immediately before the nest");
+        case.CostGate:
+        return new PfTextRes("reduction nest kept scalar order because the inner loop is not provably unit-stride after interchange / trip count below " + MIN_ACCUM_TRIP.toString() + ". If the trip count is a larger constant, hoist it to a named constant.", "make the middle-loop trip a constant of at least 16 with unit-stride access after interchange");
+        case.SubscriptRole:
+        return new PfTextRes("nest looks like a reduction but an operand index varies along an unexpected loop; interchange is not legal. No action available; reported so the missed optimization is visible.", "no source change enables this transform; the nest shape itself blocks interchange");
+    }
+}
+
+fn pfCountedTrip(cl: CountedLoop): LcIntRes {
+    let none = new LcIntRes(false, 0);
+    if cl.initKind != 0 {
+        return none;
+    }
+    let trip = cl.bound - cl.initC;
+    if trip >= 1 {
+        return new LcIntRes(true, trip);
+    }
+    return none;
+}
+
+fn pfBlockInstrCount(func: Function, blocks: BlockSet): Int {
+    let n = 0;
+    let list = blocks.iterList();
+    let i = 0;
+    while i < list.length() {
+        let b = list[i];
+        if b >= 0 && b < func.blocks.length() {
+            n = n + func.blocks[b].instrs.length();
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn pfHasConditionalExit(func: Function, inner: CountedLoop): Bool {
+    let list = inner.blocks.iterList();
+    let i = 0;
+    while i < list.length() {
+        let b = list[i];
+        if b != inner.header {
+            if b < 0 || b >= func.blocks.length() {
+                return false;
+            }
+            let thenBb = -1;
+            let elseBb = -1;
+            let isBrIf = false;
+            switch func.blocks[b].term {
+                case.BrIf(_, _, tb, eb):
+                thenBb = tb;
+                elseBb = eb;
+                isBrIf = true;
+                pass;
+                case.Ret(_):
+                isBrIf = false;
+                pass;
+                case.Br(_):
+                isBrIf = false;
+                pass;
+                case.BrErr(_, _, _, _, _, _):
+                isBrIf = false;
+                pass;
+                case.Switch(_, _, _, _):
+                isBrIf = false;
+                pass;
+                case.Throw(_, _, _):
+                isBrIf = false;
+                pass;
+                case.Rethrow(_, _, _, _):
+                isBrIf = false;
+                pass;
+                case.Unreachable(_):
+                isBrIf = false;
+                pass;
+            }
+            if isBrIf && (!inner.blocks.containsB(thenBb) || !inner.blocks.containsB(elseBb)) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class PfSiteRes {
+    let has: Bool;
+    let b: Int;
+    let i: Int;
+
+    init(has: Bool, b: Int, i: Int) {
+        this.has = has;
+        this.b = b;
+        this.i = i;
+    }
+}
+
+export class PfMaps {
+    let defB: Array<Array<Int>>;
+    let defI: Array<Array<Int>>;
+    let useB: Array<Array<Int>>;
+    let useI: Array<Array<Int>>;
+    let truncated: Bool;
+
+    init(defB: Array<Array<Int>>, defI: Array<Array<Int>>, useB: Array<Array<Int>>, useI: Array<Array<Int>>, truncated: Bool) {
+        this.defB = defB;
+        this.defI = defI;
+        this.useB = useB;
+        this.useI = useI;
+        this.truncated = truncated;
+    }
+}
+
+fn pfMapsPush(bs: Array<Array<Int>>, is2: Array<Array<Int>>, truncated: Array<Bool>, local: Int, b: Int, i: Int): Void {
+    if local >= MAX_INDEXED_LOCAL {
+        truncated[0] = true;
+        return;
+    }
+    if local < 0 {
+        return;
+    }
+    while local >= bs.length() {
+        let r1: Array<Int> = [];
+        let r2: Array<Int> = [];
+        bs.push(r1);
+        is2.push(r2);
+    }
+    bs[local].push(b);
+    is2[local].push(i);
+}
+
+fn pfFuncMaps(func: Function): PfMaps {
+    let defB: Array<Array<Int>> = [];
+    let defI: Array<Array<Int>> = [];
+    let useB: Array<Array<Int>> = [];
+    let useI: Array<Array<Int>> = [];
+    let truncated: Array<Bool> = [false];
+    let tmp: Array<Int> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins = block.instrs[ii];
+            let dst = instrDst(ins);
+            if dst >= 0 {
+                pfMapsPush(defB, defI, truncated, dst, bi, ii);
+            }
+            if instrTag(ins) == 38 {
+                let call = callDataOf(ins);
+                let di = 0;
+                while di < call.dsts.length() {
+                    pfMapsPush(defB, defI, truncated, call.dsts[di], bi, ii);
+                    di = di + 1;
+                }
+                let errLocal = callErrLocal(call);
+                if errLocal >= 0 {
+                    pfMapsPush(defB, defI, truncated, errLocal, bi, ii);
+                }
+            }
+            if instrTag(ins) == 9000 {
+                let body = deferBodyOf(ins);
+                let ni = 0;
+                while ni < body.length() {
+                    let ndst = instrDst(body[ni]);
+                    if ndst >= 0 {
+                        pfMapsPush(defB, defI, truncated, ndst, bi, ii);
+                    }
+                    ni = ni + 1;
+                }
+            }
+            tmp = [];
+            instrReads(ins, tmp);
+            let ti = 0;
+            while ti < tmp.length() {
+                pfMapsPush(useB, useI, truncated, tmp[ti], bi, ii);
+                ti = ti + 1;
+            }
+            ii = ii + 1;
+        }
+        tmp = [];
+        termReads(block.term, tmp);
+        let ti2 = 0;
+        while ti2 < tmp.length() {
+            pfMapsPush(useB, useI, truncated, tmp[ti2], bi, DEF_TERM);
+            ti2 = ti2 + 1;
+        }
+        switch block.term {
+            case.BrErr(_, _, _, catchBind, _, _):
+            pfMapsPush(defB, defI, truncated, catchBind, bi, DEF_TERM);
+            pass;
+            case.Ret(_):
+            pass;
+            case.Br(_):
+            pass;
+            case.BrIf(_, _, _, _):
+            pass;
+            case.Switch(_, _, _, _):
+            pass;
+            case.Throw(_, _, _):
+            pass;
+            case.Rethrow(_, _, _, _):
+            pass;
+            case.Unreachable(_):
+            pass;
+        }
+        bi = bi + 1;
+    }
+    return new PfMaps(defB, defI, useB, useI, truncated[0]);
+}
+
+fn pfDefRowB(maps: PfMaps, local: Int): Array<Int> {
+    if local < 0 || local >= maps.defB.length() {
+        let empty: Array<Int> = [];
+        return empty;
+    }
+    return maps.defB[local];
+}
+
+fn pfDefRowI(maps: PfMaps, local: Int): Array<Int> {
+    if local < 0 || local >= maps.defI.length() {
+        let empty: Array<Int> = [];
+        return empty;
+    }
+    return maps.defI[local];
+}
+
+fn pfUseRowB(maps: PfMaps, local: Int): Array<Int> {
+    if local < 0 || local >= maps.useB.length() {
+        let empty: Array<Int> = [];
+        return empty;
+    }
+    return maps.useB[local];
+}
+
+fn pfUseRowI(maps: PfMaps, local: Int): Array<Int> {
+    if local < 0 || local >= maps.useI.length() {
+        let empty: Array<Int> = [];
+        return empty;
+    }
+    return maps.useI[local];
+}
+
+fn pfUseCountIn(maps: PfMaps, local: Int): Int {
+    return pfUseRowB(maps, local).length();
+}
+
+fn pfSingleDefIn(maps: PfMaps, local: Int): PfSiteRes {
+    let none = new PfSiteRes(false, -1, -1);
+    let rowB = pfDefRowB(maps, local);
+    let rowI = pfDefRowI(maps, local);
+    if rowB.length() == 1 && rowI[0] != DEF_TERM {
+        return new PfSiteRes(true, rowB[0], rowI[0]);
+    }
+    return none;
+}
+
+fn pfSortSites(bs: Array<Int>, is2: Array<Int>): Void {
+    let si = 1;
+    while si < bs.length() {
+        let cb = bs[si];
+        let ci = is2[si];
+        let sj = si - 1;
+        while sj >= 0 && (bs[sj] > cb || (bs[sj] == cb && is2[sj] > ci)) {
+            bs[sj + 1] = bs[sj];
+            is2[sj + 1] = is2[sj];
+            sj = sj - 1;
+        }
+        bs[sj + 1] = cb;
+        is2[sj + 1] = ci;
+        si = si + 1;
+    }
+}
+
+export class PfSitesPair {
+    let bs: Array<Int>;
+    let is2: Array<Int>;
+
+    init(bs: Array<Int>, is2: Array<Int>) {
+        this.bs = bs;
+        this.is2 = is2;
+    }
+}
+
+fn pfDedupSites(bs: Array<Int>, is2: Array<Int>): PfSitesPair {
+    let outB: Array<Int> = [];
+    let outI: Array<Int> = [];
+    let i = 0;
+    while i < bs.length() {
+        if i == 0 || bs[i] != bs[i - 1] || is2[i] != is2[i - 1] {
+            outB.push(bs[i]);
+            outI.push(is2[i]);
+        }
+        i = i + 1;
+    }
+    return new PfSitesPair(outB, outI);
+}
+
+fn pfSingleDefUniq(maps: PfMaps, local: Int): PfSiteRes {
+    let none = new PfSiteRes(false, -1, -1);
+    let bs: Array<Int> = [];
+    let is2: Array<Int> = [];
+    let rowB = pfDefRowB(maps, local);
+    let rowI = pfDefRowI(maps, local);
+    let i = 0;
+    while i < rowB.length() {
+        bs.push(rowB[i]);
+        is2.push(rowI[i]);
+        i = i + 1;
+    }
+    pfSortSites(bs, is2);
+    let deduped = pfDedupSites(bs, is2);
+    bs = deduped.bs;
+    is2 = deduped.is2;
+    if bs.length() == 1 && is2[0] != DEF_TERM {
+        return new PfSiteRes(true, bs[0], is2[0]);
+    }
+    return none;
+}
+
+fn pfInstrAt(func: Function, b: Int, i: Int, found: Array<Bool>): Instr {
+    let dummy: Instr = Instr.Const(unknownSpan(), 0, Lit.Int(0));
+    if b < 0 || b >= func.blocks.length() {
+        return dummy;
+    }
+    let block = func.blocks[b];
+    if i < 0 || i >= block.instrs.length() {
+        return dummy;
+    }
+    found[0] = true;
+    return block.instrs[i];
+}
+
+export class PfArithRes {
+    let has: Bool;
+    let isAdd: Bool;
+    let isMul: Bool;
+    let isInt: Bool;
+    let dst: Int;
+    let lhs: Int;
+    let rhs: Int;
+    let span: Span;
+
+    init(has: Bool, isAdd: Bool, isMul: Bool, isInt: Bool, dst: Int, lhs: Int, rhs: Int, span: Span) {
+        this.has = has;
+        this.isAdd = isAdd;
+        this.isMul = isMul;
+        this.isInt = isInt;
+        this.dst = dst;
+        this.lhs = lhs;
+        this.rhs = rhs;
+        this.span = span;
+    }
+}
+
+fn pfArithOf(ins: Instr): PfArithRes {
+    let unk = unknownSpan();
+    let none = new PfArithRes(false, false, false, false, -1, -1, -1, unk);
+    switch ins {
+        case.Arith(sp, op, kind, dst, lhs, rhs):
+        let isIntK = false;
+        switch kind {
+            case.Int: isIntK = true;
+            pass;
+            case.UInt: isIntK = false;
+            pass;
+            case.Float(_): isIntK = false;
+            pass;
+        }
+        pass;
+        return new PfArithRes(true, op == ArithOp.Add, op == ArithOp.Mul, isIntK, dst, lhs, rhs, sp);
+        case.Const(_, _, _): return none;
+        case.Copy(_, _, _): return none;
+        case.Cast(_, _, _): return none;
+        case.Convert(_, _, _, _): return none;
+        case.Fma(_, _, _, _, _): return none;
+        case.Cmp(_, _, _, _, _, _): return none;
+        case.Not(_, _, _): return none;
+        case.Neg(_, _, _, _): return none;
+        case.Concat(_, _, _, _): return none;
+        case.ToStr(_, _, _): return none;
+        case.Range(_, _, _, _, _): return none;
+        case.Stride(_, _, _, _): return none;
+        case.ArrayNew(_, _, _, _): return none;
+        case.ArrayPush(_, _, _, _): return none;
+        case.ArrayPop(_, _, _): return none;
+        case.ArrayLen(_, _, _): return none;
+        case.ArrayGet(_, _, _, _, _, _): return none;
+        case.ArraySet(_, _, _, _, _, _): return none;
+        case.ObjNew(_, _, _, _): return none;
+        case.ObjNewArena(_, _, _, _, _): return none;
+        case.StackAlloc(_, _, _, _): return none;
+        case.EnumNew(_, _, _, _, _): return none;
+        case.EnumPayload(_, _, _, _): return none;
+        case.EnumTag(_, _, _): return none;
+        case.Extract(_, _, _, _, _): return none;
+        case.AddrOf(_, _, _): return none;
+        case.PtrLoad(_, _, _, _): return none;
+        case.PtrStore(_, _, _, _): return none;
+        case.RangeLo(_, _, _): return none;
+        case.RangeHi(_, _, _): return none;
+        case.RangeStep(_, _, _): return none;
+        case.GetField(_, _, _, _): return none;
+        case.GetFieldByName(_, _, _, _): return none;
+        case.SetField(_, _, _, _): return none;
+        case.SetFieldByName(_, _, _, _): return none;
+        case.ClosureNew(_, _, _, _, _, _): return none;
+        case.Call(_): return none;
+        case.GenRefOf(_, _, _): return none;
+        case.GenRefEmpty(_, _): return none;
+        case.GenRefGet(_, _, _): return none;
+        case.GenRefInvalidate(_, _): return none;
+        case.ThreadSpawn(_, _, _, _, _): return none;
+        case.ThreadJoin(_, _, _): return none;
+        case.PoolInit(_, _, _, _): return none;
+        case.PoolSubmit(_, _, _, _, _, _, _): return none;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return none;
+        case.PoolJoin(_, _): return none;
+        case.PoolShutdown(_, _): return none;
+        case.VecNew(_, _, _, _, _, _, _): return none;
+        case.VecSplat(_, _, _, _): return none;
+        case.VecExtract(_, _, _, _): return none;
+        case.VecInsert(_, _, _, _, _): return none;
+        case.VecArith(_, _, _, _, _, _): return none;
+        case.VecUnary(_, _, _, _): return none;
+        case.VecDot(_, _, _, _): return none;
+        case.ReleaseField(_, _, _, _): return none;
+        case.Retain(_, _, _): return none;
+        case.Release(_, _, _): return none;
+        case.ReleaseAs(_, _, _, _): return none;
+        case.Defer(_, _): return none;
+        case.RunDefers(_, _): return none;
+        case.Assert(_, _, _): return none;
+        case.Panic(_, _): return none;
+        case.StaticLoad(_, _, _): return none;
+        case.StaticStore(_, _, _): return none;
+        case.InlineAsm(_): return none;
+        case.AsmLabel(_, _): return none;
+    }
+}
+
+export class PfCmpRes {
+    let has: Bool;
+    let isEq: Bool;
+    let isInt: Bool;
+    let dst: Int;
+    let lhs: Int;
+    let rhs: Int;
+    let span: Span;
+
+    init(has: Bool, isEq: Bool, isInt: Bool, dst: Int, lhs: Int, rhs: Int, span: Span) {
+        this.has = has;
+        this.isEq = isEq;
+        this.isInt = isInt;
+        this.dst = dst;
+        this.lhs = lhs;
+        this.rhs = rhs;
+        this.span = span;
+    }
+}
+
+fn pfCmpOf(ins: Instr): PfCmpRes {
+    let unk = unknownSpan();
+    let none = new PfCmpRes(false, false, false, -1, -1, -1, unk);
+    switch ins {
+        case.Cmp(sp, op, kind, dst, lhs, rhs):
+        let isIntK = false;
+        switch kind {
+            case.Int: isIntK = true;
+            pass;
+            case.UInt: isIntK = false;
+            pass;
+            case.Float(_): isIntK = false;
+            pass;
+        }
+        pass;
+        return new PfCmpRes(true, op == CmpOp.Eq, isIntK, dst, lhs, rhs, sp);
+        case.Const(_, _, _): return none;
+        case.Copy(_, _, _): return none;
+        case.Cast(_, _, _): return none;
+        case.Convert(_, _, _, _): return none;
+        case.Arith(_, _, _, _, _, _): return none;
+        case.Fma(_, _, _, _, _): return none;
+        case.Not(_, _, _): return none;
+        case.Neg(_, _, _, _): return none;
+        case.Concat(_, _, _, _): return none;
+        case.ToStr(_, _, _): return none;
+        case.Range(_, _, _, _, _): return none;
+        case.Stride(_, _, _, _): return none;
+        case.ArrayNew(_, _, _, _): return none;
+        case.ArrayPush(_, _, _, _): return none;
+        case.ArrayPop(_, _, _): return none;
+        case.ArrayLen(_, _, _): return none;
+        case.ArrayGet(_, _, _, _, _, _): return none;
+        case.ArraySet(_, _, _, _, _, _): return none;
+        case.ObjNew(_, _, _, _): return none;
+        case.ObjNewArena(_, _, _, _, _): return none;
+        case.StackAlloc(_, _, _, _): return none;
+        case.EnumNew(_, _, _, _, _): return none;
+        case.EnumPayload(_, _, _, _): return none;
+        case.EnumTag(_, _, _): return none;
+        case.Extract(_, _, _, _, _): return none;
+        case.AddrOf(_, _, _): return none;
+        case.PtrLoad(_, _, _, _): return none;
+        case.PtrStore(_, _, _, _): return none;
+        case.RangeLo(_, _, _): return none;
+        case.RangeHi(_, _, _): return none;
+        case.RangeStep(_, _, _): return none;
+        case.GetField(_, _, _, _): return none;
+        case.GetFieldByName(_, _, _, _): return none;
+        case.SetField(_, _, _, _): return none;
+        case.SetFieldByName(_, _, _, _): return none;
+        case.ClosureNew(_, _, _, _, _, _): return none;
+        case.Call(_): return none;
+        case.GenRefOf(_, _, _): return none;
+        case.GenRefEmpty(_, _): return none;
+        case.GenRefGet(_, _, _): return none;
+        case.GenRefInvalidate(_, _): return none;
+        case.ThreadSpawn(_, _, _, _, _): return none;
+        case.ThreadJoin(_, _, _): return none;
+        case.PoolInit(_, _, _, _): return none;
+        case.PoolSubmit(_, _, _, _, _, _, _): return none;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return none;
+        case.PoolJoin(_, _): return none;
+        case.PoolShutdown(_, _): return none;
+        case.VecNew(_, _, _, _, _, _, _): return none;
+        case.VecSplat(_, _, _, _): return none;
+        case.VecExtract(_, _, _, _): return none;
+        case.VecInsert(_, _, _, _, _): return none;
+        case.VecArith(_, _, _, _, _, _): return none;
+        case.VecUnary(_, _, _, _): return none;
+        case.VecDot(_, _, _, _): return none;
+        case.ReleaseField(_, _, _, _): return none;
+        case.Retain(_, _, _): return none;
+        case.Release(_, _, _): return none;
+        case.ReleaseAs(_, _, _, _): return none;
+        case.Defer(_, _): return none;
+        case.RunDefers(_, _): return none;
+        case.Assert(_, _, _): return none;
+        case.Panic(_, _): return none;
+        case.StaticLoad(_, _, _): return none;
+        case.StaticStore(_, _, _): return none;
+        case.InlineAsm(_): return none;
+        case.AsmLabel(_, _): return none;
+    }
+}
+
+export class PfCopyRes {
+    let has: Bool;
+    let dst: Int;
+    let src: Int;
+
+    init(has: Bool, dst: Int, src: Int) {
+        this.has = has;
+        this.dst = dst;
+        this.src = src;
+    }
+}
+
+fn pfCopyOf(ins: Instr): PfCopyRes {
+    let none = new PfCopyRes(false, -1, -1);
+    switch ins {
+        case.Copy(_, dst, src): return new PfCopyRes(true, dst, src);
+        case.Const(_, _, _): return none;
+        case.Cast(_, _, _): return none;
+        case.Convert(_, _, _, _): return none;
+        case.Arith(_, _, _, _, _, _): return none;
+        case.Fma(_, _, _, _, _): return none;
+        case.Cmp(_, _, _, _, _, _): return none;
+        case.Not(_, _, _): return none;
+        case.Neg(_, _, _, _): return none;
+        case.Concat(_, _, _, _): return none;
+        case.ToStr(_, _, _): return none;
+        case.Range(_, _, _, _, _): return none;
+        case.Stride(_, _, _, _): return none;
+        case.ArrayNew(_, _, _, _): return none;
+        case.ArrayPush(_, _, _, _): return none;
+        case.ArrayPop(_, _, _): return none;
+        case.ArrayLen(_, _, _): return none;
+        case.ArrayGet(_, _, _, _, _, _): return none;
+        case.ArraySet(_, _, _, _, _, _): return none;
+        case.ObjNew(_, _, _, _): return none;
+        case.ObjNewArena(_, _, _, _, _): return none;
+        case.StackAlloc(_, _, _, _): return none;
+        case.EnumNew(_, _, _, _, _): return none;
+        case.EnumPayload(_, _, _, _): return none;
+        case.EnumTag(_, _, _): return none;
+        case.Extract(_, _, _, _, _): return none;
+        case.AddrOf(_, _, _): return none;
+        case.PtrLoad(_, _, _, _): return none;
+        case.PtrStore(_, _, _, _): return none;
+        case.RangeLo(_, _, _): return none;
+        case.RangeHi(_, _, _): return none;
+        case.RangeStep(_, _, _): return none;
+        case.GetField(_, _, _, _): return none;
+        case.GetFieldByName(_, _, _, _): return none;
+        case.SetField(_, _, _, _): return none;
+        case.SetFieldByName(_, _, _, _): return none;
+        case.ClosureNew(_, _, _, _, _, _): return none;
+        case.Call(_): return none;
+        case.GenRefOf(_, _, _): return none;
+        case.GenRefEmpty(_, _): return none;
+        case.GenRefGet(_, _, _): return none;
+        case.GenRefInvalidate(_, _): return none;
+        case.ThreadSpawn(_, _, _, _, _): return none;
+        case.ThreadJoin(_, _, _): return none;
+        case.PoolInit(_, _, _, _): return none;
+        case.PoolSubmit(_, _, _, _, _, _, _): return none;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return none;
+        case.PoolJoin(_, _): return none;
+        case.PoolShutdown(_, _): return none;
+        case.VecNew(_, _, _, _, _, _, _): return none;
+        case.VecSplat(_, _, _, _): return none;
+        case.VecExtract(_, _, _, _): return none;
+        case.VecInsert(_, _, _, _, _): return none;
+        case.VecArith(_, _, _, _, _, _): return none;
+        case.VecUnary(_, _, _, _): return none;
+        case.VecDot(_, _, _, _): return none;
+        case.ReleaseField(_, _, _, _): return none;
+        case.Retain(_, _, _): return none;
+        case.Release(_, _, _): return none;
+        case.ReleaseAs(_, _, _, _): return none;
+        case.Defer(_, _): return none;
+        case.RunDefers(_, _): return none;
+        case.Assert(_, _, _): return none;
+        case.Panic(_, _): return none;
+        case.StaticLoad(_, _, _): return none;
+        case.StaticStore(_, _, _): return none;
+        case.InlineAsm(_): return none;
+        case.AsmLabel(_, _): return none;
+    }
+}
+
+export class PfGetRes {
+    let has: Bool;
+    let dst: Int;
+    let arr: Int;
+    let index: Int;
+
+    init(has: Bool, dst: Int, arr: Int, index: Int) {
+        this.has = has;
+        this.dst = dst;
+        this.arr = arr;
+        this.index = index;
+    }
+}
+
+fn pfGetOf(ins: Instr): PfGetRes {
+    let none = new PfGetRes(false, -1, -1, -1);
+    switch ins {
+        case.ArrayGet(_, dst, arr, index, _, _): return new PfGetRes(true, dst, arr, index);
+        case.Const(_, _, _): return none;
+        case.Copy(_, _, _): return none;
+        case.Cast(_, _, _): return none;
+        case.Convert(_, _, _, _): return none;
+        case.Arith(_, _, _, _, _, _): return none;
+        case.Fma(_, _, _, _, _): return none;
+        case.Cmp(_, _, _, _, _, _): return none;
+        case.Not(_, _, _): return none;
+        case.Neg(_, _, _, _): return none;
+        case.Concat(_, _, _, _): return none;
+        case.ToStr(_, _, _): return none;
+        case.Range(_, _, _, _, _): return none;
+        case.Stride(_, _, _, _): return none;
+        case.ArrayNew(_, _, _, _): return none;
+        case.ArrayPush(_, _, _, _): return none;
+        case.ArrayPop(_, _, _): return none;
+        case.ArrayLen(_, _, _): return none;
+        case.ArraySet(_, _, _, _, _, _): return none;
+        case.ObjNew(_, _, _, _): return none;
+        case.ObjNewArena(_, _, _, _, _): return none;
+        case.StackAlloc(_, _, _, _): return none;
+        case.EnumNew(_, _, _, _, _): return none;
+        case.EnumPayload(_, _, _, _): return none;
+        case.EnumTag(_, _, _): return none;
+        case.Extract(_, _, _, _, _): return none;
+        case.AddrOf(_, _, _): return none;
+        case.PtrLoad(_, _, _, _): return none;
+        case.PtrStore(_, _, _, _): return none;
+        case.RangeLo(_, _, _): return none;
+        case.RangeHi(_, _, _): return none;
+        case.RangeStep(_, _, _): return none;
+        case.GetField(_, _, _, _): return none;
+        case.GetFieldByName(_, _, _, _): return none;
+        case.SetField(_, _, _, _): return none;
+        case.SetFieldByName(_, _, _, _): return none;
+        case.ClosureNew(_, _, _, _, _, _): return none;
+        case.Call(_): return none;
+        case.GenRefOf(_, _, _): return none;
+        case.GenRefEmpty(_, _): return none;
+        case.GenRefGet(_, _, _): return none;
+        case.GenRefInvalidate(_, _): return none;
+        case.ThreadSpawn(_, _, _, _, _): return none;
+        case.ThreadJoin(_, _, _): return none;
+        case.PoolInit(_, _, _, _): return none;
+        case.PoolSubmit(_, _, _, _, _, _, _): return none;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return none;
+        case.PoolJoin(_, _): return none;
+        case.PoolShutdown(_, _): return none;
+        case.VecNew(_, _, _, _, _, _, _): return none;
+        case.VecSplat(_, _, _, _): return none;
+        case.VecExtract(_, _, _, _): return none;
+        case.VecInsert(_, _, _, _, _): return none;
+        case.VecArith(_, _, _, _, _, _): return none;
+        case.VecUnary(_, _, _, _): return none;
+        case.VecDot(_, _, _, _): return none;
+        case.ReleaseField(_, _, _, _): return none;
+        case.Retain(_, _, _): return none;
+        case.Release(_, _, _): return none;
+        case.ReleaseAs(_, _, _, _): return none;
+        case.Defer(_, _): return none;
+        case.RunDefers(_, _): return none;
+        case.Assert(_, _, _): return none;
+        case.Panic(_, _): return none;
+        case.StaticLoad(_, _, _): return none;
+        case.StaticStore(_, _, _): return none;
+        case.InlineAsm(_): return none;
+        case.AsmLabel(_, _): return none;
+    }
+}
+
+export class PfSetRes {
+    let has: Bool;
+    let arr: Int;
+    let index: Int;
+    let value: Int;
+    let span: Span;
+
+    init(has: Bool, arr: Int, index: Int, value: Int, span: Span) {
+        this.has = has;
+        this.arr = arr;
+        this.index = index;
+        this.value = value;
+        this.span = span;
+    }
+}
+
+fn pfSetOf(ins: Instr): PfSetRes {
+    let unk = unknownSpan();
+    let none = new PfSetRes(false, -1, -1, -1, unk);
+    switch ins {
+        case.ArraySet(sp, arr, index, value, _, _): return new PfSetRes(true, arr, index, value, sp);
+        case.Const(_, _, _): return none;
+        case.Copy(_, _, _): return none;
+        case.Cast(_, _, _): return none;
+        case.Convert(_, _, _, _): return none;
+        case.Arith(_, _, _, _, _, _): return none;
+        case.Fma(_, _, _, _, _): return none;
+        case.Cmp(_, _, _, _, _, _): return none;
+        case.Not(_, _, _): return none;
+        case.Neg(_, _, _, _): return none;
+        case.Concat(_, _, _, _): return none;
+        case.ToStr(_, _, _): return none;
+        case.Range(_, _, _, _, _): return none;
+        case.Stride(_, _, _, _): return none;
+        case.ArrayNew(_, _, _, _): return none;
+        case.ArrayPush(_, _, _, _): return none;
+        case.ArrayPop(_, _, _): return none;
+        case.ArrayLen(_, _, _): return none;
+        case.ArrayGet(_, _, _, _, _, _): return none;
+        case.ObjNew(_, _, _, _): return none;
+        case.ObjNewArena(_, _, _, _, _): return none;
+        case.StackAlloc(_, _, _, _): return none;
+        case.EnumNew(_, _, _, _, _): return none;
+        case.EnumPayload(_, _, _, _): return none;
+        case.EnumTag(_, _, _): return none;
+        case.Extract(_, _, _, _, _): return none;
+        case.AddrOf(_, _, _): return none;
+        case.PtrLoad(_, _, _, _): return none;
+        case.PtrStore(_, _, _, _): return none;
+        case.RangeLo(_, _, _): return none;
+        case.RangeHi(_, _, _): return none;
+        case.RangeStep(_, _, _): return none;
+        case.GetField(_, _, _, _): return none;
+        case.GetFieldByName(_, _, _, _): return none;
+        case.SetField(_, _, _, _): return none;
+        case.SetFieldByName(_, _, _, _): return none;
+        case.ClosureNew(_, _, _, _, _, _): return none;
+        case.Call(_): return none;
+        case.GenRefOf(_, _, _): return none;
+        case.GenRefEmpty(_, _): return none;
+        case.GenRefGet(_, _, _): return none;
+        case.GenRefInvalidate(_, _): return none;
+        case.ThreadSpawn(_, _, _, _, _): return none;
+        case.ThreadJoin(_, _, _): return none;
+        case.PoolInit(_, _, _, _): return none;
+        case.PoolSubmit(_, _, _, _, _, _, _): return none;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return none;
+        case.PoolJoin(_, _): return none;
+        case.PoolShutdown(_, _): return none;
+        case.VecNew(_, _, _, _, _, _, _): return none;
+        case.VecSplat(_, _, _, _): return none;
+        case.VecExtract(_, _, _, _): return none;
+        case.VecInsert(_, _, _, _, _): return none;
+        case.VecArith(_, _, _, _, _, _): return none;
+        case.VecUnary(_, _, _, _): return none;
+        case.VecDot(_, _, _, _): return none;
+        case.ReleaseField(_, _, _, _): return none;
+        case.Retain(_, _, _): return none;
+        case.Release(_, _, _): return none;
+        case.ReleaseAs(_, _, _, _): return none;
+        case.Defer(_, _): return none;
+        case.RunDefers(_, _): return none;
+        case.Assert(_, _, _): return none;
+        case.Panic(_, _): return none;
+        case.StaticLoad(_, _, _): return none;
+        case.StaticStore(_, _, _): return none;
+        case.InlineAsm(_): return none;
+        case.AsmLabel(_, _): return none;
+    }
+}
+
+fn pfConstIntOf(ins: Instr): LcIntRes {
+    let none = new LcIntRes(false, 0);
+    switch ins {
+        case.Const(_, _, lit):
+        switch lit {
+            case.Int(v):
+            return new LcIntRes(true, v);
+            case.UInt(_):
+            return none;
+            case.Float(_, _):
+            return none;
+            case.Bool(_):
+            return none;
+            case.Str(_):
+            return none;
+            case.Null:
+            return none;
+        }
+        pass;
+        return none;
+        case.Copy(_, _, _): return none;
+        case.Cast(_, _, _): return none;
+        case.Convert(_, _, _, _): return none;
+        case.Arith(_, _, _, _, _, _): return none;
+        case.Fma(_, _, _, _, _): return none;
+        case.Cmp(_, _, _, _, _, _): return none;
+        case.Not(_, _, _): return none;
+        case.Neg(_, _, _, _): return none;
+        case.Concat(_, _, _, _): return none;
+        case.ToStr(_, _, _): return none;
+        case.Range(_, _, _, _, _): return none;
+        case.Stride(_, _, _, _): return none;
+        case.ArrayNew(_, _, _, _): return none;
+        case.ArrayPush(_, _, _, _): return none;
+        case.ArrayPop(_, _, _): return none;
+        case.ArrayLen(_, _, _): return none;
+        case.ArrayGet(_, _, _, _, _, _): return none;
+        case.ArraySet(_, _, _, _, _, _): return none;
+        case.ObjNew(_, _, _, _): return none;
+        case.ObjNewArena(_, _, _, _, _): return none;
+        case.StackAlloc(_, _, _, _): return none;
+        case.EnumNew(_, _, _, _, _): return none;
+        case.EnumPayload(_, _, _, _): return none;
+        case.EnumTag(_, _, _): return none;
+        case.Extract(_, _, _, _, _): return none;
+        case.AddrOf(_, _, _): return none;
+        case.PtrLoad(_, _, _, _): return none;
+        case.PtrStore(_, _, _, _): return none;
+        case.RangeLo(_, _, _): return none;
+        case.RangeHi(_, _, _): return none;
+        case.RangeStep(_, _, _): return none;
+        case.GetField(_, _, _, _): return none;
+        case.GetFieldByName(_, _, _, _): return none;
+        case.SetField(_, _, _, _): return none;
+        case.SetFieldByName(_, _, _, _): return none;
+        case.ClosureNew(_, _, _, _, _, _): return none;
+        case.Call(_): return none;
+        case.GenRefOf(_, _, _): return none;
+        case.GenRefEmpty(_, _): return none;
+        case.GenRefGet(_, _, _): return none;
+        case.GenRefInvalidate(_, _): return none;
+        case.ThreadSpawn(_, _, _, _, _): return none;
+        case.ThreadJoin(_, _, _): return none;
+        case.PoolInit(_, _, _, _): return none;
+        case.PoolSubmit(_, _, _, _, _, _, _): return none;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return none;
+        case.PoolJoin(_, _): return none;
+        case.PoolShutdown(_, _): return none;
+        case.VecNew(_, _, _, _, _, _, _): return none;
+        case.VecSplat(_, _, _, _): return none;
+        case.VecExtract(_, _, _, _): return none;
+        case.VecInsert(_, _, _, _, _): return none;
+        case.VecArith(_, _, _, _, _, _): return none;
+        case.VecUnary(_, _, _, _): return none;
+        case.VecDot(_, _, _, _): return none;
+        case.ReleaseField(_, _, _, _): return none;
+        case.Retain(_, _, _): return none;
+        case.Release(_, _, _): return none;
+        case.ReleaseAs(_, _, _, _): return none;
+        case.Defer(_, _): return none;
+        case.RunDefers(_, _): return none;
+        case.Assert(_, _, _): return none;
+        case.Panic(_, _): return none;
+        case.StaticLoad(_, _, _): return none;
+        case.StaticStore(_, _, _): return none;
+        case.InlineAsm(_): return none;
+        case.AsmLabel(_, _): return none;
+    }
+}
+
+fn pfIsIndexofBuiltin(name: String): Bool {
+    return name == "__rnx_string_index_of" || name == "__rnx_string_index_of_from";
+}
+
+fn pfCallBuiltinName(ins: Instr): String {
+    if instrTag(ins) != 38 {
+        return "";
+    }
+    let call = callDataOf(ins);
+    switch call.target {
+        case.Builtin(n): return n;
+        case.Fn(_): return "";
+        case.Method(_, _): return "";
+        case.Dyn(_, _): return "";
+        case.Value(_): return "";
+        case.Foreign(_, _): return "";
+    }
+}
+
+fn pfSortedBlockList(blocks: BlockSet): Array<Int> {
+    let list = blocks.iterList();
+    let si = 1;
+    while si < list.length() {
+        let cur = list[si];
+        let sj = si - 1;
+        while sj >= 0 && list[sj] > cur {
+            list[sj + 1] = list[sj];
+            sj = sj - 1;
+        }
+        list[sj + 1] = cur;
+        si = si + 1;
+    }
+    return list;
+}
+
+fn pfBlockSetEq(a: BlockSet, b: BlockSet): Bool {
+    let la = a.iterList();
+    let lb = b.iterList();
+    if la.length() != lb.length() {
+        return false;
+    }
+    let i = 0;
+    while i < la.length() {
+        if la[i] != lb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pfScanSide(func: Function, maps: PfMaps, dom: DominatorTree, inner: CountedLoop, operand: Int, cmpBlock: Int, cmpIdx: Int): LcIntRes {
+    let none = new LcIntRes(false, 0);
+    let sd = pfSingleDefUniq(maps, operand);
+    if !sd.has {
+        return none;
+    }
+    let db = sd.b;
+    let di = sd.i;
+    if !inner.blocks.containsB(db) {
+        return none;
+    }
+    let dominates = (db == cmpBlock && di < cmpIdx) || (db != cmpBlock && dom.dominates(db, cmpBlock));
+    if !dominates {
+        return none;
+    }
+    let found: Array<Bool> = [false];
+    let ins: Instr = pfInstrAt(func, db, di, found);
+    if !found[0] {
+        return none;
+    }
+    let gr = pfGetOf(ins);
+    if !gr.has {
+        return none;
+    }
+    let nest: Array<CountedLoop> = [inner];
+    let formOpt: AffineForm? = idxAffine(func, nest, dom, db, di, gr.index, 0);
+    if formOpt == null {
+        return none;
+    }
+    let form = formOpt as AffineForm;
+    if form.locs.length() == 0 {
+        return none;
+    }
+    let allIv = true;
+    let i = 0;
+    while i < form.locs.length() {
+        if form.locs[i] != inner.iv {
+            allIv = false;
+        }
+        i = i + 1;
+    }
+    if allIv {
+        return new LcIntRes(true, gr.arr);
+    }
+    return none;
+}
+
+fn pfInvariantSide(func: Function, maps: PfMaps, dom: DominatorTree, inner: CountedLoop, operand: Int): Bool {
+    let sd = pfSingleDefUniq(maps, operand);
+    if !sd.has {
+        return false;
+    }
+    let found: Array<Bool> = [false];
+    let ins: Instr = pfInstrAt(func, sd.b, sd.i, found);
+    if !found[0] {
+        return false;
+    }
+    let cres = pfConstIntOf(ins);
+    if cres.has {
+        return true;
+    }
+    if inner.blocks.containsB(sd.b) {
+        return false;
+    }
+    return dom.dominates(sd.b, inner.header);
+}
+
+export class PfScanCompare {
+    let has: Bool;
+    let span: Span;
+    let siteB: Int;
+    let siteI: Int;
+    let lhs: Int;
+    let rhs: Int;
+    let isStr: Bool;
+
+    init(has: Bool, span: Span, siteB: Int, siteI: Int, lhs: Int, rhs: Int, isStr: Bool) {
+        this.has = has;
+        this.span = span;
+        this.siteB = siteB;
+        this.siteI = siteI;
+        this.lhs = lhs;
+        this.rhs = rhs;
+        this.isStr = isStr;
+    }
+}
+
+fn pfInnerScanCompare(func: Function, inner: CountedLoop): PfScanCompare {
+    let unk = unknownSpan();
+    let none = new PfScanCompare(false, unk, -1, -1, -1, -1, false);
+    let mutHolder: Array<PfScanCompare> = [none];
+    let ordered = pfSortedBlockList(inner.blocks);
+    let bi = 0;
+    while bi < ordered.length() {
+        let b = ordered[bi];
+        if b < 0 || b >= func.blocks.length() {
+            return none;
+        }
+        let block = func.blocks[b];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins = block.instrs[ii];
+            let cr = pfCmpOf(ins);
+            let cand = new PfScanCompare(false, unk, -1, -1, -1, -1, false);
+            let hasCand = false;
+            let candOut = cand;
+            if cr.has && cr.isEq {
+                if !cr.isInt {
+                    return none;
+                }
+                candOut = new PfScanCompare(true, cr.span, b, ii, cr.lhs, cr.rhs, false);
+                hasCand = true;
+            } else if instrTag(ins) == 38 {
+                let call = callDataOf(ins);
+                let bname = pfCallBuiltinName(ins);
+                if bname == "streq" && call.args.length() == 2 && call.dsts.length() == 1 {
+                    candOut = new PfScanCompare(true, call.span, b, ii, call.args[0], call.args[1], true);
+                    hasCand = true;
+                }
+            }
+            if hasCand {
+                if mutHolder[0].has {
+                    return none;
+                }
+                mutHolder[0] = candOut;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return mutHolder[0];
+}
+
+fn pfInnerScanVeto(func: Function, inner: CountedLoop): Bool {
+    let ordered = pfSortedBlockList(inner.blocks);
+    let bi = 0;
+    while bi < ordered.length() {
+        let b = ordered[bi];
+        if b >= 0 && b < func.blocks.length() {
+            let block = func.blocks[b];
+            let ii = 0;
+            while ii < block.instrs.length() {
+                let ins = block.instrs[ii];
+                if instrTag(ins) == 38 {
+                    let bname = pfCallBuiltinName(ins);
+                    if !(bname == "streq" || pfIsIndexofBuiltin(bname)) {
+                        return true;
+                    }
+                }
+                ii = ii + 1;
+            }
+        }
+        bi = bi + 1;
+    }
+    return false;
+}
+
+export class PfLintRes {
+    let has: Bool;
+    let lint: PerfLint;
+
+    init(has: Bool, lint: PerfLint) {
+        this.has = has;
+        this.lint = lint;
+    }
+}
+
+fn pfDummyLint(func: Function): PerfLint {
+    return new PerfLint(func.name, PerfCode.P202, unknownSpan(), "", "");
+}
+
+fn pfMatchInnerScan(func: Function, maps: PfMaps, dom: DominatorTree, inner: CountedLoop, outerTrip: Int, innerTrip: Int): PfLintRes {
+    let none = new PfLintRes(false, pfDummyLint(func));
+    let product = outerTrip * innerTrip;
+    let bigEnough = product >= P202_SCALE_PRODUCT || (outerTrip >= P202_LARGE_TRIP && innerTrip >= P202_MIN_TRIP) || (innerTrip >= P202_LARGE_TRIP && outerTrip >= P202_MIN_TRIP);
+    if !bigEnough {
+        return none;
+    }
+    if pfBlockInstrCount(func, inner.blocks) > P202_MAX_BODY_INSTRS {
+        return none;
+    }
+    if pfInnerScanVeto(func, inner) {
+        return none;
+    }
+    let cmp = pfInnerScanCompare(func, inner);
+    if !cmp.has {
+        return none;
+    }
+    if spanEq(cmp.span, unknownSpan()) {
+        return none;
+    }
+    let leftScan = pfScanSide(func, maps, dom, inner, cmp.lhs, cmp.siteB, cmp.siteI);
+    let rightScan = pfScanSide(func, maps, dom, inner, cmp.rhs, cmp.siteB, cmp.siteI);
+    let leftInv = pfInvariantSide(func, maps, dom, inner, cmp.lhs);
+    let rightInv = pfInvariantSide(func, maps, dom, inner, cmp.rhs);
+    let arr = -1;
+    if leftScan.has && !rightScan.has && rightInv {
+        arr = leftScan.v;
+    } else if !leftScan.has && rightScan.has && leftInv {
+        arr = rightScan.v;
+    } else {
+        return none;
+    }
+    if !pfHasConditionalExit(func, inner) {
+        return none;
+    }
+    let what = "array";
+    if cmp.isStr {
+        what = "string";
+    } else if arr >= 0 && arr < func.locals.length() {
+        let ty = func.locals[arr];
+        if lirTypeTag(ty) == TAG_ARRAY {
+            let innerTy = innerOf(ty);
+            if lirTypeTag(innerTy) == TAG_STR {
+                what = "string";
+            }
+        }
+    }
+    let message = "linear scan over " + what + " of length " + innerTrip.toString() + " inside loop of " + outerTrip.toString() + " iterations (~" + product.toString() + " comparisons); this is quadratic.";
+    let lint = new PerfLint(func.name, PerfCode.P202, cmp.span, message, "Hoist the scan out of the loop, or build a lookup table (object/dictionary keyed by the compared field) once before the loop and probe it inside.");
+    return new PfLintRes(true, lint);
+}
+
+fn pfIvForwardReach(func: Function, outer: CountedLoop): Array<Bool> {
+    let setFlags: Array<Bool> = [];
+    let zi = 0;
+    while zi < func.locals.length() {
+        setFlags.push(false);
+        zi = zi + 1;
+    }
+    let setLen = 0;
+    if outer.iv >= 0 && outer.iv < setFlags.length() {
+        setFlags[outer.iv] = true;
+        setLen = 1;
+    }
+    let ordered = pfSortedBlockList(outer.blocks);
+    let tmp: Array<Int> = [];
+    let iterGuard = 0;
+    let growing = true;
+    while growing && iterGuard < 100000 {
+        iterGuard = iterGuard + 1;
+        let before = setLen;
+        let bi = 0;
+        while bi < ordered.length() {
+            let b = ordered[bi];
+            if b >= 0 && b < func.blocks.length() {
+                let block = func.blocks[b];
+                let ii = 0;
+                while ii < block.instrs.length() {
+                    let ins = block.instrs[ii];
+                    tmp = [];
+                    instrReads(ins, tmp);
+                    let readsSeed = false;
+                    let ti = 0;
+                    while ti < tmp.length() {
+                        let l = tmp[ti];
+                        if l >= 0 && l < setFlags.length() && setFlags[l] {
+                            readsSeed = true;
+                        }
+                        ti = ti + 1;
+                    }
+                    if readsSeed {
+                        let dst = instrDst(ins);
+                        if dst >= 0 && dst < setFlags.length() && !setFlags[dst] {
+                            setFlags[dst] = true;
+                            setLen = setLen + 1;
+                        }
+                        if instrTag(ins) == 38 {
+                            let call = callDataOf(ins);
+                            let di = 0;
+                            while di < call.dsts.length() {
+                                let dl = call.dsts[di];
+                                if dl >= 0 && dl < setFlags.length() && !setFlags[dl] {
+                                    setFlags[dl] = true;
+                                    setLen = setLen + 1;
+                                }
+                                di = di + 1;
+                            }
+                            let errLocal = callErrLocal(call);
+                            if errLocal >= 0 && errLocal < setFlags.length() && !setFlags[errLocal] {
+                                setFlags[errLocal] = true;
+                                setLen = setLen + 1;
+                            }
+                        }
+                    }
+                    ii = ii + 1;
+                }
+            }
+            bi = bi + 1;
+        }
+        if setLen == before {
+            growing = false;
+        }
+    }
+    return setFlags;
+}
+
+fn pfMatchIndexof(func: Function, outer: CountedLoop, outerTrip: Int, skipBlocks: Array<Bool>): Array<PerfLint> {
+    let out: Array<PerfLint> = [];
+    if outerTrip < P202_INDEXOF_MIN_OUTER {
+        return out;
+    }
+    let varying = pfIvForwardReach(func, outer);
+    let ordered = pfSortedBlockList(outer.blocks);
+    let bi = 0;
+    while bi < ordered.length() {
+        let b = ordered[bi];
+        if b >= 0 && b < skipBlocks.length() && skipBlocks[b] {
+            bi = bi + 1;
+            continue;
+        }
+        if b >= 0 && b < func.blocks.length() {
+            let block = func.blocks[b];
+            let ii = 0;
+            while ii < block.instrs.length() {
+                let ins = block.instrs[ii];
+                if instrTag(ins) == 38 {
+                    let bname = pfCallBuiltinName(ins);
+                    if pfIsIndexofBuiltin(bname) {
+                        let call = callDataOf(ins);
+                        if !spanEq(call.span, unknownSpan()) {
+                            let anyVarying = false;
+                            let ai = 0;
+                            while ai < call.args.length() {
+                                let a = call.args[ai];
+                                if a >= 0 && a < varying.length() && varying[a] {
+                                    anyVarying = true;
+                                }
+                                ai = ai + 1;
+                            }
+                            if anyVarying {
+                                out.push(new PerfLint(func.name, PerfCode.P202, call.span, "string search (indexOf) inside loop of " + outerTrip.toString() + " iterations; each call scans the haystack, so total work grows with the trip count times the haystack length.", "replace per-iteration indexOf with a precomputed position table or a single pass."));
+                            }
+                        }
+                    }
+                }
+                ii = ii + 1;
+            }
+        }
+        bi = bi + 1;
+    }
+    return out;
+}
+
+fn pfConcatRebuildSpan(func: Function, maps: PfMaps, blocks: BlockSet, acc: Int, start: Int): AcSpanRes2 {
+    let unk = unknownSpan();
+    let none = new AcSpanRes2(false, unk);
+    let cur = start;
+    let iterN = 8;
+    let step = 0;
+    while step < iterN {
+        let sd = pfSingleDefUniq(maps, cur);
+        if !sd.has {
+            return none;
+        }
+        let found: Array<Bool> = [false];
+        let ins: Instr = pfInstrAt(func, sd.b, sd.i, found);
+        if !found[0] {
+            return none;
+        }
+        let cp = pfCopyOf(ins);
+        if cp.has && cp.dst == cur {
+            cur = cp.src;
+            step = step + 1;
+            continue;
+        }
+        switch ins {
+            case.Concat(sp, dst, lhs, rhs):
+            if dst != cur {
+                return none;
+            }
+            if !blocks.containsB(sd.b) || spanEq(sp, unk) {
+                return none;
+            }
+            if lhs == acc || rhs == acc {
+                return new AcSpanRes2(true, sp);
+            }
+            return none;
+            case.Call(_):
+            let bname = pfCallBuiltinName(ins);
+            if bname == "__rnx_string_concat" {
+                let call = callDataOf(ins);
+                if call.dsts.length() == 1 && call.dsts[0] == cur {
+                    if !blocks.containsB(sd.b) || spanEq(call.span, unk) {
+                        return none;
+                    }
+                    let hasAcc = false;
+                    let ai = 0;
+                    while ai < call.args.length() {
+                        if call.args[ai] == acc {
+                            hasAcc = true;
+                        }
+                        ai = ai + 1;
+                    }
+                    if hasAcc {
+                        return new AcSpanRes2(true, call.span);
+                    }
+                    return none;
+                }
+            }
+            return none;
+            case.Const(_, _, _): return none;
+            case.Copy(_, _, _): return none;
+            case.Cast(_, _, _): return none;
+            case.Convert(_, _, _, _): return none;
+            case.Arith(_, _, _, _, _, _): return none;
+            case.Fma(_, _, _, _, _): return none;
+            case.Cmp(_, _, _, _, _, _): return none;
+            case.Not(_, _, _): return none;
+            case.Neg(_, _, _, _): return none;
+            case.ToStr(_, _, _): return none;
+            case.Range(_, _, _, _, _): return none;
+            case.Stride(_, _, _, _): return none;
+            case.ArrayNew(_, _, _, _): return none;
+            case.ArrayPush(_, _, _, _): return none;
+            case.ArrayPop(_, _, _): return none;
+            case.ArrayLen(_, _, _): return none;
+            case.ArrayGet(_, _, _, _, _, _): return none;
+            case.ArraySet(_, _, _, _, _, _): return none;
+            case.ObjNew(_, _, _, _): return none;
+            case.ObjNewArena(_, _, _, _, _): return none;
+            case.StackAlloc(_, _, _, _): return none;
+            case.EnumNew(_, _, _, _, _): return none;
+            case.EnumPayload(_, _, _, _): return none;
+            case.EnumTag(_, _, _): return none;
+            case.Extract(_, _, _, _, _): return none;
+            case.AddrOf(_, _, _): return none;
+            case.PtrLoad(_, _, _, _): return none;
+            case.PtrStore(_, _, _, _): return none;
+            case.RangeLo(_, _, _): return none;
+            case.RangeHi(_, _, _): return none;
+            case.RangeStep(_, _, _): return none;
+            case.GetField(_, _, _, _): return none;
+            case.GetFieldByName(_, _, _, _): return none;
+            case.SetField(_, _, _, _): return none;
+            case.SetFieldByName(_, _, _, _): return none;
+            case.ClosureNew(_, _, _, _, _, _): return none;
+            case.GenRefOf(_, _, _): return none;
+            case.GenRefEmpty(_, _): return none;
+            case.GenRefGet(_, _, _): return none;
+            case.GenRefInvalidate(_, _): return none;
+            case.ThreadSpawn(_, _, _, _, _): return none;
+            case.ThreadJoin(_, _, _): return none;
+            case.PoolInit(_, _, _, _): return none;
+            case.PoolSubmit(_, _, _, _, _, _, _): return none;
+            case.PoolParallelFor(_, _, _, _, _, _, _): return none;
+            case.PoolJoin(_, _): return none;
+            case.PoolShutdown(_, _): return none;
+            case.VecNew(_, _, _, _, _, _, _): return none;
+            case.VecSplat(_, _, _, _): return none;
+            case.VecExtract(_, _, _, _): return none;
+            case.VecInsert(_, _, _, _, _): return none;
+            case.VecArith(_, _, _, _, _, _): return none;
+            case.VecUnary(_, _, _, _): return none;
+            case.VecDot(_, _, _, _): return none;
+            case.ReleaseField(_, _, _, _): return none;
+            case.Retain(_, _, _): return none;
+            case.Release(_, _, _): return none;
+            case.ReleaseAs(_, _, _, _): return none;
+            case.Defer(_, _): return none;
+            case.RunDefers(_, _): return none;
+            case.Assert(_, _, _): return none;
+            case.Panic(_, _): return none;
+            case.StaticLoad(_, _, _): return none;
+            case.StaticStore(_, _, _): return none;
+            case.InlineAsm(_): return none;
+            case.AsmLabel(_, _): return none;
+        }
+    }
+    return none;
+}
+
+export class AcSpanRes2 {
+    let has: Bool;
+    let span: Span;
+
+    init(has: Bool, span: Span) {
+        this.has = has;
+        this.span = span;
+    }
+}
+
+fn pfUsedOutside(maps: PfMaps, local: Int, blocks: BlockSet): Bool {
+    let rowB = pfUseRowB(maps, local);
+    let i = 0;
+    while i < rowB.length() {
+        if !blocks.containsB(rowB[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pfMatchConcatAccum(func: Function, maps: PfMaps, dom: DominatorTree, counted: CountedLoop, trip: Int): Array<PerfLint> {
+    let out: Array<PerfLint> = [];
+    if trip < MIN_ACCUM_TRIP {
+        return out;
+    }
+    let acc = 0;
+    while acc < maps.defB.length() {
+        let rowB = pfDefRowB(maps, acc);
+        let rowI = pfDefRowI(maps, acc);
+        let dbs: Array<Int> = [];
+        let dis: Array<Int> = [];
+        let di = 0;
+        while di < rowB.length() {
+            let seenSite = false;
+            let sj = 0;
+            while sj < dbs.length() {
+                if dbs[sj] == rowB[di] && dis[sj] == rowI[di] {
+                    seenSite = true;
+                }
+                sj = sj + 1;
+            }
+            if rowI[di] != DEF_TERM && !seenSite {
+                dbs.push(rowB[di]);
+                dis.push(rowI[di]);
+            }
+            di = di + 1;
+        }
+        if dbs.length() == 2 {
+            let inIdx = -1;
+            let t0 = 0;
+            while t0 < 2 {
+                if counted.blocks.containsB(dbs[t0]) {
+                    inIdx = t0;
+                }
+                t0 = t0 + 1;
+            }
+            if inIdx == 0 || inIdx == 1 {
+                let oi = 1 - inIdx;
+                let ob = dbs[oi];
+                let ib = dbs[inIdx];
+                let iii = dis[inIdx];
+                if !counted.blocks.containsB(ob) && dom.dominates(ob, counted.header) {
+                    let found: Array<Bool> = [false];
+                    let ins: Instr = pfInstrAt(func, ib, iii, found);
+                    if found[0] {
+                        let cp = pfCopyOf(ins);
+                        let startLocal = -1;
+                        let isStart = false;
+                        if cp.has && cp.dst == acc {
+                            startLocal = cp.src;
+                            isStart = true;
+                        } else {
+                            switch ins {
+                                case.Concat(_, dstC, _, _):
+                                if dstC == acc {
+                                    startLocal = acc;
+                                    isStart = true;
+                                }
+                                pass;
+                                case.Call(_):
+                                let bname = pfCallBuiltinName(ins);
+                                if bname == "__rnx_string_concat" {
+                                    let call = callDataOf(ins);
+                                    if call.dsts.length() == 1 && call.dsts[0] == acc {
+                                        startLocal = acc;
+                                        isStart = true;
+                                    }
+                                }
+                                pass;
+                                case.Const(_, _, _): pass;
+                                case.Copy(_, _, _): pass;
+                                case.Cast(_, _, _): pass;
+                                case.Convert(_, _, _, _): pass;
+                                case.Arith(_, _, _, _, _, _): pass;
+                                case.Fma(_, _, _, _, _): pass;
+                                case.Cmp(_, _, _, _, _, _): pass;
+                                case.Not(_, _, _): pass;
+                                case.Neg(_, _, _, _): pass;
+                                case.ToStr(_, _, _): pass;
+                                case.Range(_, _, _, _, _): pass;
+                                case.Stride(_, _, _, _): pass;
+                                case.ArrayNew(_, _, _, _): pass;
+                                case.ArrayPush(_, _, _, _): pass;
+                                case.ArrayPop(_, _, _): pass;
+                                case.ArrayLen(_, _, _): pass;
+                                case.ArrayGet(_, _, _, _, _, _): pass;
+                                case.ArraySet(_, _, _, _, _, _): pass;
+                                case.ObjNew(_, _, _, _): pass;
+                                case.ObjNewArena(_, _, _, _, _): pass;
+                                case.StackAlloc(_, _, _, _): pass;
+                                case.EnumNew(_, _, _, _, _): pass;
+                                case.EnumPayload(_, _, _, _): pass;
+                                case.EnumTag(_, _, _): pass;
+                                case.Extract(_, _, _, _, _): pass;
+                                case.AddrOf(_, _, _): pass;
+                                case.PtrLoad(_, _, _, _): pass;
+                                case.PtrStore(_, _, _, _): pass;
+                                case.RangeLo(_, _, _): pass;
+                                case.RangeHi(_, _, _): pass;
+                                case.RangeStep(_, _, _): pass;
+                                case.GetField(_, _, _, _): pass;
+                                case.GetFieldByName(_, _, _, _): pass;
+                                case.SetField(_, _, _, _): pass;
+                                case.SetFieldByName(_, _, _, _): pass;
+                                case.ClosureNew(_, _, _, _, _, _): pass;
+                                case.GenRefOf(_, _, _): pass;
+                                case.GenRefEmpty(_, _): pass;
+                                case.GenRefGet(_, _, _): pass;
+                                case.GenRefInvalidate(_, _): pass;
+                                case.ThreadSpawn(_, _, _, _, _): pass;
+                                case.ThreadJoin(_, _, _): pass;
+                                case.PoolInit(_, _, _, _): pass;
+                                case.PoolSubmit(_, _, _, _, _, _, _): pass;
+                                case.PoolParallelFor(_, _, _, _, _, _, _): pass;
+                                case.PoolJoin(_, _): pass;
+                                case.PoolShutdown(_, _): pass;
+                                case.VecNew(_, _, _, _, _, _, _): pass;
+                                case.VecSplat(_, _, _, _): pass;
+                                case.VecExtract(_, _, _, _): pass;
+                                case.VecInsert(_, _, _, _, _): pass;
+                                case.VecArith(_, _, _, _, _, _): pass;
+                                case.VecUnary(_, _, _, _): pass;
+                                case.VecDot(_, _, _, _): pass;
+                                case.ReleaseField(_, _, _, _): pass;
+                                case.Retain(_, _, _): pass;
+                                case.Release(_, _, _): pass;
+                                case.ReleaseAs(_, _, _, _): pass;
+                                case.Defer(_, _): pass;
+                                case.RunDefers(_, _): pass;
+                                case.Assert(_, _, _): pass;
+                                case.Panic(_, _): pass;
+                                case.StaticLoad(_, _, _): pass;
+                                case.StaticStore(_, _, _): pass;
+                                case.InlineAsm(_): pass;
+                                case.AsmLabel(_, _): pass;
+                            }
+                        }
+                        if isStart {
+                            let spanRes = pfConcatRebuildSpan(func, maps, counted.blocks, acc, startLocal);
+                            if spanRes.has && pfUsedOutside(maps, acc, counted.blocks) {
+                                out.push(new PerfLint(func.name, PerfCode.P203, spanRes.span, "string accumulator is rebuilt by concatenation on every iteration (" + trip.toString() + " iterations, each copying the prefix).", "Collect pieces into an array with push and join once after the loop, or pre-size a buffer."));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        acc = acc + 1;
+    }
+    return out;
+}
+
+fn pfMatchInnerAlloc(func: Function, maps: PfMaps, dom: DominatorTree, counted: CountedLoop, trip: Int): Array<PerfLint> {
+    let out: Array<PerfLint> = [];
+    if trip < MIN_ACCUM_TRIP {
+        return out;
+    }
+    let ordered = pfSortedBlockList(counted.blocks);
+    let copyLinksB: Array<Array<Int>> = [];
+    let zi = 0;
+    while zi < func.locals.length() {
+        let row: Array<Int> = [];
+        copyLinksB.push(row);
+        zi = zi + 1;
+    }
+    let pushes: Array<Int> = [];
+    let bi = 0;
+    while bi < ordered.length() {
+        let b = ordered[bi];
+        if b >= 0 && b < func.blocks.length() {
+            let block = func.blocks[b];
+            let ii = 0;
+            while ii < block.instrs.length() {
+                let ins = block.instrs[ii];
+                switch ins {
+                    case.Copy(_, dstC, srcC):
+                    while srcC >= copyLinksB.length() {
+                        let row2: Array<Int> = [];
+                        copyLinksB.push(row2);
+                    }
+                    if srcC >= 0 {
+                        copyLinksB[srcC].push(dstC);
+                    }
+                    pass;
+                    case.ArrayPush(_, arrP, _, _):
+                    pushes.push(arrP);
+                    pass;
+                    case.Const(_, _, _): pass;
+                    case.Cast(_, _, _): pass;
+                    case.Convert(_, _, _, _): pass;
+                    case.Arith(_, _, _, _, _, _): pass;
+                    case.Fma(_, _, _, _, _): pass;
+                    case.Cmp(_, _, _, _, _, _): pass;
+                    case.Not(_, _, _): pass;
+                    case.Neg(_, _, _, _): pass;
+                    case.Concat(_, _, _, _): pass;
+                    case.ToStr(_, _, _): pass;
+                    case.Range(_, _, _, _, _): pass;
+                    case.Stride(_, _, _, _): pass;
+                    case.ArrayNew(_, _, _, _): pass;
+                    case.ArrayPop(_, _, _): pass;
+                    case.ArrayLen(_, _, _): pass;
+                    case.ArrayGet(_, _, _, _, _, _): pass;
+                    case.ArraySet(_, _, _, _, _, _): pass;
+                    case.ObjNew(_, _, _, _): pass;
+                    case.ObjNewArena(_, _, _, _, _): pass;
+                    case.StackAlloc(_, _, _, _): pass;
+                    case.EnumNew(_, _, _, _, _): pass;
+                    case.EnumPayload(_, _, _, _): pass;
+                    case.EnumTag(_, _, _): pass;
+                    case.Extract(_, _, _, _, _): pass;
+                    case.AddrOf(_, _, _): pass;
+                    case.PtrLoad(_, _, _, _): pass;
+                    case.PtrStore(_, _, _, _): pass;
+                    case.RangeLo(_, _, _): pass;
+                    case.RangeHi(_, _, _): pass;
+                    case.RangeStep(_, _, _): pass;
+                    case.GetField(_, _, _, _): pass;
+                    case.GetFieldByName(_, _, _, _): pass;
+                    case.SetField(_, _, _, _): pass;
+                    case.SetFieldByName(_, _, _, _): pass;
+                    case.ClosureNew(_, _, _, _, _, _): pass;
+                    case.Call(_): pass;
+                    case.GenRefOf(_, _, _): pass;
+                    case.GenRefEmpty(_, _): pass;
+                    case.GenRefGet(_, _, _): pass;
+                    case.GenRefInvalidate(_, _): pass;
+                    case.ThreadSpawn(_, _, _, _, _): pass;
+                    case.ThreadJoin(_, _, _): pass;
+                    case.PoolInit(_, _, _, _): pass;
+                    case.PoolSubmit(_, _, _, _, _, _, _): pass;
+                    case.PoolParallelFor(_, _, _, _, _, _, _): pass;
+                    case.PoolJoin(_, _): pass;
+                    case.PoolShutdown(_, _): pass;
+                    case.VecNew(_, _, _, _, _, _, _): pass;
+                    case.VecSplat(_, _, _, _): pass;
+                    case.VecExtract(_, _, _, _): pass;
+                    case.VecInsert(_, _, _, _, _): pass;
+                    case.VecArith(_, _, _, _, _, _): pass;
+                    case.VecUnary(_, _, _, _): pass;
+                    case.VecDot(_, _, _, _): pass;
+                    case.ReleaseField(_, _, _, _): pass;
+                    case.Retain(_, _, _): pass;
+                    case.Release(_, _, _): pass;
+                    case.ReleaseAs(_, _, _, _): pass;
+                    case.Defer(_, _): pass;
+                    case.RunDefers(_, _): pass;
+                    case.Assert(_, _, _): pass;
+                    case.Panic(_, _): pass;
+                    case.StaticLoad(_, _, _): pass;
+                    case.StaticStore(_, _, _): pass;
+                    case.InlineAsm(_): pass;
+                    case.AsmLabel(_, _): pass;
+                }
+                ii = ii + 1;
+            }
+        }
+        bi = bi + 1;
+    }
+    let bi2 = 0;
+    while bi2 < ordered.length() {
+        let b2 = ordered[bi2];
+        if b2 >= 0 && b2 < func.blocks.length() {
+            let block2 = func.blocks[b2];
+            let ii2 = 0;
+            while ii2 < block2.instrs.length() {
+                let ins2 = block2.instrs[ii2];
+                let isNew = false;
+                let dstNew = -1;
+                let spanNew: Span = unknownSpan();
+                switch ins2 {
+                    case.ArrayNew(spN, dstN, _, _):
+                    isNew = true;
+                    dstNew = dstN;
+                    spanNew = spN;
+                    pass;
+                    case.Const(_, _, _): pass;
+                    case.Copy(_, _, _): pass;
+                    case.Cast(_, _, _): pass;
+                    case.Convert(_, _, _, _): pass;
+                    case.Arith(_, _, _, _, _, _): pass;
+                    case.Fma(_, _, _, _, _): pass;
+                    case.Cmp(_, _, _, _, _, _): pass;
+                    case.Not(_, _, _): pass;
+                    case.Neg(_, _, _, _): pass;
+                    case.Concat(_, _, _, _): pass;
+                    case.ToStr(_, _, _): pass;
+                    case.Range(_, _, _, _, _): pass;
+                    case.Stride(_, _, _, _): pass;
+                    case.ArrayPush(_, _, _, _): pass;
+                    case.ArrayPop(_, _, _): pass;
+                    case.ArrayLen(_, _, _): pass;
+                    case.ArrayGet(_, _, _, _, _, _): pass;
+                    case.ArraySet(_, _, _, _, _, _): pass;
+                    case.ObjNew(_, _, _, _): pass;
+                    case.ObjNewArena(_, _, _, _, _): pass;
+                    case.StackAlloc(_, _, _, _): pass;
+                    case.EnumNew(_, _, _, _, _): pass;
+                    case.EnumPayload(_, _, _, _): pass;
+                    case.EnumTag(_, _, _): pass;
+                    case.Extract(_, _, _, _, _): pass;
+                    case.AddrOf(_, _, _): pass;
+                    case.PtrLoad(_, _, _, _): pass;
+                    case.PtrStore(_, _, _, _): pass;
+                    case.RangeLo(_, _, _): pass;
+                    case.RangeHi(_, _, _): pass;
+                    case.RangeStep(_, _, _): pass;
+                    case.GetField(_, _, _, _): pass;
+                    case.GetFieldByName(_, _, _, _): pass;
+                    case.SetField(_, _, _, _): pass;
+                    case.SetFieldByName(_, _, _, _): pass;
+                    case.ClosureNew(_, _, _, _, _, _): pass;
+                    case.Call(_): pass;
+                    case.GenRefOf(_, _, _): pass;
+                    case.GenRefEmpty(_, _): pass;
+                    case.GenRefGet(_, _, _): pass;
+                    case.GenRefInvalidate(_, _): pass;
+                    case.ThreadSpawn(_, _, _, _, _): pass;
+                    case.ThreadJoin(_, _, _): pass;
+                    case.PoolInit(_, _, _, _): pass;
+                    case.PoolSubmit(_, _, _, _, _, _, _): pass;
+                    case.PoolParallelFor(_, _, _, _, _, _, _): pass;
+                    case.PoolJoin(_, _): pass;
+                    case.PoolShutdown(_, _): pass;
+                    case.VecNew(_, _, _, _, _, _, _): pass;
+                    case.VecSplat(_, _, _, _): pass;
+                    case.VecExtract(_, _, _, _): pass;
+                    case.VecInsert(_, _, _, _, _): pass;
+                    case.VecArith(_, _, _, _, _, _): pass;
+                    case.VecUnary(_, _, _, _): pass;
+                    case.VecDot(_, _, _, _): pass;
+                    case.ReleaseField(_, _, _, _): pass;
+                    case.Retain(_, _, _): pass;
+                    case.Release(_, _, _): pass;
+                    case.ReleaseAs(_, _, _, _): pass;
+                    case.Defer(_, _): pass;
+                    case.RunDefers(_, _): pass;
+                    case.Assert(_, _, _): pass;
+                    case.Panic(_, _): pass;
+                    case.StaticLoad(_, _, _): pass;
+                    case.StaticStore(_, _, _): pass;
+                    case.InlineAsm(_): pass;
+                    case.AsmLabel(_, _): pass;
+                }
+                if isNew && !spanEq(spanNew, unknownSpan()) {
+                    if dom.dominates(counted.header, b2) && !dom.dominates(b2, counted.header) {
+                        let arrs: Array<Int> = [dstNew];
+                        if dstNew >= 0 && dstNew < copyLinksB.length() {
+                            let linked = copyLinksB[dstNew];
+                            let li3 = 0;
+                            while li3 < linked.length() {
+                                arrs.push(linked[li3]);
+                                li3 = li3 + 1;
+                            }
+                        }
+                        let si2 = 1;
+                        while si2 < arrs.length() {
+                            let cur2 = arrs[si2];
+                            let sj2 = si2 - 1;
+                            while sj2 >= 0 && arrs[sj2] > cur2 {
+                                arrs[sj2 + 1] = arrs[sj2];
+                                sj2 = sj2 - 1;
+                            }
+                            arrs[sj2 + 1] = cur2;
+                            si2 = si2 + 1;
+                        }
+                        let deduped: Array<Int> = [];
+                        let di2 = 0;
+                        while di2 < arrs.length() {
+                            if di2 == 0 || arrs[di2] != arrs[di2 - 1] {
+                                deduped.push(arrs[di2]);
+                            }
+                            di2 = di2 + 1;
+                        }
+                        arrs = deduped;
+                        let hasPush = false;
+                        let ai2 = 0;
+                        while ai2 < arrs.length() {
+                            let pj = 0;
+                            while pj < pushes.length() {
+                                if pushes[pj] == arrs[ai2] {
+                                    hasPush = true;
+                                }
+                                pj = pj + 1;
+                            }
+                            ai2 = ai2 + 1;
+                        }
+                        let hasOutside = false;
+                        let ai3 = 0;
+                        while ai3 < arrs.length() {
+                            if pfUsedOutside(maps, arrs[ai3], counted.blocks) {
+                                hasOutside = true;
+                            }
+                            ai3 = ai3 + 1;
+                        }
+                        if hasPush && hasOutside {
+                            out.push(new PerfLint(func.name, PerfCode.P203, spanNew, "array accumulator is reallocated on every iteration (" + trip.toString() + " iterations; created inside the loop, then grown).", "Move the creation before the loop and push into the same array, or collect per-iteration arrays and concatenate once after the loop."));
+                        }
+                    }
+                }
+                ii2 = ii2 + 1;
+            }
+        }
+        bi2 = bi2 + 1;
+    }
+    return out;
+}
+
+fn pfScanCouldFire(tripHas: Array<Bool>, tripVal: Array<Int>): Bool {
+    let i = 0;
+    while i < tripHas.length() {
+        if tripHas[i] && tripVal[i] >= MIN_ACCUM_TRIP {
+            return true;
+        }
+        i = i + 1;
+    }
+    let oi = 0;
+    while oi < tripHas.length() {
+        if tripHas[oi] {
+            let outerTrip = tripVal[oi];
+            let ii = 0;
+            while ii < tripHas.length() {
+                if ii != oi && tripHas[ii] {
+                    let innerTrip = tripVal[ii];
+                    let product = outerTrip * innerTrip;
+                    if product >= P202_SCALE_PRODUCT || (outerTrip >= P202_LARGE_TRIP && innerTrip >= P202_MIN_TRIP) || (innerTrip >= P202_LARGE_TRIP && outerTrip >= P202_MIN_TRIP) {
+                        return true;
+                    }
+                }
+                ii = ii + 1;
+            }
+        }
+        oi = oi + 1;
+    }
+    return false;
+}
+
+fn pfLintSearchAndAccum(func: Function, facts: CfgFacts): Array<PerfLint> {
+    let out: Array<PerfLint> = [];
+    let dom = facts.dom;
+    let loops = facts.loops;
+    if loops.length() == 0 {
+        return out;
+    }
+    let counted: Array<CountedLoop> = [];
+    let li = 0;
+    while li < loops.length() {
+        let cl: CountedLoop? = analyzeCounted(func, loops[li]);
+        if cl != null {
+            counted.push(cl as CountedLoop);
+        }
+        li = li + 1;
+    }
+    if counted.length() == 0 {
+        return out;
+    }
+    let si = 1;
+    while si < counted.length() {
+        let cur = counted[si];
+        let sj = si - 1;
+        while sj >= 0 && (counted[sj].header > cur.header || (counted[sj].header == cur.header && counted[sj].iv > cur.iv)) {
+            counted[sj + 1] = counted[sj];
+            sj = sj - 1;
+        }
+        counted[sj + 1] = cur;
+        si = si + 1;
+    }
+    let tripHas: Array<Bool> = [];
+    let tripVal: Array<Int> = [];
+    let ti = 0;
+    while ti < counted.length() {
+        let tr = pfCountedTrip(counted[ti]);
+        tripHas.push(tr.has);
+        tripVal.push(tr.v);
+        ti = ti + 1;
+    }
+    if !pfScanCouldFire(tripHas, tripVal) {
+        return out;
+    }
+    let maps = pfFuncMaps(func);
+    if maps.truncated {
+        return out;
+    }
+    let scanInnerBlocks: Array<Bool> = [];
+    let zi = 0;
+    while zi < func.blocks.length() {
+        scanInnerBlocks.push(false);
+        zi = zi + 1;
+    }
+    let oi = 0;
+    while oi < counted.length() {
+        if tripHas[oi] {
+            let outerTrip = tripVal[oi];
+            let outer = counted[oi];
+            let inners: Array<Int> = [];
+            let ii2 = 0;
+            while ii2 < counted.length() {
+                if ii2 != oi && counted[ii2].blocks.isSubsetOf(outer.blocks) && !pfBlockSetEq(counted[ii2].blocks, outer.blocks) {
+                    inners.push(ii2);
+                }
+                ii2 = ii2 + 1;
+            }
+            let sj2 = 1;
+            while sj2 < inners.length() {
+                let curIdx = inners[sj2];
+                let sk2 = sj2 - 1;
+                while sk2 >= 0 && counted[inners[sk2]].blocks.lenB() > counted[curIdx].blocks.lenB() {
+                    inners[sk2 + 1] = inners[sk2];
+                    sk2 = sk2 - 1;
+                }
+                inners[sk2 + 1] = curIdx;
+                sj2 = sj2 + 1;
+            }
+            let ij = 0;
+            while ij < inners.length() {
+                let innerIdx = inners[ij];
+                let overlaps = false;
+                let bl = counted[innerIdx].blocks.iterList();
+                let bj = 0;
+                while bj < bl.length() {
+                    let bb = bl[bj];
+                    if bb >= 0 && bb < scanInnerBlocks.length() && scanInnerBlocks[bb] {
+                        overlaps = true;
+                    }
+                    bj = bj + 1;
+                }
+                if !overlaps && tripHas[innerIdx] {
+                    let res = pfMatchInnerScan(func, maps, dom, counted[innerIdx], outerTrip, tripVal[innerIdx]);
+                    if res.has {
+                        let bj2 = 0;
+                        while bj2 < bl.length() {
+                            let bb2 = bl[bj2];
+                            if bb2 >= 0 && bb2 < scanInnerBlocks.length() {
+                                scanInnerBlocks[bb2] = true;
+                            }
+                            bj2 = bj2 + 1;
+                        }
+                        out.push(res.lint);
+                        break;
+                    }
+                }
+                ij = ij + 1;
+            }
+        }
+        oi = oi + 1;
+    }
+    let oi2 = 0;
+    while oi2 < counted.length() {
+        if tripHas[oi2] {
+            let idxLints = pfMatchIndexof(func, counted[oi2], tripVal[oi2], scanInnerBlocks);
+            let di = 0;
+            while di < idxLints.length() {
+                out.push(idxLints[di]);
+                di = di + 1;
+            }
+        }
+        oi2 = oi2 + 1;
+    }
+    let ci2 = 0;
+    while ci2 < counted.length() {
+        if tripHas[ci2] {
+            let cl2 = counted[ci2];
+            let trip2 = tripVal[ci2];
+            let concatLints = pfMatchConcatAccum(func, maps, dom, cl2, trip2);
+            let allocLints = pfMatchInnerAlloc(func, maps, dom, cl2, trip2);
+            let di = 0;
+            while di < concatLints.length() {
+                out.push(concatLints[di]);
+                di = di + 1;
+            }
+            let di2 = 0;
+            while di2 < allocLints.length() {
+                out.push(allocLints[di2]);
+                di2 = di2 + 1;
+            }
+        }
+        ci2 = ci2 + 1;
+    }
+    return out;
+}
+
+export class PfLoadRes {
+    let has: Bool;
+    let b: Int;
+    let i: Int;
+    let arr: Int;
+    let index: Int;
+
+    init(has: Bool, b: Int, i: Int, arr: Int, index: Int) {
+        this.has = has;
+        this.b = b;
+        this.i = i;
+        this.arr = arr;
+        this.index = index;
+    }
+}
+
+fn pfSingleUseGet(func: Function, maps: PfMaps, local: Int, zBody: BlockSet): PfLoadRes {
+    let none = new PfLoadRes(false, -1, -1, -1, -1);
+    if pfUseCountIn(maps, local) != 1 {
+        return none;
+    }
+    let sd = pfSingleDefIn(maps, local);
+    if !sd.has {
+        return none;
+    }
+    if !zBody.containsB(sd.b) {
+        return none;
+    }
+    let found: Array<Bool> = [false];
+    let ins: Instr = pfInstrAt(func, sd.b, sd.i, found);
+    if !found[0] {
+        return none;
+    }
+    let gr = pfGetOf(ins);
+    if gr.has && gr.dst == local {
+        return new PfLoadRes(true, sd.b, sd.i, gr.arr, gr.index);
+    }
+    return none;
+}
+
+fn pfIsArrayI64(func: Function, local: Int): Bool {
+    if local < 0 || local >= func.locals.length() {
+        return false;
+    }
+    let ty = func.locals[local];
+    if lirTypeTag(ty) != TAG_ARRAY {
+        return false;
+    }
+    return lirTypeTag(innerOf(ty)) == 0;
+}
+
+fn pfIsI64Local(func: Function, local: Int): Bool {
+    if local < 0 || local >= func.locals.length() {
+        return false;
+    }
+    return lirTypeTag(func.locals[local]) == 0;
+}
+
+export class PfRoleRes {
+    let has: Bool;
+    let storeSpan: Span;
+
+    init(has: Bool, storeSpan: Span) {
+        this.has = has;
+        this.storeSpan = storeSpan;
+    }
+}
+
+fn pfCheckRoles(func: Function, dom: DominatorTree, nest: Array<CountedLoop>, x: LoopFacts, y: LoopFacts, z: LoopFacts, unionBlocks: BlockSet, zBody: BlockSet, yOuter: BlockSet, maps: PfMaps, ab: Int, ai: Int, t: Int, sCand: Int, m: Int): PfRoleRes {
+    let unk = unknownSpan();
+    let none = new PfRoleRes(false, unk);
+    if !pfIsI64Local(func, sCand) {
+        return none;
+    }
+    let md = pfSingleDefIn(maps, m);
+    if !md.has {
+        return none;
+    }
+    let mb = md.b;
+    let mi = md.i;
+    if !zBody.containsB(mb) {
+        return none;
+    }
+    let found: Array<Bool> = [false];
+    let mins: Instr = pfInstrAt(func, mb, mi, found);
+    if !found[0] {
+        return none;
+    }
+    let mar = pfArithOf(mins);
+    if !mar.has || !mar.isMul || !mar.isInt || mar.dst != m {
+        return none;
+    }
+    if ab != mb {
+        return none;
+    }
+    if pfUseCountIn(maps, m) != 1 {
+        return none;
+    }
+    if t != sCand && pfUseCountIn(maps, t) != 1 {
+        return none;
+    }
+    let p = mar.lhs;
+    let q = mar.rhs;
+    let la = pfSingleUseGet(func, maps, p, zBody);
+    if !la.has {
+        return none;
+    }
+    let lb = pfSingleUseGet(func, maps, q, zBody);
+    if !lb.has {
+        return none;
+    }
+    if la.b != ab || lb.b != ab {
+        return none;
+    }
+    if !pfIsArrayI64(func, la.arr) || !pfIsArrayI64(func, lb.arr) {
+        return none;
+    }
+    let sRowB = pfDefRowB(maps, sCand);
+    let sRowI = pfDefRowI(maps, sCand);
+    if sRowB.length() != 2 {
+        return none;
+    }
+    let anyTerm = false;
+    let sti = 0;
+    while sti < sRowB.length() {
+        if sRowI[sti] == DEF_TERM {
+            anyTerm = true;
+        }
+        sti = sti + 1;
+    }
+    if anyTerm {
+        return none;
+    }
+    let updateHas = false;
+    let updateB = -1;
+    let updateI = -1;
+    if t == sCand {
+        updateHas = true;
+        updateB = ab;
+        updateI = ai;
+    } else {
+        let di = 0;
+        while di < sRowB.length() {
+            let f2: Array<Bool> = [false];
+            let dins: Instr = pfInstrAt(func, sRowB[di], sRowI[di], f2);
+            if !f2[0] {
+                return none;
+            }
+            let cp = pfCopyOf(dins);
+            if cp.has && cp.dst == sCand && cp.src == t {
+                if updateHas {
+                    return none;
+                }
+                updateHas = true;
+                updateB = sRowB[di];
+                updateI = sRowI[di];
+            }
+            di = di + 1;
+        }
+    }
+    if !updateHas {
+        return none;
+    }
+    let initHas = false;
+    let initB = -1;
+    let initI = -1;
+    let di2 = 0;
+    while di2 < sRowB.length() {
+        let db = sRowB[di2];
+        let dii = sRowI[di2];
+        if !(db == updateB && dii == updateI) {
+            if initHas {
+                return none;
+            }
+            let f3: Array<Bool> = [false];
+            let dins2: Instr = pfInstrAt(func, db, dii, f3);
+            if !f3[0] {
+                return none;
+            }
+            let cres = pfConstIntOf(dins2);
+            let cp2 = pfCopyOf(dins2);
+            let matched = false;
+            if cres.has && cres.v == 0 && instrDst(dins2) == sCand {
+                initHas = true;
+                initB = db;
+                initI = dii;
+                matched = true;
+            } else if cp2.has && cp2.dst == sCand {
+                let srcLocal = cp2.src;
+                let sd2 = pfSingleDefIn(maps, srcLocal);
+                if !sd2.has {
+                    return none;
+                }
+                let f4: Array<Bool> = [false];
+                let tins2: Instr = pfInstrAt(func, sd2.b, sd2.i, f4);
+                if !f4[0] {
+                    return none;
+                }
+                let tcres = pfConstIntOf(tins2);
+                if !tcres.has || tcres.v != 0 {
+                    return none;
+                }
+                if pfUseCountIn(maps, srcLocal) != 1 {
+                    return none;
+                }
+                if sd2.b != db {
+                    return none;
+                }
+                initHas = true;
+                initB = db;
+                initI = dii;
+                matched = true;
+            }
+            if !matched {
+                return none;
+            }
+        }
+        di2 = di2 + 1;
+    }
+    if !initHas {
+        return none;
+    }
+    if !yOuter.containsB(initB) {
+        return none;
+    }
+    if !dom.dominates(initB, z.header) {
+        return none;
+    }
+    let storeHas = false;
+    let storeB = -1;
+    let storeI = -1;
+    let storeSpan: Span = unk;
+    let arrC = -1;
+    let idxC = -1;
+    let orderedOuter = pfSortedBlockList(yOuter);
+    let oi = 0;
+    while oi < orderedOuter.length() {
+        let sb = orderedOuter[oi];
+        if sb < 0 || sb >= func.blocks.length() {
+            return none;
+        }
+        let block = func.blocks[sb];
+        let si = 0;
+        while si < block.instrs.length() {
+            let sr = pfSetOf(block.instrs[si]);
+            if sr.has && sr.value == sCand {
+                if storeHas {
+                    return none;
+                }
+                storeHas = true;
+                storeB = sb;
+                storeI = si;
+                storeSpan = sr.span;
+                arrC = sr.arr;
+                idxC = sr.index;
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    if !storeHas {
+        return none;
+    }
+    if !pfIsArrayI64(func, arrC) {
+        return none;
+    }
+    if !dom.dominates(z.exitBb, storeB) {
+        return none;
+    }
+    if !dom.dominates(storeB, y.latch) {
+        return none;
+    }
+    let sUseB0 = pfUseRowB(maps, sCand);
+    let sUseI0 = pfUseRowI(maps, sCand);
+    let anyTermU = false;
+    let sui = 0;
+    while sui < sUseB0.length() {
+        if sUseI0[sui] == DEF_TERM {
+            anyTermU = true;
+        }
+        sui = sui + 1;
+    }
+    if anyTermU {
+        return none;
+    }
+    let sUseB: Array<Int> = [];
+    let sUseI: Array<Int> = [];
+    let sui2 = 0;
+    while sui2 < sUseB0.length() {
+        sUseB.push(sUseB0[sui2]);
+        sUseI.push(sUseI0[sui2]);
+        sui2 = sui2 + 1;
+    }
+    pfSortSites(sUseB, sUseI);
+    let dedupedUses = pfDedupSites(sUseB, sUseI);
+    sUseB = dedupedUses.bs;
+    sUseI = dedupedUses.is2;
+    let expB: Array<Int> = [ab, storeB];
+    let expI: Array<Int> = [ai, storeI];
+    pfSortSites(expB, expI);
+    let dedupedExp = pfDedupSites(expB, expI);
+    expB = dedupedExp.bs;
+    expI = dedupedExp.is2;
+    if sUseB.length() != expB.length() {
+        return none;
+    }
+    let eqUses = true;
+    let ei = 0;
+    while ei < sUseB.length() {
+        if sUseB[ei] != expB[ei] || sUseI[ei] != expI[ei] {
+            eqUses = false;
+        }
+        ei = ei + 1;
+    }
+    if !eqUses {
+        return none;
+    }
+    let sitesB: Array<Int> = [];
+    let sitesI: Array<Int> = [];
+    let orderedUnion = pfSortedBlockList(unionBlocks);
+    let ui = 0;
+    while ui < orderedUnion.length() {
+        let ub = orderedUnion[ui];
+        if ub >= 0 && ub < func.blocks.length() {
+            let ublock = func.blocks[ub];
+            let ui2 = 0;
+            while ui2 < ublock.instrs.length() {
+                if !spanEq(instrSpan(ublock.instrs[ui2]), unk) {
+                    let tag = instrTag(ublock.instrs[ui2]);
+                    if tag == 18 || tag == 19 {
+                        sitesB.push(ub);
+                        sitesI.push(ui2);
+                    }
+                }
+                ui2 = ui2 + 1;
+            }
+        }
+        ui = ui + 1;
+    }
+    pfSortSites(sitesB, sitesI);
+    let tripleB: Array<Int> = [la.b, lb.b, storeB];
+    let tripleI: Array<Int> = [la.i, lb.i, storeI];
+    pfSortSites(tripleB, tripleI);
+    if sitesB.length() != tripleB.length() {
+        return none;
+    }
+    let eqSites = true;
+    let ti3 = 0;
+    while ti3 < sitesB.length() {
+        if sitesB[ti3] != tripleB[ti3] || sitesI[ti3] != tripleI[ti3] {
+            eqSites = false;
+        }
+        ti3 = ti3 + 1;
+    }
+    if !eqSites {
+        return none;
+    }
+    let formAOpt: AffineForm? = idxAffine(func, nest, dom, la.b, la.i, la.index, 0);
+    if formAOpt == null {
+        return none;
+    }
+    let formB = formAOpt as AffineForm;
+    let formBOpt2: AffineForm? = idxAffine(func, nest, dom, lb.b, lb.i, lb.index, 0);
+    if formBOpt2 == null {
+        return none;
+    }
+    let formB2 = formBOpt2 as AffineForm;
+    let formCOpt: AffineForm? = idxAffine(func, nest, dom, storeB, storeI, idxC, 0);
+    if formCOpt == null {
+        return none;
+    }
+    let formC = formCOpt as AffineForm;
+    let allowedA: Array<Int> = [x.iv, z.iv];
+    let allowedB: Array<Int> = [z.iv, y.iv];
+    let allowedC: Array<Int> = [x.iv, y.iv];
+    let badA = !pfFormSubset(formB, allowedA);
+    let badB = !pfFormSubset(formB2, allowedB);
+    let badC = !pfFormSubset(formC, allowedC);
+    if !(badA || badB || badC) {
+        return none;
+    }
+    return new PfRoleRes(true, storeSpan);
+}
+
+fn pfFormSubset(form: AffineForm, allowed: Array<Int>): Bool {
+    let i = 0;
+    while i < form.locs.length() {
+        let k = form.locs[i];
+        let ok = false;
+        let j = 0;
+        while j < allowed.length() {
+            if allowed[j] == k {
+                ok = true;
+            }
+            j = j + 1;
+        }
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pfRoleSkeleton(func: Function, dom: DominatorTree, nest3: AcNest3, maps: PfMaps): PfRoleRes {
+    let unk = unknownSpan();
+    let none = new PfRoleRes(false, unk);
+    let x = nest3.x;
+    let y = nest3.y;
+    let z = nest3.z;
+    let nestRefs: Array<CountedLoop> = [x.counted, y.counted, z.counted];
+    let unionBlocks = new BlockSet();
+    unionBlocks.unionWith(x.blocks);
+    unionBlocks.unionWith(y.blocks);
+    unionBlocks.unionWith(z.blocks);
+    let zBody = new BlockSet();
+    let zbList = z.blocks.iterList();
+    let zi = 0;
+    while zi < zbList.length() {
+        if zbList[zi] != z.header {
+            zBody.insertB(zbList[zi]);
+        }
+        zi = zi + 1;
+    }
+    let yOuter = new BlockSet();
+    let yoList = y.blocks.iterList();
+    let yi = 0;
+    while yi < yoList.length() {
+        if !z.blocks.containsB(yoList[yi]) {
+            yOuter.insertB(yoList[yi]);
+        }
+        yi = yi + 1;
+    }
+    let orderedBody = pfSortedBlockList(zBody);
+    let abi = 0;
+    while abi < orderedBody.length() {
+        let ab = orderedBody[abi];
+        if ab >= 0 && ab < func.blocks.length() {
+            let block = func.blocks[ab];
+            let ai = 0;
+            while ai < block.instrs.length() {
+                let ar = pfArithOf(block.instrs[ai]);
+                if ar.has && ar.isAdd && ar.isInt {
+                    let t = ar.dst;
+                    let r1 = pfCheckRoles(func, dom, nestRefs, x, y, z, unionBlocks, zBody, yOuter, maps, ab, ai, t, ar.lhs, ar.rhs);
+                    if r1.has {
+                        return r1;
+                    }
+                    let r2 = pfCheckRoles(func, dom, nestRefs, x, y, z, unionBlocks, zBody, yOuter, maps, ab, ai, t, ar.rhs, ar.lhs);
+                    if r2.has {
+                        return r2;
+                    }
+                }
+                ai = ai + 1;
+            }
+        }
+        abi = abi + 1;
+    }
+    return none;
+}
+
+fn pfPlausibleShape(func: Function): Bool {
+    let hasMul = false;
+    let hasSet = false;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ar = pfArithOf(block.instrs[ii]);
+            if ar.has && ar.isMul && ar.isInt {
+                hasMul = true;
+            }
+            if instrTag(block.instrs[ii]) == 19 {
+                hasSet = true;
+            }
+            if hasMul && hasSet {
+                return true;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return false;
+}
+
+export class PfMissedRes {
+    let has: Bool;
+    let reason: MissedReason;
+    let span: Span;
+    let innerTrip: Int;
+    let hasAlloc: Bool;
+    let allocSpan: Span;
+
+    init(has: Bool, reason: MissedReason, span: Span, innerTrip: Int, hasAlloc: Bool, allocSpan: Span) {
+        this.has = has;
+        this.reason = reason;
+        this.span = span;
+        this.innerTrip = innerTrip;
+        this.hasAlloc = hasAlloc;
+        this.allocSpan = allocSpan;
+    }
+}
+
+fn subscriptMissed(func: Function, dom: DominatorTree, located: Array<AcNest3>): PfMissedRes {
+    let unk = unknownSpan();
+    let none = new PfMissedRes(false, MissedReason.SubscriptRole, unk, 0, false, unk);
+    if !pfPlausibleShape(func) {
+        return none;
+    }
+    if located.length() == 0 {
+        return none;
+    }
+    let maps = pfFuncMaps(func);
+    if maps.truncated {
+        return none;
+    }
+    let ni = 0;
+    while ni < located.length() {
+        let nest3 = located[ni];
+        let trip = nest3.z.boundConst - nest3.z.initConst;
+        let skel = pfRoleSkeleton(func, dom, nest3, maps);
+        if skel.has {
+            return new PfMissedRes(true, MissedReason.SubscriptRole, skel.storeSpan, trip, false, unk);
+        }
+        ni = ni + 1;
+    }
+    return none;
+}
+
+fn pfLintSortCompare(a: PerfLint, b: PerfLint): Bool {
+    if a.func != b.func {
+        return a.func < b.func;
+    }
+    if a.span.start != b.span.start {
+        return a.span.start < b.span.start;
+    }
+    if a.span.end != b.span.end {
+        return a.span.end < b.span.end;
+    }
+    return pfCodeOrd(a.code) < pfCodeOrd(b.code);
+}
+
+fn lintModuleWithCacheGated(module: Module, cache: Array<CfgSlot>, expensiveScan: Bool): Array<PerfLint> {
+    let out: Array<PerfLint> = [];
+    let fi = 0;
+    while fi < module.functions.length() {
+        let func = module.functions[fi];
+        let ri = 0;
+        while ri < module.transformReceipts.length() {
+            let receipt = module.transformReceipts[ri];
+            if receipt.func == func.name {
+                switch receipt.kind {
+                    case.AccumV1:
+                    out.push(pfNote(func.name, PerfCode.P101, receipt.span, "this ijk-style reduction nest was restructured to ikj-style accumulation (zero-init) by the compiler; inner loop is now unit-stride and vectorizer-friendly. No action needed.", "variant: V1 zero-init"));
+                    pass;
+                    case.AccumPeel:
+                    out.push(pfNote(func.name, PerfCode.P101, receipt.span, "this ijk-style reduction nest was restructured to ikj-style accumulation (peeled) by the compiler; inner loop is now unit-stride and vectorizer-friendly. No action needed.", "variant: peel"));
+                    pass;
+                    case.BceVersioned:
+                    out.push(pfNote(func.name, PerfCode.P102, receipt.span, "bounds checks in this loop were versioned (fast path runs unchecked after a hoisted guard). No action needed.", "versioned loop keeps a hoisted guard; fast path is unchecked"));
+                    pass;
+                }
+            }
+            ri = ri + 1;
+        }
+        let mi = 0;
+        while mi < module.missedReductions.length() {
+            let missed = module.missedReductions[mi];
+            if missed.func == func.name && missed.innerTrip >= MIN_ACCUM_TRIP {
+                let extra = "";
+                if missed.alloc != null {
+                    let asp = missed.alloc as Span;
+                    extra = asp.start.toString() + ".." + asp.end.toString();
+                }
+                let ft = pfFailText(missed.reason, extra);
+                out.push(new PerfLint(func.name, PerfCode.P201, missed.span, ft.message, ft.hint));
+            }
+            mi = mi + 1;
+        }
+        if expensiveScan {
+            if fi >= 0 && fi < cache.length() {
+                let facts = ensureCfgFacts(cache[fi], func);
+                let searchLints = pfLintSearchAndAccum(func, facts);
+                let si2 = 0;
+                while si2 < searchLints.length() {
+                    out.push(searchLints[si2]);
+                    si2 = si2 + 1;
+                }
+            } else {
+                let facts2 = computeCfgFacts(func);
+                let searchLints2 = pfLintSearchAndAccum(func, facts2);
+                let si3 = 0;
+                while si3 < searchLints2.length() {
+                    out.push(searchLints2[si3]);
+                    si3 = si3 + 1;
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    let si4 = 1;
+    while si4 < out.length() {
+        let cur = out[si4];
+        let sj4 = si4 - 1;
+        while sj4 >= 0 && pfLintSortCompare(cur, out[sj4]) {
+            out[sj4 + 1] = out[sj4];
+            sj4 = sj4 - 1;
+        }
+        out[sj4 + 1] = cur;
+        si4 = si4 + 1;
+    }
+    return out;
+}
+
+fn lintModuleWithCache(module: Module, cache: Array<CfgSlot>): Array<PerfLint> {
+    return lintModuleWithCacheGated(module, cache, true);
+}
+
+fn lintModule(module: Module): Array<PerfLint> {
+    let cache: Array<CfgSlot> = [];
+    let i = 0;
+    while i < module.functions.length() {
+        cache.push(new CfgSlot());
+        i = i + 1;
+    }
+    return lintModuleWithCacheGated(module, cache, true);
+}
+
+fn toDiagnostics(lints: Array<PerfLint>): Array<Diagnostic> {
+    let out: Array<Diagnostic> = [];
+    let i = 0;
+    while i < lints.length() {
+        let l = lints[i];
+        let d = new Diagnostic(pfCodeOfDiag(l.code), l.message);
+        d = d.withSpan(l.span);
+        d = d.withHint(l.hint);
+        out.push(d);
+        i = i + 1;
+    }
+    return out;
+}
+
+export class AcTrackedRes {
+    let action: Int;
+    let hasSpan: Bool;
+    let span: Span;
+    let hasMissed: Bool;
+    let missedReason: MissedReason;
+    let missedSpan: Span;
+    let missedInnerTrip: Int;
+    let hasAlloc: Bool;
+    let allocSpan: Span;
+
+    init(action: Int, hasSpan: Bool, span: Span, hasMissed: Bool, missedReason: MissedReason, missedSpan: Span, missedInnerTrip: Int, hasAlloc: Bool, allocSpan: Span) {
+        this.action = action;
+        this.hasSpan = hasSpan;
+        this.span = span;
+        this.hasMissed = hasMissed;
+        this.missedReason = missedReason;
+        this.missedSpan = missedSpan;
+        this.missedInnerTrip = missedInnerTrip;
+        this.hasAlloc = hasAlloc;
+        this.allocSpan = allocSpan;
+    }
+}
+
+fn accumulateInterchangeTrackedWithDom(func: Function, dom: DominatorTree): AcTrackedRes {
+    let unk = unknownSpan();
+    let core = accumulateInterchangeCoreWithDom(func, dom);
+    if !core.hasCandidate {
+        let missed = subscriptMissed(func, dom, core.located);
+        if missed.has {
+            return new AcTrackedRes(ACCUM_UNTOUCHED, false, unk, true, missed.reason, missed.span, missed.innerTrip, missed.hasAlloc, missed.allocSpan);
+        }
+        return new AcTrackedRes(ACCUM_UNTOUCHED, false, unk, false, MissedReason.Alias, unk, 0, false, unk);
+    }
+    if core.failKind == 1 {
+        return new AcTrackedRes(ACCUM_UNTOUCHED, false, unk, true, MissedReason.Alias, core.storeSpan, core.innerTrip, false, unk);
+    }
+    if core.failKind == 2 {
+        return new AcTrackedRes(ACCUM_UNTOUCHED, false, unk, true, MissedReason.CostGate, core.storeSpan, core.innerTrip, false, unk);
+    }
+    let hasMissed = false;
+    let missedReason = MissedReason.ZeroInit;
+    if core.action == ACCUM_PEEL {
+        hasMissed = true;
+    } else if core.action == ACCUM_UNTOUCHED && !core.zeroOk && core.innerTrip < 1 {
+        hasMissed = true;
+    }
+    let hasSpan = core.action == ACCUM_V1 || core.action == ACCUM_PEEL;
+    return new AcTrackedRes(core.action, hasSpan, core.span, hasMissed, missedReason, core.storeSpan, core.innerTrip, core.hasAlloc, core.allocSpan);
+}
+
+fn accumulateInterchangeTracked(func: Function): AcTrackedRes {
+    let dom = computeDominators(func);
+    return accumulateInterchangeTrackedWithDom(func, dom);
+}

@@ -1532,3 +1532,165 @@ an internal compiler error ("can reach the end without returning
 a value"); bounded guard-counter loops are the workaround. New
 files `loopbce.rnx` and `looptco.rnx` sort after `builder.rnx`
 and import `./instr` cleanly, confirming the 8g sort rule.
+
+## Survey of perflint, accum, and temp_sweep (phase 8j, recorded before coding)
+
+Dependency edges in the Rust crate at HEAD `9990a02`, from the call
+sites in `opt.rs` and the pass files' imports:
+
+- `perflint.rs` (1956 lines) public surface: `lint_module`,
+  `lint_module_with_cache`, `lint_module_with_cache_gated`,
+  `to_diagnostics`, plus the descriptor types `instr.rnx` already
+  stores from 8a (`ReceiptKind`, `TransformReceipt`, `PerfCode`,
+  `MissedReason`, `MissedReduction`, `PerfLint`). The one
+  crate-private entry, `subscript_missed`, is consumed only by
+  accum's tracked entry point to fill the missed channel when no
+  candidate matches. Perflint in turn consumes accum's
+  crate-private `LoopFacts` triples for `subscript_missed` (via
+  `role_skeleton`/`check_roles`) and the plain constant
+  `accum::MIN_ACCUM_TRIP` (16) for the P201 gate, the P202 scan
+  thresholds, and the P203 gates. The search scan itself needs
+  only landed surfaces: `licm` facts (`CfgFacts`), the BCE counted
+  core and `idx_affine`, and the read helpers. So perflint cannot
+  land whole before accum's `LoopFacts`, and accum cannot land
+  its tracked entry point without perflint's missed channel. The
+  8i boundary call deferred accum for exactly this edge; 8j lands
+  both in one slice.
+- `accum.rs` (3576 lines) public surface: `match_fires` and
+  `accumulate_interchange` (the tracked variants are
+  `pub(crate)`, consumed by the `opt.rs` driver). Every substrate
+  edge is landed: BCE core (`AffineForm` via `loopcore.rnx`),
+  BCE transforms (`idx_interval_d`, `exact_count_loops[_with_dom]`
+  in `loopbce.rnx`), `licm` facts, `escape::freshArrayRoots`
+  (8g), and `loopdep::analyze_function_with_facts` (8h). The
+  transforms are three rewrite shapes (`apply_v1`, slab via
+  `apply_slab_inner`, peel via `apply_peel_inner`) over an
+  all-variant `remap_instr` clone, with snapshot/restore on check
+  failure (`check_v1`/`check_peel` against exact-count pairs and
+  loopdep facts).
+- `temp_sweep.rs` (3043 lines) has no `#[cfg(test)]` suite in the
+  file at all. Its public surface (`sweep_temps`,
+  `sweep_temps_inner[_with_facts]`, `release_old_sites`,
+  `callee_may_consume`, `fresh_builtin`, `SweepShared`) is
+  consumed only by the `opt.rs` driver
+  (`SweepShared::from_parts` plus `sweep_temps_inner_with_facts`),
+  and two crate-private helpers (`consuming_builtin`,
+  `alias_root`) by `opt.rs` core transforms. The pass is a dense
+  ownership lattice (`ReachingInfo` unique-reaching-def queries,
+  the `OwnCat` meet/transfer analysis, dead-temp and overwrite
+  release insertion) whose only byte oracle in Rust is the full
+  opt pipeline. With the driver deferred whole (see below),
+  there is no honest isolated equivalence surface for it in this
+  slice: temp_sweep is deferred whole, with the driver.
+
+## Phase 8j boundary
+
+In, landed byte-verified (preference order, top-down):
+
+1. `perflint.rnx`: `lintModule[WithCache][Gated]`,
+   `toDiagnostics`, `subscriptMissed`, and the tracked accum
+   wrapper `accumulateInterchangeTracked[WithDom]` (the one
+   `subscript_missed` caller; lives here so the file import graph
+   stays acyclic: `loopaccum.rnx` exposes the core tracked
+   result plus the located nest triples).
+2. `loopaccum.rnx` (named to sort after `builder.rnx` per 8i):
+   accum whole - `countedFacts`/`LoopFacts`, candidate search
+   (`findCandidate`), reduction shape, alias/zero/cost gates,
+   `matchFires`, `accumulateInterchange[Core][WithDom]`, and the
+   V1/slab/peel rewrites with snapshot restore.
+
+Out, deferred whole to the last lir slice, named: `temp_sweep.rs`
+(see the survey note), `opt.rs` driver/core transforms and
+pipeline assembly (reach -> escape -> sroa -> accum/licm/bce ->
+arc_opt -> tco -> temp_sweep -> markLocalArc -> perflint),
+`parallel.rs`.
+
+## Phase 8j results (perflint, accum)
+
+Landed: `loopaccum.rnx` (5524 lines), `perflint.rnx` (2854),
+`lib.rnx` exports for both. Tests: `tests/pass_accum.rnx` (582),
+`tests/pass_perflint.rnx` (735). The Rust `#[cfg(test)]` suites
+are ported as always-on tests with the adaptations below: accum
+9 tests (fires on matmul-256, zero-filled V1, garbage peel,
+aliased roots, non-target identical, V1/peel late-failure
+restore, plus the gated evidence/perf tests), perflint 18 tests
+plus 2 gated (matmul-256 P101-only, alias P201, garbage peel +
+zero-init P201, small-trip costgate P201, subscript-role P201,
+tiny silent, near-miss shapes silent, nested/str scan P202,
+indexOf P202, concat/method P203, inner-alloc P203, P202/P203
+near-miss silent, diagnostics warn codes, gated-scan-off,
+versioned-loop P102, dead-function receipt coverage). The suite
+is 134 passing (105 prior + 29 new).
+
+Equivalence: gated dumps under `target/8j-out/` (`rnx-dumps2/` vs
+`rust-dumps/` from a purpose-built oracle in
+`target/8j-out/oracle`, path dependencies on `compiler/lir` and
+`compiler/frontend`; the perflint oracle runs the full Rust
+`optimize_lir` pipeline and dumps the module's receipts, missed
+records, perf_lints, and diagnostics). All 19 compared dump
+files are byte-identical: 4 accum cases (action line, before and
+after dumps, verify output) and 15 perflint cases (receipts,
+missed records, lints, diagnostics). `pf_inlineprobe` is
+excluded from the oracle set by design: Rust drops `Fill` via
+the opt.rs inliner (deferred whole with the driver), so the rnx
+side keeps it; the rnx dump is still written for inspection.
+The 8g gated harness was re-run against `target/8g-out/rust-dumps`
+after the new files landed and is still byte-identical on every
+non-perf file.
+
+Perf (passes only, largest fixture = lowered matmul-256 `Main`,
+10 iterations, lowering/clone outside the timer, dump outside):
+accum - Rust oracle 2 ms total, rnx (JIT, gated
+`accumPerfEvidence`) 46-112 ms across runs, roughly 25-50x
+slower; perflint lint - Rust oracle under 1 ms (whole-ms
+measurement), rnx (gated `perflintPerfEvidence`) 14-24 ms. The
+accum figure is in the 8i BCE band (45-65x); perflint is dominated
+by per-function `func_maps` rebuilds.
+
+Deviations specific to 8j: `AccumTimes` fields are zero (`Duration`
+budget fields have no rnx equivalent here; the Rust
+`pass_time_stays_within_debug_budget` test becomes the gated
+perf test). The tracked accum entry point is split across the
+two files (core in `loopaccum.rnx`, missed-channel wrapper in
+`perflint.rnx`) to avoid a circular file import; the public
+`accumulateInterchange` discards the missed channel exactly as
+Rust's does. `moved` locals ride in an `AcMoved` holder because
+truncating a caller array is a JIT-subset failure (see below).
+The perflint test harness (`optLike` in `pass_perflint.rnx`)
+replicates the `opt.rs` record-building order with landed
+passes (shake, escape promotion, sroa, accum tracked, licm,
+BCE versioning/elision, arc_opt, tco, markLocalArc, then lint)
+and omits the inliner and temp_sweep (both deferred with the
+driver); the 15 oracle-compared fixtures are insensitive to
+both. Test-source adaptations, all harness-side: the
+matmul-256 fixture drops its `println!` checksum line (macro
+lowering is outside the single-file harness; `return total`
+keeps the checksum use), the concat fixtures return
+`s.length()` instead of printing, and `NEST_CALL`'s
+`println!("z:", z)` becomes a `sink(z)` call (same veto trigger
+for the scan lint). Not ported from the Rust suites: the bench
+corpus walks (`bench_corpus_fire_set_is_matmul_only`,
+`corpus_receipt_note_audit`; bench sources need the module
+graph and macro expansion the harness lacks), the
+parallel-stream tests and timed-row/driver-gate tests
+(`lint_stream_matches_across_jobs`, `perflint_row_present_and_bounded`,
+`perf_scan_gate_in_opt_*`, `library_opt_skips_search_scan`;
+driver deferred), and `receipt_spans_resolve_to_source_lines`
+(covered in dump form by the oracle comparison, which checks
+every span). The dead-function test asserts receipt coverage
+for whichever functions survive the harness shake, since the
+inliner that drops `Fill` in Rust is deferred.
+
+New stage-0 findings: a `BrIf` pattern written `(_, tb, _, eb)`
+binds the condition local as `tb` (the payload order is span,
+cond, then, else) and silently computes empty predecessor sets;
+this broke `fill_trip`'s then-pred check until the pattern was
+rewritten `(_, _, tb, eb)`. `VecInsert` has five payloads in
+both Rust and rnx (span, dst, vec, lane-as-u8, val; no kind) and
+`ObjNewArena` has five (span, dst, arena, class, size); pattern
+counts must come from the rnx enum, not memory. Assigning
+`array.length = 0` to truncate a caller array fails JIT-subset
+resolution (`unresolved field` in the owning function); holders
+with an assignable array field are the workaround. Implicit-
+fallthrough errors for many cases still misattribute to
+`diagnostics/theme.rnx`, so counting them is the only signal.

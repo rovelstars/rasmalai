@@ -1,0 +1,582 @@
+import {
+    Module,
+    Function,
+    Instr,
+    Block,
+    LirType,
+    Lit,
+    ArithOp,
+    NumKind,
+    unknownSpan,
+    instrTag,
+    lowerModule,
+    verify,
+    dumpModule,
+    computeDominators,
+    exactCountLoops,
+    matchFires,
+    accumulateInterchange,
+    ACCUM_V1,
+    ACCUM_PEEL,
+    ACCUM_UNTOUCHED,
+    NestMatch,
+    AcMoved,
+    findCandidate,
+    touchedBlocksV1Of,
+    touchedBlocksPeelOf,
+    applyV1Direct,
+    applyV1InnerDirect,
+    applyPeelDirect,
+    applyPeelInnerDirect
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import { Clock } from "@std/time";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn lowerSrc(src: String): Module {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        assert(!res.hasErr, "lowering clean");
+        return res.module;
+        case.Err(d):
+        assert(false, "parse clean");
+        pass;
+    }
+    pass;
+    return new Module();
+}
+
+fn lowerMain(src: String): Function {
+    let mod = lowerSrc(src);
+    let i = 0;
+    while i < mod.functions.length() {
+        if mod.functions[i].name == "Main" {
+            return mod.functions[i];
+        }
+        i = i + 1;
+    }
+    assert(false, "Main present");
+    pass;
+    return mod.functions[0];
+}
+
+fn cloneFunction(f: Function): Function {
+    let locals: Array<LirType> = [];
+    let li = 0;
+    while li < f.locals.length() {
+        locals.push(f.locals[li]);
+        li = li + 1;
+    }
+    let params: Array<LirType> = [];
+    let pi = 0;
+    while pi < f.params.length() {
+        params.push(f.params[pi]);
+        pi = pi + 1;
+    }
+    let sigParams: Array<LirType> = [];
+    let si = 0;
+    while si < f.sigParams.length() {
+        sigParams.push(f.sigParams[si]);
+        si = si + 1;
+    }
+    let blocks: Array<Block> = [];
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let srcBlock = f.blocks[bi];
+        let instrs: Array<Instr> = [];
+        let ii = 0;
+        while ii < srcBlock.instrs.length() {
+            instrs.push(srcBlock.instrs[ii]);
+            ii = ii + 1;
+        }
+        blocks.push(new Block(instrs, srcBlock.term));
+        bi = bi + 1;
+    }
+    return new Function(f.name, params, sigParams, f.ret, f.throwsFlag, f.isUnsafe, f.methodSelf, f.isPub, f.isClosure, f.targetFeatures, f.naked, f.section, f.align, f.asmExport, locals, blocks);
+}
+
+fn dumpFunc(f: Function): String {
+    let mod = new Module();
+    mod.functions.push(f);
+    return dumpModule(mod);
+}
+
+fn matmul256Src(): String {
+    return "fn Main(): Int \{\n    let n = 256;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 64;\n            b[r * n + k] = (r * k) % 64;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn smallZeroSrc(): String {
+    return "fn Main(): Int \{\n    let n = 16;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 8;\n            b[r * n + k] = (r * k) % 8;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn smallGarbageSrc(): String {
+    return "fn Main(): Int \{\n    let n = 16;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(7);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 8;\n            b[r * n + k] = (r * k) % 8;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn smallAliasedSrc(): String {
+    return "fn Main(): Int \{\n    let n = 16;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 8;\n            b[r * n + k] = (r * k) % 8;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            a[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + a[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn accumulationStore(func: Function): Bool {
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins = block.instrs[ii];
+            switch ins {
+                case.ArraySet(_, _, _, value, _, _):
+                let sri = acSingleDefOf(func, value);
+                if sri.has {
+                    let f2: Array<Bool> = [false];
+                    let dins = acInstrAtT(func, sri.b, sri.i, f2);
+                    if f2[0] {
+                        switch dins {
+                            case.Arith(_, op, _, _, _, _):
+                            if op == ArithOp.Add {
+                                return true;
+                            }
+                            pass;
+                            case.Const(_, _, _): pass;
+                            case.Copy(_, _, _): pass;
+                            case.Cast(_, _, _): pass;
+                            case.Convert(_, _, _, _): pass;
+                            case.Fma(_, _, _, _, _): pass;
+                            case.Cmp(_, _, _, _, _, _): pass;
+                            case.Not(_, _, _): pass;
+                            case.Neg(_, _, _, _): pass;
+                            case.Concat(_, _, _, _): pass;
+                            case.ToStr(_, _, _): pass;
+                            case.Range(_, _, _, _, _): pass;
+                            case.Stride(_, _, _, _): pass;
+                            case.ArrayNew(_, _, _, _): pass;
+                            case.ArrayPush(_, _, _, _): pass;
+                            case.ArrayPop(_, _, _): pass;
+                            case.ArrayLen(_, _, _): pass;
+                            case.ArrayGet(_, _, _, _, _, _): pass;
+                            case.ArraySet(_, _, _, _, _, _): pass;
+                            case.ObjNew(_, _, _, _): pass;
+                            case.ObjNewArena(_, _, _, _, _): pass;
+                            case.StackAlloc(_, _, _, _): pass;
+                            case.EnumNew(_, _, _, _, _): pass;
+                            case.EnumPayload(_, _, _, _): pass;
+                            case.EnumTag(_, _, _): pass;
+                            case.Extract(_, _, _, _, _): pass;
+                            case.AddrOf(_, _, _): pass;
+                            case.PtrLoad(_, _, _, _): pass;
+                            case.PtrStore(_, _, _, _): pass;
+                            case.RangeLo(_, _, _): pass;
+                            case.RangeHi(_, _, _): pass;
+                            case.RangeStep(_, _, _): pass;
+                            case.GetField(_, _, _, _): pass;
+                            case.GetFieldByName(_, _, _, _): pass;
+                            case.SetField(_, _, _, _): pass;
+                            case.SetFieldByName(_, _, _, _): pass;
+                            case.ClosureNew(_, _, _, _, _, _): pass;
+                            case.Call(_): pass;
+                            case.GenRefOf(_, _, _): pass;
+                            case.GenRefEmpty(_, _): pass;
+                            case.GenRefGet(_, _, _): pass;
+                            case.GenRefInvalidate(_, _): pass;
+                            case.ThreadSpawn(_, _, _, _, _): pass;
+                            case.ThreadJoin(_, _, _): pass;
+                            case.PoolInit(_, _, _, _): pass;
+                            case.PoolSubmit(_, _, _, _, _, _, _): pass;
+                            case.PoolParallelFor(_, _, _, _, _, _, _): pass;
+                            case.PoolJoin(_, _): pass;
+                            case.PoolShutdown(_, _): pass;
+                            case.VecNew(_, _, _, _, _, _, _): pass;
+                            case.VecSplat(_, _, _, _): pass;
+                            case.VecExtract(_, _, _, _): pass;
+                            case.VecInsert(_, _, _, _, _): pass;
+                            case.VecArith(_, _, _, _, _, _): pass;
+                            case.VecUnary(_, _, _, _): pass;
+                            case.VecDot(_, _, _, _): pass;
+                            case.ReleaseField(_, _, _, _): pass;
+                            case.Retain(_, _, _): pass;
+                            case.Release(_, _, _): pass;
+                            case.ReleaseAs(_, _, _, _): pass;
+                            case.Defer(_, _): pass;
+                            case.RunDefers(_, _): pass;
+                            case.Assert(_, _, _): pass;
+                            case.Panic(_, _): pass;
+                            case.StaticLoad(_, _, _): pass;
+                            case.StaticStore(_, _, _): pass;
+                            case.InlineAsm(_): pass;
+                            case.AsmLabel(_, _): pass;
+                        }
+                    }
+                }
+                pass;
+                case.Const(_, _, _): pass;
+                case.Copy(_, _, _): pass;
+                case.Cast(_, _, _): pass;
+                case.Convert(_, _, _, _): pass;
+                case.Arith(_, _, _, _, _, _): pass;
+                case.Fma(_, _, _, _, _): pass;
+                case.Cmp(_, _, _, _, _, _): pass;
+                case.Not(_, _, _): pass;
+                case.Neg(_, _, _, _): pass;
+                case.Concat(_, _, _, _): pass;
+                case.ToStr(_, _, _): pass;
+                case.Range(_, _, _, _, _): pass;
+                case.Stride(_, _, _, _): pass;
+                case.ArrayNew(_, _, _, _): pass;
+                case.ArrayPush(_, _, _, _): pass;
+                case.ArrayPop(_, _, _): pass;
+                case.ArrayLen(_, _, _): pass;
+                case.ArrayGet(_, _, _, _, _, _): pass;
+                case.ObjNew(_, _, _, _): pass;
+                case.ObjNewArena(_, _, _, _, _): pass;
+                case.StackAlloc(_, _, _, _): pass;
+                case.EnumNew(_, _, _, _, _): pass;
+                case.EnumPayload(_, _, _, _): pass;
+                case.EnumTag(_, _, _): pass;
+                case.Extract(_, _, _, _, _): pass;
+                case.AddrOf(_, _, _): pass;
+                case.PtrLoad(_, _, _, _): pass;
+                case.PtrStore(_, _, _, _): pass;
+                case.RangeLo(_, _, _): pass;
+                case.RangeHi(_, _, _): pass;
+                case.RangeStep(_, _, _): pass;
+                case.GetField(_, _, _, _): pass;
+                case.GetFieldByName(_, _, _, _): pass;
+                case.SetField(_, _, _, _): pass;
+                case.SetFieldByName(_, _, _, _): pass;
+                case.ClosureNew(_, _, _, _, _, _): pass;
+                case.Call(_): pass;
+                case.GenRefOf(_, _, _): pass;
+                case.GenRefEmpty(_, _): pass;
+                case.GenRefGet(_, _, _): pass;
+                case.GenRefInvalidate(_, _): pass;
+                case.ThreadSpawn(_, _, _, _, _): pass;
+                case.ThreadJoin(_, _, _): pass;
+                case.PoolInit(_, _, _, _): pass;
+                case.PoolSubmit(_, _, _, _, _, _, _): pass;
+                case.PoolParallelFor(_, _, _, _, _, _, _): pass;
+                case.PoolJoin(_, _): pass;
+                case.PoolShutdown(_, _): pass;
+                case.VecNew(_, _, _, _, _, _, _): pass;
+                case.VecSplat(_, _, _, _): pass;
+                case.VecExtract(_, _, _, _): pass;
+                case.VecInsert(_, _, _, _, _): pass;
+                case.VecArith(_, _, _, _, _, _): pass;
+                case.VecUnary(_, _, _, _): pass;
+                case.VecDot(_, _, _, _): pass;
+                case.ReleaseField(_, _, _, _): pass;
+                case.Retain(_, _, _): pass;
+                case.Release(_, _, _): pass;
+                case.ReleaseAs(_, _, _, _): pass;
+                case.Defer(_, _): pass;
+                case.RunDefers(_, _): pass;
+                case.Assert(_, _, _): pass;
+                case.Panic(_, _): pass;
+                case.StaticLoad(_, _, _): pass;
+                case.StaticStore(_, _, _): pass;
+                case.InlineAsm(_): pass;
+                case.AsmLabel(_, _): pass;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return false;
+}
+
+export class AcTestSiteRes {
+    let has: Bool;
+    let b: Int;
+    let i: Int;
+
+    init(has: Bool, b: Int, i: Int) {
+        this.has = has;
+        this.b = b;
+        this.i = i;
+    }
+}
+
+fn acInstrAtT(func: Function, b: Int, i: Int, found: Array<Bool>): Instr {
+    let dummy: Instr = Instr.Const(unknownSpan(), 0, Lit.Int(0));
+    if b < 0 || b >= func.blocks.length() {
+        return dummy;
+    }
+    let block = func.blocks[b];
+    if i < 0 || i >= block.instrs.length() {
+        return dummy;
+    }
+    found[0] = true;
+    return block.instrs[i];
+}
+
+fn acSingleDefOf(func: Function, local: Int): AcTestSiteRes {
+    let none = new AcTestSiteRes(false, -1, -1);
+    let count = 0;
+    let foundB = -1;
+    let foundI = -1;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let dst = acDstOf(block.instrs[ii]);
+            if dst == local {
+                count = count + 1;
+                foundB = bi;
+                foundI = ii;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    if count == 1 {
+        return new AcTestSiteRes(true, foundB, foundI);
+    }
+    return none;
+}
+
+fn acDstOf(ins: Instr): Int {
+    switch ins {
+        case.Const(_, dst, _): return dst;
+        case.Copy(_, dst, _): return dst;
+        case.Cast(_, dst, _): return dst;
+        case.Convert(_, dst, _, _): return dst;
+        case.Arith(_, _, _, dst, _, _): return dst;
+        case.Fma(_, dst, _, _, _): return dst;
+        case.Cmp(_, _, _, dst, _, _): return dst;
+        case.Not(_, dst, _): return dst;
+        case.Neg(_, _, dst, _): return dst;
+        case.Concat(_, dst, _, _): return dst;
+        case.ToStr(_, dst, _): return dst;
+        case.Range(_, dst, _, _, _): return dst;
+        case.Stride(_, dst, _, _): return dst;
+        case.ArrayNew(_, dst, _, _): return dst;
+        case.ArrayPop(_, dst, _): return dst;
+        case.ArrayLen(_, dst, _): return dst;
+        case.ArrayGet(_, dst, _, _, _, _): return dst;
+        case.ObjNew(_, dst, _, _): return dst;
+        case.ObjNewArena(_, dst, _, _, _): return dst;
+        case.StackAlloc(_, dst, _, _): return dst;
+        case.EnumNew(_, dst, _, _, _): return dst;
+        case.EnumPayload(_, dst, _, _): return dst;
+        case.EnumTag(_, dst, _): return dst;
+        case.Extract(_, dst, _, _, _): return dst;
+        case.AddrOf(_, dst, _): return dst;
+        case.PtrLoad(_, dst, _, _): return dst;
+        case.RangeLo(_, dst, _): return dst;
+        case.RangeHi(_, dst, _): return dst;
+        case.RangeStep(_, dst, _): return dst;
+        case.GetField(_, dst, _, _): return dst;
+        case.GetFieldByName(_, dst, _, _): return dst;
+        case.ClosureNew(_, dst, _, _, _, _): return dst;
+        case.GenRefOf(_, dst, _): return dst;
+        case.GenRefEmpty(_, dst): return dst;
+        case.GenRefGet(_, dst, _): return dst;
+        case.ThreadSpawn(_, dst, _, _, _): return dst;
+        case.ThreadJoin(_, dst, _): return dst;
+        case.PoolInit(_, dst, _, _): return dst;
+        case.PoolSubmit(_, dst, _, _, _, _, _): return dst;
+        case.VecNew(_, dst, _, _, _, _, _): return dst;
+        case.VecSplat(_, dst, _, _): return dst;
+        case.VecExtract(_, dst, _, _): return dst;
+        case.VecInsert(_, dst, _, _, _): return dst;
+        case.VecArith(_, dst, _, _, _, _): return dst;
+        case.VecUnary(_, dst, _, _): return dst;
+        case.VecDot(_, dst, _, _): return dst;
+        case.StaticLoad(_, dst, _): return dst;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Retain(_, _, _): return -1;
+        case.Release(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.Defer(_, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.Call(_): return -2;
+        case.PtrStore(_, _, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+    }
+}
+
+test fn accumFiresOnMatmul256() {
+    let f = lowerMain(matmul256Src());
+    assert(matchFires(f), "matmul256 fires");
+    let work = cloneFunction(f);
+    let res = accumulateInterchange(work);
+    assert(res.action == ACCUM_V1, "matmul256 action V1");
+}
+
+test fn accumZeroFilledSmallFiresV1() {
+    let f = lowerMain(smallZeroSrc());
+    let work = cloneFunction(f);
+    let res = accumulateInterchange(work);
+    assert(res.action == ACCUM_V1, "small zero V1");
+    assert(accumulationStore(work), "accumulation store shape");
+    let pairs = exactCountLoops(work);
+    assert(pairs.length() == 5, "exact pairs 5");
+}
+
+test fn accumGarbagePrefilledFiresPeel() {
+    let f = lowerMain(smallGarbageSrc());
+    let work = cloneFunction(f);
+    let res = accumulateInterchange(work);
+    assert(res.action == ACCUM_PEEL, "small garbage Peel");
+    assert(accumulationStore(work), "accumulation store shape");
+    let pairs = exactCountLoops(work);
+    assert(pairs.length() >= 5, "exact pairs at least 5");
+}
+
+test fn accumAliasedRootsFireNothing() {
+    let f = lowerMain(smallAliasedSrc());
+    assert(!matchFires(f), "aliased does not fire");
+    let before = dumpFunc(f);
+    let work = cloneFunction(f);
+    let res = accumulateInterchange(work);
+    assert(res.action == ACCUM_UNTOUCHED, "aliased untouched");
+    assert(dumpFunc(work) == before, "aliased identical");
+}
+
+test fn accumNonTargetSourcesStayIdentical() {
+    let sources: Array<String> = [
+        "fn Main(): Int \{\n    let s = 0;\n    let i = 0;\n    while i < 100 \{\n        s = s + i;\n        i = i + 1;\n    }\n    return s;\n}\n",
+        "fn Main(): Int \{\n    let a = [1, 2, 3, 4, 5, 6, 7, 8];\n    let s = 0;\n    let i = 0;\n    while i < 8 \{\n        s = s + a[i] * 2;\n        i = i + 1;\n    }\n    return s;\n}\n"];
+        let si = 0;
+        while si < sources.length() {
+            let f = lowerMain(sources[si]);
+            let before = dumpFunc(f);
+            let work = cloneFunction(f);
+            let res = accumulateInterchange(work);
+            assert(res.action == ACCUM_UNTOUCHED, "non-target untouched");
+            assert(dumpFunc(work) == before, "non-target identical");
+            si = si + 1;
+        }
+}
+
+test fn accumV1LateFailureRestores() {
+    let f = lowerMain(smallZeroSrc());
+    let dom = computeDominators(f);
+    let cand = findCandidate(f, dom);
+    assert(cand.has, "candidate present");
+    let m = cand.match;
+    assert(touchedBlocksV1Of(m).lenB() < f.blocks.length(), "touched subset");
+    let zb = m.triple.zIncr.main.bs[0];
+    m.triple.zIncr.main.idxs[0] = f.blocks[zb].instrs.length();
+    let before = dumpFunc(f);
+    let probe = cloneFunction(f);
+    let probeMoved = new AcMoved([]);
+    assert(!applyV1InnerDirect(probe, m, probeMoved), "probe inner fails");
+    assert(dumpFunc(probe) != before, "probe mutated");
+    let work = cloneFunction(f);
+    let moved = new AcMoved([]);
+    assert(!applyV1Direct(work, m, moved), "apply fails");
+    assert(moved.vals.length() == 0, "moved empty after restore");
+    assert(dumpFunc(work) == before, "restored identical");
+}
+
+test fn accumPeelLateFailureRestores() {
+    let f = lowerMain(smallGarbageSrc());
+    let dom = computeDominators(f);
+    let cand = findCandidate(f, dom);
+    assert(cand.has, "candidate present");
+    let m = cand.match;
+    let zb = m.triple.zIncr.main.bs[0];
+    m.triple.zIncr.main.idxs[0] = f.blocks[zb].instrs.length();
+    let before = dumpFunc(f);
+    let blocksBefore = f.blocks.length();
+    let localsBefore = f.locals.length();
+    let probe = cloneFunction(f);
+    let probeMoved = new AcMoved([]);
+    let peelRes = applyPeelInnerDirect(probe, m, probeMoved);
+    assert(!peelRes.has, "probe peel fails");
+    assert(dumpFunc(probe) != before, "probe mutated");
+    assert(probe.blocks.length() > blocksBefore, "probe blocks grew");
+    let work = cloneFunction(f);
+    let moved = new AcMoved([]);
+    let res = applyPeelDirect(work, m, moved);
+    assert(!res.has, "peel fails");
+    assert(moved.vals.length() == 0, "moved empty after restore");
+    assert(work.blocks.length() == blocksBefore, "blocks restored");
+    assert(work.locals.length() == localsBefore, "locals restored");
+    assert(dumpFunc(work) == before, "restored identical");
+}
+
+fn accumTextFor(src: String): String {
+    let mod = lowerSrc(src);
+    let f = mod.functions[0];
+    let before = dumpModule(mod);
+    let work = cloneFunction(f);
+    let res = accumulateInterchange(work);
+    let workMod = new Module();
+    workMod.functions.push(work);
+    let text = "action=" + res.action.toString() + "\n";
+    text = text + "before:\n" + before;
+    text = text + "after:\n" + dumpModule(workMod);
+    let diags = verify(workMod);
+    text = text + "verifydiags=" + diags.length().toString() + "\n";
+    let ci = 0;
+    while ci < diags.length() {
+        text = text + diags[ci].message + "\n";
+        ci = ci + 1;
+    }
+    return text;
+}
+
+test fn accumEvidence() {
+    let dir = Env.get("RNX_8J_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let cases: Array<Array<String>> = [
+            ["accum_matmul256", matmul256Src()],
+            ["accum_small_zero", smallZeroSrc()],
+            ["accum_small_garbage", smallGarbageSrc()],
+            ["accum_small_aliased", smallAliasedSrc()]];
+            let ci = 0;
+            while ci < cases.length() {
+                let text = accumTextFor(cases[ci][1]);
+                let w = fs.writeText(dir + "/" + cases[ci][0], text, .Overwrite);
+                assert(w.isOk(), "write accum dump");
+                ci = ci + 1;
+            }
+    }
+}
+
+test fn accumPerfEvidence() {
+    let dir = Env.get("RNX_8J_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        let f = lowerMain(matmul256Src());
+        let totalNs = 0;
+        let reps = 10;
+        let ri = 0;
+        let sink = 0;
+        while ri < reps {
+            let work = cloneFunction(f);
+            let t0 = Clock.mono().nanos;
+            let res = accumulateInterchange(work);
+            let t1 = Clock.mono().nanos;
+            totalNs = totalNs + (t1 - t0);
+            sink = sink + res.action;
+            ri = ri + 1;
+        }
+        let ms = totalNs / 1000000;
+        assert(sink == reps * ACCUM_V1, "perf action stable");
+        fs.mkdirAll(dir);
+        let w = fs.writeText(dir + "/pass_perf8j_accum.txt", "accumPerf iters=10 ms=" + ms.toString() + "\n", .Overwrite);
+        assert(w.isOk(), "write perf");
+    }
+}

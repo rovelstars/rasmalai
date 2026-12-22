@@ -304,6 +304,50 @@ export {
     tailSites
 } from "./looptco";
 export {
+    MIN_ACCUM_TRIP,
+    MAX_REWRITE_BODY_INSTRS,
+    ACCUM_UNTOUCHED,
+    ACCUM_V1,
+    ACCUM_PEEL,
+    AccumTimes,
+    AccumSites,
+    LoopFacts,
+    AcNest3,
+    IncrMove,
+    Triple,
+    NestMatch,
+    AcMoved,
+    AcCoreRes,
+    AccumPublicRes,
+    matchFires,
+    accumulateInterchange,
+    accumulateInterchangeCore,
+    accumulateInterchangeCoreWithDom,
+    findCandidate,
+    touchedBlocksV1Of,
+    touchedBlocksPeelOf,
+    applyV1Direct,
+    applyV1InnerDirect,
+    applyPeelDirect,
+    applyPeelInnerDirect
+} from "./loopaccum";
+export {
+    P202_SCALE_PRODUCT,
+    P202_LARGE_TRIP,
+    P202_MIN_TRIP,
+    P202_INDEXOF_MIN_OUTER,
+    PfMissedRes,
+    PfRoleRes,
+    AcTrackedRes,
+    subscriptMissed,
+    lintModule,
+    lintModuleWithCache,
+    lintModuleWithCacheGated,
+    toDiagnostics,
+    accumulateInterchangeTracked,
+    accumulateInterchangeTrackedWithDom
+} from "./perflint";
+export {
     SroaFact,
     SroaAccessRes,
     SroaFacts,

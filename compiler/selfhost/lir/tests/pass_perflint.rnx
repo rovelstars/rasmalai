@@ -1,0 +1,735 @@
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../../diagnostics/lib";
+import {
+    Module,
+    Function,
+    Instr,
+    Block,
+    LirType,
+    ReceiptKind,
+    TransformReceipt,
+    PerfCode,
+    MissedReason,
+    MissedReduction,
+    PerfLint,
+    unknownSpan,
+    spanEq,
+    lowerModule,
+    computeDominators,
+    ensureCfgFacts,
+    CfgSlot,
+    shakeModuleMulti,
+    optimizeStackAllocations,
+    markLocalArc,
+    eliminateRedundantArc,
+    scalarReplaceAggregates,
+    loopInvariantCodeMotionWithFacts,
+    versionCountedLoopsTrackedWithFacts,
+    eliminateBoundsChecks,
+    optimizeTailCalls,
+    findNaturalLoops,
+    accumulateInterchangeTrackedWithDom,
+    ACCUM_V1,
+    ACCUM_PEEL,
+    lintModuleWithCacheGated,
+    toDiagnostics
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import { Clock } from "@std/time";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn lowerSrc(src: String): Module {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        assert(!res.hasErr, "lowering clean");
+        return res.module;
+        case.Err(d):
+        assert(false, "parse clean");
+        pass;
+    }
+    pass;
+    return new Module();
+}
+
+fn pfCodeText(code: PerfCode): String {
+    switch code {
+        case.P101: return "P101";
+        case.P102: return "P102";
+        case.P201: return "P201";
+        case.P202: return "P202";
+        case.P203: return "P203";
+    }
+}
+
+fn pfReasonText(reason: MissedReason): String {
+    switch reason {
+        case.Alias: return "Alias";
+        case.ZeroInit: return "ZeroInit";
+        case.CostGate: return "CostGate";
+        case.SubscriptRole: return "SubscriptRole";
+    }
+}
+
+fn pfReceiptText(receipt: TransformReceipt): String {
+    let kindText = "BceVersioned";
+    switch receipt.kind {
+        case.AccumV1: kindText = "AccumV1";
+        pass;
+        case.AccumPeel: kindText = "AccumPeel";
+        pass;
+        case.BceVersioned: kindText = "BceVersioned";
+        pass;
+    }
+    return receipt.func + "|" + kindText + "|" + receipt.span.start.toString() + ".." + receipt.span.end.toString();
+}
+
+fn pfMissedText(missed: MissedReduction): String {
+    let allocText = "-";
+    if missed.alloc != null {
+        let asp = missed.alloc as Span;
+        allocText = asp.start.toString() + ".." + asp.end.toString();
+    }
+    return missed.func + "|" + pfReasonText(missed.reason) + "|" + missed.span.start.toString() + ".." + missed.span.end.toString() + "|" + missed.innerTrip.toString() + "|" + allocText;
+}
+
+fn lintText(lints: Array<PerfLint>): String {
+    let text = "";
+    let i = 0;
+    while i < lints.length() {
+        let l = lints[i];
+        text = text + l.func + "|" + pfCodeText(l.code) + "|" + l.span.start.toString() + ".." + l.span.end.toString() + "|" + l.message + "|" + l.hint + "\n";
+        i = i + 1;
+    }
+    return text;
+}
+
+fn optLike(mod: Module): Array<PerfLint> {
+    let entries: Array<String> = ["Main"];
+    let stats = shakeModuleMulti(mod, entries, false);
+    let slots: Array<CfgSlot> = [];
+    let fi = 0;
+    while fi < mod.functions.length() {
+        optimizeStackAllocations(mod, fi);
+        scalarReplaceAggregates(mod, fi);
+        fi = fi + 1;
+    }
+    fi = 0;
+    while fi < mod.functions.length() {
+        let f = mod.functions[fi];
+        let slot = new CfgSlot();
+        slots.push(slot);
+        let facts = ensureCfgFacts(slot, f);
+        let tracked = accumulateInterchangeTrackedWithDom(f, facts.dom);
+        if tracked.action == ACCUM_V1 && tracked.hasSpan {
+            mod.transformReceipts.push(new TransformReceipt(f.name, ReceiptKind.AccumV1, tracked.span));
+        }
+        if tracked.action == ACCUM_PEEL && tracked.hasSpan {
+            mod.transformReceipts.push(new TransformReceipt(f.name, ReceiptKind.AccumPeel, tracked.span));
+        }
+        if tracked.hasMissed {
+            if tracked.hasAlloc {
+                mod.missedReductions.push(new MissedReduction(f.name, tracked.missedReason, tracked.missedSpan, tracked.missedInnerTrip, tracked.allocSpan));
+            } else {
+                let noAlloc: Span? = null;
+                mod.missedReductions.push(new MissedReduction(f.name, tracked.missedReason, tracked.missedSpan, tracked.missedInnerTrip, noAlloc));
+            }
+        }
+        fi = fi + 1;
+    }
+    fi = 0;
+    while fi < mod.functions.length() {
+        let f2 = mod.functions[fi];
+        loopInvariantCodeMotionWithFacts(f2, slots[fi]);
+        fi = fi + 1;
+    }
+    fi = 0;
+    while fi < mod.functions.length() {
+        let f3 = mod.functions[fi];
+        let vres = versionCountedLoopsTrackedWithFacts(f3, slots[fi]);
+        let vi = 0;
+        while vi < vres.spans.length() {
+            mod.transformReceipts.push(new TransformReceipt(f3.name, ReceiptKind.BceVersioned, vres.spans[vi]));
+            vi = vi + 1;
+        }
+        let facts3 = ensureCfgFacts(slots[fi], f3);
+        eliminateBoundsChecks(f3, facts3.dom, facts3.loops);
+        eliminateRedundantArc(mod, fi, facts3.dom);
+        fi = fi + 1;
+    }
+    fi = 0;
+    while fi < mod.functions.length() {
+        optimizeTailCalls(mod.functions[fi], fi);
+        fi = fi + 1;
+    }
+    let flagged = markLocalArc(mod);
+    let lints = lintModuleWithCacheGated(mod, slots, true);
+    mod.perfLints = lints;
+    return lints;
+}
+
+fn optLintsOf(src: String): Array<PerfLint> {
+    let mod = lowerSrc(src);
+    return optLike(mod);
+}
+
+fn codesOf(lints: Array<PerfLint>): String {
+    let text = "";
+    let i = 0;
+    while i < lints.length() {
+        text = text + pfCodeText(lints[i].code) + ",";
+        i = i + 1;
+    }
+    return text;
+}
+
+fn countCode(lints: Array<PerfLint>, code: PerfCode): Int {
+    let n = 0;
+    let i = 0;
+    while i < lints.length() {
+        if lints[i].code == code {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn firstWithCode(lints: Array<PerfLint>, code: PerfCode): PerfLint {
+    let i = 0;
+    while i < lints.length() {
+        if lints[i].code == code {
+            return lints[i];
+        }
+        i = i + 1;
+    }
+    assert(false, "lint present");
+    pass;
+    return lints[0];
+}
+
+fn containsText(hay: String, needle: String): Bool {
+    if needle.length() == 0 {
+        return true;
+    }
+    let hl = hay.length();
+    let nl = needle.length();
+    let i = 0;
+    while i + nl <= hl {
+        if hay.slice(i, i + nl) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn StencilSrc(): String {
+    return "fn Main(): Int \{\n    let n = 32;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let z = 0;\n            while z < n \{\n                c[(x * n + y + z) % (n * n)] = a[x * n + z] + b[z * n + y];\n                z = z + 1;\n            }\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return c[0];\n}\n";
+}
+
+fn FloatMmSrc(): String {
+    return "fn Main(): Float \{\n    let n = 32;\n    let a: Array<Float> = [];\n    let b: Array<Float> = [];\n    let c: Array<Float> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0.0);\n        b.push(0.0);\n        c.push(0.0);\n        i = i + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0.0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return c[0];\n}\n";
+}
+
+fn NestCallSrc(): String {
+    return "fn sink(x: Int): Int \{ return x; }\n
+fn Main(): Int \{\n    let n = 32;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                sink(z);\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return c[0];\n}\n";
+}
+
+fn NestExitSrc(): String {
+    return "fn Main(): Int \{\n    let n = 32;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                if s > 1000000 \{\n                    return s;\n                }\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return c[0];\n}\n";
+}
+
+fn SingleSumSrc(): String {
+    return "fn Main(): Int \{\n    let a = [10, 20, 30, 40];\n    let s = 0;\n    let i = 0;\n    while i < 4 \{\n        s = s + a[i] * 2;\n        i = i + 1;\n    }\n    return s;\n}\n";
+}
+
+fn BuilderSrc(): String {
+    return "fn Main(): Int \{\n    let out: Array<Int> = [];\n    let i = 0;\n    while i < 64 \{\n        out.push(i * 2);\n        i = i + 1;\n    }\n    return out[3];\n}\n";
+}
+
+fn ScanNestSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let m = 32;\n    let keys: Array<Int> = [];\n    let table: Array<Int> = [];\n    let out: Array<Int> = [];\n    let i = 0;\n    while i < 2048 \{\n        keys.push(i % 97);\n        table.push((i * 3) % 101);\n        out.push(0);\n        i = i + 1;\n    }\n    let o = 0;\n    while o < n \{\n        let needle = keys[o];\n        let found = -1;\n        let k = 0;\n        while k < m \{\n            if table[k] == needle \{\n                found = k;\n                break;\n            }\n            k = k + 1;\n        }\n        out[o] = found;\n        o = o + 1;\n    }\n    return out[0] + out[1];\n}\n";
+}
+
+fn ScanNestStrSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let m = 32;\n    let keys: Array<String> = [];\n    let table: Array<String> = [];\n    let out: Array<Int> = [];\n    let i = 0;\n    while i < 64 \{\n        keys.push(\"k\");\n        table.push(\"v\");\n        out.push(0);\n        i = i + 1;\n    }\n    let o = 0;\n    while o < n \{\n        let needle = keys[o];\n        let found = -1;\n        let k = 0;\n        while k < m \{\n            if table[k] == needle \{\n                found = k;\n                break;\n            }\n            k = k + 1;\n        }\n        out[o] = found;\n        o = o + 1;\n    }\n    return out[0];\n}\n";
+}
+
+fn IndexofNestSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let hay = \"abcdefghijklmnopqrstuvwxyz0123456789\";\n    let needles: Array<String> = [];\n    let outs: Array<Int> = [];\n    let q = 0;\n    while q < 32 \{\n        needles.push(\"zz\");\n        outs.push(0);\n        q = q + 1;\n    }\n    let o = 0;\n    while o < n \{\n        outs[o] = hay.indexOf(needles[o]);\n        o = o + 1;\n    }\n    return outs[0] + outs[1];\n}\n";
+}
+
+fn ConcatAccumSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let s = \"\";\n    let i = 0;\n    while i < n \{\n        s = s + \"ab\";\n        i = i + 1;\n    }\n    return s.length();\n}\n";
+}
+
+fn ConcatMethodAccumSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let s = \"\";\n    let i = 0;\n    while i < n \{\n        s = s.concat(\"ab\");\n        i = i + 1;\n    }\n    return s.length();\n}\n";
+}
+
+fn InnerAllocSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let out: Array<Int> = [];\n    let buf: Array<Int> = [];\n    let i = 0;\n    while i < n \{\n        buf = [];\n        buf.push(i);\n        buf.push(i * 2);\n        out.push(buf[0] + buf[1]);\n        i = i + 1;\n    }\n    return buf[0] + out[0];\n}\n";
+}
+
+fn ScanSingleSrc(): String {
+    return "fn Main(): Int \{\n    let table: Array<Int> = [];\n    let i = 0;\n    while i < 128 \{\n        table.push(i * 3);\n        i = i + 1;\n    }\n    let needle = 42;\n    let found = -1;\n    let k = 0;\n    while k < 128 \{\n        if table[k] == needle \{\n            found = k;\n            break;\n        }\n        k = k + 1;\n    }\n    return found;\n}\n";
+}
+
+fn ScanNoexitSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let m = 32;\n    let table: Array<Int> = [];\n    let out: Array<Int> = [];\n    let i = 0;\n    while i < 2048 \{\n        table.push(i % 5);\n        out.push(0);\n        i = i + 1;\n    }\n    let o = 0;\n    while o < n \{\n        let c = 0;\n        let k = 0;\n        while k < m \{\n            if table[k] == 3 \{\n                c = c + 1;\n            }\n            k = k + 1;\n        }\n        out[o] = c;\n        o = o + 1;\n    }\n    return out[0];\n}\n";
+}
+
+fn ScanDispatchSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let ops: Array<Int> = [];\n    let keys: Array<Int> = [];\n    let i = 0;\n    while i < 4 \{\n        ops.push(i);\n        i = i + 1;\n    }\n    let q = 0;\n    while q < 64 \{\n        keys.push(q % 4);\n        q = q + 1;\n    }\n    let o = 0;\n    let acc = 0;\n    while o < n \{\n        let needle = keys[o];\n        let k = 0;\n        while k < 4 \{\n            if ops[k] == needle \{\n                acc = acc + k;\n                break;\n            }\n            k = k + 1;\n        }\n        o = o + 1;\n    }\n    return acc;\n}\n";
+}
+
+fn ScanMapfilterSrc(): String {
+    return "fn Main(): Int \{\n    let a: Array<Int> = [];\n    let i = 0;\n    while i < 64 \{\n        a.push(i);\n        i = i + 1;\n    }\n    let b = a.map((x) => x * 2);\n    let c = b.filter((x) => x == 4);\n    return c[0];\n}\n";
+}
+
+fn ScanDyncallSrc(): String {
+    return "class Box \{\n    fn get(self, i: Int): Int \{\n        return i * 2;\n    }\n}\nfn Main(): Int \{\n    let n = 64;\n    let m = 32;\n    let b = new Box();\n    let o = 0;\n    let acc = 0;\n    while o < n \{\n        let k = 0;\n        while k < m \{\n            if b.get(k) == o \{\n                acc = acc + 1;\n                break;\n            }\n            k = k + 1;\n        }\n        o = o + 1;\n    }\n    return acc;\n}\n";
+}
+
+fn IndexofConstSrc(): String {
+    return "fn Main(): Int \{\n    let hay = \"abcdefghijklmnopqrstuvwxyz\";\n    let at = hay.indexOf(\"mn\");\n    return at;\n}\n";
+}
+
+fn ConcatSmallSrc(): String {
+    return "fn Main(): Int \{\n    let s = \"\";\n    let i = 0;\n    while i < 3 \{\n        s = s + \"ab\";\n        i = i + 1;\n    }\n    return s.length();\n}\n";
+}
+
+fn ConcatDeadSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let s = \"\";\n    let i = 0;\n    while i < n \{\n        s = s + \"ab\";\n        i = i + 1;\n    }\n    return n;\n}\n";
+}
+
+fn ConcatFreshSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let total = 0;\n    let i = 0;\n    while i < n \{\n        let t = \"x\" + \"y\";\n        total = total + 1;\n        i = i + 1;\n    }\n    return total;\n}\n";
+}
+
+fn Matmul256Src(): String {
+    return "\nfn Main(): Int \{\n    let n = 256;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 64;\n            b[r * n + k] = (r * k) % 64;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn MatmulAliasSrc(): String {
+    return "\nfn Main(): Int \{\n    let n = 256;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 64;\n            b[r * n + k] = (r * k) % 64;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            a[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn MatmulGarbageSrc(): String {
+    return "\nfn Main(): Int \{\n    let n = 256;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(7);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 64;\n            b[r * n + k] = (r * k) % 64;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn MatmulSmalltripSrc(): String {
+    return "\nfn Main(): Int \{\n    let n = 256;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 64;\n            b[r * n + k] = (r * k) % 64;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < 4 \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn MatmulSubscriptSrc(): String {
+    return "\nfn Main(): Int \{\n    let n = 256;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 64;\n            b[r * n + k] = (r * k) % 64;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[y * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn MatmulTinySrc(): String {
+    return "\nfn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 64;\n            b[r * n + k] = (r * k) % 64;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn VersionProbeSrc(): String {
+    return "fn Main(n: Int, a: Array<Int>): Int \{\n    let i = 0;\n    let s = 0;\n    while i < n \{\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\n";
+}
+
+fn InlineVersionProbeSrc(): String {
+    return "fn Fill(n: Int, a: Array<Int>): Int \{\n    let i = 0;\n    let s = 0;\n    while i < n \{\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    let a: Array<Int> = [];\n    a.push(1);\n    a.push(2);\n    a.push(3);\n    return Fill(3, a);\n}\n";
+}
+
+test fn perflintMatmul256FiresP101Only() {
+    let mod = lowerSrc(Matmul256Src());
+    let lints = optLike(mod);
+    let kinds = "";
+    let ri = 0;
+    while ri < mod.transformReceipts.length() {
+        switch mod.transformReceipts[ri].kind {
+            case.AccumV1: kinds = kinds + "AccumV1,";
+            pass;
+            case.AccumPeel: kinds = kinds + "AccumPeel,";
+            pass;
+            case.BceVersioned: kinds = kinds + "BceVersioned,";
+            pass;
+        }
+        ri = ri + 1;
+    }
+    assert(kinds == "AccumV1,BceVersioned,", "receipt kinds: " + kinds);
+    assert(codesOf(lints) == "P101,P102,", "codes: " + codesOf(lints));
+}
+
+test fn perflintAliasVariantFiresP201Alias() {
+    let mod = lowerSrc(MatmulAliasSrc());
+    let lints = optLike(mod);
+    let ri = 0;
+    let hasAccum = false;
+    while ri < mod.transformReceipts.length() {
+        switch mod.transformReceipts[ri].kind {
+            case.AccumV1: hasAccum = true;
+            pass;
+            case.AccumPeel: hasAccum = true;
+            pass;
+            case.BceVersioned: pass;
+        }
+        ri = ri + 1;
+    }
+    assert(!hasAccum, "no accum receipt");
+    assert(countCode(lints, PerfCode.P201) == 1, "one P201: " + lintText(lints));
+    let p201 = firstWithCode(lints, PerfCode.P201);
+    assert(containsText(p201.message, "may alias"), "alias message");
+    assert(containsText(p201.message, "ignore this"), "ignore message");
+}
+
+test fn perflintGarbageVariantFiresPeelAndP201() {
+    let mod = lowerSrc(MatmulGarbageSrc());
+    let lints = optLike(mod);
+    let hasPeel = false;
+    let hasV1 = false;
+    let ri = 0;
+    while ri < mod.transformReceipts.length() {
+        switch mod.transformReceipts[ri].kind {
+            case.AccumV1: hasV1 = true;
+            pass;
+            case.AccumPeel: hasPeel = true;
+            pass;
+            case.BceVersioned: pass;
+        }
+        ri = ri + 1;
+    }
+    assert(hasPeel, "peel receipt");
+    assert(!hasV1, "no V1 receipt");
+    assert(countCode(lints, PerfCode.P101) == 1, "one P101");
+    assert(countCode(lints, PerfCode.P201) == 1, "one P201");
+    assert(countCode(lints, PerfCode.P102) <= 1, "at most one P102");
+    assert(countCode(lints, PerfCode.P202) == 0, "no P202");
+    assert(countCode(lints, PerfCode.P203) == 0, "no P203");
+    let p201 = firstWithCode(lints, PerfCode.P201);
+    assert(containsText(p201.message, "zero-initialization"), "zero-init message");
+}
+
+test fn perflintSmalltripVariantFiresP201Costgate() {
+    let mod = lowerSrc(MatmulSmalltripSrc());
+    let lints = optLike(mod);
+    let ri = 0;
+    let hasAccum = false;
+    while ri < mod.transformReceipts.length() {
+        switch mod.transformReceipts[ri].kind {
+            case.AccumV1: hasAccum = true;
+            pass;
+            case.AccumPeel: hasAccum = true;
+            pass;
+            case.BceVersioned: pass;
+        }
+        ri = ri + 1;
+    }
+    assert(!hasAccum, "no accum receipt");
+    assert(countCode(lints, PerfCode.P201) == 1, "one P201: " + lintText(lints));
+    assert(containsText(firstWithCode(lints, PerfCode.P201).message, "trip count below"), "costgate message");
+}
+
+test fn perflintSubscriptVariantFiresP201SubscriptRole() {
+    let mod = lowerSrc(MatmulSubscriptSrc());
+    let lints = optLike(mod);
+    let ri = 0;
+    let hasAccum = false;
+    while ri < mod.transformReceipts.length() {
+        switch mod.transformReceipts[ri].kind {
+            case.AccumV1: hasAccum = true;
+            pass;
+            case.AccumPeel: hasAccum = true;
+            pass;
+            case.BceVersioned: pass;
+        }
+        ri = ri + 1;
+    }
+    assert(!hasAccum, "no accum receipt");
+    assert(countCode(lints, PerfCode.P201) == 1, "one P201: " + lintText(lints));
+    assert(containsText(firstWithCode(lints, PerfCode.P201).message, "unexpected loop"), "subscript message");
+}
+
+test fn perflintTinyNestFiresNoP201() {
+    let lints = optLintsOf(MatmulTinySrc());
+    assert(countCode(lints, PerfCode.P201) == 0, "no P201 on tiny");
+}
+
+test fn perflintNearMissShapesStaySilent() {
+    let srcs: Array<String> = [StencilSrc(), FloatMmSrc(), NestCallSrc(), NestExitSrc(), SingleSumSrc(), BuilderSrc()];
+    let si = 0;
+    while si < srcs.length() {
+        let lints = optLintsOf(srcs[si]);
+        assert(lints.length() == 0, "near miss silent: " + lintText(lints));
+        si = si + 1;
+    }
+}
+
+test fn perflintNestedScanFiresP202() {
+    let lints = optLintsOf(ScanNestSrc());
+    assert(countCode(lints, PerfCode.P202) == 1, "one P202: " + lintText(lints));
+    let lint = firstWithCode(lints, PerfCode.P202);
+    assert(containsText(lint.message, "linear scan over array of length 32"), "scan message: " + lint.message);
+    assert(containsText(lint.message, "inside loop of 64 iterations"), "outer message");
+    assert(containsText(lint.message, "2048 comparisons"), "product message");
+    assert(containsText(lint.hint, "lookup table"), "hint");
+}
+
+test fn perflintNestedStrScanFiresP202() {
+    let lints = optLintsOf(ScanNestStrSrc());
+    assert(countCode(lints, PerfCode.P202) == 1, "one P202: " + lintText(lints));
+    assert(containsText(firstWithCode(lints, PerfCode.P202).message, "linear scan over string"), "str scan message");
+}
+
+test fn perflintIndexofInLoopFiresP202() {
+    let lints = optLintsOf(IndexofNestSrc());
+    assert(countCode(lints, PerfCode.P202) == 1, "one P202: " + lintText(lints));
+    let lint = firstWithCode(lints, PerfCode.P202);
+    assert(containsText(lint.message, "indexOf"), "indexof message");
+    assert(containsText(lint.hint, "precomputed"), "hint");
+}
+
+test fn perflintConcatAccumFiresP203() {
+    let lints = optLintsOf(ConcatAccumSrc());
+    assert(countCode(lints, PerfCode.P203) == 1, "one P203: " + lintText(lints));
+    let lint = firstWithCode(lints, PerfCode.P203);
+    assert(containsText(lint.message, "rebuilt by concatenation"), "concat message");
+    assert(containsText(lint.message, "64 iterations"), "trip message");
+    assert(containsText(lint.hint, "push and join"), "hint");
+}
+
+test fn perflintConcatMethodAccumFiresP203() {
+    let lints = optLintsOf(ConcatMethodAccumSrc());
+    assert(countCode(lints, PerfCode.P203) == 1, "one P203: " + lintText(lints));
+}
+
+test fn perflintInnerAllocFiresP203() {
+    let lints = optLintsOf(InnerAllocSrc());
+    assert(countCode(lints, PerfCode.P203) == 1, "one P203: " + lintText(lints));
+    assert(containsText(firstWithCode(lints, PerfCode.P203).message, "reallocated on every iteration"), "alloc message");
+}
+
+test fn perflintP202P203NearMissShapesStaySilent() {
+    let srcs: Array<String> = [ScanSingleSrc(), ScanNoexitSrc(), ScanDispatchSrc(), ScanMapfilterSrc(), ScanDyncallSrc(), BuilderSrc(), ConcatSmallSrc(), ConcatDeadSrc(), ConcatFreshSrc(), IndexofConstSrc()];
+    let si = 0;
+    while si < srcs.length() {
+        let lints = optLintsOf(srcs[si]);
+        assert(countCode(lints, PerfCode.P202) == 0 && countCode(lints, PerfCode.P203) == 0, "near miss silent: " + lintText(lints));
+        si = si + 1;
+    }
+}
+
+test fn perflintDiagnosticsCarryWarnCodes() {
+    let cases: Array<Array<String>> = [
+        [ScanNestSrc(), "P202"],
+        [IndexofNestSrc(), "P202"],
+        [ConcatAccumSrc(), "P203"],
+        [InnerAllocSrc(), "P203"]];
+        let ci = 0;
+        while ci < cases.length() {
+            let lints = optLintsOf(cases[ci][0]);
+            let diags = toDiagnostics(lints);
+            assert(diags.length() == 1, "one diag: " + lintText(lints));
+            assert(diags[0].code.asStr() == cases[ci][1], "diag code");
+            assert(diags[0].code.isWarning(), "warning");
+            assert(diags[0].code.isPerfLint(), "perf lint");
+            assert(!diags[0].code.isPerfNote(), "not note");
+            assert(diags[0].hint != null, "hint present");
+            ci = ci + 1;
+        }
+}
+
+test fn perflintGatedScanOffDropsSearchLints() {
+    let mod = lowerSrc(ScanNestSrc());
+    let on = optLike(mod);
+    let onAgain = lintModuleWithCacheGated(mod, [], true);
+    assert(lintText(onAgain) == lintText(on), "gated on matches");
+    assert(countCode(onAgain, PerfCode.P202) == 1, "one P202 on");
+    let off = lintModuleWithCacheGated(mod, [], false);
+    let wantOff = "";
+    let wi = 0;
+    while wi < on.length() {
+        if on[wi].code != PerfCode.P202 && on[wi].code != PerfCode.P203 {
+            wantOff = wantOff + on[wi].func + "|" + pfCodeText(on[wi].code) + "|" + on[wi].span.start.toString() + ".." + on[wi].span.end.toString() + "|" + on[wi].message + "|" + on[wi].hint + "\n";
+        }
+        wi = wi + 1;
+    }
+    assert(lintText(off) == wantOff, "gated off text");
+    let mod2 = lowerSrc(Matmul256Src());
+    let matmulLints = optLike(mod2);
+    let matmulOff = lintModuleWithCacheGated(mod2, [], false);
+    assert(countCode(matmulOff, PerfCode.P101) == 1, "matmul P101 kept");
+    assert(countCode(matmulOff, PerfCode.P102) == 1, "matmul P102 kept");
+    assert(lintText(matmulOff) == lintText(matmulLints), "matmul gated off unchanged");
+}
+
+test fn perflintVersionedLoopFiresP102WithReceipt() {
+    let mod = lowerSrc(VersionProbeSrc());
+    let lints = optLike(mod);
+    let bceCount = 0;
+    let ri = 0;
+    while ri < mod.transformReceipts.length() {
+        switch mod.transformReceipts[ri].kind {
+            case.BceVersioned: bceCount = bceCount + 1;
+            pass;
+            case.AccumV1: pass;
+            case.AccumPeel: pass;
+        }
+        ri = ri + 1;
+    }
+    assert(bceCount >= 1, "version receipt present");
+    assert(countCode(lints, PerfCode.P102) == bceCount, "P102 per receipt");
+    let i = 0;
+    while i < lints.length() {
+        if lints[i].code == PerfCode.P102 {
+            assert(containsText(lints[i].message, "versioned"), "versioned message");
+        }
+        i = i + 1;
+    }
+}
+
+test fn perflintDeadFunctionRecordsDropped() {
+    let mod = lowerSrc(InlineVersionProbeSrc());
+    let lints = optLike(mod);
+    let ri = 0;
+    while ri < mod.transformReceipts.length() {
+        let rname = mod.transformReceipts[ri].func;
+        let present = false;
+        let fi = 0;
+        while fi < mod.functions.length() {
+            if mod.functions[fi].name == rname {
+                present = true;
+            }
+            fi = fi + 1;
+        }
+        assert(present, "receipt func present");
+        ri = ri + 1;
+    }
+    let mi = 0;
+    while mi < mod.missedReductions.length() {
+        let mname = mod.missedReductions[mi].func;
+        let present2 = false;
+        let fi2 = 0;
+        while fi2 < mod.functions.length() {
+            if mod.functions[fi2].name == mname {
+                present2 = true;
+            }
+            fi2 = fi2 + 1;
+        }
+        assert(present2, "missed func present");
+        mi = mi + 1;
+    }
+    ri = 0;
+    while ri < mod.transformReceipts.length() {
+        let receipt = mod.transformReceipts[ri];
+        let covered = false;
+        let li2 = 0;
+        while li2 < lints.length() {
+            if lints[li2].func == receipt.func && spanEq(lints[li2].span, receipt.span) {
+                covered = true;
+            }
+            li2 = li2 + 1;
+        }
+        assert(covered, "receipt covered: " + pfReceiptText(receipt));
+        ri = ri + 1;
+    }
+}
+
+fn pfEvidenceText(src: String): String {
+    let mod = lowerSrc(src);
+    let lints = optLike(mod);
+    let text = "receipts:\n";
+    let ri = 0;
+    while ri < mod.transformReceipts.length() {
+        text = text + pfReceiptText(mod.transformReceipts[ri]) + "\n";
+        ri = ri + 1;
+    }
+    text = text + "missed:\n";
+    let mi = 0;
+    while mi < mod.missedReductions.length() {
+        text = text + pfMissedText(mod.missedReductions[mi]) + "\n";
+        mi = mi + 1;
+    }
+    text = text + "lints:\n" + lintText(lints);
+    let diags = toDiagnostics(lints);
+    text = text + "diags:\n";
+    let di = 0;
+    while di < diags.length() {
+        let d = diags[di];
+        text = text + d.code.asStr() + "|" + d.message + "\n";
+        di = di + 1;
+    }
+    return text;
+}
+
+test fn perflintEvidence() {
+    let dir = Env.get("RNX_8J_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let cases: Array<Array<String>> = [
+            ["pf_matmul256", Matmul256Src()],
+            ["pf_alias", MatmulAliasSrc()],
+            ["pf_garbage", MatmulGarbageSrc()],
+            ["pf_smalltrip", MatmulSmalltripSrc()],
+            ["pf_subscript", MatmulSubscriptSrc()],
+            ["pf_tiny", MatmulTinySrc()],
+            ["pf_scan", ScanNestSrc()],
+            ["pf_scanstr", ScanNestStrSrc()],
+            ["pf_indexof", IndexofNestSrc()],
+            ["pf_concat", ConcatAccumSrc()],
+            ["pf_concatmethod", ConcatMethodAccumSrc()],
+            ["pf_inneralloc", InnerAllocSrc()],
+            ["pf_versionprobe", VersionProbeSrc()],
+            ["pf_inlineprobe", InlineVersionProbeSrc()],
+            ["pf_stencil", StencilSrc()],
+            ["pf_floatmm", FloatMmSrc()]];
+            let ci = 0;
+            while ci < cases.length() {
+                let text = pfEvidenceText(cases[ci][1]);
+                let w = fs.writeText(dir + "/" + cases[ci][0], text, .Overwrite);
+                assert(w.isOk(), "write perflint dump");
+                ci = ci + 1;
+            }
+    }
+}
+
+test fn perflintPerfEvidence() {
+    let dir = Env.get("RNX_8J_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        let mod = lowerSrc(Matmul256Src());
+        let setupLints = optLike(mod);
+        assert(setupLints.length() == 2, "perf setup lints");
+        let totalNs = 0;
+        let reps = 10;
+        let ri = 0;
+        let sink = 0;
+        while ri < reps {
+            let slots: Array<CfgSlot> = [];
+            let sli = 0;
+            while sli < mod.functions.length() {
+                slots.push(new CfgSlot());
+                sli = sli + 1;
+            }
+            let t0 = Clock.mono().nanos;
+            let lints = lintModuleWithCacheGated(mod, slots, true);
+            let t1 = Clock.mono().nanos;
+            totalNs = totalNs + (t1 - t0);
+            sink = sink + lints.length();
+            ri = ri + 1;
+        }
+        let ms = totalNs / 1000000;
+        fs.mkdirAll(dir);
+        let w = fs.writeText(dir + "/pass_perf8j_perflint.txt", "perflintPerf iters=10 ms=" + ms.toString() + "\n", .Overwrite);
+        assert(w.isOk(), "write perf");
+        assert(sink == reps * 2, "perf lint count stable");
+    }
+}
