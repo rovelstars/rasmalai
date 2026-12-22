@@ -1,4 +1,4 @@
-# Runtime in rnx (Phases 10a-10b)
+# Runtime in rnx (Phases 10a-10d)
 
 Staged replacement of the Rust runtime (`compiler/runtime/src`, 51,524 lines
 including in-file tests, at HEAD 3ddc9d9) with rnx implementations behind the
@@ -17,8 +17,8 @@ foreign-declaration surface, the same shape as Rust std over libc.
 
 Slice 10a delivers the survey, the staging plan, the prerequisite
 designs, and one byte-verified logic port (`json_scanner`). Slice 10b
-adds the `json_tape` core port below. Neither makes Rust compiler or
-runtime edits.
+adds the `json_tape` core port. Slice 10d adds the `value.rs`
+representation port below. None makes Rust compiler or runtime edits.
 
 ## Running the ported package
 
@@ -727,16 +727,185 @@ error offsets and float bits are exact either way. If the JSON stack
 later needs the throughput back, the levers are the same as in 10a
 (SIMD intrinsics), plus pool-push batching and a wider scanner chunk.
 
-## Recommended 10c slice
 
-P1 layout intrinsics (`sizeof`/`alignof`/`offsetof`, landed in 10c;
-see the P1 status note above), then the `value.rs` representation
-port: `json_tape` core is no longer the blocker for
-`machine/builtin_json.rs`, `Value` size/alignment is.
-With `Value` stated in rnx, 10c can port `value.rs` heap tables and
-the `builtin_json` conversion (`json_from_tape` over the tape
-accessors here, plus the `json_refs` discipline counterpart to the
-handle table), and close the deferred `parse_typed` tail. P2 (TLS
-statics, substrate-backed) remains the prerequisite for replacing
-the explicit `TapeHandleTable`/`TapeKeyIndex` parameters with the
-Rust global registry shape.
+## Third port: `value.rs` representation (done in 10d)
+
+Survey of `compiler/runtime/src/value.rs` (1,718 lines at HEAD
+955ef90). The Rust `Value` is an enum with 19 variants, asserted to
+fit in 32 bytes. String-like and composite variants hold `Arc`
+payloads (`Arc<str>`, `Arc<[Value]>`, `Arc<EnumVal>`,
+`Arc<ClosureVal>`, `Arc<RangeVal>`, `Arc<ErrorVal>`); array and
+object variants hold plain ids (`Array { id }`, `Obj { slot, epoch }`,
+`GenRef { slot: Option, epoch }`). There is no tagged-word or
+serialized layout anywhere in the file: the enum discriminant and
+Arc pointers are in-memory only, so a byte-level contract has to be
+defined by the port and pinned against the real enum by an oracle.
+The rest of the file is four pure helpers (`type_tag`, `truthy`,
+`display`, `value_digest`), the pretty printer over a
+`PrettyCtx` (module descriptors plus the arena, array and generic
+map tables), the `Arena` and `ArrayTable` slot tables behind the
+`Shared<T>` mutex fast path, `GenericMapState` list logic, and the
+`MapTable`/`GenericMapTable` handle tables. `machine/builtin_json.rs`
+(189 lines) splits into pure value logic (`gmap_key`, with NaN key
+canonicalization; `typed_to_value` except its `Nested` arm;
+`json_write` over the tables) and machine-coupled logic
+(`json_from_tape` allocates through `new_array`/`shared` and the
+json map/ref registries; `json_release_ref` cascades into
+`drop_value`). The `shared` helper itself lives in
+`machine/builtin.rs` but is table logic only (retain arena/array
+children, recurse enum payloads, rebuild closures over heap
+captures), so it ports with the context below.
+
+Port shape (appended to `lib.rnx`):
+
+- `RtValue` is an explicit tagged record: a tag word (Rust
+  declaration order, 0 to 18), four payload/bit slots (i64, u64 and
+  f64 bit patterns ride in `Int`, as in the tape port), a byte array
+  for string-like payloads, an item array for struct fields, enum
+  payloads and closure captures, and one text slot (error messages).
+  `RtValues` carries the constructors, `truthy`, `type_tag` over
+  caller-supplied class/enum name tables (Rust takes a whole
+  `Module`), `display`, `digest`, scalar conversions (float and
+  f32 bit patterns, code points through `char::from_u32` rules),
+  and the canonical word codec. Per variant the encoding is the
+  tag followed by its payload slots in declaration order; strings
+  pack little-endian into words; struct, enum and closure children
+  encode recursively after a count word. Heap identity is modeled
+  by explicit ids (array ids, arena slots with epochs, string
+  bytes), never by pointers: two values compare equal on exactly
+  the fields the Rust enum compares, and Arc allocation sharing is
+  not modeled (no ported test observes it). `sizeof(RtValue)`
+  folds to 80 under the rnx slot layout (16-byte header plus eight
+  slots), against the Rust 32-byte bound; the difference is the
+  modeling cost and is pinned by a layout test.
+- `RtArena` and `RtArrayTable` are explicit-parameter analogues of
+  the Rust tables: same free-list (LIFO) reuse, epoch bumps,
+  refcount arithmetic, and the release edge cases (a count of zero
+  still frees the slot; the branch is unreachable through the
+  public API today and kept for fidelity). Callback accessors
+  (`with_live`/`with_fields`) become direct accessors returning the
+  live entry (`elemsOf`, `fields` copy-or-reference as documented
+  per method) because the single-threaded model has no claim to
+  make. `GenericMapState` ports over entry lists with linear
+  lookup: the Rust hash index is unobservable, insertion order is
+  the entry order, and set-after-delete appends a fresh entry
+  behind the inactive one, exactly as the index removal does.
+  `RtGenericMapTable` keeps the id-plus-one handle arithmetic.
+- `RtJsonContext` holds the arena, array table, generic map table,
+  the json map/ref registries and a `dropped` sink, and implements
+  `sharedValue`, `newArray`, `gmapKeyOf`, `jsonFromTape`,
+  `typedToValue`, `retainRef`, `releaseRef` and `jsonWrite` over
+  them. `releaseRef` records values the Rust machine would drop
+  into the sink instead of calling `drop_value` (dtor/deinit runs
+  and arena releases stay machine glue). String conversion on
+  tape and typed boundaries uses a Rust `from_utf8_lossy`
+  implementation (maximal-subpart replacement), pinned by corpus
+  below.
+- `RtJson.splitTypedDesc` and `RtJson.parseTyped` close the 10b
+  deferral list: the `Cursor` port (raw strings with surrogate
+  pair handling, the number grammar with the i64 fast path and
+  the exact decimal-to-f64 conversion from 10b, literals, and
+  container-end scanning for `Nested` values over `JsonTape`),
+  plus `RtTypedVal`. The Rust test `typed_string_runs` ports 1:1.
+
+Deferred, named: `pretty` and `PrettyCtx` rendering (needs module
+class/field/namespace descriptors and color handling, a separate
+slice over descriptor tables); the `Shared<T>`/`HeapGuard` fast
+path, thread token and slow-lock counters (substrate threads; the
+two Rust thread tests over it stay Rust-only, and the sole-owner
+test ports with its operation sequence only); `MapTable` over
+`NativeMapState` (native collections substrate); machine/exec
+integration (the `drop_value` runs, `json_refs` inside a real
+`Machine`, the `__rnx_json_parse_typed` dispatch and C-ABI
+callers); TLS/global registry forms (P2).
+
+Equivalence evidence:
+
+- The oracle is a small Rust crate under `target/10d-out/` that
+  `include!`s the real `value.rs`, `json_scanner.rs`,
+  `json_tape.rs` and `machine/builtin_json.rs` verbatim behind a
+  thin scaffold (a mini `Machine` with the same table fields,
+  `shared`/`new_array` copied from the machine sources, and a
+  `digest_pub` shim calling the real private `value_digest`).
+  Edition 2024, `lir` as a path dependency. It produced the
+  committed corpus in `tests/value_fixtures/` (2,061 files):
+  244 value dumps (`expNNNN`, covering all 19 tags, wide-int and
+  float edges including NaN payloads, signaling NaNs, subnormals
+  and negative zero, f32 bit patterns, bool/char-adjacent scalar
+  edges, unicode and control strings, deep nesting past the
+  digest cap, plus 140 generated values) with their oracle-encoded
+  words (`wordsNNNN`); 1,185 `from_utf8_lossy` cases (all single
+  bytes, lead-byte sweeps, 400 seeded random byte strings);
+  24 tape-to-value cases (`tapeNNNN`, including invalid-UTF-8
+  string and key bytes); 32 typed-decode cases (`typedNNNN` with
+  `.bin` inputs and `.desc` descriptors, covering every error
+  message of the cursor and nested containers); and 244
+  `gmap_key` cases (`gkeyNNNN`).
+- Always-on: `tests/value_oracle.rnx` decodes every oracle words
+  file and compares the dump byte for byte (244), recomputes every
+  lossy case (1,185), and rebuilds every tape, typed and gkey dump
+  (24, 32, 244). Corpus sizes are asserted exactly.
+- Cross-decode both directions: the gated harness
+  `tests/value_evidence.rnx` (`RNX_10D_DUMP_DIR`) re-encodes every
+  value and rewrites every dump; all 1,973 emitted files are
+  byte-identical to the committed fixtures. The oracle `decode`
+  mode then reads the rnx-encoded words files, reconstructs real
+  Rust `Value`s, and reproduces the oracle dumps for all 244
+  cases. Round-trip identity holds in both directions.
+- Ported Rust tests 1:1: `display_composite_exact`,
+  `replace_field_returns_old_once`, `active_entries_skips_deleted`
+  (value.rs) and `typed_string_runs` (json_tape.rs), plus the
+  sole-owner arena/array sequence without its counters.
+
+Regenerate the corpus: build the oracle with
+`CARGO_TARGET_DIR=$PWD/target/10d-out/cargo-target cargo build
+--release --manifest-path target/10d-out/oracle-crate/Cargo.toml`
+(edition 2024, for the JSON tape let-chains) and run its `gen`
+mode into `tests/value_fixtures/`; recreate the crate source from
+the description above if `target/10d-out/` was cleaned. The
+committed fixtures are the contract.
+
+Findings worth keeping:
+
+- The Rust digest assigns UInt and Pointer the same tag code (10).
+  The port replicates it; the unit test pins the collision.
+- rnx has no float remainder operator, so the f32 display helper
+  strips a trailing `.0` from the shortest rendering instead of
+  testing `fract() == 0.0`; the corpus (integral, subnormal and
+  non-finite f32 values) verifies the equivalence.
+- A first bench checksum mismatch traced to display length units:
+  Rust `String::len()` counts bytes, rnx `String.length()` counts
+  characters. The bench now folds byte length on both sides.
+
+Perf:
+
+Method: 20,000 iterations over the 244-value words corpus, per
+iteration decode, re-encode, digest, truthy classify and display;
+checksum folds digest xor plus word count, truthy bit and display
+byte length. Rust: oracle `bench` mode over the same words files.
+rnx: `tests/bench_value.rnx` under `rnx test` (JIT); the timer
+starts after corpus load on both sides, and the checksums agree
+exactly (`6763e7b086ca6343`).
+
+- Rust oracle (release): 20,000 iterations in 8-9 ms.
+- rnx port (JIT): 20,000 iterations in 89 ms, about 10x the Rust
+  oracle, dominated by per-value allocation in decode/display.
+
+Files: the port appended to `lib.rnx` (+3,188 lines);
+`tests/value.rnx` (401 lines, ported and behavior tests),
+`tests/value_oracle.rnx` (318), `tests/value_evidence.rnx` (260),
+`tests/bench_value.rnx` (108), `tests/value_fixtures/` (2,061
+files). Suite count goes from 36 to 65.
+
+## Recommended 10e slice
+
+P2 TLS statics, substrate-backed first (see the P2 design above):
+it replaces the explicit-parameter registries accumulated here
+(`TapeHandleTable` with its per-instance last-entry hint,
+`TapeKeyIndex`, and the `RtJsonContext` registries) with the Rust
+global shapes, unblocks the `Shared<T>` thread-token tests, and
+is the prerequisite for `native/sync` and `native/error` logic.
+After P2, the remaining value-side work is the `pretty` printer
+over module descriptor tables and the `MapTable` substrate
+decision, then machine/exec integration over the contexts landed
+in 10d.

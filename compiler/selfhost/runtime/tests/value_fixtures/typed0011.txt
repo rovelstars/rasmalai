@@ -1,0 +1,2 @@
+DESC 75:s
+ERR bad unicode escape 12

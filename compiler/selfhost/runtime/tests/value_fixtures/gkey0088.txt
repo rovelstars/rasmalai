@@ -1,0 +1,1 @@
+ERR unhashable key type `Vec4i(-2147483648, -1, 0, 2147483647)`

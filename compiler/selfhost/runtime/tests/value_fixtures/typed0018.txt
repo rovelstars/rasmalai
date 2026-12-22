@@ -1,0 +1,2 @@
+DESC 61:b
+ERR invalid literal 5

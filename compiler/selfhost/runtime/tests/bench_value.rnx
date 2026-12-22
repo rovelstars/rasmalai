@@ -1,0 +1,108 @@
+//! Perf smoke for Value encode/decode/classify. Loads the committed
+//! canonical words corpus (value_fixtures/wordsNNNN.txt, 244 values),
+//! then per iteration decodes one value, re-encodes it, digests it,
+//! classifies it (truthy) and renders its display text, folding a
+//! checksum. Rust oracle bench mode (target/10d-out/oracle-crate)
+//! runs the identical loop over the same words files with the real
+//! value.rs types. Method and numbers are in ../README.md.
+import {
+    RtValues,
+    RtValue
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Clock } from "@std/time";
+import { ByteBuffer } from "@std/bytes";
+
+fn testsRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "value_fixtures/words0000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    let tail = digits.slice(idx % 10, idx % 10 + 1);
+    let n = idx / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    return tail;
+}
+
+fn bytesText(data: ByteBuffer): String {
+    if data.length() == 0 {
+        return "";
+    }
+    return data.readString(0, data.length());
+}
+
+fn trimEnd(text: String): String {
+    let end = text.length();
+    let cut = end;
+    while cut > 0 {
+        let c = text.charCodeAt(cut - 1);
+        if c == 10 || c == 13 || c == 32 {
+            cut = cut - 1;
+        } else {
+            break;
+        }
+    }
+    if cut == end {
+        return text;
+    }
+    return text.slice(0, cut);
+}
+
+test fn benchValueEncodeDecode() {
+    let root = testsRoot();
+    let corpus: Array<Array<Int>> = [];
+    let idx = 0;
+    let more = true;
+    while more {
+        let wordsResult = fs.readBytes(root + "value_fixtures/words" + caseName(idx) + ".txt");
+        if wordsResult.isOk() {
+            let text = trimEnd(bytesText(wordsResult.unwrap()));
+            let value = RtValues.decodeHex(text);
+            corpus.push(RtValues.encodeWords(value));
+            idx = idx + 1;
+        } else {
+            more = false;
+        }
+    }
+    assert(corpus.length() == 244, "bench corpus present");
+    let iters = 20000;
+    let start = Clock.mono();
+    let acc = 0;
+    let round = 0;
+    while round < iters {
+        let words = corpus[round % corpus.length()];
+        let value = RtValues.decodeWords(words);
+        let re = RtValues.encodeWords(value);
+        acc = acc ^ RtValues.digest(value, 0);
+        acc = acc + re.length();
+        let truthyBit = 0;
+        if RtValues.truthy(value) {
+            truthyBit = 1;
+        }
+        acc = acc + truthyBit;
+        let shown = RtValues.display(value);
+        acc = acc + ByteBuffer.fromString(shown).length();
+        round = round + 1;
+    }
+    let elapsed = Clock.mono().nanos - start.nanos;
+    println!("rnx valueBench iters=" + iters.toString() + " corpus=" + corpus.length().toString() + " elapsed_ms=" + (elapsed / 1000000).toString() + " checksum=" + acc.toString());
+    assert(acc != 0, "bench checksum nonzero");
+}

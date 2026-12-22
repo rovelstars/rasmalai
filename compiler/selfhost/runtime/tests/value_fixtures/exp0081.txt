@@ -1,0 +1,2 @@
+V tag=StackToken truthy=1 typetag=506f696e746572 display=3c737461636b232d39393e digest=f7aec2f84afa5ef5
+W 2 000000000000000b ffffffffffffff9d

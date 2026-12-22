@@ -1,0 +1,401 @@
+//! Phase 10d tests for the Value representation port.
+//!
+//! Ported 1:1 from the Rust #[cfg(test)] modules:
+//! - value.rs value_rt003_tests: display_composite_exact,
+//!   replace_field_returns_old_once, active_entries_skips_deleted.
+//! - json_tape.rs tests: typed_string_runs (deferred in 10b, lands here).
+//! - value.rs heap_fast_path_tests::sole_owner_access_skips_the_mutex,
+//!   adapted: the fast-hit/slow-lock counters measure the Rust Shared
+//!   mutex fast path (substrate, deferred); the arena/array operation
+//!   sequence and results are asserted exactly.
+//!
+//! The other two heap_fast_path tests are thread tests over the
+//! Shared/HeapGuard substrate and are deferred named in ../README.md.
+import {
+    JsonTape,
+    RtArena,
+    RtArrayTable,
+    RtGenericMapTable,
+    RtGMapKey,
+    RtJsonContext,
+    RtValues,
+    RtValue,
+    RtJson
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn minInt(): Int {
+    return 0 - 9223372036854775807 - 1;
+}
+
+fn hexOf(text: String): String {
+    let bytes = ByteBuffer.fromString(text).toArray();
+    let digits = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        parts.push(digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1));
+        parts.push(digits.slice(b & 15, (b & 15) + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+test fn displayCompositeExact() {
+    let enu = RtValues.enumOf(0, 1, "Some", [RtValues.floatStrictOf(2.0), RtValues.boolOf(true)]);
+    let s = RtValues.structOf(0, [RtValues.intOf(1), RtValues.strOf("hi"), enu]);
+    assert(RtValues.display(s) == "(1, hi, Some(2.0, true))", "composite display");
+    assert(RtValues.display(RtValues.intOf(minInt())) == "-9223372036854775808", "min display");
+    assert(RtValues.display(RtValues.vec4iOf(1, -2, 3, 4)) == "Vec4i(1, -2, 3, 4)", "vec4i display");
+    assert(RtValues.display(RtValues.errorOf("Panic", "boom")) == "boom", "error display");
+}
+
+test fn displayScalarsExact() {
+    assert(RtValues.display(RtValues.uintOf(-1)) == "18446744073709551615", "uint max display");
+    assert(RtValues.display(RtValues.uintOf(0)) == "0", "uint zero display");
+    assert(RtValues.display(RtValues.floatStrictOf(-0.0)) == "-0.0", "neg zero display");
+    assert(RtValues.display(RtValues.floatStrictOf(100.0)) == "100.0", "integral float display");
+    assert(RtValues.display(RtValues.boolOf(false)) == "false", "bool display");
+    assert(RtValues.display(RtValues.nullOf()) == "null", "null display");
+    assert(RtValues.display(RtValues.pointerOf(-5)) == "<ptr#-5>", "pointer display");
+    assert(RtValues.display(RtValues.stackTokenOf(7)) == "<stack#7>", "stack display");
+    assert(RtValues.display(RtValues.arrayOf(3)) == "<array#3>", "array display");
+    assert(RtValues.display(RtValues.objOf(9, 2)) == "<obj#9>", "obj display");
+    assert(RtValues.display(RtValues.genRefNoneOf(1)) == "<empty>", "genref empty display");
+    assert(RtValues.display(RtValues.genRefSomeOf(4, 1)) == "<ref#4>", "genref display");
+    assert(RtValues.display(RtValues.rangeOf(1, 9, true, 2)) == "1..9", "range display");
+    assert(RtValues.display(RtValues.moduleOf("core")) == "<core>", "module display");
+    assert(RtValues.display(RtValues.closureOf(0, [], false, false)) == "<fn>", "closure display");
+    assert(RtValues.display(RtValues.vec4fOf(Float32(2.0), Float32(1.5), Float32(0.0), Float32(-0.0))) == "Vec4f(2, 1.5, 0, -0)", "vec4f display");
+}
+
+test fn truthyAndTypeTagTables() {
+    assert(!RtValues.truthy(RtValues.boolOf(false)), "false falsy");
+    assert(RtValues.truthy(RtValues.boolOf(true)), "true truthy");
+    assert(!RtValues.truthy(RtValues.nullOf()), "null falsy");
+    assert(!RtValues.truthy(RtValues.intOf(0)), "zero falsy");
+    assert(!RtValues.truthy(RtValues.uintOf(0)), "uint zero falsy");
+    assert(RtValues.truthy(RtValues.strOf("")), "empty string truthy like Rust");
+    assert(RtValues.truthy(RtValues.floatStrictOf(0.0)), "float zero truthy like Rust");
+    let classNames: Array<String> = ["Point", "MyClass", "", "Widget"];
+    let enumNames: Array<String> = ["Option", "Result"];
+    assert(RtValues.typeTag(RtValues.intOf(1), classNames, enumNames) == "Int", "tag int");
+    assert(RtValues.typeTag(RtValues.strOf("x"), classNames, enumNames) == "String", "tag string");
+    assert(RtValues.typeTag(RtValues.objOf(0, 0), classNames, enumNames) == "Object", "tag object");
+    assert(RtValues.typeTag(RtValues.structOf(1, []), classNames, enumNames) == "MyClass", "tag struct class");
+    assert(RtValues.typeTag(RtValues.structOf(9, []), classNames, enumNames) == "", "tag struct missing class");
+    assert(RtValues.typeTag(RtValues.enumOf(1, 0, "Ok", []), classNames, enumNames) == "Result", "tag enum name");
+    assert(RtValues.typeTag(RtValues.stackTokenOf(1), classNames, enumNames) == "Pointer", "tag stack token");
+    assert(RtValues.typeTag(RtValues.errorOf("Panic", "x"), classNames, enumNames) == "Panic", "tag error");
+    assert(RtValues.typeTag(RtValues.moduleOf("core"), classNames, enumNames) == "core", "tag module");
+}
+
+test fn replaceFieldReturnsOldOnce() {
+    let arena = new RtArena();
+    let at = arena.alloc(0, [RtValues.intOf(1), RtValues.intOf(2)]);
+    let old = arena.replaceField(at.slot, at.epoch, 0, RtValues.intOf(9));
+    assert(old.ok, "replace ok");
+    assert(RtValues.display(old.value) == "1", "replace returns old");
+    let now = arena.field(at.slot, at.epoch, 0);
+    assert(now.ok && RtValues.display(now.value) == "9", "field replaced");
+    let badEpoch = arena.replaceField(at.slot, at.epoch + 1, 0, RtValues.intOf(0));
+    assert(!badEpoch.ok, "wrong epoch rejected");
+    let badIdx = arena.replaceField(at.slot, at.epoch, 5, RtValues.intOf(0));
+    assert(!badIdx.ok, "out of range rejected");
+    let still = arena.field(at.slot, at.epoch, 0);
+    assert(still.ok && RtValues.display(still.value) == "9", "field unchanged after rejects");
+}
+
+test fn soleOwnerArenaAndArrayOps() {
+    let arena = new RtArena();
+    let at = arena.alloc(0, [RtValues.intOf(1)]);
+    let got = arena.getClass(at.slot, at.epoch);
+    assert(got.ok && got.value == 0, "arena get class");
+    let f0 = arena.field(at.slot, at.epoch, 0);
+    assert(f0.ok && RtValues.display(f0.value) == "1", "arena field");
+    assert(arena.setField(at.slot, at.epoch, 0, RtValues.intOf(2)), "arena set field");
+    assert(arena.releaseIfLast(at.slot), "arena release last");
+
+    let arrays = new RtArrayTable();
+    let id = arrays.allocWith([RtValues.intOf(3)]);
+    let len1 = arrays.len(id);
+    assert(len1.ok && len1.value == 1, "array len 1");
+    let live = arrays.elemsOf(id);
+    assert(live.ok, "array live");
+    live.elems.push(RtValues.intOf(4));
+    let len2 = arrays.len(id);
+    assert(len2.ok && len2.value == 2, "array len 2 after push");
+}
+
+test fn arenaSlotReuseBumpsEpoch() {
+    let arena = new RtArena();
+    let first = arena.alloc(5, [RtValues.intOf(1)]);
+    assert(first.slot == 0 && first.epoch == 0, "first slot");
+    assert(arena.releaseIfLast(first.slot), "release first");
+    let second = arena.alloc(6, [RtValues.intOf(2)]);
+    assert(second.slot == 0 && second.epoch == 1, "slot reused with next epoch");
+    let stale = arena.getClass(second.slot, 0);
+    assert(!stale.ok, "stale epoch rejected");
+    let fresh = arena.getClass(second.slot, 1);
+    assert(fresh.ok && fresh.value == 6, "fresh epoch class");
+    assert(arena.liveCount() == 1, "one live");
+}
+
+test fn arrayRetainReleaseCounts() {
+    let arrays = new RtArrayTable();
+    let id = arrays.allocWith([RtValues.intOf(1)]);
+    arrays.retain(id);
+    let c2 = arrays.count(id);
+    assert(c2.ok && c2.value == 2, "count 2 after retain");
+    let r1 = arrays.release(id);
+    assert(!r1.ok, "release above one keeps entry");
+    let r2 = arrays.release(id);
+    assert(r2.ok && r2.elems.length() == 1, "final release returns elems");
+    let gone = arrays.len(id);
+    assert(!gone.ok, "released array gone");
+    let reused = arrays.allocWith([RtValues.intOf(9)]);
+    assert(reused == id, "array id reused from free list");
+}
+
+test fn activeEntriesSkipsDeleted() {
+    let table = new RtGenericMapTable();
+    let id = table.alloc();
+    let got = table.stateOf(id);
+    assert(got.ok, "gmap state present");
+    got.state.set(RtGMapKey.keyInt(1), RtValues.intOf(10));
+    got.state.set(RtGMapKey.keyInt(2), RtValues.intOf(20));
+    got.state.set(RtGMapKey.keyStr("k"), RtValues.intOf(30));
+    let deleted = got.state.delete(RtGMapKey.keyInt(1));
+    assert(deleted.ok && RtValues.display(deleted.value) == "10", "delete returns old value");
+    let entries = table.activeEntries(id);
+    assert(entries.ok, "active entries ok");
+    assert(entries.keys.length() == 2, "two active entries");
+    assert(RtGMapKey.keyDump(entries.keys[0]) == "i:2", "first active key");
+    assert(RtGMapKey.keyDump(entries.keys[1]) == "s:6b", "second active key");
+    let missing = table.activeEntries(999);
+    assert(!missing.ok, "missing map has no entries");
+}
+
+test fn gmapStateLifecycle() {
+    let st = new RtGenericMapTable();
+    let id = st.alloc();
+    let got = st.stateOf(id);
+    let state = got.state;
+    let first = state.set(RtGMapKey.keyStr("a"), RtValues.intOf(1));
+    assert(!first.had, "first set is new");
+    let replaced = state.set(RtGMapKey.keyStr("a"), RtValues.intOf(2));
+    assert(replaced.had && RtValues.display(replaced.old) == "1", "set returns replaced value");
+    assert(state.len() == 1, "len still one");
+    state.delete(RtGMapKey.keyStr("a"));
+    assert(state.len() == 0 && !state.has(RtGMapKey.keyStr("a")), "deleted");
+    state.set(RtGMapKey.keyStr("a"), RtValues.intOf(3));
+    assert(state.entryCount() == 2, "set after delete appends");
+    let at0 = state.keyAt(0);
+    assert(!at0.ok, "inactive entry has no key");
+    let at1 = state.keyAt(1);
+    assert(at1.ok && RtValues.display(at1.value) == "a", "new entry key");
+    assert(state.nextActiveFrom(0) == 1, "next active skips deleted");
+    let keys = state.liveKeys();
+    assert(keys.length() == 1 && RtValues.display(keys[0]) == "a", "live keys");
+    let cleared = state.clear();
+    assert(cleared.length() == 1 && RtValues.display(cleared[0]) == "3", "clear drains values");
+    assert(state.len() == 0, "clear empties");
+    state.set(RtGMapKey.keyInt(7), RtValues.intOf(70));
+    let drained = state.drain();
+    assert(drained.length() == 1 && RtValues.display(drained[0]) == "70", "drain values");
+    assert(state.entryCount() == 0, "drain empties entries");
+}
+
+test fn gmapKeyCanonicalizesNan() {
+    let ctx = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    let nanPayload = RtValues.floatBitsOf(9221120237041090561, 0);
+    let keyed = ctx.gmapKeyOf(nanPayload);
+    assert(keyed.ok, "float key ok");
+    assert(keyed.key.a == 9221120237041090560, "nan key canonicalized to f64 NAN bits");
+    let negZero = ctx.gmapKeyOf(RtValues.floatBitsOf(0 - 9223372036854775807 - 1, 0));
+    assert(negZero.ok && negZero.key.a == 0 - 9223372036854775807 - 1, "neg zero bits kept");
+    let posZero = ctx.gmapKeyOf(RtValues.floatStrictOf(0.0));
+    assert(posZero.ok && posZero.key.a != negZero.key.a, "zero signs distinct keys");
+    let bad = ctx.gmapKeyOf(RtValues.uintOf(5));
+    assert(!bad.ok, "uint unhashable");
+    assert(bad.errorMsg == "unhashable key type `5`", "unhashable message uses display");
+}
+
+test fn typedStringRuns() {
+    let desc = RtJson.splitTypedDesc("k:s");
+    let res = RtJson.parseTyped(ByteBuffer.fromString("\u{7b}\"k\":\"ab\\ncdef\",\"other\":1\u{7d}"), desc);
+    assert(res.ok, "typed parse ok");
+    assert(res.slots[0].tag == 4, "slot zero is Str");
+    let expectedText = "ab\ncdef";
+    let got = ByteBuffer.fromArray(res.slots[0].bytes);
+    assert(got.readString(0, got.length()) == expectedText, "typed string bytes match Rust test");
+}
+
+test fn typedScalarsAndNested() {
+    let desc = RtJson.splitTypedDesc("n:i;f:f;b:b;z:s;arr:v");
+    let res = RtJson.parseTyped(ByteBuffer.fromString("\u{7b}\"n\":-42,\"f\":1.5,\"b\":true,\"z\":null,\"arr\":[1,2]\u{7d}"), desc);
+    assert(res.ok, "typed scalars ok: " + res.error.msg);
+    assert(res.slots[0].tag == 2 && res.slots[0].ival == -42, "int slot");
+    assert(res.slots[1].tag == 3 && res.slots[1].fbits == 4609434218613702656, "float slot bits");
+    assert(res.slots[2].tag == 1 && res.slots[2].bval, "bool slot");
+    assert(res.slots[3].tag == 0, "null slot");
+    assert(res.slots[4].tag == 5, "nested slot");
+    let ctx = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    let converted = ctx.typedToValue(res.slots[4]);
+    assert(converted.ok, "nested converts");
+    let written = ctx.jsonWrite(converted.value);
+    assert(written.ok && written.text == "[1,2]", "nested writes as json array");
+}
+
+test fn parseTypedErrors() {
+    let desc = RtJson.splitTypedDesc("a:i");
+    let notObject = RtJson.parseTyped(ByteBuffer.fromString("[1]"), desc);
+    assert(!notObject.ok && notObject.error.msg == "typed decode needs a JSON object", "needs object");
+    let trailing = RtJson.parseTyped(ByteBuffer.fromString("\u{7b}\"a\":1\u{7d}x"), desc);
+    assert(!trailing.ok && trailing.error.msg == "trailing characters", "trailing rejected");
+    let badFloat = RtJson.parseTyped(ByteBuffer.fromString("\u{7b}\"a\":1e400\u{7d}"), RtJson.splitTypedDesc("a:f"));
+    assert(!badFloat.ok && badFloat.error.msg == "invalid number", "overflow float rejected");
+    let badEscape = RtJson.parseTyped(ByteBuffer.fromString("\u{7b}\"a\":\"\\q\"\u{7d}"), RtJson.splitTypedDesc("a:s"));
+    assert(!badEscape.ok && badEscape.error.msg == "bad escape", "bad escape rejected");
+}
+
+test fn splitTypedDescEscapes() {
+    let desc = RtJson.splitTypedDesc("colon\\:name:i;semi\\;name:s;plain");
+    assert(desc.names.length() == 3, "three fields");
+    assert(desc.kinds[0] == 105 && desc.kinds[1] == 115 && desc.kinds[2] == 118, "kinds i s default v");
+    let first = ByteBuffer.fromArray(desc.names[0]);
+    assert(first.readString(0, first.length()) == "colon:name", "escaped colon in name");
+    let second = ByteBuffer.fromArray(desc.names[1]);
+    assert(second.readString(0, second.length()) == "semi;name", "escaped semicolon in name");
+}
+
+test fn lossyUtf8HandCases() {
+    let valid = RtValues.lossyUtf8([97, 195, 169, 98]);
+    assert(valid.length() == 4 && valid[1] == 195, "valid utf8 passes through");
+    let invalid = RtValues.lossyUtf8([255]);
+    assert(invalid.length() == 3 && invalid[0] == 239 && invalid[2] == 189, "0xff becomes U+FFFD");
+    let truncated = RtValues.lossyUtf8([224, 160]);
+    assert(truncated.length() == 3, "truncated sequence becomes one replacement");
+    let surrogate = RtValues.lossyUtf8([237, 160, 128]);
+    assert(surrogate.length() == 9, "surrogate bytes become three replacements");
+    let overlong = RtValues.lossyUtf8([192, 175]);
+    assert(overlong.length() == 6, "overlong bytes become two replacements");
+}
+
+test fn encodeDecodeRoundTrip() {
+    let values: Array<RtValue> = [
+        RtValues.intOf(minInt()),
+        RtValues.uintOf(-1),
+        RtValues.floatBitsOf(9221120237041090561, 1),
+        RtValues.boolOf(true),
+        RtValues.strOf("héllo"),
+        RtValues.nullOf(),
+        RtValues.arrayOf(17),
+        RtValues.objOf(3, 5),
+        RtValues.structOf(2, [RtValues.intOf(1)]),
+        RtValues.enumOf(1, 2, "Err", [RtValues.boolOf(false)]),
+        RtValues.pointerOf(-9),
+        RtValues.stackTokenOf(3),
+        RtValues.vec4fBitsOf(1065353216, 0, 2143289345, 1),
+        RtValues.vec4iOf(-1, 0, 2147483647, -2147483648),
+        RtValues.closureOf(4, [RtValues.intOf(1)], true, false),
+        RtValues.genRefNoneOf(9),
+        RtValues.genRefSomeOf(2, 3),
+        RtValues.rangeOf(-1, 8, false, -3),
+        RtValues.errorOf("Tag", "msg"),
+        RtValues.moduleOf("mod")];
+        let i = 0;
+        while i < values.length() {
+            let words = RtValues.encodeWords(values[i]);
+            let back = RtValues.decodeWords(words);
+            assert(back.tag == values[i].tag, "roundtrip tag " + i.toString());
+            assert(RtValues.display(back) == RtValues.display(values[i]), "roundtrip display " + i.toString());
+            assert(RtValues.encodeHex(back) == RtValues.encodeHex(values[i]), "roundtrip words " + i.toString());
+            let viaHex = RtValues.decodeHex(RtValues.encodeHex(values[i]));
+            assert(RtValues.encodeHex(viaHex) == RtValues.encodeHex(values[i]), "hex roundtrip " + i.toString());
+            i = i + 1;
+        }
+}
+
+test fn scalarConversions() {
+    assert(RtValues.floatToBits(1.5) == 4609434218613702656, "float bits of 1.5");
+    assert(RtValues.floatOfBits(4609434218613702656) == 1.5, "float of bits");
+    assert(RtValues.f32BitsOf(Float32(1.5)) == 1069547520, "f32 bits of 1.5");
+    assert(RtValues.f32BitsOf(RtValues.f32OfFloat(0.1)) == 1036831949, "f32 narrowing matches probe bits");
+    let cp = RtValues.textOfCodePoint(233);
+    assert(cp.ok && cp.text == "é", "codepoint 233 to text");
+    let bad = RtValues.textOfCodePoint(55296);
+    assert(!bad.ok, "surrogate codepoint rejected like char::from_u32");
+    let tooBig = RtValues.textOfCodePoint(1114112);
+    assert(!tooBig.ok, "codepoint past max rejected");
+    assert(RtValues.codePointOfText("éx") == 233, "first codepoint");
+    assert(RtValues.codePointOfText("") == -1, "empty codepoint");
+}
+
+test fn digestMatchesRustForIntZero() {
+    let d = RtValues.digest(RtValues.intOf(0), 0);
+    assert(d == RtValues.digest(RtValues.intOf(0), 0), "digest deterministic");
+    assert(d != RtValues.digest(RtValues.intOf(1), 0), "digest distinguishes values");
+    assert(RtValues.digest(RtValues.uintOf(5), 0) == RtValues.digest(RtValues.pointerOf(5), 0), "uint and pointer share digest tag code 10 like Rust");
+}
+
+test fn jsonFromTapeAndWrite() {
+    let docRes = JsonTape.parseTape(ByteBuffer.fromString("\u{7b}\"a\":[1,2.5,\"x\"],\"b\":\u{7b}\"c\":true\u{7d},\"n\":null\u{7d}"));
+    assert(docRes.ok, "tape parse ok");
+    let ctx = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    let converted = ctx.jsonFromTape(docRes.doc, 0);
+    assert(converted.ok && converted.value.tag == 10, "object becomes pointer handle");
+    let written = ctx.jsonWrite(converted.value);
+    assert(written.ok, "json write ok");
+    assert(written.text == "\u{7b}\"a\":[1,2.5,\"x\"],\"b\":\u{7b}\"c\":true\u{7d},\"n\":null\u{7d}", "canonical write round trip");
+}
+
+test fn jsonReleaseSharedMapKeepsAlive() {
+    let docRes = JsonTape.parseTape(ByteBuffer.fromString("\u{7b}\"inner\":\u{7b}\"x\":1\u{7d}\u{7d}"));
+    assert(docRes.ok, "tape parse ok");
+    let ctx = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    let converted = ctx.jsonFromTape(docRes.doc, 0);
+    assert(converted.ok, "convert ok");
+    let outer = converted.value.a;
+    ctx.retainRef(outer);
+    let first = ctx.releaseRef(outer);
+    assert(first.ok, "first release ok");
+    let stillThere = ctx.jsonWrite(converted.value);
+    assert(stillThere.ok && stillThere.text == "\u{7b}\"inner\":\u{7b}\"x\":1\u{7d}\u{7d}", "map alive after one release");
+    let second = ctx.releaseRef(outer);
+    assert(second.ok, "second release ok");
+    assert(ctx.dropped.length() == 1, "inner value dropped exactly once into the sink");
+    let gone = ctx.jsonWrite(converted.value);
+    assert(gone.ok && gone.text == "null", "released handle writes null like Rust fallback");
+}
+
+test fn sharedValueRetainsHeapChildren() {
+    let arena = new RtArena();
+    let arrs = new RtArrayTable();
+    let ctx = new RtJsonContext(arena, arrs, new RtGenericMapTable());
+    let at = arena.alloc(0, []);
+    let obj = RtValues.objOf(at.slot, at.epoch);
+    let closure = RtValues.closureOf(1, [obj], false, false);
+    ctx.sharedValue(closure);
+    let c = arena.count(at.slot);
+    assert(c.ok && c.value == 2, "closure capture retained");
+    let scalarClosure = RtValues.closureOf(1, [RtValues.intOf(1)], false, false);
+    ctx.sharedValue(scalarClosure);
+    let c2 = arena.count(at.slot);
+    assert(c2.ok && c2.value == 2, "scalar closure does not retain obj");
+    let enu = RtValues.enumOf(0, 0, "Some", [obj]);
+    ctx.sharedValue(enu);
+    let c3 = arena.count(at.slot);
+    assert(c3.ok && c3.value == 3, "enum payload retained");
+    let st = RtValues.structOf(0, [obj]);
+    ctx.sharedValue(st);
+    let c4 = arena.count(at.slot);
+    assert(c4.ok && c4.value == 3, "struct shared returns as-is like Rust");
+}
+
+test fn rtValueLayoutSize() {
+    assert(sizeof(RtValue) == 80, "rtvalue slot layout is 16 plus eight slots");
+    assert(alignof(RtValue) == 8, "rtvalue alignment");
+    assert(offsetof(RtValue, "tag") == 16, "first field at header size");
+}

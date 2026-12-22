@@ -1,0 +1,260 @@
+//! Phase 10d gated dump harness. With RNX_10D_DUMP_DIR set, writes the
+//! value dumps, re-encoded words, lossy, tape, typed and gkey dumps for
+//! every committed fixture case into that directory for byte comparison
+//! against the Rust oracle (committed fixtures, plus the oracle's
+//! decode mode over the rnx-encoded words files for the cross-decode
+//! direction); without the variable this test is a no-op beyond
+//! resolving the fixture root. The always-on equivalent is
+//! value_oracle.rnx against the committed dumps.
+import {
+    JsonTape,
+    RtArena,
+    RtArrayTable,
+    RtGenericMapTable,
+    RtGMapKey,
+    RtJsonContext,
+    RtValues,
+    RtJson,
+    RtTypedVal
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+
+fn testsRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "value_fixtures/exp0000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    let tail = digits.slice(idx % 10, idx % 10 + 1);
+    let n = idx / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    return tail;
+}
+
+fn bytesText(data: ByteBuffer): String {
+    if data.length() == 0 {
+        return "";
+    }
+    return data.readString(0, data.length());
+}
+
+fn trimEnd(text: String): String {
+    let end = text.length();
+    let cut = end;
+    while cut > 0 {
+        let c = text.charCodeAt(cut - 1);
+        if c == 10 || c == 13 || c == 32 {
+            cut = cut - 1;
+        } else {
+            break;
+        }
+    }
+    if cut == end {
+        return text;
+    }
+    return text.slice(0, cut);
+}
+
+fn hexValOf(ch: Int): Int {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48;
+    }
+    if ch >= 97 && ch <= 102 {
+        return ch - 87;
+    }
+    if ch >= 65 && ch <= 70 {
+        return ch - 55;
+    }
+    return 0;
+}
+
+fn bytesOfHex(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i + 1 < text.length() {
+        out.push(hexValOf(text.charCodeAt(i)) * 16 + hexValOf(text.charCodeAt(i + 1)));
+        i = i + 2;
+    }
+    return out;
+}
+
+fn hexOfBytes(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        parts.push(digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1));
+        parts.push(digits.slice(b & 15, (b & 15) + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn dumpTapeCase(root: String, idx: Int): String {
+    let bin = fs.readBytes(root + "value_fixtures/tape" + caseName(idx) + ".bin");
+    assert(bin.isOk(), "tape input present " + idx.toString());
+    let res = JsonTape.parseTape(bin.unwrap());
+    if !res.ok {
+        return "PARSEERR " + res.error.msg + " " + res.error.offset.toString() + "\n";
+    }
+    let ctx = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    let converted = ctx.jsonFromTape(res.doc, 0);
+    if !converted.ok {
+        return "ERR " + converted.errorMsg + "\n";
+    }
+    let parts: Array<String> = [];
+    parts.push("WORDS " + RtValues.encodeHex(converted.value) + "\n");
+    let written = ctx.jsonWrite(converted.value);
+    if written.ok {
+        parts.push("WRITE:" + written.text + "\n");
+    } else {
+        parts.push("WRITEERR " + written.errorMsg + "\n");
+    }
+    parts.push(ctx.dumpTables());
+    return parts.join("");
+}
+
+fn dumpTypedCase(root: String, idx: Int): String {
+    let name = caseName(idx);
+    let bin = fs.readBytes(root + "value_fixtures/typed" + name + ".bin");
+    assert(bin.isOk(), "typed input present " + idx.toString());
+    let descText = bytesText(fs.readBytes(root + "value_fixtures/typed" + name + ".desc").unwrap());
+    let desc = RtJson.splitTypedDesc(trimEnd(descText));
+    let parts: Array<String> = [];
+    parts.push("DESC");
+    let f = 0;
+    while f < desc.names.length() {
+        let kindText = ByteBuffer.fromArray([desc.kinds[f]]).readString(0, 1);
+        parts.push(" " + hexOfBytes(desc.names[f]) + ":" + kindText);
+        f = f + 1;
+    }
+    parts.push("\n");
+    let res = RtJson.parseTyped(bin.unwrap(), desc);
+    if !res.ok {
+        parts.push("ERR " + res.error.msg + " " + res.error.offset.toString() + "\n");
+        return parts.join("");
+    }
+    let ctx = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    let j = 0;
+    while j < res.slots.length() {
+        parts.push(j.toString() + ":" + RtTypedVal.dumpTextOf(res.slots[j]) + "\n");
+        j = j + 1;
+    }
+    parts.push("CONVERTED\n");
+    let k = 0;
+    while k < res.slots.length() {
+        let converted = ctx.typedToValue(res.slots[k]);
+        if converted.ok {
+            parts.push("WORDS " + RtValues.encodeHex(converted.value) + "\n");
+            let written = ctx.jsonWrite(converted.value);
+            if written.ok {
+                parts.push("WRITE:" + written.text + "\n");
+            } else {
+                parts.push("WRITEERR " + written.errorMsg + "\n");
+            }
+        } else {
+            parts.push("ERR " + converted.errorMsg + "\n");
+        }
+        k = k + 1;
+    }
+    parts.push(ctx.dumpTables());
+    return parts.join("");
+}
+
+test fn valueEvidenceDumpsWhenGated() {
+    let dir = Env.get("RNX_10D_DUMP_DIR");
+    let root = testsRoot();
+    if dir == "" {
+        let probe = fs.readBytes(root + "value_fixtures/exp0000.txt");
+        assert(probe.isOk(), "fixture root resolvable");
+        return;
+    }
+    fs.mkdirAll(dir);
+    let classNames: Array<String> = ["Point", "MyClass", "", "Widget"];
+    let enumNames: Array<String> = ["Option", "Result"];
+    let idx = 0;
+    let more = true;
+    while more {
+        let wordsResult = fs.readBytes(root + "value_fixtures/words" + caseName(idx) + ".txt");
+        if wordsResult.isOk() {
+            let value = RtValues.decodeHex(trimEnd(bytesText(wordsResult.unwrap())));
+            let w = fs.writeText(dir + "/exp" + caseName(idx) + ".txt", RtValues.dumpText(value, classNames, enumNames), .Overwrite);
+            assert(w.isOk(), "evidence write exp " + idx.toString());
+            let w2 = fs.writeText(dir + "/words" + caseName(idx) + ".txt", RtValues.encodeHex(value) + "\n", .Overwrite);
+            assert(w2.isOk(), "evidence write words " + idx.toString());
+            let ctx = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+            let keyed = ctx.gmapKeyOf(value);
+            let gtext = "";
+            if keyed.ok {
+                gtext = "KEY " + RtGMapKey.keyDump(keyed.key) + "\n";
+            } else {
+                gtext = "ERR " + keyed.errorMsg + "\n";
+            }
+            let w3 = fs.writeText(dir + "/gkey" + caseName(idx) + ".txt", gtext, .Overwrite);
+            assert(w3.isOk(), "evidence write gkey " + idx.toString());
+            idx = idx + 1;
+        } else {
+            more = false;
+        }
+    }
+    let li = 0;
+    let moreLossy = true;
+    while moreLossy {
+        let lossyResult = fs.readBytes(root + "value_fixtures/lossy" + caseName(li) + ".txt");
+        if lossyResult.isOk() {
+            let text = bytesText(lossyResult.unwrap());
+            let nl = text.indexOf("\n");
+            let inHex = text.slice(0, nl);
+            let input = bytesOfHex(inHex);
+            let outText = inHex + "\n" + hexOfBytes(RtValues.lossyUtf8(input)) + "\n";
+            let w = fs.writeText(dir + "/lossy" + caseName(li) + ".txt", outText, .Overwrite);
+            assert(w.isOk(), "evidence write lossy " + li.toString());
+            li = li + 1;
+        } else {
+            moreLossy = false;
+        }
+    }
+    let ti = 0;
+    let moreTape = true;
+    while moreTape {
+        let expResult = fs.readBytes(root + "value_fixtures/tape" + caseName(ti) + ".txt");
+        if expResult.isOk() {
+            let w = fs.writeText(dir + "/tape" + caseName(ti) + ".txt", dumpTapeCase(root, ti), .Overwrite);
+            assert(w.isOk(), "evidence write tape " + ti.toString());
+            ti = ti + 1;
+        } else {
+            moreTape = false;
+        }
+    }
+    let di = 0;
+    let moreTyped = true;
+    while moreTyped {
+        let expResult2 = fs.readBytes(root + "value_fixtures/typed" + caseName(di) + ".txt");
+        if expResult2.isOk() {
+            let w = fs.writeText(dir + "/typed" + caseName(di) + ".txt", dumpTypedCase(root, di), .Overwrite);
+            assert(w.isOk(), "evidence write typed " + di.toString());
+            di = di + 1;
+        } else {
+            moreTyped = false;
+        }
+    }
+}

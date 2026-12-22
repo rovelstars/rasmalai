@@ -2774,3 +2774,3191 @@ export class TapeHandleTable {
         return this.entryRefs[at];
     }
 }
+
+//! Phase 10d: the runtime Value representation, ported loBound
+//! compiler/runtime/src/value.rs (the Value enum, its display/truthy/
+//! type-tag/digest helpers, heap tables behind it) plus the value-level
+//! logic of compiler/runtime/src/machine/builtin_json.rs and the
+//! parse_typed tail of compiler/runtime/src/json_tape.rs.
+//!
+//! Modeling choice (Rust has no tagged-word Value on disk): the Rust
+//! Value is an enum of at most 32 bytes whose heap variants hold Arc
+//! pointers. This port models it as an explicit tagged record:
+//! a tag word (Rust declaration order), four payload/bit slots, a byte
+//! array for string-like payloads, an item array for struct/enum/
+//! closure children, and one text slot. Heap identity (Arc<str>,
+//! Arc<EnumVal>, Arena slots, ArrayTable ids) is modeled by explicit
+//! ids into the side tables below (RtArena, RtArrayTable, byte
+//! arrays), so two values are equal on the same fields the Rust enum
+//! compares by value; Arc pointer identity (shared allocation) is not
+//! modeled, exactly as the Rust tests never observe it outside the
+//! two Arc::ptr_eq tests deferred below. The canonical word encoding
+//! (encodeWords) is the byte-level contract: the Rust oracle encodes
+//! real Value enum values into the same words and decodes these words
+//! back, so equivalence is pinned word for word, not pointer for
+//! pointer. Float kind codes follow lir FloatKind declaration order:
+//! 0 Strict, 1 Fast. All payload ints carry raw bit patterns (i64,
+//! u64, f64 bits) because rnx Int arithmetic already wraps; unsigned
+//! decimal rendering masks explicitly where Rust u64 semantics are
+//! meant.
+
+const RT_TAG_INT: Int = 0;
+const RT_TAG_UINT: Int = 1;
+const RT_TAG_FLOAT: Int = 2;
+const RT_TAG_BOOL: Int = 3;
+const RT_TAG_STR: Int = 4;
+const RT_TAG_NULL: Int = 5;
+const RT_TAG_ARRAY: Int = 6;
+const RT_TAG_OBJ: Int = 7;
+const RT_TAG_STRUCT: Int = 8;
+const RT_TAG_ENUM: Int = 9;
+const RT_TAG_POINTER: Int = 10;
+const RT_TAG_STACKTOKEN: Int = 11;
+const RT_TAG_VEC4F: Int = 12;
+const RT_TAG_VEC4I: Int = 13;
+const RT_TAG_CLOSURE: Int = 14;
+const RT_TAG_GENREF: Int = 15;
+const RT_TAG_RANGE: Int = 16;
+const RT_TAG_ERROR: Int = 17;
+const RT_TAG_MODULE: Int = 18;
+
+const RT_FLOAT_STRICT: Int = 0;
+const RT_FLOAT_FAST: Int = 1;
+
+fn rtMinInt(): Int {
+    return 0 - 9223372036854775807 - 1;
+}
+
+fn rtTextOfBytes(bytes: Array<Int>): String {
+    if bytes.length() == 0 {
+        return "";
+    }
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn rtBytesOfText(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn rtCopyBytes(bytes: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < bytes.length() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rtCopyValues(items: Array<RtValue>): Array<RtValue> {
+    let out: Array<RtValue> = [];
+    let i = 0;
+    while i < items.length() {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rtPopInt(arr: Array<Int>): Int {
+    let top = arr[arr.length() - 1];
+    let target = arr.length() - 1;
+    while arr.length() > target {
+        arr.pop();
+    }
+    return top;
+}
+
+fn rtDecU64Bits(bits: Int): String {
+    let hi = (bits >> 32) & 4294967295;
+    let lo = bits & 4294967295;
+    if hi == 0 {
+        return lo.toString();
+    }
+    let digits: Array<Int> = [];
+    let curHi = hi;
+    let curLo = lo;
+    let more = true;
+    while more {
+        let qHi = curHi / 10;
+        let remHi = curHi % 10;
+        let num = remHi * 4294967296 + curLo;
+        let qLo = num / 10;
+        let digit = num % 10;
+        digits.push(48 + digit);
+        curHi = qHi;
+        curLo = qLo;
+        if curHi == 0 && curLo == 0 {
+            more = false;
+        }
+    }
+    let parts: Array<String> = [];
+    let i = digits.length() - 1;
+    while i >= 0 {
+        parts.push(ByteBuffer.fromArray([digits[i]]).readString(0, 1));
+        i = i - 1;
+    }
+    return parts.join("");
+}
+
+fn rtIsFiniteBits(bits: Int): Bool {
+    let expBits = (bits >> 52) & 2047;
+    return expBits != 2047;
+}
+
+fn rtDisplayFloat(f: Float): String {
+    return f.toString();
+}
+
+fn rtJsonFloatText(f: Float): String {
+    if !rtIsFiniteBits(f.toBits()) {
+        return "null";
+    }
+    return f.toString();
+}
+
+fn rtDisplayF32(x: Float32): String {
+    let text = x.toString();
+    let bits = x.toBits();
+    let expBits = (bits >> 23) & 255;
+    if expBits == 255 {
+        return text;
+    }
+    let n = text.length();
+    if n >= 2 {
+        let tail = text.slice(n - 2, n);
+        if tail == ".0" {
+            return text.slice(0, n - 2);
+        }
+    }
+    return text;
+}
+
+fn rtSignExtend32(v: Int): Int {
+    let low = v & 4294967295;
+    if low >= 2147483648 {
+        return low - 4294967296;
+    }
+    return low;
+}
+
+fn rtUtf8Encode(cp: Int, out: Array<Int>): Bool {
+    if cp < 0 || cp > 1114111 {
+        return false;
+    }
+    if cp >= 55296 && cp <= 57343 {
+        return false;
+    }
+    if cp < 128 {
+        out.push(cp);
+        return true;
+    }
+    if cp < 2048 {
+        out.push(192 + (cp >> 6));
+        out.push(128 + (cp & 63));
+        return true;
+    }
+    if cp < 65536 {
+        out.push(224 + (cp >> 12));
+        out.push(128 + ((cp >> 6) & 63));
+        out.push(128 + (cp & 63));
+        return true;
+    }
+    out.push(240 + (cp >> 18));
+    out.push(128 + ((cp >> 12) & 63));
+    out.push(128 + ((cp >> 6) & 63));
+    out.push(128 + (cp & 63));
+    return true;
+}
+
+fn rtPushReplacement(out: Array<Int>): Void {
+    out.push(239);
+    out.push(191);
+    out.push(189);
+}
+
+fn rtLossyUtf8(bytes: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let n = bytes.length();
+    let i = 0;
+    while i < n {
+        let b0 = bytes[i];
+        if b0 < 128 {
+            out.push(b0);
+            i = i + 1;
+            continue;
+        }
+        let seqLen = 0;
+        let lo1 = 128;
+        let hi1 = 191;
+        if b0 >= 194 && b0 <= 223 {
+            seqLen = 2;
+        } else if b0 == 224 {
+            seqLen = 3;
+            lo1 = 160;
+        } else if b0 >= 225 && b0 <= 239 {
+            seqLen = 3;
+            if b0 == 237 {
+                hi1 = 159;
+            }
+        } else if b0 == 240 {
+            seqLen = 4;
+            lo1 = 144;
+        } else if b0 >= 241 && b0 <= 243 {
+            seqLen = 4;
+        } else if b0 == 244 {
+            seqLen = 4;
+            hi1 = 143;
+        } else {
+            rtPushReplacement(out);
+            i = i + 1;
+            continue;
+        }
+        let consumed = 1;
+        let badAt = -1;
+        while consumed < seqLen {
+            if i + consumed >= n {
+                badAt = consumed;
+                break;
+            }
+            let bx = bytes[i + consumed];
+            let lo = 128;
+            let hi = 191;
+            if consumed == 1 {
+                lo = lo1;
+                hi = hi1;
+            }
+            if bx < lo || bx > hi {
+                badAt = consumed;
+                break;
+            }
+            consumed = consumed + 1;
+        }
+        if badAt < 0 {
+            let k = 0;
+            while k < seqLen {
+                out.push(bytes[i + k]);
+                k = k + 1;
+            }
+            i = i + seqLen;
+        } else {
+            rtPushReplacement(out);
+            i = i + badAt;
+        }
+    }
+    return out;
+}
+
+export class RtValue {
+    let tag: Int;
+    let a: Int;
+    let b: Int;
+    let c: Int;
+    let d: Int;
+    let bytes: Array<Int>;
+    let items: Array<RtValue>;
+    let text: String;
+
+    init(tag: Int, a: Int, b: Int, c: Int, d: Int, bytes: Array<Int>, items: Array<RtValue>, text: String) {
+        this.tag = tag;
+        this.a = a;
+        this.b = b;
+        this.c = c;
+        this.d = d;
+        this.bytes = bytes;
+        this.items = items;
+        this.text = text;
+    }
+}
+
+export class RtTextResult {
+    let ok: Bool;
+    let text: String;
+
+    init(ok: Bool, text: String) {
+        this.ok = ok;
+        this.text = text;
+    }
+}
+
+class RtWordCursor {
+    let words: Array<Int>;
+    let pos: Int;
+
+    init(words: Array<Int>) {
+        this.words = words;
+        this.pos = 0;
+    }
+
+    fn next(): Int {
+        if this.pos >= this.words.length() {
+            return 0;
+        }
+        let v = this.words[this.pos];
+        this.pos = this.pos + 1;
+        return v;
+    }
+}
+
+fn rtPackBytesWords(out: Array<Int>, bytes: Array<Int>): Void {
+    out.push(bytes.length());
+    let base = 0;
+    while base < bytes.length() {
+        let w = 0;
+        let k = 0;
+        while k < 8 && base + k < bytes.length() {
+            w = w | (bytes[base + k] << (8 * k));
+            k = k + 1;
+        }
+        out.push(w);
+        base = base + 8;
+    }
+}
+
+fn rtUnpackBytesWords(cur: RtWordCursor): Array<Int> {
+    let len = cur.next();
+    let out: Array<Int> = [];
+    let words = (len + 7) / 8;
+    let wi = 0;
+    while wi < words {
+        let w = cur.next();
+        let k = 0;
+        while k < 8 && out.length() < len {
+            out.push((w >> (8 * k)) & 255);
+            k = k + 1;
+        }
+        wi = wi + 1;
+    }
+    return out;
+}
+
+export class RtValues {
+    static fn intOf(n: Int): RtValue {
+        return new RtValue(RT_TAG_INT, n, 0, 0, 0, [], [], "");
+    }
+
+    static fn uintOf(bits: Int): RtValue {
+        return new RtValue(RT_TAG_UINT, bits, 0, 0, 0, [], [], "");
+    }
+
+    static fn floatOf(f: Float, kind: Int): RtValue {
+        return new RtValue(RT_TAG_FLOAT, f.toBits(), kind, 0, 0, [], [], "");
+    }
+
+    static fn floatBitsOf(bits: Int, kind: Int): RtValue {
+        return new RtValue(RT_TAG_FLOAT, bits, kind, 0, 0, [], [], "");
+    }
+
+    static fn floatStrictOf(f: Float): RtValue {
+        return RtValues.floatOf(f, RT_FLOAT_STRICT);
+    }
+
+    static fn boolOf(b: Bool): RtValue {
+        let a = 0;
+        if b {
+            a = 1;
+        }
+        return new RtValue(RT_TAG_BOOL, a, 0, 0, 0, [], [], "");
+    }
+
+    static fn strOf(text: String): RtValue {
+        return new RtValue(RT_TAG_STR, 0, 0, 0, 0, rtBytesOfText(text), [], "");
+    }
+
+    static fn strBytesOf(bytes: Array<Int>): RtValue {
+        return new RtValue(RT_TAG_STR, 0, 0, 0, 0, rtCopyBytes(bytes), [], "");
+    }
+
+    static fn nullOf(): RtValue {
+        return new RtValue(RT_TAG_NULL, 0, 0, 0, 0, [], [], "");
+    }
+
+    static fn arrayOf(id: Int): RtValue {
+        return new RtValue(RT_TAG_ARRAY, id, 0, 0, 0, [], [], "");
+    }
+
+    static fn objOf(slot: Int, epoch: Int): RtValue {
+        return new RtValue(RT_TAG_OBJ, slot, epoch, 0, 0, [], [], "");
+    }
+
+    static fn structOf(classId: Int, fields: Array<RtValue>): RtValue {
+        return new RtValue(RT_TAG_STRUCT, classId, 0, 0, 0, [], rtCopyValues(fields), "");
+    }
+
+    static fn enumOf(enu: Int, variant: Int, name: String, payload: Array<RtValue>): RtValue {
+        return new RtValue(RT_TAG_ENUM, enu, variant, 0, 0, rtBytesOfText(name), rtCopyValues(payload), "");
+    }
+
+    static fn pointerOf(h: Int): RtValue {
+        return new RtValue(RT_TAG_POINTER, h, 0, 0, 0, [], [], "");
+    }
+
+    static fn stackTokenOf(h: Int): RtValue {
+        return new RtValue(RT_TAG_STACKTOKEN, h, 0, 0, 0, [], [], "");
+    }
+
+    static fn vec4fOf(v0: Float32, v1: Float32, v2: Float32, v3: Float32): RtValue {
+        return new RtValue(RT_TAG_VEC4F, v0.toBits(), v1.toBits(), v2.toBits(), v3.toBits(), [], [], "");
+    }
+
+    static fn vec4fBitsOf(w0: Int, w1: Int, w2: Int, w3: Int): RtValue {
+        return new RtValue(RT_TAG_VEC4F, w0 & 4294967295, w1 & 4294967295, w2 & 4294967295, w3 & 4294967295, [], [], "");
+    }
+
+    static fn vec4iOf(v0: Int, v1: Int, v2: Int, v3: Int): RtValue {
+        return new RtValue(RT_TAG_VEC4I, rtSignExtend32(v0), rtSignExtend32(v1), rtSignExtend32(v2), rtSignExtend32(v3), [], [], "");
+    }
+
+    static fn closureOf(func: Int, captures: Array<RtValue>, decay: Bool, decayThis: Bool): RtValue {
+        let d0 = 0;
+        if decay {
+            d0 = 1;
+        }
+        let d1 = 0;
+        if decayThis {
+            d1 = 1;
+        }
+        return new RtValue(RT_TAG_CLOSURE, func, d0, d1, 0, [], rtCopyValues(captures), "");
+    }
+
+    static fn genRefOf(has: Bool, slot: Int, epoch: Int): RtValue {
+        let h = 0;
+        if has {
+            h = 1;
+        }
+        return new RtValue(RT_TAG_GENREF, h, slot, epoch, 0, [], [], "");
+    }
+
+    static fn genRefNoneOf(epoch: Int): RtValue {
+        return RtValues.genRefOf(false, 0, epoch);
+    }
+
+    static fn genRefSomeOf(slot: Int, epoch: Int): RtValue {
+        return RtValues.genRefOf(true, slot, epoch);
+    }
+
+    static fn rangeOf(lo: Int, hi: Int, inclusive: Bool, step: Int): RtValue {
+        let inc = 0;
+        if inclusive {
+            inc = 1;
+        }
+        return new RtValue(RT_TAG_RANGE, lo, hi, inc, step, [], [], "");
+    }
+
+    static fn errorOf(tagText: String, message: String): RtValue {
+        return new RtValue(RT_TAG_ERROR, 0, 0, 0, 0, rtBytesOfText(tagText), [], message);
+    }
+
+    static fn moduleOf(text: String): RtValue {
+        return new RtValue(RT_TAG_MODULE, 0, 0, 0, 0, rtBytesOfText(text), [], "");
+    }
+
+    static fn tagOf(v: RtValue): Int {
+        return v.tag;
+    }
+
+    static fn isInt(v: RtValue): Bool {
+        return v.tag == RT_TAG_INT;
+    }
+
+    static fn isUint(v: RtValue): Bool {
+        return v.tag == RT_TAG_UINT;
+    }
+
+    static fn isFloat(v: RtValue): Bool {
+        return v.tag == RT_TAG_FLOAT;
+    }
+
+    static fn isBool(v: RtValue): Bool {
+        return v.tag == RT_TAG_BOOL;
+    }
+
+    static fn isStr(v: RtValue): Bool {
+        return v.tag == RT_TAG_STR;
+    }
+
+    static fn isNull(v: RtValue): Bool {
+        return v.tag == RT_TAG_NULL;
+    }
+
+    static fn isArray(v: RtValue): Bool {
+        return v.tag == RT_TAG_ARRAY;
+    }
+
+    static fn isObj(v: RtValue): Bool {
+        return v.tag == RT_TAG_OBJ;
+    }
+
+    static fn isStruct(v: RtValue): Bool {
+        return v.tag == RT_TAG_STRUCT;
+    }
+
+    static fn isEnum(v: RtValue): Bool {
+        return v.tag == RT_TAG_ENUM;
+    }
+
+    static fn isPointer(v: RtValue): Bool {
+        return v.tag == RT_TAG_POINTER;
+    }
+
+    static fn isNumeric(v: RtValue): Bool {
+        return v.tag == RT_TAG_INT || v.tag == RT_TAG_UINT || v.tag == RT_TAG_FLOAT;
+    }
+
+    static fn truthy(v: RtValue): Bool {
+        if v.tag == RT_TAG_BOOL {
+            return v.a != 0;
+        }
+        if v.tag == RT_TAG_NULL {
+            return false;
+        }
+        if v.tag == RT_TAG_INT {
+            return v.a != 0;
+        }
+        if v.tag == RT_TAG_UINT {
+            return v.a != 0;
+        }
+        return true;
+    }
+
+    static fn tagName(v: RtValue): String {
+        let t = v.tag;
+        if t == 0 {
+            return "Int";
+        }
+        if t == 1 {
+            return "UInt";
+        }
+        if t == 2 {
+            return "Float";
+        }
+        if t == 3 {
+            return "Bool";
+        }
+        if t == 4 {
+            return "Str";
+        }
+        if t == 5 {
+            return "Null";
+        }
+        if t == 6 {
+            return "Array";
+        }
+        if t == 7 {
+            return "Obj";
+        }
+        if t == 8 {
+            return "Struct";
+        }
+        if t == 9 {
+            return "Enum";
+        }
+        if t == 10 {
+            return "Pointer";
+        }
+        if t == 11 {
+            return "StackToken";
+        }
+        if t == 12 {
+            return "Vec4f";
+        }
+        if t == 13 {
+            return "Vec4i";
+        }
+        if t == 14 {
+            return "Closure";
+        }
+        if t == 15 {
+            return "GenRef";
+        }
+        if t == 16 {
+            return "Range";
+        }
+        if t == 17 {
+            return "Error";
+        }
+        return "Module";
+    }
+
+    static fn typeTagAt(names: Array<String>, idx: Int): String {
+        if idx < 0 || idx >= names.length() {
+            return "";
+        }
+        return names[idx];
+    }
+
+    static fn typeTag(v: RtValue, classNames: Array<String>, enumNames: Array<String>): String {
+        let t = v.tag;
+        if t == RT_TAG_INT {
+            return "Int";
+        }
+        if t == RT_TAG_UINT {
+            return "UInt";
+        }
+        if t == RT_TAG_FLOAT {
+            return "Float";
+        }
+        if t == RT_TAG_BOOL {
+            return "Bool";
+        }
+        if t == RT_TAG_STR {
+            return "String";
+        }
+        if t == RT_TAG_NULL {
+            return "Null";
+        }
+        if t == RT_TAG_ARRAY {
+            return "Array";
+        }
+        if t == RT_TAG_OBJ {
+            return "Object";
+        }
+        if t == RT_TAG_STRUCT {
+            return RtValues.typeTagAt(classNames, v.a);
+        }
+        if t == RT_TAG_ENUM {
+            return RtValues.typeTagAt(enumNames, v.a);
+        }
+        if t == RT_TAG_POINTER {
+            return "Pointer";
+        }
+        if t == RT_TAG_STACKTOKEN {
+            return "Pointer";
+        }
+        if t == RT_TAG_VEC4F {
+            return "Vec4f";
+        }
+        if t == RT_TAG_VEC4I {
+            return "Vec4i";
+        }
+        if t == RT_TAG_CLOSURE {
+            return "Closure";
+        }
+        if t == RT_TAG_GENREF {
+            return "GenRef";
+        }
+        if t == RT_TAG_RANGE {
+            return "Range";
+        }
+        if t == RT_TAG_ERROR {
+            return rtTextOfBytes(v.bytes);
+        }
+        return rtTextOfBytes(v.bytes);
+    }
+
+    static fn strTextOf(v: RtValue): String {
+        return rtTextOfBytes(v.bytes);
+    }
+
+    static fn floatValueOf(v: RtValue): Float {
+        return Float.fromBits(v.a);
+    }
+
+    static fn display(v: RtValue): String {
+        let parts: Array<String> = [];
+        RtValues.displayInto(v, parts);
+        return parts.join("");
+    }
+
+    static fn displayInto(v: RtValue, parts: Array<String>): Void {
+        let t = v.tag;
+        if t == RT_TAG_INT {
+            parts.push(v.a.toString());
+            return;
+        }
+        if t == RT_TAG_UINT {
+            parts.push(rtDecU64Bits(v.a));
+            return;
+        }
+        if t == RT_TAG_FLOAT {
+            parts.push(rtDisplayFloat(Float.fromBits(v.a)));
+            return;
+        }
+        if t == RT_TAG_BOOL {
+            if v.a != 0 {
+                parts.push("true");
+            } else {
+                parts.push("false");
+            }
+            return;
+        }
+        if t == RT_TAG_STR {
+            parts.push(rtTextOfBytes(v.bytes));
+            return;
+        }
+        if t == RT_TAG_NULL {
+            parts.push("null");
+            return;
+        }
+        if t == RT_TAG_ARRAY {
+            parts.push("<array#" + v.a.toString() + ">");
+            return;
+        }
+        if t == RT_TAG_OBJ {
+            parts.push("<obj#" + v.a.toString() + ">");
+            return;
+        }
+        if t == RT_TAG_STRUCT {
+            parts.push("(");
+            let i = 0;
+            while i < v.items.length() {
+                if i > 0 {
+                    parts.push(", ");
+                }
+                RtValues.displayInto(v.items[i], parts);
+                i = i + 1;
+            }
+            parts.push(")");
+            return;
+        }
+        if t == RT_TAG_ENUM {
+            parts.push(rtTextOfBytes(v.bytes));
+            if v.items.length() > 0 {
+                parts.push("(");
+                let i = 0;
+                while i < v.items.length() {
+                    if i > 0 {
+                        parts.push(", ");
+                    }
+                    RtValues.displayInto(v.items[i], parts);
+                    i = i + 1;
+                }
+                parts.push(")");
+            }
+            return;
+        }
+        if t == RT_TAG_POINTER {
+            parts.push("<ptr#" + v.a.toString() + ">");
+            return;
+        }
+        if t == RT_TAG_STACKTOKEN {
+            parts.push("<stack#" + v.a.toString() + ">");
+            return;
+        }
+        if t == RT_TAG_VEC4F {
+            parts.push("Vec4f(");
+            parts.push(rtDisplayF32(Float32.fromBits(v.a)));
+            parts.push(", ");
+            parts.push(rtDisplayF32(Float32.fromBits(v.b)));
+            parts.push(", ");
+            parts.push(rtDisplayF32(Float32.fromBits(v.c)));
+            parts.push(", ");
+            parts.push(rtDisplayF32(Float32.fromBits(v.d)));
+            parts.push(")");
+            return;
+        }
+        if t == RT_TAG_VEC4I {
+            parts.push("Vec4i(" + v.a.toString() + ", " + v.b.toString() + ", " + v.c.toString() + ", " + v.d.toString() + ")");
+            return;
+        }
+        if t == RT_TAG_CLOSURE {
+            parts.push("<fn>");
+            return;
+        }
+        if t == RT_TAG_GENREF {
+            if v.a == 0 {
+                parts.push("<empty>");
+            } else {
+                parts.push("<ref#" + v.b.toString() + ">");
+            }
+            return;
+        }
+        if t == RT_TAG_RANGE {
+            parts.push(v.a.toString() + ".." + v.b.toString());
+            return;
+        }
+        if t == RT_TAG_ERROR {
+            parts.push(v.text);
+            return;
+        }
+        parts.push("<" + rtTextOfBytes(v.bytes) + ">");
+    }
+
+    static fn mixDigest(h: Int, x: Int): Int {
+        return (h ^ x) * 1099511628211;
+    }
+
+    static fn digest(v: RtValue, depth: Int): Int {
+        let off = -3750763034362895579;
+        if depth > 8 {
+            return RtValues.mixDigest(off, -7046029254386353131);
+        }
+        let h = off;
+        let t = v.tag;
+        if t == RT_TAG_INT {
+            h = RtValues.mixDigest(h, 1);
+            h = RtValues.mixDigest(h, v.a);
+        } else if t == RT_TAG_UINT {
+            h = RtValues.mixDigest(h, 10);
+            h = RtValues.mixDigest(h, v.a);
+        } else if t == RT_TAG_FLOAT {
+            h = RtValues.mixDigest(h, 3);
+            h = RtValues.mixDigest(h, v.a);
+        } else if t == RT_TAG_BOOL {
+            h = RtValues.mixDigest(h, 2);
+            h = RtValues.mixDigest(h, v.a);
+        } else if t == RT_TAG_STR {
+            h = RtValues.mixDigest(h, 4);
+            let i = 0;
+            while i < v.bytes.length() {
+                h = RtValues.mixDigest(h, v.bytes[i]);
+                i = i + 1;
+            }
+        } else if t == RT_TAG_NULL {
+            h = RtValues.mixDigest(h, 5);
+        } else if t == RT_TAG_ARRAY {
+            h = RtValues.mixDigest(h, 6);
+            h = RtValues.mixDigest(h, v.a);
+        } else if t == RT_TAG_OBJ {
+            h = RtValues.mixDigest(h, 7);
+            h = RtValues.mixDigest(h, v.a);
+            h = RtValues.mixDigest(h, v.b);
+        } else if t == RT_TAG_STRUCT {
+            h = RtValues.mixDigest(h, 8);
+            h = RtValues.mixDigest(h, v.a);
+            let i = 0;
+            while i < v.items.length() {
+                h = RtValues.mixDigest(h, RtValues.digest(v.items[i], depth + 1));
+                i = i + 1;
+            }
+        } else if t == RT_TAG_ENUM {
+            h = RtValues.mixDigest(h, 9);
+            h = RtValues.mixDigest(h, v.a);
+            h = RtValues.mixDigest(h, v.b);
+            let i = 0;
+            while i < v.items.length() {
+                h = RtValues.mixDigest(h, RtValues.digest(v.items[i], depth + 1));
+                i = i + 1;
+            }
+        } else if t == RT_TAG_POINTER {
+            h = RtValues.mixDigest(h, 10);
+            h = RtValues.mixDigest(h, v.a);
+        } else if t == RT_TAG_STACKTOKEN {
+            h = RtValues.mixDigest(h, 11);
+            h = RtValues.mixDigest(h, v.a);
+        } else if t == RT_TAG_VEC4F {
+            h = RtValues.mixDigest(h, 12);
+            h = RtValues.mixDigest(h, v.a & 4294967295);
+            h = RtValues.mixDigest(h, v.b & 4294967295);
+            h = RtValues.mixDigest(h, v.c & 4294967295);
+            h = RtValues.mixDigest(h, v.d & 4294967295);
+        } else if t == RT_TAG_VEC4I {
+            h = RtValues.mixDigest(h, 13);
+            h = RtValues.mixDigest(h, v.a);
+            h = RtValues.mixDigest(h, v.b);
+            h = RtValues.mixDigest(h, v.c);
+            h = RtValues.mixDigest(h, v.d);
+        } else if t == RT_TAG_CLOSURE {
+            h = RtValues.mixDigest(h, 14);
+            h = RtValues.mixDigest(h, v.a);
+            let i = 0;
+            while i < v.items.length() {
+                h = RtValues.mixDigest(h, RtValues.digest(v.items[i], depth + 1));
+                i = i + 1;
+            }
+        } else if t == RT_TAG_GENREF {
+            h = RtValues.mixDigest(h, 15);
+            let slotBits = -1;
+            if v.a != 0 {
+                slotBits = v.b;
+            }
+            h = RtValues.mixDigest(h, slotBits);
+            h = RtValues.mixDigest(h, v.c);
+        } else if t == RT_TAG_RANGE {
+            h = RtValues.mixDigest(h, 16);
+            h = RtValues.mixDigest(h, v.a);
+            h = RtValues.mixDigest(h, v.b);
+            h = RtValues.mixDigest(h, v.c);
+            h = RtValues.mixDigest(h, v.d);
+        } else if t == RT_TAG_ERROR {
+            h = RtValues.mixDigest(h, 17);
+            let msgBytes = rtBytesOfText(v.text);
+            let i = 0;
+            while i < v.bytes.length() {
+                h = RtValues.mixDigest(h, v.bytes[i]);
+                i = i + 1;
+            }
+            let j = 0;
+            while j < msgBytes.length() {
+                h = RtValues.mixDigest(h, msgBytes[j]);
+                j = j + 1;
+            }
+        } else {
+            h = RtValues.mixDigest(h, 18);
+            let i = 0;
+            while i < v.bytes.length() {
+                h = RtValues.mixDigest(h, v.bytes[i]);
+                i = i + 1;
+            }
+        }
+        return h;
+    }
+
+    static fn encodeWords(v: RtValue): Array<Int> {
+        let out: Array<Int> = [];
+        RtValues.encodeInto(v, out);
+        return out;
+    }
+
+    static fn encodeInto(v: RtValue, out: Array<Int>): Void {
+        let t = v.tag;
+        out.push(t);
+        if t == RT_TAG_INT || t == RT_TAG_UINT || t == RT_TAG_BOOL || t == RT_TAG_ARRAY || t == RT_TAG_POINTER || t == RT_TAG_STACKTOKEN {
+            out.push(v.a);
+            return;
+        }
+        if t == RT_TAG_FLOAT {
+            out.push(v.a);
+            out.push(v.b);
+            return;
+        }
+        if t == RT_TAG_NULL {
+            return;
+        }
+        if t == RT_TAG_STR || t == RT_TAG_MODULE {
+            rtPackBytesWords(out, v.bytes);
+            return;
+        }
+        if t == RT_TAG_OBJ {
+            out.push(v.a);
+            out.push(v.b);
+            return;
+        }
+        if t == RT_TAG_STRUCT {
+            out.push(v.a);
+            out.push(v.items.length());
+            let i = 0;
+            while i < v.items.length() {
+                RtValues.encodeInto(v.items[i], out);
+                i = i + 1;
+            }
+            return;
+        }
+        if t == RT_TAG_ENUM {
+            out.push(v.a);
+            out.push(v.b);
+            rtPackBytesWords(out, v.bytes);
+            out.push(v.items.length());
+            let i = 0;
+            while i < v.items.length() {
+                RtValues.encodeInto(v.items[i], out);
+                i = i + 1;
+            }
+            return;
+        }
+        if t == RT_TAG_VEC4F || t == RT_TAG_VEC4I {
+            out.push(v.a);
+            out.push(v.b);
+            out.push(v.c);
+            out.push(v.d);
+            return;
+        }
+        if t == RT_TAG_CLOSURE {
+            out.push(v.a);
+            out.push(v.b);
+            out.push(v.c);
+            out.push(v.items.length());
+            let i = 0;
+            while i < v.items.length() {
+                RtValues.encodeInto(v.items[i], out);
+                i = i + 1;
+            }
+            return;
+        }
+        if t == RT_TAG_GENREF {
+            out.push(v.a);
+            out.push(v.b);
+            out.push(v.c);
+            return;
+        }
+        if t == RT_TAG_RANGE {
+            out.push(v.a);
+            out.push(v.b);
+            out.push(v.c);
+            out.push(v.d);
+            return;
+        }
+        if t == RT_TAG_ERROR {
+            rtPackBytesWords(out, v.bytes);
+            rtPackBytesWords(out, rtBytesOfText(v.text));
+            return;
+        }
+    }
+
+    static fn decodeWords(words: Array<Int>): RtValue {
+        let cur = new RtWordCursor(words);
+        return RtValues.decodeFrom(cur);
+    }
+
+    static fn decodeFrom(cur: RtWordCursor): RtValue {
+        let t = cur.next();
+        if t == RT_TAG_INT {
+            return RtValues.intOf(cur.next());
+        }
+        if t == RT_TAG_UINT {
+            return RtValues.uintOf(cur.next());
+        }
+        if t == RT_TAG_FLOAT {
+            let bits = cur.next();
+            let kind = cur.next();
+            return RtValues.floatBitsOf(bits, kind);
+        }
+        if t == RT_TAG_BOOL {
+            return RtValues.boolOf(cur.next() != 0);
+        }
+        if t == RT_TAG_NULL {
+            return RtValues.nullOf();
+        }
+        if t == RT_TAG_STR {
+            return RtValues.strBytesOf(rtUnpackBytesWords(cur));
+        }
+        if t == RT_TAG_MODULE {
+            let b = rtUnpackBytesWords(cur);
+            return new RtValue(RT_TAG_MODULE, 0, 0, 0, 0, b, [], "");
+        }
+        if t == RT_TAG_ARRAY {
+            return RtValues.arrayOf(cur.next());
+        }
+        if t == RT_TAG_OBJ {
+            let slot = cur.next();
+            let epoch = cur.next();
+            return RtValues.objOf(slot, epoch);
+        }
+        if t == RT_TAG_STRUCT {
+            let classId = cur.next();
+            let count = cur.next();
+            let items: Array<RtValue> = [];
+            let i = 0;
+            while i < count {
+                items.push(RtValues.decodeFrom(cur));
+                i = i + 1;
+            }
+            return RtValues.structOf(classId, items);
+        }
+        if t == RT_TAG_ENUM {
+            let enu = cur.next();
+            let variant = cur.next();
+            let nameBytes = rtUnpackBytesWords(cur);
+            let count = cur.next();
+            let items: Array<RtValue> = [];
+            let i = 0;
+            while i < count {
+                items.push(RtValues.decodeFrom(cur));
+                i = i + 1;
+            }
+            return new RtValue(RT_TAG_ENUM, enu, variant, 0, 0, nameBytes, items, "");
+        }
+        if t == RT_TAG_POINTER {
+            return RtValues.pointerOf(cur.next());
+        }
+        if t == RT_TAG_STACKTOKEN {
+            return RtValues.stackTokenOf(cur.next());
+        }
+        if t == RT_TAG_VEC4F {
+            let w0 = cur.next();
+            let w1 = cur.next();
+            let w2 = cur.next();
+            let w3 = cur.next();
+            return RtValues.vec4fBitsOf(w0, w1, w2, w3);
+        }
+        if t == RT_TAG_VEC4I {
+            let w0 = cur.next();
+            let w1 = cur.next();
+            let w2 = cur.next();
+            let w3 = cur.next();
+            return RtValues.vec4iOf(w0, w1, w2, w3);
+        }
+        if t == RT_TAG_CLOSURE {
+            let func = cur.next();
+            let decay = cur.next() != 0;
+            let decayThis = cur.next() != 0;
+            let count = cur.next();
+            let items: Array<RtValue> = [];
+            let i = 0;
+            while i < count {
+                items.push(RtValues.decodeFrom(cur));
+                i = i + 1;
+            }
+            return RtValues.closureOf(func, items, decay, decayThis);
+        }
+        if t == RT_TAG_GENREF {
+            let has = cur.next() != 0;
+            let slot = cur.next();
+            let epoch = cur.next();
+            return RtValues.genRefOf(has, slot, epoch);
+        }
+        if t == RT_TAG_RANGE {
+            let lo = cur.next();
+            let hi = cur.next();
+            let inc = cur.next() != 0;
+            let step = cur.next();
+            return RtValues.rangeOf(lo, hi, inc, step);
+        }
+        if t == RT_TAG_ERROR {
+            let tagBytes = rtUnpackBytesWords(cur);
+            let msgBytes = rtUnpackBytesWords(cur);
+            return new RtValue(RT_TAG_ERROR, 0, 0, 0, 0, tagBytes, [], rtTextOfBytes(msgBytes));
+        }
+        return RtValues.nullOf();
+    }
+
+    static fn floatToBits(f: Float): Int {
+        return f.toBits();
+    }
+
+    static fn floatOfBits(bits: Int): Float {
+        return Float.fromBits(bits);
+    }
+
+    static fn f32BitsOf(x: Float32): Int {
+        return x.toBits();
+    }
+
+    static fn f32OfBits(bits: Int): Float32 {
+        return Float32.fromBits(bits);
+    }
+
+    static fn f32OfFloat(f: Float): Float32 {
+        return Float32(f);
+    }
+
+    static fn floatOfF32(x: Float32): Float {
+        return Float(x);
+    }
+
+    static fn codePointOfText(text: String): Int {
+        if text.length() == 0 {
+            return -1;
+        }
+        return text.charCodeAt(0);
+    }
+
+    static fn textOfCodePoint(cp: Int): RtTextResult {
+        let bytes: Array<Int> = [];
+        if !rtUtf8Encode(cp, bytes) {
+            return new RtTextResult(false, "");
+        }
+        return new RtTextResult(true, rtTextOfBytes(bytes));
+    }
+
+    static fn lossyUtf8(bytes: Array<Int>): Array<Int> {
+        return rtLossyUtf8(bytes);
+    }
+
+    static fn dumpText(v: RtValue, classNames: Array<String>, enumNames: Array<String>): String {
+        let parts: Array<String> = [];
+        let truthyBit = "0";
+        if RtValues.truthy(v) {
+            truthyBit = "1";
+        }
+        parts.push("V tag=" + RtValues.tagName(v));
+        parts.push(" truthy=" + truthyBit);
+        parts.push(" typetag=" + hexBytesOf(rtBytesOfText(RtValues.typeTag(v, classNames, enumNames))));
+        parts.push(" display=" + hexBytesOf(rtBytesOfText(RtValues.display(v))));
+        parts.push(" digest=" + hexWord16(RtValues.digest(v, 0)));
+        parts.push("\n");
+        let words = RtValues.encodeWords(v);
+        parts.push("W " + words.length().toString());
+        let i = 0;
+        while i < words.length() {
+            parts.push(" " + hexWord16(words[i]));
+            i = i + 1;
+        }
+        parts.push("\n");
+        return parts.join("");
+    }
+
+    static fn encodeHex(v: RtValue): String {
+        let words = RtValues.encodeWords(v);
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < words.length() {
+            parts.push(hexWord16(words[i]));
+            i = i + 1;
+        }
+        return parts.join(",");
+    }
+
+    static fn decodeHex(line: String): RtValue {
+        let words: Array<Int> = [];
+        if line.length() == 0 {
+            return RtValues.decodeWords(words);
+        }
+        let pieces = line.split(",");
+        let i = 0;
+        while i < pieces.length() {
+            words.push(rtParseHexWord(pieces[i]));
+            i = i + 1;
+        }
+        return RtValues.decodeWords(words);
+    }
+}
+
+fn rtParseHexWord(text: String): Int {
+    let v = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        let d = 0;
+        let hexDigit = true;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        } else {
+            hexDigit = false;
+        }
+        if hexDigit {
+            v = (v << 4) | d;
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+export class RtOptValue {
+    let ok: Bool;
+    let value: RtValue;
+
+    init(ok: Bool, value: RtValue) {
+        this.ok = ok;
+        this.value = value;
+    }
+}
+
+export class RtOptInt {
+    let ok: Bool;
+    let value: Int;
+
+    init(ok: Bool, value: Int) {
+        this.ok = ok;
+        this.value = value;
+    }
+}
+
+export class RtSlotRef {
+    let slot: Int;
+    let epoch: Int;
+
+    init(slot: Int, epoch: Int) {
+        this.slot = slot;
+        this.epoch = epoch;
+    }
+}
+
+export class RtInspect {
+    let ok: Bool;
+    let classId: Int;
+    let count: Int;
+
+    init(ok: Bool, classId: Int, count: Int) {
+        this.ok = ok;
+        this.classId = classId;
+        this.count = count;
+    }
+}
+
+export class RtFieldsResult {
+    let ok: Bool;
+    let fields: Array<RtValue>;
+
+    init(ok: Bool, fields: Array<RtValue>) {
+        this.ok = ok;
+        this.fields = fields;
+    }
+}
+
+export class RtArena {
+    let epochs: Array<Int>;
+    let liveClass: Array<Int>;
+    let counts: Array<Int>;
+    let fieldsArr: Array<Array<RtValue>>;
+    let freeList: Array<Int>;
+
+    init() {
+        this.epochs = [];
+        this.liveClass = [];
+        this.counts = [];
+        this.fieldsArr = [];
+        this.freeList = [];
+    }
+
+    fn slotLive(slot: Int, epoch: Int): Bool {
+        if slot < 0 || slot >= this.epochs.length() {
+            return false;
+        }
+        if this.liveClass[slot] < 0 {
+            return false;
+        }
+        return this.epochs[slot] == epoch;
+    }
+
+    fn alloc(classId: Int, fields: Array<RtValue>): RtSlotRef {
+        let copy = rtCopyValues(fields);
+        if this.freeList.length() > 0 {
+            let slot = rtPopInt(this.freeList);
+            this.liveClass[slot] = classId;
+            this.counts[slot] = 1;
+            this.fieldsArr[slot] = copy;
+            return new RtSlotRef(slot, this.epochs[slot]);
+        }
+        let slot2 = this.epochs.length();
+        this.epochs.push(0);
+        this.liveClass.push(classId);
+        this.counts.push(1);
+        this.fieldsArr.push(copy);
+        return new RtSlotRef(slot2, 0);
+    }
+
+    fn retain(slot: Int): Void {
+        if slot < 0 || slot >= this.epochs.length() {
+            return;
+        }
+        if this.liveClass[slot] >= 0 {
+            this.counts[slot] = this.counts[slot] + 1;
+        }
+    }
+
+    fn release(slot: Int): RtOptInt {
+        if slot < 0 || slot >= this.epochs.length() {
+            return new RtOptInt(false, 0);
+        }
+        if this.liveClass[slot] < 0 {
+            return new RtOptInt(false, 0);
+        }
+        let prev = this.counts[slot];
+        this.counts[slot] = this.counts[slot] - 1;
+        if prev <= 0 {
+            this.counts[slot] = this.counts[slot] + 1;
+        }
+        if prev > 1 {
+            return new RtOptInt(false, 0);
+        }
+        let classId = this.liveClass[slot];
+        this.liveClass[slot] = -1;
+        this.counts[slot] = 0;
+        this.epochs[slot] = this.epochs[slot] + 1;
+        this.fieldsArr[slot] = [];
+        this.freeList.push(slot);
+        return new RtOptInt(true, classId);
+    }
+
+    fn releaseIfLast(slot: Int): Bool {
+        if slot < 0 || slot >= this.epochs.length() {
+            return false;
+        }
+        if this.liveClass[slot] < 0 {
+            return false;
+        }
+        let prev = this.counts[slot];
+        this.counts[slot] = this.counts[slot] - 1;
+        if prev <= 0 {
+            this.counts[slot] = this.counts[slot] + 1;
+        }
+        if prev > 1 {
+            return false;
+        }
+        this.liveClass[slot] = -1;
+        this.counts[slot] = 0;
+        this.epochs[slot] = this.epochs[slot] + 1;
+        this.fieldsArr[slot] = [];
+        this.freeList.push(slot);
+        return true;
+    }
+
+    fn count(slot: Int): RtOptInt {
+        if slot < 0 || slot >= this.epochs.length() {
+            return new RtOptInt(false, 0);
+        }
+        if this.liveClass[slot] < 0 {
+            return new RtOptInt(false, 0);
+        }
+        let c = this.counts[slot];
+        if c < 0 {
+            c = 0;
+        }
+        return new RtOptInt(true, c);
+    }
+
+    fn liveCount(): Int {
+        let n = 0;
+        let i = 0;
+        while i < this.liveClass.length() {
+            if this.liveClass[i] >= 0 {
+                n = n + 1;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn getClass(slot: Int, epoch: Int): RtOptInt {
+        if !this.slotLive(slot, epoch) {
+            return new RtOptInt(false, 0);
+        }
+        return new RtOptInt(true, this.liveClass[slot]);
+    }
+
+    fn inspect(slot: Int, epoch: Int): RtInspect {
+        if !this.slotLive(slot, epoch) {
+            return new RtInspect(false, 0, 0);
+        }
+        let c = this.counts[slot];
+        if c < 0 {
+            c = 0;
+        }
+        return new RtInspect(true, this.liveClass[slot], c);
+    }
+
+    fn fields(slot: Int, epoch: Int): RtFieldsResult {
+        if !this.slotLive(slot, epoch) {
+            return new RtFieldsResult(false, []);
+        }
+        return new RtFieldsResult(true, rtCopyValues(this.fieldsArr[slot]));
+    }
+
+    fn field(slot: Int, epoch: Int, index: Int): RtOptValue {
+        if !this.slotLive(slot, epoch) {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        let fields = this.fieldsArr[slot];
+        if index < 0 || index >= fields.length() {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        return new RtOptValue(true, fields[index]);
+    }
+
+    fn replaceField(slot: Int, epoch: Int, fieldIdx: Int, value: RtValue): RtOptValue {
+        if !this.slotLive(slot, epoch) {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        let fields = this.fieldsArr[slot];
+        if fieldIdx < 0 || fieldIdx >= fields.length() {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        let old = fields[fieldIdx];
+        fields[fieldIdx] = value;
+        return new RtOptValue(true, old);
+    }
+
+    fn setField(slot: Int, epoch: Int, fieldIdx: Int, value: RtValue): Bool {
+        if !this.slotLive(slot, epoch) {
+            return false;
+        }
+        let fields = this.fieldsArr[slot];
+        if fieldIdx < 0 || fieldIdx >= fields.length() {
+            return false;
+        }
+        fields[fieldIdx] = value;
+        return true;
+    }
+}
+
+export class RtArrayRelease {
+    let ok: Bool;
+    let elems: Array<RtValue>;
+
+    init(ok: Bool, elems: Array<RtValue>) {
+        this.ok = ok;
+        this.elems = elems;
+    }
+}
+
+export class RtArrayTable {
+    let counts: Array<Int>;
+    let elemsArr: Array<Array<RtValue>>;
+    let live: Array<Bool>;
+    let freeList: Array<Int>;
+
+    init() {
+        this.counts = [];
+        this.elemsArr = [];
+        this.live = [];
+        this.freeList = [];
+    }
+
+    fn entryLive(id: Int): Bool {
+        if id < 0 || id >= this.counts.length() {
+            return false;
+        }
+        return this.live[id];
+    }
+
+    fn allocSlot(elems: Array<RtValue>): Int {
+        if this.freeList.length() > 0 {
+            let id = rtPopInt(this.freeList);
+            this.counts[id] = 1;
+            this.elemsArr[id] = elems;
+            this.live[id] = true;
+            return id;
+        }
+        let id2 = this.counts.length();
+        this.counts.push(1);
+        this.elemsArr.push(elems);
+        this.live.push(true);
+        return id2;
+    }
+
+    fn alloc(cap: Int): Int {
+        return this.allocSlot([]);
+    }
+
+    fn allocWith(elems: Array<RtValue>): Int {
+        return this.allocSlot(rtCopyValues(elems));
+    }
+
+    fn retain(id: Int): Void {
+        if this.entryLive(id) {
+            this.counts[id] = this.counts[id] + 1;
+        }
+    }
+
+    fn release(id: Int): RtArrayRelease {
+        if !this.entryLive(id) {
+            return new RtArrayRelease(false, []);
+        }
+        let prev = this.counts[id];
+        this.counts[id] = this.counts[id] - 1;
+        if prev <= 0 {
+            this.counts[id] = this.counts[id] + 1;
+        }
+        if prev > 1 {
+            return new RtArrayRelease(false, []);
+        }
+        let elems = this.elemsArr[id];
+        this.elemsArr[id] = [];
+        this.live[id] = false;
+        this.counts[id] = 0;
+        this.freeList.push(id);
+        return new RtArrayRelease(true, elems);
+    }
+
+    fn count(id: Int): RtOptInt {
+        if !this.entryLive(id) {
+            return new RtOptInt(false, 0);
+        }
+        let c = this.counts[id];
+        if c < 0 {
+            c = 0;
+        }
+        return new RtOptInt(true, c);
+    }
+
+    fn len(id: Int): RtOptInt {
+        if !this.entryLive(id) {
+            return new RtOptInt(false, 0);
+        }
+        return new RtOptInt(true, this.elemsArr[id].length());
+    }
+
+    fn liveCount(): Int {
+        let n = 0;
+        let i = 0;
+        while i < this.live.length() {
+            if this.live[i] {
+                n = n + 1;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn elemsOf(id: Int): RtArrayRelease {
+        if !this.entryLive(id) {
+            return new RtArrayRelease(false, []);
+        }
+        return new RtArrayRelease(true, this.elemsArr[id]);
+    }
+}
+
+export class RtGMapKey {
+    let tag: Int;
+    let a: Int;
+    let b: Int;
+    let text: String;
+    let bytes: Array<Int>;
+
+    init(tag: Int, a: Int, b: Int, text: String, bytes: Array<Int>) {
+        this.tag = tag;
+        this.a = a;
+        this.b = b;
+        this.text = text;
+        this.bytes = bytes;
+    }
+
+    static fn keyInt(n: Int): RtGMapKey {
+        return new RtGMapKey(0, n, 0, "", []);
+    }
+
+    static fn keyFloatBits(bits: Int): RtGMapKey {
+        return new RtGMapKey(1, bits, 0, "", []);
+    }
+
+    static fn keyBool(b: Bool): RtGMapKey {
+        let a = 0;
+        if b {
+            a = 1;
+        }
+        return new RtGMapKey(2, a, 0, "", []);
+    }
+
+    static fn keyStr(text: String): RtGMapKey {
+        return new RtGMapKey(3, 0, 0, text, rtBytesOfText(text));
+    }
+
+    static fn keyStrBytes(bytes: Array<Int>): RtGMapKey {
+        let copy = rtCopyBytes(bytes);
+        return new RtGMapKey(3, 0, 0, rtTextOfBytes(copy), copy);
+    }
+
+    static fn keyObj(slot: Int, epoch: Int): RtGMapKey {
+        return new RtGMapKey(4, slot, epoch, "", []);
+    }
+
+    static fn keyEq(x: RtGMapKey, y: RtGMapKey): Bool {
+        if x.tag != y.tag {
+            return false;
+        }
+        if x.tag == 3 {
+            if x.bytes.length() != y.bytes.length() {
+                return false;
+            }
+            let i = 0;
+            while i < x.bytes.length() {
+                if x.bytes[i] != y.bytes[i] {
+                    return false;
+                }
+                i = i + 1;
+            }
+            return true;
+        }
+        if x.a != y.a {
+            return false;
+        }
+        if x.tag == 4 {
+            return x.b == y.b;
+        }
+        return true;
+    }
+
+    static fn keyToValue(k: RtGMapKey): RtValue {
+        if k.tag == 0 {
+            return RtValues.intOf(k.a);
+        }
+        if k.tag == 1 {
+            return RtValues.floatBitsOf(k.a, RT_FLOAT_STRICT);
+        }
+        if k.tag == 2 {
+            return RtValues.boolOf(k.a != 0);
+        }
+        if k.tag == 3 {
+            return RtValues.strBytesOf(k.bytes);
+        }
+        return RtValues.objOf(k.a, k.b);
+    }
+
+    static fn keyDump(k: RtGMapKey): String {
+        if k.tag == 0 {
+            return "i:" + k.a.toString();
+        }
+        if k.tag == 1 {
+            return "f:" + hexWord16(k.a);
+        }
+        if k.tag == 2 {
+            if k.a != 0 {
+                return "b:1";
+            }
+            return "b:0";
+        }
+        if k.tag == 3 {
+            return "s:" + hexBytesOf(k.bytes);
+        }
+        return "o:" + k.a.toString() + "," + k.b.toString();
+    }
+}
+
+export class RtSetResult {
+    let had: Bool;
+    let old: RtValue;
+
+    init(had: Bool, old: RtValue) {
+        this.had = had;
+        this.old = old;
+    }
+}
+
+export class RtGMapEntryView {
+    let active: Bool;
+    let key: RtGMapKey;
+    let val: RtValue;
+
+    init(active: Bool, key: RtGMapKey, val: RtValue) {
+        this.active = active;
+        this.key = key;
+        this.val = val;
+    }
+}
+
+export class RtGMapEntries {
+    let ok: Bool;
+    let keys: Array<RtGMapKey>;
+    let vals: Array<RtValue>;
+
+    init(ok: Bool, keys: Array<RtGMapKey>, vals: Array<RtValue>) {
+        this.ok = ok;
+        this.keys = keys;
+        this.vals = vals;
+    }
+}
+
+export class RtGMapState {
+    let keys: Array<RtGMapKey>;
+    let vals: Array<RtValue>;
+    let active: Array<Bool>;
+    let liveCountVal: Int;
+
+    init() {
+        this.keys = [];
+        this.vals = [];
+        this.active = [];
+        this.liveCountVal = 0;
+    }
+
+    fn findActive(key: RtGMapKey): Int {
+        let i = 0;
+        while i < this.keys.length() {
+            if this.active[i] {
+                if RtGMapKey.keyEq(this.keys[i], key) {
+                    return i;
+                }
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn set(key: RtGMapKey, val: RtValue): RtSetResult {
+        let at = this.findActive(key);
+        if at >= 0 {
+            let old = this.vals[at];
+            this.vals[at] = val;
+            return new RtSetResult(true, old);
+        }
+        this.keys.push(key);
+        this.vals.push(val);
+        this.active.push(true);
+        this.liveCountVal = this.liveCountVal + 1;
+        return new RtSetResult(false, RtValues.nullOf());
+    }
+
+    fn get(key: RtGMapKey): RtOptValue {
+        let at = this.findActive(key);
+        if at < 0 {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        return new RtOptValue(true, this.vals[at]);
+    }
+
+    fn has(key: RtGMapKey): Bool {
+        return this.findActive(key) >= 0;
+    }
+
+    fn delete(key: RtGMapKey): RtOptValue {
+        let at = this.findActive(key);
+        if at < 0 {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        this.active[at] = false;
+        this.liveCountVal = this.liveCountVal - 1;
+        let old = this.vals[at];
+        this.vals[at] = RtValues.nullOf();
+        return new RtOptValue(true, old);
+    }
+
+    fn len(): Int {
+        return this.liveCountVal;
+    }
+
+    fn clear(): Array<RtValue> {
+        let out: Array<RtValue> = [];
+        let i = 0;
+        while i < this.keys.length() {
+            if this.active[i] {
+                this.active[i] = false;
+                out.push(this.vals[i]);
+                this.vals[i] = RtValues.nullOf();
+            }
+            i = i + 1;
+        }
+        this.liveCountVal = 0;
+        return out;
+    }
+
+    fn liveKeys(): Array<RtValue> {
+        let out: Array<RtValue> = [];
+        let i = 0;
+        while i < this.keys.length() {
+            if this.active[i] {
+                out.push(RtGMapKey.keyToValue(this.keys[i]));
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn liveVals(): Array<RtValue> {
+        let out: Array<RtValue> = [];
+        let i = 0;
+        while i < this.keys.length() {
+            if this.active[i] {
+                out.push(this.vals[i]);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn nextActiveFrom(pos: Int): Int {
+        let i = pos;
+        while i < this.keys.length() {
+            if this.active[i] {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn keyAt(idx: Int): RtOptValue {
+        if idx < 0 || idx >= this.keys.length() {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        if !this.active[idx] {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        return new RtOptValue(true, RtGMapKey.keyToValue(this.keys[idx]));
+    }
+
+    fn drain(): Array<RtValue> {
+        let out: Array<RtValue> = [];
+        let i = 0;
+        while i < this.keys.length() {
+            if this.active[i] {
+                out.push(this.vals[i]);
+            }
+            i = i + 1;
+        }
+        this.keys = [];
+        this.vals = [];
+        this.active = [];
+        this.liveCountVal = 0;
+        return out;
+    }
+
+    fn entryCount(): Int {
+        return this.keys.length();
+    }
+
+    fn entryAt(idx: Int): RtGMapEntryView {
+        return new RtGMapEntryView(this.active[idx], this.keys[idx], this.vals[idx]);
+    }
+
+    fn activeEntries(): RtGMapEntries {
+        let ks: Array<RtGMapKey> = [];
+        let vs: Array<RtValue> = [];
+        let i = 0;
+        while i < this.keys.length() {
+            if this.active[i] {
+                ks.push(this.keys[i]);
+                vs.push(this.vals[i]);
+            }
+            i = i + 1;
+        }
+        return new RtGMapEntries(true, ks, vs);
+    }
+}
+
+export class RtOptGMapState {
+    let ok: Bool;
+    let state: RtGMapState;
+
+    init(ok: Bool, state: RtGMapState) {
+        this.ok = ok;
+        this.state = state;
+    }
+}
+
+export class RtGenericMapTable {
+    let states: Array<RtGMapState>;
+    let present: Array<Bool>;
+    let freeList: Array<Int>;
+    let nextId: Int;
+
+    init() {
+        this.states = [];
+        this.present = [];
+        this.freeList = [];
+        this.nextId = 0;
+    }
+
+    fn alloc(): Int {
+        if this.freeList.length() > 0 {
+            let idx = rtPopInt(this.freeList);
+            this.states[idx] = new RtGMapState();
+            this.present[idx] = true;
+            return idx + 1;
+        }
+        let id = this.nextId;
+        this.nextId = this.nextId + 1;
+        this.states.push(new RtGMapState());
+        this.present.push(true);
+        return id + 1;
+    }
+
+    fn stateOf(id: Int): RtOptGMapState {
+        let idx = id - 1;
+        if idx < 0 || idx >= this.states.length() {
+            return new RtOptGMapState(false, new RtGMapState());
+        }
+        if !this.present[idx] {
+            return new RtOptGMapState(false, new RtGMapState());
+        }
+        return new RtOptGMapState(true, this.states[idx]);
+    }
+
+    fn remove(id: Int): RtOptGMapState {
+        let idx = id - 1;
+        if idx < 0 || idx >= this.states.length() {
+            return new RtOptGMapState(false, new RtGMapState());
+        }
+        if !this.present[idx] {
+            return new RtOptGMapState(false, new RtGMapState());
+        }
+        let st = this.states[idx];
+        this.present[idx] = false;
+        this.freeList.push(idx);
+        return new RtOptGMapState(true, st);
+    }
+
+    fn activeEntries(id: Int): RtGMapEntries {
+        let got = this.stateOf(id);
+        if !got.ok {
+            return new RtGMapEntries(false, [], []);
+        }
+        return got.state.activeEntries();
+    }
+}
+
+export class RtValueResult {
+    let ok: Bool;
+    let value: RtValue;
+    let errorMsg: String;
+
+    init(ok: Bool, value: RtValue, errorMsg: String) {
+        this.ok = ok;
+        this.value = value;
+        this.errorMsg = errorMsg;
+    }
+}
+
+export class RtGMapKeyResult {
+    let ok: Bool;
+    let key: RtGMapKey;
+    let errorMsg: String;
+
+    init(ok: Bool, key: RtGMapKey, errorMsg: String) {
+        this.ok = ok;
+        this.key = key;
+        this.errorMsg = errorMsg;
+    }
+}
+
+export class RtMsgResult {
+    let ok: Bool;
+    let errorMsg: String;
+
+    init(ok: Bool, errorMsg: String) {
+        this.ok = ok;
+        this.errorMsg = errorMsg;
+    }
+}
+
+export class RtJsonTextResult {
+    let ok: Bool;
+    let text: String;
+    let errorMsg: String;
+
+    init(ok: Bool, text: String, errorMsg: String) {
+        this.ok = ok;
+        this.text = text;
+        this.errorMsg = errorMsg;
+    }
+}
+
+export class RtTypedVal {
+    let tag: Int;
+    let bval: Bool;
+    let ival: Int;
+    let fbits: Int;
+    let bytes: Array<Int>;
+    let doc: JsonDoc;
+
+    init(tag: Int, bval: Bool, ival: Int, fbits: Int, bytes: Array<Int>, doc: JsonDoc) {
+        this.tag = tag;
+        this.bval = bval;
+        this.ival = ival;
+        this.fbits = fbits;
+        this.bytes = bytes;
+        this.doc = doc;
+    }
+
+    static fn nullVal(): RtTypedVal {
+        return new RtTypedVal(0, false, 0, 0, [], emptyTapeDoc());
+    }
+
+    static fn boolVal(b: Bool): RtTypedVal {
+        return new RtTypedVal(1, b, 0, 0, [], emptyTapeDoc());
+    }
+
+    static fn intVal(n: Int): RtTypedVal {
+        return new RtTypedVal(2, false, n, 0, [], emptyTapeDoc());
+    }
+
+    static fn floatVal(f: Float): RtTypedVal {
+        return new RtTypedVal(3, false, 0, f.toBits(), [], emptyTapeDoc());
+    }
+
+    static fn floatBitsVal(bits: Int): RtTypedVal {
+        return new RtTypedVal(3, false, 0, bits, [], emptyTapeDoc());
+    }
+
+    static fn strVal(bytes: Array<Int>): RtTypedVal {
+        return new RtTypedVal(4, false, 0, 0, rtCopyBytes(bytes), emptyTapeDoc());
+    }
+
+    static fn nestedVal(doc: JsonDoc): RtTypedVal {
+        return new RtTypedVal(5, false, 0, 0, [], doc);
+    }
+
+    static fn tagNameOf(tv: RtTypedVal): String {
+        if tv.tag == 0 {
+            return "Null";
+        }
+        if tv.tag == 1 {
+            return "Bool";
+        }
+        if tv.tag == 2 {
+            return "Int";
+        }
+        if tv.tag == 3 {
+            return "Float";
+        }
+        if tv.tag == 4 {
+            return "Str";
+        }
+        return "Nested";
+    }
+
+    static fn dumpTextOf(tv: RtTypedVal): String {
+        if tv.tag == 0 {
+            return "Null";
+        }
+        if tv.tag == 1 {
+            if tv.bval {
+                return "Bool(1)";
+            }
+            return "Bool(0)";
+        }
+        if tv.tag == 2 {
+            return "Int(" + tv.ival.toString() + ")";
+        }
+        if tv.tag == 3 {
+            return "Float(" + hexWord16(tv.fbits) + ")";
+        }
+        if tv.tag == 4 {
+            return "Str(" + hexBytesOf(tv.bytes) + ")";
+        }
+        return "Nested(" + dumpDocText(tv.doc) + ")";
+    }
+}
+
+export class RtTypedDesc {
+    let names: Array<Array<Int>>;
+    let kinds: Array<Int>;
+
+    init(names: Array<Array<Int>>, kinds: Array<Int>) {
+        this.names = names;
+        this.kinds = kinds;
+    }
+}
+
+export class RtTypedResult {
+    let ok: Bool;
+    let slots: Array<RtTypedVal>;
+    let error: JsonError;
+
+    init(ok: Bool, slots: Array<RtTypedVal>, error: JsonError) {
+        this.ok = ok;
+        this.slots = slots;
+        this.error = error;
+    }
+}
+
+fn rtParseI64Token(bytes: Array<Int>, start: Int, end: Int): RtOptInt {
+    let i = start;
+    let neg = false;
+    if i < end {
+        if bytes[i] == 45 {
+            neg = true;
+            i = i + 1;
+        }
+    }
+    if i >= end {
+        return new RtOptInt(false, 0);
+    }
+    let magHi = 0;
+    let magLo = 0;
+    while i < end {
+        let b = bytes[i];
+        if b < 48 || b > 57 {
+            return new RtOptInt(false, 0);
+        }
+        let d = b - 48;
+        let lo10 = magLo * 10 + d;
+        let carry = lo10 / 4294967296;
+        let newLo = lo10 - carry * 4294967296;
+        let newHi = magHi * 10 + carry;
+        if newHi > 4294967295 {
+            return new RtOptInt(false, 0);
+        }
+        magHi = newHi;
+        magLo = newLo;
+        i = i + 1;
+    }
+    if !neg {
+        if magHi > 2147483647 {
+            return new RtOptInt(false, 0);
+        }
+        return new RtOptInt(true, magHi * 4294967296 + magLo);
+    }
+    if magHi > 2147483648 {
+        return new RtOptInt(false, 0);
+    }
+    if magHi == 2147483648 {
+        if magLo != 0 {
+            return new RtOptInt(false, 0);
+        }
+        return new RtOptInt(true, rtMinInt());
+    }
+    let mag = magHi * 4294967296 + magLo;
+    return new RtOptInt(true, 0 - mag);
+}
+
+class RtTypedCursor {
+    let bytes: Array<Int>;
+    let pos: Int;
+    let failed: Bool;
+    let errMsg: String;
+    let errOffset: Int;
+
+    init(bytes: Array<Int>) {
+        this.bytes = bytes;
+        this.pos = 0;
+        this.failed = false;
+        this.errMsg = "";
+        this.errOffset = 0;
+    }
+
+    fn fail(msg: String): Void {
+        if !this.failed {
+            this.failed = true;
+            this.errMsg = msg;
+            this.errOffset = this.pos;
+        }
+    }
+
+    fn failAt(msg: String, offset: Int): Void {
+        if !this.failed {
+            this.failed = true;
+            this.errMsg = msg;
+            this.errOffset = offset;
+        }
+    }
+
+    fn skipWs(): Void {
+        while this.pos < this.bytes.length() {
+            let b = this.bytes[this.pos];
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                this.pos = this.pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(): Int {
+        this.skipWs();
+        if this.pos >= this.bytes.length() {
+            return -1;
+        }
+        return this.bytes[this.pos];
+    }
+
+    fn expectByte(b: Int, what: String): Bool {
+        this.skipWs();
+        if this.pos < this.bytes.length() {
+            if this.bytes[this.pos] == b {
+                this.pos = this.pos + 1;
+                return true;
+            }
+        }
+        this.fail(what);
+        return false;
+    }
+
+    fn hex4(): Int {
+        if this.pos + 4 > this.bytes.length() {
+            this.fail("bad unicode escape");
+            return 0;
+        }
+        let v = 0;
+        let i = 0;
+        while i < 4 {
+            let c = this.bytes[this.pos + i];
+            let d = 0;
+            if c >= 48 && c <= 57 {
+                d = c - 48;
+            } else if c >= 97 && c <= 102 {
+                d = c - 87;
+            } else if c >= 65 && c <= 70 {
+                d = c - 55;
+            } else {
+                this.fail("bad unicode escape");
+                return 0;
+            }
+            v = v * 16 + d;
+            i = i + 1;
+        }
+        this.pos = this.pos + 4;
+        return v;
+    }
+
+    fn appendRange(out: Array<Int>, loBound: Int, hiBound: Int): Void {
+        let i = loBound;
+        while i < hiBound {
+            out.push(this.bytes[i]);
+            i = i + 1;
+        }
+    }
+
+    fn rawString(): Array<Int> {
+        let out: Array<Int> = [];
+        if this.pos >= this.bytes.length() || this.bytes[this.pos] != 34 {
+            this.fail("expected string");
+            return out;
+        }
+        this.pos = this.pos + 1;
+        let run = this.pos;
+        while this.pos <= this.bytes.length() {
+            if this.pos >= this.bytes.length() {
+                this.fail("unterminated string");
+                return out;
+            }
+            let c = this.bytes[this.pos];
+            if c == 34 {
+                this.appendRange(out, run, this.pos);
+                this.pos = this.pos + 1;
+                return out;
+            }
+            if c == 92 {
+                this.appendRange(out, run, this.pos);
+                this.pos = this.pos + 1;
+                if this.pos >= this.bytes.length() {
+                    this.fail("unterminated string");
+                    return out;
+                }
+                let e = this.bytes[this.pos];
+                if e == 34 {
+                    out.push(34);
+                } else if e == 92 {
+                    out.push(92);
+                } else if e == 47 {
+                    out.push(47);
+                } else if e == 98 {
+                    out.push(8);
+                } else if e == 102 {
+                    out.push(12);
+                } else if e == 110 {
+                    out.push(10);
+                } else if e == 114 {
+                    out.push(13);
+                } else if e == 116 {
+                    out.push(9);
+                } else if e == 117 {
+                    this.pos = this.pos + 1;
+                    let cp = this.hex4();
+                    if this.failed {
+                        return out;
+                    }
+                    if cp >= 55296 && cp <= 56319 {
+                        let hasLow = false;
+                        if this.pos + 1 < this.bytes.length() {
+                            if this.bytes[this.pos] == 92 && this.bytes[this.pos + 1] == 117 {
+                                hasLow = true;
+                            }
+                        }
+                        if !hasLow {
+                            this.fail("bad unicode escape");
+                            return out;
+                        }
+                        this.pos = this.pos + 2;
+                        let lo = this.hex4();
+                        if this.failed {
+                            return out;
+                        }
+                        if lo >= 56320 && lo <= 57343 {
+                            cp = 65536 + ((cp - 55296) << 10) + (lo - 56320);
+                        } else {
+                            this.fail("bad unicode escape");
+                            return out;
+                        }
+                    } else if cp >= 56320 && cp <= 57343 {
+                        this.fail("bad unicode escape");
+                        return out;
+                    }
+                    let enc: Array<Int> = [];
+                    if !rtUtf8Encode(cp, enc) {
+                        this.fail("bad unicode escape");
+                        return out;
+                    }
+                    let k = 0;
+                    while k < enc.length() {
+                        out.push(enc[k]);
+                        k = k + 1;
+                    }
+                    run = this.pos;
+                    continue;
+                } else {
+                    this.fail("bad escape");
+                    return out;
+                }
+                this.pos = this.pos + 1;
+                run = this.pos;
+            } else {
+                if c < 32 {
+                    this.fail("unescaped control character");
+                    return out;
+                }
+                this.pos = this.pos + 1;
+            }
+        }
+        return out;
+    }
+
+    fn number(): RtTypedVal {
+        let start = this.pos;
+        let len = this.bytes.length();
+        let p = this.pos;
+        if p < len {
+            if this.bytes[p] == 45 {
+                p = p + 1;
+            }
+        }
+        let intStart = p;
+        if p < len && this.bytes[p] == 48 {
+            p = p + 1;
+        } else {
+            while p < len {
+                let b = this.bytes[p];
+                if b >= 48 && b <= 57 {
+                    p = p + 1;
+                } else {
+                    break;
+                }
+            }
+            if p == intStart {
+                this.failAt("invalid number", this.pos);
+                return RtTypedVal.nullVal();
+            }
+        }
+        let isFloat = false;
+        if p < len && this.bytes[p] == 46 {
+            isFloat = true;
+            p = p + 1;
+            let frac = p;
+            while p < len {
+                let b2 = this.bytes[p];
+                if b2 >= 48 && b2 <= 57 {
+                    p = p + 1;
+                } else {
+                    break;
+                }
+            }
+            if p == frac {
+                this.failAt("invalid number", this.pos);
+                return RtTypedVal.nullVal();
+            }
+        }
+        if p < len && (this.bytes[p] == 101 || this.bytes[p] == 69) {
+            isFloat = true;
+            p = p + 1;
+            if p < len && (this.bytes[p] == 43 || this.bytes[p] == 45) {
+                p = p + 1;
+            }
+            let expStart = p;
+            while p < len {
+                let b3 = this.bytes[p];
+                if b3 >= 48 && b3 <= 57 {
+                    p = p + 1;
+                } else {
+                    break;
+                }
+            }
+            if p == expStart {
+                this.failAt("invalid number", this.pos);
+                return RtTypedVal.nullVal();
+            }
+        }
+        this.pos = p;
+        if !isFloat {
+            let parsed = rtParseI64Token(this.bytes, start, p);
+            if parsed.ok {
+                return RtTypedVal.intVal(parsed.value);
+            }
+        }
+        let fb = parseDecimalFloatBits(this.bytes, start, p);
+        if fb.finite {
+            return RtTypedVal.floatBitsVal(fb.bits);
+        }
+        this.fail("invalid number");
+        return RtTypedVal.nullVal();
+    }
+
+    fn literal(): RtTypedVal {
+        let lits: Array<Array<Int>> = [];
+        lits.push(rtBytesOfText("true"));
+        lits.push(rtBytesOfText("false"));
+        lits.push(rtBytesOfText("null"));
+        let i = 0;
+        while i < 3 {
+            let lit = lits[i];
+            let matches = true;
+            if this.pos + lit.length() > this.bytes.length() {
+                matches = false;
+            } else {
+                let k = 0;
+                while k < lit.length() {
+                    if this.bytes[this.pos + k] != lit[k] {
+                        matches = false;
+                        break;
+                    }
+                    k = k + 1;
+                }
+            }
+            if matches {
+                this.pos = this.pos + lit.length();
+                if i == 0 {
+                    return RtTypedVal.boolVal(true);
+                }
+                if i == 1 {
+                    return RtTypedVal.boolVal(false);
+                }
+                return RtTypedVal.nullVal();
+            }
+            i = i + 1;
+        }
+        this.fail("invalid literal");
+        return RtTypedVal.nullVal();
+    }
+
+    fn containerEnd(start: Int): Int {
+        let open = this.bytes[start];
+        let close = 93;
+        if open == 123 {
+            close = 125;
+        }
+        let depth = 0;
+        let i = start;
+        let len = this.bytes.length();
+        let inStr = false;
+        let esc = false;
+        while i < len {
+            let c = this.bytes[i];
+            if inStr {
+                if esc {
+                    esc = false;
+                } else if c == 92 {
+                    esc = true;
+                } else if c == 34 {
+                    inStr = false;
+                }
+            } else if c == 34 {
+                inStr = true;
+            } else if c == 123 || c == 91 {
+                depth = depth + 1;
+            } else if c == 125 || c == 93 {
+                if depth == 0 {
+                    this.failAt("mismatched close", i);
+                    return -1;
+                }
+                depth = depth - 1;
+                if depth == 0 {
+                    if c != close {
+                        this.failAt("mismatched close", i);
+                        return -1;
+                    }
+                    return i + 1;
+                }
+            }
+            i = i + 1;
+        }
+        this.failAt("unterminated container", start);
+        return -1;
+    }
+
+    fn nested(): RtTypedVal {
+        let start = this.pos;
+        let end = this.containerEnd(start);
+        if this.failed {
+            return RtTypedVal.nullVal();
+        }
+        let slice: Array<Int> = [];
+        let i = start;
+        while i < end {
+            slice.push(this.bytes[i]);
+            i = i + 1;
+        }
+        let res = JsonTape.parseTape(ByteBuffer.fromArray(slice));
+        if !res.ok {
+            this.failAt(res.error.msg, start + res.error.offset);
+            return RtTypedVal.nullVal();
+        }
+        this.pos = end;
+        return RtTypedVal.nestedVal(res.doc);
+    }
+
+    fn anyValue(): RtTypedVal {
+        this.skipWs();
+        if this.pos >= this.bytes.length() {
+            this.fail("unexpected end");
+            return RtTypedVal.nullVal();
+        }
+        let c = this.bytes[this.pos];
+        if c == 34 {
+            let s = this.rawString();
+            if this.failed {
+                return RtTypedVal.nullVal();
+            }
+            return RtTypedVal.strVal(s);
+        }
+        if c == 123 || c == 91 {
+            return this.nested();
+        }
+        if c == 116 || c == 102 || c == 110 {
+            return this.literal();
+        }
+        if c == 45 || (c >= 48 && c <= 57) {
+            return this.number();
+        }
+        this.fail("unexpected character");
+        return RtTypedVal.nullVal();
+    }
+}
+
+fn rtBytesEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+export class RtJsonContext {
+    let arena: RtArena;
+    let arrays: RtArrayTable;
+    let gmaps: RtGenericMapTable;
+    let jsonMapHandles: Array<Int>;
+    let jsonRefHandles: Array<Int>;
+    let jsonRefCounts: Array<Int>;
+    let dropped: Array<RtValue>;
+    let writeError: String;
+
+    init(arena: RtArena, arrays: RtArrayTable, gmaps: RtGenericMapTable) {
+        this.arena = arena;
+        this.arrays = arrays;
+        this.gmaps = gmaps;
+        this.jsonMapHandles = [];
+        this.jsonRefHandles = [];
+        this.jsonRefCounts = [];
+        this.dropped = [];
+        this.writeError = "";
+    }
+
+    fn sharedValue(v: RtValue): RtValue {
+        if v.tag == RT_TAG_OBJ {
+            this.arena.retain(v.a);
+            return v;
+        }
+        if v.tag == RT_TAG_ARRAY {
+            this.arrays.retain(v.a);
+            return v;
+        }
+        if v.tag == RT_TAG_ENUM {
+            let i = 0;
+            while i < v.items.length() {
+                this.sharedValue(v.items[i]);
+                i = i + 1;
+            }
+            return v;
+        }
+        if v.tag == RT_TAG_STRUCT {
+            return v;
+        }
+        if v.tag == RT_TAG_CLOSURE {
+            let heap = false;
+            let i = 0;
+            while i < v.items.length() {
+                let ct = v.items[i].tag;
+                if ct == RT_TAG_OBJ || ct == RT_TAG_ARRAY || ct == RT_TAG_ENUM || ct == RT_TAG_STRUCT || ct == RT_TAG_CLOSURE {
+                    heap = true;
+                }
+                i = i + 1;
+            }
+            if !heap {
+                return v;
+            }
+            let caps: Array<RtValue> = [];
+            let j = 0;
+            while j < v.items.length() {
+                caps.push(this.sharedValue(v.items[j]));
+                j = j + 1;
+            }
+            return RtValues.closureOf(v.a, caps, v.b != 0, v.c != 0);
+        }
+        return v;
+    }
+
+    fn newArray(elems: Array<RtValue>): RtValue {
+        let mapped: Array<RtValue> = [];
+        let i = 0;
+        while i < elems.length() {
+            mapped.push(this.sharedValue(elems[i]));
+            i = i + 1;
+        }
+        let id = this.arrays.allocWith(mapped);
+        return RtValues.arrayOf(id);
+    }
+
+    fn gmapKeyOf(v: RtValue): RtGMapKeyResult {
+        if v.tag == RT_TAG_INT {
+            return new RtGMapKeyResult(true, RtGMapKey.keyInt(v.a), "");
+        }
+        if v.tag == RT_TAG_FLOAT {
+            let bits = v.a;
+            let expBits = (bits >> 52) & 2047;
+            let fracBits = bits & 4503599627370495;
+            if expBits == 2047 && fracBits != 0 {
+                bits = 9221120237041090560;
+            }
+            return new RtGMapKeyResult(true, RtGMapKey.keyFloatBits(bits), "");
+        }
+        if v.tag == RT_TAG_BOOL {
+            return new RtGMapKeyResult(true, RtGMapKey.keyBool(v.a != 0), "");
+        }
+        if v.tag == RT_TAG_STR {
+            return new RtGMapKeyResult(true, RtGMapKey.keyStrBytes(v.bytes), "");
+        }
+        if v.tag == RT_TAG_OBJ {
+            return new RtGMapKeyResult(true, RtGMapKey.keyObj(v.a, v.b), "");
+        }
+        return new RtGMapKeyResult(false, RtGMapKey.keyInt(0), "unhashable key type `" + RtValues.display(v) + "`");
+    }
+
+    fn jsonMapsHas(h: Int): Bool {
+        let i = 0;
+        while i < this.jsonMapHandles.length() {
+            if this.jsonMapHandles[i] == h {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn jsonRefsAt(h: Int): Int {
+        let i = 0;
+        while i < this.jsonRefHandles.length() {
+            if this.jsonRefHandles[i] == h {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn retainRef(h: Int): Void {
+        let at = this.jsonRefsAt(h);
+        if at >= 0 {
+            this.jsonRefCounts[at] = this.jsonRefCounts[at] + 1;
+        }
+    }
+
+    fn releaseRef(h: Int): RtMsgResult {
+        if !this.jsonMapsHas(h) {
+            return new RtMsgResult(true, "");
+        }
+        let at = this.jsonRefsAt(h);
+        if at >= 0 {
+            if this.jsonRefCounts[at] > 1 {
+                this.jsonRefCounts[at] = this.jsonRefCounts[at] - 1;
+                return new RtMsgResult(true, "");
+            }
+            this.jsonRefCounts[at] = 0;
+        }
+        let m = 0;
+        while m < this.jsonMapHandles.length() {
+            if this.jsonMapHandles[m] == h {
+                let last = this.jsonMapHandles.length() - 1;
+                this.jsonMapHandles[m] = this.jsonMapHandles[last];
+                let target = this.jsonMapHandles.length() - 1;
+                while this.jsonMapHandles.length() > target {
+                    this.jsonMapHandles.pop();
+                }
+                break;
+            }
+            m = m + 1;
+        }
+        let r = 0;
+        while r < this.jsonRefHandles.length() {
+            if this.jsonRefHandles[r] == h {
+                let lastR = this.jsonRefHandles.length() - 1;
+                this.jsonRefHandles[r] = this.jsonRefHandles[lastR];
+                this.jsonRefCounts[r] = this.jsonRefCounts[lastR];
+                let targetR = this.jsonRefHandles.length() - 1;
+                while this.jsonRefHandles.length() > targetR {
+                    this.jsonRefHandles.pop();
+                }
+                while this.jsonRefCounts.length() > targetR {
+                    this.jsonRefCounts.pop();
+                }
+                break;
+            }
+            r = r + 1;
+        }
+        let removed = this.gmaps.remove(h);
+        if removed.ok {
+            let drained = removed.state.drain();
+            let i = 0;
+            while i < drained.length() {
+                let dv = drained[i];
+                if dv.tag == RT_TAG_POINTER && this.jsonMapsHas(dv.a) {
+                    this.releaseRef(dv.a);
+                } else {
+                    this.dropped.push(dv);
+                }
+                i = i + 1;
+            }
+        }
+        return new RtMsgResult(true, "");
+    }
+
+    fn jsonFromTape(doc: JsonDoc, idx: Int): RtValueResult {
+        let tag = JsonTape.tagAt(doc, idx);
+        if tag == TAPE_NULL {
+            return new RtValueResult(true, RtValues.nullOf(), "");
+        }
+        if tag == TAPE_BOOL {
+            return new RtValueResult(true, RtValues.boolOf(JsonTape.boolAt(doc, idx)), "");
+        }
+        if tag == TAPE_INT {
+            return new RtValueResult(true, RtValues.intOf(JsonTape.intAt(doc, idx)), "");
+        }
+        if tag == TAPE_FLOAT {
+            return new RtValueResult(true, RtValues.floatStrictOf(JsonTape.floatAt(doc, idx)), "");
+        }
+        if tag == TAPE_STR {
+            let bytes = JsonTape.strBytesAt(doc, idx);
+            if validUtf8Bytes(bytes, 0, bytes.length()) {
+                return new RtValueResult(true, RtValues.strBytesOf(bytes), "");
+            }
+            return new RtValueResult(true, RtValues.strBytesOf(rtLossyUtf8(bytes)), "");
+        }
+        if tag == TAPE_ARRAY {
+            let elems: Array<RtValue> = [];
+            let count = JsonTape.arrayCount(doc, idx);
+            let i = 0;
+            while i < count {
+                let child = this.jsonFromTape(doc, JsonTape.arrayElemAt(doc, idx, i));
+                if !child.ok {
+                    return child;
+                }
+                elems.push(child.value);
+                i = i + 1;
+            }
+            return new RtValueResult(true, this.newArray(elems), "");
+        }
+        let h = this.gmaps.alloc();
+        this.jsonMapHandles.push(h);
+        this.jsonRefHandles.push(h);
+        this.jsonRefCounts.push(1);
+        let pairs = JsonTape.objectCount(doc, idx);
+        let p = 0;
+        while p < pairs {
+            let k = JsonTape.objectKeyAt(doc, idx, p);
+            let vn = JsonTape.objectValAt(doc, idx, p);
+            let keyBytes = JsonTape.keyBytesAt(doc, k);
+            let keyText = "";
+            if validUtf8Bytes(keyBytes, 0, keyBytes.length()) {
+                keyText = rtTextOfBytes(keyBytes);
+            } else {
+                keyText = rtTextOfBytes(rtLossyUtf8(keyBytes));
+            }
+            let child2 = this.jsonFromTape(doc, vn);
+            if !child2.ok {
+                return child2;
+            }
+            let kept = this.sharedValue(child2.value);
+            let got = this.gmaps.stateOf(h);
+            if got.ok {
+                got.state.set(RtGMapKey.keyStr(keyText), kept);
+            }
+            p = p + 1;
+        }
+        return new RtValueResult(true, RtValues.pointerOf(h), "");
+    }
+
+    fn typedToValue(tv: RtTypedVal): RtValueResult {
+        if tv.tag == 0 {
+            return new RtValueResult(true, RtValues.nullOf(), "");
+        }
+        if tv.tag == 1 {
+            return new RtValueResult(true, RtValues.boolOf(tv.bval), "");
+        }
+        if tv.tag == 2 {
+            return new RtValueResult(true, RtValues.intOf(tv.ival), "");
+        }
+        if tv.tag == 3 {
+            return new RtValueResult(true, RtValues.floatBitsOf(tv.fbits, RT_FLOAT_STRICT), "");
+        }
+        if tv.tag == 4 {
+            if validUtf8Bytes(tv.bytes, 0, tv.bytes.length()) {
+                return new RtValueResult(true, RtValues.strBytesOf(tv.bytes), "");
+            }
+            return new RtValueResult(true, RtValues.strBytesOf(rtLossyUtf8(tv.bytes)), "");
+        }
+        return this.jsonFromTape(tv.doc, 0);
+    }
+
+    fn escapeInto(acc: Array<Int>, bytes: Array<Int>): Void {
+        let hex = "0123456789abcdef";
+        let i = 0;
+        while i < bytes.length() {
+            let b = bytes[i];
+            if b == 34 {
+                acc.push(92);
+                acc.push(34);
+            } else if b == 92 {
+                acc.push(92);
+                acc.push(92);
+            } else if b == 10 {
+                acc.push(92);
+                acc.push(110);
+            } else if b == 13 {
+                acc.push(92);
+                acc.push(114);
+            } else if b == 9 {
+                acc.push(92);
+                acc.push(116);
+            } else if b == 8 {
+                acc.push(92);
+                acc.push(98);
+            } else if b == 12 {
+                acc.push(92);
+                acc.push(102);
+            } else if b <= 31 {
+                acc.push(92);
+                acc.push(117);
+                acc.push(48);
+                acc.push(48);
+                acc.push(hex.charCodeAt((b >> 4) & 15));
+                acc.push(hex.charCodeAt(b & 15));
+            } else {
+                acc.push(b);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn pushTextBytes(acc: Array<Int>, text: String): Void {
+        let b = rtBytesOfText(text);
+        let i = 0;
+        while i < b.length() {
+            acc.push(b[i]);
+            i = i + 1;
+        }
+    }
+
+    fn writeRec(v: RtValue, depth: Int, acc: Array<Int>): Bool {
+        if depth > 64 {
+            this.writeError = "json max depth exceeded";
+            return false;
+        }
+        if v.tag == RT_TAG_NULL {
+            this.pushTextBytes(acc, "null");
+            return true;
+        }
+        if v.tag == RT_TAG_BOOL {
+            if v.a != 0 {
+                this.pushTextBytes(acc, "true");
+            } else {
+                this.pushTextBytes(acc, "false");
+            }
+            return true;
+        }
+        if v.tag == RT_TAG_INT {
+            this.pushTextBytes(acc, v.a.toString());
+            return true;
+        }
+        if v.tag == RT_TAG_POINTER && this.jsonMapsHas(v.a) {
+            acc.push(123);
+            let got = this.gmaps.stateOf(v.a);
+            let count = 0;
+            if got.ok {
+                count = got.state.entryCount();
+            }
+            let first = true;
+            let idx = 0;
+            while idx < count {
+                let entry = got.state.entryAt(idx);
+                if entry.active && entry.key.tag == 3 {
+                    if !first {
+                        acc.push(44);
+                    }
+                    first = false;
+                    acc.push(34);
+                    this.escapeInto(acc, entry.key.bytes);
+                    acc.push(34);
+                    acc.push(58);
+                    if !this.writeRec(entry.val, depth + 1, acc) {
+                        return false;
+                    }
+                }
+                idx = idx + 1;
+            }
+            acc.push(125);
+            return true;
+        }
+        if v.tag == RT_TAG_FLOAT {
+            this.pushTextBytes(acc, rtJsonFloatText(Float.fromBits(v.a)));
+            return true;
+        }
+        if v.tag == RT_TAG_STR {
+            acc.push(34);
+            this.escapeInto(acc, v.bytes);
+            acc.push(34);
+            return true;
+        }
+        if v.tag == RT_TAG_ARRAY {
+            acc.push(91);
+            let gotLen = this.arrays.len(v.a);
+            let count2 = 0;
+            if gotLen.ok {
+                count2 = gotLen.value;
+            }
+            let first2 = true;
+            let i = 0;
+            while i < count2 {
+                let gotElems = this.arrays.elemsOf(v.a);
+                if !gotElems.ok {
+                    break;
+                }
+                if i >= gotElems.elems.length() {
+                    break;
+                }
+                if !first2 {
+                    acc.push(44);
+                }
+                first2 = false;
+                if !this.writeRec(gotElems.elems[i], depth + 1, acc) {
+                    return false;
+                }
+                i = i + 1;
+            }
+            acc.push(93);
+            return true;
+        }
+        this.pushTextBytes(acc, "null");
+        return true;
+    }
+
+    fn jsonWrite(v: RtValue): RtJsonTextResult {
+        this.writeError = "";
+        let acc: Array<Int> = [];
+        if !this.writeRec(v, 0, acc) {
+            return new RtJsonTextResult(false, "", this.writeError);
+        }
+        return new RtJsonTextResult(true, rtTextOfBytes(acc), "");
+    }
+
+    fn dumpTables(): String {
+        let parts: Array<String> = [];
+        parts.push("ARRAYS\n");
+        let i = 0;
+        while i < this.arrays.counts.length() {
+            if this.arrays.live[i] {
+                parts.push("A" + i.toString() + " count=" + this.arrays.counts[i].toString() + " elems=");
+                let j = 0;
+                while j < this.arrays.elemsArr[i].length() {
+                    if j > 0 {
+                        parts.push(",");
+                    }
+                    parts.push(RtValues.encodeHex(this.arrays.elemsArr[i][j]));
+                    j = j + 1;
+                }
+                parts.push("\n");
+            }
+            i = i + 1;
+        }
+        parts.push("MAPS\n");
+        let h = 0;
+        while h < this.jsonMapHandles.length() {
+            let handle = this.jsonMapHandles[h];
+            let at = this.jsonRefsAt(handle);
+            let refs = 0;
+            if at >= 0 {
+                refs = this.jsonRefCounts[at];
+            }
+            parts.push("M" + handle.toString() + " refs=" + refs.toString() + "\n");
+            let got = this.gmaps.stateOf(handle);
+            if got.ok {
+                let e = 0;
+                while e < got.state.entryCount() {
+                    let entry = got.state.entryAt(e);
+                    if entry.active {
+                        parts.push("E " + RtGMapKey.keyDump(entry.key) + " = " + RtValues.encodeHex(entry.val) + "\n");
+                    }
+                    e = e + 1;
+                }
+            }
+            h = h + 1;
+        }
+        parts.push("DROPPED " + this.dropped.length().toString() + "\n");
+        let d = 0;
+        while d < this.dropped.length() {
+            parts.push("D " + RtValues.encodeHex(this.dropped[d]) + "\n");
+            d = d + 1;
+        }
+        return parts.join("");
+    }
+}
+
+export class RtJson {
+    static fn splitTypedDesc(desc: String): RtTypedDesc {
+        let bytes = rtBytesOfText(desc);
+        let names: Array<Array<Int>> = [];
+        let kinds: Array<Int> = [];
+        let i = 0;
+        let n = bytes.length();
+        while i < n {
+            let name: Array<Int> = [];
+            let doneName = false;
+            while !doneName && i < n {
+                let b = bytes[i];
+                if b == 92 && i + 1 < n {
+                    name.push(bytes[i + 1]);
+                    i = i + 2;
+                    continue;
+                }
+                if b == 58 {
+                    i = i + 1;
+                    doneName = true;
+                    break;
+                }
+                name.push(b);
+                i = i + 1;
+            }
+            let kind = 118;
+            if i < n {
+                kind = bytes[i];
+                i = i + 1;
+            }
+            if i < n && bytes[i] == 59 {
+                i = i + 1;
+            }
+            names.push(name);
+            kinds.push(kind);
+        }
+        return new RtTypedDesc(names, kinds);
+    }
+
+    static fn parseTyped(input: ByteBuffer, desc: RtTypedDesc): RtTypedResult {
+        let cur = new RtTypedCursor(input.toArray());
+        if !cur.expectByte(123, "typed decode needs a JSON object") {
+            return new RtTypedResult(false, [], new JsonError(cur.errMsg, cur.errOffset, false));
+        }
+        let slots: Array<RtTypedVal> = [];
+        let s = 0;
+        while s < desc.names.length() {
+            slots.push(RtTypedVal.nullVal());
+            s = s + 1;
+        }
+        if cur.peek() == 125 {
+            cur.pos = cur.pos + 1;
+        } else {
+            let more = true;
+            while more {
+                cur.skipWs();
+                if cur.pos >= cur.bytes.length() || cur.bytes[cur.pos] != 34 {
+                    cur.fail("expected object key");
+                    return new RtTypedResult(false, [], new JsonError(cur.errMsg, cur.errOffset, false));
+                }
+                let key = cur.rawString();
+                if cur.failed {
+                    return new RtTypedResult(false, [], new JsonError(cur.errMsg, cur.errOffset, false));
+                }
+                if !cur.expectByte(58, "expected :") {
+                    return new RtTypedResult(false, [], new JsonError(cur.errMsg, cur.errOffset, false));
+                }
+                let slot = -1;
+                let f = 0;
+                while f < desc.names.length() {
+                    if rtBytesEq(desc.names[f], key) {
+                        slot = f;
+                        break;
+                    }
+                    f = f + 1;
+                }
+                let val = cur.anyValue();
+                if cur.failed {
+                    return new RtTypedResult(false, [], new JsonError(cur.errMsg, cur.errOffset, false));
+                }
+                if slot >= 0 {
+                    slots[slot] = val;
+                }
+                cur.skipWs();
+                if cur.pos < cur.bytes.length() && cur.bytes[cur.pos] == 44 {
+                    cur.pos = cur.pos + 1;
+                } else if cur.pos < cur.bytes.length() && cur.bytes[cur.pos] == 125 {
+                    cur.pos = cur.pos + 1;
+                    more = false;
+                } else {
+                    cur.fail("expected , or }");
+                    return new RtTypedResult(false, [], new JsonError(cur.errMsg, cur.errOffset, false));
+                }
+            }
+        }
+        cur.skipWs();
+        if cur.pos != cur.bytes.length() {
+            return new RtTypedResult(false, [], new JsonError("trailing characters", cur.pos, false));
+        }
+        return new RtTypedResult(true, slots, dummyTapeError());
+    }
+}

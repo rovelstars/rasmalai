@@ -1,0 +1,5 @@
+WORDS 0000000000000004,0000000000000018,62bdbfefbdbfef61,efbdbfef28bdbfef,bdbfefbdbfefbdbf
+WRITE:"a��b�(����"
+ARRAYS
+MAPS
+DROPPED 0

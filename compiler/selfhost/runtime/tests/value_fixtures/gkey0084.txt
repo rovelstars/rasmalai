@@ -1,0 +1,1 @@
+ERR unhashable key type `Vec4f(inf, -inf, NaN, 0.000000000000000000000000000000000000000000001)`
