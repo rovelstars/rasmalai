@@ -247,41 +247,12 @@ fn locate_host_entry() -> Option<std::path::PathBuf> {
             return Some(path);
         }
     }
-    let mut anchors: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        anchors.push(dir.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        anchors.push(cwd);
-    }
-    for anchor in anchors {
-        let mut dir = Some(anchor.as_path());
-        while let Some(current) = dir {
-            for rel in [
-                "compiler/selfhost/cli/tools/hostentry.rnx",
-                "selfhost/cli/tools/hostentry.rnx",
-            ] {
-                let candidate = current.join(rel);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-            dir = current.parent();
-        }
-    }
     None
 }
 
 fn run_via_selfhost_driver(raw: Vec<String>) {
     use std::io::Write;
-    let Some(entry) = locate_host_entry() else {
-        eprintln!(
-            "error[E108]: selfhost driver entry `tools/hostentry.rnx` not found; set RNX_SELFHOST_ENTRY or run from a source checkout"
-        );
-        std::process::exit(1);
-    };
+    let entry = locate_host_entry();
     let binary_path = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| raw.first().cloned().unwrap_or_else(|| "rnx".to_string()));
@@ -300,9 +271,11 @@ fn run_via_selfhost_driver(raw: Vec<String>) {
         host_sysroot: sysroot::Sysroot::discover(None).display_root(),
         stdin_tty: std::io::IsTerminal::is_terminal(&std::io::stdin()),
     };
-    match cli::host_exec::run_embedded_driver(&entry, &raw, &facts) {
+    match cli::host_exec::run_embedded_driver(entry.as_deref(), &raw, &facts) {
         Ok(outcome) => {
             if outcome.request.is_some() {
+                cli::host_exec::ensure_vendor_pinned(&facts);
+                frontend::fetch::suppress_local_override_warnings(true);
                 run_stock_main(raw);
                 return;
             }

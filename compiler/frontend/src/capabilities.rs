@@ -9,8 +9,11 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 // Large standard-library modules (the UI core is over a mebibyte) need more
-// than the original 500k. The cap is a safety net, not a size limit.
-pub const DEFAULT_FUEL: u64 = 8_000_000;
+// than the original 500k. The cap is a safety net, not a size limit. The
+// selfhosted cli driver graph (87 files, thousands of exported roots) needs
+// billions of aggregate burns even with memo replay charged at replay cost;
+// 128M per file is the measured headroom for that graph.
+pub const DEFAULT_FUEL: u64 = 128_000_000;
 const SNIPPET_MAX: usize = 80;
 const SIG_MAX: usize = 96;
 
@@ -1217,7 +1220,6 @@ struct MemoSummary {
     findings: Vec<MemoFinding>,
     attempted: BTreeSet<(usize, String)>,
     above: BTreeSet<(usize, String)>,
-    burns: u64,
 }
 
 struct CaptureFrame {
@@ -2366,13 +2368,19 @@ fn enter_fn_memoized(
                 summary.attempted.contains(item) == stack[..above_len].contains(item)
             });
         if valid {
-            if summary.burns > an.fuel {
+            // Fuel bounds work performed. A replay re-records the captured
+            // findings only, so charge per finding replayed, not the cost of
+            // the original walk. Charging the walk cost made aggregate burns
+            // scale with roots times subtree size and exhausted S501 on the
+            // selfhosted driver graph despite working memoization.
+            let replay_cost = 8 + summary.findings.len() as u64 * 8;
+            if replay_cost > an.fuel {
                 an.fuel = 0;
                 return Err(SecurityDiagnostic::S501 {
                     fuel_limit: an.fuel_limit,
                 });
             }
-            an.fuel -= summary.burns;
+            an.fuel -= replay_cost;
             if !an.captures.is_empty() {
                 let attempted = summary.attempted.clone();
                 an.merge_attempted(&attempted);
@@ -2385,7 +2393,6 @@ fn enter_fn_memoized(
         return enter_fn(an, target_file, name, arg_taints, nodes, stack);
     }
     let above: BTreeSet<(usize, String)> = stack[..above_len].iter().cloned().collect();
-    let fuel_before = an.fuel;
     an.captures.push(CaptureFrame {
         nodes_len: nodes.len(),
         trace_len: an.trace.len(),
@@ -2396,12 +2403,10 @@ fn enter_fn_memoized(
     let result = enter_fn(an, target_file, name, arg_taints, nodes, stack);
     let frame = an.captures.pop().expect("capture frame present");
     if result.is_ok() && frame.valid {
-        let burns = fuel_before.saturating_sub(an.fuel);
         let summary = Arc::new(MemoSummary {
             findings: frame.findings,
             attempted: frame.attempted.clone(),
             above,
-            burns,
         });
         let mut memo = an
             .memo
@@ -3925,6 +3930,25 @@ mod tests {
         let got = traces(unsafe_src);
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].nodes.last().map(|n| n.symbol.as_str()), Some("unsafe"));
+    }
+
+    #[test]
+    fn memo_replay_is_charged_by_findings_not_walk_cost() {
+        let mut src = String::from("fn sinkH(p: String): Int {\n    File.readText(p);\n");
+        for i in 0..300 {
+            src.push_str(&format!("    let pad{i} = {i};\n"));
+        }
+        src.push_str("    return 0;\n}\n");
+        for i in 0..200 {
+            src.push_str(&format!(
+                "fn caller{i}(p: String): Int {{\n    return sinkH(p) + sinkH(p);\n}}\n"
+            ));
+        }
+        let module =
+            crate::parser::Parser::parse_module(&src).unwrap_or_else(|e| panic!("parse: {e}"));
+        let report = analyze_with_fuel(&module, &src, "pkg.rnx", 100_000)
+            .unwrap_or_else(|e| panic!("analysis failed: {e}"));
+        assert_eq!(report.capabilities, vec![Capability::FsDelegated]);
     }
 
     #[test]

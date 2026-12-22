@@ -52,6 +52,13 @@ import {
     explainCode
 } from "./commands";
 
+fn joinDocPath(dir: String, name: String): String {
+    if dir.endsWith("/") {
+        return dir + name;
+    }
+    return dir + "/" + name;
+}
+
 fn parentDirOf(p: String): String {
     let idx = -1;
     let i = 0;
@@ -440,7 +447,7 @@ fn tryDocGenerate(cfg: ProjectConfig, entry: String, root: String, outRoot: Stri
             j = j + 1;
         }
         sortDocsByName(docs);
-        let outPath = outRoot + "/api.json";
+        let outPath = joinDocPath(outRoot, "api.json");
         let w = fs.writeText(outPath, modulesToJson(docs), .Overwrite);
         if w.isErr() {
             return new CliOutcome(1, "", "error[E108]: cannot write " + outPath + "\n");

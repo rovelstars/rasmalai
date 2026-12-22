@@ -1,5 +1,45 @@
 use crate::{CompileConfig, RunOutcome, TestBackend, Value, run_files_cfg};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+mod embedded_sources {
+    include!(concat!(env!("OUT_DIR"), "/selfhost_sources.rs"));
+}
+
+pub fn embedded_source_count() -> usize {
+    embedded_sources::SELFHOST_SOURCES.len()
+}
+
+pub fn ensure_vendor_pinned(facts: &DriverFacts) {
+    let existing = std::env::var(frontend::fetch::LOCAL_VENDOR_ENV).ok();
+    let facts_path = Path::new(&facts.stdlib_path);
+    let is_stdlib = facts_path.join("app").join("Project.config").is_file();
+    if let Some(pin) = vendor_dir_to_pin(existing.as_deref(), &facts.stdlib_path, is_stdlib) {
+        set_env(frontend::fetch::LOCAL_VENDOR_ENV, &pin);
+    }
+}
+
+fn vendor_dir_to_pin(existing: Option<&str>, facts_stdlib_path: &str, is_stdlib_dir: bool) -> Option<String> {
+    if existing.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    if facts_stdlib_path.trim().is_empty() || !is_stdlib_dir {
+        return None;
+    }
+    Some(facts_stdlib_path.to_string())
+}
+
+fn materialize_embedded_driver(root: &Path) -> Result<PathBuf, String> {
+    for (rel, contents) in embedded_sources::SELFHOST_SOURCES {
+        let target = root.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&target, contents)
+            .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+    }
+    Ok(root.join("cli").join("tools").join("hostentry.rnx"))
+}
 
 pub const SELECT_ENV: &str = "RNX_SELFHOST_DRIVER";
 pub const REQUEST_ENV: &str = "RNX_SEAM_REQUEST_OUT";
@@ -77,19 +117,35 @@ fn restore_env(key: &str, previous: Option<String>) {
 }
 
 pub fn run_embedded_driver(
-    entry: &Path,
+    entry_override: Option<&Path>,
     argv: &[String],
     facts: &DriverFacts,
 ) -> Result<EmbeddedOutcome, String> {
     let dir = std::env::temp_dir().join(format!("rnx-selfhost-{}", std::process::id()));
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let entry_owned;
+    let entry: &Path = match entry_override {
+        Some(path) => path,
+        None => {
+            entry_owned = materialize_embedded_driver(&dir.join("selfhost"))?;
+            &entry_owned
+        }
+    };
     let stdout_path = dir.join("stdout.txt");
     let stderr_path = dir.join("stderr.txt");
     let request_path = dir.join("request.txt");
     let _ = std::fs::remove_file(&request_path);
     let previous_select = std::env::var(SELECT_ENV).ok();
     let previous_request = std::env::var(REQUEST_ENV).ok();
+    let previous_vendor = std::env::var(frontend::fetch::LOCAL_VENDOR_ENV).ok();
+    let facts_path = Path::new(&facts.stdlib_path);
+    let is_stdlib = facts_path.join("app").join("Project.config").is_file();
+    let pin_vendor =
+        vendor_dir_to_pin(previous_vendor.as_deref(), &facts.stdlib_path, is_stdlib);
+    if let Some(pin) = &pin_vendor {
+        set_env(frontend::fetch::LOCAL_VENDOR_ENV, pin);
+    }
     set_env(SELECT_ENV, "1");
     set_env(REQUEST_ENV, &request_path.to_string_lossy());
     let mut raw_args: Vec<String> = vec![
@@ -126,6 +182,9 @@ pub fn run_embedded_driver(
     frontend::fetch::suppress_local_override_warnings(false);
     restore_env(SELECT_ENV, previous_select);
     restore_env(REQUEST_ENV, previous_request);
+    if pin_vendor.is_some() {
+        restore_env(frontend::fetch::LOCAL_VENDOR_ENV, previous_vendor);
+    }
     let request = std::fs::read_to_string(&request_path)
         .ok()
         .and_then(|text| parse_seam_request(&text));
@@ -190,6 +249,28 @@ mod tests {
                 ("entry".to_string(), "Main".to_string()),
                 ("--entry".to_string(), "<x>".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn vendor_pin_uses_facts_path_only_when_unset() {
+        assert_eq!(
+            vendor_dir_to_pin(None, "/repo/compiler/stdlib/src", true).as_deref(),
+            Some("/repo/compiler/stdlib/src")
+        );
+        assert_eq!(vendor_dir_to_pin(Some("/elsewhere"), "/repo/src", true), None);
+        assert_eq!(vendor_dir_to_pin(Some("  "), "/repo/src", true).as_deref(), Some("/repo/src"));
+        assert_eq!(vendor_dir_to_pin(None, "", true), None);
+        assert_eq!(vendor_dir_to_pin(None, "/not/stdlib", false), None);
+    }
+
+    #[test]
+    fn embedded_sources_include_driver_entry() {
+        assert!(embedded_source_count() > 100);
+        assert!(
+            embedded_sources::SELFHOST_SOURCES
+                .iter()
+                .any(|(rel, _)| *rel == "cli/tools/hostentry.rnx")
         );
     }
 

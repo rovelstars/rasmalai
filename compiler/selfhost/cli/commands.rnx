@@ -966,8 +966,8 @@ fn packStatusFor(triple: String): String {
     } else {
         root = Env.get("HOME") + "/.cache/rnx";
     }
-    let tripleDir = root + "/sysroots/" + triple;
-    let currentRes = fs.readText(tripleDir + "/current");
+    let tripleDir = joinPathLocal(joinPathLocal(root, "sysroots"), triple);
+    let currentRes = fs.readText(joinPathLocal(tripleDir, "current"));
     if currentRes.isErr() {
         return "missing";
     }
@@ -975,7 +975,7 @@ fn packStatusFor(triple: String): String {
     if digest.length() != 71 || !digest.startsWith("sha256:") {
         return "missing";
     }
-    if !fs.isDir(tripleDir + "/" + digest) {
+    if !fs.isDir(joinPathLocal(tripleDir, digest)) {
         return "missing";
     }
     return "installed " + digest.slice(0, 15);

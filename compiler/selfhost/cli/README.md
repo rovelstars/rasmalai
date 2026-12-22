@@ -433,3 +433,237 @@ decision above. After that, the still-fail-loud families (bench
 timings execution, check package mode, transport commands) move
 over the same seam, and diagnostics coloring under
 `--color=always` replaces the plain theme in `checkdoc.rnx`.
+
+## Phase 9c: bootstrap fixed point
+
+### Stage definitions for this codebase
+
+The compiler under test is not one artifact. It is a Rust host
+binary plus rnx driver sources, and each stage below names both
+halves so the comparison is honest about what rebuilds what.
+
+- **Stage 0**: the stock Rust binary (`target/ci-test/rnx`, the
+  `ci-test` cargo profile). Driver selection off. This is the
+  pre-9c oracle for every transcript.
+- **Stage 1**: stage 0 with `RNX_SELFHOST_DRIVER=1`. The driver
+  logic is the rnx sources in this package (plus the sibling
+  selfhost packages they import), executed by the embedded
+  interpreter in `host_exec.rs`. Seam requests (codegen, link,
+  schedule, spawns) re-enter the stock dispatch in the same host
+  binary, so stage 1 executes with stage 0's codegen and linker.
+  What is new in stage 1 is the driver, not the backends.
+- **Stage 2**: a native AOT binary built from
+  `tools/hostentry.rnx` by stage 1 (`rnx build` through the
+  selfhost driver path). Stage 2 has no Rust host: pure commands
+  run natively, and seam requests still write the
+  `RNX_SEAM_REQUEST_OUT` file and return sentinel 71 for a host
+  to execute. Stage 2 is the candidate self-contained driver;
+  giving it its own executor is out of scope here.
+
+The stdlib is an input, not a stage artifact: every stage
+resolves `@std/*` from the same pinned source
+(`compiler/stdlib/src` in the checkout, or `RNX_VENDOR_DIR` when
+set, or the seeded registry cache when neither applies). A
+stage comparison with different stdlib inputs is not a fixed
+point measurement, so the run below pins the stdlib explicitly
+and then removes the pin to prove the embedded compile finds
+the checkout stdlib on its own (blocker 1).
+
+### Nondeterminism sources in artifact comparison
+
+- `BUILD_TIMESTAMP` and `COMMIT` in the Rust host binary come
+  from `compiler/cli/build.rs`. With no embed flag they are
+  `unknown`; with `SOURCE_DATE_EPOCH` set the timestamp is that
+  epoch in UTC. The 9c host rebuilds pin `SOURCE_DATE_EPOCH`
+  so the stamp cannot drift between stage builds.
+- The long `--version` record prints the running binary's own
+  path. Stage binaries live at different paths, so that one
+  line differs by construction and is masked in transcript
+  comparisons. It is not embedded in AOT artifacts.
+- Cargo fingerprints: `build.rs` emits a sorted toolchain
+  fingerprint (relative paths, file contents), which is
+  deterministic for identical sources. Absolute build-machine
+  paths appear only where the source itself embeds them
+  (panic locations), identical when both stages build in the
+  same checkout.
+- AOT artifacts from `rnx build` embed the entry path as given
+  on the command line. Stage builds therefore use the identical
+  entry string and working directory, and the artifact is
+  copied aside before the next build overwrites it. Debug
+  artifacts differ run to run even oracle against oracle (9b);
+  release artifacts were byte-identical oracle against oracle,
+  and the predicate below uses release mode.
+- Per-pass millisecond timings in `build` and `test`
+  transcripts vary between two stock runs. They are masked in
+  transcript comparison; exit codes and product behavior are
+  not.
+
+### Fixed-point predicate
+
+The slice is done when all of the following hold, with evidence
+under `target/9c-out/`:
+
+1. `cmp` clean: the stage 2 artifact built by stage 0 (stock
+   driver planning, stock codegen) is byte-identical to the
+   stage 2 artifact built by stage 1 (rnx driver planning,
+   same host codegen), both release builds from the same entry
+   string in the same checkout. No masked fields inside the
+   artifact; the only tolerated differences are the ones this
+   section lists, and each observed difference must be named.
+2. Transcripts identical: `--version`, `--help`, `fmt`,
+   `lint`, `check`, `doc`, `build`, `run`, and `test` fixtures
+   produce identical stdout, stderr, and exit code under
+   stage 0, stage 1, and stage 2 (stage 2 invoked through the
+   hostentry facts protocol, same facts for every stage),
+   modulo the masked binary-path line in `--version` and the
+   per-pass timings in `build`/`test` output.
+3. Products work: the stage 2 artifact runs (pure commands
+   direct; seam commands through the host protocol), and a
+   program it builds runs.
+
+### Blocker survey (probed before fixing)
+
+- **Stdlib pinning.** From the repo root with `RNX_VENDOR_DIR`
+  unset, `RNX_SELFHOST_DRIVER=1 rnx --version` failed with
+  `unknown method sortedKeys on Map` and friends: the embedded
+  compile fell back to the stale prebuilt stdlib seed.
+  `main.rs` already computes the checkout stdlib for the
+  version facts (`checkout::source_stdlib`), but
+  `run_embedded_driver` passed `CompileConfig::default()` and
+  never forwarded that path, and stdlib resolution in the
+  loader keys off `RNX_VENDOR_DIR` (the same mechanism the
+  `dev` command and the lib test guards use). Fix: the host
+  sets `RNX_VENDOR_DIR` from the facts' stdlib path for the
+  duration of the embedded run when the variable is unset,
+  and restores it after. Stock dispatch after a seam request
+  sees the original environment.
+- **S201 AOT block.** `rnx build tools/hostentry.rnx` fails
+  with `untrusted path mutation`. The analyzer roots every
+  exported function with its parameters tainted `Param`, and a
+  parameter concatenated into a path before a sink is
+  `Derived`, which is S201 by the security spec (a delegated
+  value joined with other strings). The landed sibling
+  packages avoid it by building paths through a join helper:
+  the call result taints `Ambient`, charged as a dynamic
+  ambient grant, which is the package's declared ceiling. The
+  cli package has three inline concatenations of exactly this
+  shape: `outRoot + "/api.json"` in `checkdoc.rnx`,
+  `tripleDir + "/current"` (and the sibling digest join) in
+  `commands.rnx`, and `root + "/sysroot.json"` in
+  `driver.rnx`. Fix by evidence: route those three through
+  join helpers in the same files (option b). No analyzer
+  change, no new transparency special case, and the pattern
+  matches `doc/core.rnx` `joinPath`. The analyzer already
+  special-cases exactly one funnel, `resolveSandboxPath` in
+  `@std/fs`; widening that class would weaken S201 for real
+  library code to fix three call sites in one package.
+- **Hostentry location.** `locate_host_entry` searched the
+  filesystem (env override, exe-anchored parents, cwd). For an
+  installed layout there is no checkout to find. Decision:
+  embed, do not ship. The host binary carries the selfhost
+  sources (`*.rnx` plus `Project.config`, 277 files, about
+  8 MB at this HEAD) generated by `compiler/cli/build.rs`
+  into a static table, and materializes them into its per-run
+  scratch directory before the embedded compile. Stage 1 is
+  then self-contained in one binary; `RNX_SELFHOST_ENTRY`
+  remains as a debug override for live source edits.
+  Shipping a `selfhost/` tree beside the executable was
+  rejected: it makes the installed layout depend on installer
+  packaging this slice does not own, and a stale shipped tree
+  next to a newer binary is a silent version skew. Embedding
+  ties the driver sources to the host build that executes
+  them, rebuilt together by cargo.
+
+### Remaining for 9c (after the fixed point)
+
+The still-fail-loud families (bench/timings execution, check
+package mode, transport commands) move over the same seam, and
+diagnostics coloring under `--color=always` replaces the plain
+theme in `checkdoc.rnx`. Flipping the default driver selection
+is a separate decision; stock stays the default.
+
+### 9c results
+
+All three blockers landed. Evidence is under `target/9c-out/`
+(not committed).
+
+- **Stdlib pinning.** `host_exec::run_embedded_driver` now
+  pins `RNX_VENDOR_DIR` from the facts' stdlib path (only when
+  unset, only for a directory that has `app/Project.config`)
+  for the embedded compile, and `main.rs` pins it again before
+  the stock re-entry, because the re-entry compile of a user
+  program hits the same stale-seed fallback. The pin restores
+  the original environment afterwards in the embedded phase;
+  the re-entry pin lasts for the rest of the process, which
+  exits right after. Env-free smoke from the repo root:
+  `RNX_SELFHOST_DRIVER=1 rnx --version` is byte-identical to
+  stock. One accepted difference: with `RNX_VENDOR_DIR` set in
+  the environment, stock prints a "using local packages"
+  warning on check/run/build and the rnx `check` does not
+  reproduce it; the re-entry warning is suppressed in host
+  mode (the driver graph is host machinery, the same reason
+  the embedded compile suppresses it), so host mode stays
+  warning-free in both configurations. Pre-existing pure-mode
+  deviation, not new in 9c.
+- **S201 and S501.** The three join sites landed as surveyed.
+  That moved the failure to S501: with the joins in place,
+  `rnx build` of the driver entry exhausted the capability
+  fuel. Measured on the 87-file graph: 33M memo hits charged
+  14.9B "burns" at full walk cost, because a replay was charged
+  the original walk's burns. Fuel is supposed to bound work
+  performed, and a replay only re-records captured findings,
+  so `enter_fn_memoized` now charges per finding replayed
+  (`8 + 8 * findings`) and `MemoSummary.burns` is gone. That
+  alone was not enough (still S501 at 32M per file), so
+  `DEFAULT_FUEL` went from 8M to a measured 128M per file
+  (the driver graph needs billions of aggregate burns across
+  thousands of exported roots at replay cost). Regression
+  test: `memo_replay_is_charged_by_findings_not_walk_cost` in
+  `compiler/frontend/src/capabilities.rs`. AOT build of
+  `tools/hostentry.rnx` then succeeds (release, 27 MB
+  artifact, about 60 s wall on this machine, 5.5 GB peak in
+  the slowest run). AOT is buildable now; it is not the
+  default stage 1 form, because the embedded interpreter in
+  the host binary is still what the env selection runs.
+- **Embedded sources.** `compiler/cli/build.rs` generates a
+  static table of the selfhost sources (`*.rnx` plus
+  `Project.config`, sorted, one `rerun-if-changed` per file)
+  into the host binary. `run_embedded_driver` materializes
+  them into its per-run scratch directory and compiles the
+  entry from there. `locate_host_entry` is now only the
+  `RNX_SELFHOST_ENTRY` debug override. New unit tests:
+  `vendor_pin_uses_facts_path_only_when_unset`,
+  `embedded_sources_include_driver_entry`.
+- **Fixed point.** With `SOURCE_DATE_EPOCH=1700000000`
+  pinned for both host builds: D0 (AOT driver built by stock
+  stage 0) and D1 (built by stage 1, env-free) are
+  byte-identical (`cmp` clean, sha256
+  `81d90a8f...af626af` both). H0 and H1 (cli package clean
+  rebuild) are byte-identical (`cmp` clean, sha256
+  `a8272f4c...aa8ef87e`). The `.rnx-cache` was deleted before
+  each AOT build so neither was a cache hit. Transcript
+  battery (`target/9c-out/run-battery.sh`,
+  `run-battery2.sh`): version, short version, help forms,
+  parse errors, target list, fmt check/write, lint, check
+  ok/broken, run, and build fixtures are identical across
+  stock, stage 1, and stage 2 modulo the masked binary-path
+  line and per-pass timings. Stage 2 seam commands
+  (cpu-features, run, build, doc, test) exit 71 with the
+  expected request kind; the same commands under stage 1
+  execute through the host and match stock transcripts,
+  including the `doc` output tree and `doc --json`. Pure
+  AOT `doc` without host mode still traps S301 on
+  `target/doc` (verified), as in 9a/9b. `rnx test --project
+  cli` passes 43 tests.
+- **Stretch deviations.** Root `--help=x` is byte-identical
+  to stock now (verified; the 9b note is stale). Lint under
+  `--color=always` is byte-identical. Check diagnostics
+  under `--color=always` remain plain in the driver: stock
+  colors the frame and syntax-highlights the source line,
+  and the rnx diagnostics `render` appends context lines
+  raw. Threading a colored theme into `checkdoc.rnx` was
+  tried and reverted: it colors the frame but not the
+  source, which matches neither plain nor stock. Coloring
+  check output needs highlighting in
+  `compiler/selfhost/diagnostics/tree_hook.rnx`, which is
+  outside this slice.

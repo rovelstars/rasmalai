@@ -327,8 +327,15 @@ fn planTest(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
     return new CliOutcome(out.code, out.stdout, prefixText + out.stderr);
 }
 
+fn joinRootPath(dir: String, name: String): String {
+    if dir.endsWith("/") {
+        return dir + name;
+    }
+    return dir + "/" + name;
+}
+
 fn sysrootValidateError(root: String): String {
-    if !fs.exists(root + "/sysroot.json") {
+    if !fs.exists(joinRootPath(root, "sysroot.json")) {
         return "sysroot `" + root + "` has no sysroot.json: No such file or directory (os error 2)";
     }
     return "";

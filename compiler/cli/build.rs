@@ -144,8 +144,52 @@ fn toolchain_fingerprint() -> String {
     format!("{hash:016x}")
 }
 
+fn embed_selfhost_sources(manifest_dir: &PathBuf) -> Vec<PathBuf> {
+    let selfhost = manifest_dir.parent().expect("compiler dir").join("selfhost");
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![selfhost.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "target" && name != ".rnx-cache" && !name.starts_with('.') {
+                    stack.push(path);
+                }
+            } else if name == "Project.config" || name.ends_with(".rnx") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let root = selfhost.to_string_lossy().replace('\\', "/");
+    let mut body = String::from("pub static SELFHOST_SOURCES: &[(&str, &str)] = &[\n");
+    for f in &files {
+        println!("cargo:rerun-if-changed={}", f.display());
+        let rel = f
+            .to_string_lossy()
+            .replace('\\', "/")
+            .strip_prefix(&format!("{root}/"))
+            .unwrap_or_default()
+            .to_string();
+        body.push_str(&format!("    ({rel:?}, include_str!({:?})),\n", f.display().to_string()));
+    }
+    body.push_str("];\n");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    std::fs::write(out.join("selfhost_sources.rs"), body).expect("write selfhost sources");
+    files
+}
+
 fn main() {
     windows_host_exports();
+    {
+        let manifest_dir =
+            PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
+        embed_selfhost_sources(&manifest_dir);
+    }
     println!(
         "cargo:rustc-env=RNX_TOOLCHAIN_FINGERPRINT={}",
         toolchain_fingerprint()
