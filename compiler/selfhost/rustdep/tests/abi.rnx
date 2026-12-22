@@ -39,6 +39,7 @@ import {
     ScalarInfo,
     TypeIndexes as AbiTypeIndexes,
     lowerItems,
+    payloadFromBits,
     payloadLayout,
     payloadSlotCount,
     rustScalar,
@@ -604,4 +605,107 @@ test fn payloadSliceFieldUsesVecStorage() {
     assert(storage == 1, "vec storage");
     assert(elemRnx == "Point", "elem rnx");
     assert(st.fields[0].rnxType == "Array<Point>", "array rnx type");
+}
+
+test fn boxedValueParameterCrossesAsTheInnerValue() {
+    let value = item("Affine", "struct Affine", "", RustItemKind.Struct);
+    value.shape = TypeShape.Struct([], [new NamedTy("scale", RnxTy.F64)], true);
+    value.path = ["Affine"];
+    let setter = item("set_transform", "fn set_transform(value: Box<Affine>)", "", RustItemKind.Function);
+    setter.typedSignature = sig([new NamedTy("value", RnxTy.Named(["alloc", "boxed", "Box"], [named("Affine")]))], null);
+    let pair = lowerItems("probe", [value, setter], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 1, "one fn");
+    let f = pair.fns[0];
+    assert(f.rnxName == "setTransform", "rnx name");
+    assert(f.wrapperBody.contains("value: Affine"), "wrapper unwraps the box");
+    assert(f.bridgeCode.contains("Box::new("), "bridge heap-boxes the value");
+}
+
+test fn consumedOpaqueSliceHandlesAreClearedAfterTheCall() {
+    let counter = item("Counter", "struct Counter", "", RustItemKind.Struct);
+    counter.path = ["probe", "Counter"];
+    counter.rustDefPath = ["probe", "Counter"];
+    counter.shape = TypeShape.Struct([], [], false);
+    let submit = item("submit", "fn submit(items: Vec<Counter>)", "", RustItemKind.Function);
+    submit.typedSignature = sig([new NamedTy("items", RnxTy.Vec(named("Counter")))], null);
+    let pair = lowerItems("probe", [counter, submit], []);
+    let found = false;
+    let fi = 0;
+    while fi < pair.fns.length() {
+        if pair.fns[fi].wrapperBody.contains("__rnx_consumed.handle = 0") {
+            found = true;
+        }
+        fi = fi + 1;
+    }
+    assert(found, "consumed handle clearing");
+}
+
+test fn optionOpaqueParamUsesNullableHandleSlots() {
+    let icon = item("Icon", "struct Icon", "", RustItemKind.Struct);
+    icon.path = ["Icon"];
+    icon.shape = TypeShape.Struct([], [], false);
+    let call = item("set_window_icon", "fn set_window_icon(icon: Option<Icon>)", "", RustItemKind.Function);
+    call.typedSignature = sig([new NamedTy("icon", RnxTy.Option(named("Icon")))], null);
+    let pair = lowerItems("probe", [icon, call], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let found: BridgeFn? = null;
+    let fi = 0;
+    while fi < pair.fns.length() {
+        if pair.fns[fi].rnxName == "setWindowIcon" {
+            found = pair.fns[fi];
+        }
+        fi = fi + 1;
+    }
+    assert(found != null, "setWindowIcon lowers");
+    let f = found as BridgeFn;
+    assert(f.wrapperBody.contains("fn setWindowIcon(icon: Icon?)"), "nullable facade param");
+    assert(f.wrapperBody.contains("let icon_tag: Int = 0"), "tag prelude");
+    assert(f.wrapperBody.contains("if icon != null \{ icon_tag = 1 }"), "tag bind");
+    assert(f.wrapperBody.contains("let icon_handle: Int = 0"), "handle prelude");
+    assert(f.wrapperBody.contains("if icon != null \{ icon_handle = icon.handle }"), "handle bind");
+    assert(f.bridgeCode.contains("if icon_tag == 0 \{ None } else \{ Some(std::ptr::read((icon_handle as usize) as *const crate::probe::Icon)) }"), "nullable bridge decode");
+    assert(f.importLine.contains("icon_tag: Int"), "tag import slot");
+    assert(f.importLine.contains("icon_handle: Int"), "handle import slot");
+}
+
+test fn borrowedValueStructParamLowersToAReference() {
+    let flags = item("Flags", "struct Flags", "", RustItemKind.Struct);
+    flags.path = ["Flags"];
+    flags.shape = TypeShape.Struct([], [new NamedTy("ctrl", RnxTy.Bool)], true);
+    let borrow = item("control_key", "fn control_key(this: &Flags) -> bool", "", RustItemKind.Function);
+    borrow.typedSignature = sig([new NamedTy("this", RnxTy.Ref(false, named("Flags")))], RnxTy.Bool);
+    let pair = lowerItems("probe", [flags, borrow], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 1, "one fn");
+    let f = pair.fns[0];
+    assert(f.rnxName == "controlKey", "rnx name");
+    assert(f.bridgeCode.contains("&(crate::probe::Flags \{ ctrl:"), "reference lift");
+    assert(f.wrapperBody.contains("this_: Flags"), "renamed borrow param");
+}
+
+test fn vecOfFieldlessEnumLowersAsTagView() {
+    let kind = item("WindowType", "enum WindowType", "", RustItemKind.Enum);
+    kind.path = ["WindowType"];
+    kind.shape = TypeShape.Enum([], [new EnumVariant("X11", []), new EnumVariant("Wayland", [])], new Map<String, Array<String>>());
+    let useIt = item("set_window_types", "fn set_window_types(types: Vec<WindowType>) -> i64", "", RustItemKind.Function);
+    useIt.typedSignature = sig([new NamedTy("types", RnxTy.Vec(named("WindowType")))], RnxTy.I64);
+    let pair = lowerItems("probe", [kind, useIt], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 1, "one fn");
+    let f = pair.fns[0];
+    assert(f.rnxName == "setWindowTypes", "rnx name");
+    assert(f.wrapperBody.contains("types: UInt64View"), "tag view param");
+    assert(f.bridgeCode.contains("crate::probe::WindowType::X11"), "variant tag arms");
+}
+
+test fn payloadSliceFromBitsDecodesTheBuffer() {
+    let elem = new PayloadLayout(PayloadKind.PTuple([
+        new NamedLayout("0", new PayloadLayout(PayloadKind.POpaque("crate::accesskit::NodeId", "NodeId"), "NodeId")),
+        new NamedLayout("1", new PayloadLayout(PayloadKind.POpaque("crate::accesskit::Node", "Node"), "Node")),]), "(NodeId, Node)");
+        let kind = PayloadKind.PPayloadSlice(elem, 1);
+        let decoded = payloadFromBits(kind, "*__out_slots.add(1)");
+        assert(decoded.contains("rnx_bytes_data"), "raw pointer read");
+        assert(decoded.contains("collect"), "vec collect");
+        assert(decoded != "*__out_slots.add(1)", "decoded differs from raw bits");
 }

@@ -362,6 +362,32 @@ result and field kinds, the payload-slice result decode loop,
 the stride-2 tuple-view result and field, and the option return
 tag-and-payload encodings.
 
+The parameter-side slice lands the Category 2 kinds on the
+parameter path and extends the harness to 66 fixtures: box
+parameters, fixed-array parameters, immutable and mutable
+`&[unit-enum]` slice parameters, enum-slice and payload-slice
+parameters (buffer, field-slice, and opaque-element variants),
+tuple and tuple-of-tuple parameters, `Vec<tuple>` parameters,
+tagged slice parameters, `Vec<char>` parameters, option
+float/bool/opaque/struct parameters, a borrowed mutable-struct
+parameter, an opaque pointer parameter, five Category 2
+struct-field fixtures, and a combined 24-function corpus that
+merges the Category 2 field shapes under unique type names. The
+oracle binary lives in `target/abi3-out/` (gitignored), with the
+dumps in `evidence-oracle/` and `evidence-rnx/` under the same
+directory. All 66 fixture cases are byte-identical on both sides.
+Two oracle-only dumps stay excluded by design: `nestedresult`
+and `optenumparam` both trip the latent runtime ARC defect
+documented under Deviations, so the oracle keeps them as
+structural evidence while the harness omits them. Ported
+`#[cfg(test)]` cases added to `tests/abi.rnx`: the box-value
+parameter unwrap, consumed opaque-slice handle clearing, the
+option-opaque nullable handle slots, the borrowed value-struct
+reference parameter (which also pins the `this` to `this_`
+identifier escape every lowered parameter name goes through),
+the fieldless-enum tag-view `Vec` parameter, and the payload-slice
+`from_bits` decode.
+
 Category 2 lowering perf over the combined 21-item fixture set
 (the twelve new fixtures merged into one `lower_items` call,
 median of three in-process runs, both sides): Rust oracle
@@ -422,6 +448,19 @@ capability fuel, and `rnx run` hits a parser-package compile
 error when `RnxTy.Named` is constructed in the entry program.
 Both are compiler-side limits outside this package; the gated
 evidence test is the current harness until they lift.
+
+The parameter-side slice repeats the 2000-function run with six
+cycling shapes (scalar pair, `[f64; 4]`, `&[unit-enum]`,
+`Vec<struct>` payload slice, `(f64, i32)` tuple, option scalar),
+median of three in-process runs on both sides:
+
+- Rust oracle (`lower_items`, release build): 33 ms
+- rnx JIT (`lowerItems` under `rnx test`): 475 ms
+
+Generated bridge plus wrapper bytes are identical at 1186513 on
+both sides. That is roughly fourteen times slower at the medians,
+the same JIT gap family as the scalar lowering run above (~21x)
+and the workspace run (~19x).
 
 Phase 7d inference over the generated 240-file corpus (in-process
 time around the inference call, which includes parsing):
@@ -507,14 +546,19 @@ Deferred to later Phase 7 slices, with their tests:
   opaque constructor and method tables from project config,
   async promises, and `abi.rs` state globals (call-site hints,
   seeded bitflags, type identities). The parameter side of the
-  Category 2 field kinds stays out: a struct parameter carrying
-  an array, enum-slice, tuple-view, or payload-slice field is
-  still reported unsupported, because the parameter lowering
-  path was not extended; the result and collect paths cover
-  those kinds. The named tuple-result synthesis for
+  Category 2 field kinds stays in: a struct parameter carrying
+  an array, enum-slice, tuple-view, or payload-slice field lowers
+  through the same buffer-slot paths as the result side, and box,
+  fixed-array, pointer, tuple, and slice-shaped parameters match
+  the oracle byte for byte. The named tuple-result synthesis for
   payload-vector results (the `RowsResult`-style declaration
   rewrite) is also unported, so a `Vec<tuple>` result keeps the
-  plain element type instead of a named struct. The unsupported reason
+  plain element type instead of a named struct. The whole
+  Category 3 slice stays deferred: trait adapters, facade class
+  declarations, methods on shape-item owners, constructor
+  synthesis, and opaque config tables span thousands of lines of
+  `abi.rs` intertwined with `lower_module` and with workspace
+  registry plumbing that the selfhost config model does not carry. The unsupported reason
   for a deferred lowering matches the Rust oracle verbatim:
   `signature needs an explicit marshalling rule: <Debug-quoted
   signature>`. Two reason details stay deviations: an
@@ -540,6 +584,17 @@ Deferred to later Phase 7 slices, with their tests:
   runtime/JIT defect in the parallel agent's territory, not a
   port bug. It is outside this package's edit scope, so nested
   parameters ship without a dump fixture or unit test.
+- `Option<enum>` parameters (an enum payload behind `Option`,
+  the `PTagged` option path) hit the same defect family: the
+  generated program dies with `rnx_release` on a zero count, and
+  a control probe shows the untouched Category 1 path
+  (`Result<i32, Mode>` as a plain parameter) crashing
+  identically, which pins the defect as pre-existing rather than
+  something this slice introduced. The `optenumparam` fixture
+  lowers to the same prelude shape the oracle emits, so the
+  oracle dump stays as structural evidence while the harness
+  excludes the case; the unit test for the shape is skipped for
+  the same reason.
 - The shim-import merge inside `requests_from_config` (`shim.rs`
   is a separate module outside the three 7b files) and the three
   `graph.rs` shim signature tests. Measurable effect: descriptor
@@ -779,10 +834,10 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 307 listed across the eighteen test files (296 ported
-plus eleven gated harness tests), run with a hard timeout on every
+Test count: 314 listed across the eighteen test files (302 ported
+plus twelve gated harness tests), run with a hard timeout on every
 invocation. The largest files are docs (56), build_layout (53),
-infer (30), bridge (29), lowering (26), and abi (21); the gated
+abi (38), infer (30), bridge (29), and lowering (26); the gated
 harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,
 `lowering_dump_evidence`, and `validator_dump_evidence` and are
 no-ops without their dump-dir variables. Ported
