@@ -51,6 +51,11 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_fs_read_dir_err",
     "rnx_fs_glob",
     "rnx_fs_glob_err",
+    "rnx_clock_monotonic_nanos",
+    "rnx_clock_wall_ms",
+    "rnx_env_get",
+    "rnx_env_has",
+    "rnx_sleep_nanos",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";

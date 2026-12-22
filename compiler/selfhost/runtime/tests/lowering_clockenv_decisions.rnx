@@ -1,0 +1,117 @@
+//! Phase 10ax directed tests: RtLoweringClockEnv modeled
+//! decisions transcribed from io.rs. Monotonic elapsed is
+//! anchored at the first call and clamps at u64::MAX (bits
+//! -1); wall millis clamp at i64::MAX and read 0 pre-epoch;
+//! sleep split treats the argument as u64 bits and resumes
+//! on EINTR; env answers empty for missing, invalid-key, and
+//! non-Unicode values while presence ignores Unicode rules.
+import { RtLoweringClockEnv } from "../lib";
+
+test fn loweringClockIds(): Void {
+    assert(RtLoweringClockEnv.monotonicId() == 1, "CLOCK_MONOTONIC id");
+    assert(RtLoweringClockEnv.realtimeId() == 0, "CLOCK_REALTIME id");
+}
+
+test fn loweringClockMonotonicElapsed(): Void {
+    let ok = RtLoweringClockEnv.monotonicElapsed(101, 500000000, 100, 900000000, 0);
+    assert(ok.err == 0, "borrow case ok");
+    assert(ok.out0 == 600000000, "borrow elapsed");
+    assert(ok.out2 == 1, "nsec borrow recorded");
+    let plain = RtLoweringClockEnv.monotonicElapsed(101, 900000000, 100, 100000000, 0);
+    assert(plain.out0 == 1800000000, "plain elapsed");
+    assert(plain.out2 == 0, "no borrow");
+    let equal = RtLoweringClockEnv.monotonicElapsed(100, 900000000, 100, 900000000, 0);
+    assert(equal.err == 0, "equal ok");
+    assert(equal.out0 == 0, "equal zero");
+    let beforeSec = RtLoweringClockEnv.monotonicElapsed(99, 900000000, 100, 0, 0);
+    assert(beforeSec.err == 2, "now before origin by sec saturates");
+    assert(beforeSec.out0 == 0, "before sec zero");
+    let beforeNsec = RtLoweringClockEnv.monotonicElapsed(100, 100000000, 100, 900000000, 0);
+    assert(beforeNsec.err == 2, "now before origin by nsec saturates");
+    let edge = RtLoweringClockEnv.monotonicElapsed(18446744173, 709551615, 100, 0, 0);
+    assert(edge.err == 0, "u64 max edge ok");
+    assert(edge.out0 == 0 - 1, "u64 max bits");
+    assert(edge.out1 == 0, "u64 max not clamped");
+    let past = RtLoweringClockEnv.monotonicElapsed(18446744173, 709551616, 100, 0, 0);
+    assert(past.out0 == 0 - 1, "past max clamp bits");
+    assert(past.out1 == 1, "past max clamped");
+    let hugeSec = RtLoweringClockEnv.monotonicElapsed(9223372036854775807, 0, 0, 0, 0);
+    assert(hugeSec.out1 == 1, "i64 max sec clamped");
+    let rcFail = RtLoweringClockEnv.monotonicElapsed(101, 0, 100, 0, 1);
+    assert(rcFail.err == 1, "clock_gettime failure kind");
+    assert(rcFail.out0 == 0, "failure zero");
+}
+
+test fn loweringClockWallMs(): Void {
+    assert(RtLoweringClockEnv.wallMs(0, 0, 0).out0 == 0, "epoch zero");
+    assert(RtLoweringClockEnv.wallMs(1, 999999999, 0).out0 == 1999, "millis truncation");
+    assert(RtLoweringClockEnv.wallMs(1700000000, 0, 0).out0 == 1700000000000, "modern millis");
+    let neg = RtLoweringClockEnv.wallMs(0 - 5, 0, 0);
+    assert(neg.err == 2, "pre-epoch kind");
+    assert(neg.out0 == 0, "pre-epoch zero");
+    let edge = RtLoweringClockEnv.wallMs(9223372036854775, 807000000, 0);
+    assert(edge.err == 0, "boundary sec ok");
+    assert(edge.out0 == 9223372036854775807, "boundary ms reaches max exactly");
+    let edgeOver = RtLoweringClockEnv.wallMs(9223372036854775, 807001000, 0);
+    assert(edgeOver.err == 0 || edgeOver.err == 3, "boundary plus one kind");
+    assert(edgeOver.out0 == 9223372036854775807, "boundary plus one clamps or wraps to max");
+    let overNsec = RtLoweringClockEnv.wallMs(9223372036854775, 999999999, 0);
+    assert(overNsec.err == 3, "max sec with 999ms clamps");
+    assert(overNsec.out0 == 9223372036854775807, "clamp value max");
+    let bigSec = RtLoweringClockEnv.wallMs(9223372036854775807, 0, 0);
+    assert(bigSec.err == 3, "i64 max sec clamps");
+    let rcFail = RtLoweringClockEnv.wallMs(1700000000, 0, 1);
+    assert(rcFail.err == 1, "wall rc failure kind");
+    assert(rcFail.out0 == 0, "wall failure zero");
+}
+
+test fn loweringClockSleepSplit(): Void {
+    assert(RtLoweringClockEnv.sleepSplit(0).out0 == 0, "zero sec");
+    assert(RtLoweringClockEnv.sleepSplit(0).out1 == 0, "zero nsec");
+    assert(RtLoweringClockEnv.sleepSplit(999999999).out1 == 999999999, "sub-second nsec");
+    let one = RtLoweringClockEnv.sleepSplit(1000000000);
+    assert(one.out0 == 1, "one second");
+    assert(one.out1 == 0, "one second zero nsec");
+    let maxBits = RtLoweringClockEnv.sleepSplit(0 - 1);
+    assert(maxBits.out0 == 18446744073, "u64 max sec");
+    assert(maxBits.out1 == 709551615, "u64 max rem");
+    let halfBits = RtLoweringClockEnv.sleepSplit(0 - 9223372036854775807 - 1);
+    assert(halfBits.out0 == 9223372036, "2^63 sec");
+    assert(halfBits.out1 == 854775808, "2^63 rem");
+    let i64max = RtLoweringClockEnv.sleepSplit(9223372036854775807);
+    assert(i64max.out0 == 9223372036, "i64 max sec");
+    assert(i64max.out1 == 854775807, "i64 max rem");
+}
+
+test fn loweringClockSleepOutcome(): Void {
+    assert(RtLoweringClockEnv.sleepOutcome(0, 0).err == 0, "sleep done");
+    assert(RtLoweringClockEnv.sleepOutcome(0, 0).out0 == 0, "done does not continue");
+    let intr = RtLoweringClockEnv.sleepOutcome(0 - 1, 4);
+    assert(intr.err == 1, "EINTR kind");
+    assert(intr.out0 == 1, "EINTR continues with remaining");
+    let einval = RtLoweringClockEnv.sleepOutcome(0 - 1, 22);
+    assert(einval.err == 2, "EINVAL stops");
+    assert(einval.out1 == 22, "stop keeps errno");
+    assert(RtLoweringClockEnv.sleepOutcome(0 - 1, 11).err == 2, "other errno stops");
+}
+
+test fn loweringClockEnvOutcome(): Void {
+    let value = RtLoweringClockEnv.envOutcome(0, 1, 1);
+    assert(value.err == 2, "present unicode value");
+    assert(value.out0 == 1, "value present");
+    let badValue = RtLoweringClockEnv.envOutcome(0, 1, 0);
+    assert(badValue.err == 1, "non-Unicode value answers empty");
+    assert(badValue.out0 == 1, "non-Unicode value counts present");
+    let missing = RtLoweringClockEnv.envOutcome(0, 0, 1);
+    assert(missing.err == 0, "missing answers empty");
+    assert(missing.out0 == 0, "missing absent");
+    assert(RtLoweringClockEnv.envOutcome(0, 0, 0).err == 0, "missing ignores utf8 flag");
+    let kinds: Array<Int> = [1, 2, 3];
+    let ki: Int = 0;
+    while ki < kinds.length() {
+        let plan = RtLoweringClockEnv.envOutcome(kinds[ki], 1, 1);
+        assert(plan.err == 3, "invalid key kind answers empty");
+        assert(plan.out0 == 0, "invalid key absent");
+        ki = ki + 1;
+    }
+}

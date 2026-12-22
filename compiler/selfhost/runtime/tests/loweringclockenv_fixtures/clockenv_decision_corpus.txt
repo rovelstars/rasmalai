@@ -1,0 +1,56 @@
+mono case=0 rc=0 now=101+500000000 orig=100+900000000 err=0 out=600000000 clamp=0 borrow=1
+mono case=1 rc=0 now=101+900000000 orig=100+100000000 err=0 out=1800000000 clamp=0 borrow=0
+mono case=2 rc=0 now=100+900000000 orig=100+900000000 err=0 out=0 clamp=0 borrow=0
+mono case=3 rc=0 now=99+900000000 orig=100+0 err=2 out=0 clamp=0 borrow=0
+mono case=4 rc=0 now=100+100000000 orig=100+900000000 err=2 out=0 clamp=0 borrow=0
+mono case=5 rc=0 now=18446744173+0 orig=100+0 err=0 out=-709551616 clamp=0 borrow=0
+mono case=6 rc=0 now=18446744173+709551615 orig=100+0 err=0 out=-1 clamp=0 borrow=0
+mono case=7 rc=0 now=18446744173+709551616 orig=100+0 err=0 out=-1 clamp=1 borrow=0
+mono case=8 rc=0 now=9223372036854775807+0 orig=0+0 err=0 out=-1 clamp=1 borrow=0
+mono case=9 rc=1 now=101+0 orig=100+0 err=1 out=0 clamp=0 borrow=0
+wall sec=0 nsec=0 err=0 out=0 clamp=0
+wall sec=0 nsec=999999999 err=0 out=999 clamp=0
+wall sec=1 nsec=0 err=0 out=1000 clamp=0
+wall sec=1 nsec=999999999 err=0 out=1999 clamp=0
+wall sec=1700000000 nsec=0 err=0 out=1700000000000 clamp=0
+wall sec=1700000000 nsec=999999999 err=0 out=1700000000999 clamp=0
+wall sec=-1 nsec=0 err=2 out=0 clamp=0
+wall sec=-1 nsec=999999999 err=2 out=0 clamp=0
+wall sec=-5 nsec=0 err=2 out=0 clamp=0
+wall sec=-5 nsec=999999999 err=2 out=0 clamp=0
+wall sec=9223372036854775 nsec=0 err=0 out=9223372036854775000 clamp=0
+wall sec=9223372036854775 nsec=999999999 err=3 out=9223372036854775807 clamp=1
+wall sec=9223372036854776 nsec=0 err=3 out=9223372036854775807 clamp=1
+wall sec=9223372036854776 nsec=999999999 err=3 out=9223372036854775807 clamp=1
+wall sec=9223372036854775807 nsec=0 err=3 out=9223372036854775807 clamp=1
+wall sec=9223372036854775807 nsec=999999999 err=3 out=9223372036854775807 clamp=1
+wall sec=1700000000 nsec=0 rc=1 err=1 out=0 clamp=0
+splitsleep idx=0 nanos=0 sec=0 nsec=0
+splitsleep idx=1 nanos=1 sec=0 nsec=1
+splitsleep idx=2 nanos=999999999 sec=0 nsec=999999999
+splitsleep idx=3 nanos=1000000000 sec=1 nsec=0
+splitsleep idx=4 nanos=1999999999 sec=1 nsec=999999999
+splitsleep idx=5 nanos=9223372036854775807 sec=9223372036 nsec=854775807
+splitsleep idx=6 nanos=-1 sec=18446744073 nsec=709551615
+splitsleep idx=7 nanos=-9223372036854775808 sec=9223372036 nsec=854775808
+splitsleep idx=8 nanos=1234567890123456789 sec=1234567890 nsec=123456789
+sleepout rc=0 errno=0 err=0 cont=0 outerrno=0
+sleepout rc=-1 errno=4 err=1 cont=1 outerrno=0
+sleepout rc=-1 errno=22 err=2 cont=0 outerrno=22
+sleepout rc=-1 errno=11 err=2 cont=0 outerrno=11
+env keykind=0 present=0 utf8=0 err=0 has=0
+env keykind=0 present=0 utf8=1 err=0 has=0
+env keykind=0 present=1 utf8=0 err=1 has=1
+env keykind=0 present=1 utf8=1 err=2 has=1
+env keykind=1 present=0 utf8=0 err=3 has=0
+env keykind=1 present=0 utf8=1 err=3 has=0
+env keykind=1 present=1 utf8=0 err=3 has=0
+env keykind=1 present=1 utf8=1 err=3 has=0
+env keykind=2 present=0 utf8=0 err=3 has=0
+env keykind=2 present=0 utf8=1 err=3 has=0
+env keykind=2 present=1 utf8=0 err=3 has=0
+env keykind=2 present=1 utf8=1 err=3 has=0
+env keykind=3 present=0 utf8=0 err=3 has=0
+env keykind=3 present=0 utf8=1 err=3 has=0
+env keykind=3 present=1 utf8=0 err=3 has=0
+env keykind=3 present=1 utf8=1 err=3 has=0

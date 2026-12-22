@@ -92,6 +92,27 @@
 //! names before deleting (Rust streams the directory) and
 //! stops at the first error, as std does; entry order is the
 //! directory order in both.
+//!
+//! Phase 10ax adds the clock/env/sleep lowering records
+//! from io.rs (rnx_clock_monotonic_nanos,
+//! rnx_clock_wall_ms, rnx_sleep_nanos, rnx_env_get,
+//! rnx_env_has) over clock_gettime, nanosleep, and getenv.
+//! Monotonic elapsed anchors its origin on the first call
+//! into LowerTable, mirroring the Rust LazyLock<Instant>,
+//! and clamps at u64::MAX; wall millis clamp at i64::MAX
+//! and read 0 before the epoch or on clock failure (Rust
+//! panics there, unreachable for these clocks on Linux).
+//! Sleep splits the u64 argument into timespec sec/nsec
+//! and resumes after EINTR with the kernel remaining time,
+//! matching thread::sleep (probed). Env keys normalize
+//! through the lossy constructor like native_str, reject
+//! empty, '='-bearing, and NUL-bearing keys the way
+//! env::var/env::var_os do, and env_get answers the empty
+//! string for non-Unicode values where env_has still
+//! reports the variable present. The five symbols weaken
+//! together, so a program never mixes the wrapper monotonic
+//! origin with the Rust one: every rnx_clock_monotonic_nanos
+//! caller in a weakened link reads the wrapper origin.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -133,7 +154,10 @@ import {
     fn closedir(dir: Int): Int,
     fn fchmod(fd: Int, mode: Int): Int,
     fn fstat(fd: Int, buf: Int): Int,
-    fn realloc(ptr: Int, size: Int): Int
+    fn realloc(ptr: Int, size: Int): Int,
+    fn clock_gettime(clk: Int, ts: Int): Int,
+    fn nanosleep(req: Int, rem: Int): Int,
+    fn getenv(name: Int): Int
 } from native "c";
 
 export class LowerTable {
@@ -150,6 +174,10 @@ export class LowerTable {
     let globBase: Int;
     let copyKind: Int;
     let resultBool: Int;
+    let clockTs: Int;
+    let clockOriginSec: Int;
+    let clockOriginNsec: Int;
+    let clockInit: Int;
 
     init() {
         this.lastErr = 0;
@@ -165,6 +193,10 @@ export class LowerTable {
         this.globBase = 0;
         this.copyKind = 0;
         this.resultBool = 0;
+        this.clockTs = 0;
+        this.clockOriginSec = 0;
+        this.clockOriginNsec = 0;
+        this.clockInit = 0;
     }
 }
 
@@ -3583,4 +3615,231 @@ export fn rnx_fs_glob_err(pattern: Int): Int {
         return lowerEmptyString();
     }
     return lowerErrResult();
+}
+
+fn lowerClockBuf(): Int {
+    let table = lowerTable();
+    if table.clockTs == 0 {
+        let buf: Int = unsafe {
+            malloc(16)
+        };
+        table.clockTs = buf;
+    }
+    return table.clockTs;
+}
+
+fn lowerMonoElapsed(nowSec: Int, nowNsec: Int): Int {
+    let table = lowerTable();
+    if nowSec < table.clockOriginSec {
+        return 0;
+    }
+    if nowSec == table.clockOriginSec && nowNsec < table.clockOriginNsec {
+        return 0;
+    }
+    let ds: Int = nowSec - table.clockOriginSec;
+    let dn: Int = nowNsec - table.clockOriginNsec;
+    if dn < 0 {
+        ds = ds - 1;
+        dn = dn + 1000000000;
+    }
+    if ds < 0 {
+        return 0;
+    }
+    if ds > 18446744073 {
+        return 0 - 1;
+    }
+    if ds == 18446744073 && dn > 709551615 {
+        return 0 - 1;
+    }
+    return ds * 1000000000 + dn;
+}
+
+export fn rnx_clock_monotonic_nanos(): Int {
+    let table = lowerTable();
+    let buf: Int = lowerClockBuf();
+    if buf == 0 {
+        return 0;
+    }
+    if table.clockInit == 0 {
+        let rc0: Int = unsafe {
+            lowerI32(clock_gettime(1, buf))
+        };
+        if rc0 != 0 {
+            return 0;
+        }
+        table.clockOriginSec = lowerSlotAt(buf);
+        table.clockOriginNsec = lowerSlotAt(buf + 8);
+        table.clockInit = 1;
+    }
+    let rc: Int = unsafe {
+        lowerI32(clock_gettime(1, buf))
+    };
+    if rc != 0 {
+        return 0;
+    }
+    return lowerMonoElapsed(lowerSlotAt(buf), lowerSlotAt(buf + 8));
+}
+
+export fn rnx_clock_wall_ms(): Int {
+    let buf: Int = lowerClockBuf();
+    if buf == 0 {
+        return 0;
+    }
+    let rc: Int = unsafe {
+        lowerI32(clock_gettime(0, buf))
+    };
+    if rc != 0 {
+        return 0;
+    }
+    let sec: Int = lowerSlotAt(buf);
+    let nsec: Int = lowerSlotAt(buf + 8);
+    if sec < 0 {
+        return 0;
+    }
+    if sec > 9223372036854775 {
+        return 9223372036854775807;
+    }
+    if sec == 9223372036854775 && (nsec / 1000000) > 807 {
+        return 9223372036854775807;
+    }
+    return sec * 1000 + nsec / 1000000;
+}
+
+export fn rnx_sleep_nanos(nanos: Int): Void {
+    let lo: Int = nanos & 4294967295;
+    let hi: Int = (nanos >> 32);
+    if hi < 0 {
+        hi = hi + 4294967296;
+    }
+    let qHi: Int = hi / 1000000000;
+    let remHi: Int = hi % 1000000000;
+    let cur: Int = remHi * 4294967296 + lo;
+    let sec: Int = qHi * 4294967296 + cur / 1000000000;
+    let nsec: Int = cur % 1000000000;
+    let req: Int = unsafe {
+        malloc(16)
+    };
+    let rem: Int = unsafe {
+        malloc(16)
+    };
+    if req == 0 || rem == 0 {
+        if req != 0 {
+            unsafe {
+                free(req);
+            }
+        }
+        if rem != 0 {
+            unsafe {
+                free(rem);
+            }
+        }
+        return;
+    }
+    lowerPutSlot(req, sec);
+    lowerPutSlot(req + 8, nsec);
+    let done: Int = 0;
+    let fuel: Int = 0;
+    while done == 0 {
+        fuel = fuel + 1;
+        if fuel > 1000000000 {
+            done = 1;
+        } else {
+            let rc: Int = unsafe {
+                lowerI32(nanosleep(req, rem))
+            };
+            if rc == 0 {
+                done = 1;
+            } else if lowerErrno() == 4 {
+                lowerPutSlot(req, lowerSlotAt(rem));
+                lowerPutSlot(req + 8, lowerSlotAt(rem + 8));
+            } else {
+                done = 1;
+            }
+        }
+    }
+    unsafe {
+        free(req);
+        free(rem);
+    }
+}
+
+fn lowerEnvKeyValid(data: Int, len: Int): Int {
+    if len == 0 {
+        return 0;
+    }
+    let i: Int = 0;
+    while i < len {
+        let b: Int = lowerByteAt(data + i);
+        if b == 0 {
+            return 0;
+        }
+        if b == 61 {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn lowerEnvCString(key: Int): Int {
+    let norm: Int = lowerPathData(key);
+    let data: Int = lowerEffPath(key, norm);
+    let len: Int = lowerEffLen(key, norm);
+    if lowerEnvKeyValid(data, len) == 0 {
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let cstr: Int = lowerCopyCString(data, len);
+    lowerFreeNorm(norm);
+    return cstr;
+}
+
+fn lowerEnvValueLen(ptr: Int): Int {
+    let n: Int = 0;
+    let done: Int = 0;
+    while done == 0 {
+        if lowerByteAt(ptr + n) == 0 {
+            done = 1;
+        } else {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+export fn rnx_env_get(key: Int): Int {
+    let cstr: Int = lowerEnvCString(key);
+    if cstr == 0 {
+        return lowerEmptyString();
+    }
+    let val: Int = unsafe {
+        getenv(cstr)
+    };
+    unsafe {
+        free(cstr);
+    }
+    if val == 0 {
+        return lowerEmptyString();
+    }
+    let len: Int = lowerEnvValueLen(val);
+    if lowerUtf8ValidAddr(val, len) == 0 {
+        return lowerEmptyString();
+    }
+    return unsafe {
+        rnx_string_from_utf8(val, len)
+    };
+}
+
+export fn rnx_env_has(key: Int): Bool {
+    let cstr: Int = lowerEnvCString(key);
+    if cstr == 0 {
+        return false;
+    }
+    let val: Int = unsafe {
+        getenv(cstr)
+    };
+    unsafe {
+        free(cstr);
+    }
+    return val != 0;
 }

@@ -29063,3 +29063,212 @@ export class RtLoweringFs {
         return parts.join("\n") + "\n";
     }
 }
+
+export class RtLoweringClockPlan {
+    let err: Int;
+    let out0: Int;
+    let out1: Int;
+    let out2: Int;
+
+    init(errIn: Int, o0: Int, o1: Int, o2: Int) {
+        this.err = errIn;
+        this.out0 = o0;
+        this.out1 = o1;
+        this.out2 = o2;
+    }
+}
+
+// Phase 10ax decision pocket for the clock/env/sleep lowering
+// records, transcribed from io.rs: rnx_clock_monotonic_nanos
+// anchors a process-wide LazyLock<Instant> on first call and
+// returns elapsed().as_nanos() clamped at u64::MAX;
+// rnx_clock_wall_ms returns SystemTime millis since the epoch
+// clamped at i64::MAX, 0 before the epoch; rnx_sleep_nanos is
+// thread::sleep over Duration::from_nanos(u64), which resumes
+// after EINTR with the remaining time (probed: a 3s sleep
+// interrupted at 1s by SIGALRM without SA_RESTART still
+// elapsed 3000ms); rnx_env_get is env::var(key).unwrap_or_default
+// so a missing key, an invalid key (empty, containing '=' or a
+// NUL byte), and a non-Unicode value all answer the empty
+// string; rnx_env_has is env::var_os(key).is_some() so a
+// non-Unicode value still counts as present while an invalid
+// key counts as absent. Keys pass through native_str
+// (from_utf8_lossy) before lookup in both Rust and the
+// wrappers. Set-then-get is visible immediately (std reads
+// environ per call, probed), matching getenv setenv pairs.
+// Results ride in Int: elapsed nanoseconds and sleep lengths
+// are u64 bit patterns, so u64::MAX reads back as -1.
+export class RtLoweringClockEnv {
+    static fn monotonicId(): Int {
+        return 1;
+    }
+
+    static fn realtimeId(): Int {
+        return 0;
+    }
+
+    static fn monotonicElapsed(nowSec: Int, nowNsec: Int, originSec: Int, originNsec: Int, rc: Int): RtLoweringClockPlan {
+        if rc != 0 {
+            return new RtLoweringClockPlan(1, 0, 0, 0);
+        }
+        if nowSec < originSec {
+            return new RtLoweringClockPlan(2, 0, 0, 0);
+        }
+        if nowSec == originSec && nowNsec < originNsec {
+            return new RtLoweringClockPlan(2, 0, 0, 0);
+        }
+        let ds: Int = nowSec - originSec;
+        let dn: Int = nowNsec - originNsec;
+        let borrow: Int = 0;
+        if dn < 0 {
+            ds = ds - 1;
+            dn = dn + 1000000000;
+            borrow = 1;
+        }
+        if ds < 0 {
+            return new RtLoweringClockPlan(2, 0, 0, borrow);
+        }
+        if ds > 18446744073 {
+            return new RtLoweringClockPlan(0, 0 - 1, 1, borrow);
+        }
+        if ds == 18446744073 && dn > 709551615 {
+            return new RtLoweringClockPlan(0, 0 - 1, 1, borrow);
+        }
+        let total: Int = ds * 1000000000 + dn;
+        return new RtLoweringClockPlan(0, total, 0, borrow);
+    }
+
+    static fn wallMs(sec: Int, nsec: Int, rc: Int): RtLoweringClockPlan {
+        if rc != 0 {
+            return new RtLoweringClockPlan(1, 0, 0, 0);
+        }
+        if sec < 0 {
+            return new RtLoweringClockPlan(2, 0, 0, 0);
+        }
+        if sec > 9223372036854775 {
+            return new RtLoweringClockPlan(3, 9223372036854775807, 1, 0);
+        }
+        if sec == 9223372036854775 && nsec / 1000000 > 807 {
+            return new RtLoweringClockPlan(3, 9223372036854775807, 1, 0);
+        }
+        let ms: Int = sec * 1000 + nsec / 1000000;
+        return new RtLoweringClockPlan(0, ms, 0, 0);
+    }
+
+    static fn sleepSplit(nanos: Int): RtLoweringClockPlan {
+        let lo: Int = nanos & 4294967295;
+        let hi: Int = (nanos >> 32);
+        if hi < 0 {
+            hi = hi + 4294967296;
+        }
+        let qHi: Int = hi / 1000000000;
+        let remHi: Int = hi % 1000000000;
+        let cur: Int = remHi * 4294967296 + lo;
+        let qLo: Int = cur / 1000000000;
+        let remLo: Int = cur % 1000000000;
+        let sec: Int = qHi * 4294967296 + qLo;
+        return new RtLoweringClockPlan(0, sec, remLo, 0);
+    }
+
+    static fn sleepOutcome(rc: Int, errnoValue: Int): RtLoweringClockPlan {
+        if rc == 0 {
+            return new RtLoweringClockPlan(0, 0, 0, 0);
+        }
+        if errnoValue == 4 {
+            return new RtLoweringClockPlan(1, 1, 0, 0);
+        }
+        return new RtLoweringClockPlan(2, 0, errnoValue, 0);
+    }
+
+    static fn envOutcome(keyKind: Int, present: Int, utf8Valid: Int): RtLoweringClockPlan {
+        if keyKind != 0 {
+            return new RtLoweringClockPlan(3, 0, 0, 0);
+        }
+        if present == 0 {
+            return new RtLoweringClockPlan(0, 0, 0, 0);
+        }
+        let has: Int = 1;
+        if utf8Valid == 0 {
+            return new RtLoweringClockPlan(1, has, 0, 0);
+        }
+        return new RtLoweringClockPlan(2, has, 0, 0);
+    }
+
+    static fn dumpTextNext(): String {
+        let parts: Array<String> = [];
+        let monoSec: Array<Array<Int>> = [];
+        monoSec.push([101, 500000000, 100, 900000000, 0]);
+        monoSec.push([101, 900000000, 100, 100000000, 0]);
+        monoSec.push([100, 900000000, 100, 900000000, 0]);
+        monoSec.push([99, 900000000, 100, 0, 0]);
+        monoSec.push([100, 100000000, 100, 900000000, 0]);
+        monoSec.push([18446744173, 0, 100, 0, 0]);
+        monoSec.push([18446744173, 709551615, 100, 0, 0]);
+        monoSec.push([18446744173, 709551616, 100, 0, 0]);
+        monoSec.push([9223372036854775807, 0, 0, 0, 0]);
+        monoSec.push([101, 0, 100, 0, 1]);
+        let mi: Int = 0;
+        while mi < monoSec.length() {
+            let c = monoSec[mi];
+            let plan = RtLoweringClockEnv.monotonicElapsed(c[0], c[1], c[2], c[3], c[4]);
+            parts.push("mono case=" + mi.toString() + " rc=" + c[4].toString() + " now=" + c[0].toString() + "+" + c[1].toString() + " orig=" + c[2].toString() + "+" + c[3].toString() + " err=" + plan.err.toString() + " out=" + plan.out0.toString() + " clamp=" + plan.out1.toString() + " borrow=" + plan.out2.toString());
+            mi = mi + 1;
+        }
+        let wallSecs: Array<Int> = [0, 1, 1700000000, 0 - 1, 0 - 5, 9223372036854775, 9223372036854776, 9223372036854775807];
+        let wallNsecs: Array<Int> = [0, 999999999];
+        let wi: Int = 0;
+        while wi < wallSecs.length() {
+            let wj: Int = 0;
+            while wj < wallNsecs.length() {
+                let plan2 = RtLoweringClockEnv.wallMs(wallSecs[wi], wallNsecs[wj], 0);
+                parts.push("wall sec=" + wallSecs[wi].toString() + " nsec=" + wallNsecs[wj].toString() + " err=" + plan2.err.toString() + " out=" + plan2.out0.toString() + " clamp=" + plan2.out1.toString());
+                wj = wj + 1;
+            }
+            wi = wi + 1;
+        }
+        let wallRc = RtLoweringClockEnv.wallMs(1700000000, 0, 1);
+        parts.push("wall sec=1700000000 nsec=0 rc=1 err=" + wallRc.err.toString() + " out=" + wallRc.out0.toString() + " clamp=" + wallRc.out1.toString());
+        let sleepVals: Array<Int> = [];
+        sleepVals.push(0);
+        sleepVals.push(1);
+        sleepVals.push(999999999);
+        sleepVals.push(1000000000);
+        sleepVals.push(1999999999);
+        sleepVals.push(9223372036854775807);
+        sleepVals.push(0 - 1);
+        sleepVals.push(0 - 9223372036854775807 - 1);
+        sleepVals.push(1234567890123456789);
+        let si: Int = 0;
+        while si < sleepVals.length() {
+            let plan3 = RtLoweringClockEnv.sleepSplit(sleepVals[si]);
+            parts.push("splitsleep idx=" + si.toString() + " nanos=" + sleepVals[si].toString() + " sec=" + plan3.out0.toString() + " nsec=" + plan3.out1.toString());
+            si = si + 1;
+        }
+        let sleepRcs: Array<Array<Int>> = [];
+        sleepRcs.push([0, 0]);
+        sleepRcs.push([0 - 1, 4]);
+        sleepRcs.push([0 - 1, 22]);
+        sleepRcs.push([0 - 1, 11]);
+        let spi: Int = 0;
+        while spi < sleepRcs.length() {
+            let plan4 = RtLoweringClockEnv.sleepOutcome(sleepRcs[spi][0], sleepRcs[spi][1]);
+            parts.push("sleepout rc=" + sleepRcs[spi][0].toString() + " errno=" + sleepRcs[spi][1].toString() + " err=" + plan4.err.toString() + " cont=" + plan4.out0.toString() + " outerrno=" + plan4.out1.toString());
+            spi = spi + 1;
+        }
+        let ek: Int = 0;
+        while ek < 4 {
+            let ep: Int = 0;
+            while ep < 2 {
+                let eu: Int = 0;
+                while eu < 2 {
+                    let plan5 = RtLoweringClockEnv.envOutcome(ek, ep, eu);
+                    parts.push("env keykind=" + ek.toString() + " present=" + ep.toString() + " utf8=" + eu.toString() + " err=" + plan5.err.toString() + " has=" + plan5.out0.toString());
+                    eu = eu + 1;
+                }
+                ep = ep + 1;
+            }
+            ek = ek + 1;
+        }
+        return parts.join("\n") + "\n";
+    }
+}

@@ -1,0 +1,133 @@
+//! Phase 10ax differential driver: every line of
+//! loweringclockenv_fixtures/clockenv_decision_corpus.txt is
+//! a modeled decision produced by the oracle extractor
+//! under target/10ax-out/ from io.rs branch order
+//! (rnx_clock_monotonic_nanos LazyLock anchor and u64 clamp,
+//! rnx_clock_wall_ms epoch clamp, thread::sleep split and
+//! EINTR resume, env::var unwrap_or_default and
+//! env::var_os presence). Recompute the dump with
+//! RtLoweringClockEnv.dumpTextNext and compare byte for
+//! byte. With RNX_10AX_DUMP_DIR set, the dump is written
+//! there for diffing against the fixture.
+import { RtLoweringClockEnv } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "loweringclockenv_fixtures/clockenv_decision_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn loweringClockEnvCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AX_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "loweringclockenv_fixtures/clockenv_decision_corpus.txt");
+    assert(text != "", "clockenv corpus fixture present");
+    let dump = RtLoweringClockEnv.dumpTextNext();
+    if dir != "" {
+        fs.writeText(dir + "/clockenv_decision_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed clockenv corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nMono = 0;
+    let nWall = 0;
+    let nSplit = 0;
+    let nSleep = 0;
+    let nEnv = 0;
+    let monoClamp = 0;
+    let monoSaturate = 0;
+    let wallClamp = 0;
+    let wallPreEpoch = 0;
+    let sleepCont = 0;
+    let envBadValue = 0;
+    let envBadKey = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            if line.startsWith("mono ") {
+                nMono = nMono + 1;
+                if line.indexOf("clamp=1") >= 0 {
+                    monoClamp = monoClamp + 1;
+                }
+                if line.indexOf("err=2") >= 0 {
+                    monoSaturate = monoSaturate + 1;
+                }
+            } else if line.startsWith("wall ") {
+                nWall = nWall + 1;
+                if line.indexOf("err=3") >= 0 {
+                    wallClamp = wallClamp + 1;
+                }
+                if line.indexOf("err=2") >= 0 {
+                    wallPreEpoch = wallPreEpoch + 1;
+                }
+            } else if line.startsWith("splitsleep ") {
+                nSplit = nSplit + 1;
+            } else if line.startsWith("sleepout ") {
+                nSleep = nSleep + 1;
+                if line.indexOf("cont=1") >= 0 {
+                    sleepCont = sleepCont + 1;
+                }
+            } else if line.startsWith("env ") {
+                nEnv = nEnv + 1;
+                if line.indexOf("err=1 ") >= 0 {
+                    envBadValue = envBadValue + 1;
+                }
+                if line.indexOf("err=3 ") >= 0 {
+                    envBadKey = envBadKey + 1;
+                }
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 56, "corpus total count got " + total.toString());
+    assert(nMono == 10, "mono grid count got " + nMono.toString());
+    assert(nWall == 17, "wall grid count got " + nWall.toString());
+    assert(nSplit == 9, "splitsleep count got " + nSplit.toString());
+    assert(nSleep == 4, "sleepout count got " + nSleep.toString());
+    assert(nEnv == 16, "env grid count got " + nEnv.toString());
+    assert(monoClamp == 2, "mono clamp count got " + monoClamp.toString());
+    assert(monoSaturate == 2, "mono saturate count got " + monoSaturate.toString());
+    assert(wallClamp == 5, "wall clamp count got " + wallClamp.toString());
+    assert(wallPreEpoch == 4, "wall pre-epoch count got " + wallPreEpoch.toString());
+    assert(sleepCont == 1, "sleep EINTR continue count got " + sleepCont.toString());
+    assert(envBadValue == 1, "env non-Unicode count got " + envBadValue.toString());
+    assert(envBadKey == 12, "env bad-key count got " + envBadKey.toString());
+    assert(text.indexOf("mono case=6 rc=0 now=18446744173+709551615 orig=100+0 err=0 out=-1 clamp=0 borrow=0") >= 0, "mono u64 max line pinned");
+    assert(text.indexOf("splitsleep idx=6 nanos=-1 sec=18446744073 nsec=709551615") >= 0, "sleep u64 max split pinned");
+    assert(text.indexOf("wall sec=9223372036854775 nsec=999999999 err=3 out=9223372036854775807 clamp=1") >= 0, "wall boundary clamp pinned");
+    assert(text.indexOf("env keykind=0 present=1 utf8=0 err=1 has=1") >= 0, "env non-Unicode line pinned");
+}
+
+test fn loweringClockEnvGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AX_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

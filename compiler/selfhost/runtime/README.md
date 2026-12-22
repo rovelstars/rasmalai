@@ -12097,3 +12097,163 @@ survey (wall clock and sleep are close libc forwards;
 monotonic needs the first-call origin anchors, and env
 needs the non-Unicode empty-answer rule), then the
 print trio.
+
+## Slice 10ax: clocks, sleep, and env lowering wrappers; cli COVERED extended (landed)
+
+Survey of the remaining time/env/sleep lowering records
+in `RtTrampolineMap` (10ao): exactly five symbols, all in
+`io.rs`, none previously landed as wrappers (the 10al
+direct-class entries are declarations in the io corpus,
+not implementations; `rnx_env_set`, `rnx_env_cwd`,
+`rnx_env_args_*`, and `rnx_process_remove_env` are not
+lowering records in the corpus and stay out of this
+slice). `rnx_clock_monotonic_nanos` anchors a process-wide
+`LazyLock<Instant>` on first call and returns
+`elapsed().as_nanos()` clamped at `u64::MAX`;
+`rnx_clock_wall_ms` returns `SystemTime` millis since the
+epoch clamped at `i64::MAX`, and 0 before the epoch;
+`rnx_sleep_nanos` is `thread::sleep(Duration::from_nanos)`;
+`rnx_env_get` is `env::var(key).unwrap_or_default()` and
+`rnx_env_has` is `env::var_os(key).is_some()`, both over
+`native_str` (lossy UTF-8) keys.
+
+Semantics pinned by probing the Rust archive before
+coding (hand-linked C probe against
+`libruntime_native.so`):
+
+- Monotonic first call reads about 170ns (the anchor is
+  the first call, not process start) and is
+  non-decreasing; a 2ms sleep advances it by at least 1ms.
+- Wall matches libc `CLOCK_REALTIME` millis in the same
+  run (diff 0 observed).
+- `thread::sleep` resumes after EINTR: a 3s sleep
+  interrupted at 1s by SIGALRM without SA_RESTART still
+  elapsed 3000ms, so the wrapper loops on `nanosleep`
+  with the kernel remaining time. A `u64::MAX` sleep does
+  not return early (still pending at 5s), matching a
+  timespec seconds field that fits `time_t` easily; the
+  split itself is pinned in the decision corpus instead
+  of executed.
+- Env presence is exact, not cached: `set_var` between
+  calls is visible to the next get. Non-Unicode values
+  answer empty from `var` but count present for `var_os`.
+  Empty keys, keys containing `=`, and keys containing a
+  NUL byte answer empty/false even when the intact
+  variable exists (all probed); a non-Unicode key goes
+  through the lossy conversion and simply misses.
+
+Landed, in order:
+
+1. Decision pocket `RtLoweringClockEnv` in `lib.rnx`
+   (+209 lines): `monotonicElapsed` with nsec borrow,
+   saturate-before-origin, and the u64 clamp including
+   the exact edge (seconds diff 18446744073 with nsec
+   709551615 is `u64::MAX` unclamped, 709551616 clamps);
+   `wallMs` with the pre-epoch zero, the i64 clamp, and
+   the boundary case the extractor caught in the first
+   pocket draft (sec 9223372036854775 with a 999ms part
+   is already past `i64::MAX`); `sleepSplit` over u64
+   bits via two-limb division; `sleepOutcome` (done,
+   EINTR-continue, stop); `envOutcome` (missing,
+   non-Unicode, value, bad-key).
+2. Wrappers in `trampoline_lowering.rnx` (now 3,845
+   lines): the five exports over `clock_gettime`
+   (MONOTONIC 1, REALTIME 0), `nanosleep`, and `getenv`.
+   The monotonic origin lives in `LowerTable` (four new
+   fields plus the shared timespec buffer), written on
+   the first call exactly like the Rust `LazyLock`; the
+   following read is a fresh `clock_gettime`, so the
+   first call returns a small elapsed just as Rust does.
+   Env keys reuse the 10av lossy normalization, reject
+   empty/`=`/NUL keys before `getenv`, validate values
+   with the strict UTF-8 check (invalid answers the
+   empty string), and copy values through
+   `rnx_string_from_utf8`. Sleep splits u64 bits with
+   the pocket limb arithmetic and copies the kernel
+   `rem` back on EINTR. One naming find: `guard` is a
+   banned identifier in this compiler, so the loop
+   counter is `fuel` as in the file-io loops.
+3. Cli COVERED extended (`compiler/cli/src/cmd/
+   trampoline.rs` only): `LOWERING_COVERED` names all 38
+   lowering exports (33 prior plus the five here), so
+   the archive weakening covers them and the filter test
+   asserts each rewritten import survives. The five move
+   together, which keeps the monotonic origin family
+   inside one implementation: every
+   `rnx_clock_monotonic_nanos` caller in a weakened link
+   reads the wrapper origin, and no covered symbol pairs
+   a wrapper elapsed value with a Rust-anchored one. The
+   build cache key in `cmd/build.rs` already hashes the
+   lowering source (10aw), and this slice appends to
+   that existing file, so no build.rs change was needed.
+
+Evidence: the oracle extractor (kept under
+`target/10ax-out/`, anchors into `io.rs` above) generated
+`tests/loweringclockenv_fixtures/clockenv_decision_corpus.txt`
+(56 lines: mono 10, wall 17, splitsleep 9, sleepout 4,
+env 16) twice byte-identical (md5
+`ebd34bb2241f28de88e7ca6c68b91db8`). Directed tests (6)
+pin every branch above; the oracle test recomputes the
+corpus and asserts the counts in-test (mono clamps 2,
+saturates 2, wall clamps 5, pre-epoch 4, EINTR continues
+1, env non-Unicode 1, bad-key 12). Targeted subsets on
+the stable binary copy: `loweringClock` 8 passed,
+`loweringFs` 18 passed, `stagebMmap` 6 passed. The gated
+10ax dump diffs byte-identical against the fixture.
+
+Hand-linked probe (`target/10ax-out/probe10ax/probe2.c`):
+one C source linked against the Rust shared runtime and
+against the wrapper object ahead of it
+(`--allow-multiple-definition`). Timing equivalence is
+stated as verdicts, not absolutes, because the two
+origins anchor at their own first calls and wall reads
+cross millisecond boundaries between the two binaries:
+monotonic first reading small, sequence non-decreasing,
+2ms and 20ms sleeps advancing past their lower bounds,
+wall within 5ms of a same-run libc read, and the EINTR
+arm (SIGALRM at 1s, no SA_RESTART) elapsing the full 3s
+in both arms. The env arms are byte-exact: plain, bad
+(non-Unicode) value, empty value, missing, empty key,
+`=` key, NUL key, non-Unicode key, `=`-only and NUL-only
+keys, set/get roundtrip visible immediately, and
+`unsetenv` visible to the next get/has. The normalized
+outputs are byte-identical between the two binaries.
+`nm` on the wrapper object: the 33 prior `rnx_fs_*`
+exports plus the five new ones, no strays (the fat-clone
+siblings the standalone `--lib` build emits are the
+pre-existing baseline-build artifact shape; the cli
+filtered build is baseline-only).
+
+Cli tier: `cargo nextest run -p cli --profile ci
+--cargo-profile ci-test -E 'test(trampoline)'` passes
+14/14, including the weakening test over all 38 names
+and the four trampoline-archive integration tests over
+the three-object build. `rnx fmt --check` is clean on
+every touched `.rnx` file. `rustfmt --check` on the
+touched cli file shows only pre-existing diffs outside
+the touched hunk.
+
+Accepted limits, named: concurrent first callers of
+`rnx_clock_monotonic_nanos` race the origin write (the
+Rust `LazyLock` cannot; a racing reader can only
+re-anchor or read the completed pair, and readings
+saturate at 0 rather than going negative); a failing
+`clock_gettime` answers 0 where Rust panics inside
+`Instant::now`/`SystemTime::now` (unreachable for
+MONOTONIC/REALTIME on Linux); `nanosleep` errors other
+than EINTR stop the sleep silently, matching the std
+loop; env values are copied with a bounded strlen walk
+(they are NUL-free C strings by construction).
+
+Deferred, named: unchanged (`rnx_print_*` stdout
+lock/ordering, `rnx_fs_pool_depth`, `rnx_dns_lookup_start`,
+`rnx_io_pretty`, fd-handle file open/close), plus the
+non-corpus env setters/getters (`rnx_env_set`,
+`rnx_env_cwd`, `rnx_env_args_*`, `rnx_process_remove_env`)
+which have no lowering record and would need their own
+survey.
+
+Recommended next slice: the print trio
+(`rnx_print_*`), whose blocker is the Rust stdout lock
+and line-buffer ordering against raw fd 1 writes, then
+the remaining io.rs substrate pockets.
