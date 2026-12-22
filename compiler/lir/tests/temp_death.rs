@@ -246,6 +246,96 @@ fn parser_fresh_builtins_are_fresh() {
     }
 }
 
+const POP_SCALAR: &str = r#"fn Main(): Int {
+    let xs: Array<Int> = [131941395333120]
+    let v = xs.pop()
+    println!(v)
+    if v == 131941395333120 { return 0 }
+    return 1
+}
+"#;
+
+#[test]
+fn pop_scalar_temp_is_not_released() {
+    let m = optimize(compile(POP_SCALAR));
+    let main = main_func(&m);
+    let mut pop_dst = None;
+    for block in &main.blocks {
+        for ins in &block.instrs {
+            if let Instr::Call(call) = ins {
+                if matches!(&call.target, lir::instr::CallTarget::Builtin(n) if &**n == "__rnx_array_pop") {
+                    pop_dst = call.dsts.first().copied();
+                }
+            }
+        }
+    }
+    let pop_dst = pop_dst.expect("pop call lost");
+    let rel = releases(main);
+    let stack = vec![false; main.locals.len()];
+    let (sites, _retains, _fresh, _any_str, ret_safe, _ever) =
+        lir::temp_sweep::release_old_sites(&m, main, &stack, usize::MAX);
+    let in_ret_safe = ret_safe.values().any(|s| s.contains(&pop_dst));
+    let site_safe = sites
+        .iter()
+        .filter(|((_, _, l), _)| *l == pop_dst)
+        .any(|(_, v)| *v);
+    let has_release_box = main.blocks.iter().flat_map(|b| b.instrs.iter()).any(|ins| {
+        matches!(ins, Instr::Call(call)
+            if matches!(&call.target, lir::instr::CallTarget::Builtin(n) if &**n == "__rnx_any_release_box")
+                && call.args.contains(&pop_dst))
+    });
+    assert!(
+        !rel.contains(&pop_dst) && !in_ret_safe && !site_safe && has_release_box,
+        "scalar pop temp {pop_dst} (ty {:?}) must be consumed by release_box, not released; releases={rel:?} ret_safe={in_ret_safe} site_safe={site_safe} release_box={has_release_box} locals={:?}",
+        main.locals.get(pop_dst as usize),
+        main.locals
+    );
+}
+
+fn pop_dst_of(src: &str) -> (lir::instr::Module, Local) {
+    let m = optimize(compile(src));
+    let main = main_func(&m);
+    let mut pop_dst = None;
+    for block in &main.blocks {
+        for ins in &block.instrs {
+            if let Instr::Call(call) = ins {
+                if matches!(&call.target, lir::instr::CallTarget::Builtin(n) if &**n == "__rnx_array_pop") {
+                    pop_dst = call.dsts.first().copied();
+                }
+            }
+        }
+    }
+    (m, pop_dst.expect("pop call lost"))
+}
+
+fn has_release_box_on(m: &lir::instr::Module, local: Local) -> bool {
+    let main = main_func(m);
+    main.blocks.iter().flat_map(|b| b.instrs.iter()).any(|ins| {
+        matches!(ins, Instr::Call(call)
+            if matches!(&call.target, lir::instr::CallTarget::Builtin(n) if &**n == "__rnx_any_release_box")
+                && call.args.contains(&local))
+    })
+}
+
+#[test]
+fn pop_managed_temp_keeps_release_semantics() {
+    let class_src = r#"class P { let x: Int init(x: Int) { this.x = x } }
+fn Main(): Int { let ps: Array<P> = [new P(41)] let p = ps.pop() return p.x }
+"#;
+    let (m, dst) = pop_dst_of(class_src);
+    assert!(
+        !has_release_box_on(&m, dst),
+        "managed pop temp must not be consumed by release_box"
+    );
+    let str_src = r#"fn Main(): Int { let ss: Array<String> = ["x"] let s = ss.pop() println!(s) return 0 }
+"#;
+    let (m, dst) = pop_dst_of(str_src);
+    assert!(
+        !has_release_box_on(&m, dst),
+        "string pop temp owns a string reference and must not be consumed by release_box"
+    );
+}
+
 const TRIM_OWS: &str = r#"fn trimOws(s: String): String {
     let start = 0;
     let end = s.length();

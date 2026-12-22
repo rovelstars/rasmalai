@@ -1747,6 +1747,51 @@ fn static_let_lowers_to_persistent_cell() {
 }
 
 #[test]
+fn static_let_lowers_to_once_init_protocol() {
+    let m = compile(
+        "fn Counter(): Int { static let n: Int = 10 n = n + 1 return n }",
+    );
+    let f = m
+        .functions
+        .iter()
+        .find(|f| &*f.name == "Counter")
+        .expect("Counter");
+    let instrs: Vec<&lir::instr::Instr> = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .collect();
+    let names: Vec<&str> = instrs
+        .iter()
+        .filter_map(|i| match i {
+            lir::instr::Instr::Call(call) => match &call.target {
+                lir::instr::CallTarget::Builtin(n) => Some(&**n),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for want in [
+        "__rnx_sync_atomic_get",
+        "__rnx_sync_atomic_cas",
+        "__rnx_sync_atomic_set",
+    ] {
+        assert!(names.contains(&want), "missing {want}: {names:?}");
+    }
+    let once_id = 4_611_686_018_427_387_904i64 + 1;
+    assert!(
+        instrs.iter().any(|i| matches!(
+            i,
+            lir::instr::Instr::Const {
+                lit: lir::instr::Lit::Int(n),
+                ..
+            } if *n == once_id
+        )),
+        "once-state id must derive from the flag slot"
+    );
+}
+
+#[test]
 fn plain_let_has_no_static_cells() {
     let m = compile("fn Plain(): Int { let n: Int = 10 n = n + 1 return n }");
     assert!(m.statics.is_empty());
@@ -1807,6 +1852,14 @@ fn threadlocal_let_lowers_to_tls_cells() {
             lir::instr::Instr::StaticLoad { .. } | lir::instr::Instr::StaticStore { .. }
         )),
         "threadlocal lowering must not touch the shared static cells"
+    );
+    assert!(
+        !instrs.iter().any(|i| matches!(
+            i,
+            lir::instr::Instr::Call(call)
+                if matches!(&call.target, lir::instr::CallTarget::Builtin(n) if n.starts_with("__rnx_sync_atomic"))
+        )),
+        "threadlocal lowering is per-thread and needs no once protocol"
     );
 }
 

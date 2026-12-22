@@ -3141,3 +3141,211 @@ native JSON writer over upgraded maps in
 `native/collections.rs` (`json_write_gmap` consumers of
 `tape_upgrade_get`) over the registry landed here, or the
 sync port proper.
+
+## Slice 10q: pop release and static-let once-init fixes
+
+Both deferred items from 10p are fixed in `compiler/lir`.
+No runtime, backend, CLI, or interpreter source changed.
+
+### Item 3 fix: scalar `Array.pop()` no longer releases the raw word
+
+Root cause confirmed and refined. The 10p gdb evidence
+(crash in `rnx_any_release` on the raw popped word) held,
+but the killing release was not only the temp_sweep
+insertion after `__rnx_any_box`. Two further emission
+points release the same `Any`-typed pop temporary: the
+ownership analysis behind `release_old_sites` (the
+temporary stays `Owned` after boxing, so it lands in the
+ever-owned set backends release at function exit), and
+the backends' own owned tracking for the pop call. All
+three treat the temporary as a heap reference because pop
+lowering types it `Any`, while for scalar element arrays
+it holds a raw scalar word that `heap_tracked` then
+dereferences in the [2^40, 2^48) window.
+
+Fix, at the layers that made the decision:
+
+- Pop lowering (`lower/calls/intrinsics.rs`): after the
+  box for a scalar element type (Int, Byte, UInt, Bool,
+  Float, Float32), emit `__rnx_any_release_box` on the pop
+  temporary. Release-box is membership-gated in the
+  runtime, so it is a no-op on a raw scalar, balances the
+  retain when the box passthrough retained a heap box,
+  and clears the temporary from backend owned tracking
+  on both backends (verified in cranelift and LLVM
+  call lowering). Managed element types (String, class,
+  Array, Any, Enum, Closure) emit no release-box: their
+  popped temporary still owns a real reference that the
+  existing paths release.
+- temp_sweep (`temp_sweep.rs`): the sweep no longer
+  inserts a `Release` for a scalar-pop temporary consumed
+  by `__rnx_any_box`, and the ownership transfer marks
+  such a temporary consumed at the box. The predicate is
+  narrow: the local's only definitions are
+  `__rnx_array_pop` calls (or `ArrayPop`) on arrays whose
+  element type is scalar.
+
+The runtime `heap_tracked` membership-first redesign
+(option (b) in 10p) was not taken. The LIR emission was
+the incorrect ownership claim (a raw scalar typed `Any`
+and tracked as owned), and correcting it there keeps the
+runtime header-word fast path intact. The runtime remains
+unsafe to call with arbitrary scalars in the window, so
+`rnx_any_release` must still never be handed a raw word;
+generated code no longer does so for pops.
+
+Regression coverage: `pop_scalar_temp_is_not_released`
+and `pop_managed_temp_keeps_release_semantics` in
+`compiler/lir/tests/temp_death.rs` (scalar pop temp is
+consumed by release-box and absent from release sites;
+class and String pop temps keep their semantics), plus
+`jit_array_pop_scalar_and_managed` /
+`llvm_array_pop_scalar_and_managed` covering the 10p
+matrix (42, 2^54, the ...007 value, 2^40, 2^48-1, the
+0x780000000000 killer in bound and statement forms, Bool
+and Float pops) and managed pops (class, String, Any,
+100-iteration loops). Before the fix the killer case
+segfaulted (exit 139) on both native backends and ran
+clean on the interpreter; after the fix all forms return
+the correct values on both backends. A live-count check
+on managed pops showed no leak.
+
+Port rule update: `Array.pop()` is safe to use again in
+the ported runtime, including on handle-like scalar
+values in the old crash window. The rebuild-truncate
+sites from 10o/10p stay as they are (behavior is the
+same either way); revisiting them is optional cleanup,
+not a correctness need.
+
+### Item 4 fix: `static let` once-initialization
+
+`lower_stmt_var_static` (`lower/stmt.rs`) now runs a
+once protocol for non-threadlocal statics. Threadlocal
+statics are unchanged (per-thread by construction).
+
+Protocol, per static, using the existing
+`__rnx_sync_atomic_get/cas/set` substrate (no new
+runtime ABI, no new IR, so no CLI stream or backend
+change):
+
+- Fast path unchanged: plain flag cell set means the
+  value cell is loaded directly.
+- Slow path: the flag cell index derives a reserved
+  atomic cell id (2^62 + flag slot, outside the byId
+  range user code picks for `AtomicInt`). State 0 is
+  unclaimed, 1 is in-progress, 2 is done. A thread CASes
+  0 to 1 to become the initializer; losers spin on the
+  atomic get. The winner runs the initializer, stores
+  the value cell, stores the flag cell, then stores
+  state 2 with a SeqCst atomic set. A thread that
+  observes state 2 rechecks the flag cell before loading
+  the value, so publication order does not depend on
+  plain store visibility alone.
+- Bounded waiting: no yield primitive exists in the
+  substrate, so spinning is on atomic get calls.
+  In-progress spins stop after 33,554,432 iterations and
+  the waiter tries to abandon the claim (CAS back to 0)
+  and retry; a state-2-with-flag-clear cell (a stale
+  cell from an earlier compilation in the same process,
+  or an initializer that died between the flag store
+  and the state store) is reclaimed after 1,024
+  rechecks. If the reclaim CAS fails and the cell still
+  reads free with the flag clear, the thread initializes
+  directly. That last fallback keeps single-threaded
+  freestanding targets working, where the sync atomics
+  are stubs that always fail CAS.
+
+Semantics decisions:
+
+- Exactly one initializer execution on substrates with
+  working atomics, unless an initializer runs longer
+  than the spin budget while another thread waits. In
+  that pathological case the waiter abandons the claim
+  and a second initialization can run; the last store
+  wins. The budget (tens of millions of atomic gets,
+  roughly seconds) is the documented bound.
+- Initializer throws: the claim is abandoned in place
+  (state stays 1, flag stays clear), exactly the flag
+  state the old lowering left on a throw. The next touch
+  spins out the budget, reclaims, and retries the
+  initializer, matching the old retry-on-next-touch
+  behavior. Verified with a flaky-initializer repro
+  (first touch throws, caught by the caller; second
+  touch returns the value, initializer ran twice).
+- Recursive first touch (the initializer touching the
+  same static) is not detected. The recursive touch
+  waits out the budget, reclaims, and re-enters the
+  initializer, which is the pre-fix recursion behavior
+  plus a delay. Rust `OnceLock` panics on recursion;
+  this lowering keeps the old semantics instead. Do not
+  recurse into a first touch.
+- Atomic cell ids are process-global, as with
+  `AtomicInt.byId`. A second JIT compilation of the same
+  source in one process reuses the slot-derived id and
+  finds a stale state-2 cell; the flag recheck plus
+  stale reclaim above makes that case initialize
+  correctly (covered by the repeated-compile barrier
+  test receipts below).
+
+Interpreter divergence, unchanged from before this
+slice: interpreter threads each run a fresh `Machine`
+with fresh statics (`threads.rs` spawns construct a new
+`Machine` per thread), so a `static let` first-touched
+from interpreter threads initializes once per machine,
+not once per process. The barrier repro prints 8
+initializations under `--backend interpreter` before
+and after this fix, while both native backends print
+one initialization. Fixing that
+needs shared statics in the interpreter machines, which
+is outside this slice; native behavior is the reference.
+Single-threaded interpreter use matches the new
+semantics (the flaky-throw retry also works there).
+
+Regression coverage:
+`static_let_lowers_to_once_init_protocol` in
+`compiler/lir/tests/lower.rs` (get/cas/set present, id
+derives from the flag slot; threadlocal lowering emits
+no sync atomics), plus
+`jit_static_let_once_init_race` and
+`llvm_static_let_once_init_race` (8 barrier-released
+workers, initializer slows itself with a counted spin
+loop so the race window is wide; asserts init count 1
+and one identical instance id across workers; three
+fresh compilations per test so the stale-cell path is
+exercised too). Before the fix the repro raced 6 of 6
+runs with 2 to 8 initializations; after, 1 of 1 each
+run on both backends.
+
+### Verification (10q)
+
+- Repros bounded (`ulimit -v 4194304`, `timeout 60`,
+  core dumps off): pop killer 139 before, exit 0 with
+  the correct value after, cranelift and LLVM;
+  interpreter exit 0 before and after. Static barrier
+  repro: inits=8 distinct ids before, inits=1 identical
+  id after, both backends, repeated runs.
+- `package(lir)` (all kinds): 305 tests pass, including
+  the temp_death and lower suites where ARC regressions
+  from release elision would show.
+- `binary(jit)` (cranelift and LLVM): 113 tests pass,
+  including the four new tests above.
+- Bounded `rnx test --project runtime` from
+  `compiler/selfhost`: 205 passed, 0 failed (unchanged
+  count; no runtime port changes were needed).
+- `package(runtime) kind(lib)` was not run: no runtime
+  source was touched.
+
+Files: `compiler/lir/src/temp_sweep.rs`,
+`compiler/lir/src/lower/calls/intrinsics.rs`,
+`compiler/lir/src/lower/stmt.rs`,
+`compiler/lir/tests/temp_death.rs`,
+`compiler/lir/tests/lower.rs`,
+`compiler/cranelift/tests/jit.rs`,
+`compiler/llvm/tests/jit.rs`, this README section.
+
+Recommended 10r: the native JSON writer over upgraded
+maps, or the sync port proper. The port can now use
+`Array.pop()` and concurrent first touch of shared
+statics freely; the main-thread-first-touch mitigation
+in the shared-table tests is no longer required (the
+tests keep it harmlessly).

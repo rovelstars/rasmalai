@@ -1705,6 +1705,15 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     args: vec![obj, esc],
                 })));
                 if let Some(tag) = Self::any_box_tag(&elem) {
+                    let scalar_elem = matches!(
+                        elem,
+                        LirType::I64
+                            | LirType::I8
+                            | LirType::U64
+                            | LirType::Bool
+                            | LirType::F64(_)
+                            | LirType::F32(_)
+                    );
                     if matches!(elem, LirType::I64 | LirType::Bool | LirType::F64(_)) {
                         self.emit_any_box(dst, tag, got, span);
                         self.nub_mark(dst);
@@ -1712,6 +1721,9 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         let boxed = self.local(LirType::Any);
                         self.emit_any_box(boxed, tag, got, span);
                         self.emit_copy(dst, boxed, span);
+                    }
+                    if scalar_elem {
+                        self.nub_release(got, span);
                     }
                 } else {
                     self.emit_copy(dst, got, span);

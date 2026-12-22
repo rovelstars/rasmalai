@@ -755,6 +755,44 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
     }
 
+    fn static_once_id(&mut self, span: Span, flag_slot: usize) -> Local {
+        self.const_int(4_611_686_018_427_387_904i64 + flag_slot as i64, span)
+    }
+
+    fn emit_atomic_get(&mut self, span: Span, id: Local) -> Local {
+        let dst = self.local(LirType::I64);
+        self.emit(Instr::Call(Box::new(CallData {
+            span,
+            dsts: vec![dst],
+            err: None,
+            target: CallTarget::Builtin("__rnx_sync_atomic_get".into()),
+            args: vec![id],
+        })));
+        dst
+    }
+
+    fn emit_atomic_cas(&mut self, span: Span, id: Local, expected: Local, new_val: Local) -> Local {
+        let dst = self.local(LirType::Bool);
+        self.emit(Instr::Call(Box::new(CallData {
+            span,
+            dsts: vec![dst],
+            err: None,
+            target: CallTarget::Builtin("__rnx_sync_atomic_cas".into()),
+            args: vec![id, expected, new_val],
+        })));
+        dst
+    }
+
+    fn emit_atomic_set(&mut self, span: Span, id: Local, value: Local) {
+        self.emit(Instr::Call(Box::new(CallData {
+            span,
+            dsts: vec![],
+            err: None,
+            target: CallTarget::Builtin("__rnx_sync_atomic_set".into()),
+            args: vec![id, value],
+        })));
+    }
+
     fn lower_stmt_var_static(
         &mut self,
         name: &str,
@@ -780,12 +818,199 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         let load_bb = self.new_block();
         let init_bb = self.new_block();
         let merge_bb = self.new_block();
-        self.set_term(Terminator::BrIf {
-            span,
-            cond: ready,
-            then_bb: load_bb,
-            else_bb: init_bb,
-        });
+        if tls {
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: ready,
+                then_bb: load_bb,
+                else_bb: init_bb,
+            });
+        } else {
+            let spins = self.local(LirType::I64);
+            let spins_zero = self.const_int(0, span);
+            self.emit_copy(spins, spins_zero, span);
+            let claim_bb = self.new_block();
+            let claim2_bb = self.new_block();
+            let cas_bb = self.new_block();
+            let spin_bb = self.new_block();
+            let reclaim_bb = self.new_block();
+            let done_bb = self.new_block();
+            let stale_bb = self.new_block();
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: ready,
+                then_bb: load_bb,
+                else_bb: claim_bb,
+            });
+            self.set_current(claim_bb);
+            let once_id = self.static_once_id(span, flag_slot);
+            let state = self.emit_atomic_get(span, once_id);
+            let two = self.const_int(2, span);
+            let is_done = self.local(LirType::Bool);
+            self.emit(Instr::Cmp {
+                span,
+                op: CmpOp::Eq,
+                kind: NumKind::Int,
+                dst: is_done,
+                lhs: state,
+                rhs: two,
+            });
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: is_done,
+                then_bb: done_bb,
+                else_bb: claim2_bb,
+            });
+            self.set_current(claim2_bb);
+            let is_free = self.local(LirType::Bool);
+            self.emit(Instr::Cmp {
+                span,
+                op: CmpOp::Eq,
+                kind: NumKind::Int,
+                dst: is_free,
+                lhs: state,
+                rhs: zero,
+            });
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: is_free,
+                then_bb: cas_bb,
+                else_bb: spin_bb,
+            });
+            self.set_current(cas_bb);
+            let exp0 = self.const_int(0, span);
+            let new1 = self.const_int(1, span);
+            let won = self.emit_atomic_cas(span, once_id, exp0, new1);
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: won,
+                then_bb: init_bb,
+                else_bb: spin_bb,
+            });
+            self.set_current(spin_bb);
+            let one = self.const_int(1, span);
+            self.emit(Instr::Arith {
+                span,
+                op: ArithOp::Add,
+                kind: NumKind::Int,
+                dst: spins,
+                lhs: spins,
+                rhs: one,
+            });
+            let budget = self.const_int(33_554_432, span);
+            let within = self.local(LirType::Bool);
+            self.emit(Instr::Cmp {
+                span,
+                op: CmpOp::Lt,
+                kind: NumKind::Int,
+                dst: within,
+                lhs: spins,
+                rhs: budget,
+            });
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: within,
+                then_bb: claim_bb,
+                else_bb: reclaim_bb,
+            });
+            self.set_current(stale_bb);
+            let one_s = self.const_int(1, span);
+            self.emit(Instr::Arith {
+                span,
+                op: ArithOp::Add,
+                kind: NumKind::Int,
+                dst: spins,
+                lhs: spins,
+                rhs: one_s,
+            });
+            let stale_budget = self.const_int(1024, span);
+            let stale_within = self.local(LirType::Bool);
+            self.emit(Instr::Cmp {
+                span,
+                op: CmpOp::Lt,
+                kind: NumKind::Int,
+                dst: stale_within,
+                lhs: spins,
+                rhs: stale_budget,
+            });
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: stale_within,
+                then_bb: claim_bb,
+                else_bb: reclaim_bb,
+            });
+            self.set_current(reclaim_bb);
+            let reclaim_id = self.static_once_id(span, flag_slot);
+            let new0 = self.const_int(0, span);
+            let abandoned = self.emit_atomic_cas(span, reclaim_id, state, new0);
+            let reclaim2_bb = self.new_block();
+            let reclaim3_bb = self.new_block();
+            let reclaim_ok_bb = self.new_block();
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: abandoned,
+                then_bb: reclaim_ok_bb,
+                else_bb: reclaim2_bb,
+            });
+            self.set_current(reclaim_ok_bb);
+            let reset0 = self.const_int(0, span);
+            self.emit_copy(spins, reset0, span);
+            self.set_term(Terminator::Br(claim_bb));
+            self.set_current(reclaim2_bb);
+            let state2_id = self.static_once_id(span, flag_slot);
+            let state2 = self.emit_atomic_get(span, state2_id);
+            let is_free2 = self.local(LirType::Bool);
+            self.emit(Instr::Cmp {
+                span,
+                op: CmpOp::Eq,
+                kind: NumKind::Int,
+                dst: is_free2,
+                lhs: state2,
+                rhs: zero,
+            });
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: is_free2,
+                then_bb: reclaim3_bb,
+                else_bb: done_bb,
+            });
+            self.set_current(reclaim3_bb);
+            let flag3 = self.local(LirType::I64);
+            self.emit_backing_load(span, flag3, flag_slot, false);
+            let ready3 = self.local(LirType::Bool);
+            self.emit(Instr::Cmp {
+                span,
+                op: CmpOp::NotEq,
+                kind: NumKind::Int,
+                dst: ready3,
+                lhs: flag3,
+                rhs: zero,
+            });
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: ready3,
+                then_bb: load_bb,
+                else_bb: init_bb,
+            });
+            self.set_current(done_bb);
+            let flag2 = self.local(LirType::I64);
+            self.emit_backing_load(span, flag2, flag_slot, false);
+            let ready2 = self.local(LirType::Bool);
+            self.emit(Instr::Cmp {
+                span,
+                op: CmpOp::NotEq,
+                kind: NumKind::Int,
+                dst: ready2,
+                lhs: flag2,
+                rhs: zero,
+            });
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: ready2,
+                then_bb: load_bb,
+                else_bb: stale_bb,
+            });
+        }
         self.set_current(init_bb);
         let (defined_dst, t) = self.lower_stmt_var_inner(name, ty, value, span, Some(dst))?;
         if defined_dst != dst {
@@ -803,6 +1028,11 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             self.emit_backing_store(span, slot, dst, tls);
             let one = self.const_int(1, span);
             self.emit_backing_store(span, flag_slot, one, tls);
+            if !tls {
+                let done_id = self.static_once_id(span, flag_slot);
+                let two = self.const_int(2, span);
+                self.emit_atomic_set(span, done_id, two);
+            }
             self.set_term(Terminator::Br(merge_bb));
         }
         self.set_current(load_bb);

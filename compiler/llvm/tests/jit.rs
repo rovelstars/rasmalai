@@ -132,6 +132,127 @@ fn llvm_loop_carried_overwrite_no_leak() {
     assert_eq!(jit.call("Main", &[]).unwrap(), 0);
 }
 
+const POP_MATRIX_PROG: &str = r#"class P { let x: Int; init(x: Int) { this.x = x; } }
+fn checkInt(v: Int): Int { let xs: Array<Int> = [v]; let got = xs.pop(); if got == v { return 1; } return 0; }
+fn Main(): Int {
+    let fails = 0;
+    if checkInt(42) == 0 { fails = fails + 1; }
+    if checkInt(18014398509481984) == 0 { fails = fails + 1; }
+    if checkInt(131941395333127) == 0 { fails = fails + 1; }
+    if checkInt(1099511627776) == 0 { fails = fails + 1; }
+    if checkInt(281474976710655) == 0 { fails = fails + 1; }
+    let killer: Array<Int> = [131941395333120];
+    let kv = killer.pop();
+    if kv != 131941395333120 { fails = fails + 1; }
+    let stmt: Array<Int> = [131941395333120, 7];
+    stmt.pop();
+    if stmt.len() != 1 { fails = fails + 1; }
+    let bs: Array<Bool> = [true];
+    let b = bs.pop();
+    if !b { fails = fails + 1; }
+    let fs: Array<Float> = [1.5];
+    let fv = fs.pop();
+    if fv != 1.5 { fails = fails + 1; }
+    let ps: Array<P> = [new P(41), new P(42)];
+    let p = ps.pop();
+    if p.x != 42 { fails = fails + 1; }
+    let i = 0;
+    while i < 100 {
+        let arr: Array<P> = [new P(i)];
+        let q = arr.pop();
+        if q.x != i { fails = fails + 1; }
+        i = i + 1;
+    }
+    let ss: Array<String> = ["hello"];
+    let s = ss.pop();
+    if s != "hello" { fails = fails + 1; }
+    let anys: Array<Any> = ["world"];
+    let a = anys.pop();
+    println!(a);
+    let j = 0;
+    while j < 100 {
+        let aa: Array<Any> = [new P(j)];
+        let got2 = aa.pop();
+        j = j + 1;
+    }
+    return fails;
+}"#;
+
+#[test]
+fn llvm_array_pop_scalar_and_managed() {
+    let context = Context::create();
+    let lir = lir_of(POP_MATRIX_PROG);
+    let jit = Jit::compile(&context, &lir, "pop_matrix").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 0);
+}
+
+fn static_race_prog(base: i64) -> String {
+    format!(
+        r#"import {{ AtomicInt, Barrier, Thread }} from "@std/sync";
+class Box {{ let id: Int; init(id: Int) {{ this.id = id; }} }}
+fn makeBox(): Box {{
+    let n = AtomicInt.byId({base}001).fetchAdd(1);
+    let spin = 0;
+    while spin < 200000 {{ spin = spin + 1; }}
+    return new Box(n);
+}}
+fn sharedBox(): Box {{ static let box: Box = makeBox(); return box; }}
+fn worker(): Int {{
+    Barrier.byId({base}002, 8).wait();
+    let b = sharedBox();
+    AtomicInt.byId({base}010 + AtomicInt.byId({base}003).fetchAdd(1)).set(b.id);
+    return b.id;
+}}
+fn Main(): Int {{
+    AtomicInt.byId({base}001).set(0);
+    AtomicInt.byId({base}003).set(0);
+    let i = 0;
+    while i < 8 {{ AtomicInt.byId({base}010 + i).set(-1); i = i + 1; }}
+    let t0 = Thread.spawn(worker);
+    let t1 = Thread.spawn(worker);
+    let t2 = Thread.spawn(worker);
+    let t3 = Thread.spawn(worker);
+    let t4 = Thread.spawn(worker);
+    let t5 = Thread.spawn(worker);
+    let t6 = Thread.spawn(worker);
+    let t7 = Thread.spawn(worker);
+    t0.join().unwrap();
+    t1.join().unwrap();
+    t2.join().unwrap();
+    t3.join().unwrap();
+    t4.join().unwrap();
+    t5.join().unwrap();
+    t6.join().unwrap();
+    t7.join().unwrap();
+    if AtomicInt.byId({base}001).get() != 1 {{ return 1; }}
+    let first = AtomicInt.byId({base}010).get();
+    let j = 1;
+    while j < 8 {{
+        if AtomicInt.byId({base}010 + j).get() != first {{ return 2; }}
+        j = j + 1;
+    }}
+    return 0;
+}}"#
+    )
+}
+
+#[test]
+fn llvm_static_let_once_init_race() {
+    for rep in 0..3i64 {
+        let dir = scratch_dir(&format!("staticrace{rep}"));
+        let main = dir.join("main.rnx");
+        std::fs::write(&main, static_race_prog(991000 + rep * 1000)).unwrap();
+        let context = Context::create();
+        let g = frontend::modules::ModuleGraph::build(&main).unwrap();
+        let mut m = g.resolve().unwrap();
+        assert!(frontend::desugar::desugar(&mut m).is_empty());
+        let lir = lir::lower::lower(&m).unwrap_or_else(|e| panic!("{e}"));
+        let jit = Jit::compile(&context, &lir, &format!("static_race_{rep}"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(jit.call("Main", &[]).unwrap(), 0, "rep {rep}");
+    }
+}
+
 #[test]
 fn llvm_recursive_release() {
     let context = Context::create();

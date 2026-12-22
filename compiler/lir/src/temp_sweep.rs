@@ -215,6 +215,49 @@ pub fn fresh_builtin(name: &str) -> bool {
     )
 }
 
+fn pop_scalar_source(func: &Function, local: Local) -> bool {
+    fn scalar_elem(func: &Function, arr: Local) -> bool {
+        matches!(
+            func.locals.get(arr as usize),
+            Some(LirType::Array(inner))
+                if matches!(
+                    inner.as_ref(),
+                    LirType::I64
+                        | LirType::I8
+                        | LirType::U64
+                        | LirType::Bool
+                        | LirType::F64(_)
+                        | LirType::F32(_)
+                )
+        )
+    }
+    let mut found = false;
+    let mut dsts = Vec::new();
+    for block in &func.blocks {
+        for ins in &block.instrs {
+            dsts.clear();
+            crate::opt::instr_dsts(ins, &mut dsts);
+            if !dsts.contains(&local) {
+                continue;
+            }
+            let is_pop = match ins {
+                Instr::Call(call)
+                    if matches!(&call.target, CallTarget::Builtin(n) if &**n == "__rnx_array_pop") =>
+                {
+                    call.args.first().is_some_and(|a| scalar_elem(func, *a))
+                }
+                Instr::ArrayPop { arr, .. } => scalar_elem(func, *arr),
+                _ => false,
+            };
+            if !is_pop {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 pub(crate) fn alias_root(func: &Function, mut local: Local) -> Option<Local> {
     let mut seen: LocalSet = LocalSet::with_capacity(func.locals.len());
     loop {
@@ -863,6 +906,9 @@ pub fn sweep_temps_inner_with_facts(
                                 .and_then(|d| func.locals.get(*d as usize));
                             for a in args.iter() {
                                 if dsts.contains(a) || *err == Some(*a) {
+                                    continue;
+                                }
+                                if &**name == "__rnx_any_box" && pop_scalar_source(func, *a) {
                                     continue;
                                 }
                                 if !releasable(func, bi, *a, 1) {
@@ -2522,6 +2568,13 @@ fn own_transfer(
                 if consuming_builtin(n) {
                     for a in &call.args {
                         own_set(state, *a, OwnCat::Unsafe);
+                    }
+                }
+                if &**n == "__rnx_any_box" {
+                    for a in &call.args {
+                        if pop_scalar_source(func, *a) {
+                            own_set(state, *a, OwnCat::Unsafe);
+                        }
                     }
                 }
             }
