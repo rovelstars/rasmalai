@@ -19,13 +19,18 @@ import {
 import {
     AbiSlot,
     EnumInfo,
+    NamedLayout,
     OpaqueInfo,
+    PayloadKind,
     StructInfo,
+    TaggedInfo,
+    TaggedVariant,
     TypeIndexes,
     callbackTypeOf,
     collectEnums,
     collectOpaques,
     collectStructs,
+    emitTaggedFieldExtract,
     PayloadLayout,
     CallbackTypeInfo,
     ScalarInfo,
@@ -241,7 +246,7 @@ test fn unsupportedShapesFailLoudly() {
     let pair2 = lowerItems("probe", [g], []);
     assert(pair2.fns.length() == 0, "complex callback deferred");
     assert(pair2.unsupported.length() == 1, "deferred reported");
-    assert(pair2.unsupported[0].reason.contains("uses an unsupported type"), "reason shape");
+    assert(pair2.unsupported[0].reason.contains("marshalling"), "reason shape");
 }
 
 test fn probeCallbackType() {
@@ -249,4 +254,127 @@ test fn probeCallbackType() {
     let ct = callbackTypeOf(RnxTy.I32, indexes);
     assert(ct != null, "callback type");
     assert((ct as CallbackTypeInfo).rnx == "Int", "callback rnx");
+}
+
+test fn resultReturnsAndParamsUseTagAndPayloadSlots() {
+    let resultTy = RnxTy.Result(RnxTy.I64, RnxTy.I64);
+    let divide = item("divide", "fn divide(a: i64, b: i64) -> Result<i64, i64>", "", RustItemKind.Function);
+    divide.typedSignature = sig([new NamedTy("a", RnxTy.I64), new NamedTy("b", RnxTy.I64)], resultTy);
+    let unwrapDivide = item("unwrap_divide", "fn unwrap_divide(r: Result<i64, i64>) -> i64", "", RustItemKind.Function);
+    unwrapDivide.typedSignature = sig([new NamedTy("r", resultTy)], RnxTy.I64);
+    let pair = lowerItems("probe", [divide, unwrapDivide], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 2, "two fns");
+    let ret = pair.fns[0];
+    assert(ret.importLine.contains("out_slots: Int"), "return import");
+    assert(ret.bridgeCode.contains("rnx_bytes_data(out_slots as *mut u8) as *mut i64"), "return bridge slots");
+    assert(ret.bridgeCode.contains("std::result::Result::Ok"), "ok arm");
+    assert(ret.wrapperBody.contains("fn divide(a: Int, b: Int): Result<Int, Int>"), "return wrapper");
+    assert(ret.wrapperBody.contains("Result.Ok(out_slots.readInt64LE(0))"), "ok decode");
+    let param = pair.fns[1];
+    assert(param.importLine.contains("r_tag: Int"), "param import");
+    assert(param.wrapperBody.contains("case .Ok(__p0): 0,"), "tag case");
+    assert(param.bridgeCode.contains("std::result::Result::Err"), "err arm");
+}
+
+test fn enumBorrowedStringPayloadParamUsesBufferSlots() {
+    let err = item("Err", "enum Err", "", RustItemKind.Enum);
+    err.shape = TypeShape.Enum([], [new EnumVariant("Generic", [RnxTy.Ref(false, RnxTy.Str)])], new Map<String, Array<String>>());
+    err.path = ["probe", "Err"];
+    let check = item("check", "fn check(e: Err) -> i32", "", RustItemKind.Function);
+    check.typedSignature = sig([new NamedTy("e", named("Err"))], RnxTy.I32);
+    let pair = lowerItems("probe", [err, check], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 1, "one fn");
+    let f = pair.fns[0];
+    let all = f.preludeLines.join("\n") + "\n" + f.bridgeCode;
+    assert(all.contains("from_utf8_unchecked"), "borrowed read");
+    assert(all.contains("default: \"\""), "empty default");
+    assert(!all.contains("String::from_utf8_lossy"), "no lossy");
+}
+
+test fn taggedStringParameterUsesOutSlots() {
+    let value = RnxTy.Result(RnxTy.Str, RnxTy.I32);
+    let f = item("describe", "fn describe(value: Result<&str, i32>) -> i32", "", RustItemKind.Function);
+    f.typedSignature = sig([new NamedTy("value", value)], RnxTy.I32);
+    let pair = lowerItems("probe", [f], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let fn0 = pair.fns[0];
+    assert(fn0.wrapperBody.contains("fn describe(value: Result<String, Int>): Int"), "wrapper fn");
+    assert(fn0.wrapperBody.contains("ByteBuffer.fromString("), "string buffer");
+    assert(fn0.wrapperBody.contains("value_slots.writeInt64LE"), "slot write");
+    assert(fn0.bridgeCode.contains("std::result::Result::Ok(String::from_utf8_lossy"), "ok string");
+    assert(fn0.bufferTypes.length() == 1 && fn0.bufferTypes[0] == "ByteBuffer", "byte buffer");
+}
+
+test fn taggedStructParameterUsesOutSlots() {
+    let shape = item("LineData", "struct LineData", "", RustItemKind.Struct);
+    shape.shape = TypeShape.Struct([], [new NamedTy("advance", RnxTy.F64), new NamedTy("lines", RnxTy.I32)], true);
+    shape.path = ["LineData"];
+    let value = RnxTy.Result(named("LineData"), RnxTy.I32);
+    let f = item("consume", "fn consume(value: Result<LineData, i32>) -> i32", "", RustItemKind.Function);
+    f.typedSignature = sig([new NamedTy("value", value)], RnxTy.I32);
+    let pair = lowerItems("probe", [shape, f], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let fn0 = pair.fns[0];
+    assert(fn0.rnxName == "consume", "fn name");
+    assert(fn0.wrapperBody.contains("fn consume(value: Result<LineData, Int>): Int"), "wrapper fn");
+    assert(fn0.wrapperBody.contains("value_slots.writeInt64LE"), "slot write");
+    assert(fn0.bridgeCode.contains("crate::probe::LineData \{"), "struct literal");
+}
+
+test fn taggedExtractQualifiesNullablePayloadVariantByOwnerEnum() {
+    let intLayout = new PayloadLayout(PayloadKind.PScalar("u32", false), "Int");
+    let viewLayout = new PayloadLayout(PayloadKind.PBuffer("[f32; 6]", "Float32View", true), "Float32View?");
+    let info = new TaggedInfo("AlphaFilter", "crate::alpha::FilterPrimitive", [new TaggedVariant("Image", [intLayout, viewLayout]), new TaggedVariant("Tile", [])], new Map<String, Array<String>>(), false);
+    let out: Array<String> = [];
+    emitTaggedFieldExtract(info, "value", "value_p", "value_v0_p1", 1, viewLayout, out, null);
+    let body = out.join("\n");
+    assert(body.contains("case AlphaFilter.Image(__value_p_0, __value_p_1): value_v0_p1 = __value_p_1; pass;"), "qualified case");
+    assert(!body.contains("case .Image("), "unqualified absent");
+    let out2: Array<String> = [];
+    emitTaggedFieldExtract(info, "(value ?? AlphaFilter.Image(0, null))", "value_p", "value_v0_p1", 1, viewLayout, out2, null);
+    let body2 = out2.join("\n");
+    assert(body2.contains("case AlphaFilter.Image(__value_p_0, __value_p_1): value_v0_p1 = __value_p_1; pass;"), "qualified case 2");
+    assert(!body2.contains("case .Image("), "unqualified absent 2");
+}
+
+test fn taggedExtractCastsTuplePayloadToSyntheticTupleStruct() {
+    let floatLayout = new PayloadLayout(PayloadKind.PScalar("f64", true), "Float");
+    let tupleLayout = new PayloadLayout(PayloadKind.PTuple([new NamedLayout("field0", floatLayout), new NamedLayout("field1", floatLayout)]), "(Float, Float)");
+    let info = new TaggedInfo("ControlValueDescription", "crate::probe::ControlValueDescription", [new TaggedVariant("None", []), new TaggedVariant("Point", [tupleLayout, tupleLayout])], new Map<String, Array<String>>(), false);
+    let out: Array<String> = [];
+    emitTaggedFieldExtract(info, "value", "value_p", "value_v1_p0", 0, tupleLayout, out, null);
+    let body = out.join("\n");
+    assert(body.contains("__value_p_0 as Tuple_Float_Float"), "tuple cast");
+    assert(body.contains("default: Tuple_Float_Float(0.0, 0.0)"), "tuple zero");
+    assert(!body.contains("as (Float, Float)"), "raw tuple cast absent");
+}
+
+test fn optionEnumPayloadUsesTaggedSlots() {
+    let theme = item("Theme", "enum Theme", "", RustItemKind.Enum);
+    theme.shape = TypeShape.Enum([], [new EnumVariant("Dark", []), new EnumVariant("Light", [])], new Map<String, Array<String>>());
+    theme.path = ["Theme"];
+    let enums = collectEnums("probe", [theme]);
+    let indexes = new TypeIndexes(new Map<String, StructInfo>(), enums, new Map<String, OpaqueInfo>());
+    let option = RnxTy.Option(named("Theme"));
+    let layout = payloadLayout(option, indexes, 0);
+    assert(layout != null, "option payload lowers");
+    let lay = layout as PayloadLayout;
+    assert(lay.rnxType == "Theme?", "option rnx type");
+    let isTagged = false;
+    let infoOut: TaggedInfo? = null;
+    switch lay.kind {
+        case.PTagged(t): isTagged = true;
+        infoOut = t;
+        pass;
+        default: isTagged = isTagged;
+        pass;
+    }
+    assert(isTagged, "tagged kind");
+    let info = infoOut as TaggedInfo;
+    assert(info.rnxName == "Option", "option name");
+    assert(info.rustPath == "std::option::Option", "option rust path");
+    assert(info.variants.length() == 2, "two variants");
+    assert(info.variants[0].name == "None" && info.variants[1].name == "Some", "variant names");
 }

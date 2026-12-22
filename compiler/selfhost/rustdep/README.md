@@ -319,19 +319,28 @@ cover BridgeFn fields (symbol, alias, facade parameters, native
 args, prelude, buffer types, plain/async/static flags), import
 lines, bridge Rust source, wrapper bodies, the collect maps,
 CExport records, and the final wrapper rnx source. Evidence
-lives in `/tmp/opencode/rustdep7c-evidence/`. Of 23 fixture
-cases (scalar, string, owned string, slice, vector result,
-bool/char/float mix, void, unit, Result return, tuple return,
-struct return/param/borrow, enum return/param, option-scalar
-param, opaque param by value and by reference, opaque return,
-method on an inferred owner, and three callback shapes), 22
-are byte-identical on both sides. The exception is
-`resultparam` (`Result` as a parameter), which takes the
-buffer-slot tagged path in Rust and is deferred here; ours
-reports it unsupported instead of emitting the buffer form.
-Generic monomorph lowering is covered by unit tests on both
-text shapes (turbofish call, suffix naming) rather than the
-dump, because the oracle dump path takes no monomorphs.
+lives in `/tmp/opencode/rustdep7h-evidence-oracle/` (Rust) and
+`/tmp/opencode/rustdep7h-evidence-rnx/` (rnx). All 30 fixture
+cases are byte-identical on both sides: the original 23 (scalar,
+string, owned string, slice, vector result, bool/char/float mix,
+void, unit, Result return, tuple return, struct
+return/param/borrow, enum return/param, option-scalar param,
+opaque param by value and by reference, opaque return, method on
+an inferred owner, and three callback shapes) plus seven added
+tagged and Result parameter cases (enumtag, resultboth,
+resultopt, enumfloat, resulttuple, enumstruct, enumopaque).
+`resultparam` (`Result` as a parameter) now takes the buffer-slot
+tagged path and matches the oracle byte for byte, retiring the
+one 7c divergence. Generic monomorph lowering is covered by unit
+tests on both text shapes (turbofish call, suffix naming)
+rather than the dump, because the oracle dump path takes no
+monomorphs. Nested `Result` parameters
+(`Result<Result<...>, ...>`) lower through the same buffer-slot
+path and the generated prelude matches the oracle's line for
+line, but the rnx runtime aborts during the lowering call on a
+malformed ARC handle (see Deviations), so nested parameters are
+blocked from a byte-level dump comparison and are documented
+structurally instead.
 
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
@@ -371,13 +380,15 @@ margin is real but not wide.
 
 Phase 7c lowering over 2000 synthetic scalar functions (in-process
 time, both sides, generated bridge plus wrapper bytes identical
-at 519560):
+at 519560), medians of repeated runs:
 
-- Rust oracle (`lower_items`, release build): 24 ms
-- rnx JIT (`lowerItems` under `rnx test`): 470 ms
+- Rust oracle (`lower_items`, release build): ~75 ms (66-89)
+- rnx JIT (`lowerItems` under `rnx test`): ~1593 ms (1372-1687)
 
-That is roughly twenty times slower, past the spike two-times
-criterion for JIT execution. A compiled-binary number is not
+That is roughly twenty times slower (21x at the medians), the same
+ratio the 7c baseline recorded (oracle 24 ms, rnx 470 ms) though
+the absolute times are higher in this session. It is past the spike
+two-times criterion for JIT execution. A compiled-binary number is not
 available yet: `rnx build` on the dump entry exhausts S501
 capability fuel, and `rnx run` hits a parser-package compile
 error when `RnxTy.Named` is constructed in the entry program.
@@ -447,7 +458,10 @@ Deferred to later Phase 7 slices, with their tests:
   view, and nested-struct kinds (parameters flatten to slots,
   returns go through `out_slots`); enums whose variant fields
   are scalars (tag-plus-payload slots both ways); `Result` and
-  tuple returns; option-scalar and option-borrowed-string
+  tuple returns; tagged and `Result` parameters whose variants
+  carry strings or aggregates (the buffer-slot path: the tag and
+  payload travel as `out_slots`, string payloads through a
+  `ByteBuffer`); option-scalar and option-borrowed-string
   parameters; opaque handles (non-public structs, method
   owners with no shape item, by-value and borrowed forms, with
   destroy functions); simple callbacks (scalar and
@@ -456,18 +470,37 @@ Deferred to later Phase 7 slices, with their tests:
   substitutions. Out of profile, each reported unsupported
   with a reason rather than emitted differently: bitflags and
   std scalar conversions, fixed arrays, enum-slice and
-  payload-slice layouts, tuple-view strides, `Result` and
-  other tagged parameters whose variants carry strings or
-  aggregates (the buffer-slot path), option returns, trait
-  adapters and facade class declarations, methods on owners
+  payload-slice layouts, tuple-view strides, option returns,
+  trait adapters and facade class declarations, methods on owners
   with a shape item, default/deref constructor synthesis,
   opaque constructor and method tables from project config,
   async promises, and `abi.rs` state globals (call-site hints,
   seeded bitflags, type identities). The unsupported reason
-  for a deferred lowering reuses the Rust signature shape
-  (`signature \`<sig>\` uses an unsupported type`) where the
-  Rust side succeeds; that is a deliberate fail-loud deferral,
-  not a claim that Rust rejects the construct.
+  for a deferred lowering matches the Rust oracle verbatim:
+  `signature needs an explicit marshalling rule: <Debug-quoted
+  signature>`. Two reason details stay deviations: an
+  unsupported callback is rejected with that generic
+  marshalling reason instead of the Rust `callback_reason`
+  chain (payload does not lower, more than seven arguments,
+  borrowed-reference return), and `payloadLayout` enforces the
+  Rust inner-kind restriction on `Option` payloads, so
+  `Result<i32, Option<String>>` is unsupported on both sides
+  (the `resultopt` fixture confirms the byte-identical
+  rejection).
+- Nested `Result` parameters (`Result<Result<...>, ...>`) fall
+  within the buffer-slot profile and lower to the shape the
+  oracle emits, and the generated prelude matches the oracle's
+  line for line. The rnx runtime aborts during the lowering
+  call, though: a malformed ARC handle (a small integer read as
+  a pointer) reaches `rnx_release`, tripping the runtime's
+  alignment assertion in debug builds and segfaulting in
+  optimized ones. It reproduces before and after the recent
+  runtime-registry changes, `abi.rnx` carries no `unsafe` and
+  is safe rnx throughout, and neither object churn nor large
+  string traffic reproduces it on its own, so it is a latent
+  runtime/JIT defect in the parallel agent's territory, not a
+  port bug. It is outside this package's edit scope, so nested
+  parameters ship without a dump fixture or unit test.
 - The shim-import merge inside `requests_from_config` (`shim.rs`
   is a separate module outside the three 7b files) and the three
   `graph.rs` shim signature tests. Measurable effect: descriptor
@@ -707,11 +740,13 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 273 listed (243 from phases 7a-7e including the
-3 gated 7e harness tests, 26 ported `rustdoc.rs`/`build_layout.rs`
-tests in `tests/lowering.rnx`, and 4 gated 7f harness tests),
-run with a hard timeout on every invocation. The gated harness
-tests are no-ops without their dump-dir variables. Ported
+Test count: 295 listed across the eighteen test files (285 ported
+plus ten gated harness tests), run with a hard timeout on every
+invocation. The largest files are docs (56), build_layout (53),
+infer (30), bridge (29), lowering (26), and abi (21); the gated
+harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,
+`lowering_dump_evidence`, and `validator_dump_evidence` and are
+no-ops without their dump-dir variables. Ported
 surface fraction: of the roughly 10,400 production lines in
 `rustdoc.rs` before its test module, the 7e cache subset plus
 this slice land the cache identity, pruning, blob store, path

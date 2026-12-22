@@ -136,6 +136,27 @@ fn paramKindDebug(kind: ParamKind): String {
     }
 }
 
+fn tyDebug(ty: RnxTy): String {
+    switch ty {
+        case.Named(path, args):
+        let pathParts: Array<String> = [];
+        let i = 0;
+        while i < path.length() {
+            pathParts.push("\"" + path[i] + "\"");
+            i = i + 1;
+        }
+        let argParts: Array<String> = [];
+        let j = 0;
+        while j < args.length() {
+            argParts.push(tyDebug(args[j]));
+            j = j + 1;
+        }
+        return "Named \{ path: [" + pathParts.join(", ") + "], args: [" + argParts.join(", ") + "] }";
+
+        default: return tyText(ty);
+    }
+}
+
 fn dumpText(label: String, items: Array<RustItem>): String {
     let parts: Array<String> = [];
     parts.push("=== " + label + " ===" + "\n");
@@ -185,7 +206,7 @@ fn dumpText(label: String, items: Array<RustItem>): String {
             let fieldTexts: Array<String> = [];
             let fj = 0;
             while fj < variant.fields.length() {
-                fieldTexts.push(tyText(variant.fields[fj]));
+                fieldTexts.push(tyDebug(variant.fields[fj]));
                 fj = fj + 1;
             }
             variantParts.push("(" + q(variant.name) + ", [" + fieldTexts.join(", ") + "])");
@@ -316,6 +337,45 @@ fn casesFor(which: String): Array<RustItem> {
     if which == "resultparam" {
         return[item("unwrap_it", "fn unwrap_it(r: Result<i32, String>) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("r", RnxTy.Result(RnxTy.I32, named("String")))], RnxTy.I32))];
     }
+    if which == "enumtag" {
+        let en = item("Mode", "enum Mode", "", RustItemKind.Enum, null, null);
+        en.shape = TypeShape.Enum([], [new EnumVariant("Off", []), new EnumVariant("Label", [named("String")])], new Map<String, Array<String>>());
+        en.path = ["Mode"];
+        return[en, item("label_len", "fn label_len(m: Mode) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("m", named("Mode"))], RnxTy.I32))];
+    }
+    if which == "resultboth" {
+        return[item("echo_both", "fn echo_both(r: Result<String, i32>) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("r", RnxTy.Result(named("String"), RnxTy.I32))], RnxTy.I32))];
+    }
+    if which == "resultopt" {
+        return[item("probe_opt", "fn probe_opt(r: Result<i32, Option<String>>) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("r", RnxTy.Result(RnxTy.I32, RnxTy.Option(named("String"))))], RnxTy.I32))];
+    }
+    if which == "enumfloat" {
+        let en = item("Mix", "enum Mix", "", RustItemKind.Enum, null, null);
+        en.shape = TypeShape.Enum([], [new EnumVariant("A", [RnxTy.F64]), new EnumVariant("B", [RnxTy.I32, RnxTy.I32])], new Map<String, Array<String>>());
+        en.path = ["Mix"];
+        return[en, item("mix_val", "fn mix_val(m: Mix) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("m", named("Mix"))], RnxTy.I32))];
+    }
+    if which == "resulttuple" {
+        return[item("pair_it", "fn pair_it(r: Result<(i32, String), i32>) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("r", RnxTy.Result(RnxTy.Tuple([RnxTy.I32, named("String")]), RnxTy.I32))], RnxTy.I32))];
+    }
+    if which == "enumstruct" {
+        let st = item("Point", "struct Point", "", RustItemKind.Struct, null, null);
+        st.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32), new NamedTy("label", named("String"))], true);
+        st.path = ["Point"];
+        let en = item("Shape2", "enum Shape2", "", RustItemKind.Enum, null, null);
+        en.shape = TypeShape.Enum([], [new EnumVariant("Dot", []), new EnumVariant("Rect", [named("Point")])], new Map<String, Array<String>>());
+        en.path = ["Shape2"];
+        return[st, en, item("area_of", "fn area_of(s: Shape2) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("s", named("Shape2"))], RnxTy.I32))];
+    }
+    if which == "enumopaque" {
+        let st = item("Device", "struct Device", "", RustItemKind.Struct, null, null);
+        st.shape = TypeShape.Struct([], [new NamedTy("id", RnxTy.U64)], false);
+        st.path = ["Device"];
+        let en = item("Boxed", "enum Boxed", "", RustItemKind.Enum, null, null);
+        en.shape = TypeShape.Enum([], [new EnumVariant("Empty", []), new EnumVariant("With", [named("Device")])], new Map<String, Array<String>>());
+        en.path = ["Boxed"];
+        return[st, en, item("use_boxed", "fn use_boxed(b: Boxed) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("b", named("Boxed"))], RnxTy.I32))];
+    }
     if which == "cbstr" {
         return[item("on_text", "fn on_text(cb: fn(&str) -> String)", "", RustItemKind.Function, null, sig([new NamedTy("cb", RnxTy.Callback(CallbackKind.Fn, [RnxTy.Ref(false, RnxTy.Str)], named("String")))], null))];
     }
@@ -336,7 +396,7 @@ test fn abiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["scalar", "string", "slice", "vecret", "result", "callback", "structfn", "enumfn", "handle", "structparam", "enumparam", "ownedstr", "boolchar", "tupleret", "voidfn", "unitret", "structborrow", "optscalar", "resultparam", "cbstr", "cbvoid", "opaqueparam", "opaquevalue"];
+    const caseNames: Array<String> = ["scalar", "string", "slice", "vecret", "result", "callback", "structfn", "enumfn", "handle", "structparam", "enumparam", "ownedstr", "boolchar", "tupleret", "voidfn", "unitret", "structborrow", "optscalar", "resultparam", "enumtag", "resultboth", "resultopt", "enumfloat", "resulttuple", "enumstruct", "enumopaque", "cbstr", "cbvoid", "opaqueparam", "opaquevalue"];
     let ci = 0;
     while ci < caseNames.length() {
         let caseName = caseNames[ci];
