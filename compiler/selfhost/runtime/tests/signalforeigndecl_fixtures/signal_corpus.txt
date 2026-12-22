@@ -1,0 +1,2 @@
+kill	fn kill(pid: i32, sig: i32) -> i32;	libc:kill
+rnx_process_kill	pub unsafe extern "C" fn rnx_process_kill(handle: i64, sig: i64) -> i64	libc:kill,std-child-kill

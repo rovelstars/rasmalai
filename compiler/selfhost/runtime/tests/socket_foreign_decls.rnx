@@ -1,0 +1,58 @@
+//! Phase 10an directed tests: RtSocketForeignDecls
+//! declaration data for the rnx_net_* / rnx_dns_*
+//! pocket in native/net.rs over the mio reactor.
+//! Signatures are pinned verbatim by the differential
+//! oracle in socketforeigndecl_oracle.rnx; these tests
+//! pin the lookup surface, the unsafe split, and the
+//! underlying mapping (verbatim libc reuseport record,
+//! stageb records where mio hides the syscall, reactor
+//! table records where no syscall is reached at all).
+import { RtSocketForeignDecls } from "../lib";
+
+test fn socketForeignDeclCountAndOrder(): Void {
+    assert(RtSocketForeignDecls.count() == 20, "cluster holds 20 declarations");
+    assert(RtSocketForeignDecls.indexOfSymbol("rnx_dns_lookup_error") == 0, "dns first");
+    assert(RtSocketForeignDecls.indexOfSymbol("rnx_net_connect_start") == 5, "connect_start index");
+    assert(RtSocketForeignDecls.indexOfSymbol("rnx_net_listener_bind_reuseport") == 11, "reuseport index");
+    assert(RtSocketForeignDecls.indexOfSymbol("rnx_net_take_error") == 19, "take_error last");
+    assert(RtSocketForeignDecls.indexOfSymbol("rnx_not_a_symbol") == -1, "missing symbol index");
+}
+
+test fn socketForeignDeclSignaturesVerbatim(): Void {
+    assert(RtSocketForeignDecls.signatureOf("rnx_net_connect_start") == "pub unsafe extern \"C\" fn rnx_net_connect_start(host: *const u8, port: i64) -> i64", "connect_start signature verbatim");
+    assert(RtSocketForeignDecls.signatureOf("rnx_net_listener_bind_reuseport") == "pub unsafe extern \"C\" fn rnx_net_listener_bind_reuseport(host: *const u8, port: i64) -> i64", "reuseport signature verbatim");
+    assert(RtSocketForeignDecls.signatureOf("rnx_dns_lookup_start") == "pub unsafe extern \"C\" fn rnx_dns_lookup_start(host: *const u8) -> i64", "dns_start signature verbatim");
+    assert(RtSocketForeignDecls.signatureOf("rnx_not_a_symbol") == "", "missing signature empty");
+}
+
+test fn socketForeignDeclUnsafePins(): Void {
+    let decls = RtSocketForeignDecls.all();
+    let i = 0;
+    while i < decls.length() {
+        assert(RtSocketForeignDecls.isUnsafe(decls[i].symbol), "all socket records pub unsafe: " + decls[i].symbol);
+        i = i + 1;
+    }
+    assert(!RtSocketForeignDecls.isUnsafe("rnx_not_a_symbol"), "missing symbol not unsafe");
+}
+
+test fn socketForeignDeclUnderlyingAndDump(): Void {
+    assert(RtSocketForeignDecls.underlyingOf("rnx_net_listener_bind_reuseport") == "libc:socket,setsockopt,bind,listen,fcntl", "reuseport libc verbatim");
+    let connTok = RtSocketForeignDecls.underlyingOf("rnx_net_connect_start");
+    assert(connTok.indexOf("stageb-libc-connect-not-rust-named") >= 0, "connect stageb token marked");
+    assert(connTok.indexOf("stageb-libc-socket-not-rust-named") >= 0, "connect socket stageb token marked");
+    let bindTok = RtSocketForeignDecls.underlyingOf("rnx_net_listener_bind");
+    assert(bindTok.indexOf("stageb-libc-bind-not-rust-named") >= 0, "bind stageb token marked");
+    assert(bindTok.indexOf("stageb-libc-listen-not-rust-named") >= 0, "listen stageb token marked");
+    assert(RtSocketForeignDecls.underlyingOf("rnx_net_listener_accept_start") == "stageb-libc-accept-not-rust-named", "accept stageb token");
+    assert(RtSocketForeignDecls.underlyingOf("rnx_net_recv_or_wait") == "stageb-reactor-request-not-rust-named", "recv_or_wait reactor request token");
+    assert(RtSocketForeignDecls.underlyingOf("rnx_dns_lookup_start") == "std-net-to-socket-addrs", "dns resolve std token");
+    assert(RtSocketForeignDecls.underlyingOf("rnx_net_recv_get") == "reactor-table-recv-buffer", "recv_get table token");
+    assert(RtSocketForeignDecls.underlyingOf("rnx_not_a_symbol") == "", "missing underlying empty");
+    let dump = RtSocketForeignDecls.dumpText();
+    assert(dump.length() > 0, "dump non-empty");
+    assert(dump.charCodeAt(dump.length() - 1) == 10, "dump ends with newline");
+    let lines = dump.split("\n");
+    assert(lines.length() == 21, "20 records plus trailing empty segment");
+    assert(lines[0].indexOf("rnx_dns_lookup_error\t") == 0, "first record symbol");
+    assert(lines[19].indexOf("rnx_net_take_error\t") == 0, "last record symbol");
+}

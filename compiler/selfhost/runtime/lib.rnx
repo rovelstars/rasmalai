@@ -27665,3 +27665,140 @@ export class RtControlForeignDecls {
         return parts.join("\n") + "\n";
     }
 }
+
+export class RtSignalForeignDecls {
+    static fn all(): Array<RtForeignDecl> {
+        let out: Array<RtForeignDecl> = [];
+        out.push(new RtForeignDecl("kill", "fn kill(pid: i32, sig: i32) -> i32;", "libc:kill"));
+        out.push(new RtForeignDecl("rnx_process_kill", "pub unsafe extern \"C\" fn rnx_process_kill(handle: i64, sig: i64) -> i64", "libc:kill,std-child-kill"));
+        return out;
+    }
+
+    static fn count(): Int {
+        return RtSignalForeignDecls.all().length();
+    }
+
+    static fn indexOfSymbol(symbol: String): Int {
+        let decls = RtSignalForeignDecls.all();
+        let i = 0;
+        while i < decls.length() {
+            if decls[i].symbol == symbol {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    static fn signatureOf(symbol: String): String {
+        let idx = RtSignalForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtSignalForeignDecls.all()[idx].signature;
+    }
+
+    static fn underlyingOf(symbol: String): String {
+        let idx = RtSignalForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtSignalForeignDecls.all()[idx].underlying;
+    }
+
+    static fn isUnsafe(symbol: String): Bool {
+        return RtSignalForeignDecls.indexOfSymbol(symbol) >= 0;
+    }
+
+    static fn dumpText(): String {
+        let decls = RtSignalForeignDecls.all();
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < decls.length() {
+            parts.push(decls[i].text());
+            i = i + 1;
+        }
+        if parts.length() == 0 {
+            return "";
+        }
+        return parts.join("\n") + "\n";
+    }
+}
+
+export class RtSocketForeignDecls {
+    static fn all(): Array<RtForeignDecl> {
+        let out: Array<RtForeignDecl> = [];
+        out.push(new RtForeignDecl("rnx_dns_lookup_error", "pub unsafe extern \"C\" fn rnx_dns_lookup_error(slot: i64) -> *mut u8", "reactor-table-dns-slot"));
+        out.push(new RtForeignDecl("rnx_dns_lookup_get", "pub unsafe extern \"C\" fn rnx_dns_lookup_get(slot: i64) -> *mut u8", "reactor-table-dns-slot"));
+        out.push(new RtForeignDecl("rnx_dns_lookup_start", "pub unsafe extern \"C\" fn rnx_dns_lookup_start(host: *const u8) -> i64", "std-net-to-socket-addrs"));
+        out.push(new RtForeignDecl("rnx_dns_lookup_wait", "pub unsafe extern \"C\" fn rnx_dns_lookup_wait(slot: i64) -> i64", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_net_close", "pub unsafe extern \"C\" fn rnx_net_close(handle: i64) -> i64", "reactor-table-close"));
+        out.push(new RtForeignDecl("rnx_net_connect_start", "pub unsafe extern \"C\" fn rnx_net_connect_start(host: *const u8, port: i64) -> i64", "stageb-libc-socket-not-rust-named,stageb-libc-connect-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_net_connect_wait", "pub unsafe extern \"C\" fn rnx_net_connect_wait(handle: i64) -> i64", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_net_error_text", "pub unsafe extern \"C\" fn rnx_net_error_text(handle: i64) -> *mut u8", "reactor-table-error-text"));
+        out.push(new RtForeignDecl("rnx_net_listener_accept_start", "pub unsafe extern \"C\" fn rnx_net_listener_accept_start(handle: i64) -> i64", "stageb-libc-accept-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_net_listener_accept_wait", "pub unsafe extern \"C\" fn rnx_net_listener_accept_wait(slot: i64) -> i64", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_net_listener_bind", "pub unsafe extern \"C\" fn rnx_net_listener_bind(host: *const u8, port: i64) -> i64", "stageb-libc-socket-not-rust-named,stageb-libc-bind-not-rust-named,stageb-libc-listen-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_net_listener_bind_reuseport", "pub unsafe extern \"C\" fn rnx_net_listener_bind_reuseport(host: *const u8, port: i64) -> i64", "libc:socket,setsockopt,bind,listen,fcntl"));
+        out.push(new RtForeignDecl("rnx_net_listener_close", "pub unsafe extern \"C\" fn rnx_net_listener_close(handle: i64) -> i64", "reactor-table-listener-close"));
+        out.push(new RtForeignDecl("rnx_net_listener_port", "pub unsafe extern \"C\" fn rnx_net_listener_port(handle: i64) -> i64", "reactor-table-listener-port"));
+        out.push(new RtForeignDecl("rnx_net_recv_array", "pub unsafe extern \"C\" fn rnx_net_recv_array(handle: i64, n: i64) -> *mut u8", "reactor-table-recv-buffer"));
+        out.push(new RtForeignDecl("rnx_net_recv_get", "pub unsafe extern \"C\" fn rnx_net_recv_get(handle: i64, idx: i64) -> i64", "reactor-table-recv-buffer"));
+        out.push(new RtForeignDecl("rnx_net_recv_or_wait", "pub unsafe extern \"C\" fn rnx_net_recv_or_wait(handle: i64, max: i64) -> i64", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_net_send_buf", "pub unsafe extern \"C\" fn rnx_net_send_buf(handle: i64, arr: *const u8) -> i64", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_net_send_or_wait", "pub unsafe extern \"C\" fn rnx_net_send_or_wait(handle: i64, byte: i64) -> i64", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_net_take_error", "pub unsafe extern \"C\" fn rnx_net_take_error(handle: i64) -> i64", "reactor-table-take-error"));
+        return out;
+    }
+
+    static fn count(): Int {
+        return RtSocketForeignDecls.all().length();
+    }
+
+    static fn indexOfSymbol(symbol: String): Int {
+        let decls = RtSocketForeignDecls.all();
+        let i = 0;
+        while i < decls.length() {
+            if decls[i].symbol == symbol {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    static fn signatureOf(symbol: String): String {
+        let idx = RtSocketForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtSocketForeignDecls.all()[idx].signature;
+    }
+
+    static fn underlyingOf(symbol: String): String {
+        let idx = RtSocketForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtSocketForeignDecls.all()[idx].underlying;
+    }
+
+    static fn isUnsafe(symbol: String): Bool {
+        let sig = RtSocketForeignDecls.signatureOf(symbol);
+        return sig.indexOf("pub unsafe extern") == 0;
+    }
+
+    static fn dumpText(): String {
+        let decls = RtSocketForeignDecls.all();
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < decls.length() {
+            parts.push(decls[i].text());
+            i = i + 1;
+        }
+        if parts.length() == 0 {
+            return "";
+        }
+        return parts.join("\n") + "\n";
+    }
+}

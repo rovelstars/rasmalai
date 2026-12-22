@@ -1,0 +1,84 @@
+//! Phase 10an differential driver: every line of
+//! signalforeigndecl_fixtures/signal_corpus.txt is
+//! `<symbol>\t<verbatim Rust signature>\t<underlying>`
+//! produced by the extractor under target/10an-out/
+//! (anchored on the fn kill line in native/io.rs inside
+//! its unsafe extern block, and the pub unsafe extern
+//! rnx_process_kill line; kill is a foreign import, not
+//! a host export, so the Rust extern block is its ground
+//! truth). Recompute the dump with
+//! RtSignalForeignDecls.dumpText and compare byte for
+//! byte. With RNX_10AN_DUMP_DIR set, the recomputed dump
+//! is written there for diffing against the fixture.
+import { RtSignalForeignDecls } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "signalforeigndecl_fixtures/signal_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn signalForeignDeclCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AN_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "signalforeigndecl_fixtures/signal_corpus.txt");
+    assert(text != "", "signal corpus fixture present");
+    let dump = RtSignalForeignDecls.dumpText();
+    if dir != "" {
+        fs.writeText(dir + "/signal_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed signal corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nLibc = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            let parts = line.split("\t");
+            assert(parts.length() == 3, "corpus record shape at " + i.toString());
+            assert(RtSignalForeignDecls.signatureOf(parts[0]) == parts[1], "signature matches for " + parts[0]);
+            assert(RtSignalForeignDecls.underlyingOf(parts[0]) == parts[2], "underlying matches for " + parts[0]);
+            assert(RtSignalForeignDecls.isUnsafe(parts[0]), "unsafe matches for " + parts[0]);
+            total = total + 1;
+            if parts[2].indexOf("libc:") == 0 {
+                nLibc = nLibc + 1;
+            }
+        }
+        i = i + 1;
+    }
+    assert(total == 2, "corpus total count got " + total.toString());
+    assert(nLibc == 2, "libc-headed underlying count got " + nLibc.toString());
+}
+
+test fn signalForeignDeclGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AN_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

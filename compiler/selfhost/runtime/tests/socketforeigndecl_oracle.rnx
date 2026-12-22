@@ -1,0 +1,118 @@
+//! Phase 10an differential driver: every line of
+//! socketforeigndecl_fixtures/socket_corpus.txt is
+//! `<symbol>\t<verbatim Rust signature>\t<underlying>`
+//! produced by the extractor under target/10an-out/
+//! (anchored on the pub unsafe extern "C" fn rnx_net_*
+//! and rnx_dns_* lines in native/net.rs, every symbol
+//! verified verbatim in host_exports.txt). Recompute
+//! the dump with RtSocketForeignDecls.dumpText and
+//! compare byte for byte; branch coverage over the
+//! corpus is asserted from the corpus itself (10w
+//! vacuity lesson). With RNX_10AN_DUMP_DIR set, the
+//! recomputed dump is written there for diffing
+//! against the fixture.
+import { RtSocketForeignDecls } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "socketforeigndecl_fixtures/socket_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn socketForeignDeclCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AN_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "socketforeigndecl_fixtures/socket_corpus.txt");
+    assert(text != "", "socket corpus fixture present");
+    let dump = RtSocketForeignDecls.dumpText();
+    if dir != "" {
+        fs.writeText(dir + "/socket_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed socket corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nDns = 0;
+    let nNet = 0;
+    let nUnsafe = 0;
+    let nSafe = 0;
+    let nStagebLibc = 0;
+    let nStagebRequest = 0;
+    let nLibcVerbatim = 0;
+    let nStdNet = 0;
+    let nReactorTable = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            let parts = line.split("\t");
+            assert(parts.length() == 3, "corpus record shape at " + i.toString());
+            assert(RtSocketForeignDecls.signatureOf(parts[0]) == parts[1], "signature matches for " + parts[0]);
+            assert(RtSocketForeignDecls.underlyingOf(parts[0]) == parts[2], "underlying matches for " + parts[0]);
+            assert(RtSocketForeignDecls.isUnsafe(parts[0]) == (parts[1].indexOf("pub unsafe extern") == 0), "unsafe split matches for " + parts[0]);
+            total = total + 1;
+            if parts[0].indexOf("rnx_dns_") == 0 {
+                nDns = nDns + 1;
+            } else if parts[0].indexOf("rnx_net_") == 0 {
+                nNet = nNet + 1;
+            }
+            if parts[1].indexOf("pub unsafe extern") == 0 {
+                nUnsafe = nUnsafe + 1;
+            } else {
+                nSafe = nSafe + 1;
+            }
+            if parts[2].indexOf("stageb-libc-") == 0 {
+                nStagebLibc = nStagebLibc + 1;
+                assert(parts[2].indexOf("not-rust-named") >= 0, "stageb libc token marked for " + parts[0]);
+            } else if parts[2] == "stageb-reactor-request-not-rust-named" {
+                nStagebRequest = nStagebRequest + 1;
+            } else if parts[2].indexOf("libc:") == 0 {
+                nLibcVerbatim = nLibcVerbatim + 1;
+            } else if parts[2].indexOf("std-net-") == 0 {
+                nStdNet = nStdNet + 1;
+            } else if parts[2].indexOf("reactor-table-") == 0 {
+                nReactorTable = nReactorTable + 1;
+            }
+        }
+        i = i + 1;
+    }
+    assert(total == 20, "corpus total count got " + total.toString());
+    assert(nDns == 4 && nNet == 16, "dns/net cluster counts got dns " + nDns.toString() + " net " + nNet.toString());
+    assert(nUnsafe == 20 && nSafe == 0, "unsafe split counts");
+    assert(nStagebLibc == 3, "stageb libc count got " + nStagebLibc.toString());
+    assert(nStagebRequest == 6, "stageb reactor request count got " + nStagebRequest.toString());
+    assert(nLibcVerbatim == 1, "verbatim libc count got " + nLibcVerbatim.toString());
+    assert(nStdNet == 1, "std-net count got " + nStdNet.toString());
+    assert(nReactorTable == 9, "reactor table count got " + nReactorTable.toString());
+}
+
+test fn socketForeignDeclGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AN_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

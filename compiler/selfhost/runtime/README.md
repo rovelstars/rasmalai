@@ -10003,3 +10003,308 @@ pure-declaration pocket (one verbatim extern in io.rs, header
 verified at `signal.h:112`), or the socket/epoll B1 declaration
 data if a larger slice is preferred; execution wiring for the
 42 fs/mmap records waits on the trampoline shape decision.
+
+## Slice 10an boundary: Stage B kill/signal and socket pockets (recorded before coding)
+
+Survey at HEAD 50f1cd71 over `compiler/runtime/src/native/io.rs`,
+`compiler/runtime/src/native/net.rs`,
+`compiler/runtime/src/reactor.rs`, `compiler/runtime/src/tls.rs`,
+`compiler/runtime/src/guard.rs`, `compiler/runtime/host_exports.txt`
+(452 names), and the system headers on this machine.
+
+### Kill/signal map
+
+Exactly one verbatim foreign extern serves the signal surface:
+io.rs:1987-1990,
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+Its only Rust consumer is `process_kill_impl` (io.rs:1992-2030):
+the unix arm resolves the child pid from the child table, calls
+`kill(pid as i32, sig as i32)` (io.rs:2005), and maps rc 0 to 1;
+the non-unix arm calls `child.kill()` instead. The exported
+consumer is `rnx_process_kill` (io.rs:2405, host_exports.txt:351),
+surfacing in stdlib as `Process.kill` over the raw
+`__rnx_process_kill` foreign declaration
+(`compiler/stdlib/src/process/lib.rnx:47,452`). `kill` itself is
+a foreign import, not a host export (the 10am longjmp shape);
+`rnx_process_kill` is a host export. No other `rnx_*` signal
+export exists: `__rnx_sched_signal`/`__rnx_sched_signal_error`
+(host_exports.txt:44-45) are scheduler wakeups, not OS signals,
+and stay out. The guard machinery names three more signal
+operations as `libc::` call sites with no verbatim extern line in
+this tree to anchor on (`libc::sigaltstack` guard.rs:64,
+`libc::sigaction` guard.rs:93, `libc::raise` guard.rs:113;
+headers `/usr/include/signal.h:333`, `:243`, `:123` verified on
+this machine): surveyed here, deferred named below, no records.
+
+Landing shape: `RtSignalForeignDecls` records both lines
+verbatim (the extern line including its trailing `;`, the
+`rnx_process_kill` line with the trailing body brace dropped per
+the 10al normalization). `isUnsafe` follows the 10am control
+precedent: true for every record in the set, because `kill` is
+unsafe by its enclosing `unsafe extern "C"` block (io.rs:1988)
+and `rnx_process_kill` is `pub unsafe extern` in its own right.
+Underlying tokens: `libc:kill` for the extern (Rust-named
+verbatim, header `/usr/include/signal.h:112`
+`extern int kill (__pid_t __pid, int __sig) __THROW;`), and
+`libc:kill,std-child-kill` for `rnx_process_kill`, naming both
+arms of `process_kill_impl` rather than claiming the wrapper is
+only `kill`.
+
+### Socket/epoll honesty classification
+
+The exported socket surface lives in `native/net.rs` as thin
+wrappers over `reactor.rs` (mio 1.x driver: `mio::Poll::new`
+reactor.rs:990, `mio::Waker` over `WAKE_TOKEN` reactor.rs:15,992,
+`mio::Registry::register`/`deregister`, `mio::net::TcpStream`/
+`TcpListener` entries, `mio::Token` handle map). Every
+`rnx_net_*` (16) and `rnx_dns_*` (4) signature is a single-line
+`pub unsafe extern "C" fn` over plain C types (`i64`, `*const u8`,
+`*mut u8`): the mio types (`Token`, `Waker`, `Registry`,
+`Events`) are internal to the impls and never appear in a
+signature, so all 20 records are honest declaration data today.
+Per record, by the Rust impl in `reactor.rs`:
+
+| Record(s) | Rust impl underneath | Token shape |
+|---|---|---|
+| `rnx_net_connect_start` | `mio::net::TcpStream::connect` (reactor.rs:1646,1782) plus `registry.register` (1658,1815); hostname path first resolves in a DNS worker | `stageb-libc-socket-not-rust-named,stageb-libc-connect-not-rust-named` |
+| `rnx_net_listener_bind` | `mio::net::TcpListener::bind` (reactor.rs:2194) plus register (2205) | `stageb-libc-socket-not-rust-named,stageb-libc-bind-not-rust-named,stageb-libc-listen-not-rust-named` |
+| `rnx_net_listener_bind_reuseport` | hand-rolled `libc::socket` (2099), `libc::setsockopt` SO_REUSEADDR/SO_REUSEPORT (2105), `libc::bind` (2141), `libc::listen` (2146), `libc::fcntl` O_NONBLOCK (2151-2152), then `TcpListener::from_raw_fd` | `libc:socket,setsockopt,bind,listen,fcntl` (Rust-named verbatim) |
+| `rnx_net_listener_accept_start` | `try_accept` -> `entry.listener.accept()` mio (reactor.rs:1297), accepted stream registered (1332) | `stageb-libc-accept-not-rust-named` |
+| `rnx_net_connect_wait`, `rnx_net_recv_or_wait`, `rnx_net_send_or_wait`, `rnx_net_send_buf`, `rnx_net_listener_accept_wait`, `rnx_dns_lookup_wait` | `submit_op`/`parked_wait` enqueue a `Request` and park on the `OpSlot` condvar (reactor.rs:1610-1618,1925-1940,2261-2264,2051-2062); the reactor thread's poll loop performs the actual connect/read/write/accept | `stageb-reactor-request-not-rust-named` |
+| `rnx_dns_lookup_start` | `resolve_host` over `(host, 0).to_socket_addrs()` (reactor.rs:1624) in a DNS worker | `std-net-to-socket-addrs` |
+| `rnx_net_recv_get`, `rnx_net_recv_array`, `rnx_net_close`, `rnx_net_error_text`, `rnx_net_take_error`, `rnx_net_listener_port`, `rnx_net_listener_close`, `rnx_dns_lookup_get`, `rnx_dns_lookup_error` | direct reads/removals on the reactor connection/socket/listener/DNS tables (`entry.read_buf`, `stream.take_error()`, `listener.local_addr()`, registry deregister) with no syscall of their own beyond what std/mio do internally | `reactor-table-*` per operation |
+
+Headers verified on this machine: `/usr/include/sys/socket.h`
+`socket` line 102, `bind` line 112, `connect` line 126,
+`setsockopt` line 277, `listen` line 296, `accept` line 306;
+`/usr/include/sys/epoll.h` `epoll_create1` line 115,
+`epoll_ctl` line 124, `epoll_wait` line 138. The epoll family is
+cluster-level Stage B data with no record claiming it yet (the
+10am `mprotect` precedent): no `rnx_*` signature names it, mio
+hides `epoll_create1`/`epoll_ctl`/`epoll_wait` inside
+`Poll::new` (reactor.rs:990), `registry.register` (1658,1815,
+2205,1332) and the poll loop, and `mio::Token`/`mio::Waker` have
+no libc spelling at all. The trampoline owes the mapping from
+the mio driver onto those three calls; recording them as the
+underlying token of a specific `rnx_net_*` record would invent
+a mapping the Rust text does not state.
+
+Deferred, named, with the exact blocker per record group:
+
+- `__rnx_reactor_bind_*` (10 hosted: connect/recv/send/recv_buf/
+  send_buf/accept/dns in reactor.rs:2281-2510, handshake/
+  tls_recv/tls_send in tls.rs:304-338; wasm/freestanding twins
+  in reactor_wasm.rs/freestanding_stub.rs): the underlying
+  operation is not a syscall but task binding over the reactor
+  request queue (`submit_op_bound`, `OpSlot::bind_task`), so no
+  honest underlying token exists; `__rnx_reactor_bind_recv_buf`
+  and `__rnx_reactor_bind_send_buf` are also multi-line
+  signatures (reactor.rs:2308,2336) with no single-line verbatim
+  form to anchor. Blocker: task/slot queue semantics plus the
+  mio poll driver (B2).
+- `rnx_tls_*` (8, host_exports.txt:442-449): rustls sessions over
+  `tls.rs`, no libc token at any layer. Blocker: foreign-crate
+  substrate permanently (survey row, 10al).
+- epoll_create1/epoll_ctl/epoll_wait as standalone records and
+  the guard `raise`/`sigaction`/`sigaltstack` tokens: no
+  verbatim extern line in this tree; header-verified targets
+  only. Blocker: trampoline shape (B2).
+
+Landing shape: `RtSocketForeignDecls` records the 20
+`rnx_net_*`/`rnx_dns_*` symbols in alphabetical order with the
+verbatim Rust signature line (trailing body brace dropped) and
+the token per the table (stageb split: socket+connect 1,
+socket+bind+listen 1, accept 1, reactor-request 6, all marked
+`not-rust-named`; 1 verbatim `libc:` reuseport record; 1
+`std-net-to-socket-addrs`; 9 `reactor-table-*`). All 20 are
+`pub unsafe extern` (20 unsafe, 0 safe). Equivalence is a
+fixture corpus under `tests/socketforeigndecl_fixtures/` (20
+lines) plus `tests/signalforeigndecl_fixtures/` (2 lines)
+generated by an oracle extractor (`target/10an-out/extract.py`,
+kept out of git) anchored on the net.rs/io.rs lines, asserting
+every `rnx_*` symbol verbatim in `host_exports.txt`, `kill`
+absent from it, and the socket/epoll/signal header lines above.
+Out: execution wiring, any `rustdep/`/`linker/`/`cli/` change,
+invented mio-free signatures, and claiming mio internals as
+libc tokens. Perf is n/a for declaration data; one smoke bench
+per the 10al precedent over both new registries.
+
+## Slice 10an: kill/signal and socket foreign-declaration pockets (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtSignalForeignDecls` in `lib.rnx` (+137 lines with item 2,
+   additive at end of file): 2 records.
+   `kill` carries the verbatim io.rs:1989 extern line including
+   the trailing `;` (`fn kill(pid: i32, sig: i32) -> i32;`),
+   underlying `libc:kill`, block-unsafe via the enclosing
+   `#[cfg(unix)] unsafe extern "C"` block (io.rs:1987-1990, the
+   10am longjmp precedent; `isUnsafe` returns true for every
+   record in the set). `rnx_process_kill` carries the verbatim
+   io.rs:2405 line with the trailing body brace dropped,
+   underlying `libc:kill,std-child-kill` naming both arms of
+   `process_kill_impl` (unix resolves the pid from the child
+   table then calls `kill`; non-unix calls `child.kill()`).
+   Lookup surface matches the control registry: `count`,
+   `indexOfSymbol`, `signatureOf`, `underlyingOf`, `isUnsafe`,
+   `dumpText`.
+2. `RtSocketForeignDecls`: declaration records for all 20
+   `rnx_net_*`/`rnx_dns_*` symbols in alphabetical order, each
+   with the verbatim single-line Rust signature (trailing body
+   brace dropped) and the boundary token: stageb split is
+   socket+connect 1 (`rnx_net_connect_start`), socket+bind+
+   listen 1 (`rnx_net_listener_bind`), accept 1
+   (`rnx_net_listener_accept_start`), reactor-request 6, all
+   marked `not-rust-named`; 1 verbatim `libc:` record
+   (`rnx_net_listener_bind_reuseport`:
+   `libc:socket,setsockopt,bind,listen,fcntl`, every name a
+   Rust `libc::` call site at reactor.rs:2099-2152); 1
+   `std-net-to-socket-addrs` (`rnx_dns_lookup_start` via
+   `resolve_host`); 9 `reactor-table-*`. All 20 records are
+   `pub unsafe extern` in Rust (20 unsafe, 0 safe); the mio
+   types (`Token`, `Waker`, `Registry`, `Events`) appear in no
+   signature and in no record. Same lookup surface, with the
+   prefix-rule `isUnsafe`.
+3. No Rust source was touched and no minimal hook was needed.
+   The parallel `rustdep/` work (abi fn-loop gate family) and
+   the four unstaged `benches/*.rnx` tweaks in the tree are
+   untouched.
+
+Equivalence evidence:
+
+- The oracle (`target/10an-out/extract.py`, kept out of git;
+  gated dump scratch removed after the run) anchors on the
+  `fn kill` line in `native/io.rs` (asserting the enclosing
+  `unsafe extern "C"` and `#[cfg(unix)]` lines), the
+  `rnx_process_kill` line in the same file, and every
+  `pub unsafe extern "C" fn rnx_net_*`/`rnx_dns_*` line in
+  `native/net.rs`, asserts `kill` is absent from
+  `host_exports.txt` while `rnx_process_kill` (line 351) and
+  all 20 socket symbols are present verbatim, and verifies
+  the header lines on this machine (`sys/socket.h` socket
+  102, bind 112, connect 126, setsockopt 277, listen 296,
+  accept 306; `sys/epoll.h` epoll_create1 115, epoll_ctl 124,
+  epoll_wait 138; `signal.h` kill 112, raise 123, sigaction
+  243, sigaltstack 333). It generated
+  `tests/signalforeigndecl_fixtures/signal_corpus.txt` (2
+  lines) and `tests/socketforeigndecl_fixtures/socket_corpus.txt`
+  (20 lines); generation ran twice byte-identical (md5
+  `133f0fd2d022d884465f792dab9f2cd7`,
+  `2ec88cdd1a4f5131e1490778516c4415`).
+  `tests/signalforeigndecl_oracle.rnx` and
+  `tests/socketforeigndecl_oracle.rnx` recompute both dumps
+  byte for byte and assert coverage classified from the
+  corpora itself: signal 2 total, 2 libc-headed, both unsafe;
+  socket 20 total, 4 dns + 16 net, 20 unsafe + 0 safe,
+  stageb-libc 3 (every token asserted to contain
+  `not-rust-named`), stageb reactor-request 6, verbatim
+  `libc:` 1, `std-net-` 1, `reactor-table-` 9. Gated dumps
+  (`RNX_10AN_DUMP_DIR`) diffed identical against both
+  fixtures, and the gated 10al/10am corpora (io, fs, mmap,
+  control) diffed identical in the same gated run.
+- Directed tests: `tests/signal_foreign_decls.rnx` (3: count
+  and order, verbatim signatures, block-unsafe and
+  underlying pins, dump shape) and
+  `tests/socket_foreign_decls.rnx` (4: count and block
+  indices, verbatim signatures, all-unsafe pins, underlying
+  mapping including the reuseport verbatim libc list and
+  every stageb marking, dump shape).
+- Regression: bounded `ForeignDecl` subset passes 26 tests
+  (10am capital-F set plus the 12 new: 3 signal directed,
+  2 signal oracle, 4 socket directed, 2 socket oracle,
+  1 bench), observed twice; bounded `foreignDecl` subset
+  passes 7 (the 10al io set, gated dump identical). The full
+  bounded `rnx test --project runtime` from
+  `compiler/selfhost` produced no summary inside its 120 s
+  bound on two attempts under load averaging 15-21 (both
+  exit 124, tails held only the usual vendor warnings, no
+  failures recorded). The expected count is 652 (640 prior
+  + 12 new); that count is not claimed as observed. Rerun
+  the full suite when the machine is quiet before relying
+  on it.
+
+Perf: n/a for declaration data; no hot path was touched and
+no pocket was rewired. `tests/bench_signal_socket_foreign_decls.rnx`
+smokes both registries (20,000 rounds over
+`all()`/`dumpText()`, 272 ms single-test time under load)
+only to catch accidental quadratic blowups in the registries
+themselves.
+
+Deviations and findings:
+
+- The epoll family (`epoll_create1` sys/epoll.h:115,
+  `epoll_ctl` :124, `epoll_wait` :138, all header-verified)
+  has no record: no `rnx_*` signature names it and mio hides
+  all three inside `Poll::new` (reactor.rs:990),
+  `registry.register` (1658,1815,2205,1332) and the poll
+  loop, so claiming any of them as a specific record's
+  underlying token would invent the trampoline's mapping.
+  Cluster-level Stage B target, deferred named (the 10am
+  `mprotect` precedent).
+- `__rnx_reactor_bind_*` (10 hosted) deferred named: their
+  underlying operation is task binding over the reactor
+  request queue (`submit_op_bound`, `OpSlot::bind_task`),
+  not a syscall, so no honest underlying token exists;
+  `__rnx_reactor_bind_recv_buf`/`_send_buf` are also
+  multi-line signatures (reactor.rs:2308,2336) with no
+  single-line verbatim form. `rnx_tls_*` (8) deferred named:
+  rustls sessions, no libc token at any layer. The guard
+  `raise`/`sigaction`/`sigaltstack` libc call sites
+  (guard.rs:64,93,113) are surveyed-not-recorded: no
+  verbatim extern line in this tree anchors them.
+- `rnx_process_kill`'s token names both impl arms
+  (`libc:kill,std-child-kill`) instead of claiming the
+  wrapper is only `kill`: the unix arm does child-table
+  pid resolution plus already-exited checks before the
+  `kill` call, and the non-unix arm never reaches `kill`.
+- Test-subset filters are case-sensitive on test-function
+  names: `ForeignDecl` selects the capital-F sets (10am
+  control/fs plus 10an) and misses the 10al lowercase
+  `foreignDecl*` tests; both subsets were run to cover the
+  gated corpora.
+
+Files: `lib.rnx` (+137 lines: `RtSignalForeignDecls`,
+`RtSocketForeignDecls`), `tests/signal_foreign_decls.rnx`
+(39), `tests/signalforeigndecl_oracle.rnx` (84),
+`tests/socket_foreign_decls.rnx` (58),
+`tests/socketforeigndecl_oracle.rnx` (118),
+`tests/bench_signal_socket_foreign_decls.rnx` (32),
+`tests/signalforeigndecl_fixtures/signal_corpus.txt` (2
+lines), `tests/socketforeigndecl_fixtures/socket_corpus.txt`
+(20 lines), this README section (boundary plus landed).
+Verification: bounded ForeignDecl subset 26 passed (twice),
+bounded foreignDecl subset 7 passed, all six gated corpora
+(io/fs/mmap/control/signal/socket) identical, oracle
+generation twice byte-identical, all 21 `rnx_*` symbols
+verbatim in `host_exports.txt`, `kill` absent from it,
+`rnx fmt --check` clean on touched rnx files. Full suite:
+two 120 s attempts produced no summary under load (see
+above); no Rust tiers were needed (no Rust touched).
+
+Deferred, named: execution wiring (the trampoline mapping
+each record onto its underlying operation, including the
+mio driver onto socket/connect/bind/listen/accept plus
+epoll_create1/epoll_ctl/epoll_wait and the memmap2 flags/
+protections question from 10am), `__rnx_reactor_bind_*`
+declaration data (blocker: task/slot queue semantics plus
+multi-line signatures, above), `rnx_tls_*` (blocker:
+rustls substrate), the guard signal tokens (blocker: no
+verbatim extern anchor), the type-name registry decisions
+(ranked item 6, still no consumer), box-identity
+unification (ranked item 7), and the substrate/decision
+items (ii)/(iii) in the 10ai boundary.
+Declarations-as-data with equivalence tests remains the
+landing pattern until a trampoline shape is chosen.
+
+Recommended 10ao: rerun the full bounded runtime suite to
+close the 652 count once the parallel load clears, then
+the trampoline-shape decision (execution wiring for the
+10al/10am/10an declaration records: io 15 + fs 42 + control
+2 + signal 2 + socket 20 = 81 records), or the
+`__rnx_reactor_bind_*` honesty call if a consumer needs
+those signatures as data.

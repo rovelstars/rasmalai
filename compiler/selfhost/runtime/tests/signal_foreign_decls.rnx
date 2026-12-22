@@ -1,0 +1,39 @@
+//! Phase 10an directed tests: RtSignalForeignDecls
+//! declaration data for the kill extern pocket in
+//! native/io.rs and its exported consumer
+//! rnx_process_kill. Signatures are pinned verbatim by
+//! the differential oracle in
+//! signalforeigndecl_oracle.rnx; these tests pin the
+//! lookup surface and the block-unsafe spelling. The
+//! child-table lookup and the non-unix std arm stay in
+//! the substrate and are not modeled here.
+import { RtSignalForeignDecls } from "../lib";
+
+test fn signalForeignDeclCountAndOrder(): Void {
+    assert(RtSignalForeignDecls.count() == 2, "cluster holds 2 declarations");
+    assert(RtSignalForeignDecls.indexOfSymbol("kill") == 0, "kill first");
+    assert(RtSignalForeignDecls.indexOfSymbol("rnx_process_kill") == 1, "rnx_process_kill second");
+    assert(RtSignalForeignDecls.indexOfSymbol("rnx_not_a_symbol") == -1, "missing symbol index");
+}
+
+test fn signalForeignDeclSignaturesVerbatim(): Void {
+    assert(RtSignalForeignDecls.signatureOf("kill") == "fn kill(pid: i32, sig: i32) -> i32;", "kill signature verbatim");
+    assert(RtSignalForeignDecls.signatureOf("rnx_process_kill") == "pub unsafe extern \"C\" fn rnx_process_kill(handle: i64, sig: i64) -> i64", "rnx_process_kill signature verbatim");
+    assert(RtSignalForeignDecls.signatureOf("rnx_not_a_symbol") == "", "missing signature empty");
+}
+
+test fn signalForeignDeclUnsafeUnderlyingDump(): Void {
+    assert(RtSignalForeignDecls.isUnsafe("kill"), "kill unsafe by extern block");
+    assert(RtSignalForeignDecls.isUnsafe("rnx_process_kill"), "rnx_process_kill pub unsafe");
+    assert(!RtSignalForeignDecls.isUnsafe("rnx_not_a_symbol"), "missing symbol not unsafe");
+    assert(RtSignalForeignDecls.underlyingOf("kill") == "libc:kill", "kill underlying token");
+    assert(RtSignalForeignDecls.underlyingOf("rnx_process_kill") == "libc:kill,std-child-kill", "consumer underlying token names both arms");
+    assert(RtSignalForeignDecls.underlyingOf("rnx_not_a_symbol") == "", "missing underlying empty");
+    let dump = RtSignalForeignDecls.dumpText();
+    assert(dump.length() > 0, "dump non-empty");
+    assert(dump.charCodeAt(dump.length() - 1) == 10, "dump ends with newline");
+    let lines = dump.split("\n");
+    assert(lines.length() == 3, "2 records plus trailing empty segment");
+    assert(lines[0].indexOf("kill\t") == 0, "first record symbol");
+    assert(lines[1].indexOf("rnx_process_kill\t") == 0, "second record symbol");
+}
