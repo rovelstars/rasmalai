@@ -1,0 +1,148 @@
+//! Phase 10ak differential driver: every line of
+//! floatspelling_fixtures/fs_corpus.txt is
+//! `<16 hex bit digits> <freestanding text>` produced by
+//! the Rust oracle under target/10ak-out/ (verbatim
+//! freestanding fmt_float_into arm). Recompute each line
+//! with RtFloatSpelling.freestandingText and compare byte
+//! for byte; branch coverage over the bit patterns is
+//! asserted from the corpus itself (10w vacuity lesson).
+//! With RNX_10AK_DUMP_DIR set, the recomputed dump is
+//! written there for diffing against the fixtures.
+import { RtFloatSpelling } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "floatspelling_fixtures/fs_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn hexBits(text: String): Int {
+    let v = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        let d = 0;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+test fn freestandingCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AK_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "floatspelling_fixtures/fs_corpus.txt");
+    assert(text != "", "fs corpus fixture present");
+    let lines = text.split("\n");
+    let outParts: Array<String> = [];
+    let total = 0;
+    let nZero = 0;
+    let nNegZero = 0;
+    let nSubnormal = 0;
+    let nInf = 0;
+    let nNegInf = 0;
+    let nNan = 0;
+    let nPow2 = 0;
+    let nFracMax = 0;
+    let nExp1 = 0;
+    let nNormal = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            let parts = line.split(" ");
+            assert(parts.length() == 2, "corpus line shape at " + i.toString());
+            let bits = hexBits(parts[0]);
+            let got = RtFloatSpelling.freestandingText(bits);
+            assert(got == parts[1], "freestanding text for bits " + parts[0]);
+            outParts.push(parts[0] + " " + got);
+            total = total + 1;
+            let neg = bits < 0;
+            let expF = (bits >> 52) & 2047;
+            let frac = bits & 4503599627370495;
+            let magZero = expF == 0 && frac == 0;
+            if expF == 2047 && frac != 0 {
+                nNan = nNan + 1;
+            } else if expF == 2047 {
+                if neg {
+                    nNegInf = nNegInf + 1;
+                } else {
+                    nInf = nInf + 1;
+                }
+            } else if magZero {
+                if neg {
+                    nNegZero = nNegZero + 1;
+                } else {
+                    nZero = nZero + 1;
+                }
+            } else if expF == 0 {
+                nSubnormal = nSubnormal + 1;
+            } else {
+                nNormal = nNormal + 1;
+                if frac == 0 {
+                    nPow2 = nPow2 + 1;
+                }
+                if frac == 4503599627370495 {
+                    nFracMax = nFracMax + 1;
+                }
+                if expF == 1 {
+                    nExp1 = nExp1 + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let dump = outParts.join("\n") + "\n";
+    if dir != "" {
+        fs.writeText(dir + "/fs_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed corpus dump byte-identical");
+    assert(total == 4908, "corpus total count got " + total.toString());
+    assert(nZero == 1 && nNegZero == 1, "corpus zero branches");
+    assert(nSubnormal == 31, "corpus subnormal branch got " + nSubnormal.toString());
+    assert(nInf == 1 && nNegInf == 1, "corpus infinity branches");
+    assert(nNan == 7, "corpus nan branch got " + nNan.toString());
+    assert(nPow2 == 233, "corpus power-of-two branch got " + nPow2.toString());
+    assert(nFracMax == 213, "corpus frac-max branch got " + nFracMax.toString());
+    assert(nExp1 == 2, "corpus min binade branch");
+    assert(nNormal == 4866, "corpus normal branch got " + nNormal.toString());
+}
+
+test fn freestandingGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AK_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

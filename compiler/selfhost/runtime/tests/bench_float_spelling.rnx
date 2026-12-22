@@ -1,0 +1,88 @@
+//! Phase 10ak perf smoke: freestanding float spelling
+//! throughput over the committed bit-pattern corpus
+//! (4908 patterns, 2 repetitions) against the Rust oracle
+//! bench mode under target/10ak-out/ (same corpus, same
+//! checksum fold: per text byte `chk = chk * 1099511628211
+//! + byte`, then `chk += len`, wrapping). Skips silently
+//! when the corpus fixture is absent.
+import { RtFloatSpelling } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Clock } from "@std/time";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "floatspelling_fixtures/fs_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn hexBits(text: String): Int {
+    let v = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        let d = 0;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+test fn benchFreestandingFloatSpelling(): Void {
+    let root = fixturesRoot();
+    if root == "" {
+        return;
+    }
+    let data = fs.readBytes(root + "floatspelling_fixtures/fs_corpus.txt");
+    if !data.isOk() {
+        return;
+    }
+    let bytes = data.unwrap();
+    let text = bytes.readString(0, bytes.length());
+    let lines = text.split("\n");
+    let allBits: Array<Int> = [];
+    let i = 0;
+    while i < lines.length() {
+        if lines[i].length() > 0 {
+            let parts = lines[i].split(" ");
+            allBits.push(hexBits(parts[0]));
+        }
+        i = i + 1;
+    }
+    let chk = 0;
+    let start = Clock.mono();
+    let rep = 0;
+    while rep < 2 {
+        let k = 0;
+        while k < allBits.length() {
+            let t = RtFloatSpelling.freestandingText(allBits[k]);
+            let j = 0;
+            while j < t.length() {
+                chk = chk * 1099511628211 + t.charCodeAt(j);
+                j = j + 1;
+            }
+            chk = chk + t.length();
+            k = k + 1;
+        }
+        rep = rep + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("float spelling bench corpus=" + allBits.length().toString() + " reps=2 checksum=" + chk.toString() + " ms=" + elapsed.toString());
+    assert(allBits.length() == 4908, "bench corpus size");
+    assert(chk == 7897746417504132772, "bench checksum matches the Rust oracle");
+}

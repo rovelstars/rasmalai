@@ -3345,6 +3345,383 @@ fn rtDisplayF32(x: Float32): String {
     return text;
 }
 
+export class RtFloatDecimal {
+    let digits: Array<Int>;
+    let base: Int;
+
+    init(digitsIn: Array<Int>, baseIn: Int) {
+        this.digits = digitsIn;
+        this.base = baseIn;
+    }
+}
+
+export class RtFloatME {
+    let m: Int;
+    let e: Int;
+
+    init(mIn: Int, eIn: Int) {
+        this.m = mIn;
+        this.e = eIn;
+    }
+}
+
+fn rtFloatLimbsOf(m: Int): Array<Int> {
+    let hi = m >> 32;
+    let lo = m & 4294967295;
+    if hi == 0 {
+        return[lo];
+    }
+    return[lo, hi];
+}
+
+fn rtFloatCopyInts(src: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < src.length() {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rtFloatDigitsOfBig(bigIn: Array<Int>): Array<Int> {
+    let work = rtFloatCopyInts(bigIn);
+    let chunks: Array<Int> = [];
+    let more = true;
+    while more {
+        if work.length() == 1 {
+            if work[0] == 0 {
+                more = false;
+            }
+        }
+        if more {
+            let r = bigDivSmall(work, 1000000000);
+            chunks.push(r);
+        }
+    }
+    let digits: Array<Int> = [];
+    let ci = chunks.length() - 1;
+    while ci >= 0 {
+        let chunk = chunks[ci];
+        let tmp: Array<Int> = [];
+        if ci == chunks.length() - 1 {
+            let c = chunk;
+            if c == 0 {
+                tmp.push(0);
+            }
+            while c > 0 {
+                tmp.push(c % 10);
+                c = c / 10;
+            }
+        } else {
+            let c = chunk;
+            let k = 0;
+            while k < 9 {
+                tmp.push(c % 10);
+                c = c / 10;
+                k = k + 1;
+            }
+        }
+        let j = tmp.length() - 1;
+        while j >= 0 {
+            digits.push(tmp[j]);
+            j = j - 1;
+        }
+        ci = ci - 1;
+    }
+    if digits.length() == 0 {
+        digits.push(0);
+    }
+    return digits;
+}
+
+fn rtFloatScaledDecimal(m: Int, e: Int): RtFloatDecimal {
+    let big = rtFloatLimbsOf(m);
+    let base = 0;
+    if e >= 0 {
+        let rem = e;
+        while rem >= 30 {
+            bigMulSmall(big, 1073741824);
+            rem = rem - 30;
+        }
+        if rem > 0 {
+            let f = 1;
+            let i = 0;
+            while i < rem {
+                f = f * 2;
+                i = i + 1;
+            }
+            bigMulSmall(big, f);
+        }
+    } else {
+        base = e;
+        let rem = 0 - e;
+        while rem >= 13 {
+            bigMulSmall(big, 1220703125);
+            rem = rem - 13;
+        }
+        if rem > 0 {
+            let f = 1;
+            let i = 0;
+            while i < rem {
+                f = f * 5;
+                i = i + 1;
+            }
+            bigMulSmall(big, f);
+        }
+    }
+    return new RtFloatDecimal(rtFloatDigitsOfBig(big), base);
+}
+
+fn rtFloatDecodeMag(mag: Int): RtFloatME {
+    let expF = (mag >> 52) & 2047;
+    let frac = mag & 4503599627370495;
+    if expF == 0 {
+        return new RtFloatME(frac, -1074);
+    }
+    return new RtFloatME(frac + 4503599627370496, expF - 1075);
+}
+
+fn rtFloatMidpoint(a: RtFloatME, b: RtFloatME): RtFloatDecimal {
+    let emin = a.e;
+    if b.e < emin {
+        emin = b.e;
+    }
+    let am = a.m;
+    let i = emin;
+    while i < a.e {
+        am = am * 2;
+        i = i + 1;
+    }
+    let bm = b.m;
+    let j = emin;
+    while j < b.e {
+        bm = bm * 2;
+        j = j + 1;
+    }
+    return rtFloatScaledDecimal(am + bm, emin - 1);
+}
+
+fn rtFloatCmpDec(d1: Array<Int>, e1: Int, d2: Array<Int>, e2: Int): Int {
+    let f1 = e1 + d1.length() - 1;
+    let f2 = e2 + d2.length() - 1;
+    if f1 > f2 {
+        return 1;
+    }
+    if f1 < f2 {
+        return 0 - 1;
+    }
+    let n = d1.length();
+    if d2.length() > n {
+        n = d2.length();
+    }
+    let i = 0;
+    while i < n {
+        let a = 0;
+        if i < d1.length() {
+            a = d1[i];
+        }
+        let b = 0;
+        if i < d2.length() {
+            b = d2[i];
+        }
+        if a > b {
+            return 1;
+        }
+        if a < b {
+            return 0 - 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn rtFloatIncDec(dIn: Array<Int>, e: Int): RtFloatDecimal {
+    let d = rtFloatCopyInts(dIn);
+    let carry = 1;
+    let i = d.length() - 1;
+    while i >= 0 {
+        if carry == 1 {
+            let v = d[i] + 1;
+            if v == 10 {
+                d[i] = 0;
+            } else {
+                d[i] = v;
+                carry = 0;
+            }
+        }
+        i = i - 1;
+    }
+    if carry == 1 {
+        let out: Array<Int> = [1];
+        let j = 0;
+        while j < d.length() {
+            out.push(0);
+            j = j + 1;
+        }
+        return new RtFloatDecimal(out, e);
+    }
+    return new RtFloatDecimal(d, e);
+}
+
+fn rtFloatInInterval(cand: RtFloatDecimal, low: RtFloatDecimal, high: RtFloatDecimal, inclusive: Bool): Bool {
+    let cl = rtFloatCmpDec(cand.digits, cand.base, low.digits, low.base);
+    if cl < 0 {
+        return false;
+    }
+    if cl == 0 {
+        if !inclusive {
+            return false;
+        }
+    }
+    let ch = rtFloatCmpDec(cand.digits, cand.base, high.digits, high.base);
+    if ch > 0 {
+        return false;
+    }
+    if ch == 0 {
+        if !inclusive {
+            return false;
+        }
+    }
+    return true;
+}
+
+export class RtFloatSpelling {
+    static fn text(bits: Int, freestanding: Bool): String {
+        if freestanding {
+            return RtFloatSpelling.freestandingText(bits);
+        }
+        return Float.fromBits(bits).toString();
+    }
+
+    static fn hostedText(bits: Int): String {
+        return rtDisplayFloat(Float.fromBits(bits));
+    }
+
+    static fn freestandingText(bits: Int): String {
+        let neg = bits < 0;
+        let mag = bits & 9223372036854775807;
+        let expF = (mag >> 52) & 2047;
+        let frac = mag & 4503599627370495;
+        if expF == 2047 {
+            if frac == 0 {
+                if neg {
+                    return "-inf";
+                }
+                return "inf";
+            }
+            return "NaN";
+        }
+        if mag == 0 {
+            if neg {
+                return "-0";
+            }
+            return "0";
+        }
+        let me = rtFloatDecodeMag(mag);
+        let exact = rtFloatScaledDecimal(me.m, me.e);
+        let low = rtFloatMidpoint(me, rtFloatDecodeMag(mag - 1));
+        let high = rtFloatMidpoint(me, rtFloatDecodeMag(mag + 1));
+        let inclusive = (me.m & 1) == 0;
+        let digs = exact.digits;
+        let firstExp = exact.base + digs.length() - 1;
+        let chosen = new RtFloatDecimal([0], 0);
+        let found = false;
+        let p = 1;
+        while p <= 17 {
+            if !found {
+                let floorD: Array<Int> = [];
+                let i = 0;
+                while i < p {
+                    let d = 0;
+                    if i < digs.length() {
+                        d = digs[i];
+                    }
+                    floorD.push(d);
+                    i = i + 1;
+                }
+                let ec = firstExp - p + 1;
+                let up = false;
+                if p < digs.length() {
+                    let fd = digs[p];
+                    if fd > 5 {
+                        up = true;
+                    } else if fd == 5 {
+                        up = true;
+                    }
+                }
+                let rounded = new RtFloatDecimal(floorD, ec);
+                if up {
+                    rounded = rtFloatIncDec(floorD, ec);
+                }
+                let other = new RtFloatDecimal(floorD, ec);
+                if !up {
+                    other = rtFloatIncDec(floorD, ec);
+                }
+                if rtFloatInInterval(rounded, low, high, inclusive) {
+                    chosen = rounded;
+                    found = true;
+                } else if rtFloatInInterval(other, low, high, inclusive) {
+                    chosen = other;
+                    found = true;
+                }
+            }
+            p = p + 1;
+        }
+        let digits = rtFloatCopyInts(chosen.digits);
+        let ec2 = chosen.base;
+        let stripping = true;
+        while stripping {
+            if digits.length() <= 1 {
+                stripping = false;
+            } else if digits[digits.length() - 1] != 0 {
+                stripping = false;
+            } else {
+                digits.pop();
+                ec2 = ec2 + 1;
+            }
+        }
+        let fe = ec2 + digits.length() - 1;
+        let parts: Array<String> = [];
+        if neg {
+            parts.push("-");
+        }
+        if fe >= 0 {
+            let intLen = fe + 1;
+            let i = 0;
+            while i < intLen {
+                let d = 0;
+                if i < digits.length() {
+                    d = digits[i];
+                }
+                parts.push(ByteBuffer.fromArray([48 + d]).readString(0, 1));
+                i = i + 1;
+            }
+            if digits.length() > intLen {
+                parts.push(".");
+                let j = intLen;
+                while j < digits.length() {
+                    parts.push(ByteBuffer.fromArray([48 + digits[j]]).readString(0, 1));
+                    j = j + 1;
+                }
+            }
+        } else {
+            parts.push("0.");
+            let z = 0;
+            while z < 0 - fe - 1 {
+                parts.push("0");
+                z = z + 1;
+            }
+            let j = 0;
+            while j < digits.length() {
+                parts.push(ByteBuffer.fromArray([48 + digits[j]]).readString(0, 1));
+                j = j + 1;
+            }
+        }
+        return parts.join("");
+    }
+}
+
 fn rtSignExtend32(v: Int): Int {
     let low = v & 4294967295;
     if low >= 2147483648 {
@@ -3871,7 +4248,21 @@ export class RtValues {
         return parts.join("");
     }
 
+    static fn displayVariant(v: RtValue, freestanding: Bool): String {
+        let parts: Array<String> = [];
+        RtValues.displayIntoMode(v, parts, freestanding);
+        return parts.join("");
+    }
+
     static fn displayInto(v: RtValue, parts: Array<String>): Void {
+        RtValues.displayIntoMode(v, parts, false);
+    }
+
+    static fn displayIntoVariant(v: RtValue, parts: Array<String>, freestanding: Bool): Void {
+        RtValues.displayIntoMode(v, parts, freestanding);
+    }
+
+    static fn displayIntoMode(v: RtValue, parts: Array<String>, freestanding: Bool): Void {
         let t = v.tag;
         if t == RT_TAG_INT {
             parts.push(v.a.toString());
@@ -3882,7 +4273,7 @@ export class RtValues {
             return;
         }
         if t == RT_TAG_FLOAT {
-            parts.push(rtDisplayFloat(Float.fromBits(v.a)));
+            parts.push(RtFloatSpelling.text(v.a, freestanding));
             return;
         }
         if t == RT_TAG_BOOL {
@@ -3916,7 +4307,7 @@ export class RtValues {
                 if i > 0 {
                     parts.push(", ");
                 }
-                RtValues.displayInto(v.items[i], parts);
+                RtValues.displayIntoMode(v.items[i], parts, freestanding);
                 i = i + 1;
             }
             parts.push(")");
@@ -3931,7 +4322,7 @@ export class RtValues {
                     if i > 0 {
                         parts.push(", ");
                     }
-                    RtValues.displayInto(v.items[i], parts);
+                    RtValues.displayIntoMode(v.items[i], parts, freestanding);
                     i = i + 1;
                 }
                 parts.push(")");
@@ -23956,6 +24347,7 @@ export class RtPrettyCache {
 export class RtPrettyPlain {
     let decode: RtAnyDecode;
     let color: Bool;
+    let freestanding: Bool;
     let stack: Array<Int>;
     let kindAddr: Array<Int>;
     let kindWords: Array<Int>;
@@ -23979,6 +24371,7 @@ export class RtPrettyPlain {
     init(decode: RtAnyDecode) {
         this.decode = decode;
         this.color = false;
+        this.freestanding = false;
         this.stack = [];
         this.kindAddr = [];
         this.kindWords = [];
@@ -24487,6 +24880,10 @@ export class RtPrettyPlain {
         rtPrettyPaint(this.color, "36", text, parts);
     }
 
+    fn floatTextOf(bits: Int): String {
+        return RtFloatSpelling.text(bits, this.freestanding);
+    }
+
     fn paintStr(text: String, parts: Array<String>): Void {
         rtPrettyPaint(this.color, "32", text, parts);
     }
@@ -24520,7 +24917,7 @@ export class RtPrettyPlain {
                 this.paintBool("false", parts);
             }
         } else if marker == 3 {
-            this.paintNum(rtDisplayFloat(Float.fromBits(payload)), parts);
+            this.paintNum(this.floatTextOf(payload), parts);
         } else if payload == 0 {
             this.paintBool("null", parts);
         } else {
@@ -24586,7 +24983,7 @@ export class RtPrettyPlain {
                 this.paintBool("false", parts);
             }
         } else if kind == RT_KIND_FLOAT {
-            this.paintNum(rtDisplayFloat(Float.fromBits(bits)), parts);
+            this.paintNum(this.floatTextOf(bits), parts);
         } else if kind == RT_KIND_STR {
             if bits == 0 {
                 this.paintBool("null", parts);
@@ -24754,7 +25151,7 @@ export class RtPrettyPlain {
                 }
             } else if rtPrettyStartsWith(kind, "float=") {
                 let bits = rtPrettyParseU64(kind.slice(6, kind.length()));
-                this.paintNum(rtDisplayFloat(Float.fromBits(bits)), parts);
+                this.paintNum(this.floatTextOf(bits), parts);
             } else if rtPrettyStartsWith(kind, "str=") {
                 let v = kind.slice(4, kind.length());
                 if v.indexOf("\\") >= 0 {
@@ -24952,7 +25349,7 @@ export class RtPrettyPlain {
             return "false";
         }
         if tag == RT_PRETTY_TAG_FLOAT {
-            return rtDisplayFloat(Float.fromBits(bits));
+            return this.floatTextOf(bits);
         }
         if tag == RT_PRETTY_TAG_STR {
             if bits == 0 {
@@ -24961,6 +25358,30 @@ export class RtPrettyPlain {
             return this.strTextOf(bits);
         }
         return this.prettyAnyPlain(bits);
+    }
+
+    fn prettyScalarTaggedVariant(bits: Int, tag: Int, freestanding: Bool): String {
+        let saved = this.freestanding;
+        this.freestanding = freestanding;
+        let out = this.prettyScalarTagged(bits, tag);
+        this.freestanding = saved;
+        return out;
+    }
+
+    fn prettyAnyVariant(bits: Int, freestanding: Bool): String {
+        let saved = this.freestanding;
+        this.freestanding = freestanding;
+        let out = this.prettyAnyPlain(bits);
+        this.freestanding = saved;
+        return out;
+    }
+
+    fn prettyAnyColoredVariant(bits: Int, color: Bool, freestanding: Bool): String {
+        let saved = this.freestanding;
+        this.freestanding = freestanding;
+        let out = this.prettyAnyColored(bits, color);
+        this.freestanding = saved;
+        return out;
     }
 }
 
@@ -25089,6 +25510,7 @@ export class RtPrettyCtx {
 export class RtValuePretty {
     let ctx: RtPrettyCtx;
     let color: Bool;
+    let freestanding: Bool;
     let stackKind: Array<Int>;
     let stackA: Array<Int>;
     let stackB: Array<Int>;
@@ -25097,6 +25519,7 @@ export class RtValuePretty {
     init(ctx: RtPrettyCtx) {
         this.ctx = ctx;
         this.color = false;
+        this.freestanding = false;
         this.stackKind = [];
         this.stackA = [];
         this.stackB = [];
@@ -25151,8 +25574,28 @@ export class RtValuePretty {
         return this.prettyColored(v, RtPrettyProfile.colorOn(profile, isTty));
     }
 
+    fn prettyVariant(v: RtValue, freestanding: Bool): String {
+        let saved = this.freestanding;
+        this.freestanding = freestanding;
+        let out = this.pretty(v);
+        this.freestanding = saved;
+        return out;
+    }
+
+    fn prettyColoredVariant(v: RtValue, color: Bool, freestanding: Bool): String {
+        let saved = this.freestanding;
+        this.freestanding = freestanding;
+        let out = this.prettyColored(v, color);
+        this.freestanding = saved;
+        return out;
+    }
+
     fn paintNumV(text: String, parts: Array<String>): Void {
         rtPrettyPaint(this.color, "36", text, parts);
+    }
+
+    fn floatTextOfV(bits: Int): String {
+        return RtFloatSpelling.text(bits, this.freestanding);
     }
 
     fn paintStrV(text: String, parts: Array<String>): Void {
@@ -25182,7 +25625,7 @@ export class RtValuePretty {
             return;
         }
         if t == RT_TAG_FLOAT {
-            this.paintNumV(rtDisplayFloat(Float.fromBits(v.a)), parts);
+            this.paintNumV(this.floatTextOfV(v.a), parts);
             return;
         }
         if t == RT_TAG_BOOL {
@@ -25555,7 +25998,7 @@ export class RtValuePretty {
             return;
         }
         if k.tag == 1 {
-            this.paintNumV(rtDisplayFloat(Float.fromBits(k.a)), parts);
+            this.paintNumV(this.floatTextOfV(k.a), parts);
             return;
         }
         if k.tag == 2 {

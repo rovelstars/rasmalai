@@ -1,0 +1,165 @@
+//! Phase 10ak directed tests: freestanding float spelling
+//! (RtFloatSpelling) and its pretty/display arms. The Rust
+//! `fmt_float` tests in native/common.rs port 1:1 in
+//! freestanding form (`fmt_float_into_matches_old_oracle`
+//! with the freestanding oracle arm; the hosted-only
+//! `fmt_float_edge_spellings` pins the hosted entry
+//! unchanged instead). Walker and display variant entries
+//! are pinned against the plain hosted entries.
+import {
+    RtAnyDecode,
+    RtArena,
+    RtArrayTable,
+    RtFloatSpelling,
+    RtGenericMapTable,
+    RtHeapModel,
+    RtPrettyCtx,
+    RtPrettyPlain,
+    RtValuePretty,
+    RtValues
+} from "../lib";
+
+fn hexBits(text: String): Int {
+    let v = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        let d = 0;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn minSubnormalText(): String {
+    let s = "0.";
+    let i = 0;
+    while i < 323 {
+        s = s + "0";
+        i = i + 1;
+    }
+    return s + "5";
+}
+
+fn freshPlain(): RtPrettyPlain {
+    return new RtPrettyPlain(new RtAnyDecode(new RtHeapModel(false, true)));
+}
+
+test fn freestandingMatchesOldOracleList(): Void {
+    let vals: Array<Float> = [Float(0.0), Float(-0.0), Float(1.0), Float(1.5), Float(-2.25), Float(1e20), Float(5e-324)];
+    let expectFs: Array<String> = ["0", "-0", "1", "1.5", "-2.25", "100000000000000000000", minSubnormalText()];
+    let expectHosted: Array<String> = ["0.0", "-0.0", "1.0", "1.5", "-2.25", "100000000000000000000.0", ""];
+    let i = 0;
+    while i < vals.length() {
+        let bits = vals[i].toBits();
+        assert(RtFloatSpelling.freestandingText(bits) == expectFs[i], "freestanding oracle list " + i.toString());
+        assert(RtFloatSpelling.text(bits, true) == expectFs[i], "freestanding flag list " + i.toString());
+        if expectHosted[i] != "" {
+            assert(RtFloatSpelling.hostedText(bits) == expectHosted[i], "hosted oracle list " + i.toString());
+        }
+        i = i + 1;
+    }
+    let specials: Array<String> = ["7ff0000000000000", "fff0000000000000", "7ff8000000000000"];
+    let expectSpecial: Array<String> = ["inf", "-inf", "NaN"];
+    let j = 0;
+    while j < specials.length() {
+        let sbits = hexBits(specials[j]);
+        assert(RtFloatSpelling.freestandingText(sbits) == expectSpecial[j], "freestanding special " + specials[j]);
+        assert(RtFloatSpelling.hostedText(sbits) == expectSpecial[j], "hosted special " + specials[j]);
+        j = j + 1;
+    }
+}
+
+test fn hostedEdgeSpellingsUnchanged(): Void {
+    assert(RtFloatSpelling.hostedText(Float(0.0).toBits()) == "0.0", "hosted zero");
+    assert(RtFloatSpelling.hostedText(Float(-0.0).toBits()) == "-0.0", "hosted neg zero");
+    assert(RtFloatSpelling.hostedText(Float(1e20).toBits()) == "100000000000000000000.0", "hosted 1e20");
+    let sub = RtFloatSpelling.hostedText(Float(5e-324).toBits());
+    assert(sub.slice(sub.length() - 1, sub.length()) == "5", "hosted subnormal ends 5");
+    assert(sub.indexOf("e") < 0, "hosted subnormal no exponent");
+    let fsSub = RtFloatSpelling.freestandingText(Float(5e-324).toBits());
+    assert(fsSub == minSubnormalText(), "freestanding subnormal exact");
+    assert(fsSub.length() == 326, "freestanding subnormal length");
+}
+
+test fn nonFiniteAndSignPayloads(): Void {
+    let pats: Array<String> = ["7ff8000000000000", "fff8000000000000", "7ff0000000000001", "fff0000000000001", "7fffffffffffffff", "ffffffffffffffff", "7ff4000000000000"];
+    let i = 0;
+    while i < pats.length() {
+        assert(RtFloatSpelling.freestandingText(hexBits(pats[i])) == "NaN", "nan payload " + pats[i]);
+        i = i + 1;
+    }
+    assert(RtFloatSpelling.freestandingText(hexBits("0000000000000000")) == "0", "pos zero");
+    assert(RtFloatSpelling.freestandingText(hexBits("8000000000000000")) == "-0", "neg zero");
+    let maxText = RtFloatSpelling.freestandingText(hexBits("7fefffffffffffff"));
+    assert(maxText.slice(0, 17) == "17976931348623157", "max finite prefix");
+    assert(maxText.length() == 309, "max finite length");
+    assert(maxText.indexOf(".") < 0, "max finite no dot");
+    assert(maxText.indexOf("e") < 0, "max finite no exponent");
+    let negMax = RtFloatSpelling.freestandingText(hexBits("ffefffffffffffff"));
+    assert(negMax.slice(0, 18) == "-17976931348623157", "neg max finite prefix");
+    let minNormal = RtFloatSpelling.freestandingText(hexBits("0010000000000000"));
+    assert(minNormal.length() == 326, "min normal length");
+    assert(minNormal.slice(minNormal.length() - 17, minNormal.length()) == "22250738585072014", "min normal suffix");
+}
+
+test fn shortestBoundaries(): Void {
+    assert(RtFloatSpelling.freestandingText(Float(0.1).toBits()) == "0.1", "point1");
+    assert(RtFloatSpelling.freestandingText(Float(0.3).toBits()) == "0.3", "point3");
+    assert(RtFloatSpelling.freestandingText(hexBits("44b52d02c7e14af6")) == "100000000000000000000000", "1e23 exact bits");
+    assert(RtFloatSpelling.freestandingText(Float(2.5).toBits()) == "2.5", "two point five");
+    assert(RtFloatSpelling.freestandingText(Float(100.0).toBits()) == "100", "hundred");
+    assert(RtFloatSpelling.freestandingText(Float(-2.25).toBits()) == "-2.25", "neg fraction");
+    let oneUlpUp = Float(1.0).toBits() + 1;
+    let oneUlpDown = Float(1.0).toBits() - 1;
+    assert(RtFloatSpelling.freestandingText(oneUlpUp) == "1.0000000000000002", "one ulp above one");
+    assert(RtFloatSpelling.freestandingText(oneUlpDown) == "0.9999999999999999", "one ulp below one");
+}
+
+test fn prettyPlainFreestandingArms(): Void {
+    let p = freshPlain();
+    let one = Float(1.0).toBits();
+    assert(p.prettyScalarTaggedVariant(one, 2, true) == "1", "tagged freestanding");
+    assert(p.prettyScalarTaggedVariant(one, 2, false) == "1.0", "tagged hosted");
+    assert(p.prettyScalarTagged(one, 2) == "1.0", "tagged plain restored hosted");
+    let vals: Array<Float> = [Float(0.0), Float(-0.0), Float(1.0), Float(1.5), Float(-2.25)];
+    let expectFs: Array<String> = ["0", "-0", "1", "1.5", "-2.25"];
+    let expectHosted: Array<String> = ["0.0", "-0.0", "1.0", "1.5", "-2.25"];
+    let i = 0;
+    while i < vals.length() {
+        let boxed = p.decode.anyBox(2, vals[i].toBits());
+        assert(p.prettyAnyVariant(boxed, true) == expectFs[i], "boxed freestanding " + expectFs[i]);
+        assert(p.prettyAnyPlain(boxed) == expectHosted[i], "boxed hosted after variant " + expectHosted[i]);
+        i = i + 1;
+    }
+    let colored = p.prettyAnyColoredVariant(p.decode.anyBox(2, Float(1.0).toBits()), true, true);
+    assert(colored.indexOf("1") >= 0 && colored.indexOf(".0") < 0, "colored freestanding no dot zero");
+}
+
+test fn valuePrettyFreestandingArms(): Void {
+    let ctx = RtPrettyCtx.empty(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    let pretty = new RtValuePretty(ctx);
+    assert(pretty.prettyVariant(RtValues.floatOf(Float(1.0), 0), true) == "1", "value pretty freestanding");
+    assert(pretty.prettyVariant(RtValues.floatOf(Float(1.0), 0), false) == "1.0", "value pretty hosted variant");
+    assert(pretty.pretty(RtValues.floatOf(Float(1.0), 0)) == "1.0", "value pretty plain restored");
+    assert(pretty.prettyColoredVariant(RtValues.floatOf(Float(1.5), 0), false, true) == "1.5", "value pretty colored variant");
+    let enu = RtValues.enumOf(0, 1, "Some", [RtValues.floatStrictOf(2.0), RtValues.boolOf(true)]);
+    assert(pretty.prettyVariant(enu, true) == "Some(2, true)", "value pretty nested freestanding");
+    assert(pretty.pretty(enu) == "Some(2.0, true)", "value pretty nested hosted");
+}
+
+test fn displayVariantArms(): Void {
+    let enu = RtValues.enumOf(0, 1, "Some", [RtValues.floatStrictOf(2.0), RtValues.boolOf(true)]);
+    let s = RtValues.structOf(0, [RtValues.intOf(1), RtValues.strOf("hi"), enu]);
+    assert(RtValues.displayVariant(s, true) == "(1, hi, Some(2, true))", "display freestanding nested");
+    assert(RtValues.display(s) == "(1, hi, Some(2.0, true))", "display hosted nested");
+    assert(RtValues.displayVariant(RtValues.floatOf(Float(-0.0), 0), true) == "-0", "display neg zero freestanding");
+    assert(RtValues.displayVariant(RtValues.floatOf(Float(-0.0), 0), false) == "-0.0", "display neg zero hosted");
+}

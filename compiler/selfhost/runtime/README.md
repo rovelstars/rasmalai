@@ -9212,3 +9212,334 @@ float spelling variant over the landed pretty float
 arms (a build-flag parameter on one formatting path),
 or ranked item 6 (type-name registry decisions) if a
 consumer needs the registry surface first.
+
+## Slice 10ak boundary (recorded before coding)
+
+Survey of freestanding float formatting in
+`compiler/runtime/src/native/` and every consumer.
+
+Hosted vs freestanding spelling (`native/common.rs`):
+
+1. `fmt_float_into` (line 1626 freestanding, line 1631
+   hosted) is the only spelling variant in the tree. The
+   freestanding arm is plain core `Display` (`{v}`): Rust's
+   shortest round-trip decimal rendered positionally, never
+   in exponent form (verified by probe: `1e300` prints a
+   1 followed by 300 zeros, `5e-324` prints `0.` then 323
+   zeros then `5`, `-0.0` prints `-0`). The hosted arm
+   appends the `.1` format exactly when the value is
+   finite and integral (`fract() == 0.0`), and otherwise
+   uses the same plain `Display`. Non-finite spellings
+   agree in both arms: `inf`, `-inf`, `NaN` (sign and
+   payload ignored, verified by probe for negative and
+   signaling NaN bit patterns).
+2. `fmt_float` (line 1639) is the shared allocating wrapper
+   over `fmt_float_into`, so it inherits the variant.
+3. The JSON spelling is NOT a variant:
+   `json_fmt_float_into` in `native/collections.rs` exists
+   in hosted (line 1535) and freestanding (line 11208)
+   copies with identical logic (non-finite prints `null`,
+   integral finite prints `{f:.1}`, otherwise `{f}`); only
+   the 8-entry memo substrate differs (thread-local cache
+   hosted, `SpinMutex` freestanding). The landed 10r JSON
+   writer therefore needs no freestanding arm.
+4. `f32` spelling is not a variant either:
+   `rnx_float32_to_str` is plain `format!("{}", v)` in both
+   trees (`native/string.rs` hosted and freestanding
+   copies), and the `Vec4f` display arm in `value.rs` uses
+   plain `{}` per element. Both spellings equal the plain
+   f32 `Display` in hosted and freestanding builds alike.
+
+Consumers of `fmt_float_into` / `fmt_float` (all inherit
+the variant automatically in a freestanding build):
+
+- `native/pretty.rs`: `Walker::num_float` and
+  `pretty_scalar_tagged` (`TAG_FLOAT` arm).
+- `native/freestanding_stub.rs`: its own pretty walker
+  twin (`num_float`, `pretty_scalar_tagged`) and its
+  string copy (`rnx_float_to_str`), all over the same
+  `common.rs` function.
+- `native/io.rs`: `rnx_print_val` (`TAG_FLOAT` arm and the
+  boxed-float fallback arm).
+- `native/string.rs`: `rnx_float_to_str`.
+- `value.rs`: the pretty walker's `num_float` calls
+  `crate::native::fmt_float_into`; separately,
+  `Value::display_into`'s `Float` arm duplicates the
+  hosted logic inline (`{f:.1}` if integral finite, else
+  `{f}`) rather than calling the shared function, so the
+  display spelling is hosted-only there by construction
+  (`value.rs` is not part of the freestanding build).
+
+Landed rnx consumers today (all hosted spelling, via the
+`Float.toString()` substrate, which is
+`rnx_float_to_str` over hosted `fmt_float`):
+
+- `rtDisplayFloat` (`lib.rnx`): `RtValues.displayInto`
+  float arm, `RtValuePretty` float and gmap-key arms,
+  `RtPrettyPlain` scalar-box, element, namespace
+  `float=` and `prettyScalarTagged` arms.
+- `rtJsonFloatText`: the 10r JSON writer (correct in both
+  variants per point 3 above).
+- `rtDisplayF32`: the `Vec4f` arms (point 4 above).
+
+Ranked item 6 (type-name registry decisions) does not
+fall out of this slice: the landed pretty walkers already
+carry an explicit type-name table (`noteTypeName` /
+`typeNameOf` on `RtPrettyPlain`, overwrite semantics as
+landed in 10ac), and no landed consumer needs the
+first-wins `type_name_insert` / `type_name_get` /
+`type_name_try_get` decisions (`native/collections.rs`
+lines 4478-4510 hosted, 8188-8199 freestanding) or the
+pending-error stash/take and fatal-span text now. It
+stays deferred (see the landed section).
+
+Port shape, top-down:
+
+1. `RtFloatSpelling` in `lib.rnx`: pure integer spelling
+   over u64 bit patterns (the pocket precedent: floats
+   enter as `Int` bit patterns, sign bit included). The
+   algorithm transcribes the core `Display` contract, not
+   the hosted substrate: decode sign/exponent/mantissa,
+   spell `inf`/`-inf`/`NaN`/`0`/`-0` from the bits, and
+   for finite nonzero values compute the shortest decimal
+   that round-trips under round-to-nearest-even, using
+   the exact value `m * 2^E` expanded with the landed
+   base-2^32 limb helpers (`bigMulSmall` / `bigDivSmall`)
+   and the exact midpoint interval (low/high midpoints
+   against the neighboring bit patterns, inclusive iff
+   the significand is even). Candidates are tried by
+   increasing significant-digit count, closest first
+   (correctly rounded candidate, then the neighbor
+   across the value), which is the Ryu/Grisu choice rule
+   stated over exact intervals. Rendering is positional
+   (never exponent form), with trailing zeros stripped
+   from the significant digits. No `Float` arithmetic and
+   no `toString()` substrate call is used on this path,
+   so it is freestanding-capable as written. The hosted
+   entry (`text(bits, false)`) keeps the landed substrate
+   behavior byte for byte.
+2. A `freestanding` flag on the landed float arms, default
+   off so every gated hosted fixture stays byte-identical:
+   `RtPrettyPlain` (scalar box, element, namespace and
+   tagged-scalar arms, plus variant entries),
+   `RtValuePretty` (float and gmap-key arms, plus variant
+   entries), and `RtValues.displayInto` (a variant entry
+   propagating the flag through recursion; the plain
+   `displayInto` delegates with the flag off). The JSON
+   and f32 paths are untouched (points 3 and 4 above).
+
+Out: hosted float formatting changes, real libm calls,
+`f32` shortest-spelling reimplementation (the landed
+substrate path already matches both builds), the JSON
+memo substrate, type-name registry decisions (item 6,
+deferred above), any Rust edit (none expected), and the
+`rustdep/`/`linker/`/`cli/` trees.
+
+Equivalence: a Rust oracle under `target/10ak-out/`
+extracts the freestanding `fmt_float_into` arm verbatim
+by anchor (plus the hosted arm for the regression pin),
+driven over a bit-pattern corpus: directed edges (zero
+and negative zero, subnormal boundaries, binade
+boundaries at every exponent, `±1` ulp neighbors,
+precision-rollover values, exponent-format thresholds,
+NaN payloads including signaling and negative, infinities,
+max/min finite), decimal-string spellings parsed to bits
+(shortest-repr boundaries and exact halfway cases), and a
+seeded random sweep. Every corpus line is
+`<16 hex bit digits> <text>`; the rnx oracle test
+recomputes each line and asserts branch-coverage counts
+(10w vacuity lesson) over the same classification. The
+Rust `fmt_float` tests port 1:1 in freestanding form
+(`fmt_float_into_matches_old_oracle` over its value list
+with the freestanding oracle; the hosted edge-spellings
+test pins the hosted entry unchanged). A throughput
+bench runs the same corpus render on both sides.
+
+## Slice 10ak: freestanding float spelling (landed)
+
+Landed disposition, top-down from the boundary above
+(ranked item 5; ranked item 6 does not fall out, see
+below):
+
+1. `RtFloatSpelling` in `lib.rnx` (+452/-9 lines with
+   items 2-3): `freestandingText(bits)` takes an u64 bit
+   pattern as `Int` and spells it exactly as the
+   freestanding Rust arm does, with integer arithmetic
+   only. Non-finite and zero spellings come straight from
+   the bits (`inf`, `-inf`, `NaN` with sign and payload
+   ignored, `0`, `-0`). Finite nonzero values decode to
+   `m * 2^E`; the exact decimal expansion of `m * 2^E`
+   (and of both binary midpoints against the neighboring
+   bit patterns) is computed with the landed base-2^32
+   limb helpers scaled in chunks (`5^13` and `2^30`
+   multiplications, `10^9` divisions). Significant-digit
+   counts increase from 1; per count the correctly
+   rounded candidate is tried first, then the neighbor
+   across the value; a candidate wins when it lies in
+   the midpoint interval (inclusive iff the significand
+   is even, the round-to-nearest-even rule). Rendering
+   is positional (never exponent form) with significant
+   trailing zeros stripped. The hosted entry
+   (`text(bits, false)` / `hostedText(bits)`) keeps the
+   landed substrate behavior (`Float.toString()` over
+   hosted `fmt_float`) byte for byte.
+2. `RtPrettyPlain` gains a `freestanding` flag (default
+   off) feeding `floatTextOf` at the scalar-box, element,
+   namespace `float=` and tagged-scalar arms, plus
+   `prettyAnyVariant`, `prettyAnyColoredVariant` and
+   `prettyScalarTaggedVariant` entries that set and
+   restore it. `RtValuePretty` gains the same flag
+   feeding its float and gmap-key arms, plus
+   `prettyVariant` and `prettyColoredVariant`.
+   `RtValues.displayInto` is factored into
+   `displayIntoMode(v, parts, freestanding)` (the plain
+   entry delegates with the flag off) with
+   `displayVariant` / `displayIntoVariant` entries; the
+   flag propagates through the recursive arms. The JSON
+   writer and the f32 (`Vec4f`) arms are untouched, per
+   boundary points 3 and 4.
+3. Ranked item 6 (type-name registry decisions) is
+   deferred named, per the boundary consumer analysis:
+   no landed consumer needs the first-wins insert or the
+   get/try-get arms now (the pretty walkers already carry
+   the landed explicit table from 10ac), and nothing in
+   the float spelling touches type names.
+
+Equivalence evidence:
+
+- The oracle (`target/10ak-out/oracle.rs`, generated by
+  `extract.py` by anchor from
+  `native/common.rs`; extraction sources kept, binary
+  and dumps removed) extracts the freestanding and
+  hosted `fmt_float_into` arms verbatim by anchor. It
+  generated `tests/floatspelling_fixtures/fs_corpus.txt`
+  (4,908 lines, `<16 hex bits> <text>`): directed edges
+  (zero/negative zero, subnormal and binade boundaries
+  at every exponent step, `±1` ulp neighbors, NaN
+  payloads signaling/quiet/negative, infinities,
+  max/min finite), 629 `1e<k>` / `9.999...e<k>` /
+  `1.0000000000000002e<k>` decimal spellings for
+  k in -320..308, exact dyadic values `m * 2^-n`
+  (m odd up to 127, n to 40), an exponent sweep with
+  mantissa patterns, and 1,300 seeded splitmix patterns.
+  Generation ran twice byte-identical.
+  `tests/floatspelling_oracle.rnx` recomputes all 4,908
+  lines byte for byte; the gated direction
+  (`RNX_10AK_DUMP_DIR`) diffed identical. Coverage is
+  classified from the bits in-test and asserted exactly:
+  4,866 normal (233 powers of two, 213 frac-max, 2 in
+  the minimum binade), 31 subnormal, 1 zero, 1 negative
+  zero, 1 `inf`, 1 `-inf`, 7 NaN. Of the 4,908 lines,
+  1,973 differ between the freestanding and hosted
+  spellings; only 55 of those are a pure trailing `.0`
+  append, because hosted `{:.1}` on large integral
+  values prints the exact integer digits (for example
+  the `1e23` bits spell `100000000000000000000000`
+  freestanding and `99999999999999991611392.0` hosted).
+- Directed tests in `tests/float_spelling.rnx` (7):
+  `fmt_float_into_matches_old_oracle` 1:1 over its value
+  list in freestanding form (with the hosted entry
+  pinned against the hosted oracle on the same list),
+  the hosted edge-spellings properties (subnormal ends
+  in `5`, no exponent) on the hosted entry and the exact
+  326-character spelling on the freestanding entry,
+  non-finite/sign-payload arms, shortest boundaries
+  (`1.0 ± 1ulp`, the `1e23` bits), and the pretty-plain,
+  value-pretty and display variant arms (nested float
+  payloads included, hosted entries restored after each
+  variant call).
+- Regression: bounded float subset passes 13 tests
+  (the 7 directed, 2 oracle, 1 bench, the any-decode
+  float test and both 10r JSON float tests); bounded
+  pretty subset passes 56 (10ac plain and 10ah colored
+  corpora byte-identical, gated dumps diffed identical
+  file by file); bounded `value_oracle` subset passes 5
+  (10d dumps unchanged); bounded `json_writer` subset
+  passes 14 (10r writer unchanged). The full bounded
+  `rnx test --project runtime` (and once from the
+  package directory) produced no summary inside its
+  120 s bound on three attempts under load averaging
+  19-67 (the first attempt empty through the pipe, the
+  other two logging only the usual vendor warnings
+  before the bound, no failures recorded); the
+  expected count is 619 (609 prior + 7 directed + 2
+  oracle + 1 bench). Rerun it when the machine is
+  quiet before relying on the full count.
+
+Perf: same corpus render on both sides (4,908 patterns,
+2 repetitions, checksum folded over text bytes plus
+length). Rust oracle bench mode: about 4 ms process
+wall, checksum `7897746417504132772`. rnx bench
+(`tests/bench_float_spelling.rnx`, JIT): about 0.78 s
+single-test time, checksum identical. The rnx cost is
+the exact bignum expansion per value; the memoization
+the JSON writer carries (10r) is not applied here
+because the spelling pocket is the decision surface,
+not a hot path yet.
+
+Deviations and findings:
+
+- The first cut rounded exact decimal halfway ties to
+  even; the corpus caught 53 mismatches, every one an
+  exact dyadic halfway case (expected `...563`, got
+  `...562`). Rust's core shortest formatting rounds the
+  decimal tie up in magnitude (away from zero), which
+  is a different tie rule from the binary
+  round-to-nearest-even the interval inclusivity
+  encodes. The port now rounds decimal ties up; the
+  full corpus is byte-identical after the change. No
+  other branch moved.
+- Hosted `{:.1}` is not freestanding text plus `.0`:
+  for integral values beyond the shortest digits it
+  prints the full exact integer expansion (see the
+  `1e23` example above), so no strip-the-suffix
+  shortcut can reproduce either spelling from the
+  other. Both entries are therefore kept on their own
+  paths (exact algorithm freestanding, landed substrate
+  hosted).
+- The `1e23` bits are the canonical precision-rollover
+  shape: the shortest spelling `100000000000000000000000`
+  sits exactly on the interval edge the dyadic corpus
+  family exercises at other scales.
+- No Rust sources were touched and no minimal hook was
+  needed. The `benches/*.rnx` tweaks and the parallel
+  `rustdep/` work in the tree are untouched.
+
+Files: `lib.rnx` (+452/-9 lines: `RtFloatSpelling` with
+its decode/scale/midpoint/compare helpers, the
+`freestanding` flags and variant entries on
+`RtPrettyPlain` and `RtValuePretty`, the
+`displayIntoMode` factoring), `tests/float_spelling.rnx`
+(165), `tests/floatspelling_oracle.rnx` (148),
+`tests/bench_float_spelling.rnx` (88),
+`tests/floatspelling_fixtures/` (1 file, 4,908 lines),
+this README section (boundary plus landed).
+Verification: bounded float subset (13 passed), pretty
+subset (56 passed, gated 10ac/10ah dumps identical),
+`value_oracle` subset (5 passed), `json_writer` subset
+(14 passed), oracle generation twice byte-identical,
+gated 10ak dump identical, `rnx fmt --check` clean on
+touched rnx files. Full suite: three 120 s attempts
+produced no summary under load (see above); no Rust
+tiers were needed (no Rust touched).
+
+Deferred, named: ranked item 6 (type-name registry
+decisions: first-wins `type_name_insert`,
+`type_name_get` / `type_name_try_get`, with the
+pending-error stash/take and fatal-span text from
+`native/collections.rs` lines 4231-4578), ranked item 7
+(box-identity unification in the 10x/10z sims), the
+freestanding `f32` shortest spelling as an owned
+algorithm (the landed substrate path already matches
+both builds' plain `Display`, and no freestanding
+consumer in the tree spells `f32` through the variant),
+the JSON float memo substrate (TLS vs spinlock cache
+behind the identical landed spelling), machine/exec
+pretty dispatch over real fds, and the substrate/
+decision items (ii)/(iii) in the 10ai boundary.
+
+Recommended 10al: rerun the full bounded runtime suite
+to close the 619 count once the parallel load clears,
+then ranked item 6 (type-name registry decisions) if a
+consumer needs the registry surface, or ranked item 7
+(box-identity unification in the 10x/10z sims).
