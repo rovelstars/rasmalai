@@ -8,7 +8,7 @@ mod source;
 
 use inkwell::context::Context;
 
-use llvm::codegen::{Jit, OptLevel, emit_object};
+use llvm::codegen::{Jit, OptLevel, emit_object, release_ir};
 
 // Scratch names must be per-run. A fixed name lets two concurrent runs share
 // one directory, and each run wipes it on entry and exit, so the slower run
@@ -866,6 +866,57 @@ fn llvm_unsafe_expr_foreign_result() {
     let lir = lir_of(UNSAFE_EXPR_FOREIGN);
     let jit = Jit::compile(&context, &lir, "unsafe-expr").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 0);
+}
+
+const FOREIGN_IDENTITY: &str = r##"import {
+    fn getpid(): Int,
+    fn kill(pid: Int, sig: Int): Int as cKill
+} from native "c";
+
+fn kill(pid: Int, sig: Int): Int {
+    unsafe { return cKill(pid, sig); }
+}
+fn wrapKill(pid: Int, sig: Int): Int {
+    unsafe { return cKill(pid, sig); }
+}
+fn Main(): Int {
+    let pid = unsafe { getpid() };
+    let a = kill(pid, 0);
+    let b = wrapKill(pid, 0);
+    if (a != 0) { return 1; }
+    if (b != 0) { return 2; }
+    return 0;
+}
+"##;
+
+#[test]
+fn llvm_foreign_identity_same_name_alias_reaches_libc() {
+    let context = Context::create();
+    let lir = lir_of(FOREIGN_IDENTITY);
+    let jit = Jit::compile(&context, &lir, "foreign-identity").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 0);
+}
+
+#[test]
+fn llvm_foreign_identity_library_object_defers_symbol_to_libc() {
+    let lir = lir_of(
+        "import { fn kill(pid: Int, sig: Int): Int as cKill } from native \"c\"; \
+         export fn kill(pid: Int, sig: Int): Int { unsafe { return cKill(pid, sig); } }",
+    );
+    let bytes = llvm::codegen::emit_library(&lir, "foreign-identity-lib", OptLevel::Release, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    assert!(has(b"kill.__rnx_wrap"), "uniquified wrapper symbol missing ({} bytes)", bytes.len());
+    assert!(has(b"kill\0"), "external kill symbol missing ({} bytes)", bytes.len());
+}
+
+#[test]
+fn llvm_foreign_identity_ir_calls_external_declaration() {
+    let lir = lir_of(FOREIGN_IDENTITY);
+    let ir = release_ir(&lir, "foreign-identity-ir", None).unwrap_or_else(|e| panic!("{e}"));
+    assert!(ir.contains("declare i64 @kill(i64"), "foreign declaration missing:\n{ir}");
+    assert!(ir.contains("@kill.__rnx_user"), "renamed user function missing:\n{ir}");
+    assert!(ir.contains("call i64 @kill("), "user body must call the foreign declaration:\n{ir}");
 }
 
 #[test]

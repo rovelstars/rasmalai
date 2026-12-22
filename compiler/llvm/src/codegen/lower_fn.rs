@@ -221,10 +221,10 @@ pub(super) fn build_module_subset<'ctx>(
             &owned_used_foreign
         }
     };
+    let mut foreigns: BTreeMap<(Arc<str>, Arc<str>), FunctionValue<'ctx>> = BTreeMap::new();
+    let mut foreign_renamed: BTreeSet<Arc<str>> = BTreeSet::new();
     for f in &lir.foreign {
-        if funcs.contains_key(&*f.symbol)
-            || !used_foreign.contains(&(f.lib.clone(), f.symbol.clone()))
-        {
+        if !used_foreign.contains(&(f.lib.clone(), f.symbol.clone())) {
             continue;
         }
         let i64t = context.i64_type();
@@ -266,7 +266,26 @@ pub(super) fn build_module_subset<'ctx>(
         // External C declaration: default LLVM calling convention is C,
         // linkage external, so the host linker resolves the symbol from -l libs.
         let fv = module.add_function(&f.symbol, cty, None);
-        funcs.insert(Arc::clone(&f.symbol), fv);
+        foreigns.insert((f.lib.clone(), f.symbol.clone()), fv);
+        let colliding = lir
+            .functions
+            .iter()
+            .position(|u| u.asm_export.as_deref().unwrap_or(&u.name) == &*f.symbol);
+        match colliding {
+            Some(ui)
+                if lir.functions[ui].asm_export.is_none()
+                    && foreign_renamed.insert(f.symbol.clone()) =>
+            {
+                let user = funcs[&*lir.functions[ui].name];
+                user.as_global_value()
+                    .set_name(&format!("{}.__rnx_user", f.symbol));
+                fv.as_global_value().set_name(&f.symbol);
+            }
+            Some(_) => {}
+            None => {
+                funcs.insert(Arc::clone(&f.symbol), fv);
+            }
+        }
     }
     let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
     let i64t = context.i64_type();
@@ -2100,6 +2119,7 @@ pub(super) fn build_module_subset<'ctx>(
     }
     let funcs_overlay = Arc::new(funcs_overlay);
     let funcs = Arc::new(funcs);
+    let foreigns = Arc::new(foreigns);
     let symbols = resolve_runtime_symbols(&module)?;
     emit_closure_dispatch(context, &module, lir, &funcs, define)?;
     let mut tier_decl: Option<FunctionValue<'ctx>> = None;
@@ -2158,7 +2178,7 @@ pub(super) fn build_module_subset<'ctx>(
                 shadow.name = vname.into();
                 let vfuncs = Arc::new(vmap.clone());
                 lower_fn(
-                    context, &builder, &module, lir, &vfuncs, &shadow, release, loc, &strings,
+                    context, &builder, &module, lir, &vfuncs, &foreigns, &shadow, release, loc, &strings,
                     &cells, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops,
                     &facts.exact,
                 )?;
@@ -2167,7 +2187,7 @@ pub(super) fn build_module_subset<'ctx>(
             version::synthesize_dispatch(context, &module, stub, &targets, bundles, features_fn)?;
             continue;
         }
-        lower_fn(context, &builder, &module, lir, &funcs, f, release, loc, &strings, &cells, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact)?;
+        lower_fn(context, &builder, &module, lir, &funcs, &foreigns, f, release, loc, &strings, &cells, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact)?;
     }
     if let Some(dbg) = active {
         dbg.builder.finalize();
@@ -3973,6 +3993,7 @@ fn lower_fn<'a>(
     module: &LlModule<'a>,
     lir: &Module,
     funcs: &Arc<BTreeMap<Arc<str>, FunctionValue<'a>>>,
+    foreigns: &Arc<BTreeMap<(Arc<str>, Arc<str>), FunctionValue<'a>>>,
     f_raw: &Function,
     _is_release: bool,
     debug_loc: Option<inkwell::debug_info::DILocation<'a>>,
@@ -4134,6 +4155,7 @@ fn lower_fn<'a>(
         closure_table: module.get_global("__rnx_closure_table"),
         builder: context.create_builder(),
         funcs: Arc::clone(funcs),
+        foreigns: Arc::clone(foreigns),
         funcs_overlay: Arc::clone(funcs_overlay),
         alloc,
         release,

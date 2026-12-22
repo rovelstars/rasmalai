@@ -26,6 +26,7 @@ pub(super) struct FnCx<'ctx> {
     pub(super) exact_trips: Vec<(usize, usize, u32)>,
     pub(super) builder: Builder<'ctx>,
     pub(super) funcs: Arc<BTreeMap<Arc<str>, FunctionValue<'ctx>>>,
+    pub(super) foreigns: Arc<BTreeMap<(Arc<str>, Arc<str>), FunctionValue<'ctx>>>,
     pub(super) funcs_overlay: Arc<BTreeMap<Arc<str>, FunctionValue<'ctx>>>,
     pub(super) alloc: FunctionValue<'ctx>,
     pub(super) release: FunctionValue<'ctx>,

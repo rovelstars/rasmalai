@@ -4842,18 +4842,24 @@ pub(super) fn lower_calls(
             }
             let id = match target {
                 CallTarget::Fn(id) => *id,
-                CallTarget::Foreign { symbol, .. } => {
+                CallTarget::Foreign { lib, symbol } => {
                     let fdecl = lir
                         .foreign
                         .iter()
-                        .find(|f| &*f.symbol == &**symbol)
+                        .find(|f| &*f.lib == &**lib && &*f.symbol == &**symbol)
+                        .or_else(|| lir.foreign.iter().find(|f| &*f.symbol == &**symbol))
                         .ok_or_else(|| {
                             Diagnostic::new(
                                 Code::E108,
                                 format!("llvm subset: unknown foreign `{symbol}`"),
                             )
                         })?;
-                    let callee = cx.func_get(symbol).ok_or_else(|| {
+                    let callee = cx
+                        .foreigns
+                        .get(&(lib.clone(), symbol.clone()))
+                        .copied()
+                        .or_else(|| cx.func_get(symbol))
+                        .ok_or_else(|| {
                         Diagnostic::new(
                             Code::E108,
                             format!("llvm subset: undeclared foreign `{symbol}`"),

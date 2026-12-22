@@ -370,6 +370,28 @@ fn any_to_string_unbox_retains_payload() {
 }
 
 #[test]
+fn foreign_same_name_without_alias_is_e108() {
+    let code = lower_err(
+        "import { fn kill(pid: Int, sig: Int): Int } from native \"c\"; fn kill(pid: Int, sig: Int): Int { unsafe { return kill(pid, sig); } }",
+    );
+    assert_eq!(code, diagnostics::Code::E108);
+}
+
+#[test]
+fn foreign_same_name_with_alias_registers_foreign_symbol() {
+    let m = compile(
+        "import { fn kill(pid: Int, sig: Int): Int as cKill } from native \"c\"; fn kill(pid: Int, sig: Int): Int { unsafe { return cKill(pid, sig); } }",
+    );
+    let f = m
+        .foreign
+        .iter()
+        .find(|f| &*f.local == "cKill")
+        .expect("aliased foreign");
+    assert_eq!(&*f.symbol, "kill");
+    assert!(m.functions.iter().any(|u| &*u.name == "kill"));
+}
+
+#[test]
 fn enum_nonexhaustive_fails() {
     let code = lower_err(
         "enum Color { Red, Green } fn F(c: Color): Int { switch c { case .Red: return 1 } }",

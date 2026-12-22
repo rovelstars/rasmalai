@@ -7,6 +7,14 @@ pub(super) fn default_codegen_jobs() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
+fn foreign_decl_name(lir: &LirModule, symbol: &Arc<str>) -> String {
+    if lir.functions.iter().any(|u| &*u.name == &**symbol) {
+        format!("{symbol}.__rnx_foreign")
+    } else {
+        symbol.to_string()
+    }
+}
+
 // Backtracking regalloc is superlinear on generated giants; single-pass keeps
 // JIT compile time bounded for functions above LARGE_FUNCTION_INSTRS.
 fn fast_regalloc_isa() -> Option<cranelift_codegen::isa::OwnedTargetIsa> {
@@ -644,7 +652,8 @@ impl Jit {
                     format!("unknown foreign symbol `{}` in native lib `{}`", f.symbol, f.lib),
                 )
             })?;
-            builder.symbol(&*f.symbol, addr);
+            let decl_name = foreign_decl_name(lir, &f.symbol);
+            builder.symbol(&decl_name, addr);
         }
         // Same loaded handle that produced the import set in
         // compile_inner_timed_jobs_in: every imported name below already has
@@ -2011,8 +2020,9 @@ impl Jit {
         let mut foreign_ids: BTreeMap<(Arc<str>, Arc<str>), FuncId> = BTreeMap::new();
         for f in &lir.foreign {
             let sig = foreign_sig(f);
+            let decl_name = foreign_decl_name(lir, &f.symbol);
             let id = module
-                .declare_function(&f.symbol, Linkage::Import, &sig)
+                .declare_function(&decl_name, Linkage::Import, &sig)
                 .map_err(|e| Diagnostic::new(Code::E108, format!("declare {}: {e}", f.symbol)))?;
             foreign_ids.insert((f.lib.clone(), f.symbol.clone()), id);
         }

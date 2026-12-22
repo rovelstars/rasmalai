@@ -651,6 +651,34 @@ fn jit_layout_intrinsics_fold() {
     assert_eq!(jit.call("Main", &[]).unwrap(), 188);
 }
 
+const FOREIGN_IDENTITY: &str = r##"import {
+    fn getpid(): Int,
+    fn kill(pid: Int, sig: Int): Int as cKill
+} from native "c";
+
+fn kill(pid: Int, sig: Int): Int {
+    unsafe { return cKill(pid, sig); }
+}
+fn wrapKill(pid: Int, sig: Int): Int {
+    unsafe { return cKill(pid, sig); }
+}
+fn Main(): Int {
+    let pid = unsafe { getpid() };
+    let a = kill(pid, 0);
+    let b = wrapKill(pid, 0);
+    if (a != 0) { return 1; }
+    if (b != 0) { return 2; }
+    return 0;
+}
+"##;
+
+#[test]
+fn jit_foreign_identity_same_name_alias_reaches_libc() {
+    let lir = jit_of(FOREIGN_IDENTITY);
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 0);
+}
+
 #[test]
 fn jit_threadlocal_persists_on_one_thread() {
     let lir = jit_of(

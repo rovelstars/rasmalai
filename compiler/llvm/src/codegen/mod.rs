@@ -259,9 +259,10 @@ impl<'ctx> Jit<'ctx> {
             // O2 DCE may erase unused runtime declarations, so handles from
             // before the passes may dangle; re-resolve by name.
             let mut rebuilt = std::collections::BTreeMap::new();
-            for name in funcs.keys() {
-                if let Some(fv) = module.get_function(name) {
-                    rebuilt.insert(name.clone(), fv);
+            for (name, fv) in &funcs {
+                let fv_name = fv.get_name().to_string_lossy().into_owned();
+                if let Some(nfv) = module.get_function(&fv_name) {
+                    rebuilt.insert(name.clone(), nfv);
                 }
             }
             funcs = rebuilt;
@@ -4153,7 +4154,14 @@ fn emit_c_wrapper<'ctx>(
             ));
         }
     };
-    let wrap = module.add_function(symbol, cty, None);
+    // A foreign declaration may already own this symbol name; a module cannot
+    // hold a second declaration and a definition under one name, so the
+    // wrapper takes a uniquified name and the foreign symbol stays external.
+    let wrap = if module.get_function(symbol).is_some() {
+        module.add_function(&format!("{symbol}.__rnx_wrap"), cty, None)
+    } else {
+        module.add_function(symbol, cty, None)
+    };
     if release {
         wrap.set_section(Some(&format!(".text.{symbol}")));
     }

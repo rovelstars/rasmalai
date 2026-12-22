@@ -10960,3 +10960,85 @@ further wrapper class needs somewhere to link; the
 identity-thunk compiler fix is the alternative first
 step if `kill`/`longjmp` must be covered by the same
 archive.
+
+## Slice 10aq: foreign identity thunk fix (landed)
+
+The compiler defect in the 10ap section is fixed in the
+LLVM and Cranelift backends. LIR lowering was already
+correct: an aliased import registers under its alias
+(`cKill`) with `symbol` set to the foreign name (`kill`),
+and calls lower to `CallTarget::Foreign` carrying that
+symbol. The loss happened at backend declaration time,
+where the foreign declaration and a user function with
+the same name merged into one symbol. LLVM skipped the
+foreign declaration when a user function of that name
+existed (`lower_fn.rs`), so the foreign call bound to the
+user function, which the `--lib` emitter then renamed to
+`__rnx_impl_*`, producing a self-call with no relocation.
+Cranelift merged the two declarations the same way,
+because same-name declarations share one `FuncId`.
+
+The fix keeps the two declarations distinct. LLVM now
+records foreign declarations in a `(lib, symbol)` map
+threaded to call lowering, and on a name collision with
+a plain user function it renames the user function to
+`{symbol}.__rnx_user` and gives the foreign declaration
+the plain symbol name. The LLVM JIT function map rebuild
+after passes now re-resolves by each value's own LLVM
+name, since the old by-key lookup returned the foreign
+declaration for a renamed user function. Cranelift
+declares a colliding foreign import under
+`{symbol}.__rnx_foreign` and registers the libc address
+under that name. `--lib` emission has one remaining
+constraint: an LLVM module cannot hold a wrapper
+definition and a distinct foreign declaration under one
+name, so when the foreign declaration owns the symbol
+the wrapper takes `{symbol}.__rnx_wrap` and the foreign
+symbol stays external. Unprefixed `kill`, `longjmp`, and
+`_longjmp` therefore resolve to libc in linked products,
+which matches the 10ap alternative of not defining the
+identity symbols in the archive; with a `--lib` prefix
+the wrapper name does not collide and is unaffected.
+The un-aliased same-name form still fails with E108 in
+LIR lowering, unchanged.
+
+Verification (scratch under `target/10aq-out/`): the
+minimal aliased program before the fix produced a
+`__rnx_impl_0_kill` thunk calling itself with no
+relocation; after the fix the object shows `U kill` and
+`R_X86_64_PLT32 kill` in the thunk, with the wrapper as
+`T kill.__rnx_wrap`. Rebuilt `libtrampoline_direct.a`
+(`--lib --cpu-versions baseline`): the six non-identity
+wrappers keep their exact `T` names, the three identity
+records show `U kill` / `U longjmp` / `U _longjmp` with
+PLT relocations to those symbols (two `kill` relocations
+total: the identity wrapper and `rnx_process_kill`), and
+a hand-linked proof printed `kill=0 process_kill=1` for
+`getpid()` with no recursion. `longjmp` was checked by
+symbol and relocation only, not executed. New tests:
+two LIR tests pinning the E108 duplicate rejection and
+the aliased registration, JIT execution tests on both
+backends calling `kill(getpid(), 0)` through the
+same-named export and a distinct-name forwarder, an LLVM
+IR test asserting the call targets the external
+declaration, and an `emit_library` object test asserting
+the deferred symbol shape. Owning tiers pass: lir (308),
+llvm jit (59) and llvm non-jit (66), cranelift jit (59)
+and cranelift lib (9). The bounded runtime suite was not
+observed green in this slice: two attempts stopped at
+24 passed with the remaining files failing at test
+worker spawn (`No such file or directory`) while a
+parallel agent was rebuilding `target/ci-test/rnx`
+concurrently; a single-file run (`benchBytesArray`)
+passed. Rerun the full suite when rebuilds quiesce
+before relying on the 669 count.
+
+Recommended next slice: the cli archive-integration
+slice from 10ap, now unblocked for the identity records
+as well: build the wrapper unit in the cli build path,
+link only its object ahead of the runtime archive, and
+retire the six covered Rust definitions. The three
+identity records need no archive definition because libc
+provides them; their wrappers remain in the file as the
+checked shapes, and `rnx_process_kill` forwards through
+the external `kill` symbol.
