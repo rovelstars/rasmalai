@@ -1172,7 +1172,9 @@ export class TypeIndexes {
     let opaqueRnxOrd: Map<String, Array<Int>>;
     let opaqueFacadeOrd: Map<String, Array<Int>>;
     let opaqueModuleLastOrd: Map<String, Array<Int>>;
+    let opaqueRustBaseLastOrd: Map<String, Array<Int>>;
     let resolutionHints: Map<String, String>;
+    let ambiguousLeaves: Set<String>;
 
     init(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>) {
         this.structs = structs;
@@ -1190,7 +1192,9 @@ export class TypeIndexes {
         this.opaqueRnxOrd = new Map<String, Array<Int>>();
         this.opaqueFacadeOrd = new Map<String, Array<Int>>();
         this.opaqueModuleLastOrd = new Map<String, Array<Int>>();
+        this.opaqueRustBaseLastOrd = new Map<String, Array<Int>>();
         this.resolutionHints = new Map<String, String>();
+        this.ambiguousLeaves = new Set<String>();
         let structKeys = structs.sortedKeys();
         let si = 0;
         while si < structKeys.length() {
@@ -1236,7 +1240,36 @@ export class TypeIndexes {
             if info.modulePath.length() != 0 {
                 pushOrd(this.opaqueModuleLastOrd, info.modulePath[info.modulePath.length() - 1], oi);
             }
+            pushOrd(this.opaqueRustBaseLastOrd, opaqueBaseLastSegmentOf(info.rustPath), oi);
             oi = oi + 1;
+        }
+        let leafPaths = new Map<String, Set<String>>();
+        let li = 0;
+        while li < structKeys.length() {
+            let info = structs.get(structKeys[li]) as StructInfo;
+            li = li + 1;
+            recordLeafPathOf(leafPaths, plainLastSegment(info.rustPath), normalizedPathSegments(info.rustPath).join("::"));
+        }
+        li = 0;
+        while li < enumKeys.length() {
+            let info = enums.get(enumKeys[li]) as EnumInfo;
+            li = li + 1;
+            recordLeafPathOf(leafPaths, plainLastSegment(info.rustPath), normalizedPathSegments(info.rustPath).join("::"));
+        }
+        li = 0;
+        while li < opaqueKeys.length() {
+            let info = opaques.get(opaqueKeys[li]) as OpaqueInfo;
+            li = li + 1;
+            recordLeafPathOf(leafPaths, plainLastSegment(info.rustPath), normalizedPathSegments(info.rustPath).join("::"));
+        }
+        let leafNames = leafPaths.sortedKeys();
+        li = 0;
+        while li < leafNames.length() {
+            let paths = leafPaths.get(leafNames[li]);
+            if paths != null && (paths as Set<String>).len() > 1 {
+                this.ambiguousLeaves.add(leafNames[li]);
+            }
+            li = li + 1;
         }
     }
 
@@ -1245,9 +1278,14 @@ export class TypeIndexes {
         if tag == 29 {
             let path = namedPathOf(ty);
             let joined = path.join("::");
+            let args = namedArgsOf(ty);
             let byJoined = this.structs.get(joined);
             if byJoined != null {
-                return byJoined;
+                let info = byJoined as StructInfo;
+                if structIdentityMatchesOf(info, path, args, this, null)
+                && (path.length() > 1 || !structLeafIsAmbiguousOf(info, this.structs, this, null)) {
+                    return info;
+                }
             }
             let leaf = namedLeaf(ty);
             let byLeaf = this.structs.get(leaf);
@@ -1275,6 +1313,7 @@ export class TypeIndexes {
         if tag == 29 {
             let path = namedPathOf(ty);
             let joined = path.join("::");
+            let args = namedArgsOf(ty);
             let byJoined = this.enums.get(joined);
             if byJoined != null {
                 return byJoined;
@@ -1282,11 +1321,50 @@ export class TypeIndexes {
             let leaf = namedLeaf(ty);
             let byLeaf = this.enums.get(leaf);
             if byLeaf != null {
-                return byLeaf;
+                let info = byLeaf as EnumInfo;
+                if enumIdentityMatchesOf(info.rustPath, info.modulePath, info.rnxName, path, args, this, null) {
+                    return info;
+                }
+            }
+            let hint = this.resolutionHints.get(leaf);
+            if hint != null {
+                let ekeys = this.enums.sortedKeys();
+                let bucketOrd = this.enumRustLastOrd.get(leaf);
+                let rustLeafMatched: Array<EnumInfo> = [];
+                if bucketOrd != null {
+                    let bucket = bucketOrd as Array<Int>;
+                    let bi = 0;
+                    while bi < bucket.length() {
+                        let ekey = ekeys[bucket[bi]];
+                        let found = this.enums.get(ekey) as EnumInfo;
+                        if hintMatchesRustPathOf(found.rustPath, hint)
+                        && enumIdentityMatchesOf(found.rustPath, found.modulePath, found.rnxName, path, args, this, null) {
+                            rustLeafMatched.push(found);
+                        }
+                        bi = bi + 1;
+                    }
+                }
+                if rustLeafMatched.length() != 0 {
+                    let first = rustLeafMatched[0];
+                    let allSame = true;
+                    let ri = 1;
+                    while ri < rustLeafMatched.length() {
+                        if !sameRustTypePathStrictOf(rustLeafMatched[ri].rustPath, first.rustPath) {
+                            allSame = false;
+                        }
+                        ri = ri + 1;
+                    }
+                    if allSame {
+                        return first;
+                    }
+                }
             }
             let byRnx = this.enumByRnx.get(leaf);
             if byRnx != null {
-                return byRnx;
+                let info = byRnx as EnumInfo;
+                if enumIdentityMatchesOf(info.rustPath, info.modulePath, info.rnxName, path, args, this, null) {
+                    return info;
+                }
             }
             let byRust = this.enumByRust.get(joined);
             if byRust != null {
@@ -1328,6 +1406,17 @@ export class TypeIndexes {
             }
         }
         return null;
+    }
+}
+
+fn recordLeafPathOf(leafPaths: Map<String, Set<String>>, leaf: String, pathText: String) {
+    let existing = leafPaths.get(leaf);
+    if existing == null {
+        let set = new Set<String>();
+        set.add(pathText);
+        leafPaths.set(leaf, set);
+    } else {
+        (existing as Set<String>).add(pathText);
     }
 }
 
@@ -2018,6 +2107,605 @@ fn hintMatchRankOf(rustPath: String, hint: String): Int {
         return 1;
     }
     return 0;
+}
+
+fn plainTailName(name: String): Bool {
+    let i = 1;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn upperFirstChar(text: String): Bool {
+    if text.length() == 0 {
+        return false;
+    }
+    let c = text.charCodeAt(0);
+    return c >= 65 && c <= 90;
+}
+
+fn typeKeyOf(name: String, args: Array<RnxTy>): String {
+    if args.length() == 0 {
+        return name;
+    }
+    let out = name;
+    let i = 0;
+    while i < args.length() {
+        out = out + tySuffix(args[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn namedTypeSegmentsOf(path: Array<String>): Array<String> {
+    let segments: Array<String> = [];
+    let i = 0;
+    while i < path.length() {
+        let cleaned = plainSegment(path[i]);
+        i = i + 1;
+        if cleaned.length() != 0 && cleaned != "crate" && cleaned != "self" && cleaned != "super" {
+            segments.push(cleaned);
+        }
+    }
+    if segments.length() != 0 && segments[0] == EXTERNAL_PREFIX {
+        let out: Array<String> = [];
+        let si = 1;
+        while si < segments.length() {
+            out.push(segments[si]);
+            si = si + 1;
+        }
+        return out;
+    }
+    return segments;
+}
+
+fn pathSegmentsMatchStrictOf(field: Array<String>, registered: Array<String>): Bool {
+    if field.length() == 0 || registered.length() == 0 {
+        return false;
+    }
+    if field.length() == registered.length() {
+        let same = true;
+        let i = 0;
+        while i < field.length() {
+            if field[i] != registered[i] {
+                same = false;
+                i = field.length();
+            }
+            i = i + 1;
+        }
+        if same {
+            return true;
+        }
+    }
+    return segmentsSuffixOf(field, registered) || segmentsSuffixOf(registered, field);
+}
+
+fn strictCleanSegmentsOf(path: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < path.length() {
+        let part = path[i];
+        i = i + 1;
+        if part == "crate" || part == "self" || part == "super" || part == EXTERNAL_PREFIX {
+            continue;
+        }
+        let cleaned = plainSegment(part);
+        if cleaned.length() != 0 {
+            out.push(cleaned);
+        }
+    }
+    return out;
+}
+
+fn pathMatchesRustPathStrictOf(rustPath: String, modulePath: Array<String>, path: Array<String>): Bool {
+    let clean = strictCleanSegmentsOf(path);
+    if clean.length() == 0 {
+        return false;
+    }
+    let cleanNorm: Array<String> = [];
+    let ci = 0;
+    while ci < clean.length() {
+        cleanNorm.push(clean[ci]);
+        ci = ci + 1;
+    }
+    if cleanNorm.length() != 0 {
+        let first = cleanNorm[0];
+        if first.endsWith("_types") && first.length() != 6 {
+            cleanNorm[0] = first.slice(0, first.length() - 6);
+        }
+    }
+    let segs = normalizedPathSegments(rustPath);
+    if segmentsSuffixOf(cleanNorm, segs) || segmentsSuffixOf(segs, cleanNorm) {
+        return true;
+    }
+    if segs.length() != 0 && cleanNorm.length() != 0
+    && segs[0] == cleanNorm[0] && segs[segs.length() - 1] == cleanNorm[cleanNorm.length() - 1] {
+        return true;
+    }
+    let moduleClean: Array<String> = [];
+    let mi = 0;
+    while mi < modulePath.length() {
+        if modulePath[mi] != EXTERNAL_PREFIX {
+            moduleClean.push(modulePath[mi]);
+        }
+        mi = mi + 1;
+    }
+    return segmentsSuffixOf(clean, moduleClean) || segmentsSuffixOf(moduleClean, clean);
+}
+
+fn opaqueBaseLastSegmentOf(rustPath: String): String {
+    let base = rustPath;
+    let lt = rustPath.indexOf("<");
+    if lt >= 0 {
+        base = rustPath.slice(0, lt);
+    }
+    return lastSegOfText(base);
+}
+
+fn rustTypeIdentityMatchesOf(rustPath: String, modulePath: Array<String>, rnxName: String, path: Array<String>, args: Array<RnxTy>, indexes: TypeIndexes, state: AbiState?): Bool {
+    if path.length() == 0 {
+        return false;
+    }
+    let lastRaw = path[path.length() - 1];
+    let lt = lastRaw.indexOf("<");
+    let last = lt >= 0? lastRaw.slice(0, lt): lastRaw;
+    let key = typeKeyOf(last, args);
+    let segments = namedTypeSegmentsOf(path);
+    let plainLeaf = plainTailName(last);
+    if indexes.ambiguousLeaves.has(last) && plainLeaf {
+        let hint = indexes.resolutionHints.get(last);
+        if hint != null {
+            let hintSegments = normalizedPathSegments(hint);
+            if hintSegments.length() >= 3 {
+                let anySeg = false;
+                let si = 0;
+                while si < segments.length() {
+                    if segments[si] == hintSegments[1] {
+                        anySeg = true;
+                        break;
+                    }
+                    si = si + 1;
+                }
+                if anySeg {
+                    return hintMatchesRustPathOf(rustPath, hint);
+                }
+            }
+        }
+    }
+    let rustLeaf = plainLastSegment(rustPath);
+    let rustSegments = normalizedPathSegments(rustPath);
+    let canonicalPrefix: String? = rustSegments.length() != 0? canonicalTag(rustSegments[0]): null;
+    if segments.length() <= 1 {
+        if indexes.ambiguousLeaves.has(last) && plainLeaf {
+            let hint = indexes.resolutionHints.get(last);
+            if hint != null {
+                return hintMatchesRustPathOf(rustPath, hint);
+            }
+        }
+        let identity = typeIdentityOf(state, last);
+        if identity != null {
+            return sameRustTypePathStrictOf(rustPath, identity.rustPath) || rustLeaf == last;
+        }
+        if rustLeaf == last || rnxName == last || rnxName == key {
+            return true;
+        }
+        if key.endsWith(rnxName) {
+            let prefix = key.slice(0, key.length() - rnxName.length());
+            if prefix.length() != 0 && upperFirstChar(prefix) {
+                if rustLeaf == rnxName {
+                    return true;
+                }
+                if canonicalPrefix != null && canonicalPrefix == prefix {
+                    return true;
+                }
+                let rsi = 0;
+                while rsi < rustSegments.length() {
+                    if canonicalTag(rustSegments[rsi]) == prefix {
+                        return true;
+                    }
+                    rsi = rsi + 1;
+                }
+                let msi = 0;
+                while msi < modulePath.length() {
+                    if canonicalTag(modulePath[msi]) == prefix {
+                        return true;
+                    }
+                    msi = msi + 1;
+                }
+            }
+        }
+        if rnxName.startsWith(last) {
+            let suffix = rnxName.slice(last.length(), rnxName.length());
+            if rustLeaf == last && upperFirstChar(suffix) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let leaf = segments[segments.length() - 1];
+    let leafMatches = rustLeaf == leaf || rnxName == leaf || key.endsWith(rnxName);
+    if !leafMatches && rnxName.startsWith(leaf) {
+        let suffix = rnxName.slice(leaf.length(), rnxName.length());
+        leafMatches = rustLeaf == leaf && upperFirstChar(suffix);
+    }
+    if !leafMatches {
+        return false;
+    }
+    let root = segments[0];
+    let rootAliases: Array<String> = [];
+    if root.length() != 0 {
+        rootAliases.push(root);
+    }
+    if root.endsWith("_types") && root.length() != 6 {
+        let stripped = root.slice(0, root.length() - 6);
+        if stripped.length() != 0 {
+            rootAliases.push(stripped);
+        }
+    }
+    if root.endsWith("_next") && root.length() != 5 {
+        let stripped = root.slice(0, root.length() - 5);
+        if stripped.length() != 0 {
+            rootAliases.push(stripped);
+        }
+    }
+    if root == "core" || root == "std" || root == "alloc" {
+        let aliasNames = ["core", "std", "alloc"];
+        let ali = 0;
+        while ali < aliasNames.length() {
+            let alias = aliasNames[ali];
+            ali = ali + 1;
+            let found = false;
+            let ai = 0;
+            while ai < rootAliases.length() {
+                if rootAliases[ai] == alias {
+                    found = true;
+                }
+                ai = ai + 1;
+            }
+            if !found {
+                rootAliases.push(alias);
+            }
+        }
+    }
+    let rsi = 0;
+    while rsi < rustSegments.length() {
+        let aai = 0;
+        while aai < rootAliases.length() {
+            if rustSegments[rsi] == rootAliases[aai] {
+                return true;
+            }
+            aai = aai + 1;
+        }
+        rsi = rsi + 1;
+    }
+    let msi = 0;
+    while msi < modulePath.length() {
+        let cleaned = plainSegment(modulePath[msi]);
+        if cleaned.length() != 0 {
+            let aai = 0;
+            while aai < rootAliases.length() {
+                if cleaned == rootAliases[aai] {
+                    return true;
+                }
+                aai = aai + 1;
+            }
+        }
+        msi = msi + 1;
+    }
+    return pathSegmentsMatchStrictOf(segments, rustSegments);
+}
+
+fn enumIdentityMatchesOf(rustPath: String, modulePath: Array<String>, rnxName: String, path: Array<String>, args: Array<RnxTy>, indexes: TypeIndexes, state: AbiState?): Bool {
+    return rustTypeIdentityMatchesOf(rustPath, modulePath, rnxName, path, args, indexes, state);
+}
+
+fn structIdentityMatchesOf(info: StructInfo, path: Array<String>, args: Array<RnxTy>, indexes: TypeIndexes, state: AbiState?): Bool {
+    if !rustTypeIdentityMatchesOf(info.rustPath, info.modulePath, info.rnxName, path, args, indexes, state) {
+        return false;
+    }
+    let segments = namedTypeSegmentsOf(path);
+    if indexes.ambiguousLeaves.has(plainLastSegment(info.rustPath)) && segments.length() > 2 && plainTailName(segments[segments.length() - 1]) {
+        let second = segments[1];
+        let rustSegments = normalizedPathSegments(info.rustPath);
+        let rsi = 0;
+        while rsi < rustSegments.length() {
+            if rustSegments[rsi] == second {
+                return true;
+            }
+            rsi = rsi + 1;
+        }
+        let msi = 0;
+        while msi < info.modulePath.length() {
+            if info.modulePath[msi] == second {
+                return true;
+            }
+            msi = msi + 1;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn structLeafIsAmbiguousOf(info: StructInfo, structs: Map<String, StructInfo>, indexes: TypeIndexes, state: AbiState?): Bool {
+    let leaf = plainLastSegment(info.rustPath);
+    let hint = indexes.resolutionHints.get(info.rnxName);
+    if hint == null {
+        hint = indexes.resolutionHints.get(leaf);
+    }
+    let skeys = structs.sortedKeys();
+    if hint != null {
+        let hintedExists = false;
+        let si = 0;
+        while si < skeys.length() {
+            let candidate = structs.get(skeys[si]) as StructInfo;
+            si = si + 1;
+            if (candidate.rnxName == info.rnxName || plainLastSegment(candidate.rustPath) == leaf)
+            && hintMatchesRustPathOf(candidate.rustPath, hint) {
+                hintedExists = true;
+                break;
+            }
+        }
+        if hintedExists {
+            return !hintMatchesRustPathOf(info.rustPath, hint);
+        }
+    }
+    let identity = typeIdentityOf(state, info.rnxName);
+    if identity != null {
+        return !sameRustTypePathStrictOf(info.rustPath, identity.rustPath);
+    }
+    let paths = new Set<String>();
+    let si = 0;
+    while si < skeys.length() {
+        let candidate = structs.get(skeys[si]) as StructInfo;
+        si = si + 1;
+        if candidate.rnxName == info.rnxName || (info.rnxName == leaf && candidate.rnxName == leaf) {
+            paths.add(normalizedPathSegments(candidate.rustPath).join("::"));
+        }
+    }
+    return paths.len() > 1;
+}
+
+fn findOpaqueByNameOf(indexes: TypeIndexes, name: String, args: Array<RnxTy>): OpaqueInfo? {
+    let key = typeKeyOf(name, args);
+    let hit = indexes.opaques.get(key);
+    if hit != null {
+        return hit;
+    }
+    if args.length() != 0 {
+        let hit2 = indexes.opaques.get(name);
+        if hit2 != null && (hit2 as OpaqueInfo).genericTypes.length() == args.length() {
+            return hit2;
+        }
+    }
+    let bucketOrd = indexes.opaqueRnxOrd.get(name);
+    let keys = indexes.opaques.sortedKeys();
+    if bucketOrd != null {
+        let bucket = bucketOrd as Array<Int>;
+        let bi = 0;
+        while bi < bucket.length() {
+            let info = keys[bucket[bi]];
+            let found = indexes.opaques.get(info) as OpaqueInfo;
+            if found.rnxName == name && found.genericTypes.length() == args.length() {
+                return found;
+            }
+            bi = bi + 1;
+        }
+    }
+    return null;
+}
+
+fn findOpaquePathHitHintOf(indexes: TypeIndexes, path: Array<String>, args: Array<RnxTy>): OpaqueInfo? {
+    let name = "";
+    if path.length() > 0 {
+        name = path[path.length() - 1];
+    }
+    if path.length() > 1 {
+        let suffix = "";
+        let ai = 0;
+        while ai < args.length() {
+            suffix = suffix + tySuffix(args[ai]);
+            ai = ai + 1;
+        }
+        let clean = cleanPathList(path);
+        let targetSuffix = "::" + clean.join("::");
+        let okeys = indexes.opaques.sortedKeys();
+        let candidates: Array<OpaqueInfo> = [];
+        if clean.length() == 0 {
+            let ki = 0;
+            while ki < okeys.length() {
+                candidates.push(indexes.opaques.get(okeys[ki]) as OpaqueInfo);
+                ki = ki + 1;
+            }
+        } else {
+            let buckets: Array<Array<Int>> = [];
+            let moduleBucket = indexes.opaqueModuleLastOrd.get(clean[clean.length() - 1]);
+            if moduleBucket != null {
+                buckets.push(moduleBucket as Array<Int>);
+            }
+            let baseBucket = indexes.opaqueRustBaseLastOrd.get(clean[clean.length() - 1]);
+            if baseBucket != null {
+                buckets.push(baseBucket as Array<Int>);
+            }
+            let merged = mergeOrdinalsOf(buckets);
+            let mi0 = 0;
+            while mi0 < merged.length() {
+                candidates.push(indexes.opaques.get(okeys[merged[mi0]]) as OpaqueInfo);
+                mi0 = mi0 + 1;
+            }
+        }
+        let matched: Array<OpaqueInfo> = [];
+        let mi = 0;
+        while mi < candidates.length() {
+            let info = candidates[mi];
+            mi = mi + 1;
+            let argsMatch: Bool;
+            if info.fromConfig && info.genericTypes.length() == 0 {
+                argsMatch = true;
+            } else if args.length() == 0 {
+                argsMatch = info.genericTypes.length() == 0;
+            } else {
+                argsMatch = info.genericTypes.length() == args.length() && info.rnxName.endsWith(suffix);
+            }
+            let base = rustPathBase(info.rustPath);
+            if argsMatch && (listEndsWith(info.modulePath, clean) || base == clean.join("::") || base.endsWith(targetSuffix)) {
+                matched.push(info);
+            }
+        }
+        if matched.length() == 1 {
+            return matched[0];
+        }
+        let exact: Array<OpaqueInfo> = [];
+        let ei = 0;
+        while ei < matched.length() {
+            let info = matched[ei];
+            ei = ei + 1;
+            if listEquals(info.modulePath, clean) || info.modulePath.length() == clean.length() + 1 {
+                exact.push(info);
+            }
+        }
+        if exact.length() == 1 {
+            return exact[0];
+        }
+        let matchedPaths = new Set<String>();
+        let pi = 0;
+        while pi < matched.length() {
+            matchedPaths.add(rustPathBase(matched[pi].rustPath));
+            pi = pi + 1;
+        }
+        if matchedPaths.len() > 1 {
+            return null;
+        }
+        if matchedPaths.len() == 1 {
+            return matched[0];
+        }
+    }
+    let hint = indexes.resolutionHints.get(name);
+    if hint != null {
+        let first = findOpaqueByNameOf(indexes, name, args);
+        if first != null && hintMatchesRustPathOf(first.rustPath, hint) {
+            return first;
+        }
+        let okeys = indexes.opaques.sortedKeys();
+        let ki = 0;
+        while ki < okeys.length() {
+            let info = indexes.opaques.get(okeys[ki]) as OpaqueInfo;
+            ki = ki + 1;
+            if info.genericTypes.length() == 0 && lastSegOfText(info.rustPath) == name
+            && hintMatchesRustPathOf(info.rustPath, hint) {
+                return info;
+            }
+        }
+    }
+    let hit = findOpaqueByNameOf(indexes, name, args);
+    if hit != null {
+        return hit;
+    }
+    if args.length() == 0 && name.length() != 0 {
+        let moduleBucket = indexes.opaqueModuleLastOrd.get(name);
+        let byLast: Array<OpaqueInfo> = [];
+        let okeys = indexes.opaques.sortedKeys();
+        if moduleBucket != null {
+            let bucket = moduleBucket as Array<Int>;
+            let bi = 0;
+            while bi < bucket.length() {
+                let info = okeys[bucket[bi]];
+                let found = indexes.opaques.get(info) as OpaqueInfo;
+                bi = bi + 1;
+                if found.genericTypes.length() == 0 {
+                    byLast.push(found);
+                }
+            }
+        }
+        if byLast.length() == 1 {
+            return byLast[0];
+        }
+    }
+    return null;
+}
+
+fn variantConversionOf(enumName: String, variant: String): Array<String>? {
+    if enumName == "StyleProperty" && variant == "FontWeight" {
+        return["crate::parley::style::FontWeight::new((\{value}) as f32)", "(\{value}).value()"];
+    }
+    if enumName == "StyleProperty" && variant == "FontFamily" {
+        return["crate::parley::style::FontFamily::Source(std::borrow::Cow::Owned(\{value}))", "match \{value} \{ crate::parley::style::FontFamily::Source(s) => s.into_owned(), _ => String::new() }"];
+    }
+    if enumName == "FontFamilyValue" && variant == "Source" {
+        return["std::borrow::Cow::Owned(\{value})", "match \{value} \{ crate::parley::style::FontFamily::Source(s) => s.into_owned(), _ => String::new() }"];
+    }
+    if enumName == "FontFamilyName" && variant == "Named" {
+        return["std::borrow::Cow::Owned(\{value})", "match \{value} \{ crate::parley::style::FontFamilyName::Named(s) => s.into_owned(), _ => String::new() }"];
+    }
+    if enumName == "StyleProperty" && (variant == "Underline" || variant == "Strikethrough") {
+        return["((\{value}) != 0)", "if \{value} \{ 1 } else \{ 0 }"];
+    }
+    return null;
+}
+
+fn payloadLayoutDefiningRetryOf(ty: RnxTy, enumRustPath: String, indexes: TypeIndexes, depth: Int): PayloadLayout? {
+    let layout = payloadLayout(ty, indexes, depth);
+    if layout != null {
+        return layout;
+    }
+    if tyTag(ty) != 29 {
+        return null;
+    }
+    let path = namedPathOf(ty);
+    if path.length() != 1 {
+        return null;
+    }
+    let leaf = path[0];
+    let args = namedArgsOf(ty);
+    let enumSegs = normalizedPathSegments(enumRustPath);
+    if enumSegs.length() == 0 {
+        return null;
+    }
+    let enumRoot = enumSegs[0];
+    let found: PayloadLayout? = null;
+    let tried = new Set<String>();
+    let skeys = indexes.structs.sortedKeys();
+    let si = 0;
+    while si < skeys.length() {
+        let candidate = indexes.structs.get(skeys[si]) as StructInfo;
+        si = si + 1;
+        if plainLastSegment(candidate.rustPath) != leaf {
+            continue;
+        }
+        if tried.has(candidate.rustPath) {
+            continue;
+        }
+        tried.add(candidate.rustPath);
+        let candSegs = normalizedPathSegments(candidate.rustPath);
+        if candSegs.length() == 0 || candSegs[0] != enumRoot {
+            continue;
+        }
+        let candTy = RnxTy.Named(candSegs, args);
+        let candLayout = payloadLayout(candTy, indexes, depth);
+        if candLayout != null {
+            if found != null {
+                return null;
+            }
+            found = candLayout;
+        }
+    }
+    return found;
+}
+
+fn copyStringMapOf(map: Map<String, String>): Map<String, String> {
+    let out = new Map<String, String>();
+    let keys = map.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        out.set(keys[ki], map.get(keys[ki]));
+        ki = ki + 1;
+    }
+    return out;
 }
 
 fn collectLeafOnlyNamesOf(ty: RnxTy, out: Set<String>) {
@@ -3191,7 +3879,85 @@ fn taggedInfo(ty: RnxTy, indexes: TypeIndexes, depth: Int): TaggedInfo? {
             return null;
         }
         let einfo = info as EnumInfo;
+        let path = namedPathOf(ty);
         let args = namedArgsOf(ty);
+        let clean = strictCleanSegmentsOf(path);
+        let altClean: Array<String> = [];
+        let ci = 0;
+        while ci < clean.length() {
+            altClean.push(clean[ci]);
+            ci = ci + 1;
+        }
+        if altClean.length() != 0 {
+            let first = altClean[0];
+            if first.endsWith("_types") {
+                let stripped = first.slice(0, first.length() - 6);
+                if stripped.length() != 0 {
+                    altClean[0] = stripped;
+                }
+            } else if first.endsWith("_next") {
+                let stripped = first.slice(0, first.length() - 5);
+                if stripped.length() != 0 {
+                    altClean[0] = stripped;
+                }
+            }
+        }
+        if clean.length() == 1 {
+            let leaf = clean[0];
+            let structHit = indexes.structFor(ty);
+            let structBearer = structHit != null && (structHit as StructInfo).rnxName == leaf
+            && (structHit as StructInfo).rustPath != einfo.rustPath;
+            let opaqueHit = findOpaquePathHitHintOf(indexes, path, args);
+            let opaqueBearer = opaqueHit != null && (opaqueHit as OpaqueInfo).rnxName == leaf;
+            let leafHint = indexes.resolutionHints.get(leaf);
+            let hintPrefersEnum = leafHint != null && hintMatchesRustPathOf(einfo.rustPath, leafHint);
+            if einfo.rnxName != leaf && (structBearer || opaqueBearer) && !hintPrefersEnum {
+                return null;
+            }
+        }
+        if clean.length() > 1 && !pathMatchesRustPathStrictOf(einfo.rustPath, einfo.modulePath, path) {
+            let sh1 = indexes.structFor(ty);
+            let reject = sh1 != null && (sh1 as StructInfo).rustPath != einfo.rustPath;
+            if !reject {
+                let sh2 = indexes.structFor(RnxTy.Named(altClean, args));
+                reject = sh2 != null && (sh2 as StructInfo).rustPath != einfo.rustPath;
+            }
+            if reject {
+                return null;
+            }
+        }
+        let previousHints = copyStringMapOf(indexes.resolutionHints);
+        let enumHints = copyStringMapOf(previousHints);
+        let enumModule = normalizedPathSegments(einfo.rustPath);
+        if enumModule.length() != 0 {
+            enumModule.pop();
+        }
+        if enumModule.length() != 0 {
+            let vi2 = 0;
+            while vi2 < einfo.variants.length() {
+                let fields = einfo.variants[vi2].fields;
+                vi2 = vi2 + 1;
+                let names = new Set<String>();
+                let fi2 = 0;
+                while fi2 < fields.length() {
+                    collectLeafOnlyNamesOf(fields[fi2], names);
+                    fi2 = fi2 + 1;
+                }
+                let sorted = names.sortedValues();
+                let ni = 0;
+                while ni < sorted.length() {
+                    let name = sorted[ni];
+                    ni = ni + 1;
+                    if plainTailName(name) {
+                        let qualified = enumModule.join("::") + "::" + name;
+                        if !enumHints.has(name) {
+                            enumHints.set(name, qualified);
+                        }
+                    }
+                }
+            }
+        }
+        indexes.resolutionHints = enumHints;
         let variants: Array<TaggedVariant> = [];
         let vi = 0;
         while vi < einfo.variants.length() {
@@ -3212,7 +3978,7 @@ fn taggedInfo(ty: RnxTy, indexes: TypeIndexes, depth: Int): TaggedInfo? {
                     }
                     fieldTy = substituteTyText(fieldTy, einfo.typeParams, texts);
                 }
-                let layout = payloadLayout(fieldTy, indexes, depth + 1);
+                let layout = payloadLayoutDefiningRetryOf(fieldTy, einfo.rustPath, indexes, depth + 1);
                 if layout == null {
                     failed = true;
                     break;
@@ -3220,10 +3986,17 @@ fn taggedInfo(ty: RnxTy, indexes: TypeIndexes, depth: Int): TaggedInfo? {
                 fields.push(layout as PayloadLayout);
             }
             if failed {
+                indexes.resolutionHints = previousHints;
                 return null;
+            }
+            let conv = variantConversionOf(einfo.rnxName, variant.name);
+            if conv != null && fields.length() != 0 {
+                let first = fields[0];
+                fields[0] = new PayloadLayout(PayloadKind.PConvert(first.kind, conv[0], conv[1], ""), first.rnxType);
             }
             variants.push(new TaggedVariant(variant.name, fields));
         }
+        indexes.resolutionHints = previousHints;
         if variants.length() == 0 {
             return null;
         }
@@ -11201,6 +11974,9 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         }
     } else if resultLayout == null || payloadKindTag((resultLayout as PayloadLayout).kind) == 0 {
         wrapperParts.push("    unsafe \{ " + alias + "(" + callArgsText + ") }\n");
+        if ownerName != null {
+            wrapperParts.push("    return this\n");
+        }
     } else {
         let lay4 = resultLayout as PayloadLayout;
         let kt4 = payloadKindTag(lay4.kind);

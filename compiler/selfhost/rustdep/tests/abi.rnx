@@ -82,7 +82,11 @@ import {
     boundsSatisfiedWithAssocOf,
     rustScalar,
     scalarExpr,
-    tySuffix
+    tySuffix,
+    taggedInfo,
+    rustTypeIdentityMatchesOf,
+    structLeafIsAmbiguousOf,
+    findOpaquePathHitHintOf
 } from "../abi";
 import {
     Map,
@@ -2147,6 +2151,64 @@ test fn payloadLayoutDoesNotPairUnrelatedStructWithSuffixNamedOpaque() {
     let layout = payloadLayout(RnxTy.Named(["accesskit", "Point"], []), indexes, 0);
     assert(layout != null, "unrelated layout");
     assert((layout as PayloadLayout).rnxType == "Point", "struct wins on path join: " + (layout as PayloadLayout).rnxType);
+}
+
+test fn enumForResolvesHintedLeafBeyondMapKeys() {
+    let enums = new Map<String, EnumInfo>();
+    enums.set("ModeAlphaSub", new EnumInfo("ModeAlphaSub", "crate::alpha::sub::Mode", ["alpha", "sub", "Mode"], [], [new EnumVariant("Unit", [])], new Map<String, Array<String>>(), "", false));
+    let indexes = new TypeIndexes(new Map<String, StructInfo>(), enums, new Map<String, OpaqueInfo>());
+    assert(indexes.enumFor(named("Mode")) == null, "leaf lookup misses without hint");
+    indexes.resolutionHints.set("Mode", "alpha::sub::Mode");
+    let resolved = indexes.enumFor(named("Mode"));
+    assert(resolved != null && (resolved as EnumInfo).rnxName == "ModeAlphaSub", "hint branch resolves the rust leaf");
+    indexes.resolutionHints = new Map<String, String>();
+}
+
+test fn identityChainHintBranchRespectsAmbiguousLeaves() {
+    let indexes = new TypeIndexes(new Map<String, StructInfo>(), new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>());
+    indexes.resolutionHints.set("Style", "vello::peniko::Style");
+    assert(rustTypeIdentityMatchesOf("vello::peniko::Style", ["vello", "peniko", "Style"], "Style", ["Style"], [], indexes, null), "unambiguous leaf falls to the rust-leaf arm");
+    indexes.ambiguousLeaves.add("Style");
+    assert(rustTypeIdentityMatchesOf("vello::peniko::Style", ["vello", "peniko", "Style"], "Style", ["Style"], [], indexes, null), "ambiguous leaf with matching hint matches");
+    assert(!rustTypeIdentityMatchesOf("usvg::Style", ["usvg"], "Style", ["Style"], [], indexes, null), "ambiguous leaf with non-matching hint rejects");
+    indexes.ambiguousLeaves = new Set<String>();
+    assert(rustTypeIdentityMatchesOf("usvg::Style", ["usvg"], "Style", ["Style"], [], indexes, null), "empty ambiguous state ignores the hint");
+    indexes.resolutionHints = new Map<String, String>();
+}
+
+test fn structLeafAmbiguityUsesResolutionHints() {
+    let structs = new Map<String, StructInfo>();
+    structs.set("Color", new StructInfo("Color", "usvg::Color", ["usvg"], kurboStructFields(), null, null, "", [], false));
+    structs.set("TinySkiaColor", new StructInfo("TinySkiaColor", "tiny_skia::Color", ["tiny_skia"], [], null, null, "", [], false));
+    let indexes = new TypeIndexes(structs, new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>());
+    assert(!structLeafIsAmbiguousOf(structs.get("Color") as StructInfo, structs, indexes, null), "single-path leaf is unambiguous");
+    indexes.resolutionHints.set("Color", "resvg::tiny_skia::Color");
+    assert(structLeafIsAmbiguousOf(structs.get("Color") as StructInfo, structs, indexes, null), "hinted twin leaf is ambiguous");
+    indexes.resolutionHints = new Map<String, String>();
+}
+
+test fn opaqueFindHintBranchSelectsMatchingOpaque() {
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("ProbeHandleKey", new OpaqueInfo("ProbeHandle", "crate::probe::handle::Handle", ["probe", "handle"], "rnx_probe_Handle_destroy", "rustProbeHandleDestroy", "", false, "ProbeHandle", null, 0, [], [], false));
+    let indexes = new TypeIndexes(new Map<String, StructInfo>(), new Map<String, EnumInfo>(), opaques);
+    assert(findOpaquePathHitHintOf(indexes, ["Handle"], []) == null, "no hit without hint");
+    indexes.resolutionHints.set("Handle", "probe::handle::Handle");
+    let hit = findOpaquePathHitHintOf(indexes, ["Handle"], []);
+    assert(hit != null && (hit as OpaqueInfo).rnxName == "ProbeHandle", "hint branch selects the rust leaf");
+    indexes.resolutionHints = new Map<String, String>();
+}
+
+test fn taggedBearerGateRejectsStructBearerWithoutHint() {
+    let enums = new Map<String, EnumInfo>();
+    enums.set("Mode", new EnumInfo("ModeEnum", "crate::probe::mode::Mode", ["probe", "mode", "Mode"], [], [new EnumVariant("Unit", [])], new Map<String, Array<String>>(), "", false));
+    let structs = new Map<String, StructInfo>();
+    structs.set("Mode", new StructInfo("Mode", "other::Mode", ["other", "Mode"], kurboStructFields(), null, null, "", [], false));
+    let indexes = new TypeIndexes(structs, enums, new Map<String, OpaqueInfo>());
+    assert(taggedInfo(named("Mode"), indexes, 0) == null, "struct bearer rejects without hint preference");
+    indexes.resolutionHints.set("Mode", "crate::probe::mode::Mode");
+    let info = taggedInfo(named("Mode"), indexes, 0);
+    assert(info != null && (info as TaggedInfo).rnxName == "ModeEnum", "hint prefers the enum over the bearer");
+    indexes.resolutionHints = new Map<String, String>();
 }
 
 test fn assocConstraintRejectsMismatchedImplementor() {

@@ -1938,6 +1938,32 @@ fn cat3CasesFor(which: String): Array<String> {
         let ctor = item("new", "", "", RustItemKind.Function, "Line", sig([], RnxTy.I32));
         ctor.ownerId = "0:71";
         out.push(cat3ModuleDump("harvestowner", "probe", [ctor], [], [], null));
+    } else if which == "hintenum" {
+        let widget = cat3OpaqueStruct("Widget", "alpha::Widget", "alpha::Widget", false);
+        let sub = item("Mode", "", "", RustItemKind.Enum, null, null);
+        sub.path = ["sub"];
+        sub.rustDefPath = ["alpha", "sub", "Mode"];
+        sub.shape = TypeShape.Enum([], [new EnumVariant("Unit", [])], new Map<String, Array<String>>());
+        let other = item("Mode", "", "", RustItemKind.Enum, null, null);
+        other.path = ["other"];
+        other.rustDefPath = ["alpha", "other", "Mode"];
+        other.shape = TypeShape.Enum([], [new EnumVariant("Unit", [])], new Map<String, Array<String>>());
+        let caller = item("use_mode", "", "", RustItemKind.Method, "Widget", sig([new NamedTy("m", named("Mode"))], null));
+        caller.rustDefPath = ["alpha", "sub", "Widget", "use_mode"];
+        out.push(cat3ModuleDump("hintenum", "alpha", [widget, sub, other, caller], [], [], null));
+    } else if which == "hintenumnohint" {
+        let widget = cat3OpaqueStruct("Widget", "alpha::Widget", "alpha::Widget", false);
+        let sub = item("Mode", "", "", RustItemKind.Enum, null, null);
+        sub.path = ["sub"];
+        sub.rustDefPath = ["alpha", "sub", "Mode"];
+        sub.shape = TypeShape.Enum([], [new EnumVariant("Unit", [])], new Map<String, Array<String>>());
+        let other = item("Mode", "", "", RustItemKind.Enum, null, null);
+        other.path = ["other"];
+        other.rustDefPath = ["alpha", "other", "Mode"];
+        other.shape = TypeShape.Enum([], [new EnumVariant("Unit", [])], new Map<String, Array<String>>());
+        let caller = item("use_mode", "", "", RustItemKind.Method, "Widget", sig([new NamedTy("m", named("Mode"))], null));
+        caller.rustDefPath = ["beta", "Widget", "use_mode"];
+        out.push(cat3ModuleDump("hintenumnohint", "alpha", [widget, sub, other, caller], [], [], null));
     }
     return out;
 }
@@ -1947,7 +1973,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);

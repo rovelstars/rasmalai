@@ -128,7 +128,15 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   struct-versus-opaque rank reader), static no-self method
   lowering, and the oracle call rendering (impl-trait qualified
   calls with trait-path normalization, impl/fn type-split
-  turbofish, owner-segment dedup). The fn-loop gate family is
+  turbofish, owner-segment dedup). The reader slice lands the
+  remaining hint readers: the `enumFor` rust-leaf hint branch,
+  the opaque path find hint branch (`findOpaquePathHitHintOf`),
+  the identity chain (`rustTypeIdentityMatchesOf`,
+  `structIdentityMatchesOf`, `structLeafIsAmbiguousOf`) with the
+  ambiguous-leaf set computed from the collected maps at
+  `TypeIndexes` init, the `taggedInfo` bearer gate with its
+  enum-hint producer, the variant defining retry, and the
+  variant conversions. The fn-loop gate family is
   ported: the `trait method dropped` report with its `owner_id`
   (opaque id table), def-path, and class-name rescues, the
   callback-mixing report, the `generic impl ... needs monomorphs`
@@ -770,6 +778,31 @@ either arm, so these are port-side additions in the Rust test
 shape, the gate-slice precedent). Perf bytes are unchanged at
 1186513 and 220521.
 
+The reader slice extends the probe with `hintenum` and
+`hintenumnohint` (53 mirrored fixtures, all byte-identical), a
+copy of the oracle probe crate in `target/abi16-out/oracle-probe/`,
+with dumps in `target/abi16-out/evidence-oracle/` and
+`target/abi16-out/evidence-rnx/`; the 51 prior fixture dumps
+regenerate byte-identical on both sides against the untouched
+`target/abi15-out/` baseline. The two cases pin the hint readers
+end to end: `hintenum` registers two same-leaf enums whose rust
+leaves differ from their rnx names, so the leaf map lookups miss
+and the per-instance owner-module hint selects the defining enum
+through the rust-leaf branch (the ambiguous-leaf identity chain
+agrees on the same pick); `hintenumnohint` moves the caller to a
+non-matching module, so the hint branch finds nothing and the
+identity chain rejects the ambiguous leaf, dropping the method
+with the marshalling reason exactly as the oracle does. Ported
+`#[cfg(test)]` cases added to `tests/abi.rnx`: the enum hint
+branch beyond the map keys, the identity-chain ambiguous-leaf
+gating (empty state ignores the hint, set state applies it), the
+struct-leaf hint ambiguity (the peniko-style twin scenario), the
+opaque path find hint branch, and the tagged bearer gate in both
+directions (bearer rejects without a hint preference, the hint
+prefers the enum and keeps the tagged payload). The method
+wrapper void branch now emits `return this` for owned methods as
+the oracle does. Perf bytes are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1013,11 +1046,29 @@ Deferred to later Phase 7 slices, with their tests:
   `resolutionHints` map on `TypeIndexes`: the per-item owner
   hints (from `rust_def_path`), the per-instance owner-module
   leaf hints, and the payload struct-versus-opaque rank reader
-  are ported. The remaining readers (`enum_for` and `OpaqueIndex`
-  bucket lookups, the `ambiguous_leaf` identity chain, the
-  `tagged_info` bearer gate and its enum-hint producer) stay
-  unported with the `EnumIndexes`/`OpaqueIndex` bucket machinery.
-  `CLASS_TWIN_NAMES`, `SEEDED_STRUCTS`, `AMBIGUOUS_LEAVES`, and
+  are ported. The reader slice lands the remaining consumers:
+  the `enumFor` rust-leaf hint branch (one transcription covers
+  both oracle sites, the free `enum_for` and `EnumIndex::enum_for`,
+  which select the same candidate set), the
+  `OpaqueIndex::find_opaque_path` hint branch
+  (`findOpaquePathHitHintOf`, with the `by_rust_base_last` bucket
+  added to `TypeIndexes`), the `ambiguous_leaf` identity chain
+  (`rustTypeIdentityMatchesOf`, `structIdentityMatchesOf`,
+  `structLeafIsAmbiguousOf`) with the ambiguous-leaf set computed
+  from the collected struct/enum/opaque maps at `TypeIndexes`
+  init (mirroring the oracle's `leaf_paths` computation inside
+  `lower_module`), and the `tagged_info` bearer gate with its
+  enum-hint producer, variant defining retry, and variant
+  conversions. Narrowing that stays: the ported `enumFor` and
+  `structFor` keep their simplified lookup chains (the oracle's
+  clean-joined bucket block, suffix/qualified/suffixed arms, and
+  `struct_for_payload` bucket logic stay unported); the identity
+  chain reads type identities only through an explicit `AbiState`
+  where the caller carries one, and `enumFor`/`structFor` pass no
+  state, so the oracle's global `TYPE_IDENTITIES` read stays
+  workspace-bound; the wrapper void branch's `consume_self`
+  handle clear stays narrowed (the owned-method `return this` is
+  ported). `CLASS_TWIN_NAMES`, `SEEDED_STRUCTS`, and
   the media and generated-root consumers belong to the Category 3
   workspace slice. The full `resolve_item_monomorph`
   bound-resolution chain (`bound_arg_implementor_ix`,
@@ -1364,9 +1415,9 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 407 listed across the eighteen test files, run with a
+Test count: 412 listed across the eighteen test files, run with a
 hard timeout on every invocation. The largest files are docs (56),
-abi (122), build_layout (53), infer (30), bridge (29), and
+abi (129), build_layout (53), infer (30), bridge (29), and
 lowering (26); the gated
 harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,
 `lowering_dump_evidence`, and `validator_dump_evidence` and are
