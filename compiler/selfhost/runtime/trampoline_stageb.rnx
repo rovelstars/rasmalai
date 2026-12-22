@@ -25,13 +25,25 @@
 //! Fidelity limits, each also recorded in the README 10ar
 //! section: the protected-write trap (S301) for mode != 0
 //! is not reproduced here, because normalized_abs and the
-//! manifest walk live in the Rust substrate; the _err
-//! wrappers return malloc-backed strings in the rnx string
-//! layout without the substrate allocation header, so
-//! freeing them through the Rust substrate is unsafe and
-//! this archive is not a drop-in for the cli COVERED path;
-//! allocation failure of a handle cell reports through the
-//! map-error text instead of a distinct out-of-memory path.
+//! manifest walk live in the Rust substrate; allocation
+//! failure of a handle cell reports through the map-error
+//! text instead of a distinct out-of-memory path.
+//!
+//! Phase 10as: the _err builders assemble their text in a
+//! plain calloc scratch buffer (bytes still written at the
+//! +32 string offset), then stagebFinishString hands the
+//! bytes to the substrate constructor rnx_string_from_utf8
+//! (native/string.rs), which performs the lossy UTF-8
+//! conversion Rust applies to the same texts and allocates
+//! through rnx_alloc, so the returned pointer carries the
+//! substrate allocation header and refcount word exactly
+//! as alloc_str results do. Freeing every _err result
+//! through rnx_str_free or rnx_release is therefore safe;
+//! the scratch buffer itself is freed with libc free before
+//! the substrate string is returned. The S301 trap stays
+//! the remaining blocker for the cli COVERED path (no
+//! C-ABI substrate symbol exists for the protected-path
+//! check; see the README 10as section).
 import {
     fn mmap(addr: Int, len: Int, prot: Int, flags: Int, fd: Int, off: Int): Int,
     fn munmap(addr: Int, len: Int): Int,
@@ -44,6 +56,7 @@ import {
     fn free(p: Int): Void,
     fn memset(p: Int, v: Int, n: Int): Int,
     fn strerror(num: Int): Int,
+    fn rnx_string_from_utf8(ptr: Int, len: Int): Int,
     fn __errno_location(): Int
 } from native "c";
 
@@ -283,16 +296,24 @@ fn stagebPutI64(buf: Int, pos: Int, value: Int): Int {
     return outPos;
 }
 
-fn stagebNewString(total: Int): Int {
+fn stagebScratch(total: Int): Int {
     let out: Int = unsafe {
         calloc(1, 33 + total)
     };
-    if out == 0 {
+    return out;
+}
+
+fn stagebFinishString(scratch: Int, total: Int): Int {
+    if scratch == 0 {
         return 0;
     }
-    stagebPutByte(out, 1);
-    stagebPutSlot(out + 16, total);
-    return out;
+    let made: Int = unsafe {
+        rnx_string_from_utf8(scratch + 32, total)
+    };
+    unsafe {
+        free(scratch);
+    }
+    return made;
 }
 
 fn stagebPutFilePrefix(buf: Int, pos: Int): Int {
@@ -348,7 +369,7 @@ fn stagebErrFileOs(path: Int, errnum: Int): Int {
     let textLen: Int = stagebCStrLen(text);
     let pathLen: Int = stagebStrLen(path);
     let total: Int = 17 + pathLen + 3 + textLen + 11 + stagebDigitsOf(errnum) + 1;
-    let out: Int = stagebNewString(total);
+    let out: Int = stagebScratch(total);
     if out == 0 {
         return 0;
     }
@@ -361,13 +382,13 @@ fn stagebErrFileOs(path: Int, errnum: Int): Int {
     p = stagebPutOsErrorHead(out, p);
     p = stagebPutI64(out, p, errnum);
     p = stagebPut(out, p, 41);
-    return out;
+    return stagebFinishString(out, total);
 }
 
 fn stagebErrFileEmpty(path: Int): Int {
     let pathLen: Int = stagebStrLen(path);
     let total: Int = 17 + pathLen + 3 + 24;
-    let out: Int = stagebNewString(total);
+    let out: Int = stagebScratch(total);
     if out == 0 {
         return 0;
     }
@@ -382,7 +403,7 @@ fn stagebErrFileEmpty(path: Int): Int {
         p = stagebPut(out, p, codes[i]);
         i = i + 1;
     }
-    return out;
+    return stagebFinishString(out, total);
 }
 
 fn stagebErrAnonOs(errnum: Int): Int {
@@ -391,7 +412,7 @@ fn stagebErrAnonOs(errnum: Int): Int {
     };
     let textLen: Int = stagebCStrLen(text);
     let total: Int = 17 + textLen + 11 + stagebDigitsOf(errnum) + 1;
-    let out: Int = stagebNewString(total);
+    let out: Int = stagebScratch(total);
     if out == 0 {
         return 0;
     }
@@ -406,7 +427,7 @@ fn stagebErrAnonOs(errnum: Int): Int {
     p = stagebPutOsErrorHead(out, p);
     p = stagebPutI64(out, p, errnum);
     p = stagebPut(out, p, 41);
-    return out;
+    return stagebFinishString(out, total);
 }
 
 fn stagebErrAnonNonpos(value: Int): Int {
@@ -414,7 +435,7 @@ fn stagebErrAnonNonpos(value: Int): Int {
     if value < 0 {
         total = total + 1;
     }
-    let out: Int = stagebNewString(total);
+    let out: Int = stagebScratch(total);
     if out == 0 {
         return 0;
     }
@@ -426,11 +447,11 @@ fn stagebErrAnonNonpos(value: Int): Int {
         i = i + 1;
     }
     p = stagebPutI64(out, p, value);
-    return out;
+    return stagebFinishString(out, total);
 }
 
 fn stagebEmptyString(): Int {
-    return stagebNewString(0);
+    return stagebFinishString(stagebScratch(0), 0);
 }
 
 fn stagebMakeCell(addr: Int, length: Int, kind: Int): Int {

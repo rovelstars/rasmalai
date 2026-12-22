@@ -11385,3 +11385,198 @@ slice can extend `filter_source` to a second
 embedded source and weaken the eight mmap
 definitions; the net trio waits for the epoll
 driver regardless.
+
+## Slice 10as: substrate-valid `_err` strings for the stageb mmap wrappers (landed)
+
+Survey at HEAD 3cd1dbc6 (the parallel `rustdep/` work
+landed e2277c2f during this slice; it does not touch this
+file). Rust `_err` contract, from `native/fs.rs:782-824`
+and `native/common.rs:1530-1547,1739-1749`: both `_err`
+exports return `alloc_str("")` on success (after closing
+the just-made mapping) and `alloc_str(&e)` on failure.
+`alloc_str` copies into `str_alloc(len)`, which allocates
+`str_body_size(len) = 33 + len` bytes through `rnx_alloc`
+with align 8 and writes the string header (refcount 1 at
++0, ascii flag 0 at +4, zero at +8, length at +16, char
+cache 0 at +24, bytes at +32, NUL terminator). There is
+no `into_string` leak and no static storage: the caller
+owns an `rnx_alloc` block and frees it through the
+substrate. The two substrate free paths a caller can
+take are `rnx_str_free` (`native/string.rs:419`, which
+calls `rnx_free(ptr, 33 + len)`) and `rnx_release` /
+`rnx_release_local` (`native/common.rs:1481,1503`, which
+decrement the refcount and call `rnx_free` at count 0).
+`rnx_free` (`common.rs:585-607`) reads the packed header
+word at body-8 (size in the low 48 bits, align log2 at
+shift 48, tracked bit at 63; `pack_header`, lines
+279-286), panics on a size mismatch, and returns the
+block through `free_dispatch`: the installed allocator
+hook when one is set, otherwise the freelist over
+`std::alloc` (lines 440-457). It never calls libc
+`free` on the default path.
+
+Options considered, grounded in that code:
+
+- (a) Call the substrate constructor. `rnx_string_from_utf8`
+  (`native/string.rs:9-15`, `compiler/runtime/host_exports.txt:405`)
+  lossy-converts the bytes and returns `alloc_str` of the
+  result. This is the option taken.
+- (b) Hand-write the 24-byte allocation header over a
+  libc `malloc` block. Rejected: the header word alone
+  does not make the block substrate-valid, because
+  `rnx_free` would hand a malloc pointer to the freelist
+  or to an installed rnx hook (with a false live-count
+  decrement), pairing the block with the wrong allocator.
+  Writing the same header over an `rnx_alloc` block would
+  be byte-valid but duplicates `str_alloc` and loses the
+  lossy conversion the Rust error texts go through.
+- (c) Return a static string. Rejected on the fs.rs
+  evidence above: substrate free reads the header word
+  ahead of the body and would panic on the size check
+  (or worse, free read-only storage).
+
+Landed (`trampoline_stageb.rnx`, +42/-21 lines, 703
+lines total): the four error builders and the empty
+string still assemble their text in a calloc scratch
+buffer with bytes at the +32 offset, unchanged. Each
+builder now returns through a new `stagebFinishString`,
+which calls `rnx_string_from_utf8(scratch + 32, total)`,
+frees the scratch with libc `free`, and returns the
+substrate string. The empty success string takes the
+same path with length 0. Two bounded differences from
+10ar, both matching Rust: invalid UTF-8 bytes in the
+path portion now become U+FFFD through the lossy
+conversion, exactly as Rust's `native_str` lossy decode
+plus `format!` produces (the ASCII backtick delimiters
+around the path keep either conversion from joining
+sequences across the boundary); and substrate allocation
+failure for a valid layout panics inside `rnx_alloc`,
+which is what Rust `alloc_str` does today. Scratch
+calloc failure still returns null, as before.
+
+S301 survey, and why it stays deferred. `fs_mmap_impl`
+runs `check_protected_write` first when mode != 0
+(fs.rs:741-743). In `native/io.rs`, `check_protected_write`
+(1601-1605) calls `is_protected_path` (1568-1599):
+`normalized_abs` (1530-1554, `canonicalize` with a
+lexical fallback), a case-insensitive file-name check
+for `Project.config` / `Project.deplock`, component
+checks for `.git` and `.rnx`, and a `target` component
+gated on `has_manifest_above` (1556-1566). A hit calls
+`s301_trap` (1518-1528): with `export_depth() > 0` it
+routes to `export_trap` (`native/export.rs:107-128`,
+stash the message, pop the export stack, `_longjmp` or
+abort); otherwise it prints the exact S301 text to
+stderr and exits 1. None of these is a C-ABI substrate
+symbol: all are `pub(crate)` and absent from
+`host_exports.txt` (grep-clean). The exported `rnx_panic`
+(io.rs:261) is not a substitute: it dispatches to
+`export_trap` identically when depth > 0, but at depth 0
+it prints `rnx panic: {msg}` and aborts (and honors a
+registered panic handler), where S301 prints `{msg}`
+and exits 1. The export stack depth itself is not
+queryable through any exported symbol (`rnx_export_push`
+/ `pop` / `clear` / `drain` exist; no peek), so a wrapper
+cannot reproduce both trap arms exactly. Per the slice
+rule (lift only behind a substrate check symbol), S301
+defers with the missing symbols named:
+`is_protected_path`, `check_protected_write`,
+`normalized_abs`, `s301_trap`, `export_depth`,
+`export_trap` as C-ABI surface.
+
+`st_size` decision: the offset-48 glibc x86_64 read
+stays as landed in 10ar. No second target was probed in
+this slice, so no cfg gate was added; the portability
+limit is unchanged and recorded.
+
+Cli COVERED verdict: DEFERRED, no cli edits. The `_err`
+allocation blocker is closed, but COVERED still needs
+the S301 trap (above, not wrapper-expressible today),
+the single-source `filter_source` gating
+(`SOURCE_REL` names only `runtime/trampoline_direct.rnx`,
+trampoline.rs:9,27-105; a second embedded source plus
+eight archive weakenings is cli-slice work), and the
+`st_size` portability limit. One assembly note for that
+future slice: `filter_source` keeps an import line when
+its local name appears in the kept text, and
+`rnx_string_from_utf8` appears in the kept wrapper
+bodies, so the substrate constructor import survives
+filtering by construction (read from the filter code,
+not exercised through a cli build in this slice).
+
+Equivalence evidence:
+
+- Hand-linked probe (`target/10as-out/stageb/probe10as.c`,
+  built from the archive's `user.o` ahead of
+  `libruntime_native.so`, bounded): 33 PASS, failures=0,
+  exit 0. Every `_err` result (file success empty,
+  missing-file, empty-file, anon zero, anon i64-min,
+  anon success empty) carries the substrate header word
+  `(33 + len) | (3 << 48)` at body-8, refcount 1, NUL
+  terminator, and `rnx_string_data` at body+32. Texts
+  are byte-identical to the 10ar-verified Rust formats.
+  Results were freed through all three substrate paths
+  (`rnx_str_free`, `rnx_release`, `rnx_release_local`),
+  including a retain/release roundtrip that leaves the
+  text readable at count 1, plus 500 stress cycles of
+  produce-and-substrate-free with no panic or crash.
+  Success paths unchanged: read-map bytes, writable
+  flush visibility, anonymous roundtrip, null/garbage
+  handle answers.
+- Symbol set: `nm` on the new `user.o` shows exactly
+  the same eight `T` exports as 10ar
+  (`rnx_fs_mmap`, `rnx_fs_mmap_addr`, `rnx_fs_mmap_anon`,
+  `rnx_fs_mmap_anon_err`, `rnx_fs_mmap_close`,
+  `rnx_fs_mmap_err`, `rnx_fs_mmap_flush`,
+  `rnx_fs_mmap_len`). The only new undefined symbol is
+  `rnx_string_from_utf8`.
+- Decision corpus: `lib.rnx` modeled decisions are
+  untouched in this slice, so the gated 10ar dumps are
+  unchanged by construction; the runtime suite below
+  includes the stageb oracle tests recomputing them.
+- Bounded runtime suite with the stable binary copy
+  (`target/10as-out/rnx-stable`, `TMPDIR` redirected
+  under `target/10as-out/tmp`, 4 GiB `ulimit -v`,
+  timeout 300): 678 passed, 0 failed in 51.1 s, exit 0,
+  observed on the first attempt. `rnx fmt --check` clean
+  on the touched file. The standalone `--lib` archive
+  build above (bounded, baseline) is the
+  compile-in-graph check; there is no new `.rnx` file,
+  and collision grep shows no other
+  `export fn rnx_string_from_utf8` in the runtime tree.
+
+Perf: the probe's 2000 anonymous map+unmap cycles took
+8 ms in one observation under load (10ar measured 7 ms
+for the same smoke). No other timing is claimed.
+
+Files: `trampoline_stageb.rnx` (+42/-21),
+this README section. Scratch evidence under
+`target/10as-out/` (probe source and output, suite log,
+archive build; the extracted object tree there was
+cleaned after the run). Nothing under `rustdep/`, `cli/`,
+`frontend/`, `lir/`, or `linker/` was touched, and the
+four unstaged `benches/*.rnx` tweaks were left alone.
+
+Deferred, named: the S301 protected-path trap in the
+wrapper (blocker: no C-ABI substrate symbol for the
+check, the trap, or the export depth; `rnx_panic`
+differs on the depth-0 arm); the cli COVERED extension
+for the mmap cluster (remaining blockers: S301,
+second-source filtering plus archive weakening, the
+`st_size` offset); the three net stageb-libc records;
+the stageb-handle class beyond the mmap cluster; the
+lowering class (46 records); the stdlib flush doc
+correction noted in 10ar.
+
+Recommended next slice: a Rust-side decision slice,
+not a wrapper slice. Export a minimal C-ABI surface
+for the protected path (the check itself, or the depth
+query plus a trap entry that preserves both arms) from
+`native/io.rs` / `native/export.rs` with
+`host_exports.txt` entries and Rust tests, then the
+wrapper can call it from mode != 0 before `stat`,
+pinned by a probe that runs a writable map of a
+protected path in both export and plain modes. With
+that landed, the cli slice extends `filter_source` to
+the stageb source and weakens the eight mmap
+definitions; the `_err` strings need no further work.
