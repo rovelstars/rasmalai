@@ -13751,3 +13751,202 @@ or a generic FIFO job entry that runs a registered
 wrapper job, which unblocks the connect pending
 window), then re-run this probe with both symbols
 covered and the fd and pre_take arms as the gate.
+
+## Slice 10bl: named connect perform and cli covered
+
+The substrate slice landed at HEAD 13dbf450:
+`__rnx_reactor_perform_pending_connect(handle, host,
+port)` enqueues the whole resolve+connect job on the
+DNS FIFO worker (the same worker and ordering as the
+internal job and dns_lookup), captures the submitter
+reactor so no second reactor is minted on the worker,
+and settles a worker spawn failure into the pending
+row with the internal `DNS worker spawn failed: ...`
+text before returning -1. Settle-once guards in
+`pending_fail_on` and `pending_succeed_on` make a
+second perform on a settled or missing row lose
+safely. The wrapper calls perform exactly once per
+minted pending handle.
+
+Host copy proof, from the substrate source rather than
+assumption: the C entry converts the host pointer with
+`native_str(host)` synchronously and moves the owned
+String into the job closure before returning
+(`perform_pending_connect` in reactor.rs). The wrapper
+may therefore pass its substrate-string copy and free
+it as soon as perform returns. The probe below carries
+a mutation arm for this (the caller buffer is
+overwritten with x bytes after connect_start returns,
+behind 400 FIFO blockers, and the connect still lands
+on localhost), so the proof does not rest on reading
+alone.
+
+### Consumer spec as implemented
+
+The named arm of `rnx_net_connect_start` is now:
+mint with `__rnx_reactor_pending_start()` (a negative
+return answers -1 and mints no row), copy the host to
+a substrate string (the existing normalized copy from
+10bj, taken before the mint so a copy failure returns
+-1 with no row leaked), call
+`__rnx_reactor_perform_pending_connect(h, hostCopy,
+port)` exactly once, free the copy, and return the
+handle unconditionally. A -1 perform return on a
+valid minted handle is the spawn-fail case the
+substrate has already settled, exactly as the
+internal body returns the handle there. The inline
+job helpers (`lowerNetConnectJob`,
+`lowerNetFailPending`, `lowerNetFreeJobArgs`,
+`lowerNetMakeCannotResolveText`, about 170 lines) and
+the now-unused `__rnx_reactor_pending_fail` and
+`__rnx_reactor_pending_succeed` imports are deleted.
+The literal arm is byte-identical to 10bh (port check,
+nonblocking connect, adopt) and never creates a
+pending row. The dns wrapper sequence is unchanged
+(entry start plus `__rnx_dns_submit`); with the 10bk
+reactor capture its only blocking artifact is gone.
+
+The 10bj cross-take limit narrows. The named path no
+longer resolve-takes on any thread: resolution and
+its error text now live inside the substrate job,
+which carries the message directly into
+`pending_fail_on`. The immediate-take resolve helper
+(`lowerNetResolve16`) remains on the listener-bind
+path only, with the same straight-line take-next-call
+shape as 10bj, so the concurrent-bind cross-take
+exposure is unchanged there and gone for connect.
+
+### Probe and per-arm verdicts
+
+The 10bj differential probe (one rnx product, raw
+native imports, loopback only, stock and
+`--trampoline-archive` builds from the rebuilt binary)
+gained two arms, in `target/10bl-out/probe/`
+(scratch). Verdicts, stock against trampoline:
+
+- (a) transient refused: 400 invalid-host dns submits
+  occupy the FIFO worker first, then a named connect
+  to a freshly closed localhost port. Immediate
+  `rnx_net_take_error` reads -1 and the error text
+  reads empty while the job is queued, then the
+  settle polls to 111 with text `connect failed:
+  Connection refused (os error 111)`. Green, and the
+  pre_take instant now matches stock on every named
+  arm (cancel, resolve-fail, good, and this one all
+  read -1 in both builds; 10bj read 0 on the wrapper).
+- (b) cancel window: bind_connect plus cancel before
+  the queued job runs answers 0/0 in both builds, the
+  pending row survives, and after release the late
+  succeed lands (`pollTake` 0, fresh connect_wait 0,
+  post-take 0). The task slot itself settles -4
+  substrate-side (pinned by the 10bk in-module test);
+  the probe observes the wrapper-visible half. Green.
+- (c) error texts: named bad port settles `invalid
+  port \`65536\`` through the pending row, resolve
+  failure settles `cannot resolve
+  \`nonexistent.invalid\`: ...` once (second read
+  empty, wait -1, take -1). Green.
+- (d) literal pair: literal bad-port texts, the
+  roundtrip pair (wait 0, take 0, bytes 65/66), and
+  bind-in-use text are byte-identical. Green.
+- (e) fd counts: `fds_start=4`, `fds_after_pair=14`,
+  `fds_final=14`, delta 10 in both builds, and the
+  sorted fd-target multisets are identical (14
+  targets: stdio, the gate pipe, eventpoll and
+  eventfd rows, the stdout and stderr files). The
+  10bj +4 artifact is gone on both the connect and
+  dns arms. One wrinkle: the last two fd rows swap
+  numbers between builds (the `/proc/self/fd`
+  directory opened by listFds itself trades numbers
+  with a reactor eventpoll), so fd-number assignment
+  at the tail differs while count and targets match.
+  Green on count and targets, noted as ordering
+  noise. A scratch-only fix was needed to rerun the
+  10bj probe at all: its listFds helper writes
+  through a null pointer (`putByteAt(0, 0)`), which
+  the older probe binary survived and the rebuilt
+  binary faults on, in stock and trampoline builds
+  alike (confirmed with an unmodified copy of the
+  10bj probe). The write is removed in the scratch
+  copy only.
+- (f) settled bytes: normalized outputs (ephemeral
+  ports, pipe and socket inode numbers, pid, output
+  file names, and the fd tail order above) are
+  identical between builds, all 47 lines. Green.
+- Host-copy mutation arm: connect_start to a
+  listening localhost port behind 400 blockers, caller
+  buffer overwritten with x bytes immediately after
+  the return. Pre-take reads -1, then landed 0, wait
+  0, accept present in both builds. Green.
+
+The wrapper object in the trampoline binary defines
+`rnx_net_connect_start` and `rnx_dns_lookup_start`
+once each (T, count 1), and the perform, pending
+start, and dns submit entries resolve from the
+substrate archive. Decision corpora are unchanged:
+the gated fixture still hashes to
+`a704d4de1913284b1ecc2c338af6658a` (lib.rnx pockets
+untouched).
+Targeted subsets on the stable binary copy:
+`loweringNet` 10 passed, `loweringDns` 2 passed,
+`loweringFs` 18 passed, `loweringPrint` 10 passed.
+The rnx wrapper file is fmt clean.
+
+### Cli verdicts
+
+Both symbols join `LOWERING_COVERED` (58 to 60):
+`rnx_net_connect_start` and `rnx_dns_lookup_start`.
+Filter-survival asserts are updated: pending_start,
+perform_pending_connect, and dns_submit imports must
+survive filtering, and the deleted pending_fail and
+pending_succeed imports must stay out. The mixed-link
+regression test (`trampoline_archive_named_net_
+matches_stock_and_defines_once`) now runs the named
+localhost connect+send/recv and the dns lookup on the
+wrapper entries, prints stock-identical stdout, and
+asserts both symbols defined once. The weaken test
+covers both new symbols through the covered loop.
+The trampoline tier passes 19/19 (10 unit, 9
+integration including the named-net mixed link). No
+fd-count assert is added to the harness: the probe
+fd arms above carry that evidence with the full
+target listing, which a printed delta in the harness
+source would only duplicate at weaker strength.
+
+Observable (a)-vs-internal diff table, closed by
+this slice:
+
+| Instant | Internal (stock) | Wrapper 10bj | Wrapper 10bl |
+| --- | --- | --- | --- |
+| Immediate take_error, named connect in flight | -1 | settled value | -1 |
+| Cancel during resolve | task -4, row pending, late settle lands | already settled before bind | task -4, row pending, late settle lands |
+| Named failure return | handle plus pending text | handle plus pending text | handle plus pending text (unchanged from 10bj) |
+| fd count after dns/connect arms | baseline | +4 | baseline |
+| Spawn failure | handle, text settled in row | no spawn arm existed | handle, text settled in row by substrate |
+
+Accepted limits, named: the prepare-arm cross-take
+from 10bk remains substrate-side (a failed adopt
+reads the reactor last-error; on a shared reactor a
+concurrent failed adopt could take a sibling reason,
+where the internal job reads the same state, so this
+is parity, not a new exposure); the perform-once
+contract is wrapper discipline backed by settle-once
+guards (a second perform returns -1 and settles
+nothing); OOM arms in the wrapper copy step return
+-1 with no row minted, where the internal body owns
+the host string already.
+
+Stage B remaining after 10bl: the pending pair and
+both net/dns entry wrappers are done. Left are the
+reactor request-table, task-bind, and TLS-affine
+classes (accept wrapper needs none today because
+accept stays a Rust export over adopted listeners),
+and then the remaining runtime families behind them.
+TLS stays permanently substrate.
+
+Recommended next slice: the reactor bind class
+(`__rnx_reactor_bind_*` task binding and the
+request-table bookkeeping behind parked waits),
+which is the next consumer of the same pending and
+slot machinery this slice proved out, with the
+pending-row cancel window as its regression gate.

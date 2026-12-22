@@ -76,6 +76,8 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_file_write_bytes",
     "rnx_file_from_handle",
     "rnx_net_listener_bind",
+    "rnx_net_connect_start",
+    "rnx_dns_lookup_start",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";
@@ -601,16 +603,26 @@ mod tests {
             out.contains("as lowerReleaseArray"),
             "lowerReleaseArray aliased import must survive filtering"
         );
-        // pending_fail/succeed survive through the kept
-        // job helper; pending_start and dns_submit join
-        // them when their exports join LOWERING_COVERED.
+        // The named connect arm runs pending_start plus
+        // a single perform call; the inline job helpers
+        // and their pending_fail/succeed imports are gone.
+        for name in [
+            "__rnx_reactor_pending_start",
+            "__rnx_reactor_perform_pending_connect",
+            "__rnx_dns_submit",
+        ] {
+            assert!(
+                out.contains(&format!("fn {name}(")),
+                "{name} import must survive filtering"
+            );
+        }
         for name in [
             "__rnx_reactor_pending_fail",
             "__rnx_reactor_pending_succeed",
         ] {
             assert!(
-                out.contains(&format!("fn {name}(")),
-                "{name} import must survive filtering"
+                !out.contains(&format!("fn {name}(")),
+                "{name} import must stay filtered out"
             );
         }
         for name in [

@@ -354,13 +354,12 @@ fn trampoline_archive_file_handles_match_stock_and_defines_once() {
 #[test]
 fn trampoline_archive_named_net_matches_stock_and_defines_once() {
     // Mixed-link regression: named localhost connect and
-    // dns run in a trampoline-archive product while the
-    // wrapper connect/dns entries stay deferred (connect
-    // needs a job thread lib objects cannot spawn yet;
-    // dns FIFO submission differs by one substrate
-    // reactor of fds). Stock and trampoline builds print
-    // identical lines; only ephemeral ports differ
-    // internally and they are never printed.
+    // dns run on the wrapper entries in a
+    // trampoline-archive product (named connect delegates
+    // to the substrate pending perform entry; dns submits
+    // to the substrate FIFO worker). Stock and trampoline
+    // builds print identical lines; only ephemeral ports
+    // differ internally and they are never printed.
     let source = "import {\n    fn rnx_net_connect_start(host: Int, port: Int): Int,\n    fn rnx_net_connect_wait(handle: Int): Int,\n    fn rnx_net_take_error(handle: Int): Int,\n    fn rnx_net_send_or_wait(handle: Int, byte: Int): Int,\n    fn rnx_net_recv_or_wait(handle: Int, max: Int): Int,\n    fn rnx_net_recv_get(handle: Int, idx: Int): Int,\n    fn rnx_net_listener_bind(host: Int, port: Int): Int,\n    fn rnx_net_listener_port(handle: Int): Int,\n    fn rnx_net_listener_accept_start(handle: Int): Int,\n    fn rnx_net_listener_accept_wait(slot: Int): Int,\n    fn rnx_net_listener_close(handle: Int): Int,\n    fn rnx_net_close(handle: Int): Int,\n    fn rnx_dns_lookup_start(host: Int): Int,\n    fn rnx_dns_lookup_wait(slot: Int): Int,\n    fn rnx_dns_lookup_get(slot: Int): Int,\n    fn rnx_str_free(ptr: Int): Void,\n    fn malloc(n: Int): Int\n} from native \"c\";\n\nfn sign(v: Int): Int {\n    if v > 0 {\n        return 1;\n    }\n    if v < 0 {\n        return 0 - 1;\n    }\n    return 0;\n}\n\nfn putByteAt(addr: Int, v: Int): Void {\n    unsafe {\n        let p = Pointer.fromAddress<Byte>(addr);\n        p.write(v & 255);\n    }\n}\n\nfn putSlotAt(addr: Int, v: Int): Void {\n    unsafe {\n        let p = Pointer.fromAddress<Int>(addr);\n        p.write(v);\n    }\n}\n\nfn mkLocalhost(): Int {\n    let codes: Array<Int> = [108, 111, 99, 97, 108, 104, 111, 115, 116];\n    let buf: Int = unsafe { malloc(42) };\n    let i: Int = 0;\n    while i < 42 {\n        putByteAt(buf + i, 0);\n        i = i + 1;\n    }\n    putSlotAt(buf + 16, 9);\n    let j: Int = 0;\n    while j < 9 {\n        putByteAt(buf + 32 + j, codes[j]);\n        j = j + 1;\n    }\n    return buf;\n}\n\nfn Main(): Int {\n    let host: Int = mkLocalhost();\n    let lh: Int = unsafe { rnx_net_listener_bind(host, 0) };\n    let port: Int = unsafe { rnx_net_listener_port(lh) };\n    let ch: Int = unsafe { rnx_net_connect_start(host, port) };\n    let cw: Int = unsafe { rnx_net_connect_wait(ch) };\n    let ct: Int = unsafe { rnx_net_take_error(ch) };\n    let ah: Int = unsafe { rnx_net_listener_accept_start(lh) };\n    if ah < 0 {\n        ah = unsafe { rnx_net_listener_accept_wait(0 - ah) };\n    }\n    let s1: Int = unsafe { rnx_net_send_or_wait(ch, 65) };\n    let r1: Int = unsafe { rnx_net_recv_or_wait(ah, 16) };\n    let b1: Int = unsafe { rnx_net_recv_get(ah, 0) };\n    let s2: Int = unsafe { rnx_net_send_or_wait(ah, 66) };\n    let r2: Int = unsafe { rnx_net_recv_or_wait(ch, 16) };\n    let b2: Int = unsafe { rnx_net_recv_get(ch, 0) };\n    let ds: Int = unsafe { rnx_dns_lookup_start(host) };\n    let dw: Int = unsafe { rnx_dns_lookup_wait(ds) };\n    let dg: Int = unsafe { rnx_dns_lookup_get(ds) };\n    let dgLen: Int = 0;\n    if dg != 0 {\n        dgLen = unsafe {\n            let p = Pointer.fromAddress<Int>(dg + 16);\n            p.read() + 0\n        };\n        unsafe { rnx_str_free(dg) };\n    }\n    let c1: Int = unsafe { rnx_net_close(ch) };\n    let c2: Int = unsafe { rnx_net_close(ah) };\n    let c3: Int = unsafe { rnx_net_listener_close(lh) };\n    println!(\"net_signs:\", sign(lh), sign(ch), sign(ah), port > 0);\n    println!(\"net_wait:\", cw, ct, s1, r1, b1, s2, r2, b2);\n    println!(\"dns:\", dw, dgLen > 0);\n    println!(\"closes:\", c1, c2, c3);\n    if cw == 0 && ct == 0 && b1 == 65 && b2 == 66 && dw == 0 && dgLen > 0 && c1 == 0 && c2 == 0 && c3 == 0 {\n        println!(\"named net ok\");\n        return 42;\n    }\n    return 1;\n}\n";
     let (bin, _dir) = build_with_trampoline("namednet", source, true);
     let (stock_bin, _stock_dir) = build_stock("namednet-stock", source);
@@ -376,11 +375,13 @@ fn trampoline_archive_named_net_matches_stock_and_defines_once() {
     let text = String::from_utf8(tramp.stdout).unwrap();
     assert!(text.contains("named net ok\n"), "named net landed: {text}");
     let nm = nm_defined(&bin);
-    assert_eq!(
-        defined_once(&nm, "rnx_net_listener_bind"),
-        1,
-        "rnx_net_listener_bind defined once"
-    );
+    for symbol in [
+        "rnx_net_listener_bind",
+        "rnx_net_connect_start",
+        "rnx_dns_lookup_start",
+    ] {
+        assert_eq!(defined_once(&nm, symbol), 1, "{symbol} defined once");
+    }
 }
 
 #[test]
