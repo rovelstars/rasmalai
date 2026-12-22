@@ -257,7 +257,7 @@ test fn lowersOpaqueHandles() {
     let pair = lowerItems("probe", [method], []);
     assert(pair.unsupported.length() == 0, "no unsupported");
     assert(pair.fns.length() == 2, "method plus destroy");
-    let opaques = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>());
+    let opaques = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>()).opaques;
     assert(opaques.has("StagingBelt"), "opaque registered");
 }
 
@@ -2172,4 +2172,90 @@ test fn blanketImplOwnerSubstitutionReportsMissingMonomorph() {
     let pair = lowerItems("probe", [method], []);
     assert(unsupportedHas(pair, "blanket impl of `T` needs a monomorph for `probe::Maker`"), "blanket reason: " + unsupportedTexts(pair.unsupported));
     assert(findRnxFn(pair.fns, "make") == null, "no make fn without a monomorph");
+}
+
+fn blanketOpaqueDevice(): RustItem {
+    let dev = item("Device", "", "", RustItemKind.Struct);
+    dev.path = ["probe::Device"];
+    dev.rustDefPath = ["probe::Device"];
+    dev.shape = TypeShape.Struct([], [], false);
+    dev.reachable = true;
+    return dev;
+}
+
+test fn genericImplWithoutMonomorphsIsReported() {
+    let method = item("reserve", "", "", RustItemKind.Method);
+    method.owner = "Builder";
+    method.path = ["probe", "Builder"];
+    method.typeParams = ["B"];
+    method.isGeneric = true;
+    method.typedSignature = sig([new NamedTy("self", RnxTy.Ref(true, named("Self")))], null);
+    let pair = lowerItems("probe", [method], []);
+    assert(pair.unsupported.length() == 1, "one unsupported: " + unsupportedTexts(pair.unsupported));
+    assert(unsupportedHas(pair, "needs monomorphs for type parameters B"), "reason: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn traitMethodDroppedWhenOwnerHasNoOpaqueClass() {
+    let dev = blanketOpaqueDevice();
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "Device";
+    method.typeParams = ["Device"];
+    method.isGeneric = true;
+    method.implTrait = "probe::Maker";
+    method.typedSignature = sig([], named("String"));
+    let pair = lowerItems("probe", [dev, method], [["f32"]]);
+    assert(unsupportedHas(pair, "trait method dropped: owner `f32` has no generated opaque class for trait `probe::Maker`"), "reason: " + unsupportedTexts(pair.unsupported));
+    assert(findRnxFn(pair.fns, "make") == null, "no make fn when the trait method drops");
+}
+
+test fn blanketDefPathRescueKeepsTraitMethodPastTheDropGate() {
+    let dev = blanketOpaqueDevice();
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "T";
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    method.implTrait = "probe::Maker";
+    method.rustDefPath = ["probe", "Device"];
+    method.typedSignature = sig([], named("String"));
+    let pair = lowerItems("probe", [dev, method], [["f32"]]);
+    assert(!unsupportedHas(pair, "trait method dropped"), "def-path rescue: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn blanketOwnerIdRescueKeepsTraitMethodPastTheDropGate() {
+    let widget = item("Widget", "", "", RustItemKind.Struct);
+    widget.path = ["probe::Widget"];
+    widget.rustDefPath = ["probe::Widget"];
+    widget.shape = TypeShape.Struct([], [], false);
+    widget.reachable = true;
+    widget.itemId = "0:88";
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "T";
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    method.implTrait = "probe::Maker";
+    method.ownerId = "0:88";
+    method.typedSignature = sig([], named("String"));
+    let pair = lowerItems("probe", [widget, method], [["f32"]]);
+    assert(!unsupportedHas(pair, "trait method dropped"), "owner-id rescue: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn callbackParamsMixedWithDataParamsNeedMonomorphBinding() {
+    let method = item("bind", "", "", RustItemKind.Method);
+    method.owner = "W";
+    method.typeParams = ["C", "D"];
+    method.isGeneric = true;
+    method.callbackParams.set("C", RnxTy.I32);
+    method.typedSignature = sig([], RnxTy.I32);
+    let pair = lowerItems("probe", [method], []);
+    assert(unsupportedHas(pair, "callback type parameter C is mixed with non-callback type parameters without a monomorph binding"), "reason: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn methodGenericParametersNeedConcreteBinding() {
+    let method = item("convert", "", "", RustItemKind.Method);
+    method.owner = "V";
+    method.fnTypeParams = ["U"];
+    method.isGeneric = true;
+    method.typedSignature = sig([], RnxTy.I32);
+    let pair = lowerItems("probe", [method], [["f32"], ["i64"]]);
+    assert(unsupportedHas(pair, "method generic parameters U need a concrete binding"), "reason: " + unsupportedTexts(pair.unsupported));
 }

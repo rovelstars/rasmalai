@@ -128,9 +128,23 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   struct-versus-opaque rank reader), static no-self method
   lowering, and the oracle call rendering (impl-trait qualified
   calls with trait-path normalization, impl/fn type-split
-  turbofish, owner-segment dedup). `facadeSpecializationUnsupported`
-  stays deferred with the rustdoc pipeline. See Deviations for the
-  boundary.
+  turbofish, owner-segment dedup). The fn-loop gate family is
+  ported: the `trait method dropped` report with its `owner_id`
+  (opaque id table), def-path, and class-name rescues, the
+  callback-mixing report, the `generic impl ... needs monomorphs`
+  report, the `method generic parameters ... need a concrete
+  binding` report, and the no-monomorph-instances report (the
+  trailing sweep now runs for every lowering entry, matching the
+  oracle's unconditional sweep in `lower_module`).
+  `collectOpaques` returns an `OpaqueCollect` pair: the opaque
+  map, the sorted-and-deduped collect unsupported list, and the
+  owner-id-to-key table. Bare-owner and shaped registration
+  carries the oracle's conditional gates the narrowed profile
+  can compute: the generic-parameter skip and the single-uppercase
+  `unbound generic parameter` report, plus the aliased-reexport
+  naming for shaped items that carry an item id. The
+  `facadeSpecializationUnsupported` stays deferred with the
+  rustdoc pipeline. See Deviations for the boundary.
 - `wrapper.rnx` - the legacy C export lowering from
   `wrapper.rs`: signature-string classification, `CExport`
   records, `bridgeCExports`, and `wrapperRnxSource` text
@@ -141,7 +155,10 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   constructor-signature, and opaque-method-signature and
   method-lowering clusters, plus the resolution-chain cluster
   (bound arguments, impl bounds, owner mismatch, hint selection,
-  payload-layout rank preference, assoc constraints).
+  payload-layout rank preference, assoc constraints) and the
+  fn-loop gate cluster (generic-impl monomorphs, trait-method
+  drop with def-path and owner-id rescues, callback mixing,
+  method generic parameters).
 - `infer.rnx` - `infer.rs`: monomorph inference from rustdoc
   defaults and named implementors (`inferMonomorphs`), call-site
   inference over parsed `.rnx` sources (`inferFromRnxSources*`,
@@ -155,14 +172,15 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
 - `tests/abi_dump_evidence.rnx` - gated equivalence harness.
   With `RNX_ABI_DUMP_DIR` or `RNX_CAT3_DUMP_DIR` set it writes
   per-case BridgeFn dumps plus bridge and wrapper sources for
-  comparison with the Rust oracle. The Cat3 harness mirrors 34
+  comparison with the Rust oracle. The Cat3 harness mirrors 37
   oracle fixtures (adapter, constructor, owner-method, and facade
   class-declaration cases, including the JSON vtable case, which
   feeds the oracle `TRAIT_VTABLE_JSON` through `parseTraitDefs`
   and `parseRustdocJson` before lowering, the opaque method
-  case, the two facade cases, and the four resolution-chain cases
+  case, the two facade cases, the four resolution-chain cases
   for bound-argument, impl-bound, bounds-reject, and hint
-  selection), all byte-identical.
+  selection, and the three blanket-impl cases), all
+  byte-identical.
   Without the variables the tests are no-ops. The harness lives
   in a test because the interpreter path (`rnx run`) and the S501
   fuel limit on `rnx build` both reject a program of this size
@@ -538,14 +556,31 @@ the bound-argument method instantiation, the two taffy
 impl-bound tests and the owner-mismatch test, the direct
 `resolveItemMonomorphOf` hint test, the two payload-layout
 struct-versus-opaque rank tests, and the assoc-constraint bounds
-test. The blanket-impl owner substitution loop ships without a
-byte fixture: synthetic blanket items reach the oracle's generic
-opaque specialization (`LineString`-style owner opaques) and the
-trait-method-dropped gate, which stay unported (see Deviations),
-so a port-side unit test pins the `blanket impl of ... needs a
-monomorph` reason and the absent generated fn instead; the oracle
-additionally emits `trait method dropped: owner ...` through the
-unported gate, documented under Deviations. Perf
+test. The blanket-impl owner substitution loop now ships with
+byte fixtures: the fn-loop gate slice extends the probe with
+`blanketswap`, `blanketrescue`, and `blanketownerid` (37
+mirrored fixtures, all byte-identical), a copy of the oracle
+probe crate in `target/abi10-out/oracle-probe/`, with dumps in
+`target/abi10-out/evidence-oracle/` and
+`target/abi10-out/evidence-rnx/`; the 34 prior fixture dumps
+regenerate byte-identical on both sides against the untouched
+`target/abi5-out/` and `target/abi9-out/` baselines. The three
+cases pin the gate family end to end: `blanketswap` substitutes
+the blanket owner to `f32`, finds no opaque class for it, and
+reports `trait method dropped: owner ... has no generated opaque
+class for trait ...` (the shaped `Device` opaque itself drops
+out through the generic-parameter registration gate, so the dump
+carries no opaque key and no destroy fn); `blanketrescue` keeps
+the method past the gate through the def-path rescue and lowers
+it as the owner-class static method (`rustDeviceMake`), with the
+trailing sweep reporting the original owner item;
+`blanketownerid` rescues through the owner-id table (a shaped
+opaque carrying an item id registers under its aliased-reexport
+naming) and lowers the same way. Ported `#[cfg(test)]` cases
+added to `tests/abi.rnx`: the generic-impl-monomorph report
+(1:1 with the Rust test), the trait-method-drop report, the
+def-path and owner-id rescues, the callback-mixing report, and
+the method-generic-parameter report. Perf
 bytes are unchanged at 1186513 (parameter-side 2000-function run)
 and 220521 (adapter 600-item run).
 
@@ -805,18 +840,27 @@ Deferred to later Phase 7 slices, with their tests:
   the narrowed hint alignment named above. The
   infer-to-abi hints bridge stays an out-parameter seam because
   the port's infer surface returns a flat name set.
-- The fn-loop gate family after the blanket substitution stays
-  unported: the `trait method dropped: owner ... has no generated
-  opaque class` report (with its `owner_id` and def-path rescues),
-  the `generic impl ... needs monomorphs` report, and the
-  callback-mixing report. The port's `collectOpaques` also
-  registers bare method owners by name where the oracle registers
-  them conditionally (external paths, handle-only constructors,
-  generic specialization such as the `LineString` owner opaque).
-  Fixture shapes stay byte-identical on both sides; synthetic
-  shapes that reach those branches diverge and are documented
-  rather than probed, which is why the blanket-impl substitution
-  ships with a port-side reason test instead of a dump fixture.
+- The fn-loop gate family is ported (see the equivalence
+  evidence above). What stays unported around it: the oracle's
+  ref-name harvest in `collect_opaques_with_lookup` (names
+  referenced from struct fields, enum variants, and signatures
+  enter registration and can carry the single-uppercase report;
+  the Rust `unbound_generic_destroy_exports_are_reported_and_skipped`
+  test hits that path and stays unported), the external-type
+  gate family (external non-opaque drops, deep/shallow-path
+  loud drops, `platform_impl` skips, std wrapper skips, media
+  state rejects, seeded-bitflag skips), the canonical/ambiguous/
+  alias resolution inside registration, and the generic opaque
+  specialization (`LineString`-style owner opaques with per-
+  monomorph suffixed variants, the `generic_defs`/`external_args`
+  machinery, and the `generic opaque type has no monomorph
+  binding` report). A blanket item whose owner opaque is itself
+  generic still reaches that unported specialization, so the
+  byte fixtures keep the owner opaque non-generic. The owner-id
+  table narrows the oracle's `(item_id, suffix)` keys to one key
+  per id, and the method alias uses the resolved opaque class
+  name but falls back to the raw owner name for struct/enum
+  owners whose rnx name differs from the owner segment.
 - Borrowed struct results (`&Named` without a Copy/Clone trait
   record) are rejected with the generic marshalling reason,
   because the trait-impl registry behind the oracle's

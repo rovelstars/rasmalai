@@ -4470,13 +4470,145 @@ fn destroyAliasOf(rnxName: String): String {
     return "rust" + rnxName + "Destroy";
 }
 
-fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>): Map<String, OpaqueInfo> {
+export class OpaqueCollect {
+    let opaques: Map<String, OpaqueInfo>;
+    let unsupported: Array<AbiUnsupportedItem>;
+    let opaqueById: Map<String, String>;
+
+    init(opaques: Map<String, OpaqueInfo>, unsupported: Array<AbiUnsupportedItem>, opaqueById: Map<String, String>) {
+        this.opaques = opaques;
+        this.unsupported = unsupported;
+        this.opaqueById = opaqueById;
+    }
+}
+
+fn abiUnsupportedLess(a: AbiUnsupportedItem, b: AbiUnsupportedItem): Bool {
+    let ai = 0;
+    while ai < a.modulePath.length() || ai < b.modulePath.length() {
+        let left = "";
+        if ai < a.modulePath.length() {
+            left = a.modulePath[ai];
+        }
+        let right = "";
+        if ai < b.modulePath.length() {
+            right = b.modulePath[ai];
+        }
+        if left != right {
+            return left < right;
+        }
+        ai = ai + 1;
+    }
+    if a.name != b.name {
+        return a.name < b.name;
+    }
+    return a.reason < b.reason;
+}
+
+fn sortedAbiUnsupported(items: Array<AbiUnsupportedItem>): Array<AbiUnsupportedItem> {
+    let sorted: Array<AbiUnsupportedItem> = [];
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        i = i + 1;
+        let pos = 0;
+        while pos < sorted.length() && !abiUnsupportedLess(item, sorted[pos]) {
+            pos = pos + 1;
+        }
+        let grown: Array<AbiUnsupportedItem> = [];
+        let j = 0;
+        while j < sorted.length() {
+            if j == pos {
+                grown.push(item);
+            }
+            grown.push(sorted[j]);
+            j = j + 1;
+        }
+        if pos == sorted.length() {
+            grown.push(item);
+        }
+        sorted = grown;
+    }
+    let out: Array<AbiUnsupportedItem> = [];
+    let j = 0;
+    while j < sorted.length() {
+        let item = sorted[j];
+        j = j + 1;
+        if out.length() == 0 {
+            out.push(item);
+            continue;
+        }
+        let last = out[out.length() - 1];
+        if last.modulePath.join("::") == item.modulePath.join("::") && last.name == item.name && last.reason == item.reason {
+            continue;
+        }
+        out.push(item);
+    }
+    return out;
+}
+
+fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>): OpaqueCollect {
     let out = new Map<String, OpaqueInfo>();
+    let unsupported: Array<AbiUnsupportedItem> = [];
+    let opaqueById = new Map<String, String>();
+    let genericParams = new Set<String>();
+    let traitBoundNames = new Set<String>();
+    let gp = 0;
+    while gp < items.length() {
+        let gitem = items[gp];
+        gp = gp + 1;
+        if !gitem.reachable {
+            continue;
+        }
+        let tpi = 0;
+        while tpi < gitem.typeParams.length() {
+            genericParams.add(gitem.typeParams[tpi]);
+            tpi = tpi + 1;
+        }
+        let fpi = 0;
+        while fpi < gitem.fnTypeParams.length() {
+            genericParams.add(gitem.fnTypeParams[fpi]);
+            fpi = fpi + 1;
+        }
+        let bkeys = gitem.traitBounds.sortedKeys();
+        let bki = 0;
+        while bki < bkeys.length() {
+            traitBoundNames.add(bkeys[bki]);
+            bki = bki + 1;
+        }
+    }
     let ii = 0;
     while ii < items.length() {
         let item = items[ii];
         ii = ii + 1;
         if item.shape != null && shapeTagOf(item.shape as TypeShape) == 0 && !shapeAllPublicOf(item.shape as TypeShape) {
+            if genericParams.has(item.name) {
+                continue;
+            }
+            if !traitBoundNames.has(item.name) && item.name.length() == 1 && item.name.charCodeAt(0) >= 65 && item.name.charCodeAt(0) <= 90 {
+                unsupported.push(new AbiUnsupportedItem([module], item.name, "opaque type cannot be named in generated Rust: unbound generic parameter `" + item.name + "`"));
+                continue;
+            }
+            if item.itemId.length() != 0 {
+                opaqueById.set(item.itemId, item.name);
+                let defLast = item.rustDefPath.length() != 0? item.rustDefPath[item.rustDefPath.length() - 1]: "";
+                if defLast != item.name && item.rustDefPath.length() != 0 {
+                    let cleanParts: Array<String> = [module];
+                    let cpi = 0;
+                    let cleaned = cleanPathList(item.rustDefPath);
+                    while cpi < cleaned.length() {
+                        cleanParts.push(cleaned[cpi]);
+                        cpi = cpi + 1;
+                    }
+                    let publicLast = cleanParts[cleanParts.length() - 1];
+                    let stem = symbolStemOf(cleanParts);
+                    let rnxName = safeRnxName(rnxTypeName(publicLast));
+                    let info = new OpaqueInfo(rnxName, "crate::" + cleanParts.join("::"), copyList(cleanParts), "rnx_" + stem + "_destroy", "rust" + rnxTypeName(publicLast) + "Destroy", item.doc, itemHasDefault(item), safeRnxName(item.name), null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
+                    if !out.has(item.name) {
+                        out.set(item.name, info);
+                    }
+                    continue;
+                }
+            }
             let paths = itemPubPaths(module, item);
             let rnxName = safeRnxName(item.name);
             let stem = symbolStemOf(paths.parts);
@@ -4494,9 +4626,22 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             continue;
         }
         let owner = item.owner as String;
+        if genericParams.has(owner) {
+            continue;
+        }
+        if !traitBoundNames.has(owner) && owner.length() == 1 && owner.charCodeAt(0) >= 65 && owner.charCodeAt(0) <= 90 {
+            unsupported.push(new AbiUnsupportedItem([module], owner, "opaque type cannot be named in generated Rust: unbound generic parameter `" + owner + "`"));
+            continue;
+        }
         let knownStruct = findStructByRnx(structs, owner);
         let knownEnum = findEnumByName(enums, owner);
-        if knownStruct != null || knownEnum != null || out.has(owner) {
+        if knownStruct != null || knownEnum != null {
+            continue;
+        }
+        if item.ownerId != null && (item.ownerId as String).length() != 0 {
+            opaqueById.set(item.ownerId as String, owner);
+        }
+        if out.has(owner) {
             continue;
         }
         let modulePath: Array<String> = [];
@@ -4515,7 +4660,10 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         let info = new OpaqueInfo(rnxName, rustPath, copyList(modulePath), "rnx_" + stem + "_destroy", destroyAliasOf(rnxName), "", false, rnxName, null, 0, [], [], false);
         out.set(owner, info);
     }
-    return out;
+    if unsupported.length() != 0 {
+        return new OpaqueCollect(out, sortedAbiUnsupported(unsupported), opaqueById);
+    }
+    return new OpaqueCollect(out, unsupported, opaqueById);
 }
 
 fn findStructByRnx(structs: Map<String, StructInfo>, rnxName: String): StructInfo? {
@@ -4539,6 +4687,131 @@ fn findEnumByName(enums: Map<String, EnumInfo>, rnxName: String): EnumInfo? {
         i = i + 1;
         if info.rnxName == rnxName || info.rustPath == rnxName {
             return info;
+        }
+    }
+    return null;
+}
+
+fn listEndsWith(hay: Array<String>, tail: Array<String>): Bool {
+    if tail.length() > hay.length() {
+        return false;
+    }
+    let start = hay.length() - tail.length();
+    let i = 0;
+    while i < tail.length() {
+        if hay[start + i] != tail[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn listEquals(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rustPathBase(rustPath: String): String {
+    let lt = rustPath.indexOf("<");
+    if lt < 0 {
+        return rustPath;
+    }
+    return rustPath.slice(0, lt);
+}
+
+fn findOpaquePathHit(opaques: Map<String, OpaqueInfo>, path: Array<String>, args: Array<RnxTy>): OpaqueInfo? {
+    let name = "";
+    if path.length() > 0 {
+        name = path[path.length() - 1];
+    }
+    if path.length() > 1 {
+        let suffix = "";
+        let ai = 0;
+        while ai < args.length() {
+            suffix = suffix + tySuffix(args[ai]);
+            ai = ai + 1;
+        }
+        let clean = cleanPathList(path);
+        let targetSuffix = "::" + clean.join("::");
+        let keys = opaques.sortedKeys();
+        let matched: Array<OpaqueInfo> = [];
+        let ki = 0;
+        while ki < keys.length() {
+            let info = opaques.get(keys[ki]) as OpaqueInfo;
+            ki = ki + 1;
+            let argsMatch: Bool;
+            if info.fromConfig && info.genericTypes.length() == 0 {
+                argsMatch = true;
+            } else if args.length() == 0 {
+                argsMatch = info.genericTypes.length() == 0;
+            } else {
+                argsMatch = info.genericTypes.length() == args.length() && info.rnxName.endsWith(suffix);
+            }
+            let base = rustPathBase(info.rustPath);
+            if argsMatch && (listEndsWith(info.modulePath, clean) || base == clean.join("::") || base.endsWith(targetSuffix)) {
+                matched.push(info);
+            }
+        }
+        if matched.length() == 1 {
+            return matched[0];
+        }
+        let exact: Array<OpaqueInfo> = [];
+        let mi = 0;
+        while mi < matched.length() {
+            let info = matched[mi];
+            mi = mi + 1;
+            if listEquals(info.modulePath, clean) || info.modulePath.length() == clean.length() + 1 {
+                exact.push(info);
+            }
+        }
+        if exact.length() == 1 {
+            return exact[0];
+        }
+        let pathsSeen = new Set<String>();
+        let si = 0;
+        while si < matched.length() {
+            pathsSeen.add(rustPathBase(matched[si].rustPath));
+            si = si + 1;
+        }
+        if pathsSeen.len() > 1 {
+            return null;
+        }
+        if pathsSeen.len() == 1 {
+            return matched[0];
+        }
+    }
+    let hit = findOpaqueInMap(opaques, RnxTy.Named([name], args));
+    if hit != null {
+        return hit;
+    }
+    if args.length() == 0 && name.length() != 0 {
+        let keys = opaques.sortedKeys();
+        let first: OpaqueInfo? = null;
+        let second = false;
+        let ki = 0;
+        while ki < keys.length() {
+            let info = opaques.get(keys[ki]) as OpaqueInfo;
+            ki = ki + 1;
+            if info.genericTypes.length() == 0 && info.modulePath.length() > 0 && info.modulePath[info.modulePath.length() - 1] == name {
+                if first == null {
+                    first = info;
+                } else {
+                    second = true;
+                }
+            }
+        }
+        if first != null && !second {
+            return first;
         }
     }
     return null;
@@ -8183,7 +8456,7 @@ fn normalizedImplTraitPathOf(traitPath: String, module: String, traits: Array<Tr
     return "crate::" + ownerCrate + "::" + traitPath;
 }
 
-fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String, rnxSuffixedName: String, monomorphTypes: Array<String>, indexes: TypeIndexes, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, asyncPromise: Bool, traits: Array<TraitDef>?, reasons: Array<String>): BridgeFn? {
+fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String, rnxSuffixedName: String, monomorphTypes: Array<String>, indexes: TypeIndexes, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, opaqueById: Map<String, String>, asyncPromise: Bool, traits: Array<TraitDef>?, reasons: Array<String>): BridgeFn? {
     let state = new ParamState();
     let isMethod = item.kind == RustItemKind.Method;
     let ownerName: String? = null;
@@ -8200,7 +8473,16 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         let owner = ownerName as String;
         let ownerStruct = findStructByRnx(structs, safeRnxName(owner));
         let ownerEnum = findEnumByName(enums, owner);
-        let ownerOpaque = indexes.opaqueFor(RnxTy.Named([owner], []));
+        let ownerOpaque: OpaqueInfo? = null;
+        if item.ownerId != null && opaqueById.has(item.ownerId as String) {
+            ownerOpaque = opaques.get(opaqueById.get(item.ownerId as String) as String);
+        }
+        if ownerOpaque == null && item.rustDefPath.length() != 0 {
+            ownerOpaque = findOpaquePathHit(opaques, item.rustDefPath, []);
+        }
+        if ownerOpaque == null {
+            ownerOpaque = indexes.opaqueFor(RnxTy.Named([owner], []));
+        }
         let ownerHasShape = ownerStruct != null || ownerEnum != null || (ownerOpaque != null && (ownerOpaque as OpaqueInfo).modulePath.length() != 0 && indexes.structs.get(owner) != null);
         if ownerStruct != null || ownerEnum != null {
             methodShapeOwner = true;
@@ -8345,13 +8627,20 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
     let segments = moduleSegmentsFor(module, item);
     let symbolPathParts = copyList(segments);
     if ownerName != null {
-        symbolPathParts.push(ownerName as String);
+        let ownerLast: String? = symbolPathParts.length() != 0? symbolPathParts[symbolPathParts.length() - 1]: null;
+        if ownerLast != (ownerName as String) {
+            symbolPathParts.push(ownerName as String);
+        }
     }
     let symbol = "rnx_" + symbolPathParts.join("_") + "_" + item.name + displayName;
     let rnxName = rnxSuffixedName;
     let alias = "";
     if ownerName != null {
-        alias = "rust" + (ownerName as String) + capitalizeWord(rnxName);
+        let aliasClass: String? = ownerName;
+        if loweredOwner != null {
+            aliasClass = loweredOwner;
+        }
+        alias = "rust" + (aliasClass as String) + capitalizeWord(rnxName);
     } else {
         alias = "rust" + capitalizeWord(rnxName);
     }
@@ -10552,9 +10841,15 @@ export class AbiPromisePair {
 fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?, asyncPromise: Bool, emitTrailing: Bool, traits: Array<TraitDef>?, externals: Map<String, String>?, constructors: Map<String, Map<String, String>>?, methods: Map<String, Map<String, String>>?): AbiPromisePair {
     let enums = collectEnums(module, items);
     let structsPair = collectStructs(module, items, monomorphs, enums);
-    let opaques = collectOpaques(module, items, structsPair.structs, enums);
+    let opaqueCollect = collectOpaques(module, items, structsPair.structs, enums);
+    let opaques = opaqueCollect.opaques;
     let fns: Array<BridgeFn> = [];
     let unsupported: Array<AbiUnsupportedItem> = [];
+    let uci = 0;
+    while uci < opaqueCollect.unsupported.length() {
+        unsupported.push(opaqueCollect.unsupported[uci]);
+        uci = uci + 1;
+    }
     let asyncShim = false;
     if externals != null {
         let ekeys = (externals as Map<String, String>).sortedKeys();
@@ -10682,6 +10977,75 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
         if item.typedSignature == null {
             continue;
         }
+        let resolvedMono: Array<String>? = itemMonomorphs[ii - 1];
+        let allTypeParams: Array<String> = itemTypeParamsOf(item);
+        let callbackKeys: Array<String> = item.callbackParams.sortedKeys();
+        if item.implTrait != null && item.owner != null {
+            let owner = item.owner as String;
+            let idRescue = false;
+            if item.ownerId != null {
+                idRescue = opaqueCollect.opaqueById.has(item.ownerId as String);
+            }
+            let pathRescue = findOpaquePathHit(opaques, item.rustDefPath, []) != null;
+            let nameRescue = false;
+            let okeys = opaques.sortedKeys();
+            let oki = 0;
+            while oki < okeys.length() {
+                let oinfo = opaques.get(okeys[oki]) as OpaqueInfo;
+                oki = oki + 1;
+                if oinfo.rnxName == owner || oinfo.facadeName == owner {
+                    nameRescue = true;
+                }
+            }
+            if !idRescue && !pathRescue && !nameRescue {
+                unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, "trait method dropped: owner `" + owner + "` has no generated opaque class for trait `" + (item.implTrait as String) + "`"));
+                continue;
+            }
+        }
+        if callbackKeys.length() != 0 {
+            let dataParams: Array<String> = [];
+            let dpi = 0;
+            while dpi < allTypeParams.length() {
+                if item.callbackParams.get(allTypeParams[dpi]) == null {
+                    dataParams.push(allTypeParams[dpi]);
+                }
+                dpi = dpi + 1;
+            }
+            let resolvedFull = false;
+            if resolvedMono != null && (resolvedMono as Array<String>).length() == allTypeParams.length() {
+                resolvedFull = true;
+            }
+            let monoData = false;
+            let mji = 0;
+            while mji < monomorphs.length() {
+                if monomorphs[mji].length() == dataParams.length() {
+                    monoData = true;
+                }
+                mji = mji + 1;
+            }
+            if dataParams.length() != 0 && !resolvedFull && !monoData {
+                unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, "callback type parameter " + callbackKeys.join(", ") + " is mixed with non-callback type parameters without a monomorph binding"));
+                continue;
+            }
+        }
+        if item.owner != null && allTypeParams.length() != 0 && resolvedMono == null {
+            let monoAll = false;
+            let mki = 0;
+            while mki < monomorphs.length() {
+                if monomorphs[mki].length() == allTypeParams.length() {
+                    monoAll = true;
+                }
+                mki = mki + 1;
+            }
+            if !monoAll {
+                unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, "generic impl `" + (item.owner as String) + "` needs monomorphs for type parameters " + allTypeParams.join(", ")));
+                continue;
+            }
+        }
+        if item.owner != null && item.fnTypeParams.length() != 0 && resolvedMono == null && callbackKeys.length() == 0 {
+            unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, "method generic parameters " + item.fnTypeParams.join(", ") + " need a concrete binding"));
+            continue;
+        }
         let baseSig = item.typedSignature as FnSig;
         let variants: Array<Array<String>> = [];
         let genericParams: Array<String> = itemTypeParamsOf(item);
@@ -10733,6 +11097,11 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
                         mj = mj + 1;
                     }
                     if variants.length() == 0 {
+                        if allTypeParams.length() == 0 {
+                            unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, "reachable item produced no generated fn (no monomorph instances)"));
+                        } else {
+                            unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, "generic item needs monomorphs for type parameters " + allTypeParams.join(", ")));
+                        }
                         continue;
                     }
                 }
@@ -10819,7 +11188,7 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
             let rnxSuffixed = rnxFunctionName(item.name) + suffix;
             indexes.resolutionHints = instanceResolutionHintsOf(item, sig);
             let reasons: Array<String> = [];
-            let built = buildBridgeFn(module, item, sig, displayName, rnxSuffixed, argTexts, indexes, structsPair.structs, enums, opaques, asyncPromise, traits, reasons);
+            let built = buildBridgeFn(module, item, sig, displayName, rnxSuffixed, argTexts, indexes, structsPair.structs, enums, opaques, opaqueCollect.opaqueById, asyncPromise, traits, reasons);
             if built == null {
                 if reasons.length() != 0 {
                     unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, reasons[0]));
@@ -10990,12 +11359,12 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
 }
 
 fn lowerItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>): AbiLowerPair {
-    let core = lowerAbiCore(module, items, monomorphs, null, false, false, null, null, null, null);
+    let core = lowerAbiCore(module, items, monomorphs, null, false, true, null, null, null, null);
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 
 fn lowerItemsWithHints(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?): AbiLowerPair {
-    let core = lowerAbiCore(module, items, monomorphs, hints, false, false, null, null, null, null);
+    let core = lowerAbiCore(module, items, monomorphs, hints, false, true, null, null, null, null);
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 
@@ -16336,12 +16705,12 @@ fn prepareAbiItems(module: String, items: Array<RustItem>, traits: Array<TraitDe
     return prepared;
 }
 fn lowerItemsWithTraits(module: String, items: Array<RustItem>, traits: Array<TraitDef>, monomorphs: Array<Array<String>>, hints: AbiState?): AbiLowerPair {
-    let core = lowerAbiCore(module, items, monomorphs, hints, false, false, traits, null, null, null);
+    let core = lowerAbiCore(module, items, monomorphs, hints, false, true, traits, null, null, null);
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 
 fn lowerItemsWithConfig(module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>, methods: Map<String, Map<String, String>>?): AbiLowerPair {
-    let core = lowerAbiCore(module, items, [], null, false, false, null, externals, constructors, methods);
+    let core = lowerAbiCore(module, items, [], null, false, true, null, externals, constructors, methods);
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 
