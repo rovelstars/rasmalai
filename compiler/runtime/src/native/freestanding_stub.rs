@@ -438,6 +438,26 @@ pub unsafe extern "C" fn __rnx_dns_entry_complete(
     -1
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_pending_start() -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_pending_fail(_handle: i64, _msg: *const u8) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_pending_succeed(_handle: i64, _fd: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_dns_submit(_slot: i64, _host: *const u8) -> i64 {
+    -1
+}
+
 pub fn net_connect_start(_host: &str, _port: i64) -> i64 {
     -1
 }

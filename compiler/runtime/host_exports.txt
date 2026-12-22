@@ -13,6 +13,7 @@ __rnx_dc_cvac
 __rnx_dns_entry_complete
 __rnx_dns_entry_start
 __rnx_dns_resolve_ip
+__rnx_dns_submit
 __rnx_future_cancel
 __rnx_future_poll
 __rnx_future_start
@@ -49,6 +50,9 @@ __rnx_reactor_bind_tls_recv
 __rnx_reactor_bind_tls_send
 __rnx_reactor_cancel_task
 __rnx_reactor_note_error
+__rnx_reactor_pending_fail
+__rnx_reactor_pending_start
+__rnx_reactor_pending_succeed
 __rnx_sched_after
 __rnx_sched_cancel
 __rnx_sched_drain
