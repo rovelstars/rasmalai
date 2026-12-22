@@ -255,7 +255,8 @@ export {
     collectEnums,
     collectStructs,
     collectOpaques,
-    lowerItems
+    lowerItems,
+    publicRustPath
 } from "./abi";
 export {
     RnxSourceTree,
@@ -407,6 +408,7 @@ export {
     CExportsResult,
     cExportsFromLowering,
     cExportSymbolsFromLowering,
+    applyFullSurfaceFilter,
     filterLoweringExports,
     bridgeLoweringRejectedAsync,
     GenerateWrappersResult,
@@ -414,6 +416,39 @@ export {
     generateWrappersWithDigest,
     generateWrappers
 } from "./rustdoc";
+export {
+    ValType,
+    valTypeTag,
+    valTypeInner,
+    valTypeOk,
+    valTypeErr,
+    valTypeItems,
+    valTypePath,
+    valTypeArgs,
+    mergeTypes,
+    TokKind,
+    Token,
+    tokenizeSurface,
+    AhoCorasick,
+    ahoCorasickBuild,
+    ahoCorasickPresent,
+    BoundEntry,
+    ParamVariant,
+    FullSurfaceRules,
+    fullSurfaceRules,
+    fullSurfaceDropReason,
+    textReferencesDropped,
+    scalarTraitSupported,
+    wordAt,
+    ArgsOpt,
+    parseGenericArgs,
+    PathToken,
+    parsePathTokenAt,
+    Cursor,
+    ValTypeOpt,
+    TypeEnv,
+    SurfaceChecker
+} from "./validator";
 export {
     WRAPPER_INDEX_VERSION,
     rustDebugString,

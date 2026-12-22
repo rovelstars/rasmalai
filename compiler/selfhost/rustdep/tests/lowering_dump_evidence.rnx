@@ -181,7 +181,7 @@ fn lowerForDump(items: Map<String, Array<RustItem>>): BridgeLowering {
 fn cExportsForDump(lowering: BridgeLowering, used: Array<String>, items: Map<String, Array<RustItem>>): CExportsResult {
     let holder: Array<CExportsResult> = [];
     try {
-        holder.push(cExportsFromLowering(lowering, used));
+        holder.push(cExportsFromLowering(lowering, items, emptyTraits(), used));
     } catch (err) {
         assert(false, "cExports threw: " + (err as String));
     }

@@ -31,8 +31,7 @@
 //! `linkBlobOrWrite`, `wrappersDigest`, `stageGenerated`), the
 //! wrapper cache pruning family, `wrapperPath`, and the pure
 //! planning helpers of the cargo rustdoc pipeline. The cargo
-//! spawns themselves, the full-surface validator (used when no
-//! used-symbol set is given), `emit_one_module` for modules with
+//! spawns themselves, `emit_one_module` for modules with
 //! lowered structs/enums/opaques, and cross-module registry
 //! routing stay deferred and throw unsupported errors. HTML
 //! rendering was never in `rustdoc.rs`; nothing here renders docs.
@@ -129,6 +128,13 @@ import {
     nativeImportLine,
     wrapperFnSource
 } from "./wrapper";
+import {
+    FullSurfaceRules,
+    fullSurfaceDropReason,
+    fullSurfaceRules,
+    textReferencesDropped,
+    wordAt
+} from "./validator";
 import {
     buildsRoot,
     buildGenerationCurrent,
@@ -2509,16 +2515,348 @@ fn cExportsInner(lowering: BridgeLowering, usedSymbols: Array<String>, collectTe
     return new CExportsResult(dedupeTopLevelDefs(outText), symbols, unsupported);
 }
 
-fn cExportsFromLowering(lowering: BridgeLowering, usedSymbols: Array<String>?): CExportsResult throws {
+fn findFromAt(code: String, needle: String, search: Int): Int {
+    if search >= code.length() {
+        return -1;
+    }
+    let found = code.slice(search, code.length()).indexOf(needle);
+    if found < 0 {
+        return -1;
+    }
+    return search + found;
+}
+
+fn lastSepSegment(s: String, needle: String): String {
+    let at = lastIndexOfText(s, needle);
+    if at < 0 {
+        return s;
+    }
+    return s.slice(at + needle.length(), s.length());
+}
+
+fn headerLastPart(header: String): String {
+    let last = "";
+    let start = 0;
+    let i = 0;
+    while i <= header.length() {
+        let c = i < header.length()? header.charCodeAt(i): -1;
+        let partChar = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+        || c == 95 || c == 58 || c == 60 || c == 62;
+        if i == header.length() || !partChar {
+            if i > start {
+                last = header.slice(start, i);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return last;
+}
+
+fn collectDefinedImpls(codes: Array<String>): Set<String> {
+    let defined = new Set<String>();
+    let ci = 0;
+    while ci < codes.length() {
+        let code = codes[ci];
+        ci = ci + 1;
+        let mutSearch = 0;
+        while true {
+            let found = findFromAt(code, "struct Rnx", mutSearch);
+            if found < 0 {
+                break;
+            }
+            let start = mutSearch + found + 7;
+            let name = wordAt(code, start);
+            if name.endsWith("Impl") {
+                let needle = "for " + name;
+                let mutSearchFor = 0;
+                while true {
+                    let foundFor = findFromAt(code, needle, mutSearchFor);
+                    if foundFor < 0 {
+                        break;
+                    }
+                    let at = mutSearchFor + foundFor;
+                    let implAt = lastIndexOfText(code.slice(0, at), "impl ");
+                    let traitOk = false;
+                    if implAt >= 0 {
+                        let header = code.slice(implAt + 5, at);
+                        let leafSeg = lastSepSegment(headerLastPart(header), "::");
+                        traitOk = leafSeg != "Send" && leafSeg != "Sync" && leafSeg != "Sized" && leafSeg != "Unpin";
+                    }
+                    if traitOk {
+                        defined.add(name);
+                        break;
+                    }
+                    mutSearchFor = at + needle.length();
+                }
+            }
+            mutSearch = start + (name.length() > 0? name.length(): 1);
+        }
+    }
+    return defined;
+}
+
+fn surfaceRulesForLowering(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, lowering: BridgeLowering): FullSurfaceRules {
+    let allCodes: Array<String> = [];
+    let mi = 0;
+    while mi < lowering.moduleOrder.length() {
+        let core = lowering.modules.get(lowering.moduleOrder[mi]) as LoweredModuleCore;
+        mi = mi + 1;
+        let fi = 0;
+        while fi < core.fns.length() {
+            allCodes.push(core.fns[fi].bridgeCode);
+            fi = fi + 1;
+        }
+    }
+    let everyImpl = new Set<String>();
+    let ci = 0;
+    while ci < allCodes.length() {
+        let code = allCodes[ci];
+        ci = ci + 1;
+        let mutSearch = 0;
+        while true {
+            let found = findFromAt(code, "Rnx", mutSearch);
+            if found < 0 {
+                break;
+            }
+            let start = mutSearch + found;
+            let name = wordAt(code, start);
+            if name.endsWith("Impl") && name.length() > 4 {
+                everyImpl.add(name);
+            }
+            mutSearch = start + (name.length() > 0? name.length(): 1);
+        }
+    }
+    let preliminary = fullSurfaceRules(items, traits, everyImpl);
+    preliminary.refreshRouted();
+    let keptCodes: Array<String> = [];
+    let mi2 = 0;
+    while mi2 < lowering.moduleOrder.length() {
+        let core = lowering.modules.get(lowering.moduleOrder[mi2]) as LoweredModuleCore;
+        mi2 = mi2 + 1;
+        let fi = 0;
+        while fi < core.fns.length() {
+            let code = core.fns[fi].bridgeCode;
+            fi = fi + 1;
+            let reason = fullSurfaceDropReason(code, preliminary);
+            if reason.length() == 0 {
+                keptCodes.push(code);
+            }
+        }
+    }
+    preliminary.definedImpls = collectDefinedImpls(keptCodes);
+    return preliminary;
+}
+
+fn applyFullSurfaceFilter(lowering: BridgeLowering, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>): Void {
+    let rules = surfaceRulesForLowering(items, traits, lowering);
+    let droppedSymbols = new Set<String>();
+    let mi = 0;
+    while mi < lowering.moduleOrder.length() {
+        let module = lowering.moduleOrder[mi];
+        mi = mi + 1;
+        let core = lowering.modules.get(module) as LoweredModuleCore;
+        let kept: Array<BridgeFn> = [];
+        let fi = 0;
+        while fi < core.fns.length() {
+            let function = core.fns[fi];
+            fi = fi + 1;
+            let reason = fullSurfaceDropReason(function.bridgeCode, rules);
+            if reason.length() != 0 {
+                droppedSymbols.add(function.symbol);
+                let ki = 0;
+                while ki < function.keepSymbols.length() {
+                    droppedSymbols.add(function.keepSymbols[ki]);
+                    ki = ki + 1;
+                }
+                core.unsupported.push(new AbiUnsupportedItem(function.modulePath, function.rnxName, "full-surface drop: " + reason));
+            } else {
+                kept.push(function);
+            }
+        }
+        core.fns = kept;
+        let keptLegacy: Array<CExport> = [];
+        let li = 0;
+        while li < core.legacy.length() {
+            let exp = core.legacy[li];
+            li = li + 1;
+            let one: Array<CExport> = [exp];
+            let reason = fullSurfaceDropReason(bridgeCExports(one), rules);
+            if reason.length() != 0 {
+                droppedSymbols.add(exp.symbol);
+                let callLeaf = lastSepSegment(exp.rustCall, "::");
+                if callLeaf.startsWith("rnx_") {
+                    droppedSymbols.add(callLeaf);
+                }
+                core.unsupported.push(new AbiUnsupportedItem(exp.modulePath, exp.rnxName, "full-surface drop: " + reason));
+            } else {
+                keptLegacy.push(exp);
+            }
+        }
+        core.legacy = keptLegacy;
+    }
+    if droppedSymbols.len() == 0 {
+        return;
+    }
+    let mutChanged = true;
+    while mutChanged {
+        mutChanged = false;
+        let mi2 = 0;
+        while mi2 < lowering.moduleOrder.length() {
+            let module = lowering.moduleOrder[mi2];
+            mi2 = mi2 + 1;
+            let core = lowering.modules.get(module) as LoweredModuleCore;
+            let kept: Array<BridgeFn> = [];
+            let fi = 0;
+            while fi < core.fns.length() {
+                let function = core.fns[fi];
+                fi = fi + 1;
+                let text = function.bridgeCode + "\n" + function.wrapperBody + "\n" + function.importLine;
+                if textReferencesDropped(text, droppedSymbols) {
+                    droppedSymbols.add(function.symbol);
+                    let ki = 0;
+                    while ki < function.keepSymbols.length() {
+                        droppedSymbols.add(function.keepSymbols[ki]);
+                        ki = ki + 1;
+                    }
+                    core.unsupported.push(new AbiUnsupportedItem(function.modulePath, function.rnxName, "full-surface drop: wrapper references a dropped symbol"));
+                    mutChanged = true;
+                } else {
+                    kept.push(function);
+                }
+            }
+            core.fns = kept;
+            let keptLegacy: Array<CExport> = [];
+            let li = 0;
+            while li < core.legacy.length() {
+                let exp = core.legacy[li];
+                li = li + 1;
+                let text = wrapperFnSource(exp);
+                if textReferencesDropped(text, droppedSymbols) {
+                    droppedSymbols.add(exp.symbol);
+                    let callLeaf = lastSepSegment(exp.rustCall, "::");
+                    if callLeaf.startsWith("rnx_") {
+                        droppedSymbols.add(callLeaf);
+                    }
+                    core.unsupported.push(new AbiUnsupportedItem(exp.modulePath, exp.rnxName, "full-surface drop: wrapper references a dropped symbol"));
+                    mutChanged = true;
+                } else {
+                    keptLegacy.push(exp);
+                }
+            }
+            core.legacy = keptLegacy;
+        }
+    }
+}
+
+fn cExportsFullSurfaceInner(lowering: BridgeLowering, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, collectText: Bool): CExportsResult {
+    let surfaceRules = surfaceRulesForLowering(items, traits, lowering);
+    let outParts: Array<String> = [];
+    let symbols: Array<String> = [];
+    let emitted = new Set<String>();
+    let unsupported: Array<AbiUnsupportedItem> = [];
+    let mutAsyncShim = false;
+    let passIdx = 0;
+    while passIdx < 2 {
+        let mi = 0;
+        while mi < lowering.moduleOrder.length() {
+            let module = lowering.moduleOrder[mi];
+            mi = mi + 1;
+            let core = lowering.modules.get(module) as LoweredModuleCore;
+            if core.asyncShim {
+                mutAsyncShim = true;
+            }
+            let fi = 0;
+            while fi < core.fns.length() {
+                let item = core.fns[fi];
+                fi = fi + 1;
+                let matches = symbolMatchesModule(item.symbol, module);
+                if (passIdx == 0) != matches {
+                    continue;
+                }
+                let reason = fullSurfaceDropReason(item.bridgeCode, surfaceRules);
+                if reason.length() != 0 {
+                    unsupported.push(new AbiUnsupportedItem(item.modulePath, item.rnxName, "full-surface drop: " + reason));
+                    continue;
+                }
+                if emitted.has(item.symbol) {
+                    continue;
+                }
+                emitted.add(item.symbol);
+                if collectText {
+                    outParts.push("// Generated C ABI exports for rnx wrappers.\n");
+                    outParts.push(item.bridgeCode);
+                }
+                symbols.push(item.symbol);
+                let ki = 0;
+                while ki < item.keepSymbols.length() {
+                    let keep = item.keepSymbols[ki];
+                    ki = ki + 1;
+                    if !emitted.has(keep) {
+                        emitted.add(keep);
+                        symbols.push(keep);
+                    }
+                }
+            }
+            if passIdx == 1 {
+                let uni = 0;
+                while uni < core.unsupported.length() {
+                    unsupported.push(core.unsupported[uni]);
+                    uni = uni + 1;
+                }
+                let keptLegacy: Array<CExport> = [];
+                let li = 0;
+                while li < core.legacy.length() {
+                    let exp = core.legacy[li];
+                    li = li + 1;
+                    let one: Array<CExport> = [exp];
+                    let reason = fullSurfaceDropReason(bridgeCExports(one), surfaceRules);
+                    if reason.length() != 0 {
+                        unsupported.push(new AbiUnsupportedItem(exp.modulePath, exp.rnxName, "full-surface drop: " + reason));
+                    } else {
+                        keptLegacy.push(exp);
+                    }
+                }
+                if collectText {
+                    outParts.push(bridgeCExports(keptLegacy));
+                }
+                let ei = 0;
+                while ei < keptLegacy.length() {
+                    let exp = keptLegacy[ei];
+                    ei = ei + 1;
+                    symbols.push(exp.symbol);
+                    symbols.push(lastSepSegment(exp.rustCall, "::"));
+                }
+                let lmi = 0;
+                while lmi < core.legacyMissing.length() {
+                    let missing = core.legacyMissing[lmi];
+                    lmi = lmi + 1;
+                    unsupported.push(new AbiUnsupportedItem(missing.modulePath, missing.name, missing.reason));
+                }
+            }
+        }
+        passIdx = passIdx + 1;
+    }
+    let outText = outParts.join("");
+    if mutAsyncShim {
+        outText = ASYNC_SHIM_TEXT + outText;
+    }
+    if !collectText {
+        return new CExportsResult("", symbols, unsupported);
+    }
+    return new CExportsResult(dedupeTopLevelDefs(outText), symbols, unsupported);
+}
+
+fn cExportsFromLowering(lowering: BridgeLowering, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, usedSymbols: Array<String>?): CExportsResult throws {
     if usedSymbols == null {
-        throw "unsupported: cExportsFromLowering full-surface mode (usedSymbols=null) is deferred (full_surface validator not ported)";
+        return cExportsFullSurfaceInner(lowering, items, traits, true);
     }
     return cExportsInner(lowering, usedSymbols as Array<String>, true);
 }
 
-fn cExportSymbolsFromLowering(lowering: BridgeLowering, usedSymbols: Array<String>?): CExportsResult throws {
+fn cExportSymbolsFromLowering(lowering: BridgeLowering, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, usedSymbols: Array<String>?): CExportsResult throws {
     if usedSymbols == null {
-        throw "unsupported: cExportSymbolsFromLowering full-surface mode (usedSymbols=null) is deferred (full_surface validator not ported)";
+        return cExportsFullSurfaceInner(lowering, items, traits, false);
     }
     return cExportsInner(lowering, usedSymbols as Array<String>, false);
 }

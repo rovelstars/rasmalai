@@ -184,10 +184,10 @@ fn lowerForTest(items: Map<String, Array<RustItem>>, traits: Map<String, Array<T
     return holder[0];
 }
 
-fn cExportsForTest(lowering: BridgeLowering, used: Array<String>): CExportsResult {
+fn cExportsForTest(lowering: BridgeLowering, items: Map<String, Array<RustItem>>, used: Array<String>): CExportsResult {
     let holder: Array<CExportsResult> = [];
     try {
-        holder.push(cExportsFromLowering(lowering, used));
+        holder.push(cExportsFromLowering(lowering, items, emptyTraits(), used));
     } catch (err) {
         assert(false, "cExports threw: " + (err as String));
     }
@@ -502,9 +502,9 @@ test fn cExportsFromLoweringEmitsOnlyUsedSymbols() {
     let lowering = lowerForTest(items, emptyTraits(), emptyMono(), false);
     let core = lowering.modules.get("probe") as LoweredModuleCore;
     assert(core.fns.length() == 1 && core.fns[0].symbol == "rnx_probe_double", "lowered symbol");
-    let all: CExportsResult = cExportsForTest(lowering, ["rnx_probe_double"]);
+    let all: CExportsResult = cExportsForTest(lowering, items, ["rnx_probe_double"]);
     assert(all.text.contains("rnx_probe_double"), "used symbol emitted: " + all.text);
-    let none: CExportsResult = cExportsForTest(lowering, []);
+    let none: CExportsResult = cExportsForTest(lowering, items, []);
     assert(!none.text.contains("rnx_probe_double"), "unused symbol withheld");
 }
 

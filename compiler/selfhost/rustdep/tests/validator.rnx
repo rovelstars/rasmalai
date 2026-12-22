@@ -1,0 +1,1108 @@
+//! Phase 7g: full-surface validator tests, ported 1:1 from the
+//! `#[cfg(test)]` module of `compiler/frontend/src/rustdep/rustdoc.rs`
+//! (`aho_corasick_present_matches_substring_search`,
+//! `validator_scales_with_rule_count_on_generated_shapes`,
+//! `full_surface_validator_drops_unsound_generated_code`, the
+//! `full_surface_accepts_*` family, `full_surface_validator_tracks_receiver_types`,
+//! `full_surface_validator_scope_literals_and_variant_regressions`,
+//! `full_surface_validator_drops_bridge_field_and_payload_snippets`,
+//! `full_surface_validator_drops_wrong_enum_arm_and_private_module`,
+//! `full_surface_mode_drops_bad_exports_and_wrappers`, and
+//! `normal_used_symbols_build_keeps_wrappers_and_exports_consistent`).
+//! Fixture helpers mirror the Rust `named`/`function`/`value_struct`/
+//! `opaque_struct`/`value_enum`/`bridge_fn`/`lowered_core` helpers. The
+//! `prepared_module_from_core` assertions in the two lowering tests stay
+//! out because item 1b (emit_one_module and the abi declaration family)
+//! is deferred; everything else runs as written.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    AbiType,
+    AbiUnsupportedItem,
+    BridgeFn,
+    BridgeLowering,
+    CExport,
+    CExportsResult,
+    EnumInfo,
+    EnumVariant,
+    FnSig,
+    FullSurfaceRules,
+    LoweredModuleCore,
+    NamedTy,
+    OpaqueInfo,
+    ParamKind,
+    RnxTy,
+    RustItem,
+    RustItemKind,
+    StructInfo,
+    TraitDef,
+    TypeShape,
+    applyFullSurfaceFilter,
+    ahoCorasickBuild,
+    ahoCorasickPresent,
+    cExportsFromLowering,
+    fullSurfaceDropReason,
+    fullSurfaceRules,
+    lowerBridgeWorkspace,
+    tupleKey2
+} from "../lib";
+
+fn namedPath(parts: Array<String>): RnxTy {
+    return RnxTy.Named(parts, []);
+}
+
+fn fnItem(name: String, params: Array<NamedTy>, result: RnxTy?): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.typedSignature = new FnSig(params, result);
+    item.kind = RustItemKind.Function;
+    item.reachable = true;
+    return item;
+}
+
+fn valueStruct(name: String, module: String, fields: Array<NamedTy>): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Struct;
+    item.path = [name];
+    item.rustDefPath = [module, name];
+    item.shape = TypeShape.Struct([], fields, true);
+    item.reachable = true;
+    return item;
+}
+
+fn opaqueStruct(name: String, module: String): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Struct;
+    item.path = [name];
+    item.rustDefPath = [module, name];
+    item.shape = TypeShape.Struct([], [new NamedTy("handle", RnxTy.U64)], false);
+    item.reachable = true;
+    return item;
+}
+
+fn valueEnum(name: String, module: String, variants: Array<EnumVariant>): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Enum;
+    item.path = [name];
+    item.rustDefPath = [module, name];
+    item.shape = TypeShape.Enum([], variants, new Map<String, Array<String>>());
+    item.reachable = true;
+    return item;
+}
+
+fn bridgeFn(symbol: String, code: String): BridgeFn {
+    let rnxName = symbol.startsWith("rnx_")? symbol.slice(4, symbol.length()): symbol;
+    return new BridgeFn(
+        symbol,
+        rnxName,
+        ["tiny"],
+        null,
+        "",
+        code,
+        "native fn " + symbol + "(x: Int) -> Int;",
+        "export fn " + symbol + "(x: Int) -> Int \{ native " + symbol + "(x) }",
+        [],
+        [],
+        false,
+        false,
+        false,
+        [],
+        new Map<String, Int>(),
+        -1,
+        false,
+        "Void",
+        "",
+        [],
+        [],
+        null,
+        false);
+}
+
+fn loweredCore(fns: Array<BridgeFn>, legacy: Array<CExport>): LoweredModuleCore {
+    return new LoweredModuleCore(
+        fns,
+        legacy,
+        [],
+        [],
+        false,
+        new Map<String, StructInfo>(),
+        new Map<String, EnumInfo>(),
+        new Map<String, OpaqueInfo>());
+}
+
+fn emptyTraits(): Map<String, Array<TraitDef>> {
+    return new Map<String, Array<TraitDef>>();
+}
+
+fn emptyMono(): Map<String, Array<Array<String>>> {
+    return new Map<String, Array<Array<String>>>();
+}
+
+fn emptyExt(): Map<String, Map<String, String>> {
+    return new Map<String, Map<String, String>>();
+}
+
+fn emptyNested(): Map<String, Map<String, Map<String, String>>> {
+    return new Map<String, Map<String, Map<String, String>>>();
+}
+
+test fn ahoCorasickPresentMatchesSubstringSearch() {
+    let patterns: Array<String> = [
+        "crate::png::StreamWriter",
+        "png::StreamWriter",
+        "StreamWriter",
+        "writer",
+        "crate::png::",
+        "::<",
+        "Widget",
+        "get",
+        "get_",
+        "arget"];
+        let ac = ahoCorasickBuild(patterns);
+        let codes: Array<String> = [
+            "",
+            "let value = *mut crate::png::StreamWriter<'static, Vec<u8>>;",
+            "let value = xpng::StreamWriter;",
+            "query.set_families::<Vec<String>>(&mut query);",
+            "let target = get_widget();",
+            "crate::png::StreamWriter::new(writer)",
+            "no patterns here"];
+            let ci = 0;
+            while ci < codes.length() {
+                let code = codes[ci];
+                ci = ci + 1;
+                let expected: Array<Int> = [];
+                let pi = 0;
+                while pi < patterns.length() {
+                    if code.indexOf(patterns[pi]) >= 0 {
+                        expected.push(pi);
+                    }
+                    pi = pi + 1;
+                }
+                let present = ahoCorasickPresent(ac, code).sortedValues();
+                assert(
+                    present.length() == expected.length(),
+                    "code: " + code + " got " + present.length() + " want " + expected.length());
+                    let ei = 0;
+                    while ei < expected.length() {
+                        assert(present[ei] == expected[ei], "code: " + code + " index " + ei.toString());
+                        ei = ei + 1;
+                    }
+            }
+    let empty = ahoCorasickBuild([]);
+    assert(ahoCorasickPresent(empty, "anything").len() == 0, "empty automaton matched");
+    let blank = ahoCorasickBuild(["", "x"]);
+    let blankPresent = ahoCorasickPresent(blank, "xyz").sortedValues();
+    assert(
+        blankPresent.length() == 1 && blankPresent[0] == 1,
+        "blank pattern present set wrong: " + blankPresent.join(","));
+}
+
+test fn validatorScalesWithRuleCountOnGeneratedShapes() {
+    let items = new Map<String, Array<RustItem>>();
+    let modIndex = 0;
+    while modIndex < 100 {
+        let module = "mod" + modIndex.toString();
+        let moduleItems: Array<RustItem> = [];
+        let index = 0;
+        while index < 50 {
+            let name = "Widget" + index.toString();
+            let widget = opaqueStruct(name, module);
+            widget.typeParams = ["T"];
+            widget.shape = TypeShape.Struct(["T"], [new NamedTy("x", RnxTy.F64)], true);
+            widget.rustDefPath = [module, name];
+            moduleItems.push(widget);
+            let red = fnItem("red" + index.toString(), [new NamedTy("self", namedPath([name]))], RnxTy.F32);
+            red.owner = name;
+            red.kind = RustItemKind.Method;
+            moduleItems.push(red);
+            moduleItems.push(valueEnum("Choice" + index.toString(), module, [new EnumVariant("A", [])]));
+            index = index + 1;
+        }
+        items.set(module, moduleItems);
+        modIndex = modIndex + 1;
+    }
+    let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+    assert(rules.genericPaths.len() >= 10000, "probe corpus shrank: " + rules.genericPaths.len().toString());
+    assert(
+        fullSurfaceDropReason("let value = *mut crate::mod3::Widget7;", rules).length() != 0,
+        "opaque cast must drop");
+        assert(
+            fullSurfaceDropReason("let value = crate::mod3::Widget7<'static, Vec<u8>>::new(1);", rules).length() == 0,
+            "concrete generic call must pass");
+            let concrete = "let value = crate::mod3::Widget7<'static, Vec<u8>>::new(1);";
+            let present = ahoCorasickPresent(rules.genericPathAc, concrete).sortedValues();
+            assert(present.length() != 0, "generic path automaton found nothing");
+            let paths = rules.genericPaths.sortedValues();
+            let pi = 0;
+            while pi < present.length() {
+                let path = paths[present[pi]];
+                assert(concrete.indexOf(path) >= 0, "present path not contained: " + path);
+                pi = pi + 1;
+            }
+}
+fn copyStrings(values: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < values.length() {
+        out.push(values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+test fn fullSurfaceValidatorDropsUnsoundGeneratedCode() {
+    let items = new Map<String, Array<RustItem>>();
+    let generic = opaqueStruct("StreamWriter", "png");
+    generic.typeParams = ["W"];
+    generic.shape = TypeShape.Struct(["W"], [], false);
+    generic.rustDefPath = ["png", "StreamWriter"];
+    generic.traitBounds.set("W", ["Write"]);
+    let setFamilies = fnItem("set_families", [new NamedTy("families", namedPath(["I"]))], null);
+    setFamilies.owner = "Query";
+    setFamilies.fnTypeParams = ["I"];
+    setFamilies.traitBounds.set("I", ["IntoIterator"]);
+    let color = opaqueStruct("Color", "tiny");
+    color.shape = TypeShape.Struct([], [], false);
+    let red = fnItem("red", [new NamedTy("self", namedPath(["Color"]))], RnxTy.F32);
+    red.owner = "Color";
+    red.kind = RustItemKind.Method;
+    let kindEnum = valueEnum("CpalErrorKind", "rodio", [new EnumVariant("DeviceBusy", [])]);
+    let usvgRect = opaqueStruct("Rect", "usvg");
+    usvgRect.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.F64)], true);
+    usvgRect.rustDefPath = ["usvg", "Rect"];
+    let tinyRect = opaqueStruct("Rect", "tiny");
+    tinyRect.shape = TypeShape.Struct([], [new NamedTy("x0", RnxTy.F64)], true);
+    tinyRect.rustDefPath = ["tiny", "Rect"];
+    let usvgItems: Array<RustItem> = [usvgRect];
+    items.set("usvg", usvgItems);
+    let tiny2Items: Array<RustItem> = [tinyRect];
+    items.set("tiny2", tiny2Items);
+    let writeTo = fnItem("write_to", [new NamedTy("writer", namedPath(["W"]))], null);
+    writeTo.owner = "BezPath";
+    writeTo.fnTypeParams = ["W"];
+    writeTo.traitBounds.set("W", ["Write"]);
+    let setBindGroup = fnItem("set_bind_group", [new NamedTy("bind_group", namedPath(["BG"]))], null);
+    setBindGroup.owner = "EncodePass";
+    setBindGroup.fnTypeParams = ["BG"];
+    setBindGroup.traitBounds.set("BG", ["From"]);
+    let pngItems: Array<RustItem> = [generic, setFamilies, setBindGroup, writeTo];
+    items.set("png", pngItems);
+    let tinyItems: Array<RustItem> = [color, red];
+    items.set("tiny", tinyItems);
+    let rodioItems: Array<RustItem> = [kindEnum];
+    items.set("rodio", rodioItems);
+    let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+    assert(
+        fullSurfaceDropReason("let value = <$external::wgpu::Surface<i32>>::default();", rules).length() != 0,
+        "external default must drop");
+        assert(
+            fullSurfaceDropReason("let value = *mut crate::png::StreamWriter;", rules).length() != 0,
+            "opaque cast must drop");
+            assert(
+                fullSurfaceDropReason("let value = *mut crate::png::StreamWriter<'static, Vec<u8>>;", rules).length() == 0,
+                "generic cast must pass");
+                assert(
+                    fullSurfaceDropReason("let value = crate::tiny::Color::from_rgba(0.0); let slots = (value.red) as i64;", rules).length() != 0,
+                    "field borrow must drop");
+                    assert(
+                        fullSurfaceDropReason("let value = crate::tiny::Color::from_rgba(0.0); let slots = value.red() as i64;", rules).length() == 0,
+                        "method call must pass");
+                        assert(
+                            fullSurfaceDropReason("match value \{ crate::rodio::CpalErrorKind::ErrorKind::DeviceBusy \{ .. } => 0 }", rules).length() != 0,
+                            "wrong enum path must drop");
+                            assert(
+                                fullSurfaceDropReason("let value = crate::rodio::CpalErrorKind::DeviceBusy;", rules).length() == 0,
+                                "variant value must pass");
+                                assert(
+                                    fullSurfaceDropReason("let value = crate::png::Context::default();", rules).length() != 0,
+                                    "unknown default must drop");
+                                    assert(
+                                        fullSurfaceDropReason("let value = *mut crate::png::StreamWriter<'static, i32>;", rules).length() != 0,
+                                        "non-clone generic cast must drop");
+                                        assert(
+                                            fullSurfaceDropReason("query.set_families::<i32>(&mut query);", rules).length() != 0,
+                                            "scalar generic arg must drop");
+                                            let familiesReason = fullSurfaceDropReason("query.set_families::<Vec<String>>(&mut query);", rules);
+                                            assert(familiesReason.length() == 0, "concrete generic arg must pass: [" + familiesReason + "]");
+                                            assert(
+                                                fullSurfaceDropReason("pass.set_bind_group::<i32>(&mut pass, index as u32, bind_group as i32);", rules).length() != 0,
+                                                "unbounded generic must drop");
+                                                assert(
+                                                    fullSurfaceDropReason("let value = *((this as usize) as *const crate::usvg::Rect); *slots.add(0) = (value.x0).to_bits() as i64;", rules).length() != 0,
+                                                    "wrong rect field must drop");
+                                                    assert(
+                                                        fullSurfaceDropReason("let value = *((this as usize) as *const crate::usvg::Rect); *slots.add(0) = (value.x).to_bits() as i64;", rules).length() == 0,
+                                                        "right rect field must pass");
+                                                        let shapeTrait = fnItem("Shape", [], null);
+                                                        shapeTrait.kind = RustItemKind.Trait;
+                                                        shapeTrait.rustDefPath = ["kurbo", "shape", "Shape"];
+                                                        shapeTrait.path = ["shape", "Shape"];
+                                                        tinyItems.push(shapeTrait);
+                                                        let kurboItems: Array<RustItem> = [];
+                                                        items.set("kurbo", kurboItems);
+                                                        let wgpuItems: Array<RustItem> = [];
+                                                        items.set("wgpu", wgpuItems);
+                                                        let velloItems: Array<RustItem> = [];
+                                                        items.set("vello", velloItems);
+                                                        let velloCpuItems: Array<RustItem> = [];
+                                                        items.set("vello_cpu", velloCpuItems);
+                                                        let treePath = opaqueStruct("Path", "usvg");
+                                                        treePath.rustDefPath = ["usvg", "tree", "Path"];
+                                                        treePath.path = ["Path"];
+                                                        treePath.routedPath = ["usvg", "Path"];
+                                                        usvgItems.push(treePath);
+                                                        let descriptor = opaqueStruct("CommandEncoderDescriptor", "wgpu_types");
+                                                        descriptor.shape = TypeShape.Struct(["L"], [], true);
+                                                        descriptor.rustDefPath = ["wgpu_types", "CommandEncoderDescriptor"];
+                                                        descriptor.traitImpls.add(tupleKey2("Default", "CommandEncoderDescriptor"));
+                                                        descriptor.traitImpls.add(tupleKey2("Brush", "*"));
+                                                        let makeLayout = fnItem("make_layout", [], null);
+                                                        makeLayout.owner = "Layout";
+                                                        makeLayout.fnTypeParams = ["B"];
+                                                        makeLayout.traitBounds.set("B", ["Brush"]);
+                                                        tinyItems.push(makeLayout);
+                                                        tinyItems.push(descriptor);
+                                                        let pathEl = opaqueStruct("PathEl", "kurbo");
+                                                        pathEl.shape = TypeShape.Struct([], [], true);
+                                                        pathEl.rustDefPath = ["kurbo", "bezpath", "PathEl"];
+                                                        pathEl.traitImpls.add(tupleKey2("Clone", "PathEl"));
+                                                        kurboItems.push(pathEl);
+                                                        let instanceA = opaqueStruct("Instance", "wgpu");
+                                                        instanceA.rustDefPath = ["wgpu", "Instance"];
+                                                        tinyItems.push(instanceA);
+                                                        let instanceB = opaqueStruct("Instance", "wgpu_core");
+                                                        instanceB.rustDefPath = ["wgpu_core", "instance", "Instance"];
+                                                        kurboItems.push(instanceB);
+                                                        let expandFn = fnItem("expand_pass", [], null);
+                                                        expandFn.path = ["expand_interlaced_row"];
+                                                        pngItems.push(expandFn);
+                                                        let outputStruct = valueStruct("Output", "std", []);
+                                                        tinyItems.push(outputStruct);
+                                                        let bezPath = valueStruct("BezPath", "kurbo", []);
+                                                        bezPath.routedPath = ["vello", "kurbo", "BezPath"];
+                                                        velloItems.push(bezPath);
+                                                        let eventLoop = opaqueStruct("EventLoop", "winit");
+                                                        eventLoop.typeParams = ["T"];
+                                                        eventLoop.shape = TypeShape.Struct(["T"], [], false);
+                                                        eventLoop.rustDefPath = ["winit", "event_loop", "EventLoop"];
+                                                        eventLoop.path = ["event_loop", "EventLoop"];
+                                                        eventLoop.routedPath = ["winit", "event_loop", "EventLoop"];
+                                                        let winitItems: Array<RustItem> = [eventLoop];
+                                                        items.set("winit", winitItems);
+                                                        let jpegDecoder = opaqueStruct("JpegDecoder", "zune_jpeg");
+                                                        jpegDecoder.typeParams = ["T"];
+                                                        jpegDecoder.shape = TypeShape.Struct(["T"], [], false);
+                                                        jpegDecoder.rustDefPath = ["zune_jpeg", "JpegDecoder"];
+                                                        let zuneItems: Array<RustItem> = [jpegDecoder];
+                                                        items.set("zune_jpeg", zuneItems);
+                                                        let texture = opaqueStruct("Texture", "wgpu");
+                                                        tinyItems.push(texture);
+                                                        let commandEncoder = opaqueStruct("CommandEncoder", "wgpu");
+                                                        tinyItems.push(commandEncoder);
+                                                        let blendVello = valueStruct("BlendMode", "vello", []);
+                                                        velloItems.push(blendVello);
+                                                        let blendCpu = valueStruct("BlendMode", "vello_cpu", []);
+                                                        velloCpuItems.push(blendCpu);
+                                                        let copyTexture = fnItem(
+                                                            "copy_texture_to_buffer",
+                                                            [
+                                                                new NamedTy("self", namedPath(["CommandEncoder"])),
+                                                                new NamedTy("source", namedPath(["TexelCopyTextureInfo"])),
+                                                                new NamedTy("destination", namedPath(["TexelCopyBufferInfo"]))],
+                                                            null);
+                                                            copyTexture.owner = "CommandEncoder";
+                                                            copyTexture.kind = RustItemKind.Method;
+                                                            tinyItems.push(copyTexture);
+                                                            let rules2 = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+                                                            assert(
+                                                                fullSurfaceDropReason("let value = <x as crate::vello_cpu::Shape>::area(&x);", rules2).length() != 0,
+                                                                "unqualified trait cast must drop");
+                                                                assert(
+                                                                    fullSurfaceDropReason("let value = <x as crate::kurbo::shape::Shape>::area(&x);", rules2).length() == 0,
+                                                                    "qualified trait cast must pass");
+                                                                    let routedTraitReason = fullSurfaceDropReason("let value = <x as crate::vello::kurbo::Shape>::area(&x);", rules2);
+                                                                    assert(routedTraitReason.length() == 0, "routed trait cast must pass: [" + routedTraitReason + "]");
+                                                                    assert(
+                                                                        fullSurfaceDropReason("let value = *((this as usize) as *const crate::usvg::tree::Path);", rules2).length() != 0,
+                                                                        "private module path must drop");
+                                                                        assert(
+                                                                            fullSurfaceDropReason("let value = x.from_read::<codec::parameters::Parameters>(&mut x);", rules2).length() != 0,
+                                                                            "unknown crate root in generic must drop");
+                                                                            assert(
+                                                                                fullSurfaceDropReason("let value = *((this as usize) as *const crate::wgpu_types::Buffer);", rules2).length() != 0,
+                                                                                "unknown opaque cast must drop");
+                                                                                assert(
+                                                                                    fullSurfaceDropReason("if handle != 0 \{ drop(Box::from_raw(handle as *mut RnxDecoderImpl)); }", rules2).length() != 0,
+                                                                                    "unknown impl cast must drop");
+                                                                                    assert(
+                                                                                        fullSurfaceDropReason("let value = crate::resvg::tiny_skia::GradientStop::new(position as f32, usvg::Color \{ red: 1 });", rules2).length() != 0,
+                                                                                        "unknown struct literal must drop");
+                                                                                        assert(
+                                                                                            fullSurfaceDropReason("let value = Box::into_raw(Box::new(usvg::Color \{ red: 1 }));", rules2).length() == 0,
+                                                                                            "unknown literal in box must pass");
+                                                                                            assert(
+                                                                                                fullSurfaceDropReason("let value = (parlance::Synthesis::has_variations(&*((this as usize) as *const crate::parley::fontique::Synthesis))) as i64;", rules2).length() != 0,
+                                                                                                "deferred module cast must drop");
+                                                                                                assert(
+                                                                                                    fullSurfaceDropReason("let value = wgpu_types::CommandEncoderDescriptor::<i32>::default();", rules2).length() != 0,
+                                                                                                    "scalar default arg must drop");
+                                                                                                    assert(
+                                                                                                        fullSurfaceDropReason("if handle != 0 \{ drop(Box::from_raw(handle as *mut codec::Context)); }", rules2).length() != 0,
+                                                                                                        "unknown crate root cast must drop");
+                                                                                                        assert(
+                                                                                                            fullSurfaceDropReason("if handle != 0 \{ drop(Box::from_raw(handle as *mut core::iter::adapters::chain::Chain<core::iter::sources::once::Once<PathEl>>)); }", rules2).length() != 0,
+                                                                                                            "private std module chain must drop");
+                                                                                                            assert(
+                                                                                                                fullSurfaceDropReason("let value = crate::png::expand_interlaced_row::expand_pass(data.as_ptr());", rules2).length() != 0,
+                                                                                                                "function used as type qualifier must drop");
+                                                                                                                assert(
+                                                                                                                    fullSurfaceDropReason("let value = crate::png::expand_pass(data.as_ptr());", rules2).length() == 0,
+                                                                                                                    "plain function path must pass");
+                                                                                                                    assert(
+                                                                                                                        fullSurfaceDropReason("if handle != 0 \{ drop(Box::from_raw(handle as *mut core::marker::PhantomData)); }", rules2).length() != 0,
+                                                                                                                        "bare phantom data must drop");
+                                                                                                                        assert(
+                                                                                                                            fullSurfaceDropReason("let value = path.write_to::<crate::kurbo::bezpath::PathEl>(&mut out);", rules2).length() != 0,
+                                                                                                                            "write_to with non-self first arg must drop");
+                                                                                                                            assert(
+                                                                                                                                fullSurfaceDropReason("let value = crate::tiny::Instance::from_core(std::ptr::read((core_instance as usize) as *const crate::tiny::Instance));", rules2).length() != 0,
+                                                                                                                                "from_core mismatch must drop");
+                                                                                                                                let instanceReason = fullSurfaceDropReason("let value = *((this as usize) as *const crate::tiny::Instance);", rules2);
+                                                                                                                                assert(instanceReason.length() == 0, "tiny instance cast must pass: [" + instanceReason + "]");
+                                                                                                                                assert(
+                                                                                                                                    fullSurfaceDropReason("let mut __lift0 = match tag \{ 0 => crate::ffmpeg::format::context::Context::Input(x) }; let value = crate::ffmpeg::format::chapter::Chapter::wrap(&__lift0, 0);", rules2).length() != 0,
+                                                                                                                                    "wrap constructor mismatch must drop");
+                                                                                                                                    let layoutReason = fullSurfaceDropReason("let value = x.make_layout::<i32>();", rules2);
+                                                                                                                                    assert(layoutReason.length() == 0, "bounded layout call must pass: [" + layoutReason + "]");
+                                                                                                                                    let futReason = fullSurfaceDropReason("let fut: Box<dyn core::future::Future<Output = crate::tiny::Color>>;", rules2);
+                                                                                                                                    assert(futReason.length() == 0, "future bound must pass: [" + futReason + "]");
+                                                                                                                                    let bezReason = fullSurfaceDropReason("drop(Box::from_raw(handle as *mut crate::vello::kurbo::BezPath));", rules2);
+                                                                                                                                    assert(bezReason.length() == 0, "routed bezpath cast must pass: [" + bezReason + "]");
+                                                                                                                                    let eventReason = fullSurfaceDropReason("let value = crate::winit::event_loop::EventLoop::new();", rules2);
+                                                                                                                                    assert(eventReason.length() == 0, "event loop new must pass: [" + eventReason + "]");
+                                                                                                                                    let jpegReason = fullSurfaceDropReason("let mut dec = ::zune_jpeg::JpegDecoder::new_with_options(cursor, opts);", rules2);
+                                                                                                                                    assert(jpegReason.length() == 0, "absolute zune path must pass: [" + jpegReason + "]");
+                                                                                                                                    let copyOk = fullSurfaceDropReason("let _ = crate::wgpu::CommandEncoder::copy_texture_to_buffer(&mut x, wgpu_types::TexelCopyTextureInfo::<&crate::wgpu::Texture> \{ texture: &*((source_texture as usize) as *const crate::wgpu::Texture), mip_level: 0 }, y, z);", rules2);
+                                                                                                                                    assert(copyOk.length() == 0, "literal texture info must pass: [" + copyOk + "]");
+                                                                                                                                    assert(
+                                                                                                                                        fullSurfaceDropReason("let _ = crate::wgpu::CommandEncoder::copy_texture_to_buffer(&mut x, &*((source_texture as usize) as *const crate::wgpu::Texture));", rules2).length() != 0,
+                                                                                                                                        "wrong arg count must drop");
+                                                                                                                                        assert(
+                                                                                                                                            fullSurfaceDropReason("let _ = crate::wgpu::CommandEncoder::copy_texture_to_buffer(&mut x, wgpu_types::TexelCopyTextureInfo::<&crate::wgpu::Texture> \{ texture: std::ptr::read((source_texture as usize) as *const crate::wgpu::Texture), mip_level: 0 }, y, z);", rules2).length() != 0,
+                                                                                                                                            "ptr read literal must drop");
+                                                                                                                                            let resizeOk = fullSurfaceDropReason("let __lift0 = match event_tag \{ 1 => crate::winit::event::WindowEvent::Resized(\{ let slots = x; crate::winit::dpi::PhysicalSize \{ width: 0, height: 0 } }) };", rules2);
+                                                                                                                                            assert(resizeOk.length() == 0, "nested literal resize must pass: [" + resizeOk + "]");
+                                                                                                                                            let blendOk = fullSurfaceDropReason("let _ = crate::vello_cpu::RenderContext::push_blend_layer(&mut x, crate::vello::peniko::BlendMode \{ mix: a, compose: b });", rules2);
+                                                                                                                                            assert(blendOk.length() == 0, "blend literal must pass: [" + blendOk + "]");
+}
+
+test fn fullSurfaceAcceptsKnownConcreteDefaultCalls() {
+    let instance = opaqueStruct("Instance", "wgpu");
+    instance.traitImpls.add(tupleKey2("Default", "Instance"));
+    let affine = valueStruct("Affine", "vello_cpu", [new NamedTy("x", RnxTy.F64)]);
+    affine.traitImpls.add(tupleKey2("Default", "Affine"));
+    let unknown = valueStruct("UnknownAffine", "vello_cpu", [new NamedTy("x", RnxTy.F64)]);
+    let items = new Map<String, Array<RustItem>>();
+    let wgpuItems: Array<RustItem> = [instance];
+    items.set("wgpu", wgpuItems);
+    let velloCpuItems: Array<RustItem> = [affine, unknown];
+    items.set("vello_cpu", velloCpuItems);
+    let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+    assert(
+        fullSurfaceDropReason("let value = <crate::wgpu::Instance>::default();", rules).length() == 0,
+        "known default must pass");
+        assert(
+            fullSurfaceDropReason("let value = crate::vello_cpu::Affine::<crate::vello_cpu::Affine>::default();", rules).length() == 0,
+            "concrete generic default must pass");
+            assert(
+                fullSurfaceDropReason("let value = <crate::wgpu::Instance as core::default::Default>::default();", rules).length() == 0,
+                "qualified default must pass");
+                assert(
+                    fullSurfaceDropReason("let value = crate::vello_cpu::Affine::<crate::vello_cpu::UnknownAffine>::default();", rules).length() != 0,
+                    "unknown generic default must drop");
+                    assert(
+                        fullSurfaceDropReason("let value = <crate::wgpu::Missing>::default();", rules).length() != 0,
+                        "missing type default must drop");
+}
+
+test fn fullSurfaceAcceptsScalarArithmeticBounds() {
+    let counting = opaqueStruct("Counting", "probe");
+    counting.typeParams = ["T"];
+    counting.rustDefPath = ["probe", "Counting"];
+    counting.shape = TypeShape.Struct(["T"], [], false);
+    counting.traitBounds.set("T", ["Add", "Copy"]);
+    let items = new Map<String, Array<RustItem>>();
+    let probeItems: Array<RustItem> = [counting];
+    items.set("probe", probeItems);
+    let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+    let i32Reason = fullSurfaceDropReason("let value = crate::probe::Counting::<'static, i32>::new(1);", rules);
+    assert(i32Reason.length() == 0, "scalar i32 bound must pass: [" + i32Reason + "]");
+    assert(
+        fullSurfaceDropReason("let value = crate::probe::Counting::<'static, f64>::new(1.0);", rules).length() == 0,
+        "scalar f64 bound must pass");
+}
+
+test fn fullSurfaceGenericLeafChecksTheQualifiedPath() {
+    let pngDecoder = valueStruct("Decoder", "png", [new NamedTy("inner", RnxTy.U32)]);
+    pngDecoder.rustDefPath = ["png", "decoder", "Decoder"];
+    pngDecoder.path = copyStrings(pngDecoder.rustDefPath);
+    pngDecoder.typeParams = ["R"];
+    pngDecoder.shape = TypeShape.Struct(["R"], [new NamedTy("inner", RnxTy.U32)], true);
+    let ffmpegDecoder = opaqueStruct("Decoder", "ffmpeg");
+    ffmpegDecoder.rustDefPath = ["ffmpeg", "codec", "decoder", "Decoder"];
+    ffmpegDecoder.path = copyStrings(ffmpegDecoder.rustDefPath);
+    let items = new Map<String, Array<RustItem>>();
+    let pngItems: Array<RustItem> = [pngDecoder];
+    items.set("png", pngItems);
+    let ffmpegItems: Array<RustItem> = [ffmpegDecoder];
+    items.set("ffmpeg", ffmpegItems);
+    let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+    let concrete = "let value = *((this as usize) as *const crate::ffmpeg::codec::decoder::Decoder);";
+    let concreteReason = fullSurfaceDropReason(concrete, rules);
+    assert(concreteReason.length() == 0, "opaque qualified path must pass: [" + concreteReason + "]");
+    let generic = "let value = *((this as usize) as *const crate::png::decoder::Decoder);";
+    let genericReason = fullSurfaceDropReason(generic, rules);
+    assert(
+        genericReason.length() != 0 && genericReason.startsWith("generic type `"),
+        "generic leaf must drop with generic type reason: [" + genericReason + "]");
+}
+
+test fn fullSurfaceAcceptsPublicIntermediateModules() {
+    let out = valueStruct("Output", "software", [new NamedTy("x", RnxTy.U32)]);
+    out.name = "Context";
+    out.rustDefPath = ["software", "scaling", "context", "Context"];
+    out.routedPath = copyStrings(out.rustDefPath);
+    let module = new RustItem();
+    module.name = "context";
+    module.kind = RustItemKind.Module;
+    module.shape = null;
+    module.path = ["software", "scaling", "context"];
+    module.rustDefPath = ["software", "scaling", "context", "Context"];
+    module.routedPath = copyStrings(module.path);
+    module.reachable = true;
+    let binding = valueStruct("BindGroupLayoutEntry", "software", [new NamedTy("binding", RnxTy.U32)]);
+    binding.rustDefPath = ["software", "binding", "BindGroupLayoutEntry"];
+    binding.routedPath = ["software", "BindGroupLayoutEntry"];
+    let items = new Map<String, Array<RustItem>>();
+    let ffmpegItems: Array<RustItem> = [out, module, binding];
+    items.set("ffmpeg", ffmpegItems);
+    let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+    let contextReason = fullSurfaceDropReason("let value = crate::ffmpeg::software::scaling::context::Context;", rules);
+    assert(contextReason.length() == 0, "public intermediate path must pass: [" + contextReason + "]");
+    assert(
+        fullSurfaceDropReason("let value = crate::ffmpeg::software::binding::BindGroupLayoutEntry;", rules).length() != 0,
+        "routed-away private path must drop");
+}
+
+test fn fullSurfaceGenericDefaultDropOnlyForNonscalarArgs() {
+    let logical = valueStruct("LogicalPosition", "winit", [new NamedTy("x", RnxTy.F64)]);
+    logical.traitImpls.add(tupleKey2("Default", "LogicalPosition"));
+    let point = valueStruct("Point", "winit", [new NamedTy("x", RnxTy.F64)]);
+    point.traitImpls.add(tupleKey2("Default", "Point"));
+    let items = new Map<String, Array<RustItem>>();
+    let winitItems: Array<RustItem> = [logical, point];
+    items.set("winit", winitItems);
+    let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+    assert(
+        fullSurfaceDropReason("let value = crate::winit::dpi::LogicalPosition::<alloc::string::String>::default();", rules).length() == 0,
+        "string generic default must pass");
+        assert(
+            fullSurfaceDropReason("let value = crate::winit::dpi::LogicalPosition::<f64>::default();", rules).length() == 0,
+            "scalar generic default must pass");
+            assert(
+                fullSurfaceDropReason("let value = crate::winit::geometry::Point::<crate::taffy::tree::AxisStaticPosition>::default();", rules).length() != 0,
+                "nonscalar unknown generic default must drop");
+}
+
+test fn fullSurfaceValidatorTracksReceiverTypes() {
+    let items = new Map<String, Array<RustItem>>();
+    let glyph = valueStruct(
+        "Glyph",
+        "parley",
+        [
+            new NamedTy("id", RnxTy.U32),
+            new NamedTy("x", RnxTy.F32),
+            new NamedTy("y", RnxTy.F32),
+            new NamedTy("advance", RnxTy.F32)]);
+            glyph.rustDefPath = ["parley", "layout", "Glyph"];
+            glyph.routedPath = copyStrings(glyph.rustDefPath);
+            let cluster = opaqueStruct("Cluster", "parley");
+            cluster.rustDefPath = ["parley", "layout", "Cluster"];
+            cluster.routedPath = copyStrings(cluster.rustDefPath);
+            cluster.shape = TypeShape.Struct([], [], false);
+            let glyphs = fnItem("glyphs", [new NamedTy("self", namedPath(["Cluster"]))], RnxTy.Iterator(namedPath(["parley", "layout", "Glyph"])));
+            glyphs.owner = "Cluster";
+            glyphs.kind = RustItemKind.Method;
+            glyphs.rustDefPath = ["parley", "layout", "Cluster", "glyphs"];
+            glyphs.routedPath = copyStrings(glyphs.rustDefPath);
+            let advance = fnItem("advance", [new NamedTy("self", namedPath(["Cluster"]))], RnxTy.F32);
+            advance.owner = "Cluster";
+            advance.kind = RustItemKind.Method;
+            let lineMetrics = valueStruct(
+                "LineMetrics",
+                "parley",
+                [
+                    new NamedTy("line_height", RnxTy.F32),
+                    new NamedTy("baseline", RnxTy.F32),
+                    new NamedTy("advance", RnxTy.F32)]);
+                    lineMetrics.rustDefPath = ["parley", "layout", "LineMetrics"];
+                    lineMetrics.routedPath = copyStrings(lineMetrics.rustDefPath);
+                    let range = valueStruct("Range", "core", [new NamedTy("start", RnxTy.Usize), new NamedTy("end", RnxTy.Usize)]);
+                    range.rustDefPath = ["core", "ops", "Range"];
+                    range.routedPath = copyStrings(range.rustDefPath);
+                    let line = opaqueStruct("Line", "parley");
+                    line.rustDefPath = ["parley", "layout", "Line"];
+                    line.routedPath = copyStrings(line.rustDefPath);
+                    line.shape = TypeShape.Struct([], [], false);
+                    let metrics = fnItem("metrics", [new NamedTy("self", namedPath(["Line"]))], namedPath(["parley", "layout", "LineMetrics"]));
+                    metrics.owner = "Line";
+                    metrics.kind = RustItemKind.Method;
+                    metrics.rustDefPath = ["parley", "layout", "Line", "metrics"];
+                    metrics.routedPath = copyStrings(metrics.rustDefPath);
+                    let textRange = fnItem(
+                        "text_range",
+                        [new NamedTy("self", namedPath(["Line"]))],
+                        RnxTy.Named(["core", "ops", "Range"], [RnxTy.Usize]));
+                        textRange.owner = "Line";
+                        textRange.kind = RustItemKind.Method;
+                        textRange.rustDefPath = ["parley", "layout", "Line", "text_range"];
+                        textRange.routedPath = copyStrings(textRange.rustDefPath);
+                        let endMethod = fnItem("end", [new NamedTy("self", namedPath(["Line"]))], RnxTy.Usize);
+                        endMethod.owner = "Line";
+                        endMethod.kind = RustItemKind.Method;
+                        let parleyItems: Array<RustItem> = [glyph, cluster, glyphs, advance, lineMetrics, line, metrics, textRange, endMethod];
+                        items.set("parley", parleyItems);
+                        let coreItems: Array<RustItem> = [range];
+                        items.set("core", coreItems);
+                        let active = opaqueStruct("ActiveEventLoop", "winit");
+                        active.rustDefPath = ["winit", "event_loop", "ActiveEventLoop"];
+                        active.routedPath = copyStrings(active.rustDefPath);
+                        let exitMethod = fnItem("exit", [new NamedTy("self", namedPath(["ActiveEventLoop"]))], null);
+                        exitMethod.owner = "ActiveEventLoop";
+                        exitMethod.kind = RustItemKind.Method;
+                        let winitItems: Array<RustItem> = [active, exitMethod];
+                        items.set("winit", winitItems);
+                        let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+                        let clusterCode = "let iter = crate::parley::layout::Cluster::<'static, i32>::glyphs(&*((this as usize) as *const crate::parley::Cluster<'static, i32>)); let value: Vec<_> = iter.collect(); let __items = (value).into_iter().enumerate(); let __vals: Vec<i64> = __items.map(|(_, __item)| \{ (__item.advance) as i64 }).collect();";
+                        let clusterReason = fullSurfaceDropReason(clusterCode, rules);
+                        assert(clusterReason.length() == 0, "cluster glyphs must pass: [" + clusterReason + "]");
+                        let metricsCode = "let value = std::ptr::read(crate::parley::layout::Line::<'static, i32>::metrics(&*((this as usize) as *const crate::parley::Line<'static, i32>))); *slots.add(0) = ((value.line_height) as f64).to_bits() as i64;";
+                        let metricsReason = fullSurfaceDropReason(metricsCode, rules);
+                        assert(metricsReason.length() == 0, "line metrics must pass: [" + metricsReason + "]");
+                        let rangeCode = "let value = crate::parley::layout::Line::<'static, i32>::text_range(&*((this as usize) as *const crate::parley::Line<'static, i32>)); *slots.add(1) = (value.end) as i64;";
+                        let rangeReason = fullSurfaceDropReason(rangeCode, rules);
+                        assert(rangeReason.length() == 0, "text range must pass: [" + rangeReason + "]");
+                        let handlerCode = "pub struct RnxApplicationHandlerImpl \{ vtable: &'static RnxApplicationHandlerImplVtable } fn exiting(&mut self, __a0: &crate::winit::event_loop::ActiveEventLoop) \{ (self.vtable.exiting)(self.__cb_exiting.ptr() as usize); }";
+                        let handlerReason = fullSurfaceDropReason(handlerCode, rules);
+                        assert(handlerReason.length() == 0, "handler vtable must pass: [" + handlerReason + "]");
+                        let nestedCode = "let __out = match tag \{ 1 => std::option::Option::Some(accesskit::TreeUpdate \{ nodes: x }), _ => std::option::Option::None };";
+                        let nestedReason = fullSurfaceDropReason(nestedCode, rules);
+                        assert(nestedReason.length() == 0, "nested option literal must pass: [" + nestedReason + "]");
+                        let patternCode = "let tag: i64 = match value \{ std::result::Result::Err(__v0) => \{ match __v0 \{ crate::winit::raw_window_handle::HandleError::NotSupported \{ .. } => \{ 0 } } }, _ => 0 };";
+                        let patternReason = fullSurfaceDropReason(patternCode, rules);
+                        assert(patternReason.length() == 0, "nested pattern must pass: [" + patternReason + "]");
+                        let wrongReceiver = "let value = *((this as usize) as *const crate::parley::layout::Cluster); *slots.add(0) = (value.advance) as i64;";
+                        assert(
+                            fullSurfaceDropReason(wrongReceiver, rules).length() != 0,
+                            "wrong receiver field must drop");
+}
+
+test fn fullSurfaceValidatorScopeLiteralsAndVariantRegressions() {
+    let items = new Map<String, Array<RustItem>>();
+    let glyph = valueStruct("Glyph", "parley", [new NamedTy("advance", RnxTy.F32)]);
+    glyph.rustDefPath = ["parley", "layout", "Glyph"];
+    glyph.routedPath = copyStrings(glyph.rustDefPath);
+    let cluster = opaqueStruct("Cluster", "parley");
+    cluster.rustDefPath = ["parley", "layout", "Cluster"];
+    cluster.routedPath = copyStrings(cluster.rustDefPath);
+    cluster.shape = TypeShape.Struct([], [], false);
+    let advance = fnItem("advance", [new NamedTy("self", namedPath(["Cluster"]))], RnxTy.F32);
+    advance.owner = "Cluster";
+    advance.kind = RustItemKind.Method;
+    let other = valueStruct("OtherMetrics", "parley", [new NamedTy("metrics", RnxTy.F32)]);
+    other.rustDefPath = ["parley", "OtherMetrics"];
+    other.routedPath = copyStrings(other.rustDefPath);
+    let line = opaqueStruct("Line", "parley");
+    line.rustDefPath = ["parley", "layout", "Line"];
+    line.routedPath = copyStrings(line.rustDefPath);
+    line.shape = TypeShape.Struct([], [], false);
+    let metrics = fnItem("metrics", [new NamedTy("self", namedPath(["Line"]))], null);
+    metrics.owner = "Line";
+    metrics.kind = RustItemKind.Method;
+    let treeUpdate = valueStruct("TreeUpdate", "accesskit", [new NamedTy("nodes", namedPath(["accesskit", "Node"]))]);
+    treeUpdate.rustDefPath = ["accesskit", "TreeUpdate"];
+    treeUpdate.routedPath = copyStrings(treeUpdate.rustDefPath);
+    let handleError = valueEnum("HandleError", "winit", [new EnumVariant("NotSupported", [])]);
+    handleError.rustDefPath = ["winit", "raw_window_handle", "HandleError"];
+    handleError.routedPath = copyStrings(handleError.rustDefPath);
+    let parleyItems: Array<RustItem> = [glyph, cluster, advance, other, line, metrics];
+    items.set("parley", parleyItems);
+    let accesskitItems: Array<RustItem> = [treeUpdate];
+    items.set("accesskit", accesskitItems);
+    let winitItems: Array<RustItem> = [handleError];
+    items.set("winit", winitItems);
+    let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+    let shadowed = "let value = *((this as usize) as *const crate::parley::layout::Cluster); let value = *((this as usize) as *const crate::parley::layout::Glyph); *slots.add(0) = (value.advance) as i64;";
+    let shadowedReason = fullSurfaceDropReason(shadowed, rules);
+    assert(shadowedReason.length() == 0, "shadowed value must pass: [" + shadowedReason + "]");
+    let colliding = "let value = *((this as usize) as *const crate::parley::OtherMetrics); *slots.add(0) = (value.metrics) as i64;";
+    let collidingReason = fullSurfaceDropReason(colliding, rules);
+    assert(collidingReason.length() == 0, "colliding field must pass: [" + collidingReason + "]");
+    let badLiteral = "let __out = std::option::Option::Some(accesskit::TreeUpdate \{ bogus: x });";
+    assert(
+        fullSurfaceDropReason(badLiteral, rules).length() != 0,
+        "bad literal field must drop");
+        let goodLiteral = "let __out = std::option::Option::Some(accesskit::TreeUpdate \{ nodes: x });";
+        assert(
+            fullSurfaceDropReason(goodLiteral, rules).length() == 0,
+            "good literal must pass");
+            let badVariant = "match value \{ crate::winit::raw_window_handle::HandleError::Bogus \{ .. } => 0 }";
+            assert(
+                fullSurfaceDropReason(badVariant, rules).length() != 0,
+                "bad variant must drop");
+                let goodVariant = "match value \{ crate::winit::raw_window_handle::HandleError::NotSupported \{ .. } => 0 }";
+                assert(
+                    fullSurfaceDropReason(goodVariant, rules).length() == 0,
+                    "good variant must pass");
+}
+
+test fn fullSurfaceValidatorDropsBridgeFieldAndPayloadSnippets() {
+    let items = new Map<String, Array<RustItem>>();
+    let color = opaqueStruct("Color", "resvg");
+    color.rustDefPath = ["resvg", "tiny_skia", "Color"];
+    color.routedPath = copyStrings(color.rustDefPath);
+    let fromRgba = fnItem(
+        "from_rgba",
+        [
+            new NamedTy("r", RnxTy.F32),
+            new NamedTy("g", RnxTy.F32),
+            new NamedTy("b", RnxTy.F32),
+            new NamedTy("a", RnxTy.F32)],
+        RnxTy.Option(namedPath(["resvg", "tiny_skia", "Color"])));
+        fromRgba.owner = "Color";
+        fromRgba.kind = RustItemKind.Method;
+        fromRgba.rustDefPath = ["resvg", "tiny_skia", "Color", "from_rgba"];
+        fromRgba.routedPath = copyStrings(fromRgba.rustDefPath);
+        let red = fnItem("red", [new NamedTy("self", namedPath(["Color"]))], RnxTy.F32);
+        red.owner = "Color";
+        red.kind = RustItemKind.Method;
+        red.rustDefPath = ["resvg", "tiny_skia", "Color", "red"];
+        red.routedPath = copyStrings(red.rustDefPath);
+        let green = fnItem("green", [new NamedTy("self", namedPath(["Color"]))], RnxTy.F32);
+        green.owner = "Color";
+        green.kind = RustItemKind.Method;
+        green.routedPath = copyStrings(fromRgba.rustDefPath);
+        let tryColor = fnItem(
+            "try_color",
+            [new NamedTy("v", RnxTy.F32)],
+            RnxTy.Result(namedPath(["resvg", "tiny_skia", "Color"]), RnxTy.Unit));
+            tryColor.owner = "Color";
+            tryColor.kind = RustItemKind.Method;
+            tryColor.rustDefPath = ["resvg", "tiny_skia", "Color", "try_color"];
+            tryColor.routedPath = copyStrings(tryColor.rustDefPath);
+            let wrapper = valueEnum("Wrapper", "resvg", [new EnumVariant("Payload", [namedPath(["resvg", "tiny_skia", "Color"])])]);
+            wrapper.rustDefPath = ["resvg", "Wrapper"];
+            wrapper.routedPath = copyStrings(wrapper.rustDefPath);
+            let holderFieldNames = new Map<String, Array<String>>();
+            holderFieldNames.set("Named", ["inner"]);
+            let holder = new RustItem();
+            holder.name = "Holder";
+            holder.kind = RustItemKind.Enum;
+            holder.path = ["Holder"];
+            holder.rustDefPath = ["resvg", "Holder"];
+            holder.shape = TypeShape.Enum([], [new EnumVariant("Named", [namedPath(["resvg", "tiny_skia", "Color"])])], holderFieldNames);
+            holder.reachable = true;
+            holder.routedPath = copyStrings(holder.rustDefPath);
+            let resvgItems: Array<RustItem> = [color, fromRgba, red, green, tryColor, wrapper, holder];
+            items.set("resvg", resvgItems);
+            let usvgRect = valueStruct(
+                "Rect",
+                "usvg",
+                [
+                    new NamedTy("x", RnxTy.F64),
+                    new NamedTy("y", RnxTy.F64),
+                    new NamedTy("w", RnxTy.F64),
+                    new NamedTy("h", RnxTy.F64)]);
+                    usvgRect.rustDefPath = ["usvg", "Rect"];
+                    usvgRect.routedPath = copyStrings(usvgRect.rustDefPath);
+                    let usvgItems: Array<RustItem> = [usvgRect];
+                    items.set("usvg", usvgItems);
+                    let tinyRect = valueStruct(
+                        "Rect",
+                        "tiny",
+                        [
+                            new NamedTy("x0", RnxTy.F64),
+                            new NamedTy("y0", RnxTy.F64),
+                            new NamedTy("x1", RnxTy.F64),
+                            new NamedTy("y1", RnxTy.F64)]);
+                            tinyRect.rustDefPath = ["tiny_skia", "Rect"];
+                            tinyRect.routedPath = copyStrings(tinyRect.rustDefPath);
+                            let tiny2Items: Array<RustItem> = [tinyRect];
+                            items.set("tiny2", tiny2Items);
+                            let size = opaqueStruct("Size", "usvg");
+                            size.shape = TypeShape.Struct([], [new NamedTy("width", RnxTy.F32), new NamedTy("height", RnxTy.F32)], false);
+                            size.rustDefPath = ["usvg", "Size"];
+                            size.routedPath = copyStrings(size.rustDefPath);
+                            let sizeWidth = fnItem("width", [new NamedTy("self", namedPath(["Size"]))], RnxTy.F32);
+                            sizeWidth.owner = "Size";
+                            sizeWidth.kind = RustItemKind.Method;
+                            sizeWidth.routedPath = copyStrings(size.rustDefPath);
+                            usvgItems.push(size);
+                            usvgItems.push(sizeWidth);
+                            let textureFormat = valueEnum("TextureFormat", "wgpu", [new EnumVariant("R8Unorm", [])]);
+                            let features = valueStruct(
+                                "TextureFormatFeatures",
+                                "wgpu",
+                                [
+                                    new NamedTy("allowed_usages", namedPath(["wgpu", "TextureUsages"])),
+                                    new NamedTy("flags", namedPath(["wgpu", "TextureFormatFeatureFlags"]))]);
+                                    let descriptor = valueStruct(
+                                        "TextureDescriptor",
+                                        "wgpu",
+                                        [new NamedTy("format", RnxTy.Option(namedPath(["wgpu", "TextureFormat"])))]);
+                                        descriptor.rustDefPath = ["wgpu", "TextureDescriptor"];
+                                        descriptor.routedPath = copyStrings(descriptor.rustDefPath);
+                                        let wgpuItems: Array<RustItem> = [textureFormat, features, descriptor];
+                                        items.set("wgpu", wgpuItems);
+                                        let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+                                        let colorMatch = "pub unsafe extern \"C\" fn rnx_accesskit_Node_background_color(this: i64, out_slots: i64) -> i64 \{ \n    let value = crate::resvg::tiny_skia::Color::from_rgba(0.0, 0.0, 0.0, 1.0); \n    let slots = rnx_bytes_data(out_slots as *mut u8) as *mut i64; \n    let tag: i64 = match value \{ None => 0, Some(__v0) => \{ *slots.add(0) = (__v0.red) as i64; *slots.add(1) = (__v0.green) as i64; 1 } }; \n    tag \n}";
+                                        assert(
+                                            fullSurfaceDropReason(colorMatch, rules).length() != 0,
+                                            "color match: field borrow must drop");
+                                            let colorMatchValid = colorMatch.replaceAll("(__v0.red)", "(__v0.red())").replaceAll("(__v0.green)", "(__v0.green())");
+                                            let validReason = fullSurfaceDropReason(colorMatchValid, rules);
+                                            assert(validReason.length() == 0, "valid color match: [" + validReason + "]");
+                                            let resultBad = "let value = crate::resvg::tiny_skia::Color::try_color(0.0); let tag: i64 = match value \{ Ok(__v0) => \{ (__v0.red) as i64 }, Err(_) => 0 }; tag";
+                                            assert(
+                                                fullSurfaceDropReason(resultBad, rules).length() != 0,
+                                                "Result Ok payload field borrow must drop");
+                                                let resultGood = "let value = crate::resvg::tiny_skia::Color::try_color(0.0); let tag: i64 = match value \{ Ok(__v0) => \{ (__v0.red()) as i64 }, Err(_) => 0 }; tag";
+                                                assert(
+                                                    fullSurfaceDropReason(resultGood, rules).length() == 0,
+                                                    "valid Result Ok payload must pass");
+                                                    let tupleVariantBad = "let value = *((this as usize) as *const crate::resvg::Wrapper); match value \{ crate::resvg::Wrapper::Payload(__v0) => \{ (__v0.red) as i64 } }";
+                                                    assert(
+                                                        fullSurfaceDropReason(tupleVariantBad, rules).length() != 0,
+                                                        "tuple variant payload must drop");
+                                                        let structVariantBad = "let value = *((this as usize) as *const crate::resvg::Holder); match value \{ crate::resvg::Holder::Named \{ inner: __v1 } => \{ (__v1.red) as i64 } }";
+                                                        assert(
+                                                            fullSurfaceDropReason(structVariantBad, rules).length() != 0,
+                                                            "struct variant payload must drop");
+                                                            let rectBad = "let value = *((this as usize) as *const crate::usvg::Rect); *slots.add(0) = (value.x0).to_bits() as i64;";
+                                                            assert(
+                                                                fullSurfaceDropReason(rectBad, rules).length() != 0,
+                                                                "usvg rect x0 must drop");
+                                                                assert(
+                                                                    fullSurfaceDropReason("let value = *((this as usize) as *const crate::usvg::Rect); *slots.add(0) = (value.x).to_bits() as i64;", rules).length() == 0,
+                                                                    "usvg rect x must pass");
+                                                                    let sizeBad = "let value = *((this as usize) as *const crate::usvg::Size); *slots.add(0) = (value.width).to_bits() as i64;";
+                                                                    assert(
+                                                                        fullSurfaceDropReason(sizeBad, rules).length() != 0,
+                                                                        "usvg size width field must drop");
+                                                                        let sizeGood = "let value = *((this as usize) as *const crate::usvg::Size); *slots.add(0) = (value.width()).to_bits() as i64;";
+                                                                        assert(
+                                                                            fullSurfaceDropReason(sizeGood, rules).length() == 0,
+                                                                            "usvg size width() must pass");
+                                                                            let formatBad = "let value = *((this as usize) as *const crate::wgpu::TextureDescriptor); match value.format \{ None => \{ *slots.add(2) = 0 }, Some(value_format_v) => \{ *slots.add(2) = 1; *slots.add(3) = (value_format_v.allowed_usages).bits() as i64 } }";
+                                                                            assert(
+                                                                                fullSurfaceDropReason(formatBad, rules).length() != 0,
+                                                                                "texture format fields must drop");
+                                                                                let formatGood = "let value = *((this as usize) as *const crate::wgpu::TextureDescriptor); match value.format \{ None => \{ *slots.add(2) = 0 }, Some(value_format_v) => \{ *slots.add(2) = 1; match value_format_v \{ crate::wgpu::TextureFormat::R8Unorm \{ .. } => \{ *slots.add(3) = 0 } } }";
+                                                                                assert(
+                                                                                    fullSurfaceDropReason(formatGood, rules).length() == 0,
+                                                                                    "valid texture format variant must pass");
+}
+
+test fn fullSurfaceValidatorDropsWrongEnumArmAndPrivateModule() {
+    let items = new Map<String, Array<RustItem>>();
+    let penikoBlend = valueStruct("BlendMode", "vello", [new NamedTy("x", RnxTy.F32)]);
+    penikoBlend.rustDefPath = ["vello", "peniko", "BlendMode"];
+    penikoBlend.routedPath = copyStrings(penikoBlend.rustDefPath);
+    let velloItems: Array<RustItem> = [penikoBlend];
+    items.set("vello", velloItems);
+    let tinyBlend = valueEnum("BlendMode", "resvg", [new EnumVariant("Clear", [])]);
+    tinyBlend.rustDefPath = ["resvg", "tiny_skia", "BlendMode"];
+    tinyBlend.routedPath = copyStrings(tinyBlend.rustDefPath);
+    let resvgItems: Array<RustItem> = [tinyBlend];
+    items.set("resvg", resvgItems);
+    let entry = valueStruct("BindGroupLayoutEntry", "wgpu_types", [new NamedTy("binding", RnxTy.U32)]);
+    entry.rustDefPath = ["wgpu_types", "binding", "BindGroupLayoutEntry"];
+    entry.routedPath = ["wgpu_types", "BindGroupLayoutEntry"];
+    let wgpuTypesItems: Array<RustItem> = [entry];
+    items.set("wgpu_types", wgpuTypesItems);
+    let rules = fullSurfaceRules(items, emptyTraits(), new Set<String>());
+    let wrongArm = "let value = *((this as usize) as *const crate::vello::peniko::BlendMode); let tag: i64 = match value \{ crate::resvg::tiny_skia::BlendMode::Clear \{ .. } => 0 }; tag";
+    assert(
+        fullSurfaceDropReason(wrongArm, rules).length() != 0,
+        "wrong enum arm must drop");
+        let rightArm = "let value = *((this as usize) as *const crate::vello::peniko::BlendMode); let tag: i64 = match value \{ crate::vello::peniko::BlendMode \{ x: __v } => (__v.x) as i64 }; tag";
+        assert(
+            fullSurfaceDropReason(rightArm, rules).length() == 0,
+            "matching arm must pass");
+            let privatePath = "let value = wgpu_types::binding::BindGroupLayoutEntry \{ binding: 0 };";
+            assert(
+                fullSurfaceDropReason(privatePath, rules).length() != 0,
+                "private module path must drop");
+                assert(
+                    fullSurfaceDropReason("let value = crate::wgpu_types::BindGroupLayoutEntry \{ binding: 0 };", rules).length() == 0,
+                    "public module path must pass");
+}
+
+class FilterFixture {
+    let items: Map<String, Array<RustItem>>;
+    let lowering: BridgeLowering;
+    let badCode: String;
+    let goodCode: String;
+    init(items: Map<String, Array<RustItem>>, lowering: BridgeLowering, badCode: String, goodCode: String) {
+        this.items = items;
+        this.lowering = lowering;
+        this.badCode = badCode;
+        this.goodCode = goodCode;
+    }
+}
+
+fn fullSurfaceFilterFixture(): FilterFixture {
+    let items = new Map<String, Array<RustItem>>();
+    let color = opaqueStruct("Color", "tiny");
+    let red = fnItem("red", [new NamedTy("self", namedPath(["Color"]))], RnxTy.F32);
+    red.owner = "Color";
+    red.kind = RustItemKind.Method;
+    let tinyItems: Array<RustItem> = [color, red];
+    items.set("tiny", tinyItems);
+    let holder: Array<BridgeLowering> = [];
+    try {
+        holder.push(lowerBridgeWorkspace(items, emptyTraits(), emptyMono(), false, false, null, emptyExt(), emptyNested(), emptyNested(), [], new Map<String, String>(), 1));
+    } catch (err) {
+        assert(false, "lowering threw: " + (err as String));
+    }
+    let lowering = holder[0];
+    let badCode = "let value = crate::tiny::Color::from_rgba(0.0); let slots = (value.red) as i64;";
+    let goodCode = "let value = crate::tiny::Color::from_rgba(0.0); let slots = value.red() as i64;";
+    let badLegacy = new CExport("rnx_bad_legacy", "$external::tiny::Color::red", "", "badLegacy", ["tiny"], [], ParamKind.Scalar(AbiType.Int), "");
+    let goodLegacy = new CExport("rnx_good_legacy", "crate::tiny::Color::red", "", "goodLegacy", ["tiny"], [], ParamKind.Scalar(AbiType.Int), "");
+    let fns: Array<BridgeFn> = [bridgeFn("rnx_bad_fn", badCode), bridgeFn("rnx_good_fn", goodCode)];
+    let legacy: Array<CExport> = [badLegacy, goodLegacy];
+    lowering.modules.set("tiny", loweredCore(fns, legacy));
+    return new FilterFixture(items, lowering, badCode, goodCode);
+}
+
+test fn fullSurfaceModeDropsBadExportsAndWrappers() {
+    let fixture = fullSurfaceFilterFixture();
+    let items = fixture.items;
+    let lowering = fixture.lowering;
+    applyFullSurfaceFilter(lowering, items, emptyTraits());
+    let core = lowering.modules.get("tiny") as LoweredModuleCore;
+    let fnSymbols: Array<String> = [];
+    let fi = 0;
+    while fi < core.fns.length() {
+        fnSymbols.push(core.fns[fi].symbol);
+        fi = fi + 1;
+    }
+    assert(
+        fnSymbols.length() == 1 && fnSymbols[0] == "rnx_good_fn",
+        "lowered fns after filter: " + fnSymbols.join(","));
+        let legacySymbols: Array<String> = [];
+        let li = 0;
+        while li < core.legacy.length() {
+            legacySymbols.push(core.legacy[li].symbol);
+            li = li + 1;
+        }
+    assert(
+        legacySymbols.length() == 1 && legacySymbols[0] == "rnx_good_legacy",
+        "legacy exports after filter: " + legacySymbols.join(","));
+        let mutHasBadFn = false;
+        let mutHasBadLegacy = false;
+        let ui = 0;
+        while ui < core.unsupported.length() {
+            let name = core.unsupported[ui].name;
+            if name == "bad_fn" {
+                mutHasBadFn = true;
+            }
+            if name == "badLegacy" {
+                mutHasBadLegacy = true;
+            }
+            ui = ui + 1;
+        }
+    assert(mutHasBadFn, "bad_fn unsupported entry missing");
+    assert(mutHasBadLegacy, "badLegacy unsupported entry missing");
+    let holder: Array<CExportsResult> = [];
+    try {
+        holder.push(cExportsFromLowering(lowering, items, emptyTraits(), null));
+    } catch (err) {
+        assert(false, "cExports threw: " + (err as String));
+    }
+    let exports = holder[0];
+    assert(!exports.text.contains(fixture.badCode), "bad export present: " + exports.text);
+    assert(exports.text.contains(fixture.goodCode), "good export missing: " + exports.text);
+    let mutHasBadSymbol = false;
+    let si = 0;
+    while si < exports.symbols.length() {
+        if exports.symbols[si] == "rnx_bad_fn" || exports.symbols[si] == "rnx_bad_legacy" {
+            mutHasBadSymbol = true;
+        }
+        si = si + 1;
+    }
+    assert(!mutHasBadSymbol, "symbols: " + exports.symbols.join(","));
+    let mutHasBadUnsupported = false;
+    let ui2 = 0;
+    while ui2 < exports.unsupported.length() {
+        if exports.unsupported[ui2].name == "bad_fn" {
+            mutHasBadUnsupported = true;
+        }
+        ui2 = ui2 + 1;
+    }
+    assert(mutHasBadUnsupported, "unsupported missing bad_fn"); // The Rust test also checks prepared_module_from_core wrapper symbols
+    // here; that stays out because item 1b (emit_one_module and the abi
+    // declaration family) is deferred.
+}
+
+test fn normalUsedSymbolsBuildKeepsWrappersAndExportsConsistent() {
+    let fixture = fullSurfaceFilterFixture();
+    let items = fixture.items;
+    let lowering = fixture.lowering;
+    let used: Array<String> = ["rnx_bad_fn", "rnx_good_fn", "rnx_bad_legacy", "rnx_good_legacy"];
+    let holder: Array<CExportsResult> = [];
+    try {
+        holder.push(cExportsFromLowering(lowering, items, emptyTraits(), used));
+    } catch (err) {
+        assert(false, "cExports threw: " + (err as String));
+    }
+    let exports = holder[0];
+    assert(exports.text.contains(fixture.badCode), "normal build dropped a generator-produced fn: " + exports.text);
+    assert(exports.text.contains(fixture.goodCode), "normal build dropped a valid fn: " + exports.text);
+    let mutHasBad = false;
+    let ui = 0;
+    while ui < exports.unsupported.length() {
+        let name = exports.unsupported[ui].name;
+        if name == "bad_fn" || name == "badLegacy" {
+            mutHasBad = true;
+        }
+        ui = ui + 1;
+    }
+    assert(!mutHasBad, "unsupported list has unexpected bad entries");
+    let usedSymbols = exports.symbols;
+    let si = 0;
+    while si < used.length() {
+        let symbol = used[si];
+        si = si + 1;
+        let mutFound = false;
+        let ei = 0;
+        while ei < usedSymbols.length() {
+            if usedSymbols[ei] == symbol {
+                mutFound = true;
+            }
+            ei = ei + 1;
+        }
+        assert(mutFound, "normal build lost symbol " + symbol + ": " + usedSymbols.join(","));
+    }
+    let core = lowering.modules.get("tiny") as LoweredModuleCore;
+    assert(core.fns.length() == 2, "normal build altered lowered fns"); // The Rust test also checks prepared_module_from_core wrapper symbols
+    // here; that stays out because item 1b (emit_one_module and the abi
+    // declaration family) is deferred.
+}
