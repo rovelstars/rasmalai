@@ -75,6 +75,7 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_file_read_bytes",
     "rnx_file_write_bytes",
     "rnx_file_from_handle",
+    "rnx_net_listener_bind",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";

@@ -13392,3 +13392,187 @@ client driven to completion through `poll_step` in the same
 process, fd counts equal on both arms). After that, dns
 with the worker-queue decision, then accept once the
 listener row is wrapper-owned end to end.
+
+## Slice 10bh: net-trio and dns wrappers over the adopt substrate
+
+The 10bg substrate exports landed at HEAD d6254a55:
+`__rnx_reactor_adopt_fd` dups the caller fd, checks
+`SO_TYPE` is a stream socket and the inode is not already
+adopted, sets `O_NONBLOCK` on the dup, registers it, and
+closes the caller fd on success. On failure the caller fd
+stays open and stays the caller's. `__rnx_dns_resolve_ip`
+stores its failure reason in the reactor last-error slot
+for one immediate take. `__rnx_dns_entry_start` and
+`__rnx_dns_entry_complete` own the DNS row lifecycle: a
+late complete on a removed row returns -1 and changes
+nothing, and an error text wins over an ip text when both
+are passed. No export submits work to the Rust DNS FIFO
+worker (`dns_submit` is private), so there is no
+substrate-true job submission entry for a wrapper.
+
+### Per-symbol call sequences as implemented
+
+All three wrappers append to `trampoline_lowering.rnx`
+(+1,002 lines including imports and the header note) over
+`from native "c"` declarations for socket, connect, bind,
+listen, setsockopt, fcntl, and the five substrate entries
+plus `rnx_net_error_text`. Address families are the Linux
+values (AF_INET 2, AF_INET6 10), matching the 10ap direct
+wrapper limit. IPv4 and IPv6 literals parse wrapper-side
+(strict v4 with no leading zeros, full v6 with one `::`
+compression and an optional embedded v4 tail), and error
+texts format the canonical Rust `SocketAddr` spelling,
+including the `::ffff:a.b.c.d` mapped form and longest
+zero-run compression.
+
+- `rnx_net_listener_bind` (plain bind, not reuseport):
+  resolve (literal parse, else `__rnx_dns_resolve_ip`
+  with the immediate error take and re-note on null),
+  port check (`invalid port \`{port}\``), socket,
+  `SO_REUSEADDR` (the std listener sets it, so plain bind
+  differs from the reuseport record only by the missing
+  `SO_REUSEPORT`), bind, listen backlog 128, then adopt
+  kind 2. Failures note `bind \`{addr}\` failed: {strerror}
+  (os error {errno})` and close the owned fd. The Rust
+  body is synchronous, so this wrapper is synchronous in
+  exactly the same places.
+- `rnx_net_connect_start`: resolve as above, port check,
+  nonblocking socket, connect. `EINPROGRESS` proceeds to
+  adopt kind 1 exactly as a completed connect does; any
+  other errno notes `connect \`{addr}\` failed: {strerror}
+  (os error {errno})`, closes the fd, and returns -1.
+  Adopt failure closes the wrapper fd (the substrate
+  leaves the caller fd open on failure) and returns -1
+  with the substrate register text already noted.
+- `rnx_dns_lookup_start`: `__rnx_dns_entry_start` first,
+  then a literal completes inline through
+  `__rnx_dns_entry_complete` with the canonical ip text
+  (the Rust literal arm also completes before returning),
+  and a named host resolves through `__rnx_dns_resolve_ip`
+  and completes with the ip, or with `DNS resolution
+  failed for host \`{host}\`: {reason}` built from the
+  immediately taken resolve error.
+
+### Named-host decision: synchronous (a), coverage deferred
+
+Named connect chose option (a): synchronous resolve in
+the wrapper. The settled texts match the internal
+`pending_dns` outcomes byte for byte, and the stdlib
+caller reads the same final string either way (through
+the handle on the pending arm, through the -1 last error
+on the synchronous arm). What differs is timing: the
+internal start returns a live handle and the failure
+lands when the DNS job and the next poll step run, so a
+task cancel can settle the wait at -4 during that window
+and `rnx_net_take_error` in the instant after
+`rnx_net_connect_wait` returns can still answer -1 before
+settling to 0 on a later call (observed in the probe on
+the Rust arm, deterministic across runs). The wrapper
+has no pending window, so neither outcome exists there.
+The pending-pair exports (`pending_start`/`pending_fail`)
+were not landed; they stay a parent decision for a later
+slice, and neither `rnx_net_connect_start` nor
+`rnx_dns_lookup_start` joins `LOWERING_COVERED` on this
+evidence. DNS named hosts take the same synchronous
+shape for the same reason: a per-lookup wrapper thread
+would break the FIFO worker completion order, which is
+observable, while the synchronous form keeps completion
+in submission order and changes only the pending window.
+`rnx_net_listener_accept_start` has no wrapper: the
+probe drives the existing Rust export over the adopted
+listener to completion, so a wrapper would add nothing.
+
+### Equivalence evidence
+
+The hand-linked differential probe (`target/10bh-out/probe/`,
+kept out of git) links one C harness against the Rust
+archive and against the wrapper object ahead of a
+weakened Rust archive (the cli weakening shape), loopback
+only. Arms, identical modulo the ephemeral listener port
+in two texts: invalid port texts for literal connect,
+named-shaped connect port, and bind; empty-host bind
+resolve text; bind-in-use text; the full listener and
+client pair through Rust `net_connect_wait`, accept,
+send, and recv in both directions, with double-close
+answers; the bind-connect-then-cancel shape followed by
+a fresh wait at 0; connect-refused through a bounded
+`rnx_net_take_error` poll (111, then `connect failed:
+Connection refused (os error 111)`); named connect to
+`localhost` (the `/etc/hosts` entry, no external DNS);
+named bind; the IPv6 `::1` pair through a non-canonical
+`0:0:0:0:0:0:0:1` client literal; dns literal, canonical
+v6, and mapped-v4 results; dns empty-host error text;
+dns `localhost` result; the 10bg cancel shape (bind,
+cancel, late complete settles -4 with the ip landing)
+and a late complete on a removed row. The one remaining
+diff is the named-connect take-error instant described
+above: Rust answers -1 immediately after the wait and 0
+after the accept, the wrapper answers 0 at both points.
+Fd counts match: 4 at start and 8 at the end on both arms
+(the four extra are the reactor epoll and wake fds the
+substrate opens lazily, present in both arms), and 8
+after the pair closes on both arms. A `connect_wait` on
+the refused handle parks without completing on both arms
+in this harness, so the refused arm polls `take_error`
+with a bound instead; that is substrate behavior in the
+C harness, identical on both arms, recorded here rather
+than worked around silently.
+
+Decision corpora are unchanged: the gated dump
+(`RNX_10BF_DUMP_DIR`) diffs byte-identical against the
+10bf fixture (md5 `a704d4de1913284b1ecc2c338af6658a`,
+the same sum 10bf recorded twice). Targeted subsets on
+the stable binary copy: `loweringNet` 10 passed,
+`loweringDns` 2 passed, `loweringFs` 18 passed,
+`loweringPrint` 10 passed, `loweringClock` 8 passed.
+Cli subset `test(trampoline)` on the rebuilt cli: 18
+passed, including the filter, weaken, and
+trampoline-archive tests with the new covered entry. A
+stdlib net product (bind, connect, accept, write, read)
+builds and runs on the new cli through the plain build
+path. The same product with `--trampoline-archive`
+fails at archive build time with the top-level await
+diagnostic on both the new cli and the pre-change stable
+binary, so that is a pre-existing entry-shape limit, not
+a 10bh regression. `rnx fmt --check` is clean on the
+touched `.rnx` file. The wrapper object exports the
+prior covered set plus `rnx_net_connect_start`,
+`rnx_net_listener_bind`, and `rnx_dns_lookup_start`, and
+references the adopt, note-error, resolve, and DNS entry
+substrate.
+
+Cli verdicts: `rnx_net_listener_bind` joins
+`LOWERING_COVERED` (covered count 57 to 58). The probe
+proves it drop-in on every arm that bind owns: adopted
+listener driven by the Rust poll loop to accepted
+streams, error texts byte-identical, fd counts equal.
+`rnx_net_connect_start` and `rnx_dns_lookup_start` stay
+out: their wrappers land in the source for the mixed-link
+probe, but only the literal paths are timing-faithful,
+and the filter drops both exports from product archives
+until the pending shapes land.
+
+Accepted limits, named: address families are the Linux
+values; named connect and dns lose the pending window
+and its cancel and take-error timing outcomes described
+above; a refused connect surfaces through the substrate
+take-error path on both arms, so the wrapper claim there
+rests on the immediate errno text and the bounded poll,
+not on a completed wait.
+
+Stage B remaining after 10bh: `rnx_net_connect_start`
+(named pending pair), `rnx_dns_lookup_start` (FIFO worker
+submission entry or an accepted pending shape), and the
+reactor request-table, task-bind, and TLS classes behind
+them. The plain bind record is covered; accept needs no
+wrapper until the listener row changes hands.
+
+Recommended next slice: the pending pair in
+`compiler/runtime` (`__rnx_reactor_pending_start` /
+`__rnx_reactor_pending_fail` in the 10bg shape, with
+freestanding twins and host-export entries), then named
+connect through option (b) behind the same probe, with
+the take-error instant and the cancel window as explicit
+arms. After that, the DNS worker submission entry so
+`rnx_dns_lookup_start` can complete on the Rust FIFO
+worker instead of synchronously.

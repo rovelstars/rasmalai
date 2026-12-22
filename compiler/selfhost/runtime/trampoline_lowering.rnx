@@ -238,6 +238,22 @@
 //! with the same readable flag, decrements on close, and
 //! only really closes the dup fd at zero. Accepted
 //! limits are named in the 10be README section.
+//!
+//! Phase 10bh adds rnx_net_connect_start,
+//! rnx_net_listener_bind, and rnx_dns_lookup_start over
+//! the 10bg adopt substrate (__rnx_reactor_adopt_fd,
+//! __rnx_reactor_note_error, __rnx_dns_resolve_ip,
+//! __rnx_dns_entry_start, __rnx_dns_entry_complete).
+//! Sockets are libc nonblocking streams adopted kind 1
+//! (connect) or kind 2 (listener); the wrapper keeps no
+//! fd state past the adopt call. Named-host connect and
+//! dns resolve synchronously in the wrapper (the Rust
+//! pending_dns and FIFO worker shapes have no exported
+//! submission entry), so the pending window and its
+//! cancel timing differ; the settled texts match. Only
+//! rnx_net_listener_bind is drop-in covered: its Rust
+//! body is already synchronous. Accept stays on the
+//! existing Rust export over adopted listeners.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -303,6 +319,18 @@ import {
     fn dup(fd: Int): Int,
     fn lseek(fd: Int, offset: Int, whence: Int): Int,
     fn flock(fd: Int, op: Int): Int,
+    fn socket(domain: Int, ty: Int, proto: Int): Int,
+    fn connect(fd: Int, addr: Int, len: Int): Int,
+    fn bind(fd: Int, addr: Int, len: Int): Int,
+    fn listen(fd: Int, backlog: Int): Int,
+    fn setsockopt(fd: Int, level: Int, name: Int, val: Int, len: Int): Int,
+    fn fcntl(fd: Int, cmd: Int, arg: Int): Int,
+    fn __rnx_reactor_adopt_fd(fd: Int, kind: Int): Int,
+    fn __rnx_reactor_note_error(msg: Int): Int,
+    fn __rnx_dns_resolve_ip(host: Int): Int,
+    fn __rnx_dns_entry_start(): Int,
+    fn __rnx_dns_entry_complete(slot: Int, ip: Int, err: Int): Int,
+    fn rnx_net_error_text(handle: Int): Int,
     fn rnx_mutex_lock(id: Int): Void,
     fn rnx_mutex_unlock(id: Int): Void,
     fn rnx_panic(ptr: Int, len: Int): Void
@@ -7019,4 +7047,978 @@ export fn rnx_file_from_handle(fd: Int, readable: Int, writable: Int): Int {
     }
     lowerFileUnlockTable();
     return cell;
+}
+
+// Phase 10bh net trio and dns wrappers over the 10bg adopt
+// substrate. The wrapper owns the fd only until adopt
+// returns: on success the substrate has closed the caller
+// fd (it adopted a dup), on failure the caller fd is still
+// open and the wrapper closes it. No wrapper state lives
+// past the adopt call; handles are opaque reactor refs.
+fn lowerNetHexVal(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return 0 - 1;
+}
+
+fn lowerNetPutHex(buf: Int, pos: Int, value: Int): Int {
+    let outPos: Int = pos;
+    let started: Int = 0;
+    let shift: Int = 12;
+    while shift >= 0 {
+        let nib: Int = (value >> shift) & 15;
+        if started == 1 || nib != 0 || shift == 0 {
+            let code: Int = 48 + nib;
+            if nib > 9 {
+                code = 87 + nib;
+            }
+            outPos = lowerPut(buf, outPos, code);
+            started = 1;
+        }
+        shift = shift - 4;
+    }
+    return outPos;
+}
+
+fn lowerNetParseV4At(data: Int, len: Int, start: Int, out: Int, base: Int): Int {
+    let parts: Int = 0;
+    let digits: Int = 0;
+    let val: Int = 0;
+    let leadZero: Int = 0;
+    let i: Int = start;
+    let fuel: Int = 0;
+    while fuel < 4096 {
+        fuel = fuel + 1;
+        if i >= len {
+            if digits == 0 || leadZero == 1 || val > 255 || parts != 3 {
+                return 0;
+            }
+            lowerPutByte(out + base + 3, val);
+            return 1;
+        }
+        let c: Int = lowerByteAt(data + i);
+        i = i + 1;
+        if c == 46 {
+            if digits == 0 || leadZero == 1 || val > 255 || parts > 2 {
+                return 0;
+            }
+            lowerPutByte(out + base + parts, val);
+            parts = parts + 1;
+            digits = 0;
+            val = 0;
+            leadZero = 0;
+        } else if c >= 48 && c <= 57 {
+            if digits == 1 && val == 0 {
+                leadZero = 1;
+            }
+            val = (val * 10) + (c - 48);
+            digits = digits + 1;
+            if digits > 3 {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+fn lowerNetParseV6(data: Int, len: Int, out: Int): Int {
+    let groups: Int = unsafe {
+        malloc(16)
+    };
+    if groups == 0 {
+        return 0;
+    }
+    unsafe {
+        memset(groups, 0, 16);
+    }
+    let ngroups: Int = 0;
+    let compressAt: Int = 0 - 1;
+    let i: Int = 0;
+    let ok: Int = 1;
+    let done: Int = 0;
+    let fuel: Int = 0;
+    while done == 0 && fuel < 8192 {
+        fuel = fuel + 1;
+        if i >= len {
+            done = 1;
+        } else if lowerByteAt(data + i) == 58 {
+            if i + 1 < len && lowerByteAt(data + i + 1) == 58 {
+                if compressAt >= 0 {
+                    ok = 0;
+                    done = 1;
+                } else {
+                    compressAt = ngroups;
+                    i = i + 2;
+                    if i >= len {
+                        done = 1;
+                    }
+                }
+            } else {
+                ok = 0;
+                done = 1;
+            }
+        } else {
+            let gstart: Int = i;
+            let value: Int = 0;
+            let digits: Int = 0;
+            let bad: Int = 0;
+            while i < len && digits <= 4 {
+                let c: Int = lowerByteAt(data + i);
+                let hv: Int = lowerNetHexVal(c);
+                if hv < 0 {
+                    break;
+                }
+                value = (value * 16) + hv;
+                digits = digits + 1;
+                i = i + 1;
+            }
+            if digits == 0 || digits > 4 {
+                bad = 1;
+            }
+            if bad == 0 && i < len && lowerByteAt(data + i) == 46 {
+                let tail: Int = unsafe {
+                    malloc(4)
+                };
+                if tail == 0 {
+                    bad = 1;
+                } else {
+                    if lowerNetParseV4At(data, len, gstart, tail, 0) == 0 {
+                        bad = 1;
+                    }
+                    if bad == 0 {
+                        if ngroups > 6 {
+                            bad = 1;
+                        } else {
+                            lowerPutByte(groups + ngroups * 2, lowerByteAt(tail));
+                            lowerPutByte(groups + ngroups * 2 + 1, lowerByteAt(tail + 1));
+                            lowerPutByte(groups + ngroups * 2 + 2, lowerByteAt(tail + 2));
+                            lowerPutByte(groups + ngroups * 2 + 3, lowerByteAt(tail + 3));
+                            ngroups = ngroups + 2;
+                        }
+                    }
+                    unsafe {
+                        free(tail);
+                    }
+                    done = 1;
+                }
+            } else if bad == 0 {
+                if ngroups > 7 {
+                    bad = 1;
+                } else {
+                    lowerPutByte(groups + ngroups * 2, (value >> 8) & 255);
+                    lowerPutByte(groups + ngroups * 2 + 1, value & 255);
+                    ngroups = ngroups + 1;
+                }
+                if i >= len {
+                    done = 1;
+                } else if lowerByteAt(data + i) == 58 {
+                    if i + 1 >= len {
+                        bad = 1;
+                        done = 1;
+                    } else if lowerByteAt(data + i + 1) == 58 {
+                        continue;
+                    } else {
+                        i = i + 1;
+                    }
+                } else {
+                    bad = 1;
+                    done = 1;
+                }
+            }
+            if bad == 1 {
+                ok = 0;
+                done = 1;
+            }
+        }
+    }
+    if fuel >= 8192 {
+        ok = 0;
+    }
+    if ok == 1 {
+        if compressAt >= 0 {
+            if ngroups > 7 {
+                ok = 0;
+            }
+        } else if ngroups != 8 {
+            ok = 0;
+        }
+    }
+    if ok == 1 {
+        let zeros: Int = 0;
+        let tailCount: Int = ngroups;
+        if compressAt >= 0 {
+            zeros = 8 - ngroups;
+            tailCount = ngroups - compressAt;
+        }
+        let w: Int = 0;
+        let r: Int = 0;
+        while w < 8 {
+            let gv: Int = 0;
+            if compressAt >= 0 && w >= compressAt && w < compressAt + zeros {
+                gv = 0;
+            } else {
+                if compressAt >= 0 && w >= compressAt + zeros {
+                    r = compressAt + (w - (compressAt + zeros));
+                }
+                gv = (lowerByteAt(groups + r * 2) << 8) | lowerByteAt(groups + r * 2 + 1);
+                r = r + 1;
+            }
+            lowerPutByte(out + w * 2, (gv >> 8) & 255);
+            lowerPutByte(out + w * 2 + 1, gv & 255);
+            w = w + 1;
+        }
+        let ignoredTail: Int = tailCount;
+    }
+    unsafe {
+        free(groups);
+    }
+    return ok;
+}
+
+fn lowerNetParseIp(data: Int, len: Int, out: Int): Int {
+    let i: Int = 0;
+    let hasColon: Int = 0;
+    let fuel: Int = 0;
+    while fuel < 8192 && i < len {
+        fuel = fuel + 1;
+        if lowerByteAt(data + i) == 58 {
+            hasColon = 1;
+        }
+        i = i + 1;
+    }
+    if hasColon == 1 {
+        if lowerNetParseV6(data, len, out) == 1 {
+            return 6;
+        }
+        return 0;
+    }
+    if lowerNetParseV4At(data, len, 0, out, 0) == 1 {
+        return 4;
+    }
+    return 0;
+}
+
+fn lowerNetGroupAt(ip: Int, idx: Int): Int {
+    return (lowerByteAt(ip + idx * 2) << 8) | lowerByteAt(ip + idx * 2 + 1);
+}
+
+fn lowerNetPutCanon(buf: Int, pos: Int, family: Int, ip: Int): Int {
+    let p: Int = pos;
+    if family == 4 {
+        let i: Int = 0;
+        while i < 4 {
+            if i > 0 {
+                p = lowerPut(buf, p, 46);
+            }
+            p = lowerPutI64(buf, p, lowerByteAt(ip + i));
+            i = i + 1;
+        }
+        return p;
+    }
+    let mapped: Int = 1;
+    let mi: Int = 0;
+    while mi < 5 {
+        if lowerNetGroupAt(ip, mi) != 0 {
+            mapped = 0;
+        }
+        mi = mi + 1;
+    }
+    if mapped == 1 && lowerNetGroupAt(ip, 5) == 65535 {
+        p = lowerPut(buf, p, 58);
+        p = lowerPut(buf, p, 58);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 58);
+        let i: Int = 0;
+        while i < 4 {
+            if i > 0 {
+                p = lowerPut(buf, p, 46);
+            }
+            p = lowerPutI64(buf, p, lowerByteAt(ip + 12 + i));
+            i = i + 1;
+        }
+        return p;
+    }
+    let runStart: Int = 0 - 1;
+    let runLen: Int = 0;
+    let curStart: Int = 0;
+    let curLen: Int = 0;
+    let gi: Int = 0;
+    while gi < 8 {
+        if lowerNetGroupAt(ip, gi) == 0 {
+            if curLen == 0 {
+                curStart = gi;
+            }
+            curLen = curLen + 1;
+            if curLen > runLen {
+                runLen = curLen;
+                runStart = curStart;
+            }
+        } else {
+            curLen = 0;
+        }
+        gi = gi + 1;
+    }
+    if runLen < 2 {
+        runStart = 0 - 1;
+        runLen = 0;
+    }
+    let needSep: Int = 0;
+    let idx: Int = 0;
+    while idx < 8 {
+        if idx == runStart {
+            p = lowerPut(buf, p, 58);
+            p = lowerPut(buf, p, 58);
+            idx = runStart + runLen;
+            needSep = 0;
+        } else {
+            if needSep == 1 {
+                p = lowerPut(buf, p, 58);
+            }
+            p = lowerNetPutHex(buf, p, lowerNetGroupAt(ip, idx));
+            needSep = 1;
+            idx = idx + 1;
+        }
+    }
+    let ignoredRun: Int = runStart;
+    return p;
+}
+
+fn lowerNetFormatAddr(family: Int, ip: Int, port: Int): Int {
+    let buf: Int = unsafe {
+        malloc(96)
+    };
+    if buf == 0 {
+        return 0;
+    }
+    unsafe {
+        memset(buf, 0, 96);
+    }
+    let p: Int = 0;
+    if family == 6 {
+        p = lowerPut(buf, p, 91);
+    }
+    p = lowerNetPutCanon(buf, p, family, ip);
+    if family == 6 {
+        p = lowerPut(buf, p, 93);
+    }
+    p = lowerPut(buf, p, 58);
+    p = lowerPutI64(buf, p, port);
+    lowerPutByte(buf + p, 0);
+    let ignoredPos: Int = p;
+    return buf;
+}
+
+fn lowerNetNoteText(textPtr: Int): Void {
+    let ignored: Int = unsafe {
+        __rnx_reactor_note_error(textPtr)
+    };
+    let ignored2: Int = ignored;
+}
+
+fn lowerNetNoteInvalidPort(port: Int): Void {
+    let total: Int = 16 + lowerDigitsOf(port) + 2;
+    let scratch: Int = lowerScratch(total + 8);
+    if scratch == 0 {
+        return;
+    }
+    let buf: Int = scratch + 32;
+    let p: Int = 0;
+    p = lowerPut(buf, p, 105);
+    p = lowerPut(buf, p, 110);
+    p = lowerPut(buf, p, 118);
+    p = lowerPut(buf, p, 97);
+    p = lowerPut(buf, p, 108);
+    p = lowerPut(buf, p, 105);
+    p = lowerPut(buf, p, 100);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 112);
+    p = lowerPut(buf, p, 111);
+    p = lowerPut(buf, p, 114);
+    p = lowerPut(buf, p, 116);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 96);
+    p = lowerPutI64(buf, p, port);
+    p = lowerPut(buf, p, 96);
+    let made: Int = unsafe {
+        rnx_string_from_utf8(buf, p)
+    };
+    lowerNetNoteText(made);
+    unsafe {
+        lowerStrFree(made);
+        free(scratch);
+    }
+}
+
+fn lowerNetNoteVerbErr(isBind: Int, family: Int, ip: Int, port: Int, errnum: Int): Void {
+    let addr: Int = lowerNetFormatAddr(family, ip, port);
+    if addr == 0 {
+        return;
+    }
+    let addrLen: Int = lowerCStrLen(addr);
+    let osText: Int = unsafe {
+        strerror(errnum & 4294967295)
+    };
+    let osLen: Int = lowerCStrLen(osText);
+    let verbLen: Int = 7;
+    if isBind == 1 {
+        verbLen = 4;
+    }
+    let total: Int = verbLen + addrLen + osLen + lowerDigitsOf(errnum) + 40;
+    let scratch: Int = lowerScratch(total + 8);
+    if scratch == 0 {
+        unsafe {
+            free(addr);
+        }
+        return;
+    }
+    let buf: Int = scratch + 32;
+    let p: Int = 0;
+    if isBind == 1 {
+        p = lowerPut(buf, p, 98);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 100);
+    } else {
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 116);
+    }
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 96);
+    p = lowerPutBytes(buf, p, addr, addrLen);
+    p = lowerPut(buf, p, 96);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 102);
+    p = lowerPut(buf, p, 97);
+    p = lowerPut(buf, p, 105);
+    p = lowerPut(buf, p, 108);
+    p = lowerPut(buf, p, 101);
+    p = lowerPut(buf, p, 100);
+    p = lowerPut(buf, p, 58);
+    p = lowerPut(buf, p, 32);
+    p = lowerPutBytes(buf, p, osText, osLen);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 40);
+    p = lowerPut(buf, p, 111);
+    p = lowerPut(buf, p, 115);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 101);
+    p = lowerPut(buf, p, 114);
+    p = lowerPut(buf, p, 114);
+    p = lowerPut(buf, p, 111);
+    p = lowerPut(buf, p, 114);
+    p = lowerPut(buf, p, 32);
+    p = lowerPutI64(buf, p, errnum);
+    p = lowerPut(buf, p, 41);
+    let made: Int = unsafe {
+        rnx_string_from_utf8(buf, p)
+    };
+    lowerNetNoteText(made);
+    unsafe {
+        lowerStrFree(made);
+        free(scratch);
+        free(addr);
+    }
+}
+
+fn lowerNetMakeSockaddr(family: Int, ip: Int, port: Int): Int {
+    if family == 6 {
+        let buf: Int = unsafe {
+            malloc(28)
+        };
+        if buf == 0 {
+            return 0;
+        }
+        unsafe {
+            memset(buf, 0, 28);
+        }
+        lowerPutByte(buf, 10);
+        lowerPutByte(buf + 2, (port >> 8) & 255);
+        lowerPutByte(buf + 3, port & 255);
+        let i: Int = 0;
+        while i < 16 {
+            lowerPutByte(buf + 8 + i, lowerByteAt(ip + i));
+            i = i + 1;
+        }
+        return buf;
+    }
+    let buf4: Int = unsafe {
+        malloc(16)
+    };
+    if buf4 == 0 {
+        return 0;
+    }
+    unsafe {
+        memset(buf4, 0, 16);
+    }
+    lowerPutByte(buf4, 2);
+    lowerPutByte(buf4 + 2, (port >> 8) & 255);
+    lowerPutByte(buf4 + 3, port & 255);
+    let j: Int = 0;
+    while j < 4 {
+        lowerPutByte(buf4 + 4 + j, lowerByteAt(ip + j));
+        j = j + 1;
+    }
+    return buf4;
+}
+
+fn lowerNetResolve16(host: Int): Int {
+    let norm: Int = lowerPathData(host);
+    let data: Int = lowerEffPath(host, norm);
+    let len: Int = lowerEffLen(host, norm);
+    let tmp: Int = unsafe {
+        malloc(16)
+    };
+    if tmp == 0 {
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    unsafe {
+        memset(tmp, 0, 16);
+    }
+    let fam: Int = lowerNetParseIp(data, len, tmp);
+    if fam != 0 {
+        let out: Int = unsafe {
+            malloc(17)
+        };
+        if out == 0 {
+            unsafe {
+                free(tmp);
+            }
+            lowerFreeNorm(norm);
+            return 0;
+        }
+        unsafe {
+            memset(out, 0, 17);
+        }
+        lowerPutByte(out, fam);
+        let i: Int = 0;
+        while i < 16 {
+            lowerPutByte(out + 1 + i, lowerByteAt(tmp + i));
+            i = i + 1;
+        }
+        unsafe {
+            free(tmp);
+        }
+        lowerFreeNorm(norm);
+        return out;
+    }
+    let ipstr: Int = unsafe {
+        __rnx_dns_resolve_ip(host)
+    };
+    if ipstr == 0 {
+        // Resolve errors are take-on-read: this take must stay the next net call after the null resolve.
+        let errText: Int = unsafe {
+            rnx_net_error_text(0 - 1)
+        };
+        lowerNetNoteText(errText);
+        unsafe {
+            lowerStrFree(errText);
+            free(tmp);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let ilen: Int = lowerRawLen(ipstr);
+    let idata: Int = ipstr + 32;
+    let fam2: Int = lowerNetParseIp(idata, ilen, tmp);
+    if fam2 == 0 {
+        unsafe {
+            lowerStrFree(ipstr);
+            free(tmp);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let out2: Int = unsafe {
+        malloc(17)
+    };
+    if out2 == 0 {
+        unsafe {
+            lowerStrFree(ipstr);
+            free(tmp);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    unsafe {
+        memset(out2, 0, 17);
+    }
+    lowerPutByte(out2, fam2);
+    let k: Int = 0;
+    while k < 16 {
+        lowerPutByte(out2 + 1 + k, lowerByteAt(tmp + k));
+        k = k + 1;
+    }
+    unsafe {
+        lowerStrFree(ipstr);
+        free(tmp);
+    }
+    lowerFreeNorm(norm);
+    return out2;
+}
+
+fn lowerNetAdoptOrClose(fd: Int, kind: Int): Int {
+    let h: Int = unsafe {
+        __rnx_reactor_adopt_fd(fd, kind)
+    };
+    if h < 0 {
+        unsafe {
+            close(fd);
+        }
+        return 0 - 1;
+    }
+    return h;
+}
+
+fn lowerNetConnectSock(family: Int, ip: Int, port: Int): Int {
+    let domain: Int = 2;
+    if family == 6 {
+        domain = 10;
+    }
+    let fd: Int = unsafe {
+        socket(domain, 1 | 2048, 0)
+    };
+    if fd < 0 {
+        let errnum: Int = lowerErrno();
+        lowerNetNoteVerbErr(0, family, ip, port, errnum);
+        return 0 - 1;
+    }
+    let addr: Int = lowerNetMakeSockaddr(family, ip, port);
+    if addr == 0 {
+        unsafe {
+            close(fd);
+        }
+        return 0 - 1;
+    }
+    let alen: Int = 16;
+    if family == 6 {
+        alen = 28;
+    }
+    let rc: Int = unsafe {
+        connect(fd, addr, alen)
+    };
+    unsafe {
+        free(addr);
+    }
+    if rc == 0 {
+        return fd;
+    }
+    let errnum2: Int = lowerErrno();
+    if errnum2 == 115 {
+        return fd;
+    }
+    lowerNetNoteVerbErr(0, family, ip, port, errnum2);
+    unsafe {
+        close(fd);
+    }
+    return 0 - 1;
+}
+
+export fn rnx_net_connect_start(host: Int, port: Int): Int {
+    let resolved: Int = lowerNetResolve16(host);
+    if resolved == 0 {
+        return 0 - 1;
+    }
+    let family: Int = lowerByteAt(resolved);
+    let ip: Int = resolved + 1;
+    if port < 0 || port > 65535 {
+        lowerNetNoteInvalidPort(port);
+        unsafe {
+            free(resolved);
+        }
+        return 0 - 1;
+    }
+    let fd: Int = lowerNetConnectSock(family, ip, port);
+    if fd < 0 {
+        unsafe {
+            free(resolved);
+        }
+        return 0 - 1;
+    }
+    let h: Int = lowerNetAdoptOrClose(fd, 1);
+    unsafe {
+        free(resolved);
+    }
+    return h;
+}
+
+export fn rnx_net_listener_bind(host: Int, port: Int): Int {
+    let resolved: Int = lowerNetResolve16(host);
+    if resolved == 0 {
+        return 0 - 1;
+    }
+    let family: Int = lowerByteAt(resolved);
+    let ip: Int = resolved + 1;
+    if port < 0 || port > 65535 {
+        lowerNetNoteInvalidPort(port);
+        unsafe {
+            free(resolved);
+        }
+        return 0 - 1;
+    }
+    let domain: Int = 2;
+    if family == 6 {
+        domain = 10;
+    }
+    let fd: Int = unsafe {
+        socket(domain, 1, 0)
+    };
+    if fd < 0 {
+        let errnum: Int = lowerErrno();
+        lowerNetNoteVerbErr(1, family, ip, port, errnum);
+        unsafe {
+            free(resolved);
+        }
+        return 0 - 1;
+    }
+    let one: Int = unsafe {
+        malloc(8)
+    };
+    if one == 0 {
+        unsafe {
+            close(fd);
+            free(resolved);
+        }
+        return 0 - 1;
+    }
+    lowerPutSlot(one, 1);
+    let rcOpt: Int = unsafe {
+        setsockopt(fd, 1, 2, one, 4)
+    };
+    unsafe {
+        free(one);
+    }
+    if rcOpt != 0 {
+        let errnum2: Int = lowerErrno();
+        lowerNetNoteVerbErr(1, family, ip, port, errnum2);
+        unsafe {
+            close(fd);
+            free(resolved);
+        }
+        return 0 - 1;
+    }
+    let addr: Int = lowerNetMakeSockaddr(family, ip, port);
+    if addr == 0 {
+        unsafe {
+            close(fd);
+            free(resolved);
+        }
+        return 0 - 1;
+    }
+    let alen: Int = 16;
+    if family == 6 {
+        alen = 28;
+    }
+    let rcBind: Int = unsafe {
+        bind(fd, addr, alen)
+    };
+    if rcBind != 0 {
+        let errnum3: Int = lowerErrno();
+        lowerNetNoteVerbErr(1, family, ip, port, errnum3);
+        unsafe {
+            close(fd);
+            free(addr);
+            free(resolved);
+        }
+        return 0 - 1;
+    }
+    let rcListen: Int = unsafe {
+        listen(fd, 128)
+    };
+    unsafe {
+        free(addr);
+    }
+    if rcListen != 0 {
+        let errnum4: Int = lowerErrno();
+        lowerNetNoteVerbErr(1, family, ip, port, errnum4);
+        unsafe {
+            close(fd);
+            free(resolved);
+        }
+        return 0 - 1;
+    }
+    let flags: Int = unsafe {
+        fcntl(fd, 3, 0)
+    };
+    if flags >= 0 {
+        let ignoredFlag: Int = unsafe {
+            fcntl(fd, 4, flags | 2048)
+        };
+        let ignoredFlag2: Int = ignoredFlag;
+    }
+    let h: Int = lowerNetAdoptOrClose(fd, 2);
+    unsafe {
+        free(resolved);
+    }
+    return h;
+}
+
+export fn rnx_dns_lookup_start(host: Int): Int {
+    let slot: Int = unsafe {
+        __rnx_dns_entry_start()
+    };
+    if slot < 0 {
+        return 0 - 1;
+    }
+    let norm: Int = lowerPathData(host);
+    let data: Int = lowerEffPath(host, norm);
+    let len: Int = lowerEffLen(host, norm);
+    let tmp: Int = unsafe {
+        malloc(16)
+    };
+    if tmp == 0 {
+        let failedComplete: Int = unsafe {
+            __rnx_dns_entry_complete(slot, 0, 0)
+        };
+        let ignoredFail: Int = failedComplete;
+        lowerFreeNorm(norm);
+        return slot;
+    }
+    unsafe {
+        memset(tmp, 0, 16);
+    }
+    let fam: Int = lowerNetParseIp(data, len, tmp);
+    if fam != 0 {
+        let canon: Int = unsafe {
+            malloc(64)
+        };
+        let made: Int = 0;
+        if canon != 0 {
+            unsafe {
+                memset(canon, 0, 64);
+            }
+            let clen: Int = lowerNetPutCanon(canon, 0, fam, tmp);
+            made = unsafe {
+                rnx_string_from_utf8(canon, clen)
+            };
+            unsafe {
+                free(canon);
+            }
+        }
+        let rcDone: Int = unsafe {
+            __rnx_dns_entry_complete(slot, made, 0)
+        };
+        let ignoredDone: Int = rcDone;
+        if made != 0 {
+            unsafe {
+                lowerStrFree(made);
+            }
+        }
+        unsafe {
+            free(tmp);
+        }
+        lowerFreeNorm(norm);
+        return slot;
+    }
+    let ipstr: Int = unsafe {
+        __rnx_dns_resolve_ip(host)
+    };
+    if ipstr != 0 {
+        let rcOk: Int = unsafe {
+            __rnx_dns_entry_complete(slot, ipstr, 0)
+        };
+        let ignoredOk: Int = rcOk;
+        unsafe {
+            lowerStrFree(ipstr);
+            free(tmp);
+        }
+        lowerFreeNorm(norm);
+        return slot;
+    }
+    // Resolve errors are take-on-read: this take must stay the next net call after the null resolve.
+    let errText: Int = unsafe {
+        rnx_net_error_text(0 - 1)
+    };
+    let errLen: Int = lowerRawLen(errText);
+    let prefix: Int = 33;
+    let mid: Int = 4;
+    let suffixLen: Int = 2;
+    let total: Int = prefix + len + mid + errLen + suffixLen + 8;
+    let scratch: Int = lowerScratch(total + 8);
+    let madeErr: Int = 0;
+    if scratch != 0 {
+        let buf: Int = scratch + 32;
+        let p: Int = 0;
+        p = lowerPut(buf, p, 68);
+        p = lowerPut(buf, p, 78);
+        p = lowerPut(buf, p, 83);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 104);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 96);
+        p = lowerPutBytes(buf, p, data, len);
+        p = lowerPut(buf, p, 96);
+        p = lowerPut(buf, p, 58);
+        p = lowerPut(buf, p, 32);
+        if errText != 0 {
+            p = lowerPutBytes(buf, p, errText + 32, errLen);
+        }
+        madeErr = unsafe {
+            rnx_string_from_utf8(buf, p)
+        };
+        unsafe {
+            free(scratch);
+        }
+    }
+    let rcErr: Int = unsafe {
+        __rnx_dns_entry_complete(slot, 0, madeErr)
+    };
+    let ignoredErr: Int = rcErr;
+    if madeErr != 0 {
+        unsafe {
+            lowerStrFree(madeErr);
+        }
+    }
+    if errText != 0 {
+        unsafe {
+            lowerStrFree(errText);
+        }
+    }
+    unsafe {
+        free(tmp);
+    }
+    lowerFreeNorm(norm);
+    return slot;
 }
