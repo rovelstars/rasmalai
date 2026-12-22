@@ -1,0 +1,105 @@
+//! Phase 10n directed tests for the native/io pure-logic
+//! pocket: Rust tests ported 1:1 (dec helpers, panic
+//! backtrace env parsing, prefixed line, protected path
+//! git component) plus directed pins for lexical
+//! normalization, target gating, the S301 message text,
+//! and file hash vectors.
+import {
+    RtIoLogic,
+    RtProtectedPath,
+} from "../lib";
+
+test fn decHelpersMatchToString() {
+    let i64s: Array<Int> = [0, 1, -1, 42, -5, 100, -100, 9223372036854775807, 0 - 9223372036854775807 - 1, 0 - 9223372036854775807];
+    let i = 0;
+    while i < i64s.length() {
+        assert(RtIoLogic.decI64(i64s[i]) == i64s[i].toString(), "decI64 " + i.toString());
+        i = i + 1;
+    }
+    let u64Bits: Array<Int> = [0, 1, 7, 42, 100, -1, -2];
+    let u64Text: Array<String> = ["0", "1", "7", "42", "100", "18446744073709551615", "18446744073709551614"];
+    let j = 0;
+    while j < u64Bits.length() {
+        assert(RtIoLogic.decU64(u64Bits[j]) == u64Text[j], "decU64 " + j.toString());
+        j = j + 1;
+    }
+    assert(RtIoLogic.decI64(0 - 9223372036854775807 - 1) == "-9223372036854775808", "decI64 min");
+    assert(RtIoLogic.decU64(-1) == "18446744073709551615", "decU64 max");
+}
+
+test fn panicBacktraceEnvParsing() {
+    assert(RtIoLogic.parsePanicBacktraceEnv(true, "1", false), "env 1");
+    assert(RtIoLogic.parsePanicBacktraceEnv(true, "true", false), "env true");
+    assert(!RtIoLogic.parsePanicBacktraceEnv(true, "0", false), "env 0");
+    assert(!RtIoLogic.parsePanicBacktraceEnv(true, "false", false), "env false");
+    assert(!RtIoLogic.parsePanicBacktraceEnv(true, "yes", false), "env yes");
+    assert(!RtIoLogic.parsePanicBacktraceEnv(true, "", false), "env empty");
+    assert(!RtIoLogic.parsePanicBacktraceEnv(true, "TRUE", false), "env TRUE case sensitive");
+    assert(RtIoLogic.parsePanicBacktraceEnv(false, "", true), "env unset default true");
+    assert(!RtIoLogic.parsePanicBacktraceEnv(false, "", false), "env unset default false");
+}
+
+test fn prefixedLineValidAndInvalidUtf8() {
+    assert(RtIoLogic.prefixedLine(rtTextBytes("hello")) == "Lhello", "prefixed hello");
+    assert(RtIoLogic.prefixedLine([]) == "L", "prefixed empty");
+    assert(RtIoLogic.prefixedLine([255, 97]) == "L\u{fffd}a", "prefixed invalid byte");
+}
+
+test fn protectedPathGitComponentCaseInsensitive() {
+    let base = "/proj";
+    let mans: Array<String> = [];
+    assert(RtProtectedPath.isProtectedPath(base + "/.git/config", "/", "", mans), "git config");
+    assert(RtProtectedPath.isProtectedPath(base + "/.GIT/config", "/", "", mans), "GIT config");
+    assert(RtProtectedPath.isProtectedPath(base + "/sub/Project.config", "/", "", mans), "Project.config name");
+    assert(!RtProtectedPath.isProtectedPath(base + "/src/main.rs", "/", "", mans), "src main rs clean");
+    assert(!RtProtectedPath.isProtectedPath(base + "/gitignore", "/", "", mans), "gitignore clean");
+}
+
+test fn normalizedAbsLexicalRules() {
+    assert(RtProtectedPath.normalizedAbs("/a/./b/../c", "/work", "") == "/a/c", "dot and dotdot");
+    assert(RtProtectedPath.normalizedAbs("/../x", "/work", "") == "/x", "dotdot at root stays");
+    assert(RtProtectedPath.normalizedAbs("rel/x", "/work", "") == "/work/rel/x", "relative joins cwd");
+    assert(RtProtectedPath.normalizedAbs("rel/x", "/work", "/canon/x") == "/canon/x", "canonical wins");
+    assert(RtProtectedPath.normalizedAbs("/", "/work", "") == "/", "root");
+    assert(RtProtectedPath.normalizedAbs("//a//b/", "/work", "") == "/a/b", "repeated and trailing slashes");
+    assert(RtProtectedPath.normalizedAbs("", "/work", "") == "/work", "empty joins cwd");
+    assert(RtProtectedPath.normalizedAbs(".", "/work/proj", "") == "/work/proj", "bare dot");
+}
+
+test fn protectedPathTargetNeedsManifestAbove() {
+    let withWork: Array<String> = ["/work"];
+    let noMans: Array<String> = [];
+    assert(RtProtectedPath.isProtectedPath("/work/target/out.bin", "/", "", withWork), "target under manifest");
+    assert(!RtProtectedPath.isProtectedPath("/work/target/out.bin", "/", "", noMans), "target without manifest clean");
+    assert(RtProtectedPath.hasManifestAbove("/work/proj/sub", withWork), "manifest found above");
+    assert(!RtProtectedPath.hasManifestAbove("/work/proj/sub", noMans), "no manifest above empty set");
+    assert(RtProtectedPath.hasManifestAbove("/", ["/"]), "root manifest");
+    assert(!RtProtectedPath.hasManifestAbove("/", noMans), "root no manifest");
+    assert(RtProtectedPath.isProtectedPath("/x/.rnx/cache.bin", "/", "", noMans), "rnx component");
+    assert(RtProtectedPath.isProtectedPath("/x/PROJECT.DEPLOCK", "/", "", noMans), "deplock name case");
+    assert(RtProtectedPath.isProtectedPath("/x/y/../../Project.config", "/", "", noMans), "dotdot into protected name");
+    assert(!RtProtectedPath.checkProtectedWrite("/work/src/main.rs", "/", "", withWork), "check clean path");
+    assert(RtProtectedPath.checkProtectedWrite("/work/.git/config", "/", "", withWork), "check protected path");
+}
+
+test fn s301MessageTextExact() {
+    let msg = RtProtectedPath.s301Message("/x/.git/config");
+    assert(msg == "panic [S301]: Protected Path Violation\n  Attempted modifying access to protected file or directory: '/x/.git/config'\n  Protected project configurations and VCS metadata cannot be modified at runtime.", "s301 text");
+}
+
+test fn fileHashVectors() {
+    assert(RtIoLogic.decU64(RtIoLogic.fileHash(0)) == "16294208416658607535", "hash zero");
+    assert(RtIoLogic.decU64(RtIoLogic.fileHash(16)) == "10451216379200822465", "hash sixteen");
+    assert(RtIoLogic.decU64(RtIoLogic.fileHash(4096)) == "7350668447369684287", "hash 4096");
+    assert(RtIoLogic.decU64(RtIoLogic.fileHash(83839772075897)) == "2036301780909300556", "hash fixture vector");
+}
+
+fn rtTextBytes(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}

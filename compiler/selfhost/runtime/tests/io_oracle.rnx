@@ -1,0 +1,227 @@
+//! Differential dump driver for the native/io pure-logic pocket
+//! port (10n). Recomputes seeded ops (60 per case, draws
+//! identical to the Rust oracle under target/10n-out/, whose
+//! body is the verbatim io.rs dec/env/hash/prefixed and
+//! protected-path functions over modeled cwd/canonical/
+//! manifest-dir parameters) over RtIoLogic +
+//! RtProtectedPath and compares dumps against
+//! tests/io_fixtures/ (12 cases). With RNX_10N_IO_DUMP_DIR
+//! set it writes dumps there.
+import {
+    RtIoLogic,
+    RtProtectedPath,
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+
+class IoLcg {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "io_fixtures/io000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn hexText(text: String): String {
+    return hexBytesLocal(rtBytesOfText(text));
+}
+
+fn hexBytesLocal(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i] & 255;
+        parts.push(digits.slice(b / 16, (b / 16) + 1));
+        parts.push(digits.slice(b % 16, (b % 16) + 1));
+        i = i + 1;
+    }
+    let out = "";
+    let j = 0;
+    while j < parts.length() {
+        out = out + parts[j];
+        j = j + 1;
+    }
+    return out;
+}
+
+fn rtBytesOfText(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn runCase(seed: Int): String {
+    let lcg = new IoLcg(seed);
+    let segs: Array<String> = ["", ".", "..", "proj", ".git", ".GIT", "target", "Target", "src", "Project.config", "project.config", "PROJECT.DEPLOCK", ".rnx", "gitignore", "a", "b.rs", "sub", "x"];
+    let cwds: Array<String> = ["/work", "/work/proj", "/"];
+    let canons: Array<String> = ["", "/canonical/proj/.git/config", "/elsewhere/Project.config", "/plain/dir"];
+    let envs: Array<String> = ["1", "true", "0", "false", "yes", "", "TRUE", "01"];
+    let out = "";
+    let op = 0;
+    while op < 60 {
+        let lead = lcg.draw() % 3;
+        let nseg = lcg.draw() % 4;
+        let p = "";
+        if lead != 1 {
+            p = "/";
+        }
+        let si = 0;
+        while si < nseg {
+            if si > 0 {
+                p = p + "/";
+            }
+            p = p + segs[lcg.draw() % segs.length()];
+            si = si + 1;
+        }
+        if lead == 2 {
+            p = p + "/";
+        }
+        let cwd = cwds[lcg.draw() % cwds.length()];
+        let canon = canons[lcg.draw() % canons.length()];
+        let mans = mansOf(lcg.draw() % 5);
+        let norm = RtProtectedPath.normalizedAbs(p, cwd, canon);
+        let prot = RtProtectedPath.isProtectedPath(p, cwd, canon, mans);
+        let mansText = "-";
+        if mans.length() > 0 {
+            mansText = mans.join(",");
+        }
+        let protBit = "0";
+        if prot {
+            protBit = "1";
+        }
+        out = out + "path p=" + hexText(p) + " cwd=" + hexText(cwd) + " canon=" + hexText(canon) + " mans=" + hexText(mansText) + " norm=" + hexText(norm) + " prot=" + protBit + " s301=" + hexText(RtProtectedPath.s301Message(p)) + "\n";
+        let hi = lcg.draw();
+        let lo = lcg.draw();
+        let bits = (hi << 32) | lo;
+        out = out + "dec bits=" + bits.toString() + " i64=" + RtIoLogic.decI64(bits) + " u64=" + RtIoLogic.decU64(bits) + "\n";
+        let addr = ((hi & 65535) << 32) | lo;
+        out = out + "hash addr=" + addr.toString() + " h=" + RtIoLogic.decU64(RtIoLogic.fileHash(addr)) + "\n";
+        let envText = envs[lcg.draw() % envs.length()];
+        let hasEnv = lcg.draw() % 4 != 0;
+        let unsetDefault = lcg.draw() % 2 == 0;
+        let parsed = RtIoLogic.parsePanicBacktraceEnv(hasEnv, envText, unsetDefault);
+        let hasBit = "0";
+        if hasEnv {
+            hasBit = "1";
+        }
+        let unsetBit = "0";
+        if unsetDefault {
+            unsetBit = "1";
+        }
+        let outBit = "0";
+        if parsed {
+            outBit = "1";
+        }
+        out = out + "env has=" + hasBit + " v=" + hexText(envText) + " unset=" + unsetBit + " out=" + outBit + "\n";
+        let prefBytes = prefixedPool(lcg.draw() % 10);
+        let pl = RtIoLogic.prefixedLine(prefBytes);
+        out = out + "pref in=" + hexBytesLocal(prefBytes) + " out=" + hexText(pl) + "\n";
+        op = op + 1;
+    }
+    return out;
+}
+
+fn mansOf(idx: Int): Array<String> {
+    if idx == 0 {
+        return[];
+    }
+    if idx == 1 {
+        return["/work"];
+    }
+    if idx == 2 {
+        return["/work/proj"];
+    }
+    if idx == 3 {
+        return["/"];
+    }
+    return["/work/proj/sub", "/work"];
+}
+
+fn prefixedPool(idx: Int): Array<Int> {
+    if idx == 0 {
+        return rtBytesOfText("hello");
+    }
+    if idx == 1 {
+        return[];
+    }
+    if idx == 2 {
+        return[255, 97];
+    }
+    if idx == 3 {
+        return[0, 10, 13];
+    }
+    if idx == 4 {
+        return[195, 169];
+    }
+    if idx == 5 {
+        return[195];
+    }
+    if idx == 6 {
+        return[230, 151, 165, 230, 156, 172];
+    }
+    if idx == 7 {
+        return[97, 0, 98];
+    }
+    if idx == 8 {
+        return[128, 128, 97];
+    }
+    return[240, 159, 152, 128];
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+test fn ioOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10N_IO_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let idx = 0;
+    while idx < 12 {
+        let seed = 41000 + idx * 7919;
+        let dump = runCase(seed);
+        let expect = readText(root + "io_fixtures/io" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        assert(dump == expect, "io corpus case " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/io" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        idx = idx + 1;
+    }
+}

@@ -130,8 +130,7 @@ fn runCase(seed: Int): String {
         }
         dst.lenVal = dlen;
         let events: Array<String> = [];
-        dst.scratch = tag;
-        dst.syncFromAny(events, swords);
+        dst.syncFromAny(events, swords, tag, elem);
         // apply retain/release events in order to the pool objects
         let ei = 0;
         while ei < events.length() {

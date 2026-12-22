@@ -35,3 +35,4 @@ mod toplevel_script;
 mod type_safety;
 mod union_types;
 mod untaint;
+mod walker_regressions;

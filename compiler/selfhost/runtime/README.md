@@ -2473,3 +2473,142 @@ that the explicit-lock shapes are proven. The stage-0
 walker scanTail corruption (three-parameter method plus
 body) wants a compiler-side fix before the sync entry
 point can take its natural signature.
+
+## Slice 10n: walker investigation, sync signature restored, io pocket (landed)
+
+Three items, in order.
+
+1. Walker corruption: no reproduction at HEAD c47c77cd in any
+   tried shape, and no walker change landed. Shapes tried,
+   each bounded (`ulimit -v` 4 GiB, timeout 120) on the
+   prebuilt ci-test binary: delegating and inlined bodies;
+   three-parameter orders (srcWords, tag, events) and
+   (events, srcWords, tag); the four-parameter natural
+   signature (events, srcWords, tag, elemSize) in both
+   orders; updated call sites with the full 160-test suite;
+   a minimal standalone program with the method before and
+   after the scanTail-shaped function; and the restored
+   signature through `rnx run` (Cranelift JIT) and
+   `rnx build` (LLVM), whose binary printed the same
+   events/len/offsets line as the JIT run. Every shape
+   checked and ran clean: no E108 at the scanTail lines in
+   any test file. Two audit notes for whoever revisits this:
+   bitwise-operand E108s are produced by LIR lowering
+   (`lower_binary_bitwise`), not by the semantic walker,
+   which performs no bitwise type check; and the semantic
+   walker's per-function state (scopes, expected,
+   enum_hint, allow_this, current_class) is saved and
+   restored on every path audited, with parameter types
+   read from per-name maps built before walking. The
+   likeliest remaining explanations are a stale binary or
+   a stale on-disk cache during the 10m attempt (the
+   wandering lines and the test-file precedence error
+   reported at scanTail lines both fit span replay better
+   than a live walker leak), or a body shape not recovered
+   here. What landed instead of a speculative fix: a
+   regression pin, `three_param_method_does_not_corrupt_scan_tail_params`
+   in `compiler/frontend/tests/suites/walker_regressions.rs`,
+   which checks the exact reported shape (scanTail-shaped
+   free function with a static wrapper, plus a
+   three-parameter (array, tag, array) method with a
+   substantial body in the same module) and must stay
+   diagnostic-free. Frontend tier: `package(frontend) and
+   kind(lib)` 1,422 passed.
+2. `syncFromAny` natural signature restored in `lib.rnx`:
+   `syncFromAny(events, srcWords, tag, elemSize)` delegating
+   to `rtSyncFromAny`. The 10m staging (tag in the header
+   scratch word, elem size from `createdElem`) is gone from
+   the method and its callers; `sync_oracle` passes the
+   drawn tag and elem size explicitly and the scratch
+   staging lines are removed from both sync test files.
+   Behavior is unchanged: the sync fixtures are untouched
+   and still match byte for byte through the oracle test,
+   and the bounded runtime suite passes.
+3. `native/io` pure-logic pocket, appended to `lib.rnx`
+   (~240 lines): `RtIoLogic` (decimal formatting over the
+   landed hi/lo u64 division, with the i64 magnitude taken
+   by wrapping negation so `i64::MIN` formats correctly;
+   `parsePanicBacktraceEnv` over an explicit has-env flag
+   and unset default; the splitmix `fileHash` finalizer with
+   shift masks reproducing u64 logical shifts on signed
+   `Int`; `prefixedLine` over the landed lossy UTF-8
+   substrate) and `RtProtectedPath` (`normalizedAbs` lexical
+   normalization over explicit cwd and canonical parameters,
+   `hasManifestAbove` over an explicit manifest-dir set,
+   `isProtectedPath` with its case-insensitive name and
+   component checks plus the target-under-manifest gate,
+   `s301Message` with the trap text verbatim, and
+   `checkProtectedWrite` as the boolean decision). Deferred,
+   named: the trap substrate itself (export trap, stderr
+   print, exit), real canonicalize/current_dir/is_file
+   probes, the stdio cache and `read_line_with` loop (the
+   `prefixedLine` helper ports ahead of its only caller),
+   file/process/clock/env syscall paths, and
+   backslash-separated paths (the port splits on '/', the
+   unix separator the oracle host uses).
+
+Equivalence evidence (item 3): the oracle
+(`target/10n-out/oracle.rs`, sources kept, binary removed)
+extracts verbatim `dec_u64_str`/`dec_i64_str`,
+`file_hash`, `prefixed_line`, the protected-path region
+(`normalized_abs`, `has_manifest_above`,
+`is_protected_path`) and the S301 format string, with five
+documented transforms (env cfg! to a parameter, cwd and
+canonicalize to parameters, is_file to an explicit dir set,
+the two protected-path helpers called in model form, trap
+substrate dropped from the message formatter). Regeneration
+of the corpus is byte-identical, and the gated direction
+(`RNX_10N_IO_DUMP_DIR`) diffed identical against the
+fixtures. Corpus: `tests/io_fixtures/` (12 cases, seeds
+`41000 + i * 7919`, 60 ops each over path ops with drawn
+cwd/canonical/manifest sets, dec ops, hash ops, env ops,
+and prefixed-line ops; 3,600 dump lines). Always-on:
+`tests/io_oracle.rnx` recomputes every case. Ported Rust
+tests 1:1 in `tests/io_pocket.rnx`: `dec_helpers_match_to_string`,
+`panic_backtrace_env_parsing` (the `None` arm becomes the
+explicit unset-default parameter, both values pinned),
+`prefixed_line_valid_and_invalid_utf8`, and
+`protected_path_git_component_case_insensitive` (the
+scratch-dir base becomes the model path `/proj`), plus
+directed pins for lexical normalization, target gating,
+the exact S301 text, and file-hash vectors.
+
+Perf (item 3): same op sequence on both sides with equal
+checksums (200,000 iterations of dec length xor, file hash
+xor, and protected-path check; oracle `bench` mode prints
+40 ms, checksum `1a2a3c1cfc928314`). rnx JIT
+(`tests/bench_io_pocket.rnx`): 1,735 ms, roughly 43x the
+oracle, dominated by per-check string splitting and
+substring allocation in path normalization against
+in-place Rust component iteration.
+
+Docs: manual 17's two S301 rows now state the enforced
+rules as implemented (case-insensitive `Project.config` /
+`Project.deplock` file names, case-insensitive `.git` /
+`.rnx` components, and `target` components gated on a
+`Project.config` above the parent directory).
+`check:content` passes (325/325 rnx examples, 1430/1430
+stdlib examples); `npm test` shows only the pre-existing
+publish-trust failure; `npm run build` passes.
+
+Files: `lib.rnx` (signature restore, +240 pocket lines),
+`tests/sync_directed.rnx` and `tests/sync_oracle.rnx`
+(explicit tag/elemSize call sites), `tests/io_pocket.rnx`
+(8 tests), `tests/io_oracle.rnx`, `tests/io_fixtures/`
+(12 files), `tests/bench_io_pocket.rnx`,
+`compiler/frontend/tests/suites/walker_regressions.rs`
+(new) and its `mod.rs` registration,
+`website/src/content/manual/17-diagnostics-directory.md`
+(S301 rows), this README section. Suite: bounded
+`rnx test` in the package passes 170 tests (160 prior +
+8 pocket + oracle + bench), `rnx fmt --check` clean on
+touched files.
+
+Recommended 10o: the `TapeHandleTable.shared()` mutex (the
+10f named gap, now that the explicit-lock shapes are
+proven), or the `read_line_with` loop over modeled chunk
+scripts with the mutex substrate named, since its line
+splitting logic is the largest remaining pure piece in
+`native/io`. If the walker corruption ever reproduces,
+the pin in item 1 is the starting shape; check binary
+and cache freshness first.

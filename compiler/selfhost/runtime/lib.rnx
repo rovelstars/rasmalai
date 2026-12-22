@@ -8210,8 +8210,8 @@ export class RtNativeArray {
         this.released = true;
     }
 
-    fn syncFromAny(events: Array<String>, srcWords: Array<Int>): Void {
-        rtSyncFromAny(this, srcWords, this.scratch, this.createdElem, events);
+    fn syncFromAny(events: Array<String>, srcWords: Array<Int>, tag: Int, elemSize: Int): Void {
+        rtSyncFromAny(this, srcWords, tag, elemSize, events);
     }
 }
 
@@ -9172,5 +9172,244 @@ fn rtSyncFromAny(dst: RtNativeArray, srcWords: Array<Int>, tag: Int, elemSize: I
             }
             n = n + 1;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// native/io pure-logic pocket (Phase 10n), loBound
+// compiler/runtime/src/native/io.rs: decimal formatting for print_val,
+// the panic-backtrace env parse, the file shard hash, the read-line
+// prefix, and the S301 protected-path decision (lexical normalization,
+// manifest walk, message text). Substrate stays named in Rust: real
+// canonicalize and current_dir (modeled here as explicit cwd/canonical
+// parameters), is_file probes (modeled as the explicit manifest-dir
+// set), the trap itself (export trap, stderr print, exit), stdio and
+// the read_line loop, and every syscall path. Path handling splits on
+// '/' (unix separators, matching the oracle host); backslash-separated
+// paths are a named divergence.
+
+export class RtIoLogic {
+    static fn decU64(bits: Int): String {
+        return rtDecU64Bits(bits);
+    }
+
+    static fn decI64(v: Int): String {
+        if v < 0 {
+            return "-" + rtDecU64Bits(0 - v);
+        }
+        return rtDecU64Bits(v);
+    }
+
+    static fn parsePanicBacktraceEnv(hasEnv: Bool, env: String, unsetDefault: Bool): Bool {
+        if !hasEnv {
+            return unsetDefault;
+        }
+        if env == "1" {
+            return true;
+        }
+        if env == "true" {
+            return true;
+        }
+        return false;
+    }
+
+    static fn fileHash(addr: Int): Int {
+        let x = ((addr >> 4) & 1152921504606846975) + (-7046029254386353131);
+        let x1 = (x ^ ((x >> 30) & 17179869183)) * (-4658895280553007687);
+        let x2 = (x1 ^ ((x1 >> 27) & 137438953471)) * (-7723592293110705685);
+        return x2 ^ ((x2 >> 31) & 8589934591);
+    }
+
+    static fn prefixedLine(bytes: Array<Int>): String {
+        return "L" + rtTextOfBytes(rtLossyUtf8(bytes));
+    }
+}
+
+fn rtPathSegments(path: String): Array<String> {
+    let parts: Array<String> = [];
+    let cur = "";
+    let i = 0;
+    while i < path.length() {
+        let ch = path.slice(i, i + 1);
+        if ch == "/" {
+            parts.push(cur);
+            cur = "";
+        } else {
+            cur = cur + ch;
+        }
+        i = i + 1;
+    }
+    parts.push(cur);
+    return parts;
+}
+
+fn rtEqIgnoreAsciiCase(a: String, b: String): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        let ca = a.charCodeAt(i);
+        let cb = b.charCodeAt(i);
+        let la = ca;
+        if ca >= 65 && ca <= 90 {
+            la = ca + 32;
+        }
+        let lb = cb;
+        if cb >= 65 && cb <= 90 {
+            lb = cb + 32;
+        }
+        if la != lb {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rtPathParent(path: String): String {
+    if path == "/" {
+        return "/";
+    }
+    if path == "" {
+        return "";
+    }
+    let segs = rtPathSegments(path);
+    let last = segs.length() - 1;
+    let out: Array<String> = [];
+    let i = 0;
+    while i < last {
+        out.push(segs[i]);
+        i = i + 1;
+    }
+    let joined = out.join("/");
+    if joined == "" {
+        if path.slice(0, 1) == "/" {
+            return "/";
+        }
+        return "";
+    }
+    return joined;
+}
+
+export class RtProtectedPath {
+    static fn normalizedAbs(path: String, cwd: String, canonical: String): String {
+        if canonical != "" {
+            return canonical;
+        }
+        let abs = path;
+        if abs.slice(0, 1) != "/" {
+            let base = cwd;
+            if base == "" {
+                base = ".";
+            }
+            abs = base + "/" + path;
+        }
+        let absolute = abs.slice(0, 1) == "/";
+        let segs = rtPathSegments(abs);
+        let out: Array<String> = [];
+        let i = 0;
+        while i < segs.length() {
+            let seg = segs[i];
+            if seg == "" || seg == "." {} else if seg == ".." {
+                if out.length() > 0 {
+                    let keep = out.length() - 1;
+                    let trimmed: Array<String> = [];
+                    let j = 0;
+                    while j < keep {
+                        trimmed.push(out[j]);
+                        j = j + 1;
+                    }
+                    out = trimmed;
+                }
+            } else {
+                out.push(seg);
+            }
+            i = i + 1;
+        }
+        let joined = out.join("/");
+        if absolute {
+            if joined == "" {
+                return "/";
+            }
+            return "/" + joined;
+        }
+        return joined;
+    }
+
+    static fn hasManifestAbove(dir: String, manifestDirs: Array<String>): Bool {
+        let d = dir;
+        let more = true;
+        while more {
+            let k = 0;
+            while k < manifestDirs.length() {
+                if manifestDirs[k] == d {
+                    return true;
+                }
+                k = k + 1;
+            }
+            let parent = rtPathParent(d);
+            if parent == d {
+                more = false;
+            } else {
+                d = parent;
+            }
+        }
+        return false;
+    }
+
+    static fn isProtectedPath(path: String, cwd: String, canonical: String, manifestDirs: Array<String>): Bool {
+        let abs = RtProtectedPath.normalizedAbs(path, cwd, canonical);
+        let segs = rtPathSegments(abs);
+        let names: Array<String> = [];
+        let i = 0;
+        while i < segs.length() {
+            if segs[i] != "" {
+                names.push(segs[i]);
+            }
+            i = i + 1;
+        }
+        if names.length() > 0 {
+            let name = names[names.length() - 1];
+            if rtEqIgnoreAsciiCase(name, "Project.config") {
+                return true;
+            }
+            if rtEqIgnoreAsciiCase(name, "Project.deplock") {
+                return true;
+            }
+        }
+        let hasGit = false;
+        let hasRnx = false;
+        let hasTarget = false;
+        let j = 0;
+        while j < names.length() {
+            let s = names[j];
+            if rtEqIgnoreAsciiCase(s, ".git") {
+                hasGit = true;
+            } else if rtEqIgnoreAsciiCase(s, ".rnx") {
+                hasRnx = true;
+            } else if rtEqIgnoreAsciiCase(s, "target") {
+                hasTarget = true;
+            }
+            j = j + 1;
+        }
+        if hasGit || hasRnx {
+            return true;
+        }
+        if hasTarget {
+            let parent = rtPathParent(abs);
+            if RtProtectedPath.hasManifestAbove(parent, manifestDirs) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static fn s301Message(display: String): String {
+        return "panic [S301]: Protected Path Violation\n  Attempted modifying access to protected file or directory: '" + display + "'\n  Protected project configurations and VCS metadata cannot be modified at runtime.";
+    }
+
+    static fn checkProtectedWrite(path: String, cwd: String, canonical: String, manifestDirs: Array<String>): Bool {
+        return RtProtectedPath.isProtectedPath(path, cwd, canonical, manifestDirs);
     }
 }

@@ -231,7 +231,7 @@ Without `fn decay(this)`, a self-capturing closure warns as `W104`. A mutual str
 | `S101` | deduced capabilities exceed the `Project.deplock` ledger | approve the capability and re-lock, or remove the use |
 | `S102` | capability outside the `permissions` ceiling | narrow the code or deliberately widen the ceiling |
 | `S201` | delegated argument modified before reaching a sink | pass it through untouched or request the ambient grant |
-| `S301` | dependency code targeting `Project.config`, `Project.deplock`, `.git`, or cache dirs | never target those paths; the abort is the enforcement |
+| `S301` | write to a `Project.config` or `Project.deplock` file (any case), any path with a `.git` or `.rnx` component (any case), or a `target` component under a directory that has a `Project.config` above it | never target those paths; the abort is the enforcement |
 | `S401` | unapproved child process execution | add a covering `process:spawn:<name>` grant with explicit approval |
 | `S501` | capability analysis timeout | split the package into smaller modules; never skip the scan |
 
@@ -321,7 +321,7 @@ Capability and permission failures. The full model (capability grammar, `permiss
 | `S101` | error | capability mismatch: deduced capabilities exceed the `Project.deplock` ledger | approve the capability and re-lock, or remove the offending use |
 | `S102` | error | permission ceiling exceeded: a capability outside the `permissions` ceiling | narrow the package code or deliberately widen the ceiling |
 | `S201` | error | untrusted path mutation: a delegated argument modified before reaching a sink | pass the delegated value through untouched or request the ambient grant |
-| `S301` | runtime trap | protected path violation: dependency code targeting `Project.config`, `Project.deplock`, `.git`, or cache dirs | never target those paths from dependency code; the abort is the intended enforcement |
+| `S301` | runtime trap | protected path violation: write to a `Project.config` or `Project.deplock` file (any case), any path with a `.git` or `.rnx` component (any case), or a `target` component under a directory that has a `Project.config` above it | never target those paths from dependency code; the abort is the intended enforcement |
 | `S401` | runtime trap | unapproved child process execution | add a covering `process:spawn:<name>` grant with explicit approval |
 | `S501` | error | capability analysis timeout | split the package into smaller modules; never skip the scan |
 
