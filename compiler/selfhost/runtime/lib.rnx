@@ -6808,3 +6808,341 @@ export class RtFreelist {
         return this.global.totalLen() + this.cache.totalCount();
     }
 }
+
+export class RtMapEntry {
+    let keyBytes: Array<Int>;
+    let val: Int;
+    let active: Bool;
+
+    init(keyBytes: Array<Int>, val: Int, active: Bool) {
+        this.keyBytes = keyBytes;
+        this.val = val;
+        this.active = active;
+    }
+}
+
+export class RtMapSlot {
+    let hash: Int;
+    let index: Int;
+    let state: Int;
+
+    init(hash: Int, index: Int, state: Int) {
+        this.hash = hash;
+        this.index = index;
+        this.state = state;
+    }
+}
+
+export class RtNativeMap {
+    let entries: Array<RtMapEntry>;
+    let slots: Array<RtMapSlot>;
+    let countVal: Int;
+    let droppedVals: Array<Int>;
+
+    init() {
+        this.entries = [];
+        this.slots = [];
+        let i = 0;
+        while i < 8 {
+            this.slots.push(new RtMapSlot(0, 0, 0));
+            i = i + 1;
+        }
+        this.countVal = 0;
+        this.droppedVals = [];
+    }
+
+    static fn hashOf(bytes: Array<Int>): Int {
+        let h = -3750763034362895579;
+        let i = 0;
+        while i < bytes.length() {
+            h = h ^ (bytes[i] & 255);
+            h = h * 1099511628211;
+            i = i + 1;
+        }
+        return h;
+    }
+
+    static fn hashOfText(text: String): Int {
+        return RtNativeMap.hashOf(rtBytesOfText(text));
+    }
+
+    fn findEntry(keyBytes: Array<Int>, hash: Int): Int {
+        let mask = this.slots.length() - 1;
+        let start = hash & mask;
+        let step = 0;
+        while step < this.slots.length() {
+            let at = (start + step) & mask;
+            let slot = this.slots[at];
+            if slot.state == 0 {
+                return -1;
+            }
+            if slot.state == 1 {
+                if slot.hash == hash {
+                    if rtBytesEq(this.entries[slot.index].keyBytes, keyBytes) {
+                        return slot.index;
+                    }
+                }
+            }
+            step = step + 1;
+        }
+        return -1;
+    }
+
+    fn place(hash: Int, index: Int): Void {
+        let mask = this.slots.length() - 1;
+        let start = hash & mask;
+        let step = 0;
+        while step < this.slots.length() {
+            let at = (start + step) & mask;
+            if this.slots[at].state != 1 {
+                this.slots[at] = new RtMapSlot(hash, index, 1);
+                return;
+            }
+            step = step + 1;
+        }
+    }
+
+    fn grow(): Array<Int> {
+        let remap: Array<Int> = [];
+        let fresh: Array<RtMapEntry> = [];
+        let i = 0;
+        while i < this.entries.length() {
+            let entry = this.entries[i];
+            if entry.active {
+                remap.push(fresh.length());
+                fresh.push(entry);
+            } else {
+                remap.push(-1);
+            }
+            i = i + 1;
+        }
+        this.entries = fresh;
+        let liveHashes: Array<Int> = [];
+        let liveIndexes: Array<Int> = [];
+        let s = 0;
+        while s < this.slots.length() {
+            let slot = this.slots[s];
+            if slot.state == 1 {
+                liveHashes.push(slot.hash);
+                liveIndexes.push(remap[slot.index]);
+            }
+            s = s + 1;
+        }
+        let newLen = this.slots.length();
+        while this.countVal * 4 > newLen * 3 {
+            newLen = newLen * 2;
+        }
+        let newSlots: Array<RtMapSlot> = [];
+        let q = 0;
+        while q < newLen {
+            newSlots.push(new RtMapSlot(0, 0, 0));
+            q = q + 1;
+        }
+        this.slots = newSlots;
+        let k = 0;
+        while k < liveHashes.length() {
+            this.place(liveHashes[k], liveIndexes[k]);
+            k = k + 1;
+        }
+        return remap;
+    }
+
+    fn setBytes(keyBytes: Array<Int>, val: Int): Void {
+        let hash = RtNativeMap.hashOf(keyBytes);
+        let at = this.findEntry(keyBytes, hash);
+        if at >= 0 {
+            this.entries[at].val = val;
+            return;
+        }
+        let ix = this.entries.length();
+        this.entries.push(new RtMapEntry(rtLossyUtf8(keyBytes), val, true));
+        this.countVal = this.countVal + 1;
+        if this.countVal * 4 > this.slots.length() * 3 {
+            let remap = this.grow();
+            ix = remap[ix];
+        }
+        this.place(hash, ix);
+    }
+
+    fn set(key: String, val: Int): Void {
+        this.setBytes(rtBytesOfText(key), val);
+    }
+
+    fn getBytes(keyBytes: Array<Int>): Int {
+        let hash = RtNativeMap.hashOf(keyBytes);
+        let at = this.findEntry(keyBytes, hash);
+        if at < 0 {
+            return 0;
+        }
+        return this.entries[at].val;
+    }
+
+    fn get(key: String): Int {
+        return this.getBytes(rtBytesOfText(key));
+    }
+
+    fn hasBytes(keyBytes: Array<Int>): Bool {
+        let hash = RtNativeMap.hashOf(keyBytes);
+        return this.findEntry(keyBytes, hash) >= 0;
+    }
+
+    fn has(key: String): Bool {
+        return this.hasBytes(rtBytesOfText(key));
+    }
+
+    fn deleteBytes(keyBytes: Array<Int>): Bool {
+        let hash = RtNativeMap.hashOf(keyBytes);
+        let mask = this.slots.length() - 1;
+        let start = hash & mask;
+        let step = 0;
+        while step < this.slots.length() {
+            let at = (start + step) & mask;
+            let slot = this.slots[at];
+            if slot.state == 0 {
+                return false;
+            }
+            if slot.state == 1 {
+                if slot.hash == hash {
+                    if rtBytesEq(this.entries[slot.index].keyBytes, keyBytes) {
+                        slot.state = 2;
+                        this.entries[slot.index].active = false;
+                        this.countVal = this.countVal - 1;
+                        return true;
+                    }
+                }
+            }
+            step = step + 1;
+        }
+        return false;
+    }
+
+    fn delete(key: String): Bool {
+        return this.deleteBytes(rtBytesOfText(key));
+    }
+
+    fn len(): Int {
+        return this.countVal;
+    }
+
+    fn clear(): Void {
+        this.entries = [];
+        let i = 0;
+        while i < this.slots.length() {
+            this.slots[i] = new RtMapSlot(0, 0, 0);
+            i = i + 1;
+        }
+        this.countVal = 0;
+    }
+
+    fn keysText(): Array<String> {
+        let out: Array<String> = [];
+        let i = 0;
+        while i < this.entries.length() {
+            if this.entries[i].active {
+                out.push(rtTextOfBytes(this.entries[i].keyBytes));
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn keysBytes(): Array<Array<Int>> {
+        let out: Array<Array<Int>> = [];
+        let i = 0;
+        while i < this.entries.length() {
+            if this.entries[i].active {
+                out.push(rtCopyBytes(this.entries[i].keyBytes));
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn values(): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.entries.length() {
+            if this.entries[i].active {
+                out.push(this.entries[i].val);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn slotLen(): Int {
+        return this.slots.length();
+    }
+
+    fn entryCount(): Int {
+        return this.entries.length();
+    }
+
+    fn cloneMap(): RtNativeMap {
+        let out = new RtNativeMap();
+        out.slots = [];
+        let s = 0;
+        while s < this.slots.length() {
+            let slot = this.slots[s];
+            out.slots.push(new RtMapSlot(slot.hash, slot.index, slot.state));
+            s = s + 1;
+        }
+        let i = 0;
+        while i < this.entries.length() {
+            let entry = this.entries[i];
+            out.entries.push(new RtMapEntry(rtCopyBytes(entry.keyBytes), entry.val, entry.active));
+            i = i + 1;
+        }
+        out.countVal = this.countVal;
+        return out;
+    }
+}
+
+export class RtOptNativeMap {
+    let ok: Bool;
+    let map: RtNativeMap;
+
+    init(ok: Bool, map: RtNativeMap) {
+        this.ok = ok;
+        this.map = map;
+    }
+}
+
+export class RtNativeMapTable {
+    let states: Array<RtNativeMap>;
+    let present: Array<Bool>;
+    let freeList: Array<Int>;
+    let nextId: Int;
+
+    init() {
+        this.states = [];
+        this.present = [];
+        this.freeList = [];
+        this.nextId = 0;
+    }
+
+    fn alloc(): Int {
+        if this.freeList.length() > 0 {
+            let idx = rtPopInt(this.freeList);
+            this.states[idx] = new RtNativeMap();
+            this.present[idx] = true;
+            return idx;
+        }
+        let id = this.nextId;
+        this.nextId = this.nextId + 1;
+        this.states.push(new RtNativeMap());
+        this.present.push(true);
+        return id + 1;
+    }
+
+    fn stateOf(id: Int): RtOptNativeMap {
+        let idx = id - 1;
+        if idx < 0 || idx >= this.states.length() {
+            return new RtOptNativeMap(false, new RtNativeMap());
+        }
+        if !this.present[idx] {
+            return new RtOptNativeMap(false, new RtNativeMap());
+        }
+        return new RtOptNativeMap(true, this.states[idx]);
+    }
+}

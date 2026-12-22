@@ -1671,6 +1671,288 @@ install; manual 01a ("Prelude and Intrinsics") updates the
 panic-handler registration paths and the allocation-failure
 rule for handlers.
 
+## Slice 10k (first chunk): `native/collections` survey and chunk plan
+
+Survey of `compiler/runtime/src/native/collections.rs` (11,931 lines at
+HEAD e3b626e2, 88 `#[test]` functions, 185 `#[no_mangle]` occurrences
+counting both cfg copies). The file is two near-duplicate trees: the
+hosted module `host_items` (lines 1-6662, `#[cfg(not(feature =
+"freestanding"))]`) and the freestanding floor (lines 6666-11929,
+`#[cfg(feature = "freestanding")]`), re-exported at the end. Where the
+freestanding copy of a representation exists, its logic was checked
+against the hosted copy: for `NativeMapState` they are identical apart
+from the lock type (`RwLock` hosted, `SpinMutex` freestanding), so the
+port targets the shared logic once.
+
+Hosted structure map, by area and status against the earlier slices:
+
+- Byte buffers (lines 15-425): `ByteBufferState`/`ByteData`
+  (inline-vs-owned storage), `bytes_alloc_impl` (freelist-or-alloc
+  routing on `freelist_span_for_size`, zero-fill, the 10j
+  `byte buffer out of memory` panic), range-checked LE/BE
+  read/write, `copy_within`, string read/write, the
+  `bytes_read_int!`/`bytes_write_int!` macro families (sign/zero
+  extension at 1/2/4/8 bytes) and f32/f64 LE/BE bit accessors, and the
+  `rnx_bytes_to_array`/`from_array` conversions. Substrate:
+  allocation routing (10h freelist logic now exists in rnx shape) and
+  raw block layout. Deferred whole to 10l as chunk 2: it is the next
+  largest self-contained piece, but its `to_array`/`from_array`
+  conversions cross into the native array layout below, so it lands
+  cleaner paired with that decision.
+- Generic maps (lines 426-1062): `GKey`/`GVal` reprs, the
+  `SplitMixHasher`/`SplitMixBuild` index hasher (fixed seed
+  `0x9E3779B97F4A7C15`, so the Rust `HashMap` traversal used only for
+  lookup never leaks into observable order; iteration is the entry
+  list), `GenericMapState` list logic and the `rnx_gmap_*` C API,
+  including the tape-handle fast paths (`tape_read`/`tape_has_key`
+  via `tape_resolve_fast`). Already ported in 10d as `RtGMapState`
+  over `RtValue` keys (list lookup instead of the hash index, which
+  is unobservable). The tape fast-path branch and the C-API release
+  cascade stay machine glue. Not re-ported here.
+- JSON over native values (lines 1064-1768): sharded json-map
+  registry (64 `RwLock` shards), tape upgrade/free, `JsonSink` and
+  escape/float formatting, `rnx_json_stringify*`. The tape-side
+  writer was ported in 10b; the native `Any`-word writer and the
+  upgraded-map registry are machine/substrate glue. Deferred whole.
+- GenRef slot table (lines 2228-2447 and the C API at 2917-3035):
+  sharded `GenSlot` chunks (`Arc<[GenSlot]>` pool, epoch-checked
+  reads, `AtomicUsize` active counts, spin-wait unpin). The
+  slot/epoch arithmetic is `(a)`-shaped, but chunk sharing, the
+  pin/wait atomics and pointer identity are substrate. Deferred to
+  the sync/substrate slice; only its interaction with map values
+  (values are opaque words here) matters for this chunk.
+- Native string maps (lines 2449-2798): `NativeMapState` +
+  `NativeMapStateInner` + `MapEntry`/`MapSlot`, FNV-1a hashing, the
+  `rnx_map_*` C API and `rnx_release_map`. This is chunk 1 (below).
+  Its handle table `MapTable` lives in `value.rs` (lines 1459-1582)
+  and was deferred in 10d explicitly as "native collections
+  substrate"; it lands with chunk 1.
+- Lock registries (lines 2802-2915): `MUTEX_CACHE`/`RWLOCK_CACHE`
+  thread-local caches over `sync.rs` entries. Substrate
+  (`native/sync`), out of scope.
+- Native arrays (lines 3243-3485, plus checked accessors at
+  5266-5430): inline-vs-separate data, `arr_header_size`, growth in
+  `rnx_array_push` (the 10j audit site), slice/pop semantics, and
+  `rnx_release_array` running the element dtor in index order before
+  freeing storage then header. Layout is raw-pointer arithmetic
+  against `common.rs` headers; the 10d `RtArrayTable` already models
+  the interpreter-side slot table, which is a different
+  representation. Deferred whole to 10l paired with byte buffers.
+- `Any` boxing and heap tracking (lines 3487-4230): inline encodings,
+  `BoxSet` (open-addressing address set, 64 shards), `HEAP_TRACK`
+  sharded `HashMap<usize, TrackInfo, SplitMixBuild>`, cycle-suspect
+  dry runs. Address-keyed and lock-sharded; the set/growth logic is
+  portable in principle but observable dumps would be
+  address-normalization exercises, not representation logic.
+  Deferred whole.
+- Errors, type names, fatal spans (lines 4231-4578): pending-error
+  atomics, `ERROR_NAMES`, sharded type-name table. Registry/glue
+  shaped; deferred.
+- `rnx_any_retain/release` cascade (lines 4579-4677): inline words
+  return immediately; boxed words decrement a box count and, at
+  zero, release a boxed string payload, unregister and free;
+  heap-tracked words take the tracked release and `heap_destroy`
+  cascade. The order is logic, but every step consults substrate
+  registries (`HEAP_TRACK`, `BoxSet`, `common.rs` counts). Deferred
+  as a named cascade chunk after the tables it consults.
+- JIT epoch residency and closure machinery (lines 4694-5265):
+  epoch cells, span registry, closure boxes and capture descriptors,
+  `release_capture` cascade (dtor or GenRef-skip by capture kind).
+  Substrate (JIT code residency) and machine glue; deferred whole.
+- Tests inside the file (88 total): two hosted test modules early
+  (common-adjacent, lines 1770-2226), then per-area modules
+  (genref 3037-3242, arrays 5431-5575, floats 5576-5614, maps/gmap
+  5615-5715, any-box 5716-6020, jit-epoch 6021-6228, fatal 6229-6262,
+  cycle suspects 6263-6686). Only the map module ports 1:1 here.
+
+Boundary to `machine/` and to the `Shared<T>` substrate (the
+10d deferral): `value.rs` `Shared<T>`/`HeapGuard` (lines 772-970)
+wrap the arena/array/generic-map tables behind a thread-token fast
+path (owner claim via CAS, callback nesting depth, slow mutex
+fallback). `NativeMapState` is not behind `Shared`: it carries its
+own `RwLock<NativeMapStateInner>` (hosted) and `MapTable` carries an
+`Arc<Mutex<MapState>>`. So the map chunk's substrate boundary is
+exactly two named locks, both explicit-sink in the port: the inner
+read/write lock (Rust `RwLock` read/write scopes; the port is the
+single-threaded explicit-instance model used since 10d, with lock
+acquisition named as the substrate call it replaces) and the
+`MapTable` mutex (same treatment, matching `RtGenericMapTable`).
+`Shared<T>` does not fall out of this chunk: nothing in the map
+path reads a strong count or a thread token, and its fast path
+belongs with the arena/array tables it already wraps. It stays
+deferred named, with the pure `enter` decision table (input:
+active-owner, strong count, mutating, callback) as the recorded
+future port shape. `drop_value` machine glue likewise stays out:
+the map stores opaque `u64` value words and its Rust logic never
+releases them (update, delete, clear, grow-compaction and
+`rnx_release_map` all drop the word without a release call), so the
+cascade order for this chunk is exactly that absence, pinned by a
+sink that must stay empty. Cross-module check: `RtValue` words from
+the 10d fixtures feed map values through their canonical encoding,
+standing in for the opaque Rust `u64` reprs.
+
+Finding (pre-existing Rust bug, proven on the real logic): the
+`find`/`delete_inner` probe loops terminate only on an `Empty`
+slot or a match, and nothing maintains an Empty-slot invariant.
+`set` grows at `count * 4 > slots * 3` (live count only), `delete`
+turns slots `Dead`, and `place` takes the first non-`Live` slot in
+probe order, so `Dead` slots can persist while the last `Empty`
+slots are filled: six inserts into the initial 8-slot table, two
+deletes, and two inserts whose hashes probe to the empties first
+leave `LLDDLLLL` (live 6, dead 2, empty 0). Any absent-key
+`get`/`has`/`delete`/`set` then loops forever. Reproduced against
+the extracted real `NativeMapStateInner` (bounded timeout, killed
+mid-call) and by exact simulation. The port bounds its probes at
+one full table cycle and returns a miss where Rust hangs; that
+divergence is pinned by a test and is the only intended one. The
+differential corpus seeds below were verified hang-free (all 40
+generated twice before committing), and the bench drivers carry an
+explicit clear guard for the no-Empty state so neither side hangs.
+
+Chunk 1 plan (this slice), lands top-down:
+
+1. `RtNativeMap` in `lib.rnx`: `MapEntry`/`MapSlot` analogues over
+   byte-array keys (lossy-stored exactly as Rust `String::from_utf8_lossy`
+   stores them, via the 10d `rtLossyUtf8`), the FNV-1a hash
+   (`0xCBF29CE484222325`, prime `0x100000001B3`, wrapping), open
+   addressing with linear probing over a power-of-two slot table
+   starting at 8, `find`/`place`/`grow` transcribed branch for
+   branch (growth threshold `count * 4 > slots * 3`, compaction of
+   dead entries on grow, live-slot reinsertion in old slot order,
+   clear keeping slot capacity), and insertion-ordered
+   `keys`/`values` over active entries. Iteration order is
+   deterministic in Rust (entry-list order; the slot table is
+   lookup-only), and the oracle runs twice to prove it.
+2. `RtNativeMapTable` (`MapTable` analogue): the `value.rs`
+   id-plus-one handles, LIFO free list, and `alloc` transcribed
+   exactly, including its free-list branch, which returns the raw
+   pooled index where the fresh branch returns index-plus-one.
+   `MapTable` exposes no remove operation today, so that branch is
+   unreachable through the current Rust API; the port transcribes it
+   for fidelity and the divergence becomes observable only if a
+   Rust-side remove lands.
+3. The map Rust tests 1:1 (`insert_get_update_delete`,
+   `insertion_order_and_resize`), a seeded-LCG differential corpus
+   against a Rust oracle that `include!`s the real
+   `NativeMapState` inner logic, growth-boundary and tombstone
+   probes, the invalid-UTF-8 lossy-key quirk (a key set by bytes is
+   stored lossy and therefore not findable by its original bytes),
+   and a throughput bench against the oracle.
+
+Deferred named, whole areas: byte buffers (chunk 2 candidate,
+paired with the native array layout decision), native array
+layout/growth/release cascade, `BoxSet`/`HEAP_TRACK` address sets,
+GenRef slot table and pin/wait substrate, closure capture/release
+cascades, `rnx_any_*` release cascade over its registries, JSON
+native writer and upgraded-map registry, error/type-name
+registries, lock caches (`native/sync`), `Shared<T>` fast path,
+pretty/`PrettyCtx`, and the freestanding copies beyond the shared
+map logic.
+
+Landed disposition for chunk 1: items 1-3 above are in. `lib.rnx`
+gains `RtMapEntry`, `RtMapSlot`, `RtNativeMap` (entries/slots/count
+mirroring `NativeMapStateInner`, `findEntry`/`place`/`grow`
+transcribed branch for branch, lossy key storage through the 10d
+`rtLossyUtf8`, insertion-ordered `keysText`/`keysBytes`/`values`,
+deep `cloneMap`), `RtOptNativeMap`, and `RtNativeMapTable` (the
+`value.rs` `MapTable` handle layer). The inner `RwLock` and the
+table `Mutex` are the named substrate boundary, in the
+single-threaded explicit-instance model used since 10d: lock
+acquisition is the substrate call the model replaces, and no lock
+state is observable in any dump. `droppedVals` is the release
+sink: the Rust map logic releases no values on update, delete,
+clear, grow-compaction or map release, so the sink stays empty by
+construction and the corpus dumps pin that. Item 3 of the brief
+(`Shared<T>` fast path) did not fall out: the map path never reads
+a strong count or thread token (see the survey boundary above), so
+it stays deferred named with its decision-table shape recorded.
+
+Equivalence evidence:
+
+- The oracle (`target/10k-out/`, gitignored, removed after this
+  slice) was a single-file rustc build (edition 2024) extracting
+  the real logic verbatim: `fnv1a`/`fnv1a_bytes`, `SlotState`,
+  `MapSlot`, `MapEntry`, `NativeMapStateInner` (struct plus impl,
+  collections.rs lines 2421-2453, 2473-2478, 2553-2682) behind a
+  small driver. It generated the committed corpus in
+  `tests/map_fixtures/` (40 cases, seeds `1000 + i * 7919`,
+  120 seeded-LCG ops each mixing set/get/delete/has/clear/iterate
+  over a 26-key pool including empty, long, unicode and
+  invalid-UTF-8 byte keys). Per-op traces pin length and slot
+  capacity after every op; final dumps pin entries (stored key
+  bytes, active flag, signed value), slots (state, hash, index)
+  and insertion-ordered keys/values. Generation ran twice with
+  byte-identical output, which is the iteration-order evidence:
+  order is the entry list and is deterministic (the slot table is
+  lookup-only; growth reinserts in old slot order but `keys`
+  reads entries, so slot order never surfaces except in the slot
+  dump itself, which matches anyway).
+- Always-on: `tests/native_map_oracle.rnx` recomputes all 40
+  traces and compares byte for byte. Gated direction
+  (`RNX_10K_DUMP_DIR`) writes the same dumps; diffed against a
+  fresh oracle generation and against the committed fixtures:
+  0 mismatches both ways.
+- Ported Rust tests 1:1 in `tests/native_map.rnx`:
+  `insert_get_update_delete`, `insertion_order_and_resize`, plus
+  growth-threshold, clear-capacity, tombstone, lossy-key,
+  bounded-probe, clone, sink, table-handle and RtValue-key
+  crossover tests (the last feeds 10d `RtValue` str bytes and
+  `RtGMapKey` bytes into map ops).
+- Regenerate: extract the three ranges above into a module with
+  no imports (the logic is std-only), add a driver implementing
+  the op spec in `tests/native_map_oracle.rnx` (draw order:
+  kind draw, pool draw, invalid-key draw only when the pool draw
+  selects key 25), build with `rustc --edition 2024 -O`, run
+  `gen` for 40 cases. The committed fixtures are the contract.
+
+Perf: same op sequence on both sides (LCG seed 424242, 300 rounds
+x 2,000 ops on a fresh map, clear guard when no slot is Empty,
+600,000 ops total; `tests/bench_native_map.rnx` against the
+oracle `bench` mode). Checksums agree (`000000000c67349e`).
+
+- Rust oracle (release): 103 ms.
+- rnx port (JIT): about 1.9 s, roughly 18x the oracle. The gap is
+  per-op byte-array key materialization and linear slot scans in
+  the guard, against in-place Rust slices; the table logic itself
+  is identical work.
+
+Deviations and new findings:
+
+- The no-Empty-slot hang above is the one behavioral divergence:
+  the port bounds probes at one full table cycle and returns a
+  miss where Rust loops forever. Pinned by
+  `noEmptySlotProbeIsBounded`. A Rust-side fix (maintain an
+  Empty invariant, or bound the probe) is a separate decision;
+  this port does not change Rust behavior for reachable states.
+- `MapTable.alloc` free-list branch returns the raw pooled index
+  (fresh branch returns index-plus-one) and is unreachable today
+  because `MapTable` has no remove operation. Transcribed
+  exactly; if a Rust remove lands, the reused handle resolves one
+  slot low and that becomes observable.
+- `get` returns the 0 word for absent keys exactly as Rust
+  `get_inner` does; legitimate stored 0 values are distinguished
+  through `has`, as in Rust.
+- No Rust sources were touched; no minimal hook in
+  `collections.rs` was needed. The `native/sync` lock caches,
+  `Shared<T>`, GenRef substrate, byte buffers, native array
+  layout, and the `Any`/closure cascades remain deferred as
+  listed in the survey.
+
+Verification: bounded `rnx test --project runtime` from
+`compiler/selfhost` passes 99 tests (86 prior + 11 map tests +
+oracle corpus + bench), `rnx fmt --check` clean on all touched
+files. Files: `lib.rnx` (+338 lines), `tests/native_map.rnx`
+(248), `tests/native_map_oracle.rnx` (235),
+`tests/bench_native_map.rnx` (116), `tests/map_fixtures/`
+(40 files), this README section.
+
+Recommended 10l: byte buffers paired with the native array
+layout/growth/release decisions (the `to_array`/`from_array`
+crossings make them one coherent chunk), then the `Shared<T>`
+decision-table port over the 10d tables with explicit `Mutex`
+substrate calls. The Rust `find` hang wants a Rust-side decision
+before any caller relies on delete-heavy 8-slot tables.
+
 ## Recommended 10k slice
 
 The `native/collections` representation port proper over P1+P3

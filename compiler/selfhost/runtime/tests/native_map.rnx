@@ -1,0 +1,248 @@
+//! Phase 10k tests for the native/collections.rs NativeMapState port.
+//!
+//! Ported 1:1 from the Rust map test module (collections.rs):
+//! insert_get_update_delete, insertion_order_and_resize. The remaining
+//! tests pin behavior the Rust tests leave implicit: growth thresholds,
+//! tombstone retention, the lossy-key storage quirk, the empty dropped
+//! sink, clone independence, MapTable handles, RtValue-key crossover,
+//! and the bounded-probe divergence where the Rust find loop hangs (see
+//! README slice 10k).
+import {
+    RtGMapKey,
+    RtNativeMap,
+    RtNativeMapTable,
+    RtValues
+} from "../lib";
+
+fn padKey(i: Int): String {
+    if i < 10 {
+        return "k0" + i.toString();
+    }
+    return "k" + i.toString();
+}
+
+fn countEmpties(m: RtNativeMap): Int {
+    let n = 0;
+    let i = 0;
+    while i < m.slots.length() {
+        if m.slots[i].state == 0 {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+test fn insertGetUpdateDelete(): Void {
+    let m = new RtNativeMap();
+    assert(m.slotLen() == 8, "fresh map has 8 slots");
+    assert(m.len() == 0, "fresh map empty");
+    assert(!m.has("a"), "absent a");
+    assert(m.get("a") == 0, "get absent returns 0");
+    m.set("a", 10);
+    m.set("b", 20);
+    assert(m.has("a"), "has a");
+    assert(m.get("a") == 10, "get a");
+    assert(m.len() == 2, "len 2");
+    m.set("a", 11);
+    assert(m.get("a") == 11, "updated a");
+    assert(m.len() == 2, "len still 2 after update");
+    assert(m.delete("a"), "delete a");
+    assert(!m.has("a"), "a gone");
+    assert(m.get("a") == 0, "get deleted returns 0");
+    assert(!m.delete("a"), "second delete false");
+    assert(m.len() == 1, "len 1");
+    m.clear();
+    assert(m.len() == 0, "cleared");
+    assert(!m.has("b"), "b gone after clear");
+}
+
+test fn insertionOrderAndResize(): Void {
+    let m = new RtNativeMap();
+    let i = 0;
+    while i < 64 {
+        m.set(padKey(i), 100 + i);
+        i = i + 1;
+    }
+    assert(m.len() == 64, "len 64");
+    let j = 0;
+    while j < 64 {
+        assert(m.get(padKey(j)) == 100 + j, "get k");
+        j = j + 1;
+    }
+    let keys = m.keysText();
+    assert(keys.length() == 64, "keys 64");
+    assert(keys[0] == "k00", "first key k00");
+    assert(keys[63] == "k63", "last key k63");
+    assert(m.delete("k00"), "delete k00");
+    let keys2 = m.keysText();
+    assert(keys2.length() == 63, "keys 63 after delete");
+    assert(keys2[0] == "k01", "first key now k01");
+    let vals = m.values();
+    assert(vals.length() == 63, "vals 63");
+    assert(vals[0] == 101, "first val 101");
+}
+
+test fn growthThresholds(): Void {
+    assert(RtNativeMap.hashOf([]) == -3750763034362895579, "fnv offset basis on empty key");
+    let m = new RtNativeMap();
+    let i = 0;
+    while i < 6 {
+        m.set("g" + i.toString(), i);
+        i = i + 1;
+    }
+    assert(m.slotLen() == 8, "6 live still 8 slots");
+    m.set("g6", 6);
+    assert(m.slotLen() == 16, "7th insert grows to 16");
+    let j = 7;
+    while j < 12 {
+        m.set("g" + j.toString(), j);
+        j = j + 1;
+    }
+    assert(m.slotLen() == 16, "12 live still 16 slots");
+    m.set("g12", 12);
+    assert(m.slotLen() == 32, "13th insert grows to 32");
+    assert(m.len() == 13, "13 entries");
+    assert(m.get("g12") == 12, "newest after grow");
+    assert(m.get("g0") == 0, "oldest after grow, value legitimately 0");
+    assert(m.has("g0"), "value 0 still has");
+}
+
+test fn clearKeepsSlotCapacity(): Void {
+    let m = new RtNativeMap();
+    let i = 0;
+    while i < 20 {
+        m.set("c" + i.toString(), i * 3);
+        i = i + 1;
+    }
+    assert(m.slotLen() == 32, "grown to 32 slots");
+    m.clear();
+    assert(m.len() == 0, "clear empties");
+    assert(m.entryCount() == 0, "clear drops entries");
+    assert(m.slotLen() == 32, "clear keeps slot capacity");
+    assert(countEmpties(m) == 32, "all slots empty after clear");
+    m.set("again", 42);
+    assert(m.get("again") == 42, "usable after clear");
+    assert(m.slotLen() == 32, "no shrink on reinsert");
+}
+
+test fn tombstonesRetainedUntilGrow(): Void {
+    let m = new RtNativeMap();
+    m.set("a", 1);
+    m.set("b", 2);
+    m.set("c", 3);
+    assert(m.delete("b"), "delete b");
+    let keys = m.keysText();
+    assert(keys.length() == 2, "keys skip tombstone");
+    assert(keys[0] == "a" && keys[1] == "c", "order skips deleted");
+    assert(m.entryCount() == 3, "dead entry retained");
+    m.set("b", 22);
+    let keys2 = m.keysText();
+    assert(keys2.length() == 3, "reinserted b active");
+    assert(keys2[2] == "b", "reinsert appends at end");
+    assert(m.get("b") == 22, "reinserted value");
+    assert(m.entryCount() == 4, "reinsert is a fresh entry");
+}
+
+test fn lossyKeyStorageQuirk(): Void {
+    let m = new RtNativeMap();
+    let raw: Array<Int> = [255, 65];
+    m.setBytes(raw, 7);
+    assert(m.len() == 1, "invalid key stored once");
+    assert(!m.hasBytes(raw), "original invalid bytes do not find");
+    assert(m.getBytes(raw) == 0, "get by original bytes misses");
+    let stored = m.keysBytes();
+    assert(stored.length() == 1, "one stored key");
+    assert(stored[0].length() == 4, "lossy replacement is 3 bytes plus A");
+    assert(stored[0][0] == 239 && stored[0][1] == 191 && stored[0][2] == 189 && stored[0][3] == 65, "lossy stored bytes");
+    m.setBytes(raw, 8);
+    assert(m.len() == 2, "second set by original bytes appends duplicate");
+    let stored2 = m.keysBytes();
+    assert(stored2.length() == 2, "two lossy entries");
+    assert(stored2[1][0] == 239 && stored2[1][3] == 65, "duplicate also lossy");
+}
+
+test fn noEmptySlotProbeIsBounded(): Void {
+    let m = new RtNativeMap();
+    let names: Array<String> = ["key0", "key1", "key2", "key3", "key4", "key5"];
+    let i = 0;
+    while i < names.length() {
+        m.set(names[i], 1);
+        i = i + 1;
+    }
+    assert(m.delete("key2"), "delete key2");
+    assert(m.delete("key5"), "delete key5");
+    m.set("key12", 1);
+    m.set("key13", 1);
+    assert(countEmpties(m) == 0, "no empty slot remains");
+    assert(!m.has("absent-key"), "absent has returns false instead of hanging");
+    assert(m.get("absent-key") == 0, "absent get returns 0 instead of hanging");
+    assert(!m.delete("absent-key"), "absent delete returns false instead of hanging");
+    m.set("absent-key", 3);
+    assert(m.has("absent-key"), "absent set recovers through grow");
+    assert(m.get("absent-key") == 3, "absent set value stored");
+    assert(m.slotLen() == 16, "recovery insert grew the table");
+}
+
+test fn cloneIsIndependent(): Void {
+    let m = new RtNativeMap();
+    m.set("a", 1);
+    m.set("b", 2);
+    let c = m.cloneMap();
+    c.set("a", 99);
+    assert(c.delete("b"), "clone deletes b");
+    assert(m.get("a") == 1, "original keeps a value");
+    assert(m.has("b"), "original keeps b");
+    assert(c.get("a") == 99, "clone has new a value");
+    assert(c.len() == 1, "clone len");
+    assert(m.len() == 2, "original len");
+}
+
+test fn droppedSinkStaysEmpty(): Void {
+    let m = new RtNativeMap();
+    m.set("x", 10);
+    m.set("x", 11);
+    assert(m.droppedVals.length() == 0, "update releases nothing");
+    assert(m.delete("x"), "delete x");
+    assert(m.droppedVals.length() == 0, "delete releases nothing");
+    let i = 0;
+    while i < 30 {
+        m.set("s" + i.toString(), i);
+        i = i + 1;
+    }
+    assert(m.slotLen() == 64, "grown through release-free compaction");
+    assert(m.droppedVals.length() == 0, "grow releases nothing");
+    m.clear();
+    assert(m.droppedVals.length() == 0, "clear releases nothing");
+}
+
+test fn nativeMapTableHandles(): Void {
+    let t = new RtNativeMapTable();
+    let first = t.alloc();
+    let second = t.alloc();
+    assert(first == 1, "first handle 1");
+    assert(second == 2, "second handle 2");
+    let got = t.stateOf(first);
+    assert(got.ok, "first state present");
+    got.map.set("h", 5);
+    assert(got.map.get("h") == 5, "state usable through handle");
+    let other = t.stateOf(second);
+    assert(other.ok, "second state present");
+    assert(!other.map.has("h"), "states are independent");
+    assert(!t.stateOf(0).ok, "handle 0 resolves nothing");
+    assert(!t.stateOf(99).ok, "unknown handle resolves nothing");
+    assert(!t.stateOf(-3).ok, "negative handle resolves nothing");
+}
+
+test fn rtValueKeysCrossCheck(): Void {
+    let m = new RtNativeMap();
+    let alpha = RtValues.strOf("alpha");
+    let beta = RtValues.strOf("beta");
+    m.setBytes(alpha.bytes, 111);
+    m.setBytes(beta.bytes, 222);
+    assert(m.getBytes(RtValues.strOf("alpha").bytes) == 111, "RtValue str bytes key roundtrip");
+    assert(m.getBytes(beta.bytes) == 222, "second RtValue key");
+    let gkey = RtGMapKey.keyStr("alpha");
+    assert(m.hasBytes(gkey.bytes), "generic map key bytes hit native map");
+    assert(m.len() == 2, "two cross-module keys");
+}

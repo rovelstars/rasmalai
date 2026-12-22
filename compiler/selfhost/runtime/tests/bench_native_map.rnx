@@ -1,0 +1,116 @@
+//! Perf smoke for the NativeMapState port (10k). Same op sequence
+//! as the Rust oracle bench mode (target/10k-out/): LCG seed
+//! 424242, 300 rounds of 2,000 ops on a fresh map, with a clear
+//! guard whenever no slot is Empty (the Rust probe loops forever
+//! in that state; see README slice 10k). The xor checksum must
+//! match the oracle value 000000000c67349e.
+import {
+    RtNativeMap
+} from "../lib";
+import { Clock } from "@std/time";
+import { ByteBuffer } from "@std/bytes";
+
+class BenchLcg {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = this.seed * 6364136223846793005 + 1442695040888963407;
+        return (this.seed >> 33) & 2147483647;
+    }
+}
+
+fn benchKeyFor(kp: Int, r3: Int): Array<Int> {
+    if kp < 22 {
+        return ByteBuffer.fromString("key" + kp.toString()).toArray();
+    }
+    if kp == 22 {
+        return[];
+    }
+    if kp == 23 {
+        return ByteBuffer.fromString("longkey-abcdefghijabcdefghijabcdefghijab").toArray();
+    }
+    if kp == 24 {
+        return ByteBuffer.fromString("k\u{e9}y" + kp.toString()).toArray();
+    }
+    let out: Array<Int> = [];
+    out.push(255);
+    out.push(r3 % 256);
+    out.push(128 + (r3 % 64));
+    return out;
+}
+
+fn hex16Of(v: Int): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 60;
+    while shift >= 0 {
+        let nib = (v >> shift) & 15;
+        out = out + digits.slice(nib, nib + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn bitOf(b: Bool): Int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+test fn benchNativeMap(): Void {
+    let lcg = new BenchLcg(424242);
+    let acc = 0;
+    let start = Clock.mono();
+    let round = 0;
+    while round < 300 {
+        let m = new RtNativeMap();
+        let op = 0;
+        while op < 2000 {
+            let anyEmpty = false;
+            let s = 0;
+            while s < m.slots.length() {
+                if m.slots[s].state == 0 {
+                    anyEmpty = true;
+                }
+                s = s + 1;
+            }
+            if !anyEmpty {
+                m.clear();
+            }
+            let r1 = lcg.draw();
+            let r2 = lcg.draw();
+            let kind = r1 % 100;
+            let kp = r2 % 26;
+            let r3 = 0;
+            if kp == 25 {
+                r3 = lcg.draw();
+            }
+            let key = benchKeyFor(kp, r3);
+            if kind < 45 {
+                m.setBytes(key, r2 - 1073741824);
+                acc = acc ^ m.len();
+            } else if kind < 65 {
+                acc = acc ^ m.getBytes(key);
+            } else if kind < 80 {
+                acc = acc ^ bitOf(m.deleteBytes(key));
+            } else if kind < 90 {
+                acc = acc ^ bitOf(m.hasBytes(key));
+            } else if kind < 95 {
+                m.clear();
+            } else {
+                acc = acc ^ m.keysBytes().length();
+                acc = acc ^ m.values().length();
+            }
+            op = op + 1;
+        }
+        round = round + 1;
+    }
+    let elapsed = Clock.mono().nanos - start.nanos;
+    println!("rnx nativeMapBench ops=600000 elapsed_ms=" + (elapsed / 1000000).toString() + " checksum=" + hex16Of(acc));
+    assert(hex16Of(acc) == "000000000c67349e", "bench checksum matches oracle");
+}

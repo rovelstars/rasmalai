@@ -1,0 +1,235 @@
+//! Differential dump driver for the native/collections.rs
+//! NativeMapState port (10k). Recomputes seeded LCG op sequences
+//! (120 ops per case, same draws as the Rust oracle under
+//! target/10k-out/) over RtNativeMap and compares the full trace
+//! dump against the committed fixtures in tests/map_fixtures/
+//! (40 cases, produced by an oracle include!-style extraction of
+//! the real NativeMapStateInner logic). With RNX_10K_DUMP_DIR set
+//! it also writes the dumps there for a byte diff against a fresh
+//! oracle generation run.
+import {
+    RtNativeMap
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+
+class MapLcg {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = this.seed * 6364136223846793005 + 1442695040888963407;
+        return (this.seed >> 33) & 2147483647;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "map_fixtures/exp0000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn hexBytes(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i] & 255;
+        out = out + digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1);
+        out = out + digits.slice(b & 15, (b & 15) + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hex16(v: Int): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 60;
+    while shift >= 0 {
+        let nib = (v >> shift) & 15;
+        out = out + digits.slice(nib, nib + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn bit(b: Bool): Int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+fn keyFor(kp: Int, r3: Int): Array<Int> {
+    if kp < 22 {
+        return ByteBuffer.fromString("key" + kp.toString()).toArray();
+    }
+    if kp == 22 {
+        return[];
+    }
+    if kp == 23 {
+        return ByteBuffer.fromString("longkey-abcdefghijabcdefghijabcdefghijab").toArray();
+    }
+    if kp == 24 {
+        return ByteBuffer.fromString("k\u{e9}y" + kp.toString()).toArray();
+    }
+    let out: Array<Int> = [];
+    out.push(255);
+    out.push(r3 % 256);
+    out.push(128 + (r3 % 64));
+    return out;
+}
+
+fn joinHex(lists: Array<Array<Int>>): String {
+    let out = "";
+    let i = 0;
+    while i < lists.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + hexBytes(lists[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn joinInts(vals: Array<Int>): String {
+    let out = "";
+    let i = 0;
+    while i < vals.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + vals[i].toString();
+        i = i + 1;
+    }
+    return out;
+}
+
+fn runCase(seed: Int): String {
+    let m = new RtNativeMap();
+    let lcg = new MapLcg(seed);
+    let out = "CASE seed=" + seed.toString() + " ops=120\n";
+    let i = 0;
+    while i < 120 {
+        let r1 = lcg.draw();
+        let r2 = lcg.draw();
+        let kind = r1 % 100;
+        let kp = r2 % 26;
+        let r3 = 0;
+        if kp == 25 {
+            r3 = lcg.draw();
+        }
+        let key = keyFor(kp, r3);
+        let val = (r2 % 2000000000) - 1000000000 + i;
+        let hv = hexBytes(key);
+        if kind < 45 {
+            m.setBytes(key, val);
+            out = out + "OP" + i.toString() + " set " + hv + " val=" + val.toString() + " len=" + m.len().toString() + " slots=" + m.slotLen().toString() + "\n";
+        } else if kind < 65 {
+            let has = bit(m.hasBytes(key));
+            let v = m.getBytes(key);
+            out = out + "OP" + i.toString() + " get " + hv + " has=" + has.toString() + " val=" + v.toString() + " len=" + m.len().toString() + " slots=" + m.slotLen().toString() + "\n";
+        } else if kind < 80 {
+            let res = bit(m.deleteBytes(key));
+            out = out + "OP" + i.toString() + " del " + hv + " res=" + res.toString() + " len=" + m.len().toString() + " slots=" + m.slotLen().toString() + "\n";
+        } else if kind < 90 {
+            let res = bit(m.hasBytes(key));
+            out = out + "OP" + i.toString() + " has " + hv + " res=" + res.toString() + " len=" + m.len().toString() + " slots=" + m.slotLen().toString() + "\n";
+        } else if kind < 95 {
+            m.clear();
+            out = out + "OP" + i.toString() + " clear len=" + m.len().toString() + " slots=" + m.slotLen().toString() + "\n";
+        } else {
+            out = out + "OP" + i.toString() + " iter keys=" + joinHex(m.keysBytes()) + " vals=" + joinInts(m.values()) + " len=" + m.len().toString() + " slots=" + m.slotLen().toString() + "\n";
+        }
+        i = i + 1;
+    }
+    out = out + "LEN " + m.len().toString() + " SLOTS " + m.slotLen().toString() + " ENTRIES " + m.entryCount().toString() + " DROPPED " + m.droppedVals.length().toString() + "\n";
+    let e = 0;
+    while e < m.entries.length() {
+        let entry = m.entries[e];
+        out = out + "E" + e.toString() + " a=" + bit(entry.active).toString() + " k=" + hexBytes(entry.keyBytes) + " v=" + entry.val.toString() + "\n";
+        e = e + 1;
+    }
+    let s = 0;
+    while s < m.slots.length() {
+        let slot = m.slots[s];
+        let c = "E";
+        if slot.state == 1 {
+            c = "L";
+        } else if slot.state == 2 {
+            c = "D";
+        }
+        out = out + "S" + s.toString() + " " + c + " h=" + hex16(slot.hash) + " ix=" + slot.index.toString() + "\n";
+        s = s + 1;
+    }
+    out = out + "KEYS " + joinHex(m.keysBytes()) + "\n";
+    out = out + "VALS " + joinInts(m.values()) + "\n";
+    out = out + "END\n";
+    return out;
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    let tens = digits.slice(idx / 10, (idx / 10) + 1);
+    let ones = digits.slice(idx % 10, (idx % 10) + 1);
+    let hundreds = digits.slice(idx / 100, (idx / 100) + 1);
+    let thousands = digits.slice(idx / 1000, (idx / 1000) + 1);
+    if idx >= 1000 {
+        return thousands + hundreds + tens + ones;
+    }
+    if idx >= 100 {
+        return "0" + hundreds + tens + ones;
+    }
+    if idx >= 10 {
+        return "00" + tens + ones;
+    }
+    return "000" + ones;
+}
+
+test fn nativeMapOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10K_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let idx = 0;
+    while idx < 40 {
+        let seed = 1000 + idx * 7919;
+        let dump = runCase(seed);
+        let expect = readText(root + "map_fixtures/exp" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        assert(dump == expect, "map corpus case " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/exp" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        idx = idx + 1;
+    }
+}

@@ -1,0 +1,146 @@
+CASE seed=64352 ops=120
+OP0 clear len=0 slots=8
+OP1 del 6b657931 res=0 len=0 slots=8
+OP2 iter keys= vals= len=0 slots=8
+OP3 clear len=0 slots=8
+OP4 set 6b657937 val=-361954815 len=1 slots=8
+OP5 get 6b657932 has=0 val=0 len=1 slots=8
+OP6 del 6b65793133 res=0 len=1 slots=8
+OP7 set 6b65793230 val=181913045 len=2 slots=8
+OP8 set ff23a3 val=-34439579 len=3 slots=8
+OP9 clear len=0 slots=8
+OP10 set 6c6f6e676b65792d6162636465666768696a6162636465666768696a6162636465666768696a6162 val=870855799 len=1 slots=8
+OP11 get 6b657938 has=0 val=0 len=1 slots=8
+OP12 get 6c6f6e676b65792d6162636465666768696a6162636465666768696a6162636465666768696a6162 has=1 val=870855799 len=1 slots=8
+OP13 get 6b657938 has=0 val=0 len=1 slots=8
+OP14 set 6b65793136 val=-643079640 len=2 slots=8
+OP15 set 6c6f6e676b65792d6162636465666768696a6162636465666768696a6162636465666768696a6162 val=47999952 len=2 slots=8
+OP16 set 6b657933 val=919110355 len=3 slots=8
+OP17 set 6b657932 val=-371475201 len=4 slots=8
+OP18 set 6b65793138 val=-934912474 len=5 slots=8
+OP19 set 6c6f6e676b65792d6162636465666768696a6162636465666768696a6162636465666768696a6162 val=461275156 len=5 slots=8
+OP20 get 6b65793138 has=1 val=-934912474 len=5 slots=8
+OP21 set 6b657936 val=756626691 len=6 slots=8
+OP22 get 6b65793131 has=0 val=0 len=6 slots=8
+OP23 set 6b657932 val=-278253755 len=6 slots=8
+OP24 set 6b65793139 val=-923052879 len=7 slots=16
+OP25 set  val=139568061 len=8 slots=16
+OP26 get 6b657937 has=0 val=0 len=8 slots=16
+OP27 get 6b657935 has=0 val=0 len=8 slots=16
+OP28 get 6b65793137 has=0 val=0 len=8 slots=16
+OP29 get 6b657936 has=1 val=756626691 len=8 slots=16
+OP30 set ff4b8b val=-102349295 len=9 slots=16
+OP31 clear len=0 slots=16
+OP32 del 6b657936 res=0 len=0 slots=16
+OP33 get 6b657938 has=0 val=0 len=0 slots=16
+OP34 del ff38b8 res=0 len=0 slots=16
+OP35 set 6b65793137 val=934621416 len=1 slots=16
+OP36 get 6b65793135 has=0 val=0 len=1 slots=16
+OP37 clear len=0 slots=16
+OP38 get 6b65793231 has=0 val=0 len=0 slots=16
+OP39 set 6b657935 val=-38330234 len=1 slots=16
+OP40 iter keys=6b657935 vals=-38330234 len=1 slots=16
+OP41 set 6b65793138 val=-967032071 len=2 slots=16
+OP42 get 6b65793132 has=0 val=0 len=2 slots=16
+OP43 set 6b657936 val=-162635579 len=3 slots=16
+OP44 set 6b657934 val=-766490468 len=4 slots=16
+OP45 set 6b65793230 val=-885814643 len=5 slots=16
+OP46 set  val=685732272 len=6 slots=16
+OP47 set ffaeae val=318713936 len=7 slots=16
+OP48 set 6b65793130 val=499593634 len=8 slots=16
+OP49 set 6b657938 val=246068595 len=9 slots=16
+OP50 set 6b657934 val=751052656 len=9 slots=16
+OP51 del 6b657936 res=1 len=8 slots=16
+OP52 set 6b657939 val=250517381 len=9 slots=16
+OP53 set 6b657937 val=-380373530 len=10 slots=16
+OP54 set 6b657938 val=2917406 len=10 slots=16
+OP55 set 6b657936 val=-855767823 len=11 slots=16
+OP56 set 6b657930 val=-526056656 len=12 slots=16
+OP57 clear len=0 slots=16
+OP58 set 6b65793134 val=-817742008 len=1 slots=16
+OP59 set 6b65793130 val=-163010505 len=2 slots=16
+OP60 set 6b65793133 val=-213550549 len=3 slots=16
+OP61 has 6c6f6e676b65792d6162636465666768696a6162636465666768696a6162636465666768696a6162 res=0 len=3 slots=16
+OP62 get 6b65793131 has=0 val=0 len=3 slots=16
+OP63 set ff9d9d val=237728398 len=4 slots=16
+OP64 del 6b65793138 res=0 len=4 slots=16
+OP65 del 6b657937 res=0 len=4 slots=16
+OP66 get 6b657931 has=0 val=0 len=4 slots=16
+OP67 del 6b657931 res=0 len=4 slots=16
+OP68 set 6b65793135 val=710779465 len=5 slots=16
+OP69 has 6b65793136 res=0 len=5 slots=16
+OP70 has 6b657937 res=0 len=5 slots=16
+OP71 set 6b657938 val=109034161 len=6 slots=16
+OP72 set 6b65793138 val=-935820548 len=7 slots=16
+OP73 get ff0888 has=0 val=0 len=7 slots=16
+OP74 set 6bc3a9793234 val=261075810 len=8 slots=16
+OP75 set 6b65793133 val=-818360766 len=8 slots=16
+OP76 set 6b657934 val=677564020 len=9 slots=16
+OP77 set 6b657931 val=-764331216 len=10 slots=16
+OP78 has 6bc3a9793234 res=1 len=10 slots=16
+OP79 get  has=0 val=0 len=10 slots=16
+OP80 set 6b65793130 val=-513558786 len=10 slots=16
+OP81 has 6b657933 res=0 len=10 slots=16
+OP82 del  res=0 len=10 slots=16
+OP83 del 6b657933 res=0 len=10 slots=16
+OP84 iter keys=6b65793134,6b65793130,6b65793133,efbfbdefbfbdefbfbd,6b65793135,6b657938,6b65793138,6bc3a9793234,6b657934,6b657931 vals=-817742008,-513558786,-818360766,237728398,710779465,109034161,-935820548,261075810,677564020,-764331216 len=10 slots=16
+OP85 has 6b65793135 res=1 len=10 slots=16
+OP86 get 6b65793231 has=0 val=0 len=10 slots=16
+OP87 set 6b657933 val=259670918 len=11 slots=16
+OP88 has 6b65793133 res=1 len=11 slots=16
+OP89 del 6b65793230 res=0 len=11 slots=16
+OP90 get 6b65793139 has=0 val=0 len=11 slots=16
+OP91 del 6b65793134 res=1 len=10 slots=16
+OP92 get 6b65793137 has=0 val=0 len=10 slots=16
+OP93 del 6b657938 res=1 len=9 slots=16
+OP94 set 6b65793230 val=-556539284 len=10 slots=16
+OP95 has  res=0 len=10 slots=16
+OP96 del 6b65793135 res=1 len=9 slots=16
+OP97 has 6b657932 res=0 len=9 slots=16
+OP98 has 6b65793135 res=0 len=9 slots=16
+OP99 set 6b65793131 val=882733820 len=10 slots=16
+OP100 del 6b65793134 res=0 len=10 slots=16
+OP101 del  res=0 len=10 slots=16
+OP102 iter keys=6b65793130,6b65793133,efbfbdefbfbdefbfbd,6b65793138,6bc3a9793234,6b657934,6b657931,6b657933,6b65793230,6b65793131 vals=-513558786,-818360766,237728398,-935820548,261075810,677564020,-764331216,259670918,-556539284,882733820 len=10 slots=16
+OP103 set 6b65793134 val=-883883025 len=11 slots=16
+OP104 set 6b65793132 val=-133931668 len=12 slots=16
+OP105 has 6b65793139 res=0 len=12 slots=16
+OP106 get 6bc3a9793234 has=1 val=261075810 len=12 slots=16
+OP107 del 6b65793230 res=1 len=11 slots=16
+OP108 get 6b65793138 has=1 val=-935820548 len=11 slots=16
+OP109 del 6b657936 res=0 len=11 slots=16
+OP110 clear len=0 slots=16
+OP111 del 6b657939 res=0 len=0 slots=16
+OP112 has 6b657936 res=0 len=0 slots=16
+OP113 del 6b657933 res=0 len=0 slots=16
+OP114 set 6b657939 val=271120493 len=1 slots=16
+OP115 set 6b657935 val=-973176772 len=2 slots=16
+OP116 set 6b65793131 val=-640535105 len=3 slots=16
+OP117 set 6b657933 val=-360575328 len=4 slots=16
+OP118 has 6b65793130 res=0 len=4 slots=16
+OP119 set 6b65793134 val=926504349 len=5 slots=16
+LEN 5 SLOTS 16 ENTRIES 5 DROPPED 0
+E0 a=1 k=6b657939 v=271120493
+E1 a=1 k=6b657935 v=-973176772
+E2 a=1 k=6b65793131 v=-640535105
+E3 a=1 k=6b657933 v=-360575328
+E4 a=1 k=6b65793134 v=926504349
+S0 E h=0000000000000000 ix=0
+S1 E h=0000000000000000 ix=0
+S2 L h=7172e2f29643fa42 ix=2
+S3 E h=0000000000000000 ix=0
+S4 E h=0000000000000000 ix=0
+S5 E h=0000000000000000 ix=0
+S6 E h=0000000000000000 ix=0
+S7 E h=0000000000000000 ix=0
+S8 E h=0000000000000000 ix=0
+S9 L h=7172dff29643f529 ix=4
+S10 E h=0000000000000000 ix=0
+S11 L h=5819c1d75cbda0bb ix=1
+S12 E h=0000000000000000 ix=0
+S13 L h=5819c7d75cbdaaed ix=3
+S14 E h=0000000000000000 ix=0
+S15 L h=5819bdd75cbd99ef ix=0
+KEYS 6b657939,6b657935,6b65793131,6b657933,6b65793134
+VALS 271120493,-973176772,-640535105,-360575328,926504349
+END
