@@ -428,7 +428,7 @@ pub fn instr_dst(ins: &Instr) -> Option<Local> {
         | Instr::VecArith { dst, .. }
         | Instr::VecUnary { dst, .. }
         | Instr::VecDot { dst, .. }
-        | Instr::StaticLoad { dst, .. } => Some(*dst),
+        | Instr::StaticLoad { dst, .. } | Instr::TlsLoad { dst, .. } => Some(*dst),
         Instr::Call(call) => { let dsts = &call.dsts; 
             if dsts.len() == 1 {
                 Some(dsts[0])
@@ -1017,7 +1017,7 @@ pub(crate) fn instr_reads(ins: &Instr, out: &mut Vec<Local>) {
                 instr_reads(nested, out);
             }
         }
-        Instr::StaticStore { src, .. } => out.push(*src),
+        Instr::StaticStore { src, .. } | Instr::TlsStore { src, .. } => out.push(*src),
         Instr::InlineAsm(data) => {
             for op in &data.operands {
                 match op {
@@ -1032,7 +1032,7 @@ pub(crate) fn instr_reads(ins: &Instr, out: &mut Vec<Local>) {
             }
         }
         Instr::AsmLabel { .. } => {}
-        Instr::StaticLoad { .. } => {}
+        Instr::StaticLoad { .. } | Instr::TlsLoad { .. } => {}
         Instr::RunDefers { .. }
         | Instr::ThreadSpawn { .. }
         | Instr::ObjNew { .. }
@@ -2836,6 +2836,11 @@ fn remap_instr(ins: &Instr, base: Local) -> Instr {
             dst: r(*dst),
             slot: *slot,
         },
+        Instr::TlsLoad { span, dst, slot } => Instr::TlsLoad {
+            span: *span,
+            dst: r(*dst),
+            slot: *slot,
+        },
         Instr::InlineAsm(data) => Instr::InlineAsm(Box::new(InlineAsmData {
             span: data.span,
             arch: data.arch.clone(),
@@ -2870,6 +2875,11 @@ fn remap_instr(ins: &Instr, base: Local) -> Instr {
             name: name.clone(),
         },
         Instr::StaticStore { span, slot, src } => Instr::StaticStore {
+            span: *span,
+            slot: *slot,
+            src: r(*src),
+        },
+        Instr::TlsStore { span, slot, src } => Instr::TlsStore {
             span: *span,
             slot: *slot,
             src: r(*src),

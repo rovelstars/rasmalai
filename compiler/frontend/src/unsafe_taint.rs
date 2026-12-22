@@ -272,10 +272,11 @@ fn hash_switch_expr_case(h: &mut FnvHasher, case: &SwitchExprCase) {
 
 fn hash_stmt(h: &mut FnvHasher, stmt: &Stmt) {
     match stmt {
-        Stmt::Var { mutable, is_static, name, ty, value } => {
+        Stmt::Var { mutable, is_static, is_threadlocal, name, ty, value } => {
             0u8.hash(h);
             mutable.hash(h);
             is_static.hash(h);
+            is_threadlocal.hash(h);
             hash_arc_str(h, name);
             hash_opt(h, ty, hash_type);
             hash_spanned_expr(h, value);

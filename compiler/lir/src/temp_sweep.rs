@@ -2573,7 +2573,7 @@ fn own_transfer(
         | Instr::ArraySet { .. }
         | Instr::SetField { .. }
         | Instr::SetFieldByName { .. }
-        | Instr::StaticStore { .. }
+        | Instr::StaticStore { .. } | Instr::TlsStore { .. }
         | Instr::PtrStore { .. }
         | Instr::GenRefInvalidate { .. }
         | Instr::ReleaseField { .. }

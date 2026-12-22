@@ -2477,6 +2477,16 @@ mod run_lir_cache {
                 put_usize(out, *slot);
                 put_u32(out, *src);
             }
+            Instr::TlsLoad { span, dst, slot } => {
+                head!(69, *span);
+                put_u32(out, *dst);
+                put_usize(out, *slot);
+            }
+            Instr::TlsStore { span, slot, src } => {
+                head!(70, *span);
+                put_usize(out, *slot);
+                put_u32(out, *src);
+            }
             Instr::InlineAsm(data) => {
                 let span = data.span;
                 head!(66, span);
@@ -2624,6 +2634,8 @@ mod run_lir_cache {
             63 => Instr::Panic { span, message: c.u32v()? },
             64 => Instr::StaticLoad { span, dst: c.u32v()?, slot: c.usizev()? },
             65 => Instr::StaticStore { span, slot: c.usizev()?, src: c.u32v()? },
+            69 => Instr::TlsLoad { span, dst: c.u32v()?, slot: c.usizev()? },
+            70 => Instr::TlsStore { span, slot: c.usizev()?, src: c.u32v()? },
             66 => {
                 let arch: Arc<str> = Arc::from(c.strv()?.as_str());
                 let mnemonic: Arc<str> = Arc::from(c.strv()?.as_str());

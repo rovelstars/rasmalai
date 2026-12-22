@@ -959,6 +959,18 @@ impl H {
                 self.usize_(*slot);
                 self.local(*src);
             }
+            Instr::TlsLoad { span, dst, slot } => {
+                self.u8(69);
+                self.span(span);
+                self.local(*dst);
+                self.usize_(*slot);
+            }
+            Instr::TlsStore { span, slot, src } => {
+                self.u8(70);
+                self.span(span);
+                self.usize_(*slot);
+                self.local(*src);
+            }
             Instr::InlineAsm(data) => {
                 self.u8(66);
                 self.span(&data.span);

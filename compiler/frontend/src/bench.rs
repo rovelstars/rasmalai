@@ -51,6 +51,7 @@ fn var(name: &str, ty: &str, value: A::Spanned<A::Expr>) -> A::Spanned<A::Stmt> 
     stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
+        is_threadlocal: false,
         name: name.into(),
         ty: Some(A::Type::named(ty)),
         value,

@@ -89,6 +89,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             variant_all,
             static_alloc,
             static_backing: BTreeMap::new(),
+            tls_backing: BTreeMap::new(),
             func,
             blocks: vec![Vec::new()],
             terms: vec![None],

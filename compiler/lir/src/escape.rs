@@ -332,7 +332,7 @@ impl<'a> EscapeCtx<'a> {
             Instr::AddrOf { src, .. } => member(*src),
             Instr::PtrLoad { ptr: src, .. } => member(*src),
             Instr::PtrStore { val, .. } => member(*val),
-            Instr::StaticStore { src, .. } => member(*src),
+            Instr::StaticStore { src, .. } | Instr::TlsStore { src, .. } => member(*src),
             Instr::InlineAsm(data) => data.operands.iter().any(|op| match op {
                 AsmOperand::Reg { idx, src, .. } => member(*src) || member(*idx),
                 AsmOperand::Imm { src } => member(*src),
@@ -390,7 +390,7 @@ impl<'a> EscapeCtx<'a> {
             | Instr::Retain { .. }
             | Instr::RunDefers { .. }
             | Instr::Assert { .. }
-            | Instr::StaticLoad { .. }
+            | Instr::StaticLoad { .. } | Instr::TlsLoad { .. }
             | Instr::AsmLabel { .. }
             | Instr::Panic { .. } => false,
         }
@@ -456,7 +456,7 @@ impl<'a> EscapeCtx<'a> {
             Instr::GenRefOf { obj, .. } => escape(*obj),
             Instr::AddrOf { src, .. } => escape(*src),
             Instr::PtrStore { val, .. } => escape(*val),
-            Instr::StaticStore { src, .. } => escape(*src),
+            Instr::StaticStore { src, .. } | Instr::TlsStore { src, .. } => escape(*src),
             Instr::InlineAsm(data) => {
                 for op in &data.operands {
                     match op {
@@ -542,7 +542,7 @@ impl<'a> EscapeCtx<'a> {
             | Instr::ReleaseAs { .. }
             | Instr::RunDefers { .. }
             | Instr::Assert { .. }
-            | Instr::StaticLoad { .. }
+            | Instr::StaticLoad { .. } | Instr::TlsLoad { .. }
             | Instr::AsmLabel { .. }
             | Instr::Panic { .. } => {}
         }

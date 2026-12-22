@@ -139,6 +139,8 @@ struct RtIds {
     tls_recv_get: FuncId,
     tls_error_text: FuncId,
     tls_close: FuncId,
+    tls_load: FuncId,
+    tls_store: FuncId,
     proc_pid: FuncId,
     proc_remove_env: FuncId,
     proc_all_env_count: FuncId,

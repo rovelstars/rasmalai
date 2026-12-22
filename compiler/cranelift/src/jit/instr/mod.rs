@@ -98,6 +98,8 @@ pub(super) struct FnLower<'a, M> {
     pub(super) tls_recv_get: FuncId,
     pub(super) tls_error_text: FuncId,
     pub(super) tls_close: FuncId,
+    pub(super) tls_load: FuncId,
+    pub(super) tls_store: FuncId,
     pub(super) proc_pid: FuncId,
     pub(super) proc_remove_env: FuncId,
     pub(super) proc_all_env_count: FuncId,
@@ -1022,6 +1024,8 @@ impl<M: Module> FnLower<'_, M> {
             Instr::RunDefers { .. } => self.lower_run_defers(b, ins)?,
             Instr::StaticLoad { .. } => self.lower_static_load(b, ins)?,
             Instr::StaticStore { .. } => self.lower_static_store(b, ins)?,
+            Instr::TlsLoad { .. } => self.lower_tls_load(b, ins)?,
+            Instr::TlsStore { .. } => self.lower_tls_store(b, ins)?,
             _ => return Err("unsupported instr".to_string()),
         }
         Ok(())

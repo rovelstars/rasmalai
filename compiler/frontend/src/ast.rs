@@ -279,6 +279,7 @@ pub enum Stmt {
     Var {
         mutable: bool,
         is_static: bool,
+        is_threadlocal: bool,
         name: Arc<str>,
         ty: Option<Type>,
         value: Spanned<Expr>,

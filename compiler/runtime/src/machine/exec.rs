@@ -1,5 +1,10 @@
 use super::*;
 
+thread_local! {
+    static INTERP_TLS: std::cell::RefCell<std::collections::HashMap<usize, Value>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 fn heap_owning_ty(t: &LirType) -> bool {
     matches!(
         t,
@@ -1273,6 +1278,22 @@ impl<'a> Machine<'a> {
                     self.statics.resize_with(*slot + 1, || Value::Null);
                 }
                 self.statics[*slot] = v;
+            }
+            Instr::TlsLoad { dst, slot, ..} => {
+                let v = INTERP_TLS
+                    .try_with(|slots| slots.borrow().get(slot).cloned().unwrap_or(Value::Null))
+                    .unwrap_or(Value::Null);
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
+                fr.locals[*dst as usize] = v;
+                self.own(fr, *dst);
+            }
+            Instr::TlsStore { slot, src, ..} => {
+                let v = fr.locals[*src as usize].clone();
+                let _ = INTERP_TLS.try_with(|slots| {
+                    slots.borrow_mut().insert(*slot, v);
+                });
             }
             Instr::Release { obj , ..} => {
                 self.drop_local(fr, *obj)?;

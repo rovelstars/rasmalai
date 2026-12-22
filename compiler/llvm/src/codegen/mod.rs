@@ -1996,6 +1996,14 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_genref_invalidate as *const () as usize,
             ),
             (
+                "__rnx_tls_load",
+                runtime::native::__rnx_tls_load as *const () as usize,
+            ),
+            (
+                "__rnx_tls_store",
+                runtime::native::__rnx_tls_store as *const () as usize,
+            ),
+            (
                 "rnx_release",
                 runtime::native::rnx_release as *const () as usize,
             ),

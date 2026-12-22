@@ -389,6 +389,18 @@ fn check_instr(
                 diags.push(Diagnostic::new(Code::E108, "static slot out of range"));
             }
         }
+        Instr::TlsLoad { dst, slot, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            if *slot >= module.statics.len() {
+                diags.push(Diagnostic::new(Code::E108, "tls slot out of range"));
+            }
+        }
+        Instr::TlsStore { slot, src, .. } => {
+            local_ok(nlocals, *src, "", fname, diags);
+            if *slot >= module.statics.len() {
+                diags.push(Diagnostic::new(Code::E108, "tls slot out of range"));
+            }
+        }
         Instr::InlineAsm(data) => {
             for op in &data.operands {
                 match op {

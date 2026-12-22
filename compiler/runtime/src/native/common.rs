@@ -1099,6 +1099,53 @@ fn with_freelist_cache<R>(f: impl FnOnce(&mut FreelistCache) -> R) -> Result<R, 
 }
 
 #[cfg(not(feature = "freestanding"))]
+thread_local! {
+    static TLS_SLOTS: std::cell::RefCell<HashMap<i64, i64>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(feature = "freestanding")]
+static TLS_SLOTS_FS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_tls_load(slot: i64) -> i64 {
+    #[cfg(not(feature = "freestanding"))]
+    {
+        if slot < 0 {
+            return 0;
+        }
+        TLS_SLOTS
+            .try_with(|slots| slots.borrow().get(&slot).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+    #[cfg(feature = "freestanding")]
+    {
+        match usize::try_from(slot).ok().and_then(|index| TLS_SLOTS_FS.get(index)) {
+            Some(cell) => cell.load(Ordering::Relaxed) as i64,
+            None => 0,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_tls_store(slot: i64, value: i64) {
+    #[cfg(not(feature = "freestanding"))]
+    {
+        if slot >= 0 {
+            let _ = TLS_SLOTS.try_with(|slots| {
+                slots.borrow_mut().insert(slot, value);
+            });
+        }
+    }
+    #[cfg(feature = "freestanding")]
+    {
+        if let Some(cell) = usize::try_from(slot).ok().and_then(|index| TLS_SLOTS_FS.get(index)) {
+            cell.store(value as usize, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(feature = "freestanding"))]
 fn freelist_refill_chain(at: usize) -> (*mut u8, *mut u8, usize) {
     let span = freelist_span(at);
     let mut head = core::ptr::null_mut();
@@ -2611,5 +2658,23 @@ mod allocator_tests {
     #[test]
     fn oversize_request_fails_instead_of_truncating_header() {
         assert!(unsafe { rnx_alloc(1usize << 48, 8) }.is_null());
+    }
+
+    #[cfg(not(feature = "freestanding"))]
+    #[test]
+    fn tls_slots_are_isolated_per_thread() {
+        unsafe {
+            __rnx_tls_store(910_001, 41);
+            assert_eq!(__rnx_tls_load(910_001), 41);
+            assert_eq!(__rnx_tls_load(910_002), 0);
+            let child = std::thread::spawn(|| unsafe {
+                assert_eq!(__rnx_tls_load(910_001), 0);
+                __rnx_tls_store(910_001, 7);
+                assert_eq!(__rnx_tls_load(910_001), 7);
+            });
+            child.join().unwrap();
+            assert_eq!(__rnx_tls_load(910_001), 41);
+            __rnx_tls_store(910_001, 0);
+        }
     }
 }

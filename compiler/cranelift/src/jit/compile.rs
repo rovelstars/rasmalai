@@ -413,6 +413,8 @@ impl Jit {
         builder.symbol("rnx_tls_recv_get", runtime::native::rnx_tls_recv_get as *const u8);
         builder.symbol("rnx_tls_error_text", runtime::native::rnx_tls_error_text as *const u8);
         builder.symbol("rnx_tls_close", runtime::native::rnx_tls_close as *const u8);
+        builder.symbol("__rnx_tls_load", runtime::native::__rnx_tls_load as *const u8);
+        builder.symbol("__rnx_tls_store", runtime::native::__rnx_tls_store as *const u8);
         builder.symbol("__rnx_reactor_bind_connect", runtime::native::reactor::__rnx_reactor_bind_connect as *const u8);
         builder.symbol("__rnx_reactor_bind_recv", runtime::native::reactor::__rnx_reactor_bind_recv as *const u8);
         builder.symbol("__rnx_reactor_bind_send", runtime::native::reactor::__rnx_reactor_bind_send as *const u8);
@@ -1367,6 +1369,12 @@ impl Jit {
         let tls_close = module
             .declare_function("rnx_tls_close", Linkage::Import, &net_i64_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_tls_close: {e}")))?;
+        let tls_load = module
+            .declare_function("__rnx_tls_load", Linkage::Import, &net_i64_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_tls_load: {e}")))?;
+        let tls_store = module
+            .declare_function("__rnx_tls_store", Linkage::Import, &void2_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_tls_store: {e}")))?;
         let mut proc0_sig = Signature::new(host_call_conv());
         proc0_sig.returns.push(AbiParam::new(types::I64));
         let mut proc4_sig = Signature::new(host_call_conv());
@@ -2054,6 +2062,8 @@ impl Jit {
             tls_recv_get,
             tls_error_text,
             tls_close,
+            tls_load,
+            tls_store,
             proc_pid,
             proc_remove_env,
             proc_all_env_count,
@@ -2583,6 +2593,11 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                         return Err(bad("static slot out of range"));
                     }
                 }
+                Instr::TlsLoad { slot, .. } | Instr::TlsStore { slot, .. } => {
+                    if *slot >= lir.statics.len() {
+                        return Err(bad("tls slot out of range"));
+                    }
+                }
                 _ => return Err(bad("unsupported instr")),
             }
         }
@@ -2930,6 +2945,8 @@ pub(super) fn lower_fn<M: Module>(
         tls_recv_get: rt.tls_recv_get,
         tls_error_text: rt.tls_error_text,
         tls_close: rt.tls_close,
+        tls_load: rt.tls_load,
+        tls_store: rt.tls_store,
         proc_pid: rt.proc_pid,
         proc_remove_env: rt.proc_remove_env,
         proc_all_env_count: rt.proc_all_env_count,

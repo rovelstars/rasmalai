@@ -244,10 +244,11 @@ fn hash_else(h: &mut BodyHasher, els: &A::Else) {
 
 fn hash_stmt(h: &mut BodyHasher, stmt: &A::Stmt) {
     match stmt {
-        A::Stmt::Var { mutable, is_static, name, ty, value } => {
+        A::Stmt::Var { mutable, is_static, is_threadlocal, name, ty, value } => {
             h.tag(1);
             h.boolv(*mutable);
             h.boolv(*is_static);
+            h.boolv(*is_threadlocal);
             h.text(name);
             hash_opt_type(h, ty);
             hash_expr(h, &value.node);

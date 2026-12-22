@@ -340,6 +340,7 @@ pub fn synthesize_data_imports(
                         A::Stmt::Var {
                             mutable: false,
                             is_static: true,
+                            is_threadlocal: false,
                             name: "value".into(),
                             ty: None,
                             value,

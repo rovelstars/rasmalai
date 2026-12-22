@@ -1767,6 +1767,55 @@ fn static_tuple_let_is_rejected() {
     assert_eq!(code.as_str(), "E108");
 }
 
+#[test]
+fn threadlocal_let_lowers_to_tls_cells() {
+    let m = compile(
+        "fn Counter(): Int { threadlocal let n: Int = 10 n = n + 1 return n }",
+    );
+    assert_eq!(m.statics.len(), 2, "value cell plus init flag cell");
+    let f = m
+        .functions
+        .iter()
+        .find(|f| &*f.name == "Counter")
+        .expect("Counter");
+    let instrs: Vec<&lir::instr::Instr> = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .collect();
+    assert!(
+        instrs
+            .iter()
+            .any(|i| matches!(i, lir::instr::Instr::TlsLoad { slot: 0, .. })),
+        "load branch must read the tls value cell"
+    );
+    assert!(
+        instrs
+            .iter()
+            .any(|i| matches!(i, lir::instr::Instr::TlsStore { slot: 0, .. })),
+        "initializer and assignment must store into the tls value cell"
+    );
+    assert!(
+        instrs
+            .iter()
+            .any(|i| matches!(i, lir::instr::Instr::TlsStore { slot: 1, .. })),
+        "initializer must set the tls init flag cell"
+    );
+    assert!(
+        !instrs.iter().any(|i| matches!(
+            i,
+            lir::instr::Instr::StaticLoad { .. } | lir::instr::Instr::StaticStore { .. }
+        )),
+        "threadlocal lowering must not touch the shared static cells"
+    );
+}
+
+#[test]
+fn threadlocal_tuple_let_is_rejected() {
+    let code = lower_err("fn F(): Int { threadlocal let p = (1, 2) return 0 }");
+    assert_eq!(code.as_str(), "E108");
+}
+
 fn dtor_invalidates(m: &lir::instr::Module, class_name: &str) -> bool {
     let class = m
         .classes

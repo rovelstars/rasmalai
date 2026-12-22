@@ -745,6 +745,16 @@ pub enum Instr {
         slot: usize,
         src: Local,
     },
+    TlsLoad {
+        span: Span,
+        dst: Local,
+        slot: usize,
+    },
+    TlsStore {
+        span: Span,
+        slot: usize,
+        src: Local,
+    },
     InlineAsm(Box<InlineAsmData>),
     AsmLabel {
         span: Span,
@@ -1367,6 +1377,8 @@ impl Instr {
             | Instr::Assert { span, .. }
             | Instr::StaticLoad { span, .. }
             | Instr::StaticStore { span, .. }
+            | Instr::TlsLoad { span, .. }
+            | Instr::TlsStore { span, .. }
             | Instr::Panic { span, .. } => *span,
             Instr::Call(call) => call.span,
             Instr::InlineAsm(data) => data.span,

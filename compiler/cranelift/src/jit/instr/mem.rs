@@ -947,6 +947,39 @@ impl<M: Module> FnLower<'_, M> {
         Ok(())
     }
 
+    pub(super) fn lower_tls_load(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
+        let Instr::TlsLoad { dst, slot, .. } = ins else {
+            return Err("unreachable".to_string());
+        };
+        let callee = self.module.declare_func_in_func(self.tls_load, &mut b.func);
+        let slot_value = b.ins().iconst(types::I64, *slot as i64);
+        let call = b.ins().call(callee, &[slot_value]);
+        let raw = b.inst_results(call)[0];
+        let v = if matches!(self.ftypes.get(*dst as usize), Some(LirType::F32(_))) {
+            self.f32_from_i64_bits(b, raw)
+        } else {
+            raw
+        };
+        self.set(b, *dst, v)?;
+        Ok(())
+    }
+
+    pub(super) fn lower_tls_store(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
+        let Instr::TlsStore { slot, src, .. } = ins else {
+            return Err("unreachable".to_string());
+        };
+        let callee = self.module.declare_func_in_func(self.tls_store, &mut b.func);
+        let slot_value = b.ins().iconst(types::I64, *slot as i64);
+        let raw0 = self.val(b, *src);
+        let raw = if matches!(self.ftypes.get(*src as usize), Some(LirType::F32(_))) {
+            self.i64_from_f32(b, raw0)
+        } else {
+            raw0
+        };
+        b.ins().call(callee, &[slot_value, raw]);
+        Ok(())
+    }
+
     pub(super) fn lower_release(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
         let Instr::Release { obj, local, ..} = ins else {
             return Err("unreachable".to_string());

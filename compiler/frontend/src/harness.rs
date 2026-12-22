@@ -1085,6 +1085,7 @@ fn counter(name: &str) -> A::Spanned<A::Stmt> {
     stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
+        is_threadlocal: false,
         name: name.into(),
         ty: Some(A::Type::named("Int")),
         value: intlit(0),
@@ -1112,6 +1113,7 @@ fn var_str(name: &str) -> A::Spanned<A::Stmt> {
     stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
+        is_threadlocal: false,
         name: name.into(),
         ty: Some(A::Type::named("String")),
         value: strlit(""),
@@ -1172,6 +1174,7 @@ fn var_bool(name: &str, value: A::Spanned<A::Expr>) -> A::Spanned<A::Stmt> {
     stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
+        is_threadlocal: false,
         name: name.into(),
         ty: Some(A::Type::named("Bool")),
         value,
@@ -1199,6 +1202,7 @@ fn segment_stmts(seg: &str, call_name: &str, label: &str) -> Vec<A::Spanned<A::S
         stmt(A::Stmt::Var {
             mutable: true,
             is_static: false,
+            is_threadlocal: false,
             name: msg_var.clone().into(),
             ty: Some(A::Type::named("String")),
             value: strlit(label),
@@ -1287,6 +1291,7 @@ fn synthesize_wrapper(
         stmts.push(stmt(A::Stmt::Var {
             mutable: true,
             is_static: false,
+            is_threadlocal: false,
             name: "t0".into(),
             ty: Some(A::Type::named("Int")),
             value: call("__rnx_clock_mono", Vec::new()),
@@ -1384,6 +1389,7 @@ fn synthesize_wrapper(
         stmts.push(stmt(A::Stmt::Var {
             mutable: true,
             is_static: false,
+            is_threadlocal: false,
             name: "dt".into(),
             ty: Some(A::Type::named("Int")),
             value: binop(
@@ -1508,6 +1514,7 @@ fn synthesize_main_inner_cov(
         stmt(A::Stmt::Var {
             mutable: true,
             is_static: false,
+            is_threadlocal: false,
             name: "t_all".into(),
             ty: Some(A::Type::named("Int")),
             value: call("__rnx_clock_mono", Vec::new()),
@@ -1522,6 +1529,7 @@ fn synthesize_main_inner_cov(
     stmts.push(stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
+        is_threadlocal: false,
         name: "tests".into(),
         ty: Some(descriptor_ty),
         value: table,
@@ -1536,6 +1544,7 @@ fn synthesize_main_inner_cov(
                     stmt(A::Stmt::Var {
                         mutable: true,
                         is_static: false,
+                        is_threadlocal: false,
                         name: "r".into(),
                         ty: Some(A::Type::named("Int")),
                         value: run_at,
@@ -1560,6 +1569,7 @@ fn synthesize_main_inner_cov(
     stmts.push(stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
+        is_threadlocal: false,
         name: "dt_all".into(),
         ty: Some(A::Type::named("Int")),
         value: binop(
@@ -1620,6 +1630,7 @@ fn synthesize_main_hooks(
         stmt(A::Stmt::Var {
             mutable: true,
             is_static: false,
+            is_threadlocal: false,
             name: "t_all".into(),
             ty: Some(A::Type::named("Int")),
             value: call("__rnx_clock_mono", Vec::new()),
@@ -1683,6 +1694,7 @@ fn synthesize_main_hooks(
             stmt(A::Stmt::Var {
                 mutable: true,
                 is_static: false,
+                is_threadlocal: false,
                 name: "r".into(),
                 ty: Some(A::Type::named("Int")),
                 value: call(&wrapper_name(prefix, idx), Vec::new()),
@@ -1734,6 +1746,7 @@ fn synthesize_main_hooks(
     stmts.push(stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
+        is_threadlocal: false,
         name: "dt_all".into(),
         ty: Some(A::Type::named("Int")),
         value: binop(

@@ -335,7 +335,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 Instr::ArraySet { value, .. } | Instr::ArrayPush { value, .. } => {
                     locals.contains(value)
                 }
-                Instr::StaticStore { src, .. } => locals.contains(src),
+                Instr::StaticStore { src, .. } | Instr::TlsStore { src, .. } => locals.contains(src),
                 Instr::PtrStore { val, .. } => locals.contains(val),
                 Instr::ClosureNew { captures, .. } => {
                     captures.iter().any(|c| locals.contains(c))
@@ -587,8 +587,9 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 ty,
                 value,
                 is_static,
+                is_threadlocal,
                 ..
-            } => self.lower_stmt_var(name, ty, value, span, *is_static),
+            } => self.lower_stmt_var(name, ty, value, span, *is_static, *is_threadlocal),
             A::Stmt::DestructureTuple { names, ty, value } => {
                 self.lower_stmt_destructure_tuple(names, ty, value)
             }
@@ -654,11 +655,31 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         value: &'ast A::Spanned<A::Expr>,
         span: Span,
         is_static: bool,
+        is_threadlocal: bool,
     ) -> Result<(), Diagnostic> {
+        if is_threadlocal {
+            return self.lower_stmt_var_static(name, ty, value, span, true);
+        }
         if is_static {
-            return self.lower_stmt_var_static(name, ty, value, span);
+            return self.lower_stmt_var_static(name, ty, value, span, false);
         }
         self.lower_stmt_var_inner(name, ty, value, span, None).map(|_| ())
+    }
+
+    fn emit_backing_load(&mut self, span: Span, dst: Local, slot: usize, tls: bool) {
+        if tls {
+            self.emit(Instr::TlsLoad { span, dst, slot });
+        } else {
+            self.emit(Instr::StaticLoad { span, dst, slot });
+        }
+    }
+
+    fn emit_backing_store(&mut self, span: Span, slot: usize, src: Local, tls: bool) {
+        if tls {
+            self.emit(Instr::TlsStore { span, slot, src });
+        } else {
+            self.emit(Instr::StaticStore { span, slot, src });
+        }
     }
 
     fn static_slot_for(&self, span: Span, name: &str) -> (usize, usize) {
@@ -681,7 +702,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             .set_type(slot, ty);
     }
 
-    fn check_static_type(&self, t: &LirType, span: Span) -> Result<(), Diagnostic> {
+    fn check_static_type(&self, t: &LirType, span: Span, kind: &str) -> Result<(), Diagnostic> {
         let bad = match t {
             LirType::Tuple(_) => Some("tuple"),
             LirType::Range => Some("range"),
@@ -697,7 +718,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         match bad {
             Some(what) => Err(self.err(
                 Code::E108,
-                format!("`static let` of {what} type is not supported"),
+                format!("`{kind} let` of {what} type is not supported"),
                 span,
             )),
             None => Ok(()),
@@ -740,15 +761,12 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         ty: &'ast Option<A::Type>,
         value: &'ast A::Spanned<A::Expr>,
         span: Span,
+        tls: bool,
     ) -> Result<(), Diagnostic> {
         let (slot, flag_slot) = self.static_slot_for(span, name);
         let dst = self.local(LirType::Any);
         let flag = self.local(LirType::I64);
-        self.emit(Instr::StaticLoad {
-            span,
-            dst: flag,
-            slot: flag_slot,
-        });
+        self.emit_backing_load(span, flag, flag_slot, tls);
         let zero = self.const_int(0, span);
         let ready = self.local(LirType::Bool);
         self.emit(Instr::Cmp {
@@ -773,22 +791,22 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         if defined_dst != dst {
             return self.ice("static variable destination mismatch", Some(span));
         }
-        self.check_static_type(&t, span)?;
+        self.check_static_type(&t, span, if tls { "threadlocal" } else { "static" })?;
         self.register_static_type(slot, t.clone());
-        self.static_backing.insert(dst, slot);
+        if tls {
+            self.tls_backing.insert(dst, slot);
+        } else {
+            self.static_backing.insert(dst, slot);
+        }
         if !self.terminated {
             self.emit_static_retain(dst, &t, span);
-            self.emit(Instr::StaticStore { span, slot, src: dst });
+            self.emit_backing_store(span, slot, dst, tls);
             let one = self.const_int(1, span);
-            self.emit(Instr::StaticStore {
-                span,
-                slot: flag_slot,
-                src: one,
-            });
+            self.emit_backing_store(span, flag_slot, one, tls);
             self.set_term(Terminator::Br(merge_bb));
         }
         self.set_current(load_bb);
-        self.emit(Instr::StaticLoad { span, dst, slot });
+        self.emit_backing_load(span, dst, slot, tls);
         self.emit_static_retain(dst, &t, span);
         self.set_term(Terminator::Br(merge_bb));
         self.set_current(merge_bb);
@@ -1342,7 +1360,12 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     }
                     return self.fail(self.err(Code::E108, format!("unknown `{n}`"), target.span));
                 };
-                let backing_slot = self.static_backing.get(&dst).copied();
+                let backing_slot = self
+                    .static_backing
+                    .get(&dst)
+                    .copied()
+                    .map(|s| (s, false))
+                    .or_else(|| self.tls_backing.get(&dst).copied().map(|s| (s, true)));
                 if *op == A::AssignOp::Eq {
                     let dt = self
                         .func
@@ -1365,13 +1388,9 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         &format!("value assigned to `{n}`"),
                     )?;
                     let backing_old = match backing_slot {
-                        Some(slot) => {
+                        Some((slot, tls)) => {
                             let old = self.local(dt.clone());
-                            self.emit(Instr::StaticLoad {
-                                span,
-                                dst: old,
-                                slot,
-                            });
+                            self.emit_backing_load(span, old, slot, tls);
                             Some(old)
                         }
                         None => None,
@@ -1421,10 +1440,10 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         };
                         self.emit_copy(dst, v, span);
                     }
-                    if let (Some(slot), Some(old)) = (backing_slot, backing_old) {
+                    if let (Some((slot, tls)), Some(old)) = (backing_slot, backing_old) {
                         self.emit_static_retain(dst, &dt, span);
                         self.emit_static_release(old, &dt, span);
-                        self.emit(Instr::StaticStore { span, slot, src: dst });
+                        self.emit_backing_store(span, slot, dst, tls);
                     }
                     self.record_construct_targs(n, &value.node);
                 } else {
@@ -1461,13 +1480,9 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         .unwrap_or(LirType::Any);
                     if *op == A::AssignOp::PlusEq && (dt == LirType::Str || vt == LirType::Str) {
                         let backing_old = match backing_slot {
-                            Some(slot) => {
+                            Some((slot, tls)) => {
                                 let old = self.local(dt.clone());
-                                self.emit(Instr::StaticLoad {
-                                    span,
-                                    dst: old,
-                                    slot,
-                                });
+                                self.emit_backing_load(span, old, slot, tls);
                                 Some(old)
                             }
                             None => None,
@@ -1477,10 +1492,10 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                             self.nub_release(dst, span);
                         }
                         self.emit_copy(dst, sum, span);
-                        if let (Some(slot), Some(old)) = (backing_slot, backing_old) {
+                        if let (Some((slot, tls)), Some(old)) = (backing_slot, backing_old) {
                             self.emit_static_retain(dst, &dt, span);
                             self.emit_static_release(old, &dt, span);
-                            self.emit(Instr::StaticStore { span, slot, src: dst });
+                            self.emit_backing_store(span, slot, dst, tls);
                         }
                         return Ok(());
                     }
@@ -1521,8 +1536,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                             rhs: v,
                         });
                     }
-                    if let Some(slot) = backing_slot {
-                        self.emit(Instr::StaticStore { span, slot, src: dst });
+                    if let Some((slot, tls)) = backing_slot {
+                        self.emit_backing_store(span, slot, dst, tls);
                     }
                 }
                 Ok(())

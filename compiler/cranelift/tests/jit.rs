@@ -523,3 +523,14 @@ fn jit_layout_intrinsics_fold() {
     let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 188);
 }
+
+#[test]
+fn jit_threadlocal_persists_on_one_thread() {
+    let lir = jit_of(
+        "fn Bump(): Int { threadlocal let n: Int = 10 n = n + 1 return n } \
+         fn Main(): Int { return Bump() * 100 + Bump() }",
+    );
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 1112);
+    assert_eq!(jit.call("Main", &[]).unwrap(), 1314);
+}

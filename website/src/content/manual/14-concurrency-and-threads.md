@@ -105,6 +105,37 @@ assert(c.fetchAdd(5) == 0, "previous value");
 assert(c.get() == 5, "updated");
 ```
 
+## Thread-local statics
+
+A `threadlocal let` declaration gives the variable one value per OS thread. The initializer runs lazily, the first time execution reaches the declaration on that thread, and later calls on the same thread see the stored value. A new OS thread starts from the initializer again. This is the per-thread cache the runtime libraries use for things like defer stacks and last-entry lookup hints:
+
+```rnx
+import { Thread } from "@std/sync";
+
+fn nextId(): Int {
+    threadlocal let counter: Int = 0;
+    counter = counter + 1;
+    return counter;
+}
+
+fn worker(): Int {
+    return nextId();
+}
+
+let a = Thread.spawn(worker);
+let b = Thread.spawn(worker);
+println!(nextId(), a.join().unwrap(), b.join().unwrap());
+```
+
+The main thread's `counter` is its own: the first `nextId()` call there returns 1, and worker threads count independently. `Thread.spawn` runs work on a shared pool of OS threads, so a pooled thread that runs a second task keeps its threadlocal values from the first. Fresh initialization happens on a brand-new OS thread, not on every spawn.
+
+Declarations follow the same shape rules as function-local `static let`:
+
+- `threadlocal let` only. `threadlocal const` is an `E108`, and the initializer is required.
+- No threadlocal class fields; the declaration lives in a function body (or at the top level of the entry file), and other functions reach the value through an accessor function like `nextId` above. Each declaration site is its own variable.
+- The type restrictions match `static let`: tuple, range, vector, void, and struct types are rejected with an `E108`.
+- Assignment follows the variable's own rules: `threadlocal let` is mutable, and writes go to the current thread's copy only.
+
 ## Thread and pool reference
 
 | Call | Signature | Returns |
@@ -177,6 +208,7 @@ println!(result);
 
 - `Thread.spawn` + `join()` returning `Result`; await each handle once.
 - `@std/sync` primitives (`AtomicInt`, `Channel`, `Mutex`, `RwLock`, `Condvar`, `Barrier`) constructed `byId` for cross-thread sharing, the only legal sharing path.
+- `threadlocal let` for per-OS-thread values: lazy initialization per thread, independent counters per thread, pooled `Thread.spawn` threads keep their values across tasks.
 - `ThreadPool.new`/`byId` with `submit` + `join()` and chunked `parallelFor`.
 - One process-wide fs pool backs every `@std/fs` `*Async` call (CPU count clamped to 1..8, `setWorkers` to resize, nested calls run inline).
 - `async`/`await` over `Promise<T>` with `.wait()` bridging; `E109` guards misplaced awaits, `E111` bans direct polling.

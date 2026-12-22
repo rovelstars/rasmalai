@@ -2721,6 +2721,11 @@ fn remap_instr(ins: &Instr, map: &[Option<Local>]) -> Instr {
             dst: r(*dst),
             slot: *slot,
         },
+        Instr::TlsLoad { span, dst, slot } => Instr::TlsLoad {
+            span: *span,
+            dst: r(*dst),
+            slot: *slot,
+        },
         Instr::InlineAsm(data) => Instr::InlineAsm(Box::new(InlineAsmData {
             span: data.span,
             arch: data.arch.clone(),
@@ -2755,6 +2760,11 @@ fn remap_instr(ins: &Instr, map: &[Option<Local>]) -> Instr {
             name: name.clone(),
         },
         Instr::StaticStore { span, slot, src } => Instr::StaticStore {
+            span: *span,
+            slot: *slot,
+            src: r(*src),
+        },
+        Instr::TlsStore { span, slot, src } => Instr::TlsStore {
             span: *span,
             slot: *slot,
             src: r(*src),

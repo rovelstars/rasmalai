@@ -33,6 +33,8 @@ pub(super) struct FnCx<'ctx> {
     pub(super) genref_get: FunctionValue<'ctx>,
     pub(super) genref_get_borrowed: FunctionValue<'ctx>,
     pub(super) genref_invalidate: FunctionValue<'ctx>,
+    pub(super) tls_load: FunctionValue<'ctx>,
+    pub(super) tls_store: FunctionValue<'ctx>,
     pub(super) retain: FunctionValue<'ctx>,
     pub(super) concat: FunctionValue<'ctx>,
     pub(super) string_split: FunctionValue<'ctx>,
@@ -461,7 +463,7 @@ pub(super) fn lower_instr(
         Instr::AsmLabel { .. } => asm::lower_asm_label(cx, lir, ins, fname)?,
         Instr::Defer { .. } => control::lower_control(cx, lir, ins, fname)?,
         Instr::RunDefers { .. } => control::lower_control(cx, lir, ins, fname)?,
-        Instr::StaticLoad { .. } | Instr::StaticStore { .. } => {
+        Instr::StaticLoad { .. } | Instr::StaticStore { .. } | Instr::TlsLoad { .. } | Instr::TlsStore { .. } => {
             mem::lower_mem(cx, lir, ins, fname)?
         }
         _ => {

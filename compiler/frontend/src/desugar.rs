@@ -3533,6 +3533,7 @@ fn desugar_block(block: &mut Block, diags: &mut Vec<Diagnostic>) {
                             Stmt::Var {
                                 mutable: false,
                                 is_static: false,
+                                is_threadlocal: false,
                                 name: name.into(),
                                 ty: None,
                                 value: sp(
@@ -4091,7 +4092,7 @@ fn exit_cleanup(
                 let name: Arc<str> = format!("__rnx_finally_ret{}", span.start).into();
                 let init = std::mem::replace(e, sp(Expr::Ident(name.clone()), span));
                 pre.push(sp(
-                    Stmt::Var { name, ty: None, value: init, is_static: false, mutable: false },
+                    Stmt::Var { name, ty: None, value: init, is_static: false, is_threadlocal: false, mutable: false },
                     span,
                 ));
             }
@@ -4103,7 +4104,7 @@ fn exit_cleanup(
                 let name: Arc<str> = format!("__rnx_finally_err{}", span.start).into();
                 let init = std::mem::replace(e, sp(Expr::Ident(name.clone()), span));
                 pre.push(sp(
-                    Stmt::Var { name, ty: None, value: init, is_static: false, mutable: false },
+                    Stmt::Var { name, ty: None, value: init, is_static: false, is_threadlocal: false, mutable: false },
                     span,
                 ));
             }

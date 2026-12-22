@@ -560,3 +560,15 @@ fn llvm_layout_intrinsics_fold() {
     let jit = Jit::compile(&context, &lir, "layout").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 188);
 }
+
+#[test]
+fn llvm_threadlocal_persists_on_one_thread() {
+    let context = Context::create();
+    let lir = lir_of(
+        "fn Bump(): Int { threadlocal let n: Int = 10 n = n + 1 return n } \
+         fn Main(): Int { return Bump() * 100 + Bump() }",
+    );
+    let jit = Jit::compile(&context, &lir, "tls").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 1112);
+    assert_eq!(jit.call("Main", &[]).unwrap(), 1314);
+}

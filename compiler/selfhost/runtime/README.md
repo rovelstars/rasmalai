@@ -454,6 +454,30 @@ escaping reference, warm-thread reuse after join. Size: P2a roughly
 400-600 lines; P2b roughly 800+ and deferred until a module actually
 needs native TLS performance.
 
+Status: landed in 10e as P2a (substrate-backed), with recorded
+deviations. There was no pre-existing thread-local ABI to reuse:
+`compiler/runtime/src/tls.rs` is Transport Layer Security, and no
+`__rnx_tls_*` thread-local symbols exist anywhere in the tree. The
+substrate therefore adds `__rnx_tls_load` / `__rnx_tls_store` in
+`native/common.rs` over a Rust `thread_local!` slot map keyed by the
+compiler-assigned slot index. Declarations are function-local
+(`threadlocal let` on a statement), following the existing
+function-local `static let` convention, because class static fields
+are rejected today and mutable module-level variables do not exist
+in rnx (only `const` crosses functions). The initializer is an
+arbitrary expression evaluated lazily per thread on first execution
+of the declaration, not a constant expression: the motivating uses
+construct an object (`new DeferStack()`), and this matches both
+`static let` and Rust `thread_local!` initializer closures. No
+escape lint is enforced: rnx variables are values, there is no
+address-of-storage operation to escape, and any heap object stored
+in the slot can be returned through an accessor function exactly as
+with `static let`. `Thread.spawn` tasks run on a shared pool
+(`submit_shared_job` in `native/sync.rs`), so values persist across
+tasks that land on the same pooled OS thread and initialize fresh
+only on a brand-new OS thread, which is ordinary `thread_local!`
+semantics. The full record is in the 10e section below.
+
 ### P3. `#[GlobalAllocator]` registration
 
 Shape: at most one class in the program carries the attribute and
@@ -897,15 +921,99 @@ Files: the port appended to `lib.rnx` (+3,188 lines);
 `tests/bench_value.rnx` (108), `tests/value_fixtures/` (2,061
 files). Suite count goes from 36 to 65.
 
-## Recommended 10e slice
+## Slice 10e: P2 thread-local statics (landed)
 
-P2 TLS statics, substrate-backed first (see the P2 design above):
-it replaces the explicit-parameter registries accumulated here
-(`TapeHandleTable` with its per-instance last-entry hint,
-`TapeKeyIndex`, and the `RtJsonContext` registries) with the Rust
-global shapes, unblocks the `Shared<T>` thread-token tests, and
-is the prerequisite for `native/sync` and `native/error` logic.
-After P2, the remaining value-side work is the `pretty` printer
-over module descriptor tables and the `MapTable` substrate
-decision, then machine/exec integration over the contexts landed
-in 10d.
+`threadlocal let name: Type = initializer;` as a statement, lowering
+through new `Instr::TlsLoad` / `Instr::TlsStore` instructions to the
+substrate calls named in the P2 status note above. The lowering
+mirrors the existing function-local `static let` path (`StaticAlloc`
+value plus flag slots, lazy-init branch, retain/release on store,
+assignment writeback), with three differences: the flag and value
+cells ride in the per-thread slot table instead of the process-wide
+static cells, the initialization branch runs once per OS thread
+instead of once per process, and assignment writeback goes through
+`TlsStore` for threadlocal variables. Slot indices come from the
+same allocator as static slots, so the runtime map keys never
+collide with anything else (the two tables are separate).
+
+Semantics as implemented:
+
+- The initializer expression evaluates on the first execution of
+  the declaration on each OS thread. Later executions on the same
+  thread load the stored value, including assignments made by
+  earlier calls. Reads inside one invocation use the local copy,
+  as with `static let`.
+- `Thread.spawn` tasks run on pooled OS threads, so a task that
+  lands on a previously used pool thread sees that thread's value;
+  a brand-new OS thread initializes fresh. Main-thread values are
+  never visible to workers.
+- Restrictions, all `E108` with spans: `threadlocal const`,
+  `threadlocal static`, missing initializer, destructuring forms,
+  class members, and the `static let` type bans (tuple, range,
+  vector, void, struct). The semantic walker also rejects a
+  threadlocal declaration parsed without mutability and a declared
+  `Void` type. There is no escape lint (see the P2 status note).
+- The interpreter (`machine/exec.rs`) keeps its threadlocal slots
+  in a Rust `thread_local!` map keyed by slot, so simulated threads
+  on one OS thread share interpreter slots; native codegen is the
+  reference behavior.
+- Freestanding builds fall back to a fixed 256-slot global array
+  in `native/common.rs`; hosted and wasm builds use the
+  `thread_local!` map.
+
+Tests: five parser cases (accept, const, missing initializer,
+`threadlocal static`, class field), two LIR lowering cases (TLS
+cells emitted with no shared static cells touched, tuple type
+rejected), one JIT execution test per backend (persistence across
+calls on one thread), one runtime unit test (slot isolation across
+a spawned OS thread), and end-to-end `rnx run` (Cranelift JIT) and
+release `rnx build` (LLVM) programs spawning real `@std/sync`
+threads. The thread test is barrier based, not sleep based: two
+workers claim distinct markers through an `AtomicInt`, write them
+through one declaration site, rendezvous at a `Barrier`, then read
+the same site back; a shared slot makes exactly one worker read
+the other's marker. It runs 25 rounds plus main-thread persistence
+and fresh-init-on-new-thread assertions on both backends. The
+manual example in Concurrency and Threads prints `1 1 1` for the
+main thread and two workers, which is the isolation property in
+one line.
+
+Files: `compiler/frontend/src/token.rs` and `ast.rs` (keyword and
+`Stmt::Var.is_threadlocal`), `parser.rs`, `semantic/walker.rs`;
+`compiler/lir/src/instr.rs` plus lowering (`lower/stmt.rs`,
+`lower/mod.rs`, `lower/builder.rs`) and pass mirrors (`opt`,
+`accum`, `verify`, `escape`, `arc_opt`, `temp_sweep`,
+`codegen_hash`); `compiler/cranelift` and `compiler/llvm` declare
+and call `__rnx_tls_load` / `__rnx_tls_store` (runtime ids, JIT
+symbols, instruction lowering); `compiler/runtime/src/native/common.rs`
+(substrate plus unit test) and `machine/exec.rs` (interpreter);
+`compiler/cli` gained only the forced compile-preserving arms (AST
+hash field, LIR stream tags 69/70). Website: a Thread-local statics
+section in manual 14. The full change is 728 insertions across 38
+files including tests and docs, against the 400-600 estimate for
+P2a: the estimate did not price the second backend's symbol
+plumbing, the interpreter arm, or the CLI stream mirror.
+
+Verification: `package(frontend) and kind(lib)` (1,422),
+`package(lir) and kind(lib)` (155), `package(runtime) and
+kind(lib)` (380), `package(cli) and kind(lib)` (217), both JIT test
+binaries (101), the ten new threadlocal tests, `rnx test
+--project runtime` (65), and the end-to-end program on both
+backends, default jobs and `--jobs 2`.
+
+## Recommended 10f slice
+
+Collapse the explicit-parameter registries onto the landed TLS
+substrate first (the follow-up this slice was sequenced for):
+`TapeHandleTable` drops its per-instance last-entry hint for a
+threadlocal fast slot matching the Rust `TLS_DOC`, `TapeKeyIndex`
+becomes the intern cache shape from `json_tape.rs`, and the
+`RtJsonContext` registries take the Rust global forms. It is a
+small slice, it proves P2 against the real shapes the Rust modules
+use, and it unblocks the `Shared<T>` thread-token tests. P3
+`#[GlobalAllocator]` follows it: larger, and it unblocks the
+`native/common` and `native/collections` representations rather
+than one registry at a time. After P3, the remaining value-side
+work is the `pretty` printer over module descriptor tables and
+the `MapTable` substrate decision, then machine/exec integration
+over the contexts landed in 10d.

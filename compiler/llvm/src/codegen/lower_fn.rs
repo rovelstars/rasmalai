@@ -2033,6 +2033,12 @@ pub(super) fn build_module_subset<'ctx>(
         void_t.fn_type(&[i64t.into()], false),
         None,
     );
+    module.add_function("__rnx_tls_load", i64t.fn_type(&[i64t.into()], false), None);
+    module.add_function(
+        "__rnx_tls_store",
+        void_t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
     module.add_function(
         "rnx_release",
         void_t.fn_type(&[ptr_t.into(), i64t.into(), ptr_t.into()], false),
@@ -2449,6 +2455,11 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                         return Err(bad("static slot out of range"));
                     }
                 }
+                Instr::TlsLoad { slot, .. } | Instr::TlsStore { slot, .. } => {
+                    if *slot >= lir.statics.len() {
+                        return Err(bad("tls slot out of range"));
+                    }
+                }
                 Instr::AddrOf { .. } => {
                     return Err(bad(
                         "address of a stack local is not supported in native codegen; use `Pointer.fromAddress` with a real address",
@@ -2759,6 +2770,8 @@ struct RuntimeSymbols<'a> {
     genref_get: FunctionValue<'a>,
     genref_get_borrowed: FunctionValue<'a>,
     genref_invalidate: FunctionValue<'a>,
+    tls_load: FunctionValue<'a>,
+    tls_store: FunctionValue<'a>,
     retain: FunctionValue<'a>,
     concat: FunctionValue<'a>,
     string_split: FunctionValue<'a>,
@@ -3099,6 +3112,8 @@ fn resolve_runtime_symbols<'a>(
     let genref_get = runtime_fn("rnx_genref_get")?;
     let genref_get_borrowed = runtime_fn("rnx_genref_get_borrowed")?;
     let genref_invalidate = runtime_fn("rnx_genref_invalidate")?;
+    let tls_load = runtime_fn("__rnx_tls_load")?;
+    let tls_store = runtime_fn("__rnx_tls_store")?;
     let retain = runtime_fn("rnx_retain")?;
     let concat = runtime_fn("rnx_string_concat")?;
     let string_split = runtime_fn("rnx_string_split")?;
@@ -3428,6 +3443,8 @@ fn resolve_runtime_symbols<'a>(
         genref_get,
         genref_get_borrowed,
         genref_invalidate,
+        tls_load,
+        tls_store,
         retain,
         concat,
         string_split,
@@ -3980,7 +3997,7 @@ fn lower_fn<'a>(
     let i64t = context.i64_type();
     let entry = context.append_basic_block(fv, "entry");
     let RuntimeSymbols {
-        alloc, release, genref_create, genref_get, genref_get_borrowed, genref_invalidate, retain, concat, string_split,
+        alloc, release, genref_create, genref_get, genref_get_borrowed, genref_invalidate, tls_load, tls_store, retain, concat, string_split,
         streq, strcmp, int_to_str, uint_to_str, float_to_str, float32_to_str, float32_to_bits, float32_from_bits, bool_to_str,
         any_to_str, eq_any_str, eq_any, release_str, array_new, array_push, array_get, array_set,
         array_get_unchecked, array_set_unchecked, array_len, string_len, string_slice, string_index_of, string_index_of_from, string_trim,
@@ -4118,6 +4135,8 @@ fn lower_fn<'a>(
         genref_get,
         genref_get_borrowed,
         genref_invalidate,
+        tls_load,
+        tls_store,
         retain,
         concat,
         string_split,

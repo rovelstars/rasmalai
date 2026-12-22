@@ -806,6 +806,33 @@ pub(super) fn lower_mem(
                 .build_store(gv.as_pointer_value(), v)
                 .map_err(err)?;
         }
+        Instr::TlsLoad { dst, slot, .. } => {
+            let i64t = cx.context.i64_type();
+            let slot_value = i64t.const_int(*slot as u64, false);
+            let site = cx
+                .builder
+                .build_call(cx.tls_load, &[slot_value.into()], "")
+                .map_err(err)?;
+            match site.try_as_basic_value() {
+                ValueKind::Basic(v) => {
+                    store(cx, *dst, v)?;
+                }
+                ValueKind::Instruction(_) => {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "llvm subset: tls_load returned void",
+                    ));
+                }
+            }
+        }
+        Instr::TlsStore { slot, src, .. } => {
+            let i64t = cx.context.i64_type();
+            let slot_value = i64t.const_int(*slot as u64, false);
+            let v = load(cx, *src)?;
+            cx.builder
+                .build_call(cx.tls_store, &[slot_value.into(), v.into()], "")
+                .map_err(err)?;
+        }
         Instr::Retain { obj, local, .. } => {
             let raw = load(cx, *obj)?;
             crate::codegen::retain_word(cx, lir, *obj, raw, *local)?;

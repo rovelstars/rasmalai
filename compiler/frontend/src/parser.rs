@@ -1900,6 +1900,11 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 f.is_unsafe = true;
                 Ok(ClassMember::Method(f))
             }
+            TokenKind::ThreadLocal => Err(Diagnostic::new(
+                Code::E108,
+                "`threadlocal` class fields are not supported; declare it inside a function with `threadlocal let`",
+            )
+            .with_span(self.peek_span())),
             TokenKind::Let | TokenKind::Const => {
                 if is_static {
                     return Err(Diagnostic::new(Code::E108, "`static` class fields are not supported; use a module-level variable or an instance field")
@@ -2614,9 +2619,34 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 self.bump();
                 Ok(Stmt::Empty)
             }
-            TokenKind::Let | TokenKind::Const | TokenKind::Static => {
+            TokenKind::Let | TokenKind::Const | TokenKind::Static | TokenKind::ThreadLocal => {
+                let is_threadlocal = self.eat(&TokenKind::ThreadLocal);
                 let is_static = self.eat(&TokenKind::Static);
-                let mutable = if !is_static && self.eat(&TokenKind::Let) {
+                if is_threadlocal && is_static {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "`threadlocal static` is not supported; write `threadlocal let`",
+                    )
+                    .with_span(self.peek_span()));
+                }
+                let mutable = if is_threadlocal {
+                    if self.eat(&TokenKind::Let) {
+                        true
+                    } else if self.at(&TokenKind::Const) {
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            "`threadlocal const` is not supported; threadlocal variables are mutable, use `threadlocal let`",
+                        )
+                        .with_span(self.peek_span()));
+                    } else {
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            "expected `let` after `threadlocal`",
+                        )
+                        .with_span(self.peek_span())
+                        .with_hint("write `threadlocal let name: Type = value;`"));
+                    }
+                } else if !is_static && self.eat(&TokenKind::Let) {
                     true
                 } else if self.eat(&TokenKind::Const) {
                     false
@@ -2630,6 +2660,18 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     return Err(Diagnostic::new(Code::E108, "expected `let`/`const`")
                         .with_span(self.peek_span()));
                 };
+                if is_threadlocal
+                    && matches!(
+                        self.peek(),
+                        TokenKind::LParen | TokenKind::LBrace | TokenKind::LBracket
+                    )
+                {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "threadlocal destructuring is not supported",
+                    )
+                    .with_span(self.peek_span()));
+                }
                 if self.at(&TokenKind::LParen) {
                     return self.destructure_tuple();
                 }
@@ -2646,12 +2688,22 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     None
                 };
                 if !self.at(&TokenKind::Eq) {
+                    if is_threadlocal {
+                        let span = self.peek_span();
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            "threadlocal variable must be initialized with an expression",
+                        )
+                        .with_span(span)
+                        .with_hint("expected `=` followed by an initializer"));
+                    }
                     if mutable {
                         let span = self.peek_span();
                         self.eat_semi();
                         return Ok(Stmt::Var {
                             mutable,
                             is_static,
+                            is_threadlocal,
                             name,
                             ty,
                             value: sp(Expr::Null, span),
@@ -2674,6 +2726,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 Ok(Stmt::Var {
                     mutable,
                     is_static,
+                    is_threadlocal,
                     name,
                     ty,
                     value: sp(v, Span { start: s, end: e }),
@@ -4748,6 +4801,49 @@ mod static_reject_tests {
         let module = Parser::parse_module_all("fn Main(): Int {\n    static let counter: Int = 1\n    return counter\n}\n")
             .expect("statement static let parses");
         assert!(!module.decls.is_empty());
+    }
+
+    #[test]
+    fn statement_level_threadlocal_let_parses() {
+        let module = Parser::parse_module_all("fn Main(): Int {\n    threadlocal let counter: Int = 1\n    return counter\n}\n")
+            .expect("threadlocal let parses");
+        let found = module.decls.iter().any(|d| {
+            if let Decl::Fn(f) = &d.node {
+                if let FnBody::Block(b) = &f.body {
+                    return b.stmts.iter().any(|s| matches!(&s.node, Stmt::Var { is_threadlocal: true, is_static: false, .. }));
+                }
+            }
+            false
+        });
+        assert!(found, "threadlocal var stmt missing");
+    }
+
+    #[test]
+    fn threadlocal_const_is_rejected() {
+        let errs = Parser::parse_module_all("fn Main(): Int {\n    threadlocal const counter: Int = 1\n    return counter\n}\n")
+            .unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("threadlocal const")), "{errs:?}");
+    }
+
+    #[test]
+    fn threadlocal_without_initializer_is_rejected() {
+        let errs = Parser::parse_module_all("fn Main(): Int {\n    threadlocal let counter: Int\n    return counter\n}\n")
+            .unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("must be initialized")), "{errs:?}");
+    }
+
+    #[test]
+    fn threadlocal_static_combo_is_rejected() {
+        let errs = Parser::parse_module_all("fn Main(): Int {\n    threadlocal static let counter: Int = 1\n    return counter\n}\n")
+            .unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("threadlocal static")), "{errs:?}");
+    }
+
+    #[test]
+    fn threadlocal_class_field_is_rejected() {
+        let errs = Parser::parse_module_all("class Holder {\n    threadlocal let value: Int = 1\n}\nfn Main(): Int { return 0 }\n")
+            .unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("threadlocal") && e.message.contains("class fields")), "{errs:?}");
     }
 }
 

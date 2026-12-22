@@ -3013,11 +3013,30 @@ impl<'a> ScopeCheck<'a> {
 
     fn walk_stmt_inner(&mut self, s: &Stmt) {
         match s {
-            Stmt::Var { name, ty, value, mutable, .. } => {
+            Stmt::Var { name, ty, value, mutable, is_threadlocal, .. } => {
+                if *is_threadlocal && !*mutable {
+                    let span = self.stmt_span;
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            "`threadlocal const` is not supported; threadlocal variables are mutable, use `threadlocal let`",
+                        )
+                        .with_span(span),
+                    );
+                }
                 if let Some(t) = ty {
                     self.note_ty(t);
                     let span = self.stmt_span;
                     self.deny_removed_ty(t, span);
+                    if *is_threadlocal && ty_name(t).as_deref() == Some("Void") {
+                        self.diags.push(
+                            Diagnostic::new(
+                                Code::E108,
+                                "`threadlocal let` of void type is not supported",
+                            )
+                            .with_span(span),
+                        );
+                    }
                 }
                 let outer_hint = self.enum_hint.take();
                 self.enum_hint = ty.as_ref().and_then(ty_name);

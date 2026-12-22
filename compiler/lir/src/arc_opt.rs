@@ -291,7 +291,7 @@ fn invalidate_barrier(active: &mut Vec<Option<usize>>, ins: &Instr) {
                 vec_remove(active, *c);
             }
         }
-        Instr::StaticStore { src, .. } => {
+        Instr::StaticStore { src, .. } | Instr::TlsStore { src, .. } => {
             vec_remove(active, *src);
         }
         _ => {
@@ -311,10 +311,10 @@ fn eligible_locals(module: &Module, func: &Function) -> LocalSet {
                 Instr::Retain { obj, .. } | Instr::Release { obj, .. } => {
                     candidates.insert(*obj);
                 }
-                Instr::StaticLoad { dst, .. } => {
+                Instr::StaticLoad { dst, .. } | Instr::TlsLoad { dst, .. } => {
                     static_locals.insert(*dst);
                 }
-                Instr::StaticStore { src, .. } => {
+                Instr::StaticStore { src, .. } | Instr::TlsStore { src, .. } => {
                     static_locals.insert(*src);
                 }
                 _ => {}

@@ -742,6 +742,7 @@ fn rewrite_awaits_in_expr(e: Spanned<Expr>, prefix: &mut Vec<Spanned<Stmt>>) -> 
             Stmt::Var {
                 mutable: false,
                 is_static: false,
+                is_threadlocal: false,
                 name: tmp.into(),
                 ty: None,
                 value: wait_call(child),
@@ -967,11 +968,11 @@ fn convert_returns_vec_in(
                     out.push(settle_return(wr, inline));
                 }
             }
-            Stmt::Var { mutable, is_static, name, ty, value } => {
+            Stmt::Var { mutable, is_static, is_threadlocal, name, ty, value } => {
                 let mut prefix = Vec::new();
                 let rewritten = rewrite_awaits_in_expr(value, &mut prefix);
                 out.extend(prefix);
-                out.push(sp(Stmt::Var { mutable, is_static, name, ty, value: rewritten }, span));
+                out.push(sp(Stmt::Var { mutable, is_static, is_threadlocal, name, ty, value: rewritten }, span));
             }
             Stmt::Expr(e) => {
                 let mut prefix = Vec::new();
@@ -2039,6 +2040,7 @@ impl<'a> FrameContext<'a> {
                 prelude.push(mk_stmt(Stmt::Var {
                     mutable: false,
                     is_static: false,
+                    is_threadlocal: false,
                     name: it.clone().into(),
                     ty: it_ty.clone(),
                     value,
@@ -2046,6 +2048,7 @@ impl<'a> FrameContext<'a> {
                 prelude.push(mk_stmt(Stmt::Var {
                     mutable: true,
                     is_static: false,
+                    is_threadlocal: false,
                     name: ix.clone().into(),
                     ty: Some(ty_int()),
                     value: int_lit(0),
@@ -2109,6 +2112,7 @@ impl<'a> FrameContext<'a> {
                     mk_stmt(Stmt::Var {
                         mutable: false,
                         is_static: false,
+                        is_threadlocal: false,
                         name: n.into(),
                         ty: None,
                         value: ex(Expr::Index {
@@ -2266,12 +2270,12 @@ impl<'a> FrameContext<'a> {
         for s in &mut rest {
             let span = s.span;
             match s.node {
-                Stmt::Var { mutable, is_static, name, ty, value } => {
+                Stmt::Var { mutable, is_static, is_threadlocal, name, ty, value } => {
                     let inferred = ty.clone().or_else(|| infer_expr_type(&value.node, self.types, self.fns));
                     let value = lower_expr_for_frame(value, self);
                     self.types.insert(name.clone(), inferred);
                     self.live.push(name.to_string());
-                    self.push(sp(Stmt::Var { mutable, is_static, name, ty, value }, span));
+                    self.push(sp(Stmt::Var { mutable, is_static, is_threadlocal, name, ty, value }, span));
                 }
                 Stmt::Assign { target, op, value } => {
                     let value = lower_expr_for_frame(value, self);
@@ -2437,6 +2441,7 @@ fn lower_expr_for_frame(e: Spanned<Expr>, ctx: &mut FrameContext) -> Spanned<Exp
             ctx.push(mk_stmt(Stmt::Var {
                 mutable: false,
                 is_static: false,
+                is_threadlocal: false,
                 name: held.as_str().into(),
                 ty: promise_ty.clone(),
                 value,
@@ -2857,6 +2862,7 @@ fn build_starter(f: FnDecl, frame: &str, t: &Type, first: &Segment) -> Spanned<D
             mk_stmt(Stmt::Var {
                 mutable: false,
                 is_static: false,
+                is_threadlocal: false,
                 name: frame.into(),
                 ty: None,
                 value: ex(Expr::New {
@@ -3259,6 +3265,7 @@ fn expand_promise_fn(
     let spawn = mk_stmt(Stmt::Var {
         mutable: false,
         is_static: false,
+        is_threadlocal: false,
         name: tok.into(),
         ty: None,
         value: spawn_call,
@@ -3293,6 +3300,7 @@ fn expand_promise_fn(
         mk_stmt(Stmt::Var {
             mutable: false,
             is_static: false,
+            is_threadlocal: false,
             name: wr.into(),
             ty: None,
             value: with_resolvers,
@@ -3335,6 +3343,7 @@ fn inline_entry_body(
         mk_stmt(Stmt::Var {
             mutable: false,
             is_static: false,
+            is_threadlocal: false,
             name: wr.into(),
             ty: None,
             value: with_resolvers,
@@ -3418,6 +3427,7 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
                 mk_stmt(Stmt::Var {
                     mutable: false,
                     is_static: false,
+                    is_threadlocal: false,
                     name: "__p".into(),
                     ty: None,
                     value: call(ident(&inner), Vec::new()),
@@ -3426,6 +3436,7 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
                 mk_stmt(Stmt::Var {
                     mutable: false,
                     is_static: false,
+                    is_threadlocal: false,
                     name: "__r".into(),
                     ty: None,
                     value: waited,
@@ -4385,6 +4396,7 @@ fn hoist_await_returns(body: &mut Block) {
                 out.push(mk_stmt(Stmt::Var {
                     mutable: true,
                     is_static: false,
+                    is_threadlocal: false,
                     name: name.clone().into(),
                     ty: None,
                     value: e,

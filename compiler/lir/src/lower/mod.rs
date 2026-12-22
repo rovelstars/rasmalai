@@ -965,6 +965,7 @@ struct Builder<'a, 'ast> {
     variant_all: &'a BTreeMap<String, Vec<(usize, usize)>>,
     static_alloc: &'a std::sync::Mutex<StaticAlloc>,
     static_backing: BTreeMap<Local, usize>,
+    tls_backing: BTreeMap<Local, usize>,
     func: Function,
     blocks: Vec<Vec<Instr>>,
     terms: Vec<Option<Terminator>>,
@@ -2146,7 +2147,7 @@ impl<'x> Lower<'x> {
                         Instr::EnumNew { enu, .. } => {
                             ref_enums.insert(*enu);
                         }
-                        Instr::StaticLoad { slot, .. } | Instr::StaticStore { slot, .. } => {
+                        Instr::StaticLoad { slot, .. } | Instr::StaticStore { slot, .. } | Instr::TlsLoad { slot, .. } | Instr::TlsStore { slot, .. } => {
                             used_slots.insert(*slot);
                         }
                         Instr::Cast { dst, .. } => {
@@ -2646,6 +2647,16 @@ impl<'x> Lower<'x> {
             match &st.node {
                 A::Stmt::Var {
                     is_static: true,
+                    name,
+                    ..
+                } => {
+                    alloc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .slot((unit.to_string(), st.span.start, st.span.end, name.to_string()));
+                }
+                A::Stmt::Var {
+                    is_threadlocal: true,
                     name,
                     ..
                 } => {
