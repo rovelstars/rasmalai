@@ -1562,10 +1562,10 @@ fn cat3ModuleDump(label: String, module: String, items: Array<RustItem>, traits:
     return cat3DumpPair(parts, pair);
 }
 
-fn cat3CtorDump(label: String, module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>): String {
+fn cat3CtorDump(label: String, module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>, methods: Map<String, Map<String, String>>): String {
     let parts: Array<String> = [];
     parts.push("=== " + label + " ===\n");
-    let pair = lowerItemsWithConfig(module, items, externals, constructors);
+    let pair = lowerItemsWithConfig(module, items, externals, constructors, methods);
     return cat3DumpPair(parts, pair);
 }
 
@@ -1730,30 +1730,35 @@ fn cat3CasesFor(which: String): Array<String> {
         let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
         let externals = cat3StringMap([["Device", "probe::Device"]]);
         let constructors = cat3NestedMap([["Device"]], [[["new", "fn(w: u64, h: u64) -> Self"]]]);
-        out.push(cat3CtorDump("ctortable", "probe", [dev], externals, constructors));
+        out.push(cat3CtorDump("ctortable", "probe", [dev], externals, constructors, new Map<String, Map<String, String>>()));
     } else if which == "ctortablestring" {
         let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
         let externals = cat3StringMap([["Device", "probe::Device"]]);
         let constructors = cat3NestedMap([["Device"]], [[["open", "fn(path: String) -> Result<Self>"]]]);
-        out.push(cat3CtorDump("ctortablestring", "probe", [dev], externals, constructors));
+        out.push(cat3CtorDump("ctortablestring", "probe", [dev], externals, constructors, new Map<String, Map<String, String>>()));
     } else if which == "ctortablebytes" {
         let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
         let externals = cat3StringMap([["Device", "probe::Device"]]);
         let constructors = cat3NestedMap([["Device"]], [[["fromBytes", "fn(data: &mut [u8]) -> Option<Self>"]]]);
-        out.push(cat3CtorDump("ctortablebytes", "probe", [dev], externals, constructors));
+        out.push(cat3CtorDump("ctortablebytes", "probe", [dev], externals, constructors, new Map<String, Map<String, String>>()));
     } else if which == "ctortableboxed" {
         let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
         let externals = cat3StringMap([["Device", "probe::Device"]]);
         let constructors = cat3NestedMap([["Device"]], [[["wrapBox", "(inner: Box<dyn Probe>) -> Device"]]]);
-        out.push(cat3CtorDump("ctortableboxed", "probe", [dev], externals, constructors));
+        out.push(cat3CtorDump("ctortableboxed", "probe", [dev], externals, constructors, new Map<String, Map<String, String>>()));
     } else if which == "ctortabletemplate" {
         let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
         let externals = cat3StringMap([["Device", "probe::Device"]]);
         let constructors = cat3NestedMap([["Device"]], [[["root", "fn() -> Self = ::probe::Device::ROOT"]]]);
-        out.push(cat3CtorDump("ctortabletemplate", "probe", [dev], externals, constructors));
+        out.push(cat3CtorDump("ctortabletemplate", "probe", [dev], externals, constructors, new Map<String, Map<String, String>>()));
     } else if which == "ctormissing" {
         let constructors = cat3NestedMap([["Ghost"]], [[["new", "fn() -> Self"]]]);
-        out.push(cat3CtorDump("ctormissing", "probe", [], new Map<String, String>(), constructors));
+        out.push(cat3CtorDump("ctormissing", "probe", [], new Map<String, String>(), constructors, new Map<String, Map<String, String>>()));
+    } else if which == "ctormethod" {
+        let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
+        let externals = cat3StringMap([["Device", "probe::Device"]]);
+        let methods = cat3NestedMap([["Device"]], [[["read", "(&self) -> i32"]]]);
+        out.push(cat3CtorDump("ctormethod", "probe", [dev], externals, new Map<String, Map<String, String>>(), methods));
     } else if which == "ownervalues" {
         let point = cat3StructItem("Point", "probe", [new NamedTy("x", RnxTy.I32), new NamedTy("y", RnxTy.I32)], true);
         let area = item("area", "", "", RustItemKind.Method, "Point", sig([new NamedTy("self", cat3SelfRef(false))], RnxTy.F64));
@@ -1767,7 +1772,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ownervalues"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);

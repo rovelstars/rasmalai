@@ -57,6 +57,7 @@ import {
     rnxFunctionName,
     rnxIdent,
     rnxTypeName,
+    specializationTypeName,
     traitBoundShortName,
     tyText,
     tupleKey2
@@ -1160,6 +1161,11 @@ export class TypeIndexes {
     let enumByRust: Map<String, EnumInfo>;
     let opaqueByRnx: Map<String, OpaqueInfo>;
     let opaqueByRust: Map<String, OpaqueInfo>;
+    let enumRnxOrd: Map<String, Array<Int>>;
+    let enumRustLastOrd: Map<String, Array<Int>>;
+    let enumNormLastOrd: Map<String, Array<Int>>;
+    let opaqueRnxOrd: Map<String, Array<Int>>;
+    let opaqueFacadeOrd: Map<String, Array<Int>>;
 
     init(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>) {
         this.structs = structs;
@@ -1171,6 +1177,11 @@ export class TypeIndexes {
         this.enumByRust = new Map<String, EnumInfo>();
         this.opaqueByRnx = new Map<String, OpaqueInfo>();
         this.opaqueByRust = new Map<String, OpaqueInfo>();
+        this.enumRnxOrd = new Map<String, Array<Int>>();
+        this.enumRustLastOrd = new Map<String, Array<Int>>();
+        this.enumNormLastOrd = new Map<String, Array<Int>>();
+        this.opaqueRnxOrd = new Map<String, Array<Int>>();
+        this.opaqueFacadeOrd = new Map<String, Array<Int>>();
         let structKeys = structs.sortedKeys();
         let si = 0;
         while si < structKeys.length() {
@@ -1187,25 +1198,33 @@ export class TypeIndexes {
         let ei = 0;
         while ei < enumKeys.length() {
             let info = enums.get(enumKeys[ei]) as EnumInfo;
-            ei = ei + 1;
             if !this.enumByRnx.has(info.rnxName) {
                 this.enumByRnx.set(info.rnxName, info);
             }
             if !this.enumByRust.has(info.rustPath) {
                 this.enumByRust.set(info.rustPath, info);
             }
+            pushOrd(this.enumRnxOrd, info.rnxName, ei);
+            pushOrd(this.enumRustLastOrd, lastSegOfText(info.rustPath), ei);
+            let segs = normalizedPathSegments(info.rustPath);
+            if segs.length() != 0 {
+                pushOrd(this.enumNormLastOrd, segs[segs.length() - 1], ei);
+            }
+            ei = ei + 1;
         }
         let opaqueKeys = opaques.sortedKeys();
         let oi = 0;
         while oi < opaqueKeys.length() {
             let info = opaques.get(opaqueKeys[oi]) as OpaqueInfo;
-            oi = oi + 1;
             if !this.opaqueByRnx.has(info.rnxName) {
                 this.opaqueByRnx.set(info.rnxName, info);
             }
             if !this.opaqueByRust.has(info.rustPath) {
                 this.opaqueByRust.set(info.rustPath, info);
             }
+            pushOrd(this.opaqueRnxOrd, info.rnxName, oi);
+            pushOrd(this.opaqueFacadeOrd, info.facadeName, oi);
+            oi = oi + 1;
         }
     }
 
@@ -1298,6 +1317,175 @@ export class TypeIndexes {
         }
         return null;
     }
+}
+
+fn pushOrd(bucket: Map<String, Array<Int>>, key: String, ordinal: Int) {
+    let existing = bucket.get(key);
+    if existing == null {
+        bucket.set(key, [ordinal]);
+    } else {
+        (existing as Array<Int>).push(ordinal);
+    }
+}
+
+fn mergeOrdinalsOf(buckets: Array<Array<Int>>): Array<Int> {
+    let merged: Array<Int> = [];
+    let bi = 0;
+    while bi < buckets.length() {
+        let bucket = buckets[bi];
+        let i = 0;
+        while i < bucket.length() {
+            merged.push(bucket[i]);
+            i = i + 1;
+        }
+        bi = bi + 1;
+    }
+    let a = 1;
+    while a < merged.length() {
+        let value = merged[a];
+        let j = a;
+        while j > 0 && merged[j - 1] > value {
+            merged[j] = merged[j - 1];
+            j = j - 1;
+        }
+        merged[j] = value;
+        a = a + 1;
+    }
+    let out: Array<Int> = [];
+    let di = 0;
+    while di < merged.length() {
+        if di == 0 || merged[di] != merged[di - 1] {
+            out.push(merged[di]);
+        }
+        di = di + 1;
+    }
+    return out;
+}
+
+fn segmentsSuffixOf(shorter: Array<String>, longer: Array<String>): Bool {
+    if shorter.length() > longer.length() {
+        return false;
+    }
+    let offset = longer.length() - shorter.length();
+    let i = 0;
+    while i < shorter.length() {
+        if longer[offset + i] != shorter[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sameRustTypePathStrictOf(fieldPath: String, registeredPath: String): Bool {
+    let field = normalizedPathSegments(fieldPath);
+    let registered = normalizedPathSegments(registeredPath);
+    if field.length() == 0 || registered.length() == 0 {
+        return false;
+    }
+    if field.length() == registered.length() {
+        let same = true;
+        let i = 0;
+        while i < field.length() {
+            if field[i] != registered[i] {
+                same = false;
+                i = field.length();
+            }
+            i = i + 1;
+        }
+        if same {
+            return true;
+        }
+    }
+    return segmentsSuffixOf(field, registered) || segmentsSuffixOf(registered, field);
+}
+
+fn opaqueByRnxOrFacadeOf(indexes: TypeIndexes, name: String): OpaqueInfo? {
+    let keys = indexes.opaques.sortedKeys();
+    let buckets: Array<Array<Int>> = [];
+    let rnxOrd = indexes.opaqueRnxOrd.get(name);
+    if rnxOrd != null {
+        buckets.push(rnxOrd as Array<Int>);
+    }
+    let facadeOrd = indexes.opaqueFacadeOrd.get(name);
+    if facadeOrd != null {
+        buckets.push(facadeOrd as Array<Int>);
+    }
+    let merged = mergeOrdinalsOf(buckets);
+    let mi = 0;
+    while mi < merged.length() {
+        let info = indexes.opaques.get(keys[merged[mi]]) as OpaqueInfo;
+        if info.rnxName == name || info.facadeName == name {
+            return info;
+        }
+        mi = mi + 1;
+    }
+    return null;
+}
+
+fn facadeSuffixOf(info: OpaqueInfo): String? {
+    let override = info.facadeSuffixOverride;
+    if override != null {
+        let text = override as String;
+        if text.length() != 0 {
+            return text;
+        }
+        return null;
+    }
+    let out = "";
+    let i = 0;
+    while i < info.genericTypes.length() {
+        let suffix = specializationTypeName(info.genericTypes[i]);
+        if suffix == null {
+            return null;
+        }
+        out = out + (suffix as String);
+        i = i + 1;
+    }
+    if out.length() == 0 {
+        return null;
+    }
+    return out;
+}
+
+fn specializedClassnameOf(opaques: Map<String, OpaqueInfo>, rnxName: String): String? {
+    let info = opaques.get(rnxName);
+    if info == null {
+        return null;
+    }
+    let inf = info as OpaqueInfo;
+    if inf.facadeName == inf.rnxName || inf.genericTypes.length() == 0 {
+        return null;
+    }
+    let keys = opaques.sortedKeys();
+    let variants = 0;
+    let i = 0;
+    while i < keys.length() {
+        if (opaques.get(keys[i]) as OpaqueInfo).facadeName == inf.facadeName {
+            variants = variants + 1;
+        }
+        i = i + 1;
+    }
+    if variants < 2 {
+        return null;
+    }
+    let suffix = facadeSuffixOf(inf);
+    if suffix == null {
+        return null;
+    }
+    return inf.facadeName + (suffix as String);
+}
+
+fn lastDoubleColonIndexOf(text: String): Int {
+    let idx = -1;
+    let i = 0;
+    while i + 1 < text.length() {
+        if text.slice(i, i + 2) == "::" {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    return idx;
 }
 
 fn payloadRnxType(ty: RnxTy, indexes: TypeIndexes?): String? {
@@ -9309,7 +9497,7 @@ export class AbiPromisePair {
     }
 }
 
-fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?, asyncPromise: Bool, emitTrailing: Bool, traits: Array<TraitDef>?, externals: Map<String, String>?, constructors: Map<String, Map<String, String>>?): AbiPromisePair {
+fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?, asyncPromise: Bool, emitTrailing: Bool, traits: Array<TraitDef>?, externals: Map<String, String>?, constructors: Map<String, Map<String, String>>?, methods: Map<String, Map<String, String>>?): AbiPromisePair {
     let enums = collectEnums(module, items);
     let structsPair = collectStructs(module, items, monomorphs, enums);
     let opaques = collectOpaques(module, items, structsPair.structs, enums);
@@ -9528,11 +9716,15 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
         fns.push(structCtors[sci]);
         sci = sci + 1;
     }
+    let extMap = externals;
+    if extMap == null {
+        extMap = new Map<String, String>();
+    }
+    let filteredMethods: Map<String, Map<String, String>>? = null;
+    if methods != null {
+        filteredMethods = filterHarvestedOf(methods as Map<String, Map<String, String>>, fns, opaques);
+    }
     if constructors != null {
-        let extMap = externals;
-        if extMap == null {
-            extMap = new Map<String, String>();
-        }
         let filtered = filterHarvestedOf(constructors as Map<String, Map<String, String>>, fns, opaques);
         let ctorResult = opaqueConstructorFnsOf(module, extMap as Map<String, String>, filtered, opaques, enums, structsPair.structs, hints);
         let cfi = 0;
@@ -9544,6 +9736,19 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
         while cui < ctorResult.unsupported.length() {
             unsupported.push(ctorResult.unsupported[cui]);
             cui = cui + 1;
+        }
+    }
+    if filteredMethods != null {
+        let methodResult = opaqueMethodFnsOf(module, extMap as Map<String, String>, filteredMethods, opaques, enums, structsPair.structs);
+        let mfi = 0;
+        while mfi < methodResult.fns.length() {
+            fns.push(methodResult.fns[mfi]);
+            mfi = mfi + 1;
+        }
+        let mui = 0;
+        while mui < methodResult.unsupported.length() {
+            unsupported.push(methodResult.unsupported[mui]);
+            mui = mui + 1;
         }
     }
     if emitTrailing {
@@ -9629,17 +9834,17 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
 }
 
 fn lowerItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>): AbiLowerPair {
-    let core = lowerAbiCore(module, items, monomorphs, null, false, false, null, null, null);
+    let core = lowerAbiCore(module, items, monomorphs, null, false, false, null, null, null, null);
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys);
 }
 
 fn lowerItemsWithHints(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?): AbiLowerPair {
-    let core = lowerAbiCore(module, items, monomorphs, hints, false, false, null, null, null);
+    let core = lowerAbiCore(module, items, monomorphs, hints, false, false, null, null, null, null);
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys);
 }
 
 fn lowerItemsWithPromise(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?, asyncPromise: Bool): AbiPromisePair {
-    return lowerAbiCore(module, items, monomorphs, hints, asyncPromise, true, null, null, null);
+    return lowerAbiCore(module, items, monomorphs, hints, asyncPromise, true, null, null, null, null);
 }
 
 fn slotIsFloat(slot: AbiSlot): Bool {
@@ -14974,11 +15179,938 @@ fn prepareAbiItems(module: String, items: Array<RustItem>, traits: Array<TraitDe
     return prepared;
 }
 fn lowerItemsWithTraits(module: String, items: Array<RustItem>, traits: Array<TraitDef>, monomorphs: Array<Array<String>>, hints: AbiState?): AbiLowerPair {
-    let core = lowerAbiCore(module, items, monomorphs, hints, false, false, traits, null, null);
+    let core = lowerAbiCore(module, items, monomorphs, hints, false, false, traits, null, null, null);
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys);
 }
 
-fn lowerItemsWithConfig(module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>): AbiLowerPair {
-    let core = lowerAbiCore(module, items, [], null, false, false, null, externals, constructors);
+fn lowerItemsWithConfig(module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>, methods: Map<String, Map<String, String>>?): AbiLowerPair {
+    let core = lowerAbiCore(module, items, [], null, false, false, null, externals, constructors, methods);
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys);
+}
+
+enum MethodReceiverKind {
+    None,
+    Immutable,
+    Mutable,
+    Owned
+}
+
+enum MethodParamKind {
+    Scalar,
+    Opaque,
+    MutOpaque,
+    RefOpaque,
+    MutRefOpaque,
+    Bytes,
+    MutBytes,
+    ArrayOf,
+    SliceOf
+}
+
+enum MethodResultInfo {
+    Void,
+    Status,
+    ScalarM(String, String, AbiSlot),
+    OpaqueM(String),
+    OptionalM(String, Bool)
+}
+
+class MethodParamInfo {
+    let name: String;
+    let rustType: String;
+    let rnxType: String;
+    let slot: AbiSlot;
+    let kind: MethodParamKind;
+
+    init(name: String, rustType: String, rnxType: String, slot: AbiSlot, kind: MethodParamKind) {
+        this.name = name;
+        this.rustType = rustType;
+        this.rnxType = rnxType;
+        this.slot = slot;
+        this.kind = kind;
+    }
+}
+
+class MethodSignatureInfo {
+    let receiver: MethodReceiverKind;
+    let params: Array<MethodParamInfo>;
+    let result: MethodResultInfo;
+    let callOverride: String?;
+
+    init(receiver: MethodReceiverKind, params: Array<MethodParamInfo>, result: MethodResultInfo, callOverride: String?) {
+        this.receiver = receiver;
+        this.params = params;
+        this.result = result;
+        this.callOverride = callOverride;
+    }
+}
+
+class MethodParseResult {
+    let ok: Bool;
+    let sig: MethodSignatureInfo?;
+    let reason: String;
+
+    init(ok: Bool, sig: MethodSignatureInfo?, reason: String) {
+        this.ok = ok;
+        this.sig = sig;
+        this.reason = reason;
+    }
+}
+
+fn parseMethodSignatureOf(text: String): MethodParseResult {
+    let whole = text;
+    let callOverride: String? = null;
+    let eq = whole.indexOf("=");
+    if eq >= 0 {
+        whole = whole.slice(0, eq).trim();
+        callOverride = text.slice(eq + 1, text.length()).trim();
+    } else {
+        whole = whole.trim();
+    }
+    if !whole.startsWith("fn(") {
+        return new MethodParseResult(false, null, "must be a signature of the form `fn(&self, ...) -> Type`");
+    }
+    let rest = whole.slice(3, whole.length());
+    let close = rest.indexOf(")");
+    if close < 0 {
+        return new MethodParseResult(false, null, "missing `)` in method signature");
+    }
+    let paramsText = rest.slice(0, close);
+    let tail = rest.slice(close + 1, rest.length()).trim();
+    let result: MethodResultInfo;
+    if tail.length() == 0 {
+        result = MethodResultInfo.Void;
+    } else if tail.startsWith("->") {
+        let name = tail.slice(2, tail.length()).trim();
+        if name == "Void" {
+            result = MethodResultInfo.Void;
+        } else if name == "Status" {
+            result = MethodResultInfo.Status;
+        } else if name.startsWith("Option<") && name.endsWith(">") {
+            let inner = name.slice(7, name.length() - 1);
+            if inner == "Self" || !isSimpleRustType(inner) {
+                return new MethodParseResult(false, null, "unsupported optional result type `" + name + "`");
+            }
+            result = MethodResultInfo.OptionalM(inner, false);
+        } else if name.startsWith("Result<") {
+            let rest2 = name.slice(7, name.length());
+            let comma = rest2.indexOf(",");
+            let inner: String;
+            if comma >= 0 {
+                inner = rest2.slice(0, comma).trim();
+            } else if rest2.endsWith(">") {
+                inner = rest2.slice(0, rest2.length() - 1).trim();
+            } else {
+                return new MethodParseResult(false, null, "unsupported result type `" + name + "`");
+            }
+            if inner != "Self" && !isSimpleRustType(inner) {
+                return new MethodParseResult(false, null, "unsupported result type `" + name + "`");
+            }
+            result = MethodResultInfo.OptionalM(inner, true);
+        } else if name == "f64" || name == "i64" || name == "u8" || name == "u16" || name == "u32" || name == "usize" || name == "bool" || name == "str" {
+            if name == "f64" {
+                result = MethodResultInfo.ScalarM("f64", "Float", AbiSlot.Float);
+            } else if name == "bool" {
+                result = MethodResultInfo.ScalarM("bool", "Bool", AbiSlot.Int);
+            } else if name == "str" {
+                result = MethodResultInfo.ScalarM("str", "String", AbiSlot.Int);
+            } else {
+                result = MethodResultInfo.ScalarM(name, "Int", AbiSlot.Int);
+            }
+        } else if !isSimpleRustType(name) {
+            return new MethodParseResult(false, null, "unsupported result type `" + name + "` (expected `Void`, a scalar, `Self`, or a declared opaque type name)");
+        } else {
+            result = MethodResultInfo.OpaqueM(name);
+        }
+    } else {
+        return new MethodParseResult(false, null, "method signature must end with `)` or `-> <opaque type>`");
+    }
+    let params: Array<MethodParamInfo> = [];
+    let entries = splitParamsOf(paramsText);
+    let receiver = MethodReceiverKind.None;
+    let i = 0;
+    while i < entries.length() {
+        let entry = entries[i].trim();
+        if i == 0 {
+            if entry == "&self" {
+                receiver = MethodReceiverKind.Immutable;
+                i = i + 1;
+                continue;
+            }
+            if entry == "&mut self" {
+                receiver = MethodReceiverKind.Mutable;
+                i = i + 1;
+                continue;
+            }
+            if entry == "self" {
+                receiver = MethodReceiverKind.Owned;
+                i = i + 1;
+                continue;
+            }
+            if entry.startsWith("self:") {
+                return new MethodParseResult(false, null, "by-value receivers must be written as `self`");
+            }
+        }
+        if entry == "&self" || entry == "&mut self" || entry == "self" {
+            return new MethodParseResult(false, null, "a method receiver must be the first parameter");
+        }
+        let colon = entry.indexOf(":");
+        if colon < 0 {
+            return new MethodParseResult(false, null, "parameter `" + entry + "` must be `name: type`");
+        }
+        let rawName = entry.slice(0, colon).trim();
+        let byRefMut = rawName.startsWith("mut ");
+        let name = rawName;
+        while name.startsWith("mut ") {
+            name = name.slice(4, name.length());
+        }
+        let ty = entry.slice(colon + 1, entry.length()).trim();
+        if !isSimpleRustType(name) || name == "self" {
+            return new MethodParseResult(false, null, "parameter name `" + name + "` is not a Rust identifier");
+        }
+        let kind: MethodParamKind;
+        let rustType: String;
+        let rnxType: String;
+        let slot: AbiSlot;
+        if ty == "f64" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "usize" || ty == "bool" || ty == "str" {
+            kind = MethodParamKind.Scalar;
+            rustType = ty;
+            if ty == "f64" {
+                rnxType = "Float";
+                slot = AbiSlot.Float;
+            } else if ty == "bool" {
+                rnxType = "Bool";
+                slot = AbiSlot.Int;
+            } else if ty == "str" {
+                rnxType = "String";
+                slot = AbiSlot.Int;
+            } else {
+                rnxType = "Int";
+                slot = AbiSlot.Int;
+            }
+        } else if ty == "&[u8]" {
+            kind = MethodParamKind.Bytes;
+            rustType = "&[u8]";
+            rnxType = "UInt8View";
+            slot = AbiSlot.Int;
+        } else if ty == "&mut [u8]" {
+            kind = MethodParamKind.MutBytes;
+            rustType = "&mut [u8]";
+            rnxType = "UInt8View";
+            slot = AbiSlot.Int;
+        } else if ty.startsWith("Array<") && ty.endsWith(">") && isSimpleRustType(ty.slice(7, ty.length() - 1).trim()) && ty.slice(7, ty.length() - 1).trim() != "u8" {
+            kind = MethodParamKind.ArrayOf;
+            rustType = ty.slice(7, ty.length() - 1).trim();
+            rnxType = "Array<" + rustType + ">";
+            slot = AbiSlot.Int;
+        } else if ty.startsWith("Vec<") && ty.endsWith(">") && isSimpleRustType(ty.slice(7, ty.length() - 1).trim()) && ty.slice(7, ty.length() - 1).trim() != "u8" {
+            kind = MethodParamKind.ArrayOf;
+            rustType = ty.slice(7, ty.length() - 1).trim();
+            rnxType = "Array<" + rustType + ">";
+            slot = AbiSlot.Int;
+        } else if ty.startsWith("&[") && ty.endsWith("]") && isSimpleRustType(ty.slice(2, ty.length() - 1).trim()) && ty.slice(2, ty.length() - 1).trim() != "u8" {
+            kind = MethodParamKind.SliceOf;
+            rustType = ty.slice(2, ty.length() - 1).trim();
+            rnxType = "Array<" + rustType + ">";
+            slot = AbiSlot.Int;
+        } else if ty == "Self" {
+            return new MethodParseResult(false, null, "use the declared type name instead of `Self` in parameters");
+        } else if ty == "f32" || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i128" || ty == "isize" || ty == "u64" || ty == "u128" {
+            return new MethodParseResult(false, null, "unsupported parameter type `" + ty + "` (expected f64, i64, u8, u16, u32, usize, bool, or a declared opaque type name)");
+        } else if byRefMut && isSimpleRustType(ty) {
+            kind = MethodParamKind.MutOpaque;
+            rustType = ty;
+            rnxType = rnxTypeName(ty);
+            slot = AbiSlot.Int;
+        } else if ty.startsWith("&mut ") {
+            let inner = ty.slice(5, ty.length());
+            let stripped = inner;
+            while stripped.startsWith("&mut ") {
+                stripped = stripped.slice(5, stripped.length());
+            }
+            if isSimpleRustType(stripped) {
+                kind = MethodParamKind.MutRefOpaque;
+                rustType = stripped;
+                rnxType = rnxTypeName(stripped);
+                slot = AbiSlot.Int;
+            } else {
+                return new MethodParseResult(false, null, "unsupported parameter type `" + ty + "` (expected f64, i64, u8, u16, u32, usize, bool, or a declared opaque type name)");
+            }
+        } else if ty.startsWith("&") {
+            let stripped = ty.slice(1, ty.length());
+            while stripped.startsWith("&") {
+                stripped = stripped.slice(1, stripped.length());
+            }
+            if isSimpleRustType(stripped) {
+                kind = MethodParamKind.RefOpaque;
+                rustType = stripped;
+                rnxType = rnxTypeName(stripped);
+                slot = AbiSlot.Int;
+            } else {
+                return new MethodParseResult(false, null, "unsupported parameter type `" + ty + "` (expected f64, i64, u8, u16, u32, usize, bool, or a declared opaque type name)");
+            }
+        } else if isSimpleRustType(ty) {
+            kind = MethodParamKind.Opaque;
+            rustType = ty;
+            rnxType = rnxTypeName(ty);
+            slot = AbiSlot.Int;
+        } else {
+            return new MethodParseResult(false, null, "unsupported parameter type `" + ty + "` (expected f64, i64, u8, u16, u32, usize, bool, or a declared opaque type name)");
+        }
+        let dup = false;
+        let di = 0;
+        while di < params.length() {
+            if params[di].name == name {
+                dup = true;
+            }
+            di = di + 1;
+        }
+        if dup {
+            return new MethodParseResult(false, null, "duplicate parameter name `" + name + "`");
+        }
+        params.push(new MethodParamInfo(name, rustType, rnxType, slot, kind));
+        i = i + 1;
+    }
+    return new MethodParseResult(true, new MethodSignatureInfo(receiver, params, result, callOverride), "");
+}
+
+fn findResultEnumOf(resultName: String, externals: Map<String, String>, indexes: TypeIndexes): TaggedInfo? {
+    let externalPath: String? = externals.get(resultName);
+    let enumKeys = indexes.enums.sortedKeys();
+    let buckets: Array<Array<Int>> = [];
+    if externalPath != null {
+        let segs = normalizedPathSegments(externalPath as String);
+        if segs.length() != 0 {
+            let bucket = indexes.enumNormLastOrd.get(segs[segs.length() - 1]);
+            if bucket != null {
+                buckets.push(bucket as Array<Int>);
+            }
+        }
+    } else {
+        let rnxBucket = indexes.enumRnxOrd.get(resultName);
+        if rnxBucket != null {
+            buckets.push(rnxBucket as Array<Int>);
+        }
+        let rustBucket = indexes.enumRustLastOrd.get(resultName);
+        if rustBucket != null {
+            buckets.push(rustBucket as Array<Int>);
+        }
+    }
+    let merged = mergeOrdinalsOf(buckets);
+    let matched: Array<EnumInfo> = [];
+    let mi = 0;
+    while mi < merged.length() {
+        let info = indexes.enums.get(enumKeys[merged[mi]]) as EnumInfo;
+        let keep: Bool;
+        if externalPath != null {
+            keep = sameRustTypePathStrictOf(externalPath as String, info.rustPath);
+        } else {
+            keep = info.rnxName == resultName || lastSegOfText(info.rustPath) == resultName;
+        }
+        if keep {
+            matched.push(info);
+        }
+        mi = mi + 1;
+    }
+    let deduped: Array<EnumInfo> = [];
+    let hasPrev = false;
+    let prevPath = "";
+    let di = 0;
+    while di < matched.length() {
+        if !hasPrev || prevPath != matched[di].rustPath {
+            deduped.push(matched[di]);
+            prevPath = matched[di].rustPath;
+            hasPrev = true;
+        }
+        di = di + 1;
+    }
+    if deduped.length() == 0 {
+        return null;
+    }
+    let firstPath = deduped[0].rustPath;
+    let allSame = true;
+    let si = 0;
+    while si < deduped.length() && allSame {
+        if deduped[si].rustPath != firstPath {
+            allSame = false;
+        }
+        si = si + 1;
+    }
+    if !allSame {
+        return null;
+    }
+    let info = deduped[0];
+    let variants: Array<TaggedVariant> = [];
+    let vi = 0;
+    while vi < info.variants.length() {
+        let variant = info.variants[vi];
+        let fields: Array<PayloadLayout> = [];
+        let fi = 0;
+        let fieldsOk = true;
+        while fi < variant.fields.length() && fieldsOk {
+            let layout = payloadLayout(variant.fields[fi], indexes, 1);
+            if layout == null {
+                fieldsOk = false;
+            } else {
+                fields.push(layout as PayloadLayout);
+                fi = fi + 1;
+            }
+        }
+        if !fieldsOk {
+            return null;
+        }
+        variants.push(new TaggedVariant(variant.name, fields));
+        vi = vi + 1;
+    }
+    if variants.length() == 0 {
+        return null;
+    }
+    let rustPath: String;
+    if externalPath != null {
+        rustPath = externalPath as String;
+    } else {
+        rustPath = info.rustPath;
+    }
+    return new TaggedInfo(resultName, rustPath, variants, info.fieldNames, info.partial);
+}
+
+fn allScalarParams(params: Array<MethodParamInfo>): Bool {
+    let i = 0;
+    while i < params.length() {
+        if params[i].kind != MethodParamKind.Scalar {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn opaqueMethodFnsOf(module: String, externals: Map<String, String>, methods: Map<String, Map<String, String>>, opaques: Map<String, OpaqueInfo>, enums: Map<String, EnumInfo>, structs: Map<String, StructInfo>): CtorFnsResult {
+    let indexes = new TypeIndexes(structs, enums, opaques);
+    let fns: Array<BridgeFn> = [];
+    let unsupported: Array<AbiUnsupportedItem> = [];
+    let stem = replaceAllText(module, "::", "_");
+    let typeKeys = methods.sortedKeys();
+    let tk = 0;
+    while tk < typeKeys.length() {
+        let typeName = typeKeys[tk];
+        let methodTable = methods.get(typeName) as Map<String, String>;
+        let found = opaques.get(typeName);
+        if found == null {
+            found = opaqueByRnxOrFacadeOf(indexes, typeName);
+        }
+        let rustPath: String? = externals.get(typeName);
+        if rustPath == null && found != null {
+            rustPath = (found as OpaqueInfo).rustPath;
+        }
+        if rustPath == null {
+            unsupported.push(new AbiUnsupportedItem([module], typeName, "opaqueMethods." + typeName + " needs an opaquePaths entry for the same type"));
+            tk = tk + 1;
+            continue;
+        }
+        if found == null {
+            tk = tk + 1;
+            continue;
+        }
+        let opInfo = found as OpaqueInfo;
+        let rustPathText = rustPath as String;
+        let memberKeys = methodTable.sortedKeys();
+        let mk = 0;
+        while mk < memberKeys.length() {
+            let name: String = memberKeys[mk];
+            let signature = methodTable.get(name) as String;
+            let parsed = parseMethodSignatureOf(signature);
+            if !parsed.ok {
+                unsupported.push(new AbiUnsupportedItem([module], typeName + "." + name, "opaqueMethods." + typeName + "." + name + ": " + parsed.reason));
+                mk = mk + 1;
+                continue;
+            }
+            let sig = parsed.sig as MethodSignatureInfo;
+            let symbol = "rnx_" + stem + "_" + typeName + "_" + name;
+            let alias = "rust" + rnxTypeName(typeName) + capitalizeWord(name);
+            let nativeParams: Array<String> = [];
+            let importParams: Array<String> = [];
+            let rnxParams: Array<String> = [];
+            let rnxArgs: Array<String> = [];
+            let prelude: Array<String> = [];
+            let callArgs: Array<String> = [];
+            let rnxPrelude: Array<String> = [];
+            let arrayOpaqueParams: Array<String> = [];
+            let ok = true;
+            if sig.receiver == MethodReceiverKind.Immutable {
+                nativeParams.push("handle: i64");
+                importParams.push("handle: Int");
+                prelude.push("let value = &*(handle as *const " + rustPathText + ");");
+                rnxArgs.push("this.handle");
+            } else if sig.receiver == MethodReceiverKind.Mutable {
+                nativeParams.push("handle: i64");
+                importParams.push("handle: Int");
+                prelude.push("let value = &mut *(handle as *mut " + rustPathText + ");");
+                rnxArgs.push("this.handle");
+            } else if sig.receiver == MethodReceiverKind.Owned {
+                nativeParams.push("handle: i64");
+                importParams.push("handle: Int");
+                prelude.push("let value = *Box::from_raw(handle as *mut " + rustPathText + ");");
+                rnxArgs.push("this.handle");
+            }
+            let pi = 0;
+            while pi < sig.params.length() {
+                let param = sig.params[pi];
+                rnxParams.push(param.name + ": " + param.rnxType);
+                if param.kind == MethodParamKind.Scalar && param.rustType == "str" {
+                    nativeParams.push(param.name + "_ptr: i64");
+                    nativeParams.push(param.name + "_len: i64");
+                    importParams.push(param.name + "_ptr: Int");
+                    importParams.push(param.name + "_len: Int");
+                    callArgs.push("std::str::from_utf8_unchecked(std::slice::from_raw_parts((" + param.name + "_ptr as usize) as *const u8, " + param.name + "_len as usize))");
+                    rnxArgs.push(param.name + "_ptr");
+                    rnxArgs.push(param.name + "_len");
+                } else if param.kind == MethodParamKind.Scalar {
+                    let nativeTy = param.slot == AbiSlot.Float? "f64": "i64";
+                    nativeParams.push(param.name + ": " + nativeTy);
+                    importParams.push(param.name + ": " + param.rnxType);
+                    if param.rustType == "bool" {
+                        callArgs.push(param.name + " != 0");
+                    } else if param.rustType == "u8" || param.rustType == "u16" || param.rustType == "u32" || param.rustType == "usize" {
+                        callArgs.push(param.name + " as " + param.rustType);
+                    } else {
+                        callArgs.push(param.name);
+                    }
+                    rnxArgs.push(param.name);
+                } else if param.kind == MethodParamKind.Opaque || param.kind == MethodParamKind.MutOpaque || param.kind == MethodParamKind.RefOpaque || param.kind == MethodParamKind.MutRefOpaque {
+                    let entry = opaques.get(param.rustType);
+                    if entry == null {
+                        unsupported.push(new AbiUnsupportedItem([module], typeName + "." + name, "opaqueMethods." + typeName + "." + name + ": parameter type `" + param.rustType + "` is not declared in `opaquePaths`"));
+                        ok = false;
+                    } else {
+                        let paramPath = (entry as OpaqueInfo).rustPath;
+                        nativeParams.push(param.name + ": i64");
+                        importParams.push(param.name + ": Int");
+                        if param.kind == MethodParamKind.MutOpaque || param.kind == MethodParamKind.MutRefOpaque {
+                            prelude.push("let " + param.name + " = &mut *(" + param.name + " as *mut " + paramPath + ");");
+                        } else if param.kind == MethodParamKind.RefOpaque {
+                            prelude.push("let " + param.name + " = &*(" + param.name + " as *const " + paramPath + ");");
+                        } else {
+                            prelude.push("let " + param.name + " = *Box::from_raw(" + param.name + " as *mut " + paramPath + ");");
+                        }
+                        callArgs.push(param.name);
+                        rnxArgs.push(param.name + ".handle");
+                    }
+                } else if param.kind == MethodParamKind.Bytes {
+                    nativeParams.push(param.name + ": i64");
+                    importParams.push(param.name + ": Int");
+                    callArgs.push("std::slice::from_raw_parts(rnx_bytes_data(" + param.name + " as *mut u8) as *const u8, rnx_bytes_len(" + param.name + " as *mut u8) as usize)");
+                    rnxArgs.push(param.name + ".handle()");
+                } else if param.kind == MethodParamKind.MutBytes {
+                    nativeParams.push(param.name + ": i64");
+                    importParams.push(param.name + ": Int");
+                    prelude.push("let " + param.name + "__mut_slice = std::slice::from_raw_parts_mut(rnx_bytes_data(" + param.name + " as *mut u8) as *mut u8, rnx_bytes_len(" + param.name + " as *mut u8) as usize);");
+                    callArgs.push(param.name + "__mut_slice");
+                    rnxArgs.push(param.name + ".handle()");
+                } else {
+                    let arr = opaqueArrayPayloadOf(param.rustType, indexes);
+                    if arr.ok {
+                        let isSlice = param.kind == MethodParamKind.SliceOf;
+                        nativeParams.push(param.name + ": i64");
+                        importParams.push(param.name + ": Int");
+                        prelude.push("let " + param.name + "__vec = " + rustParamValue(arr.kind as PayloadKind, param.name) + ";");
+                        if isSlice {
+                            callArgs.push(param.name + "__vec.as_slice()");
+                        } else {
+                            callArgs.push(param.name + "__vec");
+                        }
+                        let lines: Array<String> = [];
+                        let counter = new MutInt(0);
+                        let handle = rnxParamBits(arr.kind as PayloadKind, param.name, param.name, counter, lines, indexes, true);
+                        let li = 0;
+                        while li < lines.length() {
+                            rnxPrelude.push(lines[li]);
+                            li = li + 1;
+                        }
+                        rnxArgs.push(handle);
+                        if arr.opaqueElem {
+                            arrayOpaqueParams.push(param.name);
+                        }
+                    } else {
+                        unsupported.push(new AbiUnsupportedItem([module], typeName + "." + name, "opaqueMethods." + typeName + "." + name + ": array element type `" + param.rustType + "` is not a generated struct, enum, or opaque type"));
+                        ok = false;
+                    }
+                }
+                pi = pi + 1;
+            }
+            if !ok {
+                mk = mk + 1;
+                continue;
+            }
+            let resultInfo: OpaqueInfo? = null;
+            let resultTagged: TaggedInfo? = null;
+            let resultText = false;
+            let optional = false;
+            let status = false;
+            let isResult = false;
+            let hasScalar = false;
+            let scalarRustType = "";
+            let scalarRnxType = "";
+            let scalarSlot = AbiSlot.Int;
+            switch sig.result {
+                case.Void:
+                pass;
+                case.Status:
+                status = true;
+                pass;
+                case.ScalarM(rt, nt, sl):
+                if rt == "str" {
+                    resultText = true;
+                } else {
+                    hasScalar = true;
+                    scalarRustType = rt;
+                    scalarRnxType = nt;
+                    scalarSlot = sl;
+                }
+                pass;
+                case.OpaqueM(nm):
+                let resolved = nm == "Self"? typeName: nm;
+                if resolved == "String" {
+                    resultText = true;
+                } else {
+                    let tagged = findResultEnumOf(resolved, externals, indexes);
+                    if tagged != null {
+                        let opaqueTwin: OpaqueInfo? = null;
+                        if resolved == typeName {
+                            let cand = opaques.get(resolved);
+                            if cand != null && sameRustTypePathStrictOf((cand as OpaqueInfo).rustPath, (tagged as TaggedInfo).rustPath) {
+                                opaqueTwin = cand;
+                            }
+                        }
+                        if opaqueTwin != null {
+                            resultInfo = opaqueTwin;
+                        } else {
+                            resultTagged = tagged;
+                        }
+                    } else {
+                        let cand = opaques.get(resolved);
+                        if cand != null {
+                            resultInfo = cand;
+                        } else {
+                            unsupported.push(new AbiUnsupportedItem([module], typeName + "." + name, "opaqueMethods." + typeName + "." + name + ": result type `" + nm + "` is not declared in `opaquePaths`"));
+                            ok = false;
+                        }
+                    }
+                }
+                pass;
+                case.OptionalM(nm, flag):
+                optional = true;
+                isResult = flag;
+                let resolved = nm == "Self"? typeName: nm;
+                if resolved == "String" {
+                    resultText = true;
+                } else {
+                    let cand = opaques.get(resolved);
+                    if cand != null {
+                        resultInfo = cand;
+                    } else {
+                        unsupported.push(new AbiUnsupportedItem([module], typeName + "." + name, "opaqueMethods." + typeName + "." + name + ": result type `" + nm + "` is not declared in `opaquePaths`"));
+                        ok = false;
+                    }
+                }
+                pass;
+                default:
+                pass;
+            }
+            if !ok {
+                mk = mk + 1;
+                continue;
+            }
+            if resultTagged != null {
+                nativeParams.push("out_slots: i64");
+                importParams.push("out_slots: Int");
+                rnxArgs.push("out_slots.handle");
+            }
+            let rustName = snakeIdentOf(name);
+            let methodRnxName = rnxIdent(name);
+            let traitPrefix = "";
+            if resultInfo != null {
+                let rp = (resultInfo as OpaqueInfo).rustPath;
+                let dIdx = lastDoubleColonIndexOf(rp);
+                if dIdx >= 0 {
+                    traitPrefix = rp.slice(0, dIdx);
+                }
+            }
+            let call: String;
+            if sig.callOverride != null {
+                let path = sig.callOverride as String;
+                if path.indexOf("\{") >= 0 {
+                    if path.indexOf("\{self}") >= 0 && sig.receiver == MethodReceiverKind.None {
+                        unsupported.push(new AbiUnsupportedItem([module], typeName + "." + name, "opaqueMethods." + typeName + "." + name + ": call template uses `\{self}` but the method has no receiver"));
+                        mk = mk + 1;
+                        continue;
+                    }
+                    let rendered = replaceAllText(path, "\{self}", "value");
+                    let ai = 0;
+                    while ai < callArgs.length() {
+                        rendered = replaceAllText(rendered, "\{" + ai.toString() + "}", callArgs[ai]);
+                        ai = ai + 1;
+                    }
+                    call = rendered;
+                } else {
+                    call = path + "(" + callArgs.join(", ") + ")";
+                }
+            } else if sig.receiver == MethodReceiverKind.None && name.startsWith("from") {
+                call = rustPathText + "::from(" + callArgs.join(", ") + ")";
+            } else if sig.receiver != MethodReceiverKind.None && rustName == "to_path" && traitPrefix.length() != 0 {
+                call = "<" + rustPathText + " as crate::vello::kurbo::Shape>::to_path(&value, " + callArgs.join(", ") + ")";
+            } else if sig.receiver != MethodReceiverKind.None && sig.params.length() == 2 && allScalarParams(sig.params) {
+                call = "value." + rustName + "((" + callArgs[0] + ", " + callArgs[1] + "))";
+            } else if sig.receiver == MethodReceiverKind.None {
+                call = rustPathText + "::" + rustName + "(" + callArgs.join(", ") + ")";
+            } else {
+                call = "value." + rustName + "(" + callArgs.join(", ") + ")";
+            }
+            let lines: Array<String> = [];
+            let li = 0;
+            while li < prelude.length() {
+                lines.push(prelude[li]);
+                li = li + 1;
+            }
+            let nativeRet = ": Void";
+            let returnType = "";
+            if status {
+                lines.push("let result = " + call + ";");
+                lines.push("match result \{ Ok(_) => 0, Err(_) => -1 }");
+                nativeRet = ": Int";
+                returnType = " -> i64";
+            } else if resultTagged != null {
+                let tinfo = resultTagged as TaggedInfo;
+                lines.push("let result = " + call + ";");
+                lines.push("let slots = rnx_bytes_data(out_slots as *mut u8) as *mut i64;");
+                lines.push("let tag: i64 = match result \{");
+                let vi = 0;
+                while vi < tinfo.variants.length() {
+                    let variant = tinfo.variants[vi];
+                    let binds: Array<String> = [];
+                    let p = 0;
+                    while p < variant.fields.length() {
+                        binds.push("__v" + p.toString());
+                        p = p + 1;
+                    }
+                    let wlines: Array<String> = [];
+                    fieldWrites(namedPayloadsOf(variant.fields), binds, 0, wlines);
+                    let pattern: String;
+                    if binds.length() == 0 {
+                        pattern = rustVariantPattern(tinfo, variant.name);
+                    } else {
+                        pattern = rustVariantExpr(tinfo, variant.name, binds);
+                    }
+                    let body: String;
+                    if wlines.length() == 0 {
+                        body = vi.toString();
+                    } else {
+                        body = "\{ " + wlines.join("; ") + "; " + vi.toString() + " }";
+                    }
+                    lines.push(pattern + " => " + body + ",");
+                    vi = vi + 1;
+                }
+                lines.push("_ => 0");
+                lines.push("};");
+                lines.push("tag");
+                nativeRet = ": Int";
+                returnType = " -> i64";
+            } else if resultText {
+                lines.push("let result = " + call + ";");
+                if optional {
+                    let okArm = isResult? "Ok(value)": "Some(value)";
+                    let bits = payloadToBits(PayloadKind.PString, "value");
+                    lines.push("match result \{ " + okArm + " => " + bits + ", _ => 0 }");
+                } else {
+                    lines.push(payloadToBits(PayloadKind.PString, "result"));
+                }
+                nativeRet = ": Int";
+                returnType = " -> i64";
+            } else if resultInfo != null || optional {
+                lines.push("let result = " + call + ";");
+                if optional {
+                    let okArm = isResult? "Ok(value)": "Some(value)";
+                    lines.push("match result \{ " + okArm + " => Box::into_raw(Box::new(value)) as i64, _ => 0 }");
+                } else {
+                    lines.push("Box::into_raw(Box::new(result)) as i64");
+                }
+                nativeRet = ": Int";
+                returnType = " -> i64";
+            } else if hasScalar {
+                lines.push("let result = " + call + ";");
+                if scalarSlot == AbiSlot.Float {
+                    lines.push("result");
+                    nativeRet = ": Float";
+                    returnType = " -> f64";
+                } else {
+                    lines.push("result as " + scalarRustType + " as i64");
+                    nativeRet = ": Int";
+                    returnType = " -> i64";
+                }
+            } else {
+                lines.push(call + ";");
+            }
+            let bodyText = "";
+            let bi = 0;
+            while bi < lines.length() {
+                bodyText = bodyText + "    " + lines[bi] + "\n";
+                bi = bi + 1;
+            }
+            let bridgeCode = "#[no_mangle]\npub unsafe extern \"C\" fn " + symbol + "(" + nativeParams.join(", ") + ")" + returnType + " \{\n" + bodyText + "}\n\n";
+            let importLine = "    fn " + symbol + "(" + importParams.join(", ") + ")" + nativeRet + " as " + alias;
+            let resultClass: String? = null;
+            if resultInfo != null {
+                let entry = resultInfo as OpaqueInfo;
+                let spec = specializedClassnameOf(opaques, entry.rnxName);
+                if spec != null {
+                    resultClass = spec;
+                } else {
+                    resultClass = entry.rnxName;
+                }
+            }
+            let declaredRet: String;
+            if resultTagged != null {
+                declaredRet = ": " + (resultTagged as TaggedInfo).rnxName;
+            } else if resultText {
+                if optional {
+                    declaredRet = ": String?";
+                } else {
+                    declaredRet = ": String";
+                }
+            } else if optional {
+                let cls = resultClass != null? resultClass as String: "Int";
+                declaredRet = ": " + cls + "?";
+            } else if resultClass != null {
+                declaredRet = ": " + (resultClass as String);
+            } else if status {
+                declaredRet = ": Int";
+            } else if hasScalar {
+                declaredRet = ": " + scalarRnxType;
+            } else {
+                declaredRet = ": Void";
+            }
+            let wrapperParts: Array<String> = [];
+            wrapperParts.push("fn " + methodRnxName + "(" + rnxParams.join(", ") + ")" + declaredRet + " \{\n");
+            if rnxPrelude.length() != 0 {
+                wrapperParts.push("    let __rnx_keep_bufs: Array<ByteBuffer> = []\n");
+                let rli = 0;
+                while rli < rnxPrelude.length() {
+                    wrapperParts.push("    " + rnxPrelude[rli] + "\n");
+                    rli = rli + 1;
+                }
+            }
+            let wpi = 0;
+            while wpi < sig.params.length() {
+                let param = sig.params[wpi];
+                if param.rustType == "str" {
+                    wrapperParts.push("    let " + param.name + "_bytes = ByteBuffer.fromString(" + param.name + ")\n    let " + param.name + "_ptr: Int = " + param.name + "_bytes.address()\n    let " + param.name + "_len: Int = " + param.name + "_bytes.length()\n");
+                }
+                wpi = wpi + 1;
+            }
+            if resultTagged != null {
+                let tinfo = resultTagged as TaggedInfo;
+                let width = taggedSlotWidth(tinfo) * 8;
+                wrapperParts.push("    let out_slots = ByteBuffer.allocate(" + width.toString() + ")\n");
+                wrapperParts.push("    let result_tag = 0\n");
+                wrapperParts.push("    unsafe \{ result_tag = " + alias + "(" + rnxArgs.join(", ") + ") }\n");
+                let tlines = taggedWrapperResultInto(tinfo, "out_slots", "result_tag", 0, indexes, true, null);
+                let tli = 0;
+                while tli < tlines.length() {
+                    wrapperParts.push("    " + tlines[tli] + "\n");
+                    tli = tli + 1;
+                }
+            } else if resultText {
+                wrapperParts.push("    let result = 0\n");
+                wrapperParts.push("    unsafe \{ result = " + alias + "(" + rnxArgs.join(", ") + ") }\n");
+                if optional {
+                    wrapperParts.push("    if result == 0 \{ return null }\n");
+                }
+                wrapperParts.push("    let result_buf = new ByteBuffer(result)\n");
+                wrapperParts.push("    return result_buf.readString(0, result_buf.length())\n");
+            } else if resultClass != null {
+                wrapperParts.push("    let result = 0\n");
+                wrapperParts.push("    unsafe \{ result = " + alias + "(" + rnxArgs.join(", ") + ") }\n");
+                if optional {
+                    wrapperParts.push("    if result == 0 \{ return null }\n");
+                }
+                wrapperParts.push("    return " + (resultClass as String) + ".wrap(result)\n");
+            } else if status || hasScalar {
+                wrapperParts.push("    let result = 0\n");
+                wrapperParts.push("    unsafe \{ result = " + alias + "(" + rnxArgs.join(", ") + ") }\n");
+                wrapperParts.push("    return result\n");
+            } else {
+                wrapperParts.push("    unsafe \{ " + alias + "(" + rnxArgs.join(", ") + ") }\n");
+                if sig.receiver == MethodReceiverKind.Mutable {
+                    wrapperParts.push("    return this\n");
+                }
+            }
+            let wrapper = wrapperParts.join("");
+            if sig.receiver == MethodReceiverKind.Owned {
+                wrapper = replaceAllText(wrapper, "    return ", "    this.handle = 0\n    return ");
+            }
+            let cpi = 0;
+            while cpi < sig.params.length() {
+                let param = sig.params[cpi];
+                if param.kind == MethodParamKind.Opaque {
+                    let clear: String;
+                    if param.rnxType.endsWith("?") {
+                        clear = "    if " + param.name + " != null \{ " + param.name + ".handle = 0 }\n";
+                    } else {
+                        clear = "    " + param.name + ".handle = 0\n";
+                    }
+                    if wrapper.indexOf("    return ") >= 0 {
+                        wrapper = replaceAllText(wrapper, "    return ", clear + "    return ");
+                    } else {
+                        wrapper = wrapper + clear;
+                    }
+                }
+                cpi = cpi + 1;
+            }
+            let api = 0;
+            while api < arrayOpaqueParams.length() {
+                let aname: String = arrayOpaqueParams[api];
+                let clear = "    for __rnx_idx in 0.." + aname + ".length() \{\n        let __rnx_consumed = " + aname + "[__rnx_idx]\n        if __rnx_consumed != null \{ __rnx_consumed.handle = 0 }\n    }\n";
+                if wrapper.indexOf("    return ") >= 0 {
+                    wrapper = replaceAllText(wrapper, "    return ", clear + "    return ");
+                } else {
+                    wrapper = wrapper + clear;
+                }
+                api = api + 1;
+            }
+            wrapper = wrapper + "}\n\n";
+            let bufferTypes = new Set<String>();
+            if resultTagged != null || resultText || rnxPrelude.length() != 0 {
+                bufferTypes.add("ByteBuffer");
+            }
+            let bti = 0;
+            while bti < sig.params.length() {
+                let param = sig.params[bti];
+                if param.kind == MethodParamKind.Bytes || param.kind == MethodParamKind.MutBytes {
+                    bufferTypes.add("UInt8View");
+                }
+                bti = bti + 1;
+            }
+            let facadeResultType: String;
+            if resultTagged != null {
+                facadeResultType = (resultTagged as TaggedInfo).rnxName;
+            } else if resultText {
+                if optional {
+                    facadeResultType = "String?";
+                } else {
+                    facadeResultType = "String";
+                }
+            } else if resultClass != null {
+                facadeResultType = resultClass as String;
+            } else if status || hasScalar {
+                facadeResultType = "Int";
+            } else {
+                facadeResultType = "Void";
+            }
+            let isStatic = sig.receiver == MethodReceiverKind.None;
+            fns.push(new BridgeFn(symbol, methodRnxName, [module], opInfo.rnxName, "", bridgeCode, importLine, wrapper, [], bufferTypes.sortedValues(), false, false, isStatic, [], new Map<String, Int>(), 0, false, facadeResultType, alias, [], [], null, false));
+            mk = mk + 1;
+        }
+        tk = tk + 1;
+    }
+    return new CtorFnsResult(fns, unsupported);
 }

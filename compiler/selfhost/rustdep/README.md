@@ -105,16 +105,20 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   `payloadFromBits`, simple callback types, `lowerItems` for the
   shapes below, and the Category 3 slice: trait adapter
   synthesis and binding (`lowerItemsWithTraits`), constructor
-  synthesis, and the config constructor tables
-  (`lowerItemsWithConfig`). See Deviations for the boundary.
+  synthesis, the config constructor tables
+  (`lowerItemsWithConfig`), and the config method tables
+  (`opaqueMethodFnsOf` with `parseMethodSignatureOf`, fed through
+  the same `lowerItemsWithConfig` entry). See Deviations for the
+  boundary.
 - `wrapper.rnx` - the legacy C export lowering from
   `wrapper.rs`: signature-string classification, `CExport`
   records, `bridgeCExports`, and `wrapperRnxSource` text
   emission.
 - `tests/abi.rnx`, `tests/wrapper.rnx` - the ported `abi.rs`
   and `wrapper.rs` test subsets for the narrowed profile,
-  including the Category 3 adapter, constructor-synthesis, and
-  constructor-signature clusters.
+  including the Category 3 adapter, constructor-synthesis,
+  constructor-signature, and opaque-method-signature and
+  method-lowering clusters.
 - `infer.rnx` - `infer.rs`: monomorph inference from rustdoc
   defaults and named implementors (`inferMonomorphs`), call-site
   inference over parsed `.rnx` sources (`inferFromRnxSources*`,
@@ -128,13 +132,13 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
 - `tests/abi_dump_evidence.rnx` - gated equivalence harness.
   With `RNX_ABI_DUMP_DIR` or `RNX_CAT3_DUMP_DIR` set it writes
   per-case BridgeFn dumps plus bridge and wrapper sources for
-  comparison with the Rust oracle. The Cat3 harness mirrors 27
+  comparison with the Rust oracle. The Cat3 harness mirrors 28
   oracle fixtures (adapter, constructor, and owner-method
   cases, including the JSON vtable case, which feeds the oracle
   `TRAIT_VTABLE_JSON` through `parseTraitDefs` and
-  `parseRustdocJson` before lowering), all byte-identical; three
-  oracle fixtures stay unmirrored because their inputs are
-  deferred (the opaque method case and the two facade cases).
+  `parseRustdocJson` before lowering, and the opaque method
+  case), all byte-identical; two oracle fixtures stay unmirrored
+  because their inputs are deferred (the two facade cases).
   Without the variables the tests are no-ops. The harness lives
   in a test because the interpreter path (`rnx run`) and the S501
   fuel limit on `rnx build` both reject a program of this size
@@ -442,6 +446,28 @@ assertion ports to the observable single-monomorph name, since
 the oracle compares against the workspace candidate surface that
 stays unported.
 
+The opaque method table slice extends the Cat3 harness with the
+`ctormethod` fixture (28 mirrored fixtures, all byte-identical;
+the two facade fixtures stay unmirrored). `opaqueMethodFnsOf`
+reads the `TypeIndexes` enum ordinal buckets (normalized last,
+rnx name, rust last segment) and the opaque rnx/facade buckets,
+with the ordinal merge and strict path-suffix comparison the
+Rust `merge_candidates` / `path_segments_match_strict` do. The
+tagged result rebuild reuses the landed `fieldWrites`,
+`rustVariantPattern` / `rustVariantExpr`, `taggedSlotWidth`, and
+`taggedWrapperResultInto` helpers. Ported `#[cfg(test)]` cases
+added to `tests/abi.rnx`: ten method tests covering the template
+receiver and positional substitution, the struct-array slice
+decode, the mut-bytes slice, the scalar/option/result signature
+parse, the external inherent and conversion call lowering, the
+Self-result class-over-enum-twin preference, the plain-result
+boxing and declared-result unwrap templates, the enum and string
+result value decodes, the scalar-result unsafe assignment, and
+the undeclared-type reasons. The `class_declarations` assertions
+inside the two oracle tests that call it stay deferred with the
+facade slice; every other assertion ports verbatim. The 2000-function
+perf fixture is unchanged at 1186513 bytes on both sides.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -629,15 +655,20 @@ Deferred to later Phase 7 slices, with their tests:
   (Self substitution with field flattening into `this_` facade
   parameters), constructor synthesis (opaque `Default`
   constructors, value-struct constructors from `hasDefaultCtor`,
-  deref view accessors with eager close), and the constructor
+  deref view accessors with eager close), the constructor
   side of the opaque config tables (`parseConstructorSignature`
   over scalars, strings, byte slices, opaques, boxed trait
   objects, array parameters, and const-expression templates,
-  with type-identity-aware boxed naming). Out of profile, each
+  with type-identity-aware boxed naming), and the method side of
+  the opaque config tables (`parseMethodSignature` over
+  receivers, scalars, `str`, byte slices, opaques in all four
+  reference forms, array and slice elements, template calls, and
+  method results covering void, status, scalar, opaque, tagged
+  enum, text, and optional shapes, with the enum-bucket result
+  resolution and the tagged rebuild). Out of profile, each
   reported unsupported with a reason rather than emitted
   differently: bitflags and std scalar conversions, Cow slices,
-  string-pair slices, facade class declarations, and opaque
-  method tables from project config.
+  string-pair slices, and facade class declarations.
   The parameter side of the
   Category 2 field kinds stays in: a struct parameter carrying
   an array, enum-slice, tuple-view, or payload-slice field lowers
@@ -649,8 +680,6 @@ Deferred to later Phase 7 slices, with their tests:
   plain element type instead of a named struct. The rest of the
   Category 3 surface stays deferred: facade class declarations
   (about 800 lines closing over the adapter machinery), the
-  opaque method tables (`opaqueMethodFns`, which needs the
-  `TypeIndexes` enum buckets and the tagged rebuild), the
   blanket-impl owner substitution and the `RESOLUTION_HINTS` owner-resolution
   hints, and the workspace-registry canonicalization and routing
   that the selfhost config model does not carry. One narrowing

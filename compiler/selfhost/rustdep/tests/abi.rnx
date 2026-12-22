@@ -47,7 +47,14 @@ import {
     lowerItems,
     lowerItemsWithHints,
     lowerItemsWithPromise,
+    lowerItemsWithConfig,
     lowerItemsWithTraits,
+    opaqueMethodFnsOf,
+    parseMethodSignatureOf,
+    MethodParamKind,
+    MethodReceiverKind,
+    MethodResultInfo,
+    MethodSignatureInfo,
     AbiLowerPair,
     AbiUnsupportedItem,
     opaqueConstructorFnsOf,
@@ -1662,4 +1669,335 @@ test fn traitAdapterUsesAReprCvtableAndTaggedCallbackHandles() {
     assert((destroy as BridgeFn).bridgeCode.contains("drop(Box::from_raw(handle as *mut RnxHandlerImpl))"), "destroy bridge: " + (destroy as BridgeFn).bridgeCode);
     assert(opaqueHas(pair, "HandlerImpl"), "vtable opaque: " + opaqueHas(pair, "HandlerImpl"));
     assert(r.wrapperBody.contains("fn create(onStart: fn(Int): Void, onTick: fn(Int): Int)"), "vtable wrapper: " + r.wrapperBody);
+}
+
+fn arrayHasText(items: Array<String>, text: String): Bool {
+    let i = 0;
+    while i < items.length() {
+        if items[i] == text {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn methodOpaqueInfoOf(rnxName: String, rustPath: String, moduleName: String): OpaqueInfo {
+    return new OpaqueInfo(rnxName, rustPath, [moduleName], "rnx_destroy_" + rnxName, "rust" + rnxName + "Destroy", "", false, rnxName, null, 0, [], [], true);
+}
+
+fn methodResultScalarRustOf(result: MethodResultInfo): String {
+    switch result {
+        case.ScalarM(rt, _, _): return rt;
+        default: return "";
+    }
+}
+
+fn methodResultOptionalFlagOf(result: MethodResultInfo): Bool {
+    switch result {
+        case.OptionalM(_, flag): return flag;
+        default: return false;
+    }
+}
+
+test fn opaqueMethodTemplateSubstitutesReceiverAndArgs() {
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("Descriptor", opaqueInfoOf("Descriptor", "Descriptor", 0));
+    let externals = new Map<String, String>();
+    externals.set("Descriptor", "crate::probe::Descriptor");
+    let setMap = new Map<String, String>();
+    setMap.set("setBackends", "fn(&mut self, backends: u32) -> Void = \{self}.backends = probe::Backends::from_bits_truncate(\{0})");
+    let methods = new Map<String, Map<String, String>>();
+    methods.set("Descriptor", setMap);
+    let result = opaqueMethodFnsOf("probe", externals, methods, opaques, new Map<String, EnumInfo>(), new Map<String, StructInfo>());
+    assert(result.unsupported.length() == 0, "template unsupported: " + unsupportedTexts(result.unsupported));
+    assert(result.fns.length() == 1, "template count: " + result.fns.length().toString());
+    assert(result.fns[0].bridgeCode.contains("value.backends = probe::Backends::from_bits_truncate(backends as u32);"), "template bridge: " + result.fns[0].bridgeCode);
+}
+
+test fn opaqueMethodArrayOfStructParamDecodesVec() {
+    let fields: Array<StructField> = [
+        new StructField("id", "Int", AbiSlot.Int, StructFieldKind.ScalarF("u32")),
+        new StructField("x", "Float", AbiSlot.Float, StructFieldKind.ScalarF("f64")),
+        new StructField("y", "Float", AbiSlot.Float, StructFieldKind.ScalarF("f64"))];
+        let glyph = new StructInfo("Glyph", "crate::vello_encoding::glyph::Glyph", ["vello_encoding", "glyph"], fields, null, null, "", [], false);
+        let structs = new Map<String, StructInfo>();
+        structs.set("Glyph", glyph);
+        let opaques = new Map<String, OpaqueInfo>();
+        opaques.set("Scene", opaqueInfoOf("Scene", "Scene", 0));
+        let externals = new Map<String, String>();
+        externals.set("Scene", "crate::vello::Scene");
+        let drawMap = new Map<String, String>();
+        drawMap.set("drawGlyphs", "fn(&mut self, glyphs: &[Glyph]) = \{self}.draw(\{0}.iter())");
+        let methods = new Map<String, Map<String, String>>();
+        methods.set("Scene", drawMap);
+        let result = opaqueMethodFnsOf("vello", externals, methods, opaques, new Map<String, EnumInfo>(), structs);
+        assert(result.unsupported.length() == 0, "glyph unsupported: " + unsupportedTexts(result.unsupported));
+        assert(result.fns.length() == 1, "glyph count: " + result.fns.length().toString());
+        let f = result.fns[0];
+        assert(f.bridgeCode.contains("glyphs__vec.as_slice()"), "glyph slice call: " + f.bridgeCode);
+        assert(f.bridgeCode.contains("crate::vello_encoding::glyph::Glyph \{ id:"), "glyph literal: " + f.bridgeCode);
+        assert(f.wrapperBody.contains("glyphs: Array<Glyph>"), "glyph param: " + f.wrapperBody);
+        assert(f.wrapperBody.contains("__rnx_keep_bufs"), "glyph keep bufs: " + f.wrapperBody);
+        assert(arrayHasText(f.bufferTypes, "ByteBuffer"), "glyph buffer types: " + f.bufferTypes.join(", "));
+}
+
+test fn opaqueMethodMutBytesParamPassesMutSlice() {
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("Decoder", opaqueInfoOf("Decoder", "Decoder", 0));
+    let externals = new Map<String, String>();
+    externals.set("Decoder", "crate::probe::Decoder");
+    let decodeMap = new Map<String, String>();
+    decodeMap.set("decodeInto", "fn(&mut self, out: &mut [u8]) -> i64 = self.decode_into(\{0})");
+    let methods = new Map<String, Map<String, String>>();
+    methods.set("Decoder", decodeMap);
+    let result = opaqueMethodFnsOf("probe", externals, methods, opaques, new Map<String, EnumInfo>(), new Map<String, StructInfo>());
+    assert(result.unsupported.length() == 0, "bytes unsupported: " + unsupportedTexts(result.unsupported));
+    assert(result.fns.length() == 1, "bytes count: " + result.fns.length().toString());
+    let f = result.fns[0];
+    assert(f.bridgeCode.contains("from_raw_parts_mut(rnx_bytes_data(out as *mut u8)"), "bytes bridge: " + f.bridgeCode);
+    assert(f.wrapperBody.contains("out: UInt8View"), "bytes param: " + f.wrapperBody);
+    assert(f.wrapperBody.contains("out.handle()"), "bytes handle: " + f.wrapperBody);
+    assert(arrayHasText(f.bufferTypes, "UInt8View"), "bytes buffer types: " + f.bufferTypes.join(", "));
+}
+
+test fn methodSignatureAcceptsScalarAndNullableResults() {
+    let p1 = parseMethodSignatureOf("fn(&self, index: usize) -> i64");
+    assert(p1.ok, "scalar result: " + p1.reason);
+    let s1 = p1.sig as MethodSignatureInfo;
+    assert(s1.receiver == MethodReceiverKind.Immutable, "immutable receiver");
+    assert(methodResultScalarRustOf(s1.result) == "i64", "scalar rust type");
+    let p2 = parseMethodSignatureOf("fn(&mut self) -> Option<Frame>");
+    assert(p2.ok, "option result: " + p2.reason);
+    let s2 = p2.sig as MethodSignatureInfo;
+    assert(!methodResultOptionalFlagOf(s2.result), "option not result");
+    let p3 = parseMethodSignatureOf("fn(&mut self, packet: Packet) -> Result<Frame, Error>");
+    assert(p3.ok, "result result: " + p3.reason);
+    let s3 = p3.sig as MethodSignatureInfo;
+    assert(methodResultOptionalFlagOf(s3.result), "result optional flag");
+    assert(s3.params.length() == 1 && s3.params[0].kind == MethodParamKind.Opaque, "packet opaque kind");
+}
+
+fn emptyTables(): Map<String, Map<String, String>> {
+    return new Map<String, Map<String, String>>();
+}
+
+test fn opaqueMethodsLowerExternalInherentAndConversionCalls() {
+    let externals = new Map<String, String>();
+    externals.set("BezPath", "crate::vello_cpu::kurbo::BezPath");
+    externals.set("RoundedRect", "crate::vello_cpu::kurbo::RoundedRect");
+    externals.set("Color", "crate::vello_cpu::peniko::Color");
+    externals.set("PaintType", "crate::vello_cpu::peniko::PaintType");
+    let moveMap = new Map<String, String>();
+    moveMap.set("moveTo", "fn(&mut self, x: f64, y: f64)");
+    moveMap.set("lineTo", "fn(&mut self, x: f64, y: f64)");
+    moveMap.set("closePath", "fn(&mut self)");
+    let rectMap = new Map<String, String>();
+    rectMap.set("toPath", "fn(&self, tolerance: f64) -> BezPath");
+    let paintMap = new Map<String, String>();
+    paintMap.set("fromColor", "fn(color: Color) -> Self");
+    let methods = new Map<String, Map<String, String>>();
+    methods.set("BezPath", moveMap);
+    methods.set("RoundedRect", rectMap);
+    methods.set("PaintType", paintMap);
+    let pair = lowerItemsWithConfig("vello_cpu", [], externals, emptyTables(), methods);
+    assert(pair.unsupported.length() == 0, "vello_cpu unsupported: " + unsupportedTexts(pair.unsupported));
+    let moveTo = findSymbolFn(pair.fns, "rnx_vello_cpu_BezPath_moveTo");
+    assert(moveTo != null, "moveTo missing");
+    let mv = moveTo as BridgeFn;
+    assert(mv.bridgeCode.contains("let value = &mut *(handle as *mut crate::vello_cpu::kurbo::BezPath);"), "moveTo borrow: " + mv.bridgeCode);
+    assert(mv.bridgeCode.contains("value.move_to((x, y));"), "moveTo call: " + mv.bridgeCode);
+    assert(mv.bridgeCode.contains("fn rnx_vello_cpu_BezPath_moveTo(handle: i64, x: f64, y: f64)"), "moveTo signature: " + mv.bridgeCode);
+    assert(mv.wrapperBody.contains("fn moveTo(x: Float, y: Float): Void \{"), "moveTo wrapper: " + mv.wrapperBody);
+    assert(mv.wrapperBody.contains("rustBezPathMoveTo(this.handle, x, y)"), "moveTo alias: " + mv.wrapperBody);
+    assert(mv.wrapperBody.contains("return this"), "moveTo this: " + mv.wrapperBody);
+    assert(!mv.isStatic, "moveTo not static");
+    let lineTo = findSymbolFn(pair.fns, "rnx_vello_cpu_BezPath_lineTo");
+    assert(lineTo != null, "lineTo missing");
+    assert((lineTo as BridgeFn).bridgeCode.contains("value.line_to((x, y));"), "lineTo call: " + (lineTo as BridgeFn).bridgeCode);
+    assert((lineTo as BridgeFn).wrapperBody.contains("fn lineTo(x: Float, y: Float): Void \{"), "lineTo wrapper: " + (lineTo as BridgeFn).wrapperBody);
+    let close = findSymbolFn(pair.fns, "rnx_vello_cpu_BezPath_closePath");
+    assert(close != null, "closePath missing");
+    let cl = close as BridgeFn;
+    assert(cl.bridgeCode.contains("value.close_path();"), "closePath call: " + cl.bridgeCode);
+    assert(cl.wrapperBody.contains("fn closePath(): Void \{"), "closePath wrapper: " + cl.wrapperBody);
+    assert(cl.wrapperBody.contains("return this"), "closePath this: " + cl.wrapperBody);
+    let toPath = findSymbolFn(pair.fns, "rnx_vello_cpu_RoundedRect_toPath");
+    assert(toPath != null, "toPath missing");
+    let tp = toPath as BridgeFn;
+    assert(tp.bridgeCode.contains("let value = &*(handle as *const crate::vello_cpu::kurbo::RoundedRect);"), "toPath borrow: " + tp.bridgeCode);
+    assert(tp.bridgeCode.contains("<crate::vello_cpu::kurbo::RoundedRect as crate::vello::kurbo::Shape>::to_path(&value, tolerance)"), "toPath call: " + tp.bridgeCode);
+    assert(tp.bridgeCode.contains("Box::into_raw(Box::new(result)) as i64"), "toPath box: " + tp.bridgeCode);
+    assert(tp.wrapperBody.contains("fn toPath(tolerance: Float): BezPath \{"), "toPath wrapper: " + tp.wrapperBody);
+    assert(tp.wrapperBody.contains("return BezPath.wrap(result)"), "toPath wrap: " + tp.wrapperBody);
+    let fromColor = findSymbolFn(pair.fns, "rnx_vello_cpu_PaintType_fromColor");
+    assert(fromColor != null, "fromColor missing");
+    let fc = fromColor as BridgeFn;
+    assert(fc.bridgeCode.contains("let color = *Box::from_raw(color as *mut crate::vello_cpu::peniko::Color);"), "fromColor param: " + fc.bridgeCode);
+    assert(fc.bridgeCode.contains("crate::vello_cpu::peniko::PaintType::from(color)"), "fromColor call: " + fc.bridgeCode);
+    assert(fc.bridgeCode.contains("PaintType::from(color)"), "fromColor short call: " + fc.bridgeCode);
+    assert(fc.wrapperBody.contains("fn fromColor(color: Color): PaintType \{"), "fromColor wrapper: " + fc.wrapperBody);
+    assert(fc.wrapperBody.contains("rustPaintTypeFromColor(color.handle)"), "fromColor alias: " + fc.wrapperBody);
+    assert(fc.wrapperBody.contains("color.handle = 0"), "fromColor clear: " + fc.wrapperBody);
+    assert(fc.isStatic, "fromColor static");
+    let allRust = "";
+    let fi = 0;
+    while fi < pair.fns.length() {
+        let fnName = pair.fns[fi].rnxName;
+        if fnName == "moveTo" || fnName == "lineTo" || fnName == "closePath" || fnName == "toPath" || fnName == "fromColor" {
+            allRust = allRust + pair.fns[fi].bridgeCode;
+        }
+        fi = fi + 1;
+    }
+    assert(allRust.contains("Box::from_raw"), "from_raw anywhere: " + allRust);
+}
+
+test fn opaqueMethodSelfResultPrefersClassOverSamePathEnumTwin() {
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("PaintType", methodOpaqueInfoOf("PaintType", "crate::vello_cpu::peniko::PaintType", "vello_cpu"));
+    opaques.set("Color", methodOpaqueInfoOf("Color", "crate::vello_cpu::peniko::Color", "vello_cpu"));
+    opaques.set("AlphaColor", methodOpaqueInfoOf("AlphaColor", "crate::vello_cpu::peniko::AlphaColor", "vello_cpu"));
+    let externals = new Map<String, String>();
+    externals.set("PaintType", "crate::vello_cpu::peniko::PaintType");
+    externals.set("Color", "crate::vello_cpu::peniko::Color");
+    externals.set("AlphaColor", "crate::vello_cpu::peniko::AlphaColor");
+    let solidField = RnxTy.Named(["vello_cpu", "peniko", "AlphaColor"], []);
+    let paintEnum = new EnumInfo("VelloCpuPaintTypeEnum", "crate::vello_cpu::peniko::PaintType", ["vello_cpu"], [], [new EnumVariant("Solid", [solidField])], new Map<String, Array<String>>(), "", false);
+    let enums = new Map<String, EnumInfo>();
+    enums.set("VelloCpuPaintTypeEnum", paintEnum);
+    let fromMap = new Map<String, String>();
+    fromMap.set("fromColor", "fn(color: Color) -> Self");
+    let methods = new Map<String, Map<String, String>>();
+    methods.set("PaintType", fromMap);
+    let result = opaqueMethodFnsOf("vello_cpu", externals, methods, opaques, enums, new Map<String, StructInfo>());
+    assert(result.unsupported.length() == 0, "twin unsupported: " + unsupportedTexts(result.unsupported));
+    let found = findSymbolFn(result.fns, "rnx_vello_cpu_PaintType_fromColor");
+    assert(found != null, "twin fromColor missing");
+    let fc = found as BridgeFn;
+    assert(!fc.bridgeCode.contains("out_slots"), "twin no slots: " + fc.bridgeCode);
+    assert(fc.bridgeCode.contains("Box::into_raw(Box::new(result))"), "twin box: " + fc.bridgeCode);
+    assert(fc.wrapperBody.contains("return PaintType.wrap(result)"), "twin wrap: " + fc.wrapperBody);
+}
+
+test fn opaqueMethodTemplatesBoxPlainResultsAndUnwrapDeclaredResults() {
+    let externals = new Map<String, String>();
+    externals.set("SurfaceTexture", "crate::wgpu::SurfaceTexture");
+    externals.set("Texture", "crate::wgpu::Texture");
+    externals.set("Action", "crate::accesskit::Action");
+    externals.set("ActionRequest", "crate::accesskit::ActionRequest");
+    let surfaceMap = new Map<String, String>();
+    surfaceMap.set("texture", "fn(&self) -> Texture = \{self}.texture.clone()");
+    surfaceMap.set("textureResult", "fn(&self) -> Result<Texture, Error> = \{self}.texture.clone()");
+    let actionMap = new Map<String, String>();
+    actionMap.set("actionKind", "fn(&self) -> Action = \{self}.action");
+    let methods = new Map<String, Map<String, String>>();
+    methods.set("SurfaceTexture", surfaceMap);
+    methods.set("ActionRequest", actionMap);
+    let pair = lowerItemsWithConfig("wgpu", [], externals, emptyTables(), methods);
+    assert(pair.unsupported.length() == 0, "wgpu unsupported: " + unsupportedTexts(pair.unsupported));
+    let texture = findSymbolFn(pair.fns, "rnx_wgpu_SurfaceTexture_texture");
+    assert(texture != null, "texture missing");
+    let tx = texture as BridgeFn;
+    assert(tx.bridgeCode.contains("let result = value.texture.clone();"), "texture call: " + tx.bridgeCode);
+    assert(tx.bridgeCode.contains("Box::into_raw(Box::new(result)) as i64"), "texture box: " + tx.bridgeCode);
+    assert(!tx.bridgeCode.contains("match result \{ Ok(value)"), "texture no match: " + tx.bridgeCode);
+    let action = findSymbolFn(pair.fns, "rnx_wgpu_ActionRequest_actionKind");
+    assert(action != null, "actionKind missing");
+    let ac = action as BridgeFn;
+    assert(ac.bridgeCode.contains("Box::into_raw(Box::new(result)) as i64"), "action box: " + ac.bridgeCode);
+    assert(!ac.bridgeCode.contains("match result \{ Ok(value)"), "action no match: " + ac.bridgeCode);
+    let textureResult = findSymbolFn(pair.fns, "rnx_wgpu_SurfaceTexture_textureResult");
+    assert(textureResult != null, "textureResult missing");
+    let tr = textureResult as BridgeFn;
+    assert(tr.bridgeCode.contains("match result \{ Ok(value) => Box::into_raw(Box::new(value)) as i64, _ => 0 }"), "textureResult match: " + tr.bridgeCode);
+}
+
+test fn opaqueMethodEnumAndStringResultsDecodeAsValuesNotHandles() {
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("ActionRequest", methodOpaqueInfoOf("ActionRequest", "crate::accesskit::ActionRequest", "accesskit_winit"));
+    opaques.set("Action", methodOpaqueInfoOf("Action", "crate::accesskit::Action", "accesskit_winit"));
+    let externals = new Map<String, String>();
+    externals.set("ActionRequest", "crate::accesskit::ActionRequest");
+    externals.set("Action", "crate::accesskit::Action");
+    let actionEnum = new EnumInfo("Action", "crate::accesskit::Action", ["accesskit"], [], [new EnumVariant("Click", []), new EnumVariant("Focus", []), new EnumVariant("SetValue", [])], new Map<String, Array<String>>(), "", false);
+    let enums = new Map<String, EnumInfo>();
+    enums.set("Action", actionEnum);
+    let requestMap = new Map<String, String>();
+    requestMap.set("actionKind", "fn(&self) -> Action = \{self}.action");
+    requestMap.set("dataText", "fn(&self) -> String = \{self}.text.clone()");
+    requestMap.set("maybeText", "fn(&self) -> Option<String> = \{self}.text.clone()");
+    let methods = new Map<String, Map<String, String>>();
+    methods.set("ActionRequest", requestMap);
+    let result = opaqueMethodFnsOf("accesskit_winit", externals, methods, opaques, enums, new Map<String, StructInfo>());
+    assert(result.unsupported.length() == 0, "action unsupported: " + unsupportedTexts(result.unsupported));
+    let kind = findRnxFn(result.fns, "actionKind");
+    assert(kind != null, "actionKind missing");
+    let kd = kind as BridgeFn;
+    assert(kd.bridgeCode.contains("out_slots: i64"), "action slots: " + kd.bridgeCode);
+    assert(kd.bridgeCode.contains("let tag: i64 = match result"), "action tag: " + kd.bridgeCode);
+    assert(kd.bridgeCode.contains("crate::accesskit::Action::Click"), "action pattern: " + kd.bridgeCode);
+    assert(!kd.bridgeCode.contains("Box::into_raw(Box::new(result))"), "action no box: " + kd.bridgeCode);
+    assert(kd.wrapperBody.contains("fn actionKind(): Action \{"), "action wrapper: " + kd.wrapperBody);
+    assert(kd.wrapperBody.contains("ByteBuffer.allocate(8)"), "action alloc: " + kd.wrapperBody);
+    assert(kd.wrapperBody.contains("out_slots.handle"), "action slot arg: " + kd.wrapperBody);
+    assert(kd.wrapperBody.contains("Action.Click"), "action click: " + kd.wrapperBody);
+    assert(kd.wrapperBody.contains("Action.SetValue"), "action setvalue: " + kd.wrapperBody);
+    assert(!kd.wrapperBody.contains("Action.wrap(result)"), "action no wrap: " + kd.wrapperBody);
+    let text = findRnxFn(result.fns, "dataText");
+    assert(text != null, "dataText missing");
+    let tx = text as BridgeFn;
+    assert(tx.bridgeCode.contains("rnx_bytes_alloc"), "text bits: " + tx.bridgeCode);
+    assert(!tx.bridgeCode.contains("Box::into_raw(Box::new(result))"), "text no box: " + tx.bridgeCode);
+    assert(tx.wrapperBody.contains("fn dataText(): String \{"), "text wrapper: " + tx.wrapperBody);
+    assert(tx.wrapperBody.contains("result_buf.readString(0, result_buf.length())"), "text read: " + tx.wrapperBody);
+    assert(!tx.wrapperBody.contains("StringRust.wrap"), "text no StringRust wrap: " + tx.wrapperBody);
+    let maybe = findRnxFn(result.fns, "maybeText");
+    assert(maybe != null, "maybeText missing");
+    let mb = maybe as BridgeFn;
+    assert(mb.bridgeCode.contains("Some(value) => \{"), "maybe some arm: " + mb.bridgeCode);
+    assert(mb.bridgeCode.contains("_ => 0"), "maybe null arm: " + mb.bridgeCode);
+    assert(mb.wrapperBody.contains("fn maybeText(): String? \{"), "maybe wrapper: " + mb.wrapperBody);
+    assert(mb.wrapperBody.contains("if result == 0 \{ return null }"), "maybe null check: " + mb.wrapperBody);
+}
+
+test fn opaqueMethodsScalarResultsAssignInsideUnsafeBlock() {
+    let externals = new Map<String, String>();
+    externals.set("Video", "crate::ffmpeg::codec::decoder::Video");
+    let widthMap = new Map<String, String>();
+    widthMap.set("width", "fn(&self) -> i64");
+    let methods = new Map<String, Map<String, String>>();
+    methods.set("Video", widthMap);
+    let pair = lowerItemsWithConfig("ffmpeg", [], externals, emptyTables(), methods);
+    let width = findSymbolFn(pair.fns, "rnx_ffmpeg_Video_width");
+    assert(width != null, "width missing");
+    let w = width as BridgeFn;
+    assert(w.wrapperBody.contains("    let result = 0\n    unsafe \{ result = ") && w.wrapperBody.contains("    return result\n"), "width wrapper: " + w.wrapperBody);
+    assert(!w.wrapperBody.contains("let result = unsafe \{"), "width no inline unsafe: " + w.wrapperBody);
+}
+
+test fn opaqueMethodsReportUndeclaredTypesInReasons() {
+    let externals = new Map<String, String>();
+    externals.set("BezPath", "crate::vello_cpu::kurbo::BezPath");
+    let strokeMap = new Map<String, String>();
+    strokeMap.set("stroke", "fn(paint: Paint)");
+    strokeMap.set("missing", "fn(&self) -> Missing");
+    let methods = new Map<String, Map<String, String>>();
+    methods.set("BezPath", strokeMap);
+    let pair = lowerItemsWithConfig("vello_cpu", [], externals, emptyTables(), methods);
+    assert(pair.unsupported.length() == 2, "undeclared count: " + unsupportedTexts(pair.unsupported));
+    let strokeFound = false;
+    let missingFound = false;
+    let ui = 0;
+    while ui < pair.unsupported.length() {
+        let u = pair.unsupported[ui];
+        if u.name == "BezPath.stroke" && u.reason.contains("parameter type `Paint` is not declared") {
+            strokeFound = true;
+        }
+        if u.name == "BezPath.missing" && u.reason.contains("result type `Missing` is not declared") {
+            missingFound = true;
+        }
+        ui = ui + 1;
+    }
+    assert(strokeFound, "stroke reason: " + unsupportedTexts(pair.unsupported));
+    assert(missingFound, "missing reason: " + unsupportedTexts(pair.unsupported));
 }
