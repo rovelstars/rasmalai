@@ -1,0 +1,148 @@
+//! Phase 10ai directed tests: the pretty cache substrate
+//! (RtPrettyCache over RtPrettyProfile) and the
+//! pretty_untrack write. Rust tests
+//! tty_cache_miss_probes_without_holding_lock and
+//! cached_is_tty_matches_impl_and_is_fd_independent
+//! (native/pretty.rs) port 1:1 in modeled form; the
+//! lock-scope half of the first (the probe runs with no
+//! cache lock held, asserted in Rust via try_lock) and
+//! cached_is_tty_concurrent_miss_agrees stay Rust-side:
+//! the instance model holds no lock during the probe
+//! consult and concurrent duplicate probes are benign in
+//! Rust by the source comment. Poisoned-lock recovery is
+//! transparent at every Rust lock site (into_inner) and
+//! modeled-none here (10o precedent): no lock state exists
+//! to poison, and the pinned outcome is unchanged values.
+import {
+    RtAnyDecode,
+    RtHeapModel,
+    RtPrettyCache,
+    RtPrettyPlain
+} from "../lib";
+
+fn freshPretty(): RtPrettyPlain {
+    return new RtPrettyPlain(new RtAnyDecode(new RtHeapModel(false, true)));
+}
+
+test fn ttyCacheMissProbesOnMissOnly(): Void {
+    let c = new RtPrettyCache();
+    c.setImpl(1, true);
+    assert(c.cachedIsTty(1), "miss probes and returns true");
+    assert(c.probeCalls == 1, "one probe on miss");
+    assert(c.probeLog.length() == 1 && c.probeLog[0] == 1, "probe log records fd 1");
+    c.setImpl(1, false);
+    assert(c.cachedIsTty(1), "hit returns cached value, impl change inert");
+    assert(c.probeCalls == 1, "no probe on hit");
+    c.setImpl(2, false);
+    assert(!c.cachedIsTty(2), "second fd misses and probes false");
+    assert(c.probeCalls == 2, "second probe counted");
+    assert(c.cacheFds.length() == 2, "both fds cached");
+    assert(c.cacheVals[0] && !c.cacheVals[1], "cache holds fd1 true fd2 false");
+}
+
+test fn cachedIsTtyMatchesImplAndIsFdIndependent(): Void {
+    let c = new RtPrettyCache();
+    c.setImpl(1, true);
+    let fds: Array<Int> = [-1, 1, 65535];
+    let want: Array<Bool> = [false, true, false];
+    let i = 0;
+    while i < fds.length() {
+        assert(c.cachedIsTty(fds[i]) == want[i], "first touch matches impl");
+        assert(c.cachedIsTty(fds[i]) == want[i], "second touch agrees");
+        i = i + 1;
+    }
+    c.setImpl(1, false);
+    assert(c.cachedIsTty(1), "cached fd ignores later impl change");
+    assert(c.probeCalls == 3, "exactly one probe per fd");
+}
+
+test fn profileOnceFirstValueWins(): Void {
+    let c = new RtPrettyCache();
+    assert(c.cachedProfile(true, "truecolor", "xterm-256color") == 0, "first profile NO_COLOR zero");
+    assert(c.cachedProfile(false, "truecolor", "xterm") == 0, "later env change ignored");
+    let c2 = new RtPrettyCache();
+    assert(c2.cachedProfile(false, "truecolor", "xterm") == 3, "first profile truecolor three");
+    assert(c2.cachedProfile(true, "", "") == 3, "later NO_COLOR ignored");
+    let c3 = new RtPrettyCache();
+    assert(c3.cachedProfile(false, "", "dumb") == 0, "dumb first profile zero");
+    assert(c3.cachedProfile(false, "", "xterm-256color") == 0, "later upgrade ignored");
+}
+
+test fn colorOnFdShortCircuitOrder(): Void {
+    let c = new RtPrettyCache();
+    c.setImpl(1, false);
+    c.setImpl(2, true);
+    assert(!c.colorOnFd(1, false, "truecolor", "xterm"), "pipe fd color off");
+    assert(c.probeCalls == 1, "tty probed even though profile path skipped");
+    assert(!c.profileSet, "profile not cached on the tty-false path");
+    assert(!c.colorOnFd(2, true, "", ""), "tty fd with NO_COLOR profile off");
+    assert(c.profileSet && c.profileVal == 0, "profile cached zero after tty true");
+    assert(c.probeCalls == 2, "second fd probed once");
+    assert(!c.colorOnFd(2, false, "truecolor", "xterm"), "cached zero profile wins");
+    assert(c.probeCalls == 2, "hits probe nothing");
+    let c2 = new RtPrettyCache();
+    c2.setImpl(1, true);
+    assert(c2.colorOnFd(1, false, "truecolor", "xterm"), "tty plus profile color on");
+    assert(c2.colorOnFd(1, true, "", ""), "cached profile three stays on");
+}
+
+test fn prettyUntrackClearsKindNote(): Void {
+    let p = freshPretty();
+    let addr = p.decode.model.allocArray(8, 0, [0, 1]);
+    p.noteArrayKind(addr, 1, 5);
+    let k = p.arrayKindOf(addr);
+    assert(k.kind == 1 && k.aux == 5, "note reads back before untrack");
+    p.prettyUntrack(addr);
+    assert(p.arrayKindOf(addr).kind == -1, "untrack write clears the kind word");
+    p.prettyUntrack(0);
+    p.noteArrayKind(addr, 6, 0);
+    let k2 = p.arrayKindOf(addr);
+    assert(k2.kind == 6 && k2.aux == 0, "re-note after untrack works");
+    p.prettyUntrack(addr + 4096);
+    let k3 = p.arrayKindOf(addr);
+    assert(k3.kind == 6, "untrack of unknown address leaves other notes");
+}
+
+test fn heapUntrackClearsNoteForArray(): Void {
+    let p = freshPretty();
+    let addr = p.decode.model.allocArray(8, 0, [1, 2]);
+    p.noteArrayKind(addr, 1, 0);
+    assert(p.prettyAnyPlain(addr) == "[1, 2]", "noted int array renders before untrack");
+    p.heapUntrack(addr);
+    assert(p.arrayKindOf(addr).kind == -1, "array untrack clears the kind note");
+    assert(p.decode.model.track.trackedKindOf(addr) == 0, "tracked kind cleared");
+    assert(p.decode.model.track.events.length() == 1, "prettyUntrack event logged once");
+    assert(p.decode.model.track.events[0].indexOf("prettyUntrack:") == 0, "event names the write");
+}
+
+test fn heapUntrackKeepsNoteForNonArray(): Void {
+    let p = freshPretty();
+    let addr = p.decode.model.allocObj(2, 0);
+    p.noteArrayKind(addr, 1, 9);
+    p.heapUntrack(addr);
+    let k = p.arrayKindOf(addr);
+    assert(k.kind == 1 && k.aux == 9, "obj untrack leaves the kind note");
+    assert(p.decode.model.track.events.length() == 0, "no prettyUntrack event for obj");
+    assert(p.decode.model.track.trackedKindOf(addr) == 0, "obj tracked kind still cleared");
+}
+
+test fn heapUntrackRegistryOnlyArrayClearsNote(): Void {
+    let p = freshPretty();
+    let addr = p.decode.model.allocArray(8, 0, [7]);
+    p.noteArrayKind(addr, 1, 3);
+    p.decode.model.track.markTracked(addr, 3, 0, 0);
+    assert(p.decode.model.track.trackedKindOf(addr) == 3, "header kind overwritten to obj");
+    p.heapUntrack(addr);
+    assert(p.arrayKindOf(addr).kind == -1, "registry array kind still fires the write");
+    assert(p.decode.model.track.events.length() == 1, "event logged via registry arm");
+}
+
+test fn heapUntrackZeroIsNoop(): Void {
+    let p = freshPretty();
+    let addr = p.decode.model.allocArray(8, 0, [3]);
+    p.noteArrayKind(addr, 1, 0);
+    p.heapUntrack(0);
+    assert(p.arrayKindOf(addr).kind == 1, "zero untrack leaves notes");
+    assert(p.decode.model.track.events.length() == 0, "zero untrack logs nothing");
+    assert(p.decode.model.track.trackedKindOf(addr) == 1, "zero untrack clears nothing");
+}

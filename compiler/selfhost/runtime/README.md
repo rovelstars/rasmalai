@@ -8535,3 +8535,368 @@ close the 586 count once the parallel load clears, then
 the machine/exec pretty dispatch wiring (`__rnx_io_pretty`
 over real fds) or the next unported runtime pocket from
 the survey.
+
+## Slice 10ai boundary (recorded before coding)
+
+Survey of every deferred-named runtime item accumulated across
+the 10a-10ah sections above (each item listed once, at its
+latest naming), classified as (i) landable now as modeled
+decisions over landed substrates, (ii) needs real substrate
+(named), or (iii) needs a Rust-side decision (named). Items
+landed by later slices under earlier deferral names (Shared
+in 10m, native maps in 10k, byte buffers and native arrays
+in 10l, the string header in 10m, stdio cache/fd map and
+read_line in 10o/10p, the upgraded registry in 10p, the
+native JSON writer in 10r, the lock caches in the 10s sync
+sim (mutex and rwlock caches with the 1024-clear policy),
+and the pockets of 10t-10ah) are closed and not re-listed.
+
+Ranked (i) items, by consumer impact for the next
+machine/exec integration steps:
+
+1. The pretty cache substrate in `native/pretty.rs`:
+   `tty_cache_probe` (per-fd isatty cache, probe on miss
+   only, unconditional insert after the probe),
+   `cached_is_tty`, `cached_pretty_profile` (once-cached
+   profile), and `pretty_color_on(fd)` composition. Over
+   the landed `RtPrettyProfile` (10ah): env reads and the
+   isatty syscall become scripted inputs, exactly as
+   `profileOf` already takes them. This completes the
+   `pretty_color_on(fd)` decision chain that the deferred
+   machine/exec pretty dispatch (`__rnx_io_pretty` over a
+   real fd, item (ii) below) consumes next. TOP, with 2.
+2. The `pretty_untrack` write (`native/pretty.rs` writes
+   zero at ptr+8; `heap_untrack` in collections.rs calls
+   it only when the tracked or registry-removed kind is
+   an array). Over the landed modeled kind notes
+   (`RtPrettyPlain.noteArrayKind`, 10ac) and the landed
+   `RtHeapTrack.untrack` was-array decision (10aa, which
+   today only logs the `prettyUntrack:` event): the write
+   clears the modeled note word. TOP, with 1. Both items
+   are the remaining modeled substrate of the one file
+   (`native/pretty.rs`) the 10ah deferral names, and they
+   land as one pocket.
+3. The `CLOSURE_CODE` threadlocal cache policy and
+   poison-transparent lookup (`closure_code` /
+   `rnx_closure_register` in collections.rs: cache-first
+   lookup, 1024-entry clear-all insert policy, register
+   writes the global map only) over the landed
+   `RtInterpInvoke` code registry (10af). Next, because
+   native `closure_call` execution queues behind it.
+4. The interpreter `GenRefOf` and `value_call` decay_this
+   arena decisions (machine/exec.rs) over the landed
+   `RtArena` (10d): live obj becomes a genref over the
+   same slot, dead or non-obj answers the empty genref,
+   and a dead last-capture genref short-circuits the call
+   to `Null`. Next after 3.
+5. The freestanding float spelling variant (the
+   freestanding `fmt_float_into` in collections.rs is the
+   plain Rust spelling where the hosted one appends one
+   decimal to integral values) as a build-flag parameter
+   on the landed pretty float arms.
+6. The type-name registry decisions (`type_name_insert`
+   first-wins-or-insert, `type_name_get` / `try_get`
+   arms, pending-error stash/take and the fatal-span
+   text) over explicit tables. Low impact: the pretty
+   walkers already carry an explicit type-name table
+   (10ac), so this duplicates a modeled surface.
+7. Box-identity unification inside the 10x drain and 10z
+   thread-job sims. Mechanical, but deferred twice with
+   the reason recorded (it re-keys gated fixtures for no
+   decision gain); last among (i).
+
+Items (ii), needs real substrate (name given): machine/exec
+pretty dispatch over real fds (the isatty syscall behind
+`io_is_tty_impl`, env var reads behind `pretty_profile`,
+and the `alloc_str` plus fd write inside `rnx_io_pretty`;
+the cache decisions are item (i)1 above); env reads as
+values where callers currently script them; interpreter
+body execution (`run_closure_task`, `run_fn_drained`,
+native `closure_call` over JIT-resident code); the mio
+driver proper (poll, registry, waker, fd syscalls, the
+1024-event batch cap), real sockets and listeners, TLS
+sessions (`tls.rs` over rustls) and the tls retry
+internals, DNS worker threads, and `direct_send_buf_code`
+over real buffers; real OS thread creation and shared-pool
+worker execution, condvar/barrier parking, the reactor
+park re-wait loop, multi-reactor poke routing and the
+thread-local current reactor; real pointer/cell memory
+(BoxSet and HEAP_TRACK over real heap words, modeled
+tables stand in), `heap_destroy` dtor execution over real
+memory, the GenRef chunk memory with seqlock/pin
+concurrency beyond its modeled decision table (10ae), and
+the interpreter arena genref substrate beyond item (i)4;
+actual code addresses behind the `CLOSURE_CODE` cache
+(item (i)3 is the policy only); stack-check and guard
+machinery (signal stack and guard zone); HEAP_TRACK
+registration completion over real heap words (the modeled
+registration landed in 10aa); the rustdep poll-trampoline
+registration machinery (10y, owned outside this package);
+the freestanding builds beyond modeled parity; and the
+Stage B foreign-declaration shrink as a whole (mmap/
+munmap, pthread_create, epoll_wait, socket/connect/
+accept, open/read/write, clock_gettime, dlopen/dlsym).
+
+Items (iii), needs a Rust-side decision (question given):
+one mask rule for the JSON scanner on invalid input across
+the SIMD, scalar, and wasm32 paths (10a finding); whether
+the nested-build failure in `closure_box_of` should keep
+leaking the partially built outer box (10ag finding); a
+bound or an Empty-slot invariant for the native map
+`find`/`delete_inner` probe loops, which hang with no
+Empty slot (10k finding), and whether `MapTable.alloc`
+should keep its unreachable free-list handle branch
+(10k finding); whether a heap-boxed uint should read as
+uint in `gkey_of`/`gval_of` as `rnx_any_tag` answers
+(10ab finding); whether the interpreter heap stays
+outside `rnx_alloc` by design or the same-Machine
+reentrant install (plus the cli/dev-path allocator
+registration fix, which belongs to `cli/`) lands (10j/10k
+follow-up); whether a future walker ever splits on
+profile levels 1-3 (10ah: indistinguishable today); and
+whether the `validUtf8Bytes` bound fix needs the same
+look in the freestanding tape copy (10r).
+
+Chosen pocket for 10ai: ranked items 1 and 2 together, the
+remaining modeled substrate of `native/pretty.rs`. Ranked
+items 3 and 4 are landable next and are recorded here as
+the queue; nothing in (ii) blocks them.
+
+Port shape, top-down:
+
+1. `RtPrettyCache` in `lib.rnx`: a once-cached profile
+   (`cachedProfile` over explicit env inputs through the
+   landed `RtPrettyProfile.profileOf`, first call wins
+   forever), a per-fd tty cache (`cachedIsTty(fd,
+   probeVal)` transcribing `tty_cache_probe`: hit returns
+   the cached value and the probe value is inert, miss
+   counts one probe and inserts the probe value
+   unconditionally), and the `pretty_color_on` composition
+   (`colorOnFd`: tty first, profile second, mirroring the
+   Rust `&&` short-circuit, so a pipe fd probes isatty
+   without caching the profile). Env reads, the isatty
+   syscall, and the OnceLock/Mutex substrate stay scripted
+   or instance state. The poisoned-lock recovery arms are
+   transparent in Rust (`unwrap_or_else(|e| e.into_inner())`
+   at every site) and modeled-none here, following the
+   10o precedent: there is no lock state to poison in the
+   instance model, and the observable outcome (values
+   unchanged) is what the directed tests pin.
+2. `RtPrettyPlain.prettyUntrack(ptr)` transcribing the
+   Rust write over the modeled kind notes (nonzero ptr
+   clears the note word; zero is a no-op), and
+   `RtPrettyPlain.heapUntrack(addr)` transcribing the
+   collections.rs gate (nonzero; the `RtHeapTrack.untrack`
+   was-array answer decides whether the write fires; the
+   tracked clear follows inside the landed untrack).
+   `RtHeapTrack.untrack` gains a Bool return carrying the
+   was-array answer it already computes (its `prettyUntrack:`
+   event text is unchanged, so the 10aa fixtures stay
+   byte-identical).
+
+Out: real env reads and the isatty syscall, machine/exec
+pretty dispatch over real fds, the profile/tty
+OnceLock and Mutex substrate beyond the instance model,
+items 3-7 above, and any Rust edit (none is expected).
+
+Equivalence: a Rust oracle under `target/10ai-out/`
+extracts `tty_cache_probe` and `pretty_profile`
+verbatim over a real Mutex cache (the probe is a scripted
+closure over a driver impl table, counting its own
+calls) with two named transforms: the `OnceLock` profile
+cache becomes an explicit instance field (the 10b tape
+registry precedent; `pretty_profile` itself stays
+verbatim over real env vars the driver sets per op), and
+the heap-tracked/registry tables behind `heap_untrack`
+become modeled tables over real per-address word buffers
+(the 10aa/10ab modeled-cell boundary), with
+`pretty_untrack` and `array_kind_of` verbatim over those
+buffers. Seeded corpora for both halves with in-test
+coverage counts (10w vacuity lesson), byte-identical
+dumps, generation twice byte-identical, and a throughput
+bench on both sides with equal checksums. The Rust
+tests `tty_cache_miss_probes_without_holding_lock` and
+`cached_is_tty_matches_impl_and_is_fd_independent` port
+1:1 in modeled form (the lock-scope half of the first and
+the concurrent-miss test stay Rust-side: the instance
+model holds no lock during the probe consult, and
+concurrent duplicate probes are benign in Rust by the
+source comment). `profile_rules_in_order` is already
+ported in 10ah and is not re-ported.
+
+## Slice 10ai: pretty cache substrate and untrack write (landed)
+
+Landed disposition, top-down from the boundary above
+(ranked items 1 and 2; items 3-7 stay queued there):
+
+1. `RtPrettyCache` in `lib.rnx` (+112/-2 lines with item
+   2): `cachedProfile` transcribes
+   `cached_pretty_profile` over explicit env inputs
+   through the landed `RtPrettyProfile.profileOf` (first
+   call computes and caches, later env changes are
+   ignored, exactly the OnceLock semantics);
+   `cachedIsTty` transcribes `tty_cache_probe`
+   branch for branch over the instance cache (hit returns
+   the cached value with the probe value inert; miss
+   counts exactly one probe, records it in the probe log,
+   and inserts the scripted impl value unconditionally);
+   `colorOnFd` transcribes the `pretty_color_on`
+   conjunction with the Rust `&&` order (tty first,
+   profile second), so a pipe fd probes isatty without
+   caching the profile. Env reads and the isatty syscall
+   are the scripted impl table and env parameters (the
+   10ah precedent); the OnceLock/Mutex substrate becomes
+   instance fields. Poisoned-lock recovery is transparent
+   at every Rust site (`into_inner`) and modeled-none
+   here per the 10o precedent: the instance model holds
+   no lock, and the directed tests pin the observable
+   outcome (values unchanged across the recovery arms).
+2. `RtPrettyPlain.prettyUntrack(ptr)` transcribes the
+   Rust write over the modeled kind notes (nonzero ptr
+   clears the note word; zero is a no-op in both). The
+   collections.rs `heap_untrack` gate lands as
+   `RtPrettyPlain.heapUntrack(addr)`: nonzero guard, then
+   the landed `RtHeapTrack.untrack` was-array answer
+   (tracked kind or registry-removed kind) decides
+   whether the write fires. `RtHeapTrack.untrack` now
+   returns that answer as Bool (it already computed it;
+   the `prettyUntrack:` event text and clear order inside
+   the method are unchanged, and its existing callers
+   ignore the return). One named order difference: Rust
+   writes the word before `clear_tracked`, the model
+   clears inside the delegated untrack and then clears
+   the note; in the sequential instance model no caller
+   can observe the interleave.
+
+Equivalence evidence:
+
+- The oracle (`target/10ai-out/oracle.rs`, sources kept,
+  binary and generated dumps removed) extracts
+  `pretty_profile`, `tty_cache_probe`, and
+  `pack_array_kind`/`unpack_array_kind` verbatim from
+  `native/pretty.rs` by anchor (`extract.py`), with the
+  three transforms in the boundary. Its
+  `heap_untrack` transcription runs over modeled
+  tracked/registry tables (replace-in-place insert,
+  matching the landed `RtHeapTrack.registryInsert`) and
+  real per-address word buffers, so the verbatim
+  untrack write is observable through the verbatim
+  unpack. It generated `tests/prettycache_fixtures/`
+  (12 cases, seeds `121000 + i * 104729`, 140 seeded ops
+  each over 10 kinds: set-impl, tty query, profile
+  query, color-on, note kind, track, header-only mark,
+  heap untrack, pretty untrack, kind query; cases 0-5
+  hosted, 6-11 freestanding). Generation ran twice
+  byte-identical. `tests/prettycache_oracle.rnx`
+  recomputes all 12 cases byte for byte; the gated
+  direction (`RNX_10AI_SIM_DUMP_DIR`) diffed identical
+  against both the fixtures and a fresh oracle
+  generation. Coverage counted from the fixtures and
+  asserted in-test: every kind fires 155-188 times;
+  50 color-on true answers, 49 tty true answers, 38
+  kind-hit and 122 kind-miss queries, profile cached on
+  1,616 dump lines.
+- Directed tests in `tests/pretty_cache.rnx` (9 tests):
+  `ttyCacheMissProbesOnMissOnly` (the Rust
+  `tty_cache_miss_probes_without_holding_lock` in modeled
+  form: miss probes once, hit is inert against a changed
+  impl, second fd probes independently),
+  `cachedIsTtyMatchesImplAndIsFdIndependent` 1:1 over
+  fds -1/1/65535 with exactly one probe per fd,
+  `profileOnceFirstValueWins` in both directions,
+  `colorOnFdShortCircuitOrder` (pipe probes without
+  caching the profile; tty caches it; cached zero wins),
+  and the untrack arm: note cleared by the literal
+  write, cleared only for arrays through the heap gate,
+  kept for obj tracks, fired by the registry-only array
+  arm, and zero-address no-ops on both entries. The
+  lock-scope half of the Rust miss test and
+  `cached_is_tty_concurrent_miss_agrees` stay Rust-side
+  (named in the boundary).
+- Regression: bounded pretty subset passes 55 tests
+  (the 10ac/10ah directed and oracle suites unchanged,
+  the 9 new directed tests, the 2 new oracle tests, and
+  the new bench test). Gated 10aa (`ht*_fixtures` via
+  `RNX_10AA_SIM_DUMP_DIR`), 10ac plain and 10ah colored
+  dumps regenerated and diffed identical (the 10ac
+  comparison covers the dump `.txt` files; the gated
+  direction writes no `.script` inputs), so the
+  `RtHeapTrack.untrack` signature change is
+  fixture-neutral. The full bounded `rnx test
+  --project runtime` produced no summary inside its
+  120 s bound on either of two attempts under load
+  averaging ~33-41 (the one rerun the load rule allows;
+  the output held only the usual vendor warnings and no
+  failures); the expected count is 598 (586 prior + 9
+  directed + 2 oracle + 1 bench). Rerun it when the
+  machine is quiet before relying on the full count.
+
+Perf: same op sequence on both sides (200,000 rounds:
+cachedIsTty over five fds, cachedProfile every third
+round, colorOnFd every seventh, checksums folded over
+results and the probe count). Rust oracle bench mode:
+process wall about 3 ms including startup, checksum
+`-6372515261395016975`. rnx bench (`tests/
+bench_pretty_cache.rnx`, JIT): about 26 ms single-test
+time, checksum identical. The rounds are cache hits
+after the first pass per fd, so both numbers are mostly
+per-call dispatch overhead in the modeled tables.
+
+Deviations and findings:
+
+- Bring-up found an LCG low-bit correlation in the
+  first corpus draft: with `% n` picks off the raw draw,
+  kind-query addresses were always even and noted
+  addresses always odd (the low three bits of the
+  glibc-style LCG cycle with period 8 against the
+  per-op draw counts), so every kind query answered
+  `none` and the corpus was vacuous on that arm. Both
+  drivers now pick with `(draw >> 16) % n` (the 10ag
+  `pickMod` precedent); generation and coverage were
+  re-verified after the switch.
+- The oracle's first registry model appended on
+  re-track and read the stale first kind back; the
+  landed `RtHeapTrack.registryInsert` replaces in
+  place (and the real Rust registry is a hash map), so
+  the oracle transform was corrected to replace. The
+  rnx side did not change.
+- `colorOnFd` evaluates the tty probe even when the
+  profile will answer zero, and does not cache the
+  profile on the tty-false path. That is the Rust `&&`
+  short-circuit transcribed, and it is observable in
+  probe counts; the directed test pins both halves.
+- No Rust sources were touched and no minimal hook was
+  needed. The `benches/*.rnx` tweaks and the parallel
+  `rustdep/` work in the tree are untouched.
+
+Files: `lib.rnx` (+112/-2 lines: `RtPrettyCache`,
+`prettyUntrack`/`heapUntrack`/`clearKindNote` on
+`RtPrettyPlain`, the Bool return on
+`RtHeapTrack.untrack`), `tests/pretty_cache.rnx` (148),
+`tests/prettycache_oracle.rnx` (311), `tests/
+bench_pretty_cache.rnx` (41), `tests/
+prettycache_fixtures/` (12 files), this README section
+(boundary plus landed).
+Verification: bounded pretty subset (55 passed), gated
+10aa/10ac/10ah/10ai dumps identical, `rnx fmt --check`
+clean on touched files. Full suite: two 120 s attempts
+produced no summary under load (see above); no Rust
+tiers were needed (no Rust touched).
+
+Deferred, named: ranked item 3 (`CLOSURE_CODE`
+threadlocal cache policy over `RtInterpInvoke`), ranked
+item 4 (interpreter `GenRefOf` and `value_call`
+decay_this arena decisions), ranked items 5-7
+(freestanding float spelling, type-name registry
+decisions, box-identity unification in the 10x/10z
+sims), machine/exec pretty dispatch over real fds (the
+isatty/env/write substrate the landed cache decisions
+now feed), interpreter body execution, and the
+substrate/decision items (ii)/(iii) in the boundary.
+
+Recommended 10aj: ranked item 3, the `CLOSURE_CODE`
+threadlocal cache policy and poison-transparent lookup
+over the landed `RtInterpInvoke` code registry, or
+ranked item 4 (the interpreter GenRefOf/value_call
+arena decisions) if the exec-integration consumer
+prefers the machine-side pocket first.

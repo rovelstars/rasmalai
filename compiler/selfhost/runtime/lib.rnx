@@ -21998,9 +21998,9 @@ export class RtHeapTrack {
         this.markTracked(addr, kind, aux1, aux2);
     }
 
-    fn untrack(addr: Int): Void {
+    fn untrack(addr: Int): Bool {
         if addr == 0 {
-            return;
+            return false;
         }
         let wasArray = this.trackedKindOf(addr) == RT_HEAP_ARRAY;
         if this.freestanding || this.enabled() {
@@ -22013,6 +22013,7 @@ export class RtHeapTrack {
             this.events.push("prettyUntrack:" + hexWord16(addr));
         }
         this.clearTracked(addr);
+        return wasArray;
     }
 
     fn heapTracked(word: Int): RtTrackInfo {
@@ -23874,6 +23875,84 @@ export class RtPrettyProfile {
     }
 }
 
+export class RtPrettyCache {
+    let profileSet: Bool;
+    let profileVal: Int;
+    let cacheFds: Array<Int>;
+    let cacheVals: Array<Bool>;
+    let implFds: Array<Int>;
+    let implVals: Array<Bool>;
+    let probeCalls: Int;
+    let probeLog: Array<Int>;
+
+    init() {
+        this.profileSet = false;
+        this.profileVal = 0;
+        this.cacheFds = [];
+        this.cacheVals = [];
+        this.implFds = [];
+        this.implVals = [];
+        this.probeCalls = 0;
+        this.probeLog = [];
+    }
+
+    fn setImpl(fd: Int, val: Bool): Void {
+        let i = 0;
+        while i < this.implFds.length() {
+            if this.implFds[i] == fd {
+                this.implVals[i] = val;
+                return;
+            }
+            i = i + 1;
+        }
+        this.implFds.push(fd);
+        this.implVals.push(val);
+    }
+
+    fn implOf(fd: Int): Bool {
+        let i = 0;
+        while i < this.implFds.length() {
+            if this.implFds[i] == fd {
+                return this.implVals[i];
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn cachedIsTty(fd: Int): Bool {
+        let i = 0;
+        while i < this.cacheFds.length() {
+            if this.cacheFds[i] == fd {
+                return this.cacheVals[i];
+            }
+            i = i + 1;
+        }
+        this.probeCalls = this.probeCalls + 1;
+        this.probeLog.push(fd);
+        let v = this.implOf(fd);
+        this.cacheFds.push(fd);
+        this.cacheVals.push(v);
+        return v;
+    }
+
+    fn cachedProfile(hasNoColor: Bool, colorTerm: String, term: String): Int {
+        if !this.profileSet {
+            this.profileVal = RtPrettyProfile.profileOf(hasNoColor, colorTerm, term);
+            this.profileSet = true;
+        }
+        return this.profileVal;
+    }
+
+    fn colorOnFd(fd: Int, hasNoColor: Bool, colorTerm: String, term: String): Bool {
+        let tty = this.cachedIsTty(fd);
+        if !tty {
+            return false;
+        }
+        return this.cachedProfile(hasNoColor, colorTerm, term) != 0;
+    }
+}
+
 export class RtPrettyPlain {
     let decode: RtAnyDecode;
     let color: Bool;
@@ -24086,6 +24165,37 @@ export class RtPrettyPlain {
             i = i + 1;
         }
         return new RtPrettyKind(-1, 0);
+    }
+
+    fn clearKindNote(addr: Int): Void {
+        let keptA: Array<Int> = [];
+        let keptW: Array<Int> = [];
+        let i = 0;
+        while i < this.kindAddr.length() {
+            if this.kindAddr[i] != addr {
+                keptA.push(this.kindAddr[i]);
+                keptW.push(this.kindWords[i]);
+            }
+            i = i + 1;
+        }
+        this.kindAddr = keptA;
+        this.kindWords = keptW;
+    }
+
+    fn prettyUntrack(ptr: Int): Void {
+        if ptr != 0 {
+            this.clearKindNote(ptr);
+        }
+    }
+
+    fn heapUntrack(addr: Int): Void {
+        if addr == 0 {
+            return;
+        }
+        let was = this.decode.model.track.untrack(addr);
+        if was {
+            this.prettyUntrack(addr);
+        }
     }
 
     fn noteObjClass(addr: Int, idx: Int): Void {

@@ -1,0 +1,41 @@
+//! Phase 10ai perf smoke: pretty cache throughput
+//! (200,000 rounds over the cachedIsTty / cachedProfile /
+//! colorOnFd composition) against the Rust oracle bench
+//! mode under target/10ai-out/ (same op sequence,
+//! checksum asserted equal to the oracle value).
+import { RtPrettyCache } from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchPrettyCache(): Void {
+    let c = new RtPrettyCache();
+    c.setImpl(1, true);
+    c.setImpl(2, false);
+    c.setImpl(3, true);
+    let fds5: Array<Int> = [1, 2, 3, 7, 65535];
+    let envHas: Array<Bool> = [true, true, false, false, false, false, false, false, false];
+    let envCt: Array<String> = ["truecolor", "", "truecolor", "24bit", "", "", "", "", "yes"];
+    let envTerm: Array<String> = ["xterm-256color", "", "xterm", "dumb", "xterm-256color", "dumb", "", "screen", "x256colorx"];
+    let chk: Int = 0;
+    let start = Clock.mono();
+    let i = 0;
+    while i < 200000 {
+        let fd = fds5[i % 5];
+        let v = c.cachedIsTty(fd);
+        chk = (chk * 1099511628211) ^ ((fd * 31) + (v? 1: 0));
+        if i % 3 == 0 {
+            let e = (i / 3) % 9;
+            let pr = c.cachedProfile(envHas[e], envCt[e], envTerm[e]);
+            chk = (chk * 1099511628211) ^ (pr * 17);
+        }
+        if i % 7 == 0 {
+            let e = (i / 7) % 9;
+            let on = c.colorOnFd(fd, envHas[e], envCt[e], envTerm[e]);
+            chk = (chk * 1099511628211) ^ (on? 5: 6);
+        }
+        i = i + 1;
+    }
+    chk = (chk * 1099511628211) ^ c.probeCalls;
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("pretty cache bench iters=200000 checksum=" + chk.toString() + " ms=" + elapsed.toString());
+    assert(chk == -6372515261395016975, "bench checksum matches the Rust oracle");
+}
