@@ -1397,3 +1397,138 @@ checker does not catch the type-mismatched bindings because the
 slots are all `Int`). Bare `return [];` is rejected where the
 element type matters; typed empty-array helpers are the workaround.
 `is`, `from`, and `guard` remain unusable as identifiers.
+
+## Survey of the BCE transforms and accum (phase 8i, recorded before coding)
+
+Dependency edges in the Rust crate at HEAD `1953d9b`, from the call
+sites in `opt.rs` and the pass files' imports:
+
+- `bce.rs` transforms sit on the 8h analysis core (`loopcore.rnx`)
+  plus `licm` facts (`DominatorTree`, `find_natural_loops`,
+  `CfgFacts` slot) and `escape`'s alias classes. Entry points the
+  `opt.rs` driver calls: `eliminate_bounds_checks` (`elide_loop`
+  plus `elide_affine_loops`, the latter consuming `idx_interval_d`)
+  and `version_counted_loops_tracked_with_facts` (returns the
+  versioned header spans `opt.rs` turns into receipts). `nonnull_locals`,
+  `exact_count_loops[_with_dom]`, and `index_stride_facts` /
+  `index_unit_stride[_with_facts]` are analysis APIs with no driver
+  call site in this slice; `accum` consumes the exact-count and
+  interval APIs.
+- `accum.rs` consumes only landed surfaces plus one unlanded one:
+  BCE core (`AffineForm`, `AliasClasses`, `CountedLoop`, `DefMap`,
+  `all_defs`, `analyze_counted`, `external_preds`, `idx_affine`,
+  `loop_latches`, `nest_has_exits`), BCE transforms
+  (`idx_interval_d`, `exact_count_loops[_with_dom]`), `licm` facts,
+  `escape::fresh_array_roots` (8g), `loopdep::analyze_function_with_facts`
+  (8h, as `analyzeLoopDependencesWithFacts`), and the read helpers.
+  The one unlanded edge is `perflint::subscript_missed`, called from
+  `accumulate_interchange_tracked_with_dom` only to fill the
+  missed-reason return channel when no candidate matches (the
+  Alias/CostGate/ZeroInit reasons are computed inside `accum`
+  itself). The transforms are three rewrite shapes (`apply_v1`,
+  slab via `apply_slab_inner`, peel via `apply_peel_inner`) over a
+  shared all-variant `remap_instr` clone, snapshot/restore on
+  check failure, and `check_v1`/`check_peel` verification against
+  exact-count pairs and loopdep facts.
+- `tco.rs` (292 lines) depends only on `instr_dst`-free plumbing
+  plus `opt::rewrite_target` (landed in `cfg.rnx` as
+  `rewriteTermTarget`): eligible-body scan, self tail sites in
+  return position, header synthesis from block 0, temp-copy
+  rewriting.
+
+## Phase 8i boundary
+
+In, landed byte-verified (preference order, top-down):
+
+1. `loopbce.rnx`: the whole transform half of `bce.rs` on
+   `loopcore.rnx` — `idxIntervalD`, `elideLoop` +
+   `elideAffineLoops` + `eliminateBoundsChecks` (with
+   `callPassesArray` over direct instrs and
+   `versionCallPassesArray` over the Defer-flattened walk, matching
+   the two distinct Rust walks), loop versioning
+   (`analyzeVersionable`, `versionOne`,
+   `versionCountedLoopsTrackedWithFacts` returning header spans),
+   `nonnullLocals`, exact-count loops (`analyzeExact`,
+   `exactCountLoops[WithDom]`), and index-stride facts
+   (`IndexStrideFacts`, `indexUnitStride[WithFacts]`).
+2. `looptco.rnx`: `tco.rs` whole (`optimizeTailCalls`).
+
+Out, deferred whole to later 8x slices, named: `accum.rs` (see
+below), `opt.rs` driver/core transforms and pipeline assembly,
+`temp_sweep.rs`, `perflint.rs` logic, `parallel.rs`.
+
+The `accum` deferral is deliberate, not a size fallback. Every
+dependency edge is landed except the perflint missed channel, and
+the transform itself (candidate search, gates, and the
+v1/slab/peel rewrites over an all-variant instruction remap with
+snapshot restore) is a second slice of pass machinery. Landing the
+analysis half (`countedFacts`, `findCandidate`, `matchFires`)
+without the rewrites, or the rewrites with a stubbed missed
+channel in the tracked entry point the driver consumes, would be
+a half-port. The next slice should land it whole, and must name
+the file to sort after `builder.rnx` (for example `loopaccum.rnx`)
+for the stage-0 reason recorded in 8g.
+
+## Phase 8i results (BCE transforms, TCO)
+
+Landed: `loopbce.rnx` (4576 lines), `looptco.rnx` (536),
+`lib.rnx` exports for both. Tests: `tests/pass_bce.rnx` (1076),
+`tests/pass_tco.rnx` (116). The Rust `#[cfg(test)]` suites are
+ported 1:1 as always-on tests: bce elision (const-bound, nested
+offset, affine, push-keeps, conditional-keeps, len-bound,
+mul-const, param-bound-keeps), versioning (param versions with
+checked fallback, guard counts, skips push/conditional/multi-array/
+continue-increment/brerr, nested inner, early break, guard
+continue, multi-exit, early return, param-affine inner, strided-iv
+stays checked, fib shape, binary-trees shape, strided header,
+hand-built switch exit), nonnull (2), exact-count (6), and tco
+(2: rewrite, non-tail preserved). That is 39 new tests; the suite
+is 105 passing (66 prior + 39).
+
+Equivalence: gated dumps under `target/8i-out/` (`rnx-dumps/` vs
+`rust-dumps/` from a purpose-built oracle in `target/8i-out/oracle`,
+path dependencies on `compiler/lir` and `compiler/frontend`). All
+21 dump files are byte-identical: seven elision fixtures, six
+versioning fixtures (stage0 lowered, after versioning, after
+elision, verify at every stage), the hand-built switch-exit and
+BrErr versioning fixtures, the nonnull bitsets, the exact-count
+tables, the index-stride true-row table over the matmul fixture,
+and the hand-built TCO sum function. The 8g and 8h gated harnesses
+were re-run against their oracle dumps and are still
+byte-identical on every non-perf file.
+
+Perf (passes only, largest fixture = lowered 3-deep matmul
+`Main`, 10 iterations, lowering/clone outside the timer, dump
+outside): Rust oracle 135 us total, rnx (JIT, gated
+`bcePerfEvidence`) 6-9 ms across runs (whole-millisecond
+measurement), roughly 45-65x slower. The timed work per iteration
+is versioning plus bounds-check elimination on the one function,
+on both sides. This is above the 8g/8h 25-40x band; the dominant
+cost there is the versioning candidate scan rebuilding defmaps
+and alias classes per round.
+
+Deviations specific to 8i: `versionOne` failure paths preserve
+Rust's partial mutation exactly (the five guard locals are pushed
+before the clone loop, so a failed clone leaves them in
+`locals`), including the pred-term check after cloning.
+`VersionCandidate` carries the access triples and guard bases in
+parallel arrays instead of tuples. The stride dump surface prints
+only true `indexUnitStride` rows (`b,ii,iv,true`) because
+`CountedLoop` fields are crate-private in Rust and an external
+oracle cannot enumerate counted IVs; the rnx side scans all locals
+the same way over the public API. `accum` is deferred whole (see
+the boundary note); no accum entry point exists in this package.
+
+New stage-0 findings: `init` cannot be used as a field or
+parameter name in expression position (the parser reads it as the
+Init token; holders use `initVal`). In string literals `\}` is a
+bad escape while `\{` is accepted: sources use `\{` for open
+braces and plain `}` for close. `ArithOp` has eleven variants
+(`BitXor` included); an opcode table missing it reports a
+non-exhaustive switch misattributed to an unrelated package file
+(`parser/astdump.rnx`), the known misattribution pattern. A
+`while true` loop whose only returns are inside the loop trips
+an internal compiler error ("can reach the end without returning
+a value"); bounded guard-counter loops are the workaround. New
+files `loopbce.rnx` and `looptco.rnx` sort after `builder.rnx`
+and import `./instr` cleanly, confirming the 8g sort rule.

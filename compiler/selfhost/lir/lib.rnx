@@ -270,6 +270,40 @@ export {
     analyzeLoopDependencesText
 } from "./loopdep";
 export {
+    BceAccessRes,
+    BceArithRes,
+    BceIntervalRes,
+    BceInductionRes,
+    BceTriples,
+    BceVersionRes,
+    GuardBase,
+    VersionCandidate,
+    ExactCountLoop,
+    IndexStrideFacts,
+    idxIntervalD,
+    eliminateBoundsChecks,
+    callPassesArray,
+    versionCallPassesArray,
+    analyzeVersionable,
+    versionOne,
+    versionCountedLoops,
+    versionCountedLoopsTracked,
+    versionCountedLoopsTrackedWithFacts,
+    nonnullLocals,
+    exactCountLoops,
+    exactCountLoopsWithDom,
+    indexStrideFacts,
+    indexUnitStride,
+    indexUnitStrideWithFacts,
+    headerSpanBce,
+    bceAccessOf
+} from "./loopbce";
+export {
+    TailSite,
+    optimizeTailCalls,
+    tailSites
+} from "./looptco";
+export {
     SroaFact,
     SroaAccessRes,
     SroaFacts,

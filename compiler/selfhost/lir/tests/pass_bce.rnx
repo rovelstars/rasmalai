@@ -1,0 +1,1076 @@
+import {
+    Module,
+    Function,
+    Instr,
+    Terminator,
+    Block,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    SwitchPat,
+    SwitchCase,
+    unknownSpan,
+    instrTag,
+    lowerModule,
+    verify,
+    dumpModule,
+    dumpDiags,
+    diagLine,
+    computeDominators,
+    findNaturalLoops,
+    eliminateBoundsChecks,
+    versionCountedLoops,
+    nonnullLocals,
+    exactCountLoops,
+    indexUnitStride,
+    bceAccessOf
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import { Clock } from "@std/time";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn lowerSrc(src: String): Module {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        assert(!res.hasErr, "lowering clean");
+        return res.module;
+        case.Err(d):
+        assert(false, "parse clean: " + diagLine(d));
+        pass;
+    }
+    pass;
+    return new Module();
+}
+
+fn findFunc(mod: Module, name: String): Function {
+    let i = 0;
+    while i < mod.functions.length() {
+        if mod.functions[i].name == name {
+            return mod.functions[i];
+        }
+        i = i + 1;
+    }
+    assert(false, "function present: " + name);
+    pass;
+    return mod.functions[0];
+}
+
+export class BceFlags {
+    let flags: Array<Bool>;
+    let lens: Int;
+
+    init(flags: Array<Bool>, lens: Int) {
+        this.flags = flags;
+        this.lens = lens;
+    }
+}
+
+fn collectFlags(f: Function): BceFlags {
+    let flags: Array<Bool> = [];
+    let lens = 0;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let block = f.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins = block.instrs[ii];
+            let tag = instrTag(ins);
+            if tag == 17 {
+                lens = lens + 1;
+            }
+            if tag == 18 || tag == 19 {
+                let acc = bceAccessOf(ins);
+                flags.push(acc.unchecked);
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return new BceFlags(flags, lens);
+}
+
+fn uncheckedFlags(src: String, entry: String): Array<Bool> {
+    let mod = lowerSrc(src);
+    let f = findFunc(mod, entry);
+    let dom = computeDominators(f);
+    let loops = findNaturalLoops(f, dom);
+    eliminateBoundsChecks(f, dom, loops);
+    return collectFlags(f).flags;
+}
+
+fn sortedFlags(flags: Array<Bool>): Array<Bool> {
+    let out: Array<Bool> = [];
+    let i = 0;
+    while i < flags.length() {
+        out.push(flags[i]);
+        i = i + 1;
+    }
+    let si = 1;
+    while si < out.length() {
+        let cur = out[si];
+        let sj = si - 1;
+        let shifted: Array<Bool> = [];
+        let wi = 0;
+        while wi < out.length() {
+            shifted.push(out[wi]);
+            wi = wi + 1;
+        }
+        while sj >= 0 && (shifted[sj] && !cur) {
+            shifted[sj + 1] = shifted[sj];
+            sj = sj - 1;
+        }
+        shifted[sj + 1] = cur;
+        out = shifted;
+        si = si + 1;
+    }
+    return out;
+}
+
+fn flagsText(flags: Array<Bool>): String {
+    let t = "";
+    let i = 0;
+    while i < flags.length() {
+        if flags[i] {
+            t = t + "true,";
+        } else {
+            t = t + "false,";
+        }
+        i = i + 1;
+    }
+    return t;
+}
+
+export class BceShape {
+    let flags: Array<Bool>;
+    let before: Int;
+    let after: Int;
+    let lens: Int;
+    let versionChanged: Bool;
+
+    init(flags: Array<Bool>, before: Int, after: Int, lens: Int, versionChanged: Bool) {
+        this.flags = flags;
+        this.before = before;
+        this.after = after;
+        this.lens = lens;
+        this.versionChanged = versionChanged;
+    }
+}
+
+fn versionedShape(src: String, entry: String): BceShape {
+    let mod = lowerSrc(src);
+    let f = findFunc(mod, entry);
+    let before = f.blocks.length();
+    let vchanged = versionCountedLoops(f);
+    let after = f.blocks.length();
+    let dom = computeDominators(f);
+    let loops = findNaturalLoops(f, dom);
+    eliminateBoundsChecks(f, dom, loops);
+    let collected = collectFlags(f);
+    return new BceShape(collected.flags, before, after, collected.lens, vchanged);
+}
+
+fn anyTrue(flags: Array<Bool>): Bool {
+    let i = 0;
+    while i < flags.length() {
+        if flags[i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn anyFalse(flags: Array<Bool>): Bool {
+    let i = 0;
+    while i < flags.length() {
+        if !flags[i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn exactTrips(src: String, entry: String): Array<Int> {
+    let mod = lowerSrc(src);
+    let f = findFunc(mod, entry);
+    let loops = exactCountLoops(f);
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < loops.length() {
+        out.push(loops[i].initVal * 1000000 + loops[i].bound);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sortedInts(values: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < values.length() {
+        out.push(values[i]);
+        i = i + 1;
+    }
+    let si = 1;
+    while si < out.length() {
+        let cur = out[si];
+        let sj = si - 1;
+        let shifted: Array<Int> = [];
+        let wi = 0;
+        while wi < out.length() {
+            shifted.push(out[wi]);
+            wi = wi + 1;
+        }
+        while sj >= 0 && shifted[sj] > cur {
+            shifted[sj + 1] = shifted[sj];
+            sj = sj - 1;
+        }
+        shifted[sj + 1] = cur;
+        out = shifted;
+        si = si + 1;
+    }
+    return out;
+}
+
+fn srcConstElide(): String {
+    return "fn Main(): Int \{\n    let a = [1, 2, 3, 4, 5];\n    let s = 0;\n    let i = 0;\n    while i < 5 \{\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\n";
+}
+
+fn srcNestedOffset(): String {
+    return "fn Main(): Int \{\n    let a = [1, 2, 3, 4, 5];\n    let s = 0;\n    let i = 0;\n    while i < 5 \{\n        let j = i + 1;\n        while j < 5 \{\n            s = s + a[j];\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\n";
+}
+
+fn srcAffineElide(): String {
+    return "fn Main(): Int \{\n    let n = 8;\n    let a: Array<Int> = [];\n    let r = 0;\n    while r < n \{\n        let j = 0;\n        while j < n \{\n            a[r * n + j] = r;\n            j = j + 1;\n        }\n        r = r + 1;\n    }\n    return 0;\n}\n";
+}
+
+fn srcPush(): String {
+    return "fn Main(): Int \{\n    let a = [1, 2, 3];\n    let s = 0;\n    let i = 0;\n    while i < 5 \{\n        s = s + a[i];\n        a.push(9);\n        i = i + 1;\n    }\n    return s;\n}\n";
+}
+
+fn srcCondAccess(): String {
+    return "fn Main(): Int \{\n    let a = [1, 2, 3];\n    let s = 0;\n    let i = 0;\n    while i < 5 \{\n        if i > 10 \{\n            s = s + a[i];\n        }\n        i = i + 1;\n    }\n    return s;\n}\n";
+}
+
+fn srcLenElide(): String {
+    return "fn Main(): Int \{\n    let a = [1, 2, 3, 4, 5];\n    let s = 0;\n    let i = 0;\n    let n = a.length;\n    while i < n \{\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\n";
+}
+
+fn srcParamLoop(): String {
+    return "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+}
+
+test fn bceConstBoundPlainElided() {
+    let flags = sortedFlags(uncheckedFlags(srcConstElide(), "Main"));
+    assert(flags.length() == 2 && !flags[0] && flags[1], "const bound flags [false true], got " + flagsText(flags));
+}
+
+test fn bceNestedOffsetElided() {
+    let flags = sortedFlags(uncheckedFlags(srcNestedOffset(), "Main"));
+    assert(flags.length() == 2 && !flags[0] && flags[1], "nested offset flags, got " + flagsText(flags));
+}
+
+test fn bceAffineElided() {
+    let flags = sortedFlags(uncheckedFlags(srcAffineElide(), "Main"));
+    assert(flags.length() == 2 && !flags[0] && flags[1], "affine flags, got " + flagsText(flags));
+}
+
+test fn bcePushKeepsChecks() {
+    let flags = uncheckedFlags(srcPush(), "Main");
+    assert(flags.length() == 1 && !flags[0], "push loop keeps checks, got " + flagsText(flags));
+}
+
+test fn bceConditionalKeepsChecks() {
+    let flags = uncheckedFlags(srcCondAccess(), "Main");
+    assert(flags.length() == 1 && !flags[0], "conditional keeps checks, got " + flagsText(flags));
+}
+
+test fn bceLenBoundElided() {
+    let flags = uncheckedFlags(srcLenElide(), "Main");
+    assert(flags.length() == 1 && flags[0], "len bound elided, got " + flagsText(flags));
+}
+
+test fn bceParamBoundKeepsChecks() {
+    let flags = uncheckedFlags(srcParamLoop(), "f");
+    assert(flags.length() > 0 && !anyTrue(flags), "param bound keeps checks, got " + flagsText(flags));
+}
+
+test fn bceMulConstBoundElided() {
+    let src = "fn Main(): Int \{\n    let n = 4;\n    let a = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + a[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+    let flags = sortedFlags(uncheckedFlags(src, "Main"));
+    assert(flags.length() == 2 && !flags[0] && flags[1], "mul const bound flags, got " + flagsText(flags));
+}
+
+test fn bceParamVersionsWithFallback() {
+    let shape = versionedShape(srcParamLoop(), "f");
+    assert(shape.after > shape.before, "versioning must clone the loop");
+    assert(shape.lens == 1, "exactly one guard length probe");
+    assert(anyFalse(shape.flags), "checked fallback survives, got " + flagsText(shape.flags));
+    assert(anyTrue(shape.flags), "unchecked clone exists, got " + flagsText(shape.flags));
+}
+
+test fn bceVersionedGuardCounts() {
+    let mod = lowerSrc(srcParamLoop());
+    let f = findFunc(mod, "f");
+    assert(versionCountedLoops(f), "versioning fires");
+    let checked = 0;
+    let unchecked = 0;
+    let guardBranches = 0;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let block = f.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins = block.instrs[ii];
+            if instrTag(ins) == 18 {
+                let acc = bceAccessOf(ins);
+                if acc.unchecked {
+                    unchecked = unchecked + 1;
+                } else {
+                    checked = checked + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        if bceTestIsBrIf(block.term) {
+            let hasLen = false;
+            let ji = 0;
+            while ji < block.instrs.length() {
+                if instrTag(block.instrs[ji]) == 17 {
+                    hasLen = true;
+                }
+                ji = ji + 1;
+            }
+            if hasLen {
+                guardBranches = guardBranches + 1;
+            }
+        }
+        bi = bi + 1;
+    }
+    assert(checked == 1 && unchecked == 1, "one checked plus one unchecked clone");
+    assert(guardBranches == 1, "exactly one guard branch");
+}
+
+fn bceTestIsBrIf(term: Terminator): Bool {
+    switch term {
+        case.BrIf(_, _, _, _):
+        return true;
+        case.Ret(_):
+        return false;
+        case.Unreachable(_):
+        return false;
+        case.Br(_):
+        return false;
+        case.BrErr(_, _, _, _, _, _):
+        return false;
+        case.Switch(_, _, _, _):
+        return false;
+        case.Throw(_, _, _):
+        return false;
+        case.Rethrow(_, _, _, _):
+        return false;
+    }
+    pass;
+}
+
+test fn bceVersionSkipsPush() {
+    let shape = versionedShape(srcPush(), "Main");
+    assert(shape.before == shape.after, "push loop not cloned");
+    assert(!anyTrue(shape.flags), "all checked, got " + flagsText(shape.flags));
+}
+
+test fn bceVersionSkipsConditional() {
+    let shape = versionedShape(srcCondAccess(), "Main");
+    assert(shape.before == shape.after, "conditional not cloned");
+    assert(shape.flags.length() == 1 && !shape.flags[0], "one checked flag, got " + flagsText(shape.flags));
+}
+
+test fn bceVersionSkipsMultiArray() {
+    let src = "fn f(a: Array<Int>, b: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + a[i] + b[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.before == shape.after, "multi-array not cloned");
+    assert(!anyTrue(shape.flags), "all checked, got " + flagsText(shape.flags));
+}
+
+test fn bceNestedVersionsInner() {
+    let src = "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            s = s + a[j];\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.after > shape.before, "inner loop cloned");
+    assert(anyFalse(shape.flags) && anyTrue(shape.flags), "both flag kinds, got " + flagsText(shape.flags));
+}
+
+test fn bceVersionEarlyBreak() {
+    let src = "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + a[i];\n        if s > 100 \{\n            break;\n        }\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.after > shape.before && shape.lens == 1, "early break cloned with one probe");
+    assert(anyFalse(shape.flags) && anyTrue(shape.flags), "both flag kinds, got " + flagsText(shape.flags));
+}
+
+test fn bceVersionGuardContinue() {
+    let src = "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    let gate = 0;\n    while i < n \{\n        if gate == 9 \{\n            gate = gate + 1;\n            continue;\n        }\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.after > shape.before && shape.lens == 1, "guard continue cloned with one probe");
+    assert(anyFalse(shape.flags) && anyTrue(shape.flags), "both flag kinds, got " + flagsText(shape.flags));
+}
+
+test fn bceVersionMultiExit() {
+    let src = "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + a[i];\n        if s > 100 \{\n            break;\n        }\n        if i > 1000 \{\n            break;\n        }\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.after > shape.before && shape.lens == 1, "multi-exit cloned with one probe");
+    assert(anyFalse(shape.flags) && anyTrue(shape.flags), "both flag kinds, got " + flagsText(shape.flags));
+}
+
+test fn bceVersionEarlyReturn() {
+    let src = "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + a[i];\n        if s > 100 \{\n            return s;\n        }\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.after > shape.before && shape.lens == 1, "early return cloned with one probe");
+    assert(anyFalse(shape.flags) && anyTrue(shape.flags), "both flag kinds, got " + flagsText(shape.flags));
+}
+
+test fn bceVersionSkipsContinueIncrement() {
+    let src = "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        if i == 2 \{\n            i = i + 1;\n            continue;\n        }\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.before == shape.after, "two increments stay unversioned");
+    assert(!anyTrue(shape.flags), "all checked, got " + flagsText(shape.flags));
+}
+
+test fn bceParamAffineVersionsInner() {
+    let src = "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            a[i * n + j] = s;\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.after > shape.before && shape.lens == 1, "affine inner cloned with one probe");
+    let flags = sortedFlags(shape.flags);
+    assert(flags.length() == 2 && !flags[0] && flags[1], "checked original plus unchecked clone, got " + flagsText(flags));
+}
+
+test fn bceAffineStrideStaysChecked() {
+    let src = "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let z = 0;\n            while z < n \{\n                s = s + a[z * n + y];\n                z = z + 1;\n            }\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.before == shape.after, "strided iv not versioned");
+    assert(shape.flags.length() > 0 && !anyTrue(shape.flags), "access stays checked, got " + flagsText(shape.flags));
+}
+
+test fn bceFibShapeNoVersion() {
+    let src = "fn fib(n: Int): Int \{\n    if n < 2 \{\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\nfn Main(): Int \{\n    return fib(35);\n}\n";
+    let shape = versionedShape(src, "fib");
+    assert(shape.before == shape.after, "loop-free recursion not cloned");
+    assert(shape.flags.length() == 0, "no array accesses, got " + flagsText(shape.flags));
+}
+
+test fn bceBinaryTreesStaysChecked() {
+    let src = "fn f(items: Array<Int>, lefts: Array<Int>, idx: Int): Int \{\n    if idx < 0 \{\n        return 0;\n    }\n    return items[idx] + f(items, lefts, lefts[idx]);\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.before == shape.after, "param-index recursion not cloned");
+    assert(shape.flags.length() > 0 && !anyTrue(shape.flags), "accesses stay checked, got " + flagsText(shape.flags));
+}
+
+test fn bceStridedHeaderStaysChecked() {
+    let src = "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i + 8 <= n \{\n        s = s + a[i];\n        i = i + 8;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let shape = versionedShape(src, "f");
+    assert(shape.before == shape.after, "non-iv header lhs not versioned");
+    assert(shape.flags.length() == 1 && !shape.flags[0], "one checked flag, got " + flagsText(shape.flags));
+}
+
+fn bceHandLocals7(): Array<LirType> {
+    let arr = LirType.Array(LirType.I64);
+    return[arr, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64];
+}
+
+fn bceHandSwitchFunc(): Function {
+    let unk = unknownSpan();
+    let cases: Array<SwitchCase> = [new SwitchCase(SwitchPat.Int(999), 4)];
+    let blocks: Array<Block> = [
+        new Block([Instr.Const(unk, 2, Lit.Int(0))], Terminator.Br(1)),
+        new Block([Instr.Cmp(unk, CmpOp.Lt, NumKind.Int, 3, 2, 1)], Terminator.BrIf(unk, 3, 2, 4)),
+        new Block([Instr.ArrayGet(unk, 4, 0, 2, 8, false)], Terminator.Switch(unk, 4, cases, 3)),
+        new Block([
+            Instr.Const(unk, 5, Lit.Int(1)),
+            Instr.Arith(unk, ArithOp.Add, NumKind.Int, 6, 2, 5),
+            Instr.Copy(unk, 2, 6)], Terminator.Br(1)),
+        new Block([], Terminator.Ret([4]))];
+        let params: Array<LirType> = [LirType.Array(LirType.I64), LirType.I64];
+        return new Function("f", params, params, LirType.I64, false, false, false, false, false, [], false, "", 0, null, bceHandLocals7(), blocks);
+}
+
+test fn bceVersionSwitchExit() {
+    let f = bceHandSwitchFunc();
+    let before = f.blocks.length();
+    assert(versionCountedLoops(f), "switch-exit loop versions");
+    assert(f.blocks.length() > before, "loop cloned");
+    let checked = 0;
+    let unchecked = 0;
+    let visited = 0;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let block = f.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            if instrTag(block.instrs[ii]) == 18 {
+                let acc = bceAccessOf(block.instrs[ii]);
+                if acc.unchecked {
+                    unchecked = unchecked + 1;
+                } else {
+                    checked = checked + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        if bi >= before {
+            let sw = bceSwitchParts(block.term);
+            if sw.has {
+                visited = visited + 1;
+                assert(sw.b == 4, "clone switch case targets original exit block");
+                assert(sw.i >= before, "clone switch default targets a clone block");
+                assert(sw.i != 3, "clone switch default not original latch");
+            }
+        }
+        bi = bi + 1;
+    }
+    assert(checked == 1 && unchecked == 1, "checked original plus unchecked clone");
+    assert(visited == 1, "clone keeps its switch");
+}
+
+export class BceSwitchParts {
+    let has: Bool;
+    let b: Int;
+    let i: Int;
+
+    init(has: Bool, b: Int, i: Int) {
+        this.has = has;
+        this.b = b;
+        this.i = i;
+    }
+}
+
+fn bceSwitchParts(term: Terminator): BceSwitchParts {
+    switch term {
+        case.Switch(_, _, cases, defaultBb):
+        if cases.length() == 0 {
+            return new BceSwitchParts(false, -1, -1);
+        }
+        return new BceSwitchParts(true, cases[0].bb, defaultBb);
+        case.Ret(_):
+        return new BceSwitchParts(false, -1, -1);
+        case.Unreachable(_):
+        return new BceSwitchParts(false, -1, -1);
+        case.Br(_):
+        return new BceSwitchParts(false, -1, -1);
+        case.BrIf(_, _, _, _):
+        return new BceSwitchParts(false, -1, -1);
+        case.BrErr(_, _, _, _, _, _):
+        return new BceSwitchParts(false, -1, -1);
+        case.Throw(_, _, _):
+        return new BceSwitchParts(false, -1, -1);
+        case.Rethrow(_, _, _, _):
+        return new BceSwitchParts(false, -1, -1);
+    }
+    pass;
+}
+
+fn bceHandBrErrFunc(): Function {
+    let unk = unknownSpan();
+    let arr = LirType.Array(LirType.I64);
+    let locals: Array<LirType> = [arr, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64];
+    let blocks: Array<Block> = [
+        new Block([Instr.Const(unk, 2, Lit.Int(0))], Terminator.Br(1)),
+        new Block([Instr.Cmp(unk, CmpOp.Lt, NumKind.Int, 3, 2, 1)], Terminator.BrIf(unk, 3, 2, 4)),
+        new Block([Instr.ArrayGet(unk, 4, 0, 2, 8, false)], Terminator.BrErr(unk, 4, 4, 7, 3, 0)),
+        new Block([
+            Instr.Const(unk, 5, Lit.Int(1)),
+            Instr.Arith(unk, ArithOp.Add, NumKind.Int, 6, 2, 5),
+            Instr.Copy(unk, 2, 6)], Terminator.Br(1)),
+        new Block([], Terminator.Ret([4]))];
+        let params: Array<LirType> = [LirType.Array(LirType.I64), LirType.I64];
+        return new Function("f", params, params, LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+test fn bceVersionSkipsBrErr() {
+    let f = bceHandBrErrFunc();
+    let before = f.blocks.length();
+    assert(!versionCountedLoops(f), "BrErr loop not versioned");
+    assert(f.blocks.length() == before, "loop not cloned");
+    let anyUnchecked = false;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let block = f.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            if instrTag(block.instrs[ii]) == 18 && bceAccessOf(block.instrs[ii]).unchecked {
+                anyUnchecked = true;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    assert(!anyUnchecked, "access stays checked");
+}
+
+test fn bceNonnullFreshOnly() {
+    let src = "fn f(a: Array<Int>): Int \{\n    let b: Array<Int> = [];\n    let c = b;\n    return b[0] + c[0] + a[0];\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let mod = lowerSrc(src);
+    let f = findFunc(mod, "f");
+    let nn = nonnullLocals(f);
+    let fresh = -1;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let block = f.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            if instrTag(block.instrs[ii]) == 14 {
+                fresh = bceArrayNewDst(block.instrs[ii]);
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    assert(fresh >= 0, "one fresh array");
+    assert(fresh < nn.length() && nn[fresh], "ArrayNew result non-null");
+    assert(nn.length() > 0 && !nn[0], "parameter array nullable");
+    let count = 0;
+    let ni = 0;
+    while ni < nn.length() {
+        if nn[ni] {
+            count = count + 1;
+        }
+        ni = ni + 1;
+    }
+    assert(count == 3, "fresh array plus two copies non-null, got count " + count.toString());
+}
+
+fn bceArrayNewDst(ins: Instr): Int {
+    switch ins {
+        case.ArrayNew(_, dst, _, _):
+        return dst;
+        case.Const(_, _, _):
+        return -1;
+        case.Copy(_, _, _):
+        return -1;
+        case.Cast(_, _, _):
+        return -1;
+        case.Convert(_, _, _, _):
+        return -1;
+        case.Arith(_, _, _, _, _, _):
+        return -1;
+        case.Fma(_, _, _, _, _):
+        return -1;
+        case.Cmp(_, _, _, _, _, _):
+        return -1;
+        case.Not(_, _, _):
+        return -1;
+        case.Neg(_, _, _, _):
+        return -1;
+        case.Concat(_, _, _, _):
+        return -1;
+        case.ToStr(_, _, _):
+        return -1;
+        case.Range(_, _, _, _, _):
+        return -1;
+        case.Stride(_, _, _, _):
+        return -1;
+        case.ArrayPush(_, _, _, _):
+        return -1;
+        case.ArrayPop(_, _, _):
+        return -1;
+        case.ArrayLen(_, _, _):
+        return -1;
+        case.ArrayGet(_, _, _, _, _, _):
+        return -1;
+        case.ArraySet(_, _, _, _, _, _):
+        return -1;
+        case.ObjNew(_, _, _, _):
+        return -1;
+        case.ObjNewArena(_, _, _, _, _):
+        return -1;
+        case.StackAlloc(_, _, _, _):
+        return -1;
+        case.EnumNew(_, _, _, _, _):
+        return -1;
+        case.EnumPayload(_, _, _, _):
+        return -1;
+        case.EnumTag(_, _, _):
+        return -1;
+        case.Extract(_, _, _, _, _):
+        return -1;
+        case.AddrOf(_, _, _):
+        return -1;
+        case.PtrLoad(_, _, _, _):
+        return -1;
+        case.PtrStore(_, _, _, _):
+        return -1;
+        case.RangeLo(_, _, _):
+        return -1;
+        case.RangeHi(_, _, _):
+        return -1;
+        case.RangeStep(_, _, _):
+        return -1;
+        case.GetField(_, _, _, _):
+        return -1;
+        case.GetFieldByName(_, _, _, _):
+        return -1;
+        case.SetField(_, _, _, _):
+        return -1;
+        case.SetFieldByName(_, _, _, _):
+        return -1;
+        case.ClosureNew(_, _, _, _, _, _):
+        return -1;
+        case.Call(_):
+        return -1;
+        case.GenRefOf(_, _, _):
+        return -1;
+        case.GenRefEmpty(_, _):
+        return -1;
+        case.GenRefGet(_, _, _):
+        return -1;
+        case.GenRefInvalidate(_, _):
+        return -1;
+        case.ThreadSpawn(_, _, _, _, _):
+        return -1;
+        case.ThreadJoin(_, _, _):
+        return -1;
+        case.PoolInit(_, _, _, _):
+        return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return -1;
+        case.PoolJoin(_, _):
+        return -1;
+        case.PoolShutdown(_, _):
+        return -1;
+        case.VecNew(_, _, _, _, _, _, _):
+        return -1;
+        case.VecSplat(_, _, _, _):
+        return -1;
+        case.VecExtract(_, _, _, _):
+        return -1;
+        case.VecInsert(_, _, _, _, _):
+        return -1;
+        case.VecArith(_, _, _, _, _, _):
+        return -1;
+        case.VecUnary(_, _, _, _):
+        return -1;
+        case.VecDot(_, _, _, _):
+        return -1;
+        case.ReleaseField(_, _, _, _):
+        return -1;
+        case.Retain(_, _, _):
+        return -1;
+        case.Release(_, _, _):
+        return -1;
+        case.ReleaseAs(_, _, _, _):
+        return -1;
+        case.Defer(_, _):
+        return -1;
+        case.RunDefers(_, _):
+        return -1;
+        case.Assert(_, _, _):
+        return -1;
+        case.Panic(_, _):
+        return -1;
+        case.StaticLoad(_, _, _):
+        return -1;
+        case.StaticStore(_, _, _):
+        return -1;
+        case.InlineAsm(_):
+        return -1;
+        case.AsmLabel(_, _):
+        return -1;
+    }
+    pass;
+}
+
+test fn bceNonnullExcludesReassigned() {
+    let src = "fn f(a: Array<Int>, b: Array<Int>): Int \{\n    let c: Array<Int> = [];\n    c = a;\n    return c[0];\n}\nfn Main(): Int \{\n    return 0;\n}\n";
+    let mod = lowerSrc(src);
+    let f = findFunc(mod, "f");
+    let nn = nonnullLocals(f);
+    let reassigned = -1;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let block = f.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            if instrTag(block.instrs[ii]) == 18 && reassigned < 0 {
+                reassigned = bceAccessOf(block.instrs[ii]).arr;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    assert(reassigned >= 0, "one array read");
+    assert(reassigned >= nn.length() || !nn[reassigned], "reassigned array not non-null");
+}
+
+test fn bceExactConstBound() {
+    let trips = exactTrips("fn Main(): Int \{\n    let s = 0;\n    let i = 0;\n    while i < 5 \{\n        s = s + i;\n        i = i + 1;\n    }\n    return s;\n}\n", "Main");
+    assert(trips.length() == 1 && trips[0] == 5, "one (0,5) trip");
+}
+
+test fn bceExactRejectsParamBound() {
+    let trips = exactTrips("fn f(n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + i;\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n", "f");
+    assert(trips.length() == 0, "param bound rejected");
+}
+
+test fn bceExactRejectsStepTwo() {
+    let trips = exactTrips("fn Main(): Int \{\n    let s = 0;\n    let i = 0;\n    while i < 8 \{\n        s = s + i;\n        i = i + 2;\n    }\n    return s;\n}\n", "Main");
+    assert(trips.length() == 0, "step two rejected");
+}
+
+test fn bceExactRejectsEarlyExit() {
+    let trips = exactTrips("fn Main(): Int \{\n    let s = 0;\n    let i = 0;\n    while i < 8 \{\n        if i == 3 \{\n            break;\n        }\n        s = s + i;\n        i = i + 1;\n    }\n    return s;\n}\n", "Main");
+    assert(trips.length() == 0, "early exit rejected");
+}
+
+test fn bceExactNested() {
+    let trips = sortedInts(exactTrips("fn Main(): Int \{\n    let s = 0;\n    let i = 0;\n    while i < 3 \{\n        let j = 0;\n        while j < 4 \{\n            s = s + i + j;\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\n", "Main"));
+    assert(trips.length() == 2 && trips[0] == 3 && trips[1] == 4, "nested trips (0,3),(0,4)");
+}
+
+test fn bceExactZeroTrip() {
+    let trips = exactTrips("fn Main(): Int \{\n    let s = 7;\n    let i = 10;\n    while i < 5 \{\n        s = s + i;\n        i = i + 1;\n    }\n    return s;\n}\n", "Main");
+    assert(trips.length() == 1 && trips[0] == 10000005, "zero-trip (10,5) recorded");
+}
+
+fn stageText(tag: String, mod: Module): String {
+    return "---" + tag + "---\n" + dumpModule(mod) + "---verify---\n" + dumpDiags(verify(mod));
+}
+
+fn bceRunPasses(mod: Module): Void {
+    let fi = 0;
+    while fi < mod.functions.length() {
+        versionCountedLoops(mod.functions[fi]);
+        fi = fi + 1;
+    }
+    fi = 0;
+    while fi < mod.functions.length() {
+        let f = mod.functions[fi];
+        let dom = computeDominators(f);
+        let loops = findNaturalLoops(f, dom);
+        eliminateBoundsChecks(f, dom, loops);
+        fi = fi + 1;
+    }
+}
+
+fn bceElideText(src: String): String {
+    let mod = lowerSrc(src);
+    let text = stageText("stage0-lowered", mod);
+    let fi = 0;
+    while fi < mod.functions.length() {
+        let f = mod.functions[fi];
+        let dom = computeDominators(f);
+        let loops = findNaturalLoops(f, dom);
+        eliminateBoundsChecks(f, dom, loops);
+        fi = fi + 1;
+    }
+    text = text + stageText("stage1-eliminate", mod);
+    return text;
+}
+
+fn bceVersionText(src: String): String {
+    let mod = lowerSrc(src);
+    let text = stageText("stage0-lowered", mod);
+    let fi = 0;
+    while fi < mod.functions.length() {
+        versionCountedLoops(mod.functions[fi]);
+        fi = fi + 1;
+    }
+    text = text + stageText("stage1-version", mod);
+    fi = 0;
+    while fi < mod.functions.length() {
+        let f = mod.functions[fi];
+        let dom = computeDominators(f);
+        let loops = findNaturalLoops(f, dom);
+        eliminateBoundsChecks(f, dom, loops);
+        fi = fi + 1;
+    }
+    text = text + stageText("stage2-eliminate", mod);
+    return text;
+}
+
+fn bceNonnullText(src: String, entry: String): String {
+    let mod = lowerSrc(src);
+    let f = findFunc(mod, entry);
+    let nn = nonnullLocals(f);
+    let bits = "";
+    let i = 0;
+    while i < nn.length() {
+        if nn[i] {
+            bits = bits + "1";
+        } else {
+            bits = bits + "0";
+        }
+        i = i + 1;
+    }
+    return "---nonnull-" + entry + "---\n" + bits + "\n" + dumpModule(mod);
+}
+
+fn bceExactText(src: String, entry: String): String {
+    let mod = lowerSrc(src);
+    let f = findFunc(mod, entry);
+    let loops = exactCountLoops(f);
+    let text = "---exact-" + entry + "---\n";
+    let i = 0;
+    while i < loops.length() {
+        let l = loops[i];
+        text = text + l.header.toString() + "," + l.latch.toString() + "," + l.iv.toString() + "," + l.initVal.toString() + "," + l.bound.toString() + "," + l.addBlock.toString() + "," + l.addIdx.toString() + "," + l.addDst.toString() + "," + l.addLhs.toString() + "," + l.addRhs.toString() + "\n";
+        i = i + 1;
+    }
+    text = text + dumpModule(mod);
+    return text;
+}
+
+fn matmulSrc8i(): String {
+    return "fn Main(): Int \{\n    let n = 4;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return 0;\n}\n";
+}
+
+fn bceStrideText(src: String, entry: String): String {
+    let mod = lowerSrc(src);
+    let f = findFunc(mod, entry);
+    let dom = computeDominators(f);
+    let loops = findNaturalLoops(f, dom);
+    let text = "---stride-" + entry + "---\n";
+    let li = 0;
+    while li < loops.length() {
+        let lp = loops[li];
+        let list = lp.blocks.iterList();
+        let bi = 0;
+        while bi < list.length() {
+            let b = list[bi];
+            if b >= 0 && b < f.blocks.length() {
+                let block = f.blocks[b];
+                let ii = 0;
+                while ii < block.instrs.length() {
+                    let ins = block.instrs[ii];
+                    let tag = instrTag(ins);
+                    if tag == 18 || tag == 19 {
+                        let acc = bceAccessOf(ins);
+                        let iv = 0;
+                        while iv < f.locals.length() {
+                            if indexUnitStride(f, iv, b, ii, acc.index) {
+                                text = text + b.toString() + "," + ii.toString() + "," + iv.toString() + ",true\n";
+                            }
+                            iv = iv + 1;
+                        }
+                    }
+                    ii = ii + 1;
+                }
+            }
+            bi = bi + 1;
+        }
+        li = li + 1;
+    }
+    text = text + dumpModule(mod);
+    return text;
+}
+
+test fn bceEvidence() {
+    let dir = Env.get("RNX_8I_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let cases: Array<Array<String>> = [];
+        cases.push(["bce_elide_const", srcConstElide()]);
+        cases.push(["bce_elide_nested", srcNestedOffset()]);
+        cases.push(["bce_elide_affine", srcAffineElide()]);
+        cases.push(["bce_elide_push", srcPush()]);
+        cases.push(["bce_elide_conditional", srcCondAccess()]);
+        cases.push(["bce_elide_len", srcLenElide()]);
+        cases.push(["bce_elide_mul", "fn Main(): Int \{\n    let n = 4;\n    let a = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + a[t];\n        t = t + 1;\n    }\n    return total;\n}\n"]);
+        let ei = 0;
+        while ei < cases.length() {
+            let w = fs.writeText(dir + "/" + cases[ei][0], bceElideText(cases[ei][1]), .Overwrite);
+            assert(w.isOk(), "write elide dump");
+            ei = ei + 1;
+        }
+        let vcases: Array<Array<String>> = [];
+        vcases.push(["bce_version_param", srcParamLoop()]);
+        vcases.push(["bce_version_push", srcPush()]);
+        vcases.push(["bce_version_conditional", srcCondAccess()]);
+        vcases.push(["bce_version_nested", "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            s = s + a[j];\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n"]);
+        vcases.push(["bce_version_affine", "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        let j = 0;\n        while j < n \{\n            a[i * n + j] = s;\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n"]);
+        vcases.push(["bce_version_stride3", "fn f(a: Array<Int>, n: Int): Int \{\n    let s = 0;\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let z = 0;\n            while z < n \{\n                s = s + a[z * n + y];\n                z = z + 1;\n            }\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    return 0;\n}\n"]);
+        let vi = 0;
+        while vi < vcases.length() {
+            let w = fs.writeText(dir + "/" + vcases[vi][0], bceVersionText(vcases[vi][1]), .Overwrite);
+            assert(w.isOk(), "write version dump");
+            vi = vi + 1;
+        }
+        let handSw = bceHandText(true);
+        let wh = fs.writeText(dir + "/bce_hand_switch", handSw, .Overwrite);
+        assert(wh.isOk(), "write hand switch dump");
+        let handBr = bceHandText(false);
+        let wb = fs.writeText(dir + "/bce_hand_brerr", handBr, .Overwrite);
+        assert(wb.isOk(), "write hand brerr dump");
+        let nn1 = bceNonnullText("fn f(a: Array<Int>): Int \{\n    let b: Array<Int> = [];\n    let c = b;\n    return b[0] + c[0] + a[0];\n}\nfn Main(): Int \{\n    return 0;\n}\n", "f");
+        let wn1 = fs.writeText(dir + "/bce_nonnull_fresh", nn1, .Overwrite);
+        assert(wn1.isOk(), "write nonnull dump");
+        let nn2 = bceNonnullText("fn f(a: Array<Int>, b: Array<Int>): Int \{\n    let c: Array<Int> = [];\n    c = a;\n    return c[0];\n}\nfn Main(): Int \{\n    return 0;\n}\n", "f");
+        let wn2 = fs.writeText(dir + "/bce_nonnull_reassigned", nn2, .Overwrite);
+        assert(wn2.isOk(), "write nonnull2 dump");
+        let ex1 = bceExactText("fn Main(): Int \{\n    let s = 0;\n    let i = 0;\n    while i < 3 \{\n        let j = 0;\n        while j < 4 \{\n            s = s + i + j;\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    return s;\n}\n", "Main");
+        let we1 = fs.writeText(dir + "/bce_exact_nested", ex1, .Overwrite);
+        assert(we1.isOk(), "write exact dump");
+        let ex2 = bceExactText(matmulSrc8i(), "Main");
+        let we2 = fs.writeText(dir + "/bce_exact_matmul", ex2, .Overwrite);
+        assert(we2.isOk(), "write exact matmul dump");
+        let st1 = bceStrideText(matmulSrc8i(), "Main");
+        let ws1 = fs.writeText(dir + "/bce_stride_matmul", st1, .Overwrite);
+        assert(ws1.isOk(), "write stride dump");
+        pass;
+    }
+}
+
+fn bceHandText(isSwitch: Bool): String {
+    let f = bceHandSwitchFunc();
+    if !isSwitch {
+        f = bceHandBrErrFunc();
+    }
+    let mod = new Module();
+    mod.functions.push(f);
+    mod.fnIndex.set("f", 0);
+    let text = "---before---\n" + dumpModule(mod) + "---verify---\n" + dumpDiags(verify(mod));
+    versionCountedLoops(f);
+    text = text + "---after-version---\n" + dumpModule(mod) + "---verify---\n" + dumpDiags(verify(mod));
+    return text;
+}
+
+test fn bcePerfEvidence() {
+    let dir = Env.get("RNX_8I_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        let src = matmulSrc8i();
+        let totalNs = 0;
+        let iters = 10;
+        let it = 0;
+        while it < iters {
+            let mod = lowerSrc(src);
+            let t0 = Clock.mono().nanos;
+            let fi = 0;
+            while fi < mod.functions.length() {
+                versionCountedLoops(mod.functions[fi]);
+                fi = fi + 1;
+            }
+            fi = 0;
+            while fi < mod.functions.length() {
+                let f = mod.functions[fi];
+                let dom = computeDominators(f);
+                let loops = findNaturalLoops(f, dom);
+                eliminateBoundsChecks(f, dom, loops);
+                fi = fi + 1;
+            }
+            let t1 = Clock.mono().nanos;
+            totalNs = totalNs + (t1 - t0);
+            it = it + 1;
+        }
+        let ms = totalNs / 1000000;
+        let rw = fs.writeText(dir + "/pass_perf8i.txt", "passPerf8i iters=10 ms=" + ms.toString() + "\n", .Overwrite);
+        assert(rw.isOk(), "perf write");
+        pass;
+    }
+}

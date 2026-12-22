@@ -1,0 +1,116 @@
+import {
+    Module,
+    Function,
+    Instr,
+    Terminator,
+    Block,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    CallData,
+    CallTarget,
+    unknownSpan,
+    instrTag,
+    verify,
+    dumpModule,
+    dumpDiags,
+    optimizeTailCalls
+} from "../lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn tcoRecursiveSum(): Function {
+    let unk = unknownSpan();
+    let locals: Array<LirType> = [LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64];
+    let params: Array<LirType> = [LirType.I64, LirType.I64];
+    let blocks: Array<Block> = [
+        new Block([
+            Instr.Const(unk, 2, Lit.Int(0)),
+            Instr.Cmp(unk, CmpOp.LtEq, NumKind.Int, 3, 0, 2)], Terminator.BrIf(unk, 3, 1, 2)),
+        new Block([], Terminator.Ret([1])),
+        new Block([
+            Instr.Const(unk, 4, Lit.Int(1)),
+            Instr.Arith(unk, ArithOp.Sub, NumKind.Int, 5, 0, 4),
+            Instr.Arith(unk, ArithOp.Add, NumKind.Int, 6, 1, 0),
+            Instr.Call(new CallData(unk, [7], null, CallTarget.Fn(0), [5, 6]))], Terminator.Ret([7]))];
+            return new Function("sumDown", params, [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+test fn tcoRewritesSelfTailCall() {
+    let f = tcoRecursiveSum();
+    assert(optimizeTailCalls(f, 0), "tail call rewritten");
+    let hasCall = false;
+    let backs = 0;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let block = f.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            if instrTag(block.instrs[ii]) == 38 {
+                hasCall = true;
+            }
+            ii = ii + 1;
+        }
+        if tcoIsBr(block.term) {
+            backs = backs + 1;
+        }
+        bi = bi + 1;
+    }
+    assert(!hasCall, "no call remains");
+    assert(backs >= 2, "back edges synthesized");
+}
+
+fn tcoIsBr(term: Terminator): Bool {
+    switch term {
+        case.Br(_):
+        return true;
+        case.Ret(_):
+        return false;
+        case.Unreachable(_):
+        return false;
+        case.BrIf(_, _, _, _):
+        return false;
+        case.BrErr(_, _, _, _, _, _):
+        return false;
+        case.Switch(_, _, _, _):
+        return false;
+        case.Throw(_, _, _):
+        return false;
+        case.Rethrow(_, _, _, _):
+        return false;
+    }
+    pass;
+}
+
+test fn tcoPreservesNonTailCall() {
+    let f = tcoRecursiveSum();
+    let blk = f.blocks[2];
+    blk.instrs.push(Instr.Arith(unknownSpan(), ArithOp.Add, NumKind.Int, 7, 7, 7));
+    blk.term = Terminator.Ret([7]);
+    assert(!optimizeTailCalls(f, 0), "non-tail call preserved");
+}
+
+fn tcoHandText(): String {
+    let f = tcoRecursiveSum();
+    let mod = new Module();
+    mod.functions.push(f);
+    mod.fnIndex.set("sumDown", 0);
+    let text = "---before---\n" + dumpModule(mod) + "---verify---\n" + dumpDiags(verify(mod));
+    let changed = optimizeTailCalls(f, 0);
+    text = text + "---after-tco---\nchanged=" + changed.toString() + "\n" + dumpModule(mod) + "---verify---\n" + dumpDiags(verify(mod));
+    return text;
+}
+
+test fn tcoEvidence() {
+    let dir = Env.get("RNX_8I_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let w = fs.writeText(dir + "/tco_hand_sum", tcoHandText(), .Overwrite);
+        assert(w.isOk(), "write tco dump");
+        pass;
+    }
+}

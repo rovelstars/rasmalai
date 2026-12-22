@@ -1,0 +1,536 @@
+//! Tail-call optimization, ported from `compiler/lir/src/tco.rs`
+//! (phase 8i): a self tail call in return position becomes a loop
+//! back-edge to a synthesized header cloned from block 0.
+import {
+    Instr,
+    Terminator,
+    Block,
+    Function,
+    LirType,
+    CallTarget,
+    unknownSpan,
+    instrSpan
+} from "./instr";
+import { Span } from "../diagnostics/lib";
+import { rewriteTermTarget } from "./cfg";
+import { bceCallDataOf } from "./loopbce";
+import { callErrLocal } from "./reads";
+
+fn tcoBodyAllowed(ins: Instr): Bool {
+    switch ins {
+        case.Const(_, _, _):
+        return true;
+        case.Copy(_, _, _):
+        return true;
+        case.Cast(_, _, _):
+        return true;
+        case.Convert(_, _, _, _):
+        return true;
+        case.Arith(_, _, _, _, _, _):
+        return true;
+        case.Cmp(_, _, _, _, _, _):
+        return true;
+        case.Not(_, _, _):
+        return true;
+        case.Neg(_, _, _, _):
+        return true;
+        case.Concat(_, _, _, _):
+        return true;
+        case.ToStr(_, _, _):
+        return true;
+        case.Range(_, _, _, _, _):
+        return true;
+        case.Stride(_, _, _, _):
+        return true;
+        case.ArrayNew(_, _, _, _):
+        return true;
+        case.ArrayPush(_, _, _, _):
+        return false;
+        case.ArrayPop(_, _, _):
+        return false;
+        case.ArrayLen(_, _, _):
+        return true;
+        case.ArrayGet(_, _, _, _, _, _):
+        return true;
+        case.ArraySet(_, _, _, _, _, _):
+        return false;
+        case.EnumPayload(_, _, _, _):
+        return true;
+        case.EnumTag(_, _, _):
+        return true;
+        case.Extract(_, _, _, _, _):
+        return true;
+        case.RangeLo(_, _, _):
+        return true;
+        case.RangeHi(_, _, _):
+        return true;
+        case.RangeStep(_, _, _):
+        return true;
+        case.GetField(_, _, _, _):
+        return true;
+        case.GetFieldByName(_, _, _, _):
+        return true;
+        case.ObjNew(_, _, _, _):
+        return true;
+        case.StackAlloc(_, _, _, _):
+        return true;
+        case.Call(_):
+        return true;
+        case.Fma(_, _, _, _, _):
+        return false;
+        case.ObjNewArena(_, _, _, _, _):
+        return false;
+        case.EnumNew(_, _, _, _, _):
+        return false;
+        case.AddrOf(_, _, _):
+        return false;
+        case.PtrLoad(_, _, _, _):
+        return false;
+        case.PtrStore(_, _, _, _):
+        return false;
+        case.SetField(_, _, _, _):
+        return false;
+        case.SetFieldByName(_, _, _, _):
+        return false;
+        case.ClosureNew(_, _, _, _, _, _):
+        return false;
+        case.GenRefOf(_, _, _):
+        return false;
+        case.GenRefEmpty(_, _):
+        return false;
+        case.GenRefGet(_, _, _):
+        return false;
+        case.GenRefInvalidate(_, _):
+        return false;
+        case.ThreadSpawn(_, _, _, _, _):
+        return false;
+        case.ThreadJoin(_, _, _):
+        return false;
+        case.PoolInit(_, _, _, _):
+        return false;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return false;
+        case.PoolJoin(_, _):
+        return false;
+        case.PoolShutdown(_, _):
+        return false;
+        case.VecNew(_, _, _, _, _, _, _):
+        return false;
+        case.VecSplat(_, _, _, _):
+        return false;
+        case.VecExtract(_, _, _, _):
+        return false;
+        case.VecInsert(_, _, _, _, _):
+        return false;
+        case.VecArith(_, _, _, _, _, _):
+        return false;
+        case.VecUnary(_, _, _, _):
+        return false;
+        case.VecDot(_, _, _, _):
+        return false;
+        case.ReleaseField(_, _, _, _):
+        return false;
+        case.Retain(_, _, _):
+        return false;
+        case.Release(_, _, _):
+        return false;
+        case.ReleaseAs(_, _, _, _):
+        return false;
+        case.Defer(_, _):
+        return false;
+        case.RunDefers(_, _):
+        return false;
+        case.Assert(_, _, _):
+        return false;
+        case.Panic(_, _):
+        return false;
+        case.StaticLoad(_, _, _):
+        return false;
+        case.StaticStore(_, _, _):
+        return false;
+        case.InlineAsm(_):
+        return false;
+        case.AsmLabel(_, _):
+        return false;
+    }
+    pass;
+}
+
+fn tcoFunctionEligible(func: Function): Bool {
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            if !tcoBodyAllowed(block.instrs[ii]) {
+                return false;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return true;
+}
+
+export class TailSite {
+    let bi: Int;
+    let args: Array<Int>;
+
+    init(bi: Int, args: Array<Int>) {
+        this.bi = bi;
+        this.args = args;
+    }
+}
+
+fn tcoRetVals(term: Terminator): Array<Int> {
+    switch term {
+        case.Ret(v):
+        return v;
+        case.Unreachable(_):
+        let empty: Array<Int> = [];
+        return empty;
+        case.Br(_):
+        let empty: Array<Int> = [];
+        return empty;
+        case.BrIf(_, _, _, _):
+        let empty: Array<Int> = [];
+        return empty;
+        case.BrErr(_, _, _, _, _, _):
+        let empty: Array<Int> = [];
+        return empty;
+        case.Switch(_, _, _, _):
+        let empty: Array<Int> = [];
+        return empty;
+        case.Throw(_, _, _):
+        let empty: Array<Int> = [];
+        return empty;
+        case.Rethrow(_, _, _, _):
+        let empty: Array<Int> = [];
+        return empty;
+    }
+    pass;
+}
+
+fn tcoIsRet(term: Terminator): Bool {
+    switch term {
+        case.Ret(_):
+        return true;
+        case.Unreachable(_):
+        return false;
+        case.Br(_):
+        return false;
+        case.BrIf(_, _, _, _):
+        return false;
+        case.BrErr(_, _, _, _, _, _):
+        return false;
+        case.Switch(_, _, _, _):
+        return false;
+        case.Throw(_, _, _):
+        return false;
+        case.Rethrow(_, _, _, _):
+        return false;
+    }
+    pass;
+}
+
+fn tcoCalleeOf(target: CallTarget): Int {
+    switch target {
+        case.Fn(id):
+        return id;
+        case.Method(_, method):
+        return method;
+        case.Dyn(_, _):
+        return -1;
+        case.Builtin(_):
+        return -1;
+        case.Value(_):
+        return -1;
+        case.Foreign(_, _):
+        return -1;
+    }
+    pass;
+}
+
+fn tcoIntsEqual(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tcoIsCall(ins: Instr): Bool {
+    switch ins {
+        case.Call(_):
+        return true;
+        case.Const(_, _, _):
+        return false;
+        case.Copy(_, _, _):
+        return false;
+        case.Cast(_, _, _):
+        return false;
+        case.Convert(_, _, _, _):
+        return false;
+        case.Arith(_, _, _, _, _, _):
+        return false;
+        case.Fma(_, _, _, _, _):
+        return false;
+        case.Cmp(_, _, _, _, _, _):
+        return false;
+        case.Not(_, _, _):
+        return false;
+        case.Neg(_, _, _, _):
+        return false;
+        case.Concat(_, _, _, _):
+        return false;
+        case.ToStr(_, _, _):
+        return false;
+        case.Range(_, _, _, _, _):
+        return false;
+        case.Stride(_, _, _, _):
+        return false;
+        case.ArrayNew(_, _, _, _):
+        return false;
+        case.ArrayPush(_, _, _, _):
+        return false;
+        case.ArrayPop(_, _, _):
+        return false;
+        case.ArrayLen(_, _, _):
+        return false;
+        case.ArrayGet(_, _, _, _, _, _):
+        return false;
+        case.ArraySet(_, _, _, _, _, _):
+        return false;
+        case.ObjNew(_, _, _, _):
+        return false;
+        case.ObjNewArena(_, _, _, _, _):
+        return false;
+        case.StackAlloc(_, _, _, _):
+        return false;
+        case.EnumNew(_, _, _, _, _):
+        return false;
+        case.EnumPayload(_, _, _, _):
+        return false;
+        case.EnumTag(_, _, _):
+        return false;
+        case.Extract(_, _, _, _, _):
+        return false;
+        case.AddrOf(_, _, _):
+        return false;
+        case.PtrLoad(_, _, _, _):
+        return false;
+        case.PtrStore(_, _, _, _):
+        return false;
+        case.RangeLo(_, _, _):
+        return false;
+        case.RangeHi(_, _, _):
+        return false;
+        case.RangeStep(_, _, _):
+        return false;
+        case.GetField(_, _, _, _):
+        return false;
+        case.GetFieldByName(_, _, _, _):
+        return false;
+        case.SetField(_, _, _, _):
+        return false;
+        case.SetFieldByName(_, _, _, _):
+        return false;
+        case.ClosureNew(_, _, _, _, _, _):
+        return false;
+        case.GenRefOf(_, _, _):
+        return false;
+        case.GenRefEmpty(_, _):
+        return false;
+        case.GenRefGet(_, _, _):
+        return false;
+        case.GenRefInvalidate(_, _):
+        return false;
+        case.ThreadSpawn(_, _, _, _, _):
+        return false;
+        case.ThreadJoin(_, _, _):
+        return false;
+        case.PoolInit(_, _, _, _):
+        return false;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return false;
+        case.PoolJoin(_, _):
+        return false;
+        case.PoolShutdown(_, _):
+        return false;
+        case.VecNew(_, _, _, _, _, _, _):
+        return false;
+        case.VecSplat(_, _, _, _):
+        return false;
+        case.VecExtract(_, _, _, _):
+        return false;
+        case.VecInsert(_, _, _, _, _):
+        return false;
+        case.VecArith(_, _, _, _, _, _):
+        return false;
+        case.VecUnary(_, _, _, _):
+        return false;
+        case.VecDot(_, _, _, _):
+        return false;
+        case.ReleaseField(_, _, _, _):
+        return false;
+        case.Retain(_, _, _):
+        return false;
+        case.Release(_, _, _):
+        return false;
+        case.ReleaseAs(_, _, _, _):
+        return false;
+        case.Defer(_, _):
+        return false;
+        case.RunDefers(_, _):
+        return false;
+        case.Assert(_, _, _):
+        return false;
+        case.Panic(_, _):
+        return false;
+        case.StaticLoad(_, _, _):
+        return false;
+        case.StaticStore(_, _, _):
+        return false;
+        case.InlineAsm(_):
+        return false;
+        case.AsmLabel(_, _):
+        return false;
+    }
+    pass;
+}
+
+fn tailSites(func: Function, selfId: Int): Array<TailSite> {
+    let out: Array<TailSite> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        if tcoIsRet(block.term) && block.instrs.length() > 0 {
+            let retVal = tcoRetVals(block.term);
+            let last = block.instrs[block.instrs.length() - 1];
+            if tcoIsCall(last) {
+                let call = bceCallDataOf(last);
+                if callErrLocal(call) < 0 {
+                    let callee = tcoCalleeOf(call.target);
+                    if callee == selfId && tcoIntsEqual(call.dsts, retVal) {
+                        let argsCopy: Array<Int> = [];
+                        let ai = 0;
+                        while ai < call.args.length() {
+                            argsCopy.push(call.args[ai]);
+                            ai = ai + 1;
+                        }
+                        out.push(new TailSite(bi, argsCopy));
+                    }
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    return out;
+}
+
+fn synthesizeHeader(func: Function): Int {
+    let header = func.blocks.length();
+    let first = func.blocks[0];
+    let movedInstrs = first.instrs;
+    let movedTerm = first.term;
+    let emptyInstrs: Array<Instr> = [];
+    first.instrs = emptyInstrs;
+    first.term = Terminator.Br(header);
+    func.blocks.push(new Block(movedInstrs, movedTerm));
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        block.term = rewriteTermTarget(block.term, 0, header);
+        bi = bi + 1;
+    }
+    return header;
+}
+
+fn transformSite(func: Function, site: TailSite, header: Int): Void {
+    let temps: Array<Int> = [];
+    let ai = 0;
+    while ai < site.args.length() {
+        let a = site.args[ai];
+        let ty = LirType.Any;
+        if a >= 0 && a < func.locals.length() {
+            ty = func.locals[a];
+        }
+        let t = func.locals.length();
+        func.locals.push(ty);
+        temps.push(t);
+        ai = ai + 1;
+    }
+    let paramCount = func.params.length();
+    let block = func.blocks[site.bi];
+    let callSpan = unknownSpan();
+    if block.instrs.length() > 0 {
+        let last = block.instrs[block.instrs.length() - 1];
+        callSpan = instrSpan(last);
+        let kept: Array<Instr> = [];
+        let ki = 0;
+        while ki < block.instrs.length() - 1 {
+            kept.push(block.instrs[ki]);
+            ki = ki + 1;
+        }
+        block.instrs = kept;
+    }
+    let ti = 0;
+    while ti < temps.length() {
+        block.instrs.push(Instr.Copy(callSpan, temps[ti], site.args[ti]));
+        ti = ti + 1;
+    }
+    let pi = 0;
+    while pi < temps.length() {
+        if pi < paramCount {
+            block.instrs.push(Instr.Copy(callSpan, pi, temps[pi]));
+        }
+        pi = pi + 1;
+    }
+    block.term = Terminator.Br(header);
+}
+
+fn optimizeTailCalls(func: Function, selfId: Int): Bool {
+    if !tcoFunctionEligible(func) {
+        return false;
+    }
+    let sites = tailSites(func, selfId);
+    if sites.length() == 0 {
+        return false;
+    }
+    let selfReturns = sites.length();
+    let totalReturns = 0;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        if tcoIsRet(func.blocks[bi].term) {
+            totalReturns = totalReturns + 1;
+        }
+        bi = bi + 1;
+    }
+    if selfReturns == totalReturns {
+        return false;
+    }
+    let si = 0;
+    while si < sites.length() {
+        if sites[si].args.length() != func.params.length() {
+            return false;
+        }
+        si = si + 1;
+    }
+    let header = synthesizeHeader(func);
+    let sj = 0;
+    while sj < sites.length() {
+        transformSite(func, sites[sj], header);
+        sj = sj + 1;
+    }
+    return true;
+}
