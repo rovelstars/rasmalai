@@ -76,7 +76,7 @@ fn Main(): Int {
         return 13;
     }
     println!("profile-ascii");
-    Env.set("NO_COLOR", oldNoColor);
+    Env.set("NO_COLOR", "");
     Env.set("COLORTERM", "truecolor");
     let prof = io.colorProfile();
     if io.isTTY() {
@@ -89,6 +89,7 @@ fn Main(): Int {
         }
     }
     println!("profile-cap");
+    Env.set("NO_COLOR", oldNoColor);
     Env.set("COLORTERM", oldColorTerm);
     let r1 = io.setRawMode(true);
     let r2 = io.setRawMode(false);
