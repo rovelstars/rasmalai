@@ -1,0 +1,628 @@
+//! Phase 10v directed tests for the reactor request-table
+//! pocket. Ported 1:1 from the deterministic Rust suite in
+//! compiler/runtime/src/reactor.rs over the modeled
+//! single-threaded RtReactorSim. Op codes are the Rust Op
+//! declaration order: 0 Connect, 1 Read, 2 Write, 3 Accept,
+//! 4 TlsHandshake, 5 TlsRead, 6 TlsWrite, 7 Dns. Real-poll
+//! tests (idle socket sleeps, listener round trips over real
+//! sockets, park re-waits) are modeled at the decision level
+//! or deferred named in the README; the clock is a scripted
+//! parameter, never a read.
+import {
+    RtReactorSim,
+    RtReactorReqRec,
+    RtReactorEventRec
+} from "../lib";
+
+fn mkReq(handle: Int, op: Int, slotIdx: Int): RtReactorReqRec {
+    return new RtReactorReqRec(handle, op, 16, [], slotIdx, 0, 0, 0, false, 0, 0);
+}
+
+fn feedBytes(sim: RtReactorSim, handle: Int, bytes: Array<Int>): Void {
+    let at = sim.socketIndex(handle);
+    assert(at >= 0, "socket present");
+    let i = 0;
+    while i < bytes.length() {
+        sim.sockets[at].readAvail.push(bytes[i]);
+        i = i + 1;
+    }
+}
+
+fn fillBuffer(sim: RtReactorSim, id: Int, value: Int): Void {
+    let at = sim.bufferIndexOf(id);
+    assert(at >= 0, "buffer present");
+    let i = 0;
+    while i < sim.buffers[at].data.length() {
+        sim.buffers[at].data[i] = value;
+        i = i + 1;
+    }
+}
+
+test fn tokenIndexLookupClearAndRewrite() {
+    let sim = new RtReactorSim(1);
+    sim.tokenInsert(1, 10);
+    sim.tokenInsert(3, 30);
+    assert(!sim.tokenGetRes(0).has, "token 0 absent");
+    assert(sim.tokenGetRes(1).has && sim.tokenGetRes(1).handle == 10, "token 1");
+    assert(!sim.tokenGetRes(2).has, "token 2 absent");
+    assert(sim.tokenGetRes(3).has && sim.tokenGetRes(3).handle == 30, "token 3");
+    assert(sim.tokensForHandle(10).length() == 1 && sim.tokensForHandle(10)[0] == 1, "handle 10 tokens");
+    assert(sim.tokensForHandle(30).length() == 1 && sim.tokensForHandle(30)[0] == 3, "handle 30 tokens");
+    assert(sim.tokensForHandle(999).length() == 0, "handle 999 empty");
+    sim.tokenRewriteHandle(999, 11);
+    assert(sim.tokenGetRes(1).handle == 10, "rewrite missing is noop");
+    sim.tokenRewriteHandle(10, 10);
+    assert(sim.tokensForHandle(10).length() == 1, "rewrite same is noop");
+    sim.tokenRewriteHandle(10, 11);
+    assert(sim.tokenGetRes(1).handle == 11, "rewritten");
+    assert(sim.tokensForHandle(10).length() == 0, "old handle empty");
+    assert(sim.tokensForHandle(11).length() == 1 && sim.tokensForHandle(11)[0] == 1, "new handle tokens");
+    assert(sim.tokensForHandle(30).length() == 1, "other handle kept");
+    sim.tokenRetain(-1, -1, 0, 30, true);
+    assert(!sim.tokenGetRes(3).has, "retained away");
+    assert(sim.tokensForHandle(30).length() == 0, "retained handle empty");
+    assert(sim.tokensForHandle(11).length() == 1, "kept handle");
+    sim.tokenClear(1);
+    assert(!sim.tokenGetRes(1).has, "cleared");
+    assert(sim.tokensForHandle(11).length() == 0, "cleared handle empty");
+    sim.tokenInsert(1, 12);
+    assert(sim.tokenGetRes(1).handle == 12, "reinserted");
+    assert(sim.tokensForHandle(12).length() == 1 && sim.tokensForHandle(12)[0] == 1, "reinserted tokens");
+}
+
+test fn tokenIndexReverseIndexOnOverwriteRetainAndRewriteMerge() {
+    let sim = new RtReactorSim(1);
+    sim.tokenInsert(1, 10);
+    sim.tokenInsert(1, 10);
+    sim.tokenInsert(2, 10);
+    assert(sim.tokensForHandle(10).length() == 2, "two tokens");
+    assert(sim.tokensForHandle(10)[0] == 1 && sim.tokensForHandle(10)[1] == 2, "token order");
+    sim.tokenInsert(1, 20);
+    assert(sim.tokenGetRes(1).handle == 20, "overwritten");
+    assert(sim.tokensForHandle(10).length() == 1 && sim.tokensForHandle(10)[0] == 2, "overwrite unindexes");
+    assert(sim.tokensForHandle(20).length() == 1 && sim.tokensForHandle(20)[0] == 1, "overwrite indexes");
+    sim.tokenRetain(1, 2, 21, 0, false);
+    assert(!sim.tokenGetRes(1).has, "token 1 retained away");
+    assert(sim.tokensForHandle(20).length() == 0, "handle 20 empty");
+    assert(sim.tokenGetRes(2).handle == 21, "token 2 rewritten");
+    assert(sim.tokensForHandle(10).length() == 0, "handle 10 empty after rewrite");
+    assert(sim.tokensForHandle(21).length() == 1 && sim.tokensForHandle(21)[0] == 2, "handle 21 tokens");
+    sim.tokenInsert(3, 30);
+    sim.tokenInsert(4, 30);
+    sim.tokenInsert(5, 31);
+    sim.tokenRewriteHandle(30, 31);
+    assert(sim.tokensForHandle(30).length() == 0, "merged away");
+    assert(sim.tokenGetRes(3).handle == 31 && sim.tokenGetRes(4).handle == 31, "merged tokens");
+    let merged = sim.tokensForHandle(31);
+    assert(merged.length() == 3 && merged[0] == 5 && merged[1] == 3 && merged[2] == 4, "merge order");
+    sim.tokenClear(3);
+    let after = sim.tokensForHandle(31);
+    assert(after.length() == 2 && after[0] == 5 && after[1] == 4, "clear unindexes");
+    sim.tokenInsert(6, 99);
+    sim.tokenRewriteHandle(31, 32);
+    assert(!sim.tokenGetRes(3).has, "cleared token stays clear");
+    assert(sim.tokenGetRes(5).handle == 32 && sim.tokenGetRes(4).handle == 32, "rewritten again");
+    assert(sim.tokensForHandle(31).length() == 0, "handle 31 empty");
+    let moved = sim.tokensForHandle(32);
+    assert(moved.length() == 2 && moved[0] == 5 && moved[1] == 4, "rewrite order");
+    assert(sim.tokenGetRes(6).handle == 99, "other token kept");
+    assert(sim.tokensForHandle(99).length() == 1 && sim.tokensForHandle(99)[0] == 6, "other handle kept");
+}
+
+test fn tokenIndexReusesFreedSlots() {
+    let sim = new RtReactorSim(1);
+    let first = sim.tokenTake();
+    let second = sim.tokenTake();
+    assert(first == 1 && second == 2, "fresh tokens");
+    sim.tokenInsert(first, 10);
+    sim.tokenInsert(second, 20);
+    sim.tokenClear(first);
+    assert(!sim.tokenGetRes(first).has, "first cleared");
+    assert(sim.tokenFreeCount() == 1, "one free");
+    let reused = sim.tokenTake();
+    assert(reused == 1, "LIFO reuse");
+    sim.tokenInsert(reused, 30);
+    assert(sim.tokenGetRes(1).handle == 30, "reused inserts");
+    assert(sim.tokenSlots() == 3, "slots grew to 3");
+    sim.tokenClear(reused);
+    sim.tokenClear(reused);
+    assert(sim.tokenFreeCount() == 1, "double clear queues once");
+    sim.tokenRetain(-1, -1, 0, 20, true);
+    assert(!sim.tokenGetRes(second).has, "retain frees");
+    assert(sim.tokenFreeCount() == 2, "two free");
+    let a = sim.tokenTake();
+    let b = sim.tokenTake();
+    let c = sim.tokenTake();
+    assert(a == 2 && b == 1 && c == 3, "free stack order then fresh");
+    assert(sim.tokenSlots() == 3, "reuse alone does not grow");
+    sim.tokenInsert(c, 40);
+    assert(sim.tokenSlots() == 4, "insert token 3 grows once");
+    let unused = sim.tokenTake();
+    assert(unused == 4, "next fresh token");
+    sim.tokenRecycle(unused);
+    sim.tokenRecycle(unused);
+    assert(sim.tokenFreeCount() == 1, "recycle once only");
+    assert(sim.tokenTake() == 4, "recycled token reused");
+}
+
+test fn tokenIndexClearHandleFreesOnlyThatHandle() {
+    let sim = new RtReactorSim(1);
+    sim.tokNext = 10;
+    sim.tokenInsert(1, 10);
+    sim.tokenInsert(2, 10);
+    sim.tokenInsert(3, 20);
+    sim.tokenClearHandle(10);
+    assert(!sim.tokenGetRes(1).has && !sim.tokenGetRes(2).has, "handle tokens freed");
+    assert(sim.tokenGetRes(3).handle == 20, "other handle kept");
+    assert(sim.tokensForHandle(10).length() == 0, "handle 10 empty");
+    assert(sim.tokensForHandle(20).length() == 1 && sim.tokensForHandle(20)[0] == 3, "handle 20 tokens");
+    assert(sim.tokenTake() == 2, "clear_handle frees sorted, LIFO takes last");
+    sim.tokenClearHandle(999);
+    assert(sim.tokenGetRes(3).handle == 20, "missing handle noop");
+}
+
+test fn tokenHandleZeroIsPresenceNotSentinel() {
+    let sim = new RtReactorSim(1);
+    sim.tokenInsert(4, 0);
+    let res = sim.tokenGetRes(4);
+    assert(res.has && res.handle == 0, "handle 0 is present");
+    sim.tokenClear(4);
+    assert(!sim.tokenGetRes(4).has, "handle 0 cleared");
+}
+
+test fn opSlotFlagsMatchLockedState() {
+    let sim = new RtReactorSim(1);
+    let slot = sim.newSlot();
+    assert(!sim.slotDone(slot) && !sim.slotCancelled(slot), "fresh flags");
+    assert(sim.slotResult(slot) == -1, "fresh result");
+    sim.slotComplete(slot, 7);
+    assert(sim.slotDone(slot) && !sim.slotCancelled(slot), "completed flags");
+    assert(sim.slotResult(slot) == 7, "completed result");
+    let cancelled = sim.newSlot();
+    sim.slotCancel(cancelled);
+    assert(sim.slotDone(cancelled) && sim.slotCancelled(cancelled), "cancelled flags");
+    assert(sim.slotResult(cancelled) == -4, "cancelled result");
+    sim.slotComplete(cancelled, 9);
+    assert(sim.slotResult(cancelled) == -4, "complete after cancel keeps -4");
+}
+
+test fn parkedByHandleIndexTracksInsertRemoveAndTake() {
+    let sim = new RtReactorSim(1);
+    let a = sim.newSlot();
+    let b = sim.newSlot();
+    let c = sim.newSlot();
+    sim.insertParked(11, 42, a);
+    sim.insertParked(12, 42, b);
+    sim.insertParked(13, 43, c);
+    sim.insertParked(13, 44, c);
+    assert(sim.takeParkedForHandle(43).length() == 0, "moved slot not under old handle");
+    assert(rtFindParked(sim, 13), "slot 13 still parked");
+    let removed = sim.removeParked(11);
+    assert(removed.has && removed.handle == 42 && removed.slotIdx == a, "removed parked 11");
+    assert(!rtFindParked(sim, 11), "slot 11 gone");
+    let taken = sim.takeParkedForHandle(42);
+    assert(taken.length() == 1 && taken[0] == b, "taken for 42");
+    assert(!rtFindParked(sim, 12), "slot 12 gone");
+    let taken44 = sim.takeParkedForHandle(44);
+    assert(taken44.length() == 1 && taken44[0] == c, "taken for 44");
+    assert(sim.parkedIds.length() == 0 && sim.pbhHandles.length() == 0, "all parked gone");
+}
+
+fn rtFindParked(sim: RtReactorSim, slotId: Int): Bool {
+    let i = 0;
+    while i < sim.parkedIds.length() {
+        if sim.parkedIds[i] == slotId {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn processPendingCompletesUnknownAndDropsDoneAccepts() {
+    let sim = new RtReactorSim(1);
+    let unknown = sim.newSlot();
+    let done = sim.newSlot();
+    sim.slotComplete(done, 42);
+    let tls = sim.newSlot();
+    let pending: Array<RtReactorReqRec> = [mkReq(999, 1, unknown), mkReq(998, 3, done), mkReq(997, 5, tls)];
+    sim.processPending(pending);
+    assert(sim.slotResult(unknown) == -1, "unknown reads -1");
+    assert(sim.slotResult(done) == 42, "done accept kept");
+    assert(sim.slotResult(tls) == -1, "tls without session -1");
+    assert(sim.queueTakeAll().length() == 0, "queue empty");
+    sim.processPending([]);
+    assert(sim.queueTakeAll().length() == 0, "empty pending noop");
+}
+
+test fn processPendingRequeuesStreamUntilDataReady() {
+    let sim = new RtReactorSim(1);
+    sim.registerSocket(77, 50);
+    let slot = sim.newSlot();
+    let pending: Array<RtReactorReqRec> = [mkReq(77, 1, slot)];
+    sim.processPending(pending);
+    assert(!sim.slotDone(slot), "not done without data");
+    let requeued = sim.queueTakeHandle(77);
+    assert(requeued.length() == 1, "one requeued");
+    assert(requeued[0].handle == 77 && requeued[0].op == 1, "requeued shape");
+    feedBytes(sim, 77, [104, 105]);
+    sim.processPending(requeued);
+    assert(sim.slotResult(slot) == 2, "reads hi");
+    assert(sim.netRecvGet(77, 0) == 104 && sim.netRecvGet(77, 1) == 105, "read buf bytes");
+    assert(sim.tokensForHandle(77).length() == 1 && sim.tokensForHandle(77)[0] == 50, "token kept");
+    assert(sim.queueTakeAll().length() == 0, "queue empty after");
+}
+
+test fn drainAndRetryWrappersDelegateToProcessPending() {
+    let sim = new RtReactorSim(1);
+    let drained = sim.newSlot();
+    sim.queuePush(mkReq(901, 1, drained));
+    sim.drainQueue();
+    assert(sim.slotResult(drained) == -1, "drained unknown -1");
+    let parked = sim.newSlot();
+    sim.queuePush(mkReq(903, 1, parked));
+    sim.retryHandle(904);
+    assert(!sim.slotDone(parked), "retry other handle noop");
+    sim.retryHandle(903);
+    assert(sim.slotResult(parked) == -1, "retry completes unknown");
+    assert(sim.queueTakeAll().length() == 0, "queue empty");
+}
+
+test fn tlsCloseCleanupTakesParkedAndToken() {
+    let sim = new RtReactorSim(1);
+    sim.tokNext = 6;
+    let slot = sim.newSlot();
+    sim.insertParked(9, 42, slot);
+    sim.tokenInsert(5, 42);
+    assert(sim.tlsCloseCleanup(42) == 1, "one parked completed");
+    assert(sim.slotParkResult(slot) == -1 && sim.slotDone(slot), "parked slot settled -1");
+    assert(!sim.tokenGetRes(5).has, "token cleared");
+    assert(sim.tokensForHandle(42).length() == 0, "handle tokens empty");
+    assert(sim.tokenTake() == 5, "token recycled");
+}
+
+test fn tlsCloseCleanupLeavesOtherHandlesParkedAndTokenized() {
+    let sim = new RtReactorSim(1);
+    let keep = sim.newSlot();
+    let drop = sim.newSlot();
+    sim.insertParked(21, 420, drop);
+    sim.insertParked(22, 430, keep);
+    sim.tokenInsert(7, 420);
+    sim.tokenInsert(8, 430);
+    sim.tlsCloseCleanup(420);
+    assert(sim.slotDone(drop) && sim.slotResult(drop) == -1, "drop settled");
+    assert(!sim.slotDone(keep), "keep untouched");
+    assert(!sim.tokenGetRes(7).has, "drop token cleared");
+    assert(sim.tokenGetRes(8).handle == 430, "keep token kept");
+    assert(rtFindParked(sim, 22), "keep still parked");
+    assert(sim.pbhIds.length() == 1, "one parked-by-handle row");
+}
+
+test fn blockedAcceptParksUntilListenerReadable() {
+    let sim = new RtReactorSim(1);
+    sim.registerListener(55, 77);
+    let slot = sim.newSlot();
+    let pending: Array<RtReactorReqRec> = [mkReq(55, 3, slot)];
+    sim.processPending(pending);
+    assert(!sim.slotDone(slot), "accept parked");
+    assert(sim.queueTakeAll().length() == 0, "by-handle queue empty");
+    assert(sim.paHandles.length() == 1, "parked accepts row kept");
+    let lat = sim.listenerIndex(55);
+    sim.listeners[lat].pend = 1;
+    sim.retryHandle(55);
+    assert(sim.slotDone(slot), "accept done after connect");
+    assert(sim.slotResult(slot) > 0, "stream handle positive");
+}
+
+test fn processPendingSpillsTouchedPastStackBuffer() {
+    let sim = new RtReactorSim(1);
+    let slots: Array<Int> = [];
+    let reqs: Array<RtReactorReqRec> = [];
+    let i = 0;
+    while i < 20 {
+        let handle = 100 + i;
+        sim.registerSocket(handle, 100 + i);
+        let slot = sim.newSlot();
+        slots.push(slot);
+        reqs.push(mkReq(handle, 1, slot));
+        i = i + 1;
+    }
+    sim.processPending(reqs);
+    let j = 0;
+    while j < 20 {
+        assert(!sim.slotDone(slots[j]), "slot incomplete without data");
+        assert(sim.queueTakeHandle(100 + j).length() == 1, "requeued per handle");
+        j = j + 1;
+    }
+}
+
+test fn noDeadlinesPollStaysUnbounded() {
+    let sim = new RtReactorSim(1);
+    assert(!sim.pollTimeout(1000).has, "no deadlines unbounded");
+    let slot = sim.newSlot();
+    sim.registerDeadline(1000 + 3600000, 7, 1, slot);
+    let timeout = sim.pollTimeout(1000);
+    assert(timeout.has && timeout.result > 3590000 && timeout.result <= 3600000, "future deadline bounds poll");
+    sim.slotComplete(slot, 0);
+    assert(!sim.pollTimeout(1000).has, "done deadline pruned");
+    assert(sim.dlHeap.length() == 0, "heap empty");
+    assert(sim.dlOps.length() == 0, "ops empty");
+}
+
+test fn deadlineScrubRemovesDoneOpsAndRebuildsHeap() {
+    let sim = new RtReactorSim(1);
+    let live = sim.newSlot();
+    let done = sim.newSlot();
+    sim.slotComplete(done, 0);
+    let future = 1000 + 3600000;
+    sim.registerDeadline(future, 7, 1, done);
+    sim.registerDeadline(future, 7, 1, live);
+    sim.scrubDeadlineOps();
+    assert(sim.dlOps.length() == 1, "one live op");
+    assert(sim.dlOps[0].slotIdx == live, "live op kept");
+    assert(sim.dlHeap.length() == 1, "heap rebuilt");
+    let timeout = sim.pollTimeout(1000);
+    assert(timeout.has && timeout.result > 3590000, "live deadline remains");
+}
+
+test fn registerDeadlineScrubsCompletedOpsUnderLoad() {
+    let sim = new RtReactorSim(1);
+    let i = 0;
+    while i < 2100 {
+        let slot = sim.newSlot();
+        sim.registerDeadline(3601000, 7, 1, slot);
+        sim.slotComplete(slot, 0);
+        i = i + 1;
+    }
+    assert(sim.dlOps.length() < 100, "stale ops scrubbed");
+    assert(sim.dlHeap.length() < 100, "stale heap scrubbed");
+}
+
+test fn deadlineCompletesIdleOpModeled() {
+    let sim = new RtReactorSim(1);
+    sim.bufferNew(5550001, 16);
+    sim.registerSocket(7, 3);
+    let rc = sim.bindRecvBuf(7, 5550001, 0, 8, 977104, 150, 1000);
+    assert(rc == 0, "bound submit");
+    let slot = sim.slots.length() - 1;
+    sim.expireDue(1149);
+    assert(!sim.slotDone(slot), "not due before deadline");
+    sim.expireDue(1150);
+    assert(sim.slotResult(slot) == -3, "expired at deadline");
+    assert(sim.slotParkResult(slot) == -3, "park result after expiry");
+    assert(sim.netErrorText(7) == "recv failed: timed out", "timeout text");
+    assert(sim.netErrorText(7) == "", "text taken once");
+}
+
+test fn recvBufLandsInCallerBufferModeled() {
+    let sim = new RtReactorSim(1);
+    sim.bufferNew(5550001, 16);
+    sim.registerSocket(7, 3);
+    feedBytes(sim, 7, [104, 101, 108, 108, 111]);
+    let rc = sim.bindRecvBuf(7, 5550001, 4, 8, 977101, -1, 1000);
+    assert(rc == 0, "bound submit");
+    let slot = sim.slots.length() - 1;
+    sim.drainQueue();
+    assert(sim.slotResult(slot) == 5, "recv lands 5");
+    let bat = sim.bufferIndexOf(5550001);
+    assert(sim.buffers[bat].data[4] == 104 && sim.buffers[bat].data[8] == 111, "bytes at offset");
+    assert(sim.buffers[bat].data[0] == 0 && sim.buffers[bat].data[3] == 0, "prefix untouched");
+    assert(sim.slots[slot].recvData.length() == 5, "recv data recorded");
+    let rc2 = sim.bindRecvBuf(7, 5550001, 12, 99, 0, -1, 1000);
+    assert(rc2 == 0, "oob submit accepted");
+    sim.drainQueue();
+    assert(sim.netErrorText(7) == "recv failed: byte buffer out of bounds", "oob text");
+    assert(sim.netErrorText(7) == "", "oob text taken once");
+}
+
+test fn cancelledOpDoesNotExecuteOrSignalModeled() {
+    let sim = new RtReactorSim(1);
+    sim.bufferNew(5550001, 16);
+    fillBuffer(sim, 5550001, 170);
+    sim.registerSocket(7, 3);
+    let rc = sim.bindRecvBuf(7, 5550001, 0, 8, 977103, -1, 1000);
+    assert(rc == 0, "bound submit");
+    let slot = sim.slots.length() - 1;
+    assert(sim.cancelTask(977103) == 0, "cancel task");
+    assert(sim.cancelTask(0) == -1, "cancel zero rejected");
+    feedBytes(sim, 7, [104, 101, 108, 108, 111]);
+    sim.drainQueue();
+    assert(sim.slotResult(slot) == -4, "cancelled result");
+    assert(sim.slotCancelled(slot), "cancelled flag");
+    let bat = sim.bufferIndexOf(5550001);
+    assert(sim.buffers[bat].data[0] == 170 && sim.buffers[bat].data[7] == 170, "buffer untouched");
+    let late = sim.newSlot();
+    sim.slotCancel(late);
+    sim.slotBindTask(late, 977103);
+    assert(sim.slotResult(late) == -4, "late bind keeps -4");
+    let dump = sim.eventDump();
+    assert(dump == "wake", "no signal for cancelled work");
+}
+
+test fn sendBufBoundedByWriteBufModeled() {
+    let sim = new RtReactorSim(1);
+    sim.bufferNew(5550003, 2000);
+    let bat = sim.bufferIndexOf(5550003);
+    let i = 0;
+    while i < 2000 {
+        sim.buffers[bat].data[i] = i % 251;
+        i = i + 1;
+    }
+    sim.registerSocket(7, 3);
+    assert(sim.bindSendBuf(7, 5550003, 1999, 2, 0, -1, 1000) == -1, "oob send rejected");
+    let sat = sim.socketIndex(7);
+    sim.sockets[sat].writeBudget = 0;
+    let rc = sim.bindSendBuf(7, 5550003, 0, 2000, 977102, -1, 1000);
+    assert(rc == 0, "bound send submitted");
+    let slot = sim.slots.length() - 1;
+    assert(!sim.slotDone(slot), "send blocked on budget");
+    sim.sockets[sat].writeBudget = -1;
+    sim.drainQueue();
+    assert(sim.slotDone(slot), "send completes after drain");
+    assert(sim.slotResult(slot) == 2000, "send count");
+}
+
+test fn cancelTaskPrunesDoneDeadlineEntriesModeled() {
+    let sim = new RtReactorSim(1);
+    let slot = sim.newSlot();
+    sim.slotBindTask(slot, 977105);
+    sim.registerDeadline(3601000, 7, 1, slot);
+    sim.slotComplete(slot, 0);
+    assert(sim.cancelTask(977105) == 0, "cancel returns 0");
+    let found = false;
+    let i = 0;
+    while i < sim.dlOps.length() {
+        if sim.dlOps[i].slotIdx == slot {
+            found = true;
+        }
+        i = i + 1;
+    }
+    assert(!found, "done deadline entry pruned");
+}
+
+test fn listenerAcceptRoundTripModeled() {
+    let sim = new RtReactorSim(1);
+    sim.registerListener(9, 77);
+    let lat = sim.listenerIndex(9);
+    sim.listeners[lat].pend = 1;
+    let first = sim.listenerAcceptStart(9);
+    assert(first > 0, "immediate accept handle");
+    let parked = sim.listenerAcceptStart(9);
+    assert(parked < 0, "second accept parks");
+    let slotId = 0 - parked;
+    sim.listeners[lat].pend = 1;
+    sim.retryHandle(9);
+    let waited = sim.parkedWait(slotId);
+    assert(waited > 0, "parked wait returns stream handle");
+    assert(sim.listenerAcceptStart(-999) == -1, "accept missing listener");
+    assert(sim.netListenerClose(9) == 0, "listener close");
+    assert(sim.netListenerClose(9) == -1, "second close");
+}
+
+test fn netCloseCompletesQueuedRequests() {
+    let sim = new RtReactorSim(1);
+    sim.registerSocket(7, 3);
+    let a = sim.newSlot();
+    let b = sim.newSlot();
+    sim.slotBindTask(a, 501);
+    sim.slotBindTask(b, 502);
+    sim.queuePush(mkReq(7, 1, a));
+    sim.queuePush(mkReq(7, 1, b));
+    assert(sim.netClose(7) == 0, "close ok");
+    assert(sim.slotResult(a) == -1 && sim.slotResult(b) == -1, "queued settled -1");
+    assert(sim.eventDump() == "flush:7:Done,sig:501:-1,sig:502:-1", "completion order");
+    assert(!sim.tokenGetRes(3).has, "token cleared");
+    assert(sim.netClose(7) == -1, "second close missing");
+}
+
+test fn pollStepDrainsRetriesThenExpires() {
+    let sim = new RtReactorSim(1);
+    sim.registerSocket(77, 50);
+    sim.bufferNew(5550002, 8);
+    let readSlot = sim.newSlot();
+    let deadlineSlot = sim.newSlot();
+    let readReq = new RtReactorReqRec(77, 1, 16, [], readSlot, 5550002, 0, 8, false, 0, 0);
+    sim.submitOpBound(readReq, 601);
+    let dlReq = new RtReactorReqRec(77, 1, 16, [], deadlineSlot, 5550002, 0, 8, true, 1500, 0);
+    sim.submitOpBound(dlReq, 602);
+    sim.clearEvents();
+    let events: Array<RtReactorEventRec> = [
+        new RtReactorEventRec(0, true, false, false, false, false),
+        new RtReactorEventRec(50, false, false, false, false, false),
+        new RtReactorEventRec(50, true, false, false, false, false)];
+        feedBytes(sim, 77, [120]);
+        let retries = sim.pollStep(events, 1600);
+        assert(retries == 1, "one ready retry");
+        assert(sim.slotResult(readSlot) == 1, "read completed");
+        assert(sim.slotResult(deadlineSlot) == -3, "deadline expired after drain");
+        assert(sim.eventDump() == "flush:77:Done,sig:601:1,sig:602:-3", "drain before expiry order");
+}
+
+test fn pollStepTimeoutCapsAt100AndZeroOnQueuedWork() {
+    let sim = new RtReactorSim(1);
+    let slot = sim.newSlot();
+    sim.registerDeadline(1000 + 5000, 7, 1, slot);
+    let capped = sim.pollStepTimeout(1000, true, 5000);
+    assert(capped == 100, "poll timeout capped at 100");
+    assert(sim.pollAtHas && sim.pollAt == 1100, "poll_at stamped");
+    assert(sim.idle, "idle set during poll wait");
+    sim.queuePush(mkReq(7, 1, slot));
+    let zeroed = sim.pollStepTimeout(1000, false, 0);
+    assert(zeroed == 0, "queued work zeroes timeout");
+    let sim2 = new RtReactorSim(1);
+    assert(!sim2.pollTimeout(1000).has, "empty poll timeout unbounded");
+    let unbounded = sim2.pollStepTimeout(1000, false, 0);
+    assert(unbounded == 100, "default cap applies");
+}
+
+test fn submitOpBoundWakeDecisions() {
+    let sim = new RtReactorSim(1);
+    sim.idle = true;
+    let plain = sim.newSlot();
+    let req1 = mkReq(7, 1, plain);
+    sim.submitOpBound(req1, 0);
+    assert(sim.eventDump() == "wake", "plain read not direct tried wakes idle");
+    sim.clearEvents();
+    let connSlot = sim.newSlot();
+    let req2 = mkReq(7, 0, connSlot);
+    sim.submitOpBound(req2, 0);
+    assert(sim.eventDump() == "-", "direct connect does not wake");
+    let dlSlot = sim.newSlot();
+    let req3 = new RtReactorReqRec(7, 2, 0, [65], dlSlot, 0, 0, 0, true, 2000, 0);
+    sim.submitOpBound(req3, 0);
+    assert(sim.eventDump() == "wake", "deadline before poll_at wakes");
+}
+
+test fn packRefAndReactorForRef() {
+    let sim = new RtReactorSim(1);
+    assert(sim.packRef(3, 5) == 12884901893, "packed ref");
+    assert(sim.packRef(3, 4294967297) == 12884901889, "local masked");
+    assert(sim.refReactorId(0 - sim.packRef(2, 7)) == 2, "negative ref reactor");
+    assert(sim.reactorForRef(0) == 1, "zero ref is current");
+    assert(sim.reactorForRef(sim.packRef(1, 9)) == 1, "own ref is current");
+    assert(sim.reactorForRef(sim.packRef(99, 9)) == 1, "unknown ref falls back");
+    sim.knownReactors.push(99);
+    assert(sim.reactorForRef(sim.packRef(99, 9)) == 99, "known ref resolves");
+    assert(sim.reactorById(0) == -1, "reactor zero missing");
+    let h = sim.allocHandle();
+    assert(h == sim.packRef(1, 1), "first handle packed local 1");
+    let s = sim.allocSlot();
+    assert(s == sim.packRef(1, 2), "first slot packed local 2");
+}
+
+test fn connectOutcomeKindsModeled() {
+    let sim = new RtReactorSim(1);
+    sim.registerSocket(7, 3);
+    let sat = sim.socketIndex(7);
+    sim.sockets[sat].connKind = 1;
+    sim.sockets[sat].writeWatch = true;
+    let ready = sim.newSlot();
+    let pending: Array<RtReactorReqRec> = [mkReq(7, 0, ready)];
+    sim.processPending(pending);
+    assert(sim.slotResult(ready) == 0, "ready connect 0");
+    assert(!sim.sockets[sat].writeWatch, "write watch cleared");
+    sim.sockets[sat].connKind = 2;
+    sim.sockets[sat].connCode = 111;
+    sim.sockets[sat].connErr = "boom";
+    assert(sim.netTakeError(7) == 111, "take error code");
+    assert(sim.netErrorText(7) == "connect failed: boom", "connect error text");
+    sim.sockets[sat].connKind = 3;
+    sim.sockets[sat].connErr = "boom";
+    assert(sim.netTakeError(7) == -2, "take_error failure code");
+    assert(sim.netErrorText(7) == "take_error failed: boom", "take_error text");
+}
+
+test fn dnsEntryLifecycleModeled() {
+    let sim = new RtReactorSim(1);
+    let ipSlot = sim.dnsLookupStart("127.0.0.1", true, "127.0.0.1");
+    assert(ipSlot > 0, "ip slot packed");
+    assert(sim.dnsWait(ipSlot) == 0, "ip dns done");
+    assert(sim.dnsGet(ipSlot) == "127.0.0.1", "ip dns get");
+    assert(sim.dnsGet(ipSlot) == "", "dns row removed by get");
+    let slotId = sim.dnsLookupStart("example.invalid", false, "");
+    assert(sim.dnsWait(slotId) == -1, "pending dns not done");
+    assert(sim.dnsComplete(slotId, false, "", "cannot resolve") == -1, "dns completes err");
+    assert(sim.dnsError(slotId) == "DNS resolution failed for host `example.invalid`: cannot resolve", "dns error text");
+    assert(sim.dnsError(slotId) == "DNS resolution failed", "dns error default after removal");
+    assert(sim.bindDns(slotId, 42) == -1, "bind missing dns");
+}

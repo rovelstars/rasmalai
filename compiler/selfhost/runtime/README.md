@@ -4555,3 +4555,314 @@ driver), or the heap-cycle marking completion over real
 representation substrate lands. The scheduler execution
 loop proper wants the drain invocation surface threaded
 through modeled closures before it can move.
+
+## Slice 10v boundary (recorded before coding)
+
+Survey of `compiler/runtime/src/reactor.rs` (3,377 lines at HEAD
+dd349c8d, 28 tests, 8 `__rnx_reactor_bind_*` exports) and
+`reactor_wasm.rs` (337 lines). The wasm module is the stub
+boundary only: every reactor/scheduler bind returns -1, poll and
+poke helpers are no-ops, and `net_error_text`/`dns_lookup_error`
+return fixed unsupported strings. Nothing in it is ported here
+beyond noting that the hosted pocket below is the surface the
+wasm stubs replace.
+
+The hosted module splits into pure request-table bookkeeping
+(the pocket) and the mio driver substrate (stays Rust):
+
+- Pocket, ported in 10v: `OpSlot` (`complete` first-wins,
+  `cancel` marks and settles to -4 without signaling,
+  `bind_task` late-signals a done non-cancelled slot, result
+  starts at -1), the `Request`/`Op` records (8 ops in Rust
+  declaration order), `TokenIndex` verbatim (by-token slots,
+  per-handle reverse index, LIFO free-list reuse, `insert`
+  overwrite unindexing, `retain` with handle rewrite,
+  `rewrite_handle` merge order, `clear_handle` sorted-token
+  freeing, `recycle_unused` once-only), `PendingQueues`
+  (`push` stamps the handle order queue only when its queue
+  was empty, `take_handle` = by-handle queue then waiting,
+  `take_all_for` appends parked accepts, `take_all` drains by
+  the order queue only), the parked-slot index
+  (`parked_slots` plus `parked_by_handle`, insert moves a slot
+  to a new handle), the deadline bookkeeping
+  (`BinaryHeap<Reverse<(deadline, seq)>>` plus `deadline_ops`,
+  `poll_timeout` pruning stale heads, `expire_due` in heap-pop
+  order completing -3 with the per-op timeout text,
+  `register_deadline` scrub at 1024 inserts when half the ops
+  are stale candidates, `deadline_from_timeout_ms`), the
+  request lifecycle (`submit_op_bound` registering the
+  deadline before `bind_task` before enqueue, with the
+  direct-tried/wake decision; `submit_op` parking),
+  `process_pending` (single Read/Write/Connect fast path,
+  otherwise accepts first, then TLS, then streams, with
+  completions held until the touched handles are flushed in
+  sorted order and kept requests requeued to waiting only
+  when `keep_after_retry` holds), `try_request` decisions
+  (done/cancelled/tombstoned short circuits returning the
+  stored result or -4, closed/missing entry -1, Connect via
+  `take_error`/`peer_addr`, Read cap `min(max, 65536)` floored
+  at 1 or the caller-buffer bounds branch, Write capped by
+  the 65536 write-buffer space), `flush_entry_write` outcomes,
+  the close paths (`net_close`: table row removed first,
+  flush, queued requests completed -1 in take-all order, then
+  the entry token cleared; `net_listener_close`: queued
+  requests then parked slots completed -1, entry token
+  cleared), `cancel_task_on` (tombstone insert, parked/DNS/
+  deadline slot matches cancelled, stale deadline rows pruned,
+  queued matches cancelled, wake), the parked accept surface
+  (`net_listener_accept_start` returning `-slotId`, slot ids
+  start at 2 so the encoding never collides with -1,
+  `parked_wait`, `bind_slot_task` by `abs(slot_id)`),
+  `__rnx_reactor_bind_accept` (bind before the immediate
+  `try_accept`, park on WouldBlock), `tls_close_cleanup`
+  (parked-for-handle plus `clear_handle` in one lock),
+  `poll_step` ordering (timeout choice capped at 100ms with
+  `poll_at` stamped, queued work and inline wake force a zero
+  timeout, the queue drains before scripted events, wake
+  token and non-ready events skipped, each ready token
+  retries its handle, expiry last), handle/slot reference
+  packing (`pack_ref` shift 32 with the local mask,
+  `ref_reactor_id` over `unsigned_abs`, counters starting at
+  handle 1 and slot 2), and the DNS/pending-DNS rows
+  (`pending_dns` None-vs-message, `dns` entries completing
+  0/-1, get/error removing the row).
+- Substrate, stays Rust (OUT): the mio `Poll`/`Registry`/
+  `Waker` and every `register`/`reregister`/`deregister`/
+  `poll` syscall, `TcpStream`/`TcpListener` reads, writes,
+  accepts, `take_error` and `peer_addr`, thread creation
+  (reactor thread, DNS worker), `Instant::now`, condvar
+  parking in `park_timeout`, scheduler signaling
+  (`signal_task` becomes a logged `sig:` event at the 10u
+  boundary), TLS sessions and `retry_tls` internals (no
+  session modeled: TLS ops complete -1, matching the Rust
+  no-session arm), `direct_send_buf_code`'s real buffer
+  pointer (whole-buffer registry ids stand in), and the
+  event batch itself (mio caps one poll at the 1024-event
+  `Events` buffer; the model consumes the scripted batch it
+  is handed, see below).
+
+Port shape, top-down: (1) `RtReactorSim` in `lib.rnx` as an
+explicit-state model over the same structures: slot records
+behind sequential indices, a presence-encoded token index
+(token handle 0 is a real value, absence is a flag, never a
+sentinel handle), socket/listener rows with scripted stream
+outcomes (read availability and error, write budget and
+error, connect outcome kind, accept pending count and error)
+standing in for the mio stream calls, per-handle request
+queues with the order/waiting/parked-accept split, the
+deadline heap list in `(deadline, seq)` pop order with the
+1024-insert scrub, tombstones, and the scripted clock (all
+deadlines and timeouts are Int milliseconds; the 10u
+scheduler timers are a separate structure and are reused by
+nobody here, the reactor deadlines stay reactor-local exactly
+as in Rust). (2) `pollStep` takes one scripted event batch
+(token plus readable/writable/read-closed/write-closed/error
+flags per event) and runs the Rust ordering over it. The
+oracle consumes the identical batch. (3) Completion and
+signal order are the observable: `sig:<task>:<result>` events
+in completion order, flush outcomes logged per call, and a
+full sorted state dump per operation.
+
+Modeled versus proven, explicitly: real poll outcomes and
+their order are OS-dependent in Rust, so every equivalence
+corpus scripts its event batches as inputs and both sides
+consume the identical sequence; wake order inside one batch
+is therefore scripted, never proven. `park_timeout` returns
+the stored result without waiting (sequential model); the
+re-wait loop and the 5s park timeout are Rust-only and named,
+with blocked waits proven only through outcomes. The
+`take_all` HashMap-drain remainder is unreachable through
+`push` (every queue creation stamps the order queue) and is
+modeled in insertion order; corpora never reach it either.
+`cancel_task_on` collects matches from hash-indexed rows in
+Rust, so its per-slot cancel order is unspecified there; the
+model cancels in row order, and the observable pinned by the
+corpora is the resulting state plus the count of slots that
+changed state, which is order-independent. `set_write_watch`
+records the interest flag only (reregister success is
+scripted always-true). The 1024-event mio batch cap is a
+substrate bound on one real poll; the model processes the
+whole scripted batch, and corpora keep batches far below the
+cap, so the cap itself is deferred with the driver.
+
+## Slice 10v: reactor request-table pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtReactorSim` in `lib.rnx` (+2,588 lines after fmt): the
+   `OpSlot` state machine (complete first-wins, cancel settles
+   -4 without signaling, late bind signals a done
+   non-cancelled slot), the presence-encoded token index
+   (handle 0 is a value, absence is a flag; insert overwrite,
+   retain with rewrite, clear-handle sorted freeing, LIFO
+   reuse, recycle-once all transcribed), socket and listener
+   rows with scripted stream outcomes (read availability and
+   error, write budget and error, connect outcome kind, accept
+   pending count, register-ok and accept error), the three
+   pending queues with the Rust order/waiting/parked-accepts
+   split and take semantics, the parked-slot index, the
+   deadline heap and ops with the scrub rule and per-op
+   timeout texts, tombstones, pending-DNS and DNS rows, and
+   the whole-buffer registry standing in for caller buffers.
+   Operations transcribed: `tryRequest` branch for branch
+   (done/cancelled/tombstoned short circuits, Connect outcomes,
+   buffered and caller-buffer reads, capped writes),
+   `processPending` (single-request fast path, accepts then
+   TLS-stub then streams, touched-handle flush in sorted order
+   before completions, keep-after-retry requeue to waiting),
+   `pollStep` over one scripted event batch (drain, ready
+   retries in batch order, expiry last) and `pollStepTimeout`
+   (100ms cap, poll_at stamp, queued-work and inline-wake
+   zeroing), `submitOpBound` wake decisions, `submitOp`,
+   `cancelTaskOn` with its stale-deadline pruning, close paths
+   for sockets and listeners, the parked-accept surface,
+   `tlsCloseCleanup`, reference packing, and the
+   `bindSendBuf`/`bindRecvBuf` constructions including the
+   direct-send -2 fallback. Signal and flush decisions are the
+   logged events (`sig:<task>:<result>`, `flush:<handle>:<outcome>`,
+   `wake`); the full state dump pins every table per operation.
+2. Scripted event sources as explicit parameters, per the 10n/
+   10s modeling precedents: poll batches, stream outcomes, the
+   clock (Int milliseconds), idle/thread flags, DNS job
+   outcomes and host-parse results are all driver inputs. The
+   reactor deadlines stay reactor-local; the 10u scheduler
+   timers are not reused, matching Rust, where the two timer
+   structures are independent and only meet at `signal_task`.
+
+Modeled versus proven, explicitly: real poll order and batch
+contents are OS-dependent, so equivalence is over identical
+scripted batches only; the 1024-event mio batch cap and the
+condvar park in `park_timeout`/`parked_wait` (modeled as the
+stored result) stay substrate. TLS ops complete -1 (the Rust
+no-session arm); sessions stay deferred with `tls.rs`.
+`set_write_watch` records the flag only. Multi-reactor poke
+routing is modeled for the current reactor only; handle and
+slot counters are shared across reactor ids in the model (the
+oracle uses one inner), which no corpus op can observe except
+through the packed values themselves. `cancelTaskOn` match
+collection order over hash rows is unspecified in Rust; the
+pinned observable is the resulting state plus the count of
+slots that changed state.
+
+Equivalence evidence:
+
+- The oracle (`target/10v-out/`, sources kept, binary and
+  generated dumps removed) extracts reactor.rs at dd349c8d
+  verbatim with transforms: `mio::Token` to a local tuple
+  struct and `mio::net::TcpStream` to a scripted stream stub
+  implementing `Read`/`Write` with budget and error scripts
+  (T1); the Connect outcome block reading the script tuple
+  instead of `take_error`/`peer_addr` (T2, code and message
+  construction lines unchanged); the caller-buffer read block
+  over a buffer-id registry instead of raw pointers (T3,
+  bounds and cap lines unchanged); `set_write_watch` without
+  the registry call (T4); `try_accept` over listener script
+  fields with register success scripted (T5); TLS retry as
+  the no-session complete(-1) (T6); `Instant` deadlines as
+  scripted-clock i64 milliseconds (T7); waker wakes as log
+  events (T8); `poll_step` replaced by the scripted-batch
+  driver preserving its drain/retries/expire ordering (T9);
+  `parked_wait` modeled at the result (T10). Generation ran
+  twice byte-identical.
+- Corpus: `tests/reactorsim_fixtures/` (12 cases, seeds
+  `93000 + i * 104729`, 120 seeded ops each over 32 kinds:
+  socket/listener registration, stream scripting, bounded and
+  blocking submits, slot complete/cancel/bind, scripted poll
+  batches, drain/retry/expire, poll-timeout queries, deadline
+  registration and bursts, cancel-task, closes, token-index
+  ops, accept parking, DNS lifecycle, error text and buffer
+  reads, pending-DNS rows, send/recv buffer binds). Every op
+  line pins the result, the event stream, and the full dump.
+  Across the corpus: 105 signal events, 25 wakes, flush events
+  pinned by the directed tests below. `tests/reactorsim_oracle.rnx`
+  recomputes all 12 cases; the gated direction
+  (`RNX_10V_SIM_DUMP_DIR`) diffed identical against the fixtures
+  and against a fresh oracle generation.
+- Ported Rust tests 1:1 in `tests/reactor.rnx` (30 tests): the
+  four token-index tests plus a handle-0 presence pin,
+  `op_slot_flags_match_locked_state`,
+  `parked_by_handle_index_tracks_insert_remove_and_take`,
+  `process_pending_completes_unknown_and_drops_done_accepts`,
+  `process_pending_requeues_stream_until_data_ready`,
+  `drain_and_retry_wrappers_delegate_to_process_pending`,
+  both `tls_close_cleanup` tests in modeled form,
+  `blocked_accept_parks_until_listener_readable` (scripted
+  pend count), `process_pending_spills_touched_past_stack_buffer`,
+  `no_deadlines_poll_stays_unbounded`,
+  `deadline_scrub_removes_done_ops_and_rebuilds_heap`,
+  `register_deadline_scrubs_completed_ops_under_load`,
+  modeled forms of `deadline_completes_idle_op`,
+  `recv_buf_lands_in_caller_buffer`,
+  `cancelled_op_does_not_execute_or_signal`,
+  `send_buf_bounded_by_write_buf_under_backpressure`,
+  `cancel_task_prunes_done_deadline_entries`,
+  `listener_accept_round_trip`, plus directed pins for the
+  close completion order, poll-step ordering, poll-timeout
+  cap and zeroing, submit wake decisions, reference packing,
+  connect outcome kinds, and the DNS entry lifecycle.
+  Deferred from the Rust suite, named: the real-socket and
+  real-thread tests (`idle_socket_sleeps_without_spurious_wakeups`,
+  `listener_accept_parked_wakes_on_connect`, `burst_100_bare_connects`,
+  `readiness_round_trip`, `park_timeout_rewaits_past_deadline`,
+  concurrent DNS lookups) — their decision-level cores are the
+  modeled forms above; the polling itself is substrate.
+
+Perf: same op pattern on both sides with equal checksums
+(20 rounds on a fresh state per round: 1,000 socket
+registrations with a fed byte and a queued read each, one
+drain, then 500 deadline registrations expired at a scripted
+clock; checksum `4199026259951211536` both sides). Rust
+oracle bench mode: 17-20 ms. rnx bench
+(`tests/bench_reactor.rnx`, JIT): about 1,273 ms test time,
+roughly 65x the oracle. The gap is the model's linear scans
+(socket, queue, token and slot lookups over insertion-order
+lists at 1,000-entry scale) against in-place Rust hash tables
+and queues, the same shape as the 10t 56x note; queue and
+token-reuse order itself follows the Rust structures where
+order is observable.
+
+Deviations and findings:
+
+- The first corpus generation diverged on every deadline
+  value: the oracle models read `now_ms()` from a global the
+  driver only advanced inside poll steps, while the rnx side
+  passes its scripted clock explicitly. Setting the oracle
+  clock at the four affected op kinds made all 12 cases
+  byte-identical with no rnx change; the scripted-clock-as-
+  parameter shape is the rnx truth and the oracle now mirrors
+  it at those sites.
+- `tokenRetain` needed an explicit has-flag for the dropped
+  handle: with handle 0 as a legitimate drop target, a 0
+  sentinel silently kept handle-0 tokens. The corpus handle
+  pool includes 0, which is what surfaced it.
+- `slot.recvData` (the caller-buffer bytes a directed test
+  asserts on) is a model-only field and is excluded from the
+  dump; the buffer registry contents are dumped instead and
+  are the cross-checked surface.
+- No Rust sources were touched and no minimal hook was needed.
+
+Files: `lib.rnx` (+2,588 lines pocket), `tests/reactor.rnx`
+(628), `tests/reactorsim_oracle.rnx` (669),
+`tests/bench_reactor.rnx` (52), `tests/reactorsim_fixtures/`
+(12 files), this README section (boundary plus landed).
+Verification: bounded `rnx test` in the package passes 328
+tests (296 prior + 30 directed + oracle corpus + bench),
+gated 10v dumps identical, `rnx fmt --check` clean on touched
+files. No Rust tiers were needed (no Rust touched).
+
+Deferred, named: the mio driver proper (poll, registry,
+waker, fd syscalls, the 1024-event batch cap), real socket
+and listener streams, TLS sessions and the tls retry
+internals, condvar parking, multi-reactor poke routing and
+thread-local current-reactor allocation, the reactor thread
+and DNS worker threads, `direct_send_buf_code` over real
+buffers, HEAP_TRACK registration completion, and the real
+`park_timeout` re-wait loop.
+
+Recommended 10w: the heap-cycle marking completion over real
+`HEAP_TRACK` registration once the collections representation
+substrate lands, or the futures pocket (`native/futures.rs`)
+over the landed scheduler and reactor sims, since its
+poll/cancel bridging now has both modeled substrates under
+it. The mio driver proper wants the Stage B foreign-declaration
+surface (epoll/kqueue wrappers) before it can move.

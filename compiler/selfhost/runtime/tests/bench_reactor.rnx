@@ -1,0 +1,52 @@
+//! Phase 10v perf smoke: pocket op throughput (socket
+//! register, queued reads, deadline registration and expiry)
+//! against the Rust oracle bench mode under target/10v-out/.
+//! 20 rounds on a fresh sim per round.
+import {
+    RtReactorSim,
+    RtReactorReqRec
+} from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchReactorPocket(): Void {
+    let start = Clock.mono();
+    let checksum = 0;
+    let round = 0;
+    while round < 20 {
+        let sim = new RtReactorSim(1);
+        let i = 0;
+        while i < 1000 {
+            let h = 5000 + i;
+            let tok = sim.tokenTake();
+            checksum = checksum * 31 + tok;
+            sim.registerSocket(h, tok);
+            let sat = sim.socketIndex(h);
+            sim.sockets[sat].readAvail.push(i % 251);
+            let slot = sim.newSlot();
+            sim.queuePush(new RtReactorReqRec(h, 1, 16, [], slot, 0, 0, 0, false, 0, 0));
+            i = i + 1;
+        }
+        sim.drainQueue();
+        let j = 0;
+        while j < sim.slots.length() {
+            checksum = checksum * 31 + sim.slotResult(j);
+            j = j + 1;
+        }
+        let k = 0;
+        while k < 500 {
+            let slot2 = sim.newSlot();
+            sim.registerDeadline(1000 + k, 5000, 1, slot2);
+            k = k + 1;
+        }
+        sim.expireDue(2000);
+        let m = 1000;
+        while m < sim.slots.length() {
+            checksum = checksum * 31 + sim.slotResult(m);
+            m = m + 1;
+        }
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_reactor ms=" + elapsed.toString() + " checksum=" + checksum.toString());
+    assert(checksum == 4199026259951211536, "bench checksum stable");
+}

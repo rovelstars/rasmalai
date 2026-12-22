@@ -15877,3 +15877,2591 @@ export class RtHeapRoots {
         return out;
     }
 }
+
+const RT_REACTOR_MAX_CHUNK: Int = 65536;
+const RT_REACTOR_WRITE_CAP: Int = 65536;
+const RT_REACTOR_SCRUB_MIN: Int = 1024;
+const RT_REACTOR_OP_CONNECT: Int = 0;
+const RT_REACTOR_OP_READ: Int = 1;
+const RT_REACTOR_OP_WRITE: Int = 2;
+const RT_REACTOR_OP_ACCEPT: Int = 3;
+const RT_REACTOR_OP_TLS_HANDSHAKE: Int = 4;
+const RT_REACTOR_OP_TLS_READ: Int = 5;
+const RT_REACTOR_OP_TLS_WRITE: Int = 6;
+const RT_REACTOR_OP_DNS: Int = 7;
+
+fn rtReactorBit(b: Bool): Int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+fn rtReactorHex(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let s = "";
+    let i = 0;
+    while i < bytes.length() {
+        let v = bytes[i] & 255;
+        s = s + digits.slice(v >> 4, (v >> 4) + 1) + digits.slice(v & 15, (v & 15) + 1);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn rtReactorDrainFront(bytes: Array<Int>, n: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = n;
+    while i < bytes.length() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+export class RtReactorSlotRec {
+    let task: Int;
+    let done: Bool;
+    let cancelled: Bool;
+    let result: Int;
+    let recvData: Array<Int>;
+
+    init() {
+        this.task = 0;
+        this.done = false;
+        this.cancelled = false;
+        this.result = -1;
+        this.recvData = [];
+    }
+}
+
+export class RtReactorSocketRec {
+    let handle: Int;
+    let token: Int;
+    let closed: Bool;
+    let writeWatch: Bool;
+    let err: String;
+    let readBuf: Array<Int>;
+    let readAvail: Array<Int>;
+    let readErrHas: Bool;
+    let readErr: String;
+    let writeBuf: Array<Int>;
+    let writePos: Int;
+    let writeBudget: Int;
+    let writeErrHas: Bool;
+    let writeErr: String;
+    let connKind: Int;
+    let connCode: Int;
+    let connErr: String;
+
+    init(handle: Int, token: Int) {
+        this.handle = handle;
+        this.token = token;
+        this.closed = false;
+        this.writeWatch = false;
+        this.err = "";
+        this.readBuf = [];
+        this.readAvail = [];
+        this.readErrHas = false;
+        this.readErr = "";
+        this.writeBuf = [];
+        this.writePos = 0;
+        this.writeBudget = -1;
+        this.writeErrHas = false;
+        this.writeErr = "";
+        this.connKind = 0;
+        this.connCode = 0;
+        this.connErr = "";
+    }
+}
+
+export class RtReactorListenerRec {
+    let handle: Int;
+    let token: Int;
+    let closed: Bool;
+    let pend: Int;
+    let regOk: Bool;
+    let acceptErrHas: Bool;
+    let acceptErr: String;
+
+    init(handle: Int, token: Int) {
+        this.handle = handle;
+        this.token = token;
+        this.closed = false;
+        this.pend = 0;
+        this.regOk = true;
+        this.acceptErrHas = false;
+        this.acceptErr = "";
+    }
+}
+
+export class RtReactorReqRec {
+    let handle: Int;
+    let op: Int;
+    let max: Int;
+    let payload: Array<Int>;
+    let slotIdx: Int;
+    let recvBuf: Int;
+    let bufOff: Int;
+    let bufLen: Int;
+    let dlHas: Bool;
+    let deadline: Int;
+    let target: Int;
+
+    init(handle: Int, op: Int, max: Int, payload: Array<Int>, slotIdx: Int, recvBuf: Int, bufOff: Int, bufLen: Int, dlHas: Bool, deadline: Int, target: Int) {
+        this.handle = handle;
+        this.op = op;
+        this.max = max;
+        this.payload = payload;
+        this.slotIdx = slotIdx;
+        this.recvBuf = recvBuf;
+        this.bufOff = bufOff;
+        this.bufLen = bufLen;
+        this.dlHas = dlHas;
+        this.deadline = deadline;
+        this.target = target;
+    }
+}
+
+export class RtReactorDeadlineOpRec {
+    let seq: Int;
+    let slotIdx: Int;
+    let handle: Int;
+    let op: Int;
+
+    init(seq: Int, slotIdx: Int, handle: Int, op: Int) {
+        this.seq = seq;
+        this.slotIdx = slotIdx;
+        this.handle = handle;
+        this.op = op;
+    }
+}
+
+export class RtReactorHeapRec {
+    let deadline: Int;
+    let seq: Int;
+
+    init(deadline: Int, seq: Int) {
+        this.deadline = deadline;
+        this.seq = seq;
+    }
+}
+
+export class RtReactorDnsRec {
+    let slotId: Int;
+    let slotIdx: Int;
+    let host: String;
+    let ipHas: Bool;
+    let ip: String;
+    let errHas: Bool;
+    let err: String;
+
+    init(slotId: Int, slotIdx: Int, host: String) {
+        this.slotId = slotId;
+        this.slotIdx = slotIdx;
+        this.host = host;
+        this.ipHas = false;
+        this.ip = "";
+        this.errHas = false;
+        this.err = "";
+    }
+}
+
+export class RtReactorTokenRes {
+    let has: Bool;
+    let handle: Int;
+
+    init() {
+        this.has = false;
+        this.handle = 0;
+    }
+}
+
+export class RtReactorTryRes {
+    let has: Bool;
+    let result: Int;
+
+    init() {
+        this.has = false;
+        this.result = 0;
+    }
+}
+
+export class RtReactorParkedRes {
+    let has: Bool;
+    let handle: Int;
+    let slotIdx: Int;
+
+    init() {
+        this.has = false;
+        this.handle = 0;
+        this.slotIdx = 0;
+    }
+}
+
+export class RtReactorEventRec {
+    let token: Int;
+    let readable: Bool;
+    let writable: Bool;
+    let readClosed: Bool;
+    let writeClosed: Bool;
+    let errFlag: Bool;
+
+    init(token: Int, readable: Bool, writable: Bool, readClosed: Bool, writeClosed: Bool, errFlag: Bool) {
+        this.token = token;
+        this.readable = readable;
+        this.writable = writable;
+        this.readClosed = readClosed;
+        this.writeClosed = writeClosed;
+        this.errFlag = errFlag;
+    }
+}
+
+export class RtReactorBufferRec {
+    let id: Int;
+    let data: Array<Int>;
+
+    init(id: Int, len: Int) {
+        this.id = id;
+        this.data = [];
+        let i = 0;
+        while i < len {
+            this.data.push(0);
+            i = i + 1;
+        }
+    }
+}
+
+export class RtReactorSim {
+    let slots: Array<RtReactorSlotRec>;
+    let events: Array<String>;
+    let tokHas: Array<Bool>;
+    let tokHandles: Array<Int>;
+    let tokFree: Array<Int>;
+    let tokNext: Int;
+    let bhHandles: Array<Int>;
+    let bhToks: Array<Array<Int>>;
+    let sockets: Array<RtReactorSocketRec>;
+    let listeners: Array<RtReactorListenerRec>;
+    let qHandles: Array<Int>;
+    let qQueues: Array<Array<RtReactorReqRec>>;
+    let qOrder: Array<Int>;
+    let waitHandles: Array<Int>;
+    let waitQueues: Array<Array<RtReactorReqRec>>;
+    let paHandles: Array<Int>;
+    let paQueues: Array<Array<RtReactorReqRec>>;
+    let parkedIds: Array<Int>;
+    let parkedHandles: Array<Int>;
+    let parkedSlots: Array<Int>;
+    let pbhHandles: Array<Int>;
+    let pbhIds: Array<Array<Int>>;
+    let dlOps: Array<RtReactorDeadlineOpRec>;
+    let dlHeap: Array<RtReactorHeapRec>;
+    let nextDlSeq: Int;
+    let dlScrubInserts: Int;
+    let tombTasks: Array<Int>;
+    let tombAny: Bool;
+    let pollAtHas: Bool;
+    let pollAt: Int;
+    let idle: Bool;
+    let reactorThread: Bool;
+    let inlineWakePending: Bool;
+    let inPollReactor: Int;
+    let lastErr: String;
+    let buffers: Array<RtReactorBufferRec>;
+    let dnsRecs: Array<RtReactorDnsRec>;
+    let pdHandles: Array<Int>;
+    let pdHasMsg: Array<Bool>;
+    let pdMsgs: Array<String>;
+    let nextHandle: Int;
+    let nextSlot: Int;
+    let reactorId: Int;
+    let knownReactors: Array<Int>;
+    let currentReactorId: Int;
+
+    init(reactorId: Int) {
+        this.slots = [];
+        this.events = [];
+        this.tokHas = [];
+        this.tokHandles = [];
+        this.tokFree = [];
+        this.tokNext = 1;
+        this.bhHandles = [];
+        this.bhToks = [];
+        this.sockets = [];
+        this.listeners = [];
+        this.qHandles = [];
+        this.qQueues = [];
+        this.qOrder = [];
+        this.waitHandles = [];
+        this.waitQueues = [];
+        this.paHandles = [];
+        this.paQueues = [];
+        this.parkedIds = [];
+        this.parkedHandles = [];
+        this.parkedSlots = [];
+        this.pbhHandles = [];
+        this.pbhIds = [];
+        this.dlOps = [];
+        this.dlHeap = [];
+        this.nextDlSeq = 0;
+        this.dlScrubInserts = 0;
+        this.tombTasks = [];
+        this.tombAny = false;
+        this.pollAtHas = false;
+        this.pollAt = 0;
+        this.idle = false;
+        this.reactorThread = false;
+        this.inlineWakePending = false;
+        this.inPollReactor = 0;
+        this.lastErr = "";
+        this.buffers = [];
+        this.dnsRecs = [];
+        this.pdHandles = [];
+        this.pdHasMsg = [];
+        this.pdMsgs = [];
+        this.nextHandle = 1;
+        this.nextSlot = 2;
+        this.reactorId = reactorId;
+        this.knownReactors = [reactorId];
+        this.currentReactorId = reactorId;
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+    }
+
+    fn eventDump(): String {
+        if this.events.length() == 0 {
+            return "-";
+        }
+        return this.events.join(",");
+    }
+
+    fn signalTask(task: Int, result: Int): Void {
+        this.events.push("sig:" + task.toString() + ":" + result.toString());
+    }
+
+    fn wakeIfIdle(): Void {
+        if this.idle {
+            this.events.push("wake");
+        }
+    }
+
+    fn slotValid(idx: Int): Bool {
+        return idx >= 0 && idx < this.slots.length();
+    }
+
+    fn newSlot(): Int {
+        this.slots.push(new RtReactorSlotRec());
+        return this.slots.length() - 1;
+    }
+
+    fn slotTask(idx: Int): Int {
+        if !this.slotValid(idx) {
+            return 0;
+        }
+        return this.slots[idx].task;
+    }
+
+    fn slotDone(idx: Int): Bool {
+        if !this.slotValid(idx) {
+            return false;
+        }
+        return this.slots[idx].done;
+    }
+
+    fn slotCancelled(idx: Int): Bool {
+        if !this.slotValid(idx) {
+            return false;
+        }
+        return this.slots[idx].cancelled;
+    }
+
+    fn slotResult(idx: Int): Int {
+        if !this.slotValid(idx) {
+            return -1;
+        }
+        return this.slots[idx].result;
+    }
+
+    fn slotBindTask(idx: Int, task: Int): Void {
+        if !this.slotValid(idx) {
+            return;
+        }
+        let slot = this.slots[idx];
+        let prev = slot.task;
+        slot.task = task;
+        if prev <= 0 && slot.done && !slot.cancelled {
+            this.signalTask(task, slot.result);
+        }
+    }
+
+    fn slotComplete(idx: Int, result: Int): Void {
+        if !this.slotValid(idx) {
+            return;
+        }
+        let slot = this.slots[idx];
+        if slot.done {
+            return;
+        }
+        if slot.cancelled {
+            slot.done = true;
+            slot.result = -4;
+            return;
+        }
+        slot.done = true;
+        slot.result = result;
+        if slot.task > 0 {
+            this.signalTask(slot.task, result);
+        }
+    }
+
+    fn slotCancel(idx: Int): Void {
+        if !this.slotValid(idx) {
+            return;
+        }
+        let slot = this.slots[idx];
+        slot.cancelled = true;
+        if slot.done {
+            return;
+        }
+        slot.done = true;
+        slot.result = -4;
+    }
+
+    fn slotParkResult(idx: Int): Int {
+        if !this.slotValid(idx) {
+            return -1;
+        }
+        let slot = this.slots[idx];
+        if slot.done {
+            return slot.result;
+        }
+        return -1;
+    }
+
+    fn packRef(id: Int, local: Int): Int {
+        return (id << 32) | (local & 4294967295);
+    }
+
+    fn refReactorId(reference: Int): Int {
+        let a = reference;
+        if a < 0 {
+            a = 0 - a;
+        }
+        return a >> 32;
+    }
+
+    fn allocHandle(): Int {
+        let local = this.nextHandle;
+        this.nextHandle = this.nextHandle + 1;
+        return this.packRef(this.currentReactorId, local);
+    }
+
+    fn allocHandleFor(reactorId: Int): Int {
+        let local = this.nextHandle;
+        this.nextHandle = this.nextHandle + 1;
+        return this.packRef(reactorId, local);
+    }
+
+    fn allocSlot(): Int {
+        let local = this.nextSlot;
+        this.nextSlot = this.nextSlot + 1;
+        return this.packRef(this.currentReactorId, local);
+    }
+
+    fn reactorById(id: Int): Int {
+        if id == 0 {
+            return -1;
+        }
+        if rtSyncFindInt(this.knownReactors, id) >= 0 {
+            return id;
+        }
+        return -1;
+    }
+
+    fn reactorForRef(reference: Int): Int {
+        let id = this.refReactorId(reference);
+        if id == 0 || id == this.currentReactorId {
+            return this.currentReactorId;
+        }
+        let found = this.reactorById(id);
+        if found >= 0 {
+            return found;
+        }
+        return this.currentReactorId;
+    }
+
+    fn tokenGetRes(token: Int): RtReactorTokenRes {
+        let out = new RtReactorTokenRes();
+        if token >= 0 && token < this.tokHas.length() {
+            if this.tokHas[token] {
+                out.has = true;
+                out.handle = this.tokHandles[token];
+            }
+        }
+        return out;
+    }
+
+    fn tokensForHandle(handle: Int): Array<Int> {
+        let at = rtSyncFindInt(this.bhHandles, handle);
+        if at >= 0 {
+            return this.bhToks[at];
+        }
+        return[];
+    }
+
+    fn indexToken(handle: Int, token: Int): Void {
+        let at = rtSyncFindInt(this.bhHandles, handle);
+        if at < 0 {
+            this.bhHandles.push(handle);
+            this.bhToks.push([]);
+            at = this.bhHandles.length() - 1;
+        }
+        if rtSyncFindInt(this.bhToks[at], token) < 0 {
+            this.bhToks[at].push(token);
+        }
+    }
+
+    fn unindexToken(handle: Int, token: Int): Void {
+        let at = rtSyncFindInt(this.bhHandles, handle);
+        if at < 0 {
+            return;
+        }
+        let pos = rtSyncFindInt(this.bhToks[at], token);
+        if pos >= 0 {
+            this.bhToks[at] = rtSyncRemoveIntAt(this.bhToks[at], pos);
+        }
+        if this.bhToks[at].length() == 0 {
+            this.bhHandles = rtSyncRemoveIntAt(this.bhHandles, at);
+            let toks: Array<Array<Int>> = [];
+            let i = 0;
+            while i < this.bhToks.length() {
+                if i != at {
+                    toks.push(this.bhToks[i]);
+                }
+                i = i + 1;
+            }
+            this.bhToks = toks;
+        }
+    }
+
+    fn tokenInsert(token: Int, handle: Int): Void {
+        while token >= this.tokHas.length() {
+            this.tokHas.push(false);
+            this.tokHandles.push(0);
+        }
+        let oldHas = this.tokHas[token];
+        let oldHandle = this.tokHandles[token];
+        this.tokHas[token] = true;
+        this.tokHandles[token] = handle;
+        if oldHas && oldHandle != handle {
+            this.unindexToken(oldHandle, token);
+        }
+        this.indexToken(handle, token);
+    }
+
+    fn tokenTake(): Int {
+        if this.tokFree.length() > 0 {
+            let top = this.tokFree.length() - 1;
+            let value = this.tokFree[top];
+            this.tokFree = rtSyncRemoveIntAt(this.tokFree, top);
+            return value;
+        }
+        let value = this.tokNext;
+        this.tokNext = this.tokNext + 1;
+        return value;
+    }
+
+    fn tokenSlots(): Int {
+        return this.tokHas.length();
+    }
+
+    fn tokenFreeCount(): Int {
+        return this.tokFree.length();
+    }
+
+    fn tokenRecycle(token: Int): Void {
+        let res = this.tokenGetRes(token);
+        if !res.has && rtSyncFindInt(this.tokFree, token) < 0 {
+            this.tokFree.push(token);
+        }
+    }
+
+    fn tokenClear(token: Int): Void {
+        if token < 0 || token >= this.tokHas.length() {
+            return;
+        }
+        if !this.tokHas[token] {
+            return;
+        }
+        let handle = this.tokHandles[token];
+        this.tokHas[token] = false;
+        this.tokFree.push(token);
+        this.unindexToken(handle, token);
+    }
+
+    fn tokenClearHandle(handle: Int): Void {
+        let at = rtSyncFindInt(this.bhHandles, handle);
+        if at < 0 {
+            return;
+        }
+        let tokens = rtSyncSortedInts(this.bhToks[at]);
+        this.bhHandles = rtSyncRemoveIntAt(this.bhHandles, at);
+        let rows: Array<Array<Int>> = [];
+        let i = 0;
+        while i < this.bhToks.length() {
+            if i != at {
+                rows.push(this.bhToks[i]);
+            }
+            i = i + 1;
+        }
+        this.bhToks = rows;
+        let ti = 0;
+        while ti < tokens.length() {
+            let token = tokens[ti];
+            if token >= 0 && token < this.tokHas.length() {
+                if this.tokHas[token] && this.tokHandles[token] == handle {
+                    this.tokHas[token] = false;
+                    this.tokFree.push(token);
+                }
+            }
+            ti = ti + 1;
+        }
+    }
+
+    fn tokenRetain(dropToken: Int, rewriteToken: Int, rewriteHandle: Int, dropHandle: Int, dropHandleHas: Bool): Void {
+        let idx = 0;
+        while idx < this.tokHas.length() {
+            if this.tokHas[idx] {
+                let original = this.tokHandles[idx];
+                let handle = original;
+                if idx == rewriteToken {
+                    handle = rewriteHandle;
+                }
+                let keep = true;
+                if idx == dropToken {
+                    keep = false;
+                }
+                if dropHandleHas && handle == dropHandle {
+                    keep = false;
+                }
+                if keep {
+                    this.tokHandles[idx] = handle;
+                    if handle != original {
+                        this.unindexToken(original, idx);
+                        this.indexToken(handle, idx);
+                    }
+                } else {
+                    this.tokHas[idx] = false;
+                    this.tokFree.push(idx);
+                    this.unindexToken(original, idx);
+                }
+            }
+            idx = idx + 1;
+        }
+    }
+
+    fn tokenRewriteHandle(oldHandle: Int, newHandle: Int): Void {
+        if oldHandle == newHandle {
+            return;
+        }
+        let at = rtSyncFindInt(this.bhHandles, oldHandle);
+        if at < 0 {
+            return;
+        }
+        let tokens = this.bhToks[at];
+        this.bhHandles = rtSyncRemoveIntAt(this.bhHandles, at);
+        let rows: Array<Array<Int>> = [];
+        let i = 0;
+        while i < this.bhToks.length() {
+            if i != at {
+                rows.push(this.bhToks[i]);
+            }
+            i = i + 1;
+        }
+        this.bhToks = rows;
+        let moved: Array<Int> = [];
+        let ti = 0;
+        while ti < tokens.length() {
+            let token = tokens[ti];
+            if token >= 0 && token < this.tokHas.length() {
+                if this.tokHas[token] && this.tokHandles[token] == oldHandle {
+                    this.tokHandles[token] = newHandle;
+                    moved.push(token);
+                }
+            }
+            ti = ti + 1;
+        }
+        let mi = 0;
+        while mi < moved.length() {
+            this.indexToken(newHandle, moved[mi]);
+            mi = mi + 1;
+        }
+    }
+
+    fn socketIndex(handle: Int): Int {
+        let i = 0;
+        while i < this.sockets.length() {
+            if this.sockets[i].handle == handle {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn removeSocketAt(at: Int): RtReactorSocketRec {
+        let rec = this.sockets[at];
+        let out: Array<RtReactorSocketRec> = [];
+        let i = 0;
+        while i < this.sockets.length() {
+            if i != at {
+                out.push(this.sockets[i]);
+            }
+            i = i + 1;
+        }
+        this.sockets = out;
+        return rec;
+    }
+
+    fn listenerIndex(handle: Int): Int {
+        let i = 0;
+        while i < this.listeners.length() {
+            if this.listeners[i].handle == handle {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn removeListenerAt(at: Int): RtReactorListenerRec {
+        let rec = this.listeners[at];
+        let out: Array<RtReactorListenerRec> = [];
+        let i = 0;
+        while i < this.listeners.length() {
+            if i != at {
+                out.push(this.listeners[i]);
+            }
+            i = i + 1;
+        }
+        this.listeners = out;
+        return rec;
+    }
+
+    fn registerSocket(handle: Int, token: Int): Void {
+        let at = this.socketIndex(handle);
+        if at >= 0 {
+            this.removeSocketAt(at);
+        }
+        this.sockets.push(new RtReactorSocketRec(handle, token));
+        this.tokenInsert(token, handle);
+    }
+
+    fn registerListener(handle: Int, token: Int): Void {
+        let at = this.listenerIndex(handle);
+        if at >= 0 {
+            this.removeListenerAt(at);
+        }
+        this.listeners.push(new RtReactorListenerRec(handle, token));
+        this.tokenInsert(token, handle);
+    }
+
+    fn setSocketClosed(handle: Int, closed: Bool): Void {
+        let at = this.socketIndex(handle);
+        if at >= 0 {
+            this.sockets[at].closed = closed;
+        }
+    }
+
+    fn bufferIndexOf(id: Int): Int {
+        let i = 0;
+        while i < this.buffers.length() {
+            if this.buffers[i].id == id {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn bufferNew(id: Int, len: Int): Void {
+        let at = this.bufferIndexOf(id);
+        if at >= 0 {
+            let out: Array<RtReactorBufferRec> = [];
+            let i = 0;
+            while i < this.buffers.length() {
+                if i != at {
+                    out.push(this.buffers[i]);
+                }
+                i = i + 1;
+            }
+            this.buffers = out;
+        }
+        this.buffers.push(new RtReactorBufferRec(id, len));
+    }
+
+    fn tombContains(task: Int): Bool {
+        return rtSyncFindInt(this.tombTasks, task) >= 0;
+    }
+
+    fn tombInsert(task: Int): Void {
+        if !this.tombContains(task) {
+            this.tombTasks.push(task);
+        }
+    }
+
+    fn tombRemove(task: Int): Void {
+        let at = rtSyncFindInt(this.tombTasks, task);
+        if at >= 0 {
+            this.tombTasks = rtSyncRemoveIntAt(this.tombTasks, at);
+        }
+    }
+
+    fn pendingDnsIndex(handle: Int): Int {
+        return rtSyncFindInt(this.pdHandles, handle);
+    }
+
+    fn pendingDnsInsert(handle: Int): Void {
+        if this.pendingDnsIndex(handle) < 0 {
+            this.pdHandles.push(handle);
+            this.pdHasMsg.push(false);
+            this.pdMsgs.push("");
+        }
+    }
+
+    fn pendingDnsFail(handle: Int, msg: String): Void {
+        let at = this.pendingDnsIndex(handle);
+        if at >= 0 {
+            this.pdHasMsg[at] = true;
+            this.pdMsgs[at] = msg;
+        }
+    }
+
+    fn pendingDnsRemove(handle: Int): Void {
+        let at = this.pendingDnsIndex(handle);
+        if at >= 0 {
+            this.pdHandles = rtSyncRemoveIntAt(this.pdHandles, at);
+            let flags: Array<Bool> = [];
+            let fi = 0;
+            while fi < this.pdHasMsg.length() {
+                if fi != at {
+                    flags.push(this.pdHasMsg[fi]);
+                }
+                fi = fi + 1;
+            }
+            this.pdHasMsg = flags;
+            let msgs: Array<String> = [];
+            let i = 0;
+            while i < this.pdMsgs.length() {
+                if i != at {
+                    msgs.push(this.pdMsgs[i]);
+                }
+                i = i + 1;
+            }
+            this.pdMsgs = msgs;
+        }
+    }
+
+    fn dlOpIndex(seq: Int): Int {
+        let i = 0;
+        while i < this.dlOps.length() {
+            if this.dlOps[i].seq == seq {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn dlOpRemove(seq: Int): Void {
+        let at = this.dlOpIndex(seq);
+        if at >= 0 {
+            let out: Array<RtReactorDeadlineOpRec> = [];
+            let i = 0;
+            while i < this.dlOps.length() {
+                if i != at {
+                    out.push(this.dlOps[i]);
+                }
+                i = i + 1;
+            }
+            this.dlOps = out;
+        }
+    }
+
+    fn dlHeapMinIndex(): Int {
+        let best = -1;
+        let i = 0;
+        while i < this.dlHeap.length() {
+            if best < 0 {
+                best = i;
+            } else if this.dlHeap[i].deadline < this.dlHeap[best].deadline {
+                best = i;
+            } else if this.dlHeap[i].deadline == this.dlHeap[best].deadline && this.dlHeap[i].seq < this.dlHeap[best].seq {
+                best = i;
+            }
+            i = i + 1;
+        }
+        return best;
+    }
+
+    fn dlHeapRemoveAt(at: Int): Void {
+        let out: Array<RtReactorHeapRec> = [];
+        let i = 0;
+        while i < this.dlHeap.length() {
+            if i != at {
+                out.push(this.dlHeap[i]);
+            }
+            i = i + 1;
+        }
+        this.dlHeap = out;
+    }
+
+    fn scrubDeadlineOps(): Void {
+        this.dlScrubInserts = 0;
+        let stale: Array<Int> = [];
+        let i = 0;
+        while i < this.dlOps.length() {
+            if this.slotDone(this.dlOps[i].slotIdx) {
+                stale.push(this.dlOps[i].seq);
+            }
+            i = i + 1;
+        }
+        if stale.length() == 0 {
+            return;
+        }
+        let si = 0;
+        while si < stale.length() {
+            this.dlOpRemove(stale[si]);
+            si = si + 1;
+        }
+        if this.dlHeap.length() == 0 {
+            return;
+        }
+        let live: Array<RtReactorHeapRec> = [];
+        let hi = 0;
+        while hi < this.dlHeap.length() {
+            if this.dlOpIndex(this.dlHeap[hi].seq) >= 0 {
+                live.push(this.dlHeap[hi]);
+            }
+            hi = hi + 1;
+        }
+        this.dlHeap = live;
+    }
+
+    fn registerDeadline(deadline: Int, handle: Int, op: Int, slotIdx: Int): Bool {
+        let seq = this.nextDlSeq;
+        this.nextDlSeq = this.nextDlSeq + 1;
+        this.dlOps.push(new RtReactorDeadlineOpRec(seq, slotIdx, handle, op));
+        this.dlHeap.push(new RtReactorHeapRec(deadline, seq));
+        this.dlScrubInserts = this.dlScrubInserts + 1;
+        if this.dlScrubInserts >= RT_REACTOR_SCRUB_MIN && this.dlScrubInserts * 2 >= this.dlOps.length() {
+            this.scrubDeadlineOps();
+        }
+        if !this.idle {
+            return false;
+        }
+        if !this.pollAtHas {
+            return true;
+        }
+        return deadline < this.pollAt;
+    }
+
+    fn deadlineFromTimeoutMs(timeoutMs: Int, now: Int): RtReactorTryRes {
+        let out = new RtReactorTryRes();
+        if timeoutMs >= 0 {
+            out.has = true;
+            out.result = now + timeoutMs;
+        }
+        return out;
+    }
+
+    fn pollTimeout(now: Int): RtReactorTryRes {
+        let out = new RtReactorTryRes();
+        let steps = 0;
+        while steps < 1000000 {
+            steps = steps + 1;
+            let best = this.dlHeapMinIndex();
+            if best < 0 {
+                return out;
+            }
+            let entry = this.dlHeap[best];
+            let oat = this.dlOpIndex(entry.seq);
+            let stale = false;
+            if oat < 0 {
+                stale = true;
+            } else if this.slotDone(this.dlOps[oat].slotIdx) {
+                stale = true;
+            }
+            if stale {
+                this.dlHeapRemoveAt(best);
+                this.dlOpRemove(entry.seq);
+            } else {
+                out.has = true;
+                if entry.deadline > now {
+                    out.result = entry.deadline - now;
+                } else {
+                    out.result = 0;
+                }
+                return out;
+            }
+        }
+        return out;
+    }
+
+    fn timeoutError(op: Int): String {
+        if op == RT_REACTOR_OP_WRITE || op == RT_REACTOR_OP_TLS_WRITE {
+            return "send failed: timed out";
+        }
+        if op == RT_REACTOR_OP_CONNECT {
+            return "connect failed: timed out";
+        }
+        if op == RT_REACTOR_OP_ACCEPT {
+            return "accept failed: timed out";
+        }
+        if op == RT_REACTOR_OP_TLS_HANDSHAKE {
+            return "handshake failed: timed out";
+        }
+        return "recv failed: timed out";
+    }
+
+    fn expireDue(now: Int): Void {
+        let dueOps: Array<RtReactorDeadlineOpRec> = [];
+        let dueTexts: Array<String> = [];
+        let steps = 0;
+        while steps < 1000000 {
+            steps = steps + 1;
+            let best = this.dlHeapMinIndex();
+            if best < 0 {
+                break;
+            }
+            let entry = this.dlHeap[best];
+            if entry.deadline > now {
+                break;
+            }
+            this.dlHeapRemoveAt(best);
+            let oat = this.dlOpIndex(entry.seq);
+            if oat >= 0 {
+                let rec = this.dlOps[oat];
+                this.dlOpRemove(entry.seq);
+                if !this.slotDone(rec.slotIdx) {
+                    dueOps.push(rec);
+                    dueTexts.push(this.timeoutError(rec.op));
+                }
+            }
+        }
+        let i = 0;
+        while i < dueOps.length() {
+            let at = this.socketIndex(dueOps[i].handle);
+            if at >= 0 {
+                this.sockets[at].err = dueTexts[i];
+            }
+            this.slotComplete(dueOps[i].slotIdx, -3);
+            i = i + 1;
+        }
+    }
+
+    fn setWriteWatchSock(sock: RtReactorSocketRec, want: Bool): Void {
+        if sock.writeWatch != want {
+            sock.writeWatch = want;
+        }
+    }
+
+    fn flushWriteSock(sock: RtReactorSocketRec): Int {
+        let outcome = 0;
+        if sock.writePos < sock.writeBuf.length() {
+            if sock.writeErrHas {
+                sock.err = "send failed: " + sock.writeErr;
+                sock.writeBuf = [];
+                sock.writePos = 0;
+                outcome = 2;
+            } else {
+                let remaining = sock.writeBuf.length() - sock.writePos;
+                let accepted = remaining;
+                if sock.writeBudget >= 0 && sock.writeBudget < accepted {
+                    accepted = sock.writeBudget;
+                }
+                if accepted == 0 {
+                    outcome = 1;
+                } else {
+                    if sock.writeBudget >= 0 {
+                        sock.writeBudget = sock.writeBudget - accepted;
+                    }
+                    sock.writePos = sock.writePos + accepted;
+                    if sock.writePos < sock.writeBuf.length() {
+                        outcome = 1;
+                    } else {
+                        outcome = 0;
+                    }
+                }
+            }
+        }
+        if outcome == 0 && sock.writePos >= sock.writeBuf.length() {
+            sock.writeBuf = [];
+            sock.writePos = 0;
+        }
+        let name = "Done";
+        if outcome == 1 {
+            name = "Blocked";
+        } else if outcome == 2 {
+            name = "Error";
+        }
+        this.events.push("flush:" + sock.handle.toString() + ":" + name);
+        return outcome;
+    }
+
+    fn queueIndexOf(handles: Array<Int>, handle: Int): Int {
+        return rtSyncFindInt(handles, handle);
+    }
+
+    fn queuePush(req: RtReactorReqRec): Void {
+        let at = rtSyncFindInt(this.qHandles, req.handle);
+        if at < 0 {
+            this.qHandles.push(req.handle);
+            this.qQueues.push([]);
+            at = this.qHandles.length() - 1;
+        }
+        if this.qQueues[at].length() == 0 {
+            this.qOrder.push(req.handle);
+        }
+        this.qQueues[at].push(req);
+    }
+
+    fn queuePushWaiting(reqs: Array<RtReactorReqRec>): Void {
+        let i = 0;
+        while i < reqs.length() {
+            let req = reqs[i];
+            let at = rtSyncFindInt(this.waitHandles, req.handle);
+            if at < 0 {
+                this.waitHandles.push(req.handle);
+                this.waitQueues.push([]);
+                at = this.waitHandles.length() - 1;
+            }
+            this.waitQueues[at].push(req);
+            i = i + 1;
+        }
+    }
+
+    fn queueRemoveRow(which: Int, handles: Array<Int>, queues: Array<Array<RtReactorReqRec>>, handle: Int): Array<RtReactorReqRec> {
+        let at = rtSyncFindInt(handles, handle);
+        if at < 0 {
+            return[];
+        }
+        let row = queues[at];
+        let outHandles: Array<Int> = [];
+        let outQueues: Array<Array<RtReactorReqRec>> = [];
+        let i = 0;
+        while i < handles.length() {
+            if i != at {
+                outHandles.push(handles[i]);
+                outQueues.push(queues[i]);
+            }
+            i = i + 1;
+        }
+        if which == 0 {
+            this.qHandles = outHandles;
+            this.qQueues = outQueues;
+        } else if which == 1 {
+            this.waitHandles = outHandles;
+            this.waitQueues = outQueues;
+        } else {
+            this.paHandles = outHandles;
+            this.paQueues = outQueues;
+        }
+        return row;
+    }
+
+    fn queueTakeHandle(handle: Int): Array<RtReactorReqRec> {
+        let out = this.queueRemoveRow(0, this.qHandles, this.qQueues, handle);
+        let wait = this.queueRemoveRow(1, this.waitHandles, this.waitQueues, handle);
+        let i = 0;
+        while i < wait.length() {
+            out.push(wait[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn queueTakeAllFor(handle: Int): Array<RtReactorReqRec> {
+        let out = this.queueTakeHandle(handle);
+        let acc = this.queueRemoveRow(2, this.paHandles, this.paQueues, handle);
+        let i = 0;
+        while i < acc.length() {
+            out.push(acc[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn queueTakeAll(): Array<RtReactorReqRec> {
+        let out: Array<RtReactorReqRec> = [];
+        let steps = 0;
+        while this.qOrder.length() > 0 && steps < 1000000 {
+            steps = steps + 1;
+            let handle = this.qOrder[0];
+            this.qOrder = rtSyncDropFrontInts(this.qOrder);
+            let row = this.queueRemoveRow(0, this.qHandles, this.qQueues, handle);
+            let i = 0;
+            while i < row.length() {
+                out.push(row[i]);
+                i = i + 1;
+            }
+        }
+        let ri = 0;
+        while ri < this.qHandles.length() {
+            let row2 = this.qQueues[ri];
+            let j = 0;
+            while j < row2.length() {
+                out.push(row2[j]);
+                j = j + 1;
+            }
+            ri = ri + 1;
+        }
+        this.qHandles = [];
+        this.qQueues = [];
+        return out;
+    }
+
+    fn queueNonempty(): Bool {
+        let i = 0;
+        while i < this.qQueues.length() {
+            if this.qQueues[i].length() > 0 {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn parkAccept(req: RtReactorReqRec): Void {
+        let at = rtSyncFindInt(this.paHandles, req.handle);
+        if at < 0 {
+            this.paHandles.push(req.handle);
+            this.paQueues.push([]);
+            at = this.paHandles.length() - 1;
+        }
+        this.paQueues[at].push(req);
+    }
+
+    fn unindexParked(handle: Int, slotId: Int): Void {
+        let at = rtSyncFindInt(this.pbhHandles, handle);
+        if at < 0 {
+            return;
+        }
+        let pos = rtSyncFindInt(this.pbhIds[at], slotId);
+        if pos >= 0 {
+            this.pbhIds[at] = rtSyncRemoveIntAt(this.pbhIds[at], pos);
+        }
+        if this.pbhIds[at].length() == 0 {
+            this.pbhHandles = rtSyncRemoveIntAt(this.pbhHandles, at);
+            let rows: Array<Array<Int>> = [];
+            let i = 0;
+            while i < this.pbhIds.length() {
+                if i != at {
+                    rows.push(this.pbhIds[i]);
+                }
+                i = i + 1;
+            }
+            this.pbhIds = rows;
+        }
+    }
+
+    fn insertParked(slotId: Int, handle: Int, slotIdx: Int): Void {
+        let at = rtSyncFindInt(this.parkedIds, slotId);
+        if at >= 0 {
+            let oldHandle = this.parkedHandles[at];
+            this.parkedHandles[at] = handle;
+            this.parkedSlots[at] = slotIdx;
+            if oldHandle != handle {
+                this.unindexParked(oldHandle, slotId);
+            }
+        } else {
+            this.parkedIds.push(slotId);
+            this.parkedHandles.push(handle);
+            this.parkedSlots.push(slotIdx);
+        }
+        let hat = rtSyncFindInt(this.pbhHandles, handle);
+        if hat < 0 {
+            this.pbhHandles.push(handle);
+            this.pbhIds.push([]);
+            hat = this.pbhHandles.length() - 1;
+        }
+        if rtSyncFindInt(this.pbhIds[hat], slotId) < 0 {
+            this.pbhIds[hat].push(slotId);
+        }
+    }
+
+    fn removeParked(slotId: Int): RtReactorParkedRes {
+        let out = new RtReactorParkedRes();
+        let at = rtSyncFindInt(this.parkedIds, slotId);
+        if at < 0 {
+            return out;
+        }
+        out.has = true;
+        out.handle = this.parkedHandles[at];
+        out.slotIdx = this.parkedSlots[at];
+        this.parkedIds = rtSyncRemoveIntAt(this.parkedIds, at);
+        this.parkedHandles = rtSyncRemoveIntAt(this.parkedHandles, at);
+        this.parkedSlots = rtSyncRemoveIntAt(this.parkedSlots, at);
+        this.unindexParked(out.handle, slotId);
+        return out;
+    }
+
+    fn takeParkedForHandle(handle: Int): Array<Int> {
+        let at = rtSyncFindInt(this.pbhHandles, handle);
+        if at < 0 {
+            return[];
+        }
+        let ids = this.pbhIds[at];
+        this.pbhHandles = rtSyncRemoveIntAt(this.pbhHandles, at);
+        let rows: Array<Array<Int>> = [];
+        let i = 0;
+        while i < this.pbhIds.length() {
+            if i != at {
+                rows.push(this.pbhIds[i]);
+            }
+            i = i + 1;
+        }
+        this.pbhIds = rows;
+        let out: Array<Int> = [];
+        let j = 0;
+        while j < ids.length() {
+            let pat = rtSyncFindInt(this.parkedIds, ids[j]);
+            if pat >= 0 {
+                out.push(this.parkedSlots[pat]);
+                this.parkedIds = rtSyncRemoveIntAt(this.parkedIds, pat);
+                this.parkedHandles = rtSyncRemoveIntAt(this.parkedHandles, pat);
+                this.parkedSlots = rtSyncRemoveIntAt(this.parkedSlots, pat);
+            }
+            j = j + 1;
+        }
+        return out;
+    }
+
+    fn keepAfterRetry(handle: Int): Bool {
+        let at = this.socketIndex(handle);
+        if at >= 0 {
+            return !this.sockets[at].closed;
+        }
+        let pat = this.pendingDnsIndex(handle);
+        if pat >= 0 {
+            return !this.pdHasMsg[pat];
+        }
+        return false;
+    }
+
+    fn tryRequest(req: RtReactorReqRec): RtReactorTryRes {
+        let out = new RtReactorTryRes();
+        let idx = req.slotIdx;
+        if this.slotDone(idx) {
+            if this.slotCancelled(idx) {
+                let task = this.slotTask(idx);
+                if task > 0 {
+                    this.tombRemove(task);
+                }
+            }
+            out.has = true;
+            out.result = this.slotResult(idx);
+            return out;
+        }
+        let task = this.slotTask(idx);
+        let tombstoned = false;
+        if task > 0 && this.tombAny {
+            tombstoned = this.tombContains(task);
+        }
+        let sat = this.socketIndex(req.handle);
+        if this.slotCancelled(idx) || tombstoned {
+            this.slotCancel(idx);
+            if task > 0 {
+                this.tombRemove(task);
+            }
+            out.has = true;
+            out.result = -4;
+            return out;
+        }
+        if sat < 0 {
+            return out;
+        }
+        let sock = this.sockets[sat];
+        if sock.closed {
+            out.has = true;
+            out.result = -1;
+            return out;
+        }
+        if req.op == RT_REACTOR_OP_ACCEPT {
+            out.has = true;
+            out.result = -1;
+            return out;
+        }
+        if req.op == RT_REACTOR_OP_TLS_HANDSHAKE || req.op == RT_REACTOR_OP_TLS_READ || req.op == RT_REACTOR_OP_TLS_WRITE || req.op == RT_REACTOR_OP_DNS {
+            out.has = true;
+            out.result = -1;
+            return out;
+        }
+        if req.op == RT_REACTOR_OP_CONNECT {
+            if sock.connKind == 2 {
+                sock.err = "connect failed: " + sock.connErr;
+                out.has = true;
+                out.result = sock.connCode;
+                return out;
+            }
+            if sock.connKind == 3 {
+                sock.err = "take_error failed: " + sock.connErr;
+                out.has = true;
+                out.result = -2;
+                return out;
+            }
+            if sock.connKind == 1 {
+                this.setWriteWatchSock(sock, false);
+                out.has = true;
+                out.result = 0;
+                return out;
+            }
+            return out;
+        }
+        if req.op == RT_REACTOR_OP_READ {
+            if req.recvBuf != 0 {
+                let bat = this.bufferIndexOf(req.recvBuf);
+                if bat < 0 {
+                    sock.err = "recv failed: byte buffer out of bounds";
+                    out.has = true;
+                    out.result = -1;
+                    return out;
+                }
+                let bufRec = this.buffers[bat];
+                let total = bufRec.data.length();
+                if req.bufOff < 0 || req.bufLen < 0 || req.bufOff > total || req.bufLen > total - req.bufOff {
+                    sock.err = "recv failed: byte buffer out of bounds";
+                    out.has = true;
+                    out.result = -1;
+                    return out;
+                }
+                let cap = req.bufLen;
+                if cap > RT_REACTOR_MAX_CHUNK {
+                    cap = RT_REACTOR_MAX_CHUNK;
+                }
+                if cap == 0 {
+                    out.has = true;
+                    out.result = 0;
+                    return out;
+                }
+                if sock.readErrHas {
+                    sock.err = "recv failed: " + sock.readErr;
+                    out.has = true;
+                    out.result = -1;
+                    return out;
+                }
+                if sock.readAvail.length() == 0 {
+                    return out;
+                }
+                let n = cap;
+                if n > sock.readAvail.length() {
+                    n = sock.readAvail.length();
+                }
+                let landed: Array<Int> = [];
+                let bi = 0;
+                while bi < n {
+                    let byte = sock.readAvail[bi];
+                    bufRec.data[req.bufOff + bi] = byte;
+                    landed.push(byte);
+                    bi = bi + 1;
+                }
+                if this.slotValid(idx) {
+                    this.slots[idx].recvData = landed;
+                }
+                sock.readAvail = rtReactorDrainFront(sock.readAvail, n);
+                out.has = true;
+                out.result = n;
+                return out;
+            }
+            let cap2 = req.max;
+            if cap2 < 0 {
+                cap2 = 0;
+            }
+            if cap2 > RT_REACTOR_MAX_CHUNK {
+                cap2 = RT_REACTOR_MAX_CHUNK;
+            }
+            if cap2 < 1 {
+                cap2 = 1;
+            }
+            if sock.readErrHas {
+                sock.err = "recv failed: " + sock.readErr;
+                out.has = true;
+                out.result = -1;
+                return out;
+            }
+            if sock.readAvail.length() == 0 {
+                return out;
+            }
+            let n2 = cap2;
+            if n2 > sock.readAvail.length() {
+                n2 = sock.readAvail.length();
+            }
+            let taken: Array<Int> = [];
+            let ti = 0;
+            while ti < n2 {
+                taken.push(sock.readAvail[ti]);
+                ti = ti + 1;
+            }
+            sock.readBuf = taken;
+            sock.readAvail = rtReactorDrainFront(sock.readAvail, n2);
+            out.has = true;
+            out.result = n2;
+            return out;
+        }
+        if req.op == RT_REACTOR_OP_WRITE {
+            let steps = 0;
+            while steps < 1000000 {
+                steps = steps + 1;
+                if req.payload.length() == 0 {
+                    out.has = true;
+                    out.result = req.max;
+                    return out;
+                }
+                let pending = sock.writeBuf.length() - sock.writePos;
+                let space = RT_REACTOR_WRITE_CAP - pending;
+                if space > 0 {
+                    let take = space;
+                    if take > req.payload.length() {
+                        take = req.payload.length();
+                    }
+                    let pi = 0;
+                    while pi < take {
+                        sock.writeBuf.push(req.payload[pi]);
+                        pi = pi + 1;
+                    }
+                    req.payload = rtReactorDrainFront(req.payload, take);
+                    req.max = req.max + take;
+                    if req.payload.length() == 0 {
+                        out.has = true;
+                        out.result = req.max;
+                        return out;
+                    }
+                }
+                let outcome = this.flushWriteSock(sock);
+                if outcome == 0 {
+                    this.setWriteWatchSock(sock, false);
+                } else if outcome == 1 {
+                    this.setWriteWatchSock(sock, true);
+                    return out;
+                } else {
+                    this.setWriteWatchSock(sock, false);
+                    out.has = true;
+                    out.result = -1;
+                    return out;
+                }
+            }
+            return out;
+        }
+        out.has = true;
+        out.result = -1;
+        return out;
+    }
+
+    fn tryAccept(handle: Int, targetReactor: Int): RtReactorTryRes {
+        let out = new RtReactorTryRes();
+        let lat = this.listenerIndex(handle);
+        if lat < 0 {
+            out.has = true;
+            out.result = -1;
+            return out;
+        }
+        let lis = this.listeners[lat];
+        if lis.closed {
+            out.has = true;
+            out.result = -1;
+            return out;
+        }
+        if lis.acceptErrHas {
+            this.lastErr = "accept failed: " + lis.acceptErr;
+            out.has = true;
+            out.result = -1;
+            return out;
+        }
+        if lis.pend == 0 {
+            return out;
+        }
+        lis.pend = lis.pend - 1;
+        let streamHandle = this.allocHandleFor(targetReactor);
+        let token = this.tokenTake();
+        this.sockets.push(new RtReactorSocketRec(streamHandle, token));
+        this.tokenInsert(token, streamHandle);
+        if !lis.regOk {
+            let sat = this.socketIndex(streamHandle);
+            if sat >= 0 {
+                this.removeSocketAt(sat);
+            }
+            this.tokenClear(token);
+            this.tokenRecycle(token);
+            this.lastErr = "reactor register failed";
+            out.has = true;
+            out.result = -1;
+            return out;
+        }
+        out.has = true;
+        out.result = streamHandle;
+        return out;
+    }
+
+    fn processPending(pending: Array<RtReactorReqRec>): Void {
+        if pending.length() == 1 && (pending[0].op == RT_REACTOR_OP_READ || pending[0].op == RT_REACTOR_OP_WRITE || pending[0].op == RT_REACTOR_OP_CONNECT) {
+            let req = pending[0];
+            if this.slotDone(req.slotIdx) {
+                return;
+            }
+            let res = this.tryRequest(req);
+            if res.has {
+                let sat = this.socketIndex(req.handle);
+                if sat >= 0 {
+                    let sock = this.sockets[sat];
+                    let outcome = this.flushWriteSock(sock);
+                    this.setWriteWatchSock(sock, outcome == 1);
+                }
+                this.slotComplete(req.slotIdx, res.result);
+            } else {
+                if this.keepAfterRetry(req.handle) {
+                    let keep: Array<RtReactorReqRec> = [req];
+                    this.queuePushWaiting(keep);
+                } else {
+                    this.slotComplete(req.slotIdx, -1);
+                }
+            }
+            return;
+        }
+        let accepts: Array<RtReactorReqRec> = [];
+        let tlsReqs: Array<RtReactorReqRec> = [];
+        let streams: Array<RtReactorReqRec> = [];
+        let pi = 0;
+        while pi < pending.length() {
+            let req0 = pending[pi];
+            if req0.op == RT_REACTOR_OP_ACCEPT {
+                accepts.push(req0);
+            } else if req0.op == RT_REACTOR_OP_TLS_HANDSHAKE || req0.op == RT_REACTOR_OP_TLS_READ || req0.op == RT_REACTOR_OP_TLS_WRITE {
+                tlsReqs.push(req0);
+            } else {
+                streams.push(req0);
+            }
+            pi = pi + 1;
+        }
+        let ai = 0;
+        while ai < accepts.length() {
+            let areq = accepts[ai];
+            if !this.slotDone(areq.slotIdx) {
+                let target = areq.target;
+                if target == 0 {
+                    target = this.currentReactorId;
+                }
+                let ares = this.tryAccept(areq.handle, target);
+                if ares.has {
+                    this.slotComplete(areq.slotIdx, ares.result);
+                } else {
+                    this.parkAccept(areq);
+                }
+            }
+            ai = ai + 1;
+        }
+        let ti2 = 0;
+        while ti2 < tlsReqs.length() {
+            this.slotComplete(tlsReqs[ti2].slotIdx, -1);
+            ti2 = ti2 + 1;
+        }
+        if streams.length() == 0 {
+            return;
+        }
+        let touched: Array<Int> = [];
+        let compSlots: Array<Int> = [];
+        let compResults: Array<Int> = [];
+        let keep: Array<RtReactorReqRec> = [];
+        let si = 0;
+        while si < streams.length() {
+            let sreq = streams[si];
+            touched.push(sreq.handle);
+            let sres = this.tryRequest(sreq);
+            if sres.has {
+                compSlots.push(sreq.slotIdx);
+                compResults.push(sres.result);
+            } else {
+                if this.keepAfterRetry(sreq.handle) {
+                    keep.push(sreq);
+                } else {
+                    compSlots.push(sreq.slotIdx);
+                    compResults.push(-1);
+                }
+            }
+            si = si + 1;
+        }
+        let touchedSorted = rtSyncSortedInts(touched);
+        let prev = 0;
+        let hasPrev = false;
+        let xi = 0;
+        while xi < touchedSorted.length() {
+            let h = touchedSorted[xi];
+            let skip = hasPrev && prev == h;
+            if !skip {
+                prev = h;
+                hasPrev = true;
+                let sat2 = this.socketIndex(h);
+                if sat2 >= 0 {
+                    let sock2 = this.sockets[sat2];
+                    let outcome2 = this.flushWriteSock(sock2);
+                    this.setWriteWatchSock(sock2, outcome2 == 1);
+                }
+            }
+            xi = xi + 1;
+        }
+        let ci = 0;
+        while ci < compSlots.length() {
+            this.slotComplete(compSlots[ci], compResults[ci]);
+            ci = ci + 1;
+        }
+        if keep.length() > 0 {
+            this.queuePushWaiting(keep);
+        }
+    }
+
+    fn drainQueue(): Void {
+        let pending = this.queueTakeAll();
+        if pending.length() > 0 {
+            this.processPending(pending);
+        }
+    }
+
+    fn retryHandle(handle: Int): Void {
+        let pending = this.queueTakeAllFor(handle);
+        if pending.length() > 0 {
+            this.processPending(pending);
+        }
+    }
+
+    fn pollStepTimeout(now: Int, maxWaitHas: Bool, maxWait: Int): Int {
+        let rw = this.pollTimeout(now);
+        let chosenHas = false;
+        let chosen = 0;
+        if rw.has && maxWaitHas {
+            chosenHas = true;
+            if rw.result < maxWait {
+                chosen = rw.result;
+            } else {
+                chosen = maxWait;
+            }
+        } else if rw.has {
+            chosenHas = true;
+            chosen = rw.result;
+        } else if maxWaitHas {
+            chosenHas = true;
+            chosen = maxWait;
+        }
+        let timeout = 100;
+        if chosenHas {
+            timeout = chosen;
+        }
+        if timeout > 100 {
+            timeout = 100;
+        }
+        if timeout < 0 {
+            timeout = 0;
+        }
+        this.pollAtHas = true;
+        this.pollAt = now + timeout;
+        this.idle = true;
+        if this.queueNonempty() {
+            timeout = 0;
+        }
+        if this.inlineWakePending {
+            this.inlineWakePending = false;
+            timeout = 0;
+        }
+        return timeout;
+    }
+
+    fn pollStep(eventsList: Array<RtReactorEventRec>, now: Int): Int {
+        this.inPollReactor = this.currentReactorId;
+        this.idle = false;
+        this.drainQueue();
+        let retries = 0;
+        let i = 0;
+        let steps = 0;
+        while i < eventsList.length() && steps < 1000000 {
+            steps = steps + 1;
+            let ev = eventsList[i];
+            if ev.token != 0 {
+                let ready = ev.readable || ev.writable || ev.readClosed || ev.writeClosed || ev.errFlag;
+                if ready {
+                    let res = this.tokenGetRes(ev.token);
+                    if res.has {
+                        retries = retries + 1;
+                        this.retryHandle(res.handle);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        this.expireDue(now);
+        this.inPollReactor = 0;
+        return retries;
+    }
+
+    fn notifyInlinePokeFor(reactorId: Int): Void {
+        if this.inPollReactor == reactorId {
+            return;
+        }
+        if this.idle {
+            this.events.push("wake");
+        } else {
+            this.inlineWakePending = true;
+        }
+    }
+
+    fn directTried(req: RtReactorReqRec): Bool {
+        if req.op == RT_REACTOR_OP_READ {
+            return req.recvBuf != 0;
+        }
+        return req.op == RT_REACTOR_OP_WRITE || req.op == RT_REACTOR_OP_ACCEPT || req.op == RT_REACTOR_OP_CONNECT;
+    }
+
+    fn submitOpBound(req: RtReactorReqRec, task: Int): Int {
+        let needWake = false;
+        if req.dlHas {
+            needWake = this.registerDeadline(req.deadline, req.handle, req.op, req.slotIdx);
+        }
+        this.slotBindTask(req.slotIdx, task);
+        this.queuePush(req);
+        if needWake || !this.directTried(req) || this.reactorThread {
+            this.wakeIfIdle();
+        }
+        return 0;
+    }
+
+    fn submitOp(req: RtReactorReqRec): Int {
+        this.reactorThread = true;
+        if req.dlHas {
+            this.registerDeadline(req.deadline, req.handle, req.op, req.slotIdx);
+        }
+        this.queuePush(req);
+        this.wakeIfIdle();
+        return this.slotParkResult(req.slotIdx);
+    }
+
+    fn cancelTaskOn(task: Int): Int {
+        this.tombAny = true;
+        this.tombInsert(task);
+        let matches: Array<Int> = [];
+        let i0 = 0;
+        while i0 < this.parkedSlots.length() {
+            if this.slotTask(this.parkedSlots[i0]) == task {
+                matches.push(this.parkedSlots[i0]);
+            }
+            i0 = i0 + 1;
+        }
+        let i1 = 0;
+        while i1 < this.dnsRecs.length() {
+            if this.slotTask(this.dnsRecs[i1].slotIdx) == task {
+                matches.push(this.dnsRecs[i1].slotIdx);
+            }
+            i1 = i1 + 1;
+        }
+        let stale: Array<Int> = [];
+        let i2 = 0;
+        while i2 < this.dlOps.length() {
+            let rec = this.dlOps[i2];
+            if this.slotDone(rec.slotIdx) {
+                stale.push(rec.seq);
+            } else if this.slotTask(rec.slotIdx) == task {
+                matches.push(rec.slotIdx);
+            }
+            i2 = i2 + 1;
+        }
+        let sj = 0;
+        while sj < stale.length() {
+            this.dlOpRemove(stale[sj]);
+            sj = sj + 1;
+        }
+        let changed = 0;
+        let seen: Array<Int> = [];
+        let ci = 0;
+        while ci < matches.length() {
+            let sidx = matches[ci];
+            if rtSyncFindInt(seen, sidx) < 0 {
+                seen.push(sidx);
+                if !this.slotDone(sidx) {
+                    changed = changed + 1;
+                }
+            }
+            ci = ci + 1;
+        }
+        let i3 = 0;
+        while i3 < matches.length() {
+            this.slotCancel(matches[i3]);
+            i3 = i3 + 1;
+        }
+        let queuedMatches: Array<Int> = [];
+        let qi = 0;
+        while qi < this.qQueues.length() {
+            let row = this.qQueues[qi];
+            let qj = 0;
+            while qj < row.length() {
+                if this.slotTask(row[qj].slotIdx) == task {
+                    queuedMatches.push(row[qj].slotIdx);
+                }
+                qj = qj + 1;
+            }
+            qi = qi + 1;
+        }
+        let qk = 0;
+        while qk < queuedMatches.length() {
+            let sidx2 = queuedMatches[qk];
+            if rtSyncFindInt(seen, sidx2) < 0 {
+                seen.push(sidx2);
+                if !this.slotDone(sidx2) {
+                    changed = changed + 1;
+                }
+            }
+            qk = qk + 1;
+        }
+        let qm = 0;
+        while qm < queuedMatches.length() {
+            this.slotCancel(queuedMatches[qm]);
+            qm = qm + 1;
+        }
+        this.events.push("wake");
+        return changed;
+    }
+
+    fn cancelTask(task: Int): Int {
+        if task <= 0 {
+            return -1;
+        }
+        this.cancelTaskOn(task);
+        return 0;
+    }
+
+    fn netClose(handle: Int): Int {
+        let at = this.socketIndex(handle);
+        if at < 0 {
+            this.pendingDnsRemove(handle);
+            return -1;
+        }
+        let sock = this.removeSocketAt(at);
+        if sock.closed {
+            return -1;
+        }
+        this.flushWriteSock(sock);
+        sock.closed = true;
+        let queued = this.queueTakeAllFor(handle);
+        let i = 0;
+        while i < queued.length() {
+            this.slotComplete(queued[i].slotIdx, -1);
+            i = i + 1;
+        }
+        this.tokenClear(sock.token);
+        return 0;
+    }
+
+    fn netListenerClose(handle: Int): Int {
+        let at = this.listenerIndex(handle);
+        if at < 0 {
+            return -1;
+        }
+        let lis = this.removeListenerAt(at);
+        lis.closed = true;
+        let queued = this.queueTakeAllFor(handle);
+        let i = 0;
+        while i < queued.length() {
+            this.slotComplete(queued[i].slotIdx, -1);
+            i = i + 1;
+        }
+        let parked = this.takeParkedForHandle(handle);
+        let j = 0;
+        while j < parked.length() {
+            this.slotComplete(parked[j], -1);
+            j = j + 1;
+        }
+        this.tokenClear(lis.token);
+        return 0;
+    }
+
+    fn tlsCloseCleanup(handle: Int): Int {
+        let parked = this.takeParkedForHandle(handle);
+        this.tokenClearHandle(handle);
+        let i = 0;
+        while i < parked.length() {
+            this.slotComplete(parked[i], -1);
+            i = i + 1;
+        }
+        return parked.length();
+    }
+
+    fn netTakeError(handle: Int): Int {
+        let at = this.socketIndex(handle);
+        if at < 0 {
+            return -1;
+        }
+        let sock = this.sockets[at];
+        if sock.closed {
+            return -1;
+        }
+        if sock.connKind == 2 {
+            sock.err = "connect failed: " + sock.connErr;
+            return sock.connCode;
+        }
+        if sock.connKind == 3 {
+            sock.err = "take_error failed: " + sock.connErr;
+            return -2;
+        }
+        return 0;
+    }
+
+    fn netErrorText(handle: Int): String {
+        if handle < 0 {
+            let text = this.lastErr;
+            this.lastErr = "";
+            return text;
+        }
+        let at = this.socketIndex(handle);
+        if at >= 0 {
+            let text = this.sockets[at].err;
+            this.sockets[at].err = "";
+            if text != "" {
+                return text;
+            }
+        }
+        let pat = this.pendingDnsIndex(handle);
+        if pat >= 0 && this.pdHasMsg[pat] {
+            let text2 = this.pdMsgs[pat];
+            this.pdMsgs[pat] = "";
+            return text2;
+        }
+        return "";
+    }
+
+    fn netRecvGet(handle: Int, idx: Int): Int {
+        let at = this.socketIndex(handle);
+        if at < 0 {
+            return -1;
+        }
+        let sock = this.sockets[at];
+        if sock.closed {
+            return -1;
+        }
+        if idx < 0 || idx >= sock.readBuf.length() {
+            return -1;
+        }
+        return sock.readBuf[idx];
+    }
+
+    fn netRecvTakeHex(handle: Int, n: Int): String {
+        let at = this.socketIndex(handle);
+        if at < 0 {
+            return "";
+        }
+        let sock = this.sockets[at];
+        if sock.closed {
+            return "";
+        }
+        let take = n;
+        if take < 0 {
+            take = 0;
+        }
+        if take > sock.readBuf.length() {
+            take = sock.readBuf.length();
+        }
+        let part: Array<Int> = [];
+        let i = 0;
+        while i < take {
+            part.push(sock.readBuf[i]);
+            i = i + 1;
+        }
+        return rtReactorHex(part);
+    }
+
+    fn listenerAcceptStart(handle: Int): Int {
+        let lat = this.listenerIndex(handle);
+        if lat < 0 {
+            return -1;
+        }
+        if this.listeners[lat].closed {
+            return -1;
+        }
+        let res = this.tryAccept(handle, this.currentReactorId);
+        if res.has {
+            return res.result;
+        }
+        let slotId = this.allocSlot();
+        let slotIdx = this.newSlot();
+        this.insertParked(slotId, handle, slotIdx);
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_ACCEPT, 0, [], slotIdx, 0, 0, 0, false, 0, this.currentReactorId);
+        this.queuePush(req);
+        this.wakeIfIdle();
+        return 0 - slotId;
+    }
+
+    fn parkedWait(slotId: Int): Int {
+        if slotId <= 1 {
+            return -1;
+        }
+        let res = this.removeParked(slotId);
+        if !res.has {
+            return -1;
+        }
+        return this.slotParkResult(res.slotIdx);
+    }
+
+    fn bindSlotTask(slotId: Int, task: Int): Int {
+        let key = slotId;
+        if key < 0 {
+            key = 0 - key;
+        }
+        let at = rtSyncFindInt(this.parkedIds, key);
+        if at < 0 {
+            return -1;
+        }
+        this.slotBindTask(this.parkedSlots[at], task);
+        return 0;
+    }
+
+    fn bindAccept(handle: Int, task: Int): Int {
+        let lat = this.listenerIndex(handle);
+        if lat < 0 {
+            return -1;
+        }
+        if this.listeners[lat].closed {
+            return -1;
+        }
+        let slotIdx = this.newSlot();
+        this.slotBindTask(slotIdx, task);
+        let res = this.tryAccept(handle, this.currentReactorId);
+        if res.has {
+            this.slotComplete(slotIdx, res.result);
+        } else {
+            let req = new RtReactorReqRec(handle, RT_REACTOR_OP_ACCEPT, 0, [], slotIdx, 0, 0, 0, false, 0, this.currentReactorId);
+            this.queuePush(req);
+        }
+        this.wakeIfIdle();
+        return 0;
+    }
+
+    fn dnsIndexOf(slotId: Int): Int {
+        let i = 0;
+        while i < this.dnsRecs.length() {
+            if this.dnsRecs[i].slotId == slotId {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn dnsLookupStart(host: String, ipHas: Bool, ip: String): Int {
+        let slotId = this.allocSlot();
+        let slotIdx = this.newSlot();
+        let rec = new RtReactorDnsRec(slotId, slotIdx, host);
+        if ipHas {
+            rec.ipHas = true;
+            rec.ip = ip;
+            this.dnsRecs.push(rec);
+            this.slotComplete(slotIdx, 0);
+        } else {
+            this.dnsRecs.push(rec);
+        }
+        return slotId;
+    }
+
+    fn dnsComplete(slotId: Int, okKind: Bool, ip: String, reason: String): Int {
+        let at = this.dnsIndexOf(slotId);
+        if at < 0 {
+            return -1;
+        }
+        let rec = this.dnsRecs[at];
+        if okKind {
+            rec.ipHas = true;
+            rec.ip = ip;
+            this.slotComplete(rec.slotIdx, 0);
+            return 0;
+        }
+        rec.errHas = true;
+        rec.err = "DNS resolution failed for host `" + rec.host + "`: " + reason;
+        this.slotComplete(rec.slotIdx, -1);
+        return -1;
+    }
+
+    fn dnsWait(slotId: Int): Int {
+        let at = this.dnsIndexOf(slotId);
+        if at < 0 {
+            return -1;
+        }
+        return this.slotParkResult(this.dnsRecs[at].slotIdx);
+    }
+
+    fn dnsGet(slotId: Int): String {
+        let at = this.dnsIndexOf(slotId);
+        if at < 0 {
+            return "";
+        }
+        let rec = this.dnsRecs[at];
+        let out = "";
+        if rec.ipHas {
+            out = rec.ip;
+        }
+        let rows: Array<RtReactorDnsRec> = [];
+        let i = 0;
+        while i < this.dnsRecs.length() {
+            if i != at {
+                rows.push(this.dnsRecs[i]);
+            }
+            i = i + 1;
+        }
+        this.dnsRecs = rows;
+        return out;
+    }
+
+    fn dnsError(slotId: Int): String {
+        let at = this.dnsIndexOf(slotId);
+        if at < 0 {
+            return "DNS resolution failed";
+        }
+        let rec = this.dnsRecs[at];
+        let out = "DNS resolution failed";
+        if rec.errHas {
+            out = rec.err;
+        }
+        let rows: Array<RtReactorDnsRec> = [];
+        let i = 0;
+        while i < this.dnsRecs.length() {
+            if i != at {
+                rows.push(this.dnsRecs[i]);
+            }
+            i = i + 1;
+        }
+        this.dnsRecs = rows;
+        return out;
+    }
+
+    fn bindDns(slotId: Int, task: Int): Int {
+        let at = this.dnsIndexOf(slotId);
+        if at < 0 {
+            return -1;
+        }
+        this.slotBindTask(this.dnsRecs[at].slotIdx, task);
+        return 0;
+    }
+
+    fn directSendBufCode(handle: Int, bufId: Int, off: Int, len: Int): Int {
+        if len <= 0 {
+            return 0;
+        }
+        let cap = len;
+        if cap > RT_REACTOR_MAX_CHUNK {
+            cap = RT_REACTOR_MAX_CHUNK;
+        }
+        let at = this.socketIndex(handle);
+        if at < 0 {
+            return -1;
+        }
+        let sock = this.sockets[at];
+        if sock.closed {
+            return -1;
+        }
+        if sock.writeErrHas {
+            sock.err = "send failed: " + sock.writeErr;
+            return -1;
+        }
+        if sock.writeBudget == 0 {
+            return -2;
+        }
+        let n = cap;
+        if sock.writeBudget >= 0 && sock.writeBudget < n {
+            n = sock.writeBudget;
+        }
+        if sock.writeBudget >= 0 {
+            sock.writeBudget = sock.writeBudget - n;
+        }
+        if n == 0 {
+            return -2;
+        }
+        return n;
+    }
+
+    fn bindSendBuf(handle: Int, bufId: Int, off: Int, len: Int, task: Int, timeoutMs: Int, now: Int): Int {
+        if bufId == 0 {
+            this.lastErr = "send failed: byte buffer out of bounds";
+            return -1;
+        }
+        let bat = this.bufferIndexOf(bufId);
+        if bat < 0 {
+            this.lastErr = "send failed: byte buffer out of bounds";
+            return -1;
+        }
+        let total = this.buffers[bat].data.length();
+        if off < 0 || len < 0 || off > total || len > total - off {
+            this.lastErr = "send failed: byte buffer out of bounds";
+            return -1;
+        }
+        let direct = this.directSendBufCode(handle, bufId, off, len);
+        if task == 0 {
+            return direct;
+        }
+        if direct != -2 {
+            this.signalTask(task, direct);
+            return 0;
+        }
+        let payload: Array<Int> = [];
+        let i = 0;
+        while i < len {
+            payload.push(this.buffers[bat].data[off + i]);
+            i = i + 1;
+        }
+        let dl = this.deadlineFromTimeoutMs(timeoutMs, now);
+        let slotIdx = this.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_WRITE, 0, payload, slotIdx, 0, 0, 0, dl.has, dl.result, 0);
+        return this.submitOpBound(req, task);
+    }
+
+    fn bindRecvBuf(handle: Int, bufId: Int, off: Int, len: Int, task: Int, timeoutMs: Int, now: Int): Int {
+        let dl = this.deadlineFromTimeoutMs(timeoutMs, now);
+        let slotIdx = this.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_READ, len, [], slotIdx, bufId, off, len, dl.has, dl.result, 0);
+        return this.submitOpBound(req, task);
+    }
+
+    fn reqText(req: RtReactorReqRec): String {
+        return (req.slotIdx + 1).toString() + ":" + req.op.toString() + ":" + req.max.toString() + ":" + rtReactorHex(req.payload) + ":" + req.recvBuf.toString() + ":" + req.bufOff.toString() + ":" + req.bufLen.toString() + ":" + rtReactorBit(req.dlHas).toString() + ":" + req.deadline.toString() + ":" + req.target.toString();
+    }
+
+    fn dumpQueueRows(handles: Array<Int>, queues: Array<Array<RtReactorReqRec>>): String {
+        let sorted = rtSyncSortedInts(handles);
+        let s = "";
+        let i = 0;
+        while i < sorted.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            let at = rtSyncFindInt(handles, sorted[i]);
+            s = s + sorted[i].toString() + "#";
+            let row = queues[at];
+            let j = 0;
+            while j < row.length() {
+                if j > 0 {
+                    s = s + ",";
+                }
+                s = s + this.reqText(row[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return s;
+    }
+
+    fn dumpText(): String {
+        let s = "RC[nH=" + this.nextHandle.toString() + "|nS=" + this.nextSlot.toString() + "|nT=" + this.tokNext.toString() + "|nDS=" + this.nextDlSeq.toString() + "|scr=" + this.dlScrubInserts.toString() + "|idl=" + rtReactorBit(this.idle).toString() + "|thd=" + rtReactorBit(this.reactorThread).toString() + "|tomb=" + rtReactorBit(this.tombAny).toString() + "|iwp=" + rtReactorBit(this.inlineWakePending).toString() + "|inP=" + this.inPollReactor.toString() + "|pollAt=" + rtReactorBit(this.pollAtHas).toString() + ":" + this.pollAt.toString() + "|le=" + this.lastErr + "|TI[";
+        let ti = 0;
+        while ti < this.tokHas.length() {
+            if ti > 0 {
+                s = s + ",";
+            }
+            if this.tokHas[ti] {
+                s = s + this.tokHandles[ti].toString();
+            } else {
+                s = s + "-";
+            }
+            ti = ti + 1;
+        }
+        s = s + "|free=" + rtSyncJoinInts(this.tokFree) + "|BH[";
+        let bhSorted = rtSyncSortedInts(this.bhHandles);
+        let bi = 0;
+        while bi < bhSorted.length() {
+            if bi > 0 {
+                s = s + ";";
+            }
+            let bat = rtSyncFindInt(this.bhHandles, bhSorted[bi]);
+            s = s + bhSorted[bi].toString() + ":";
+            let toks = this.bhToks[bat];
+            let tj = 0;
+            while tj < toks.length() {
+                if tj > 0 {
+                    s = s + ".";
+                }
+                s = s + toks[tj].toString();
+                tj = tj + 1;
+            }
+            bi = bi + 1;
+        }
+        s = s + "]|BUF[";
+        let bufHandles: Array<Int> = [];
+        let bufi = 0;
+        while bufi < this.buffers.length() {
+            bufHandles.push(this.buffers[bufi].id);
+            bufi = bufi + 1;
+        }
+        let bufSorted = rtSyncSortedInts(bufHandles);
+        let bj = 0;
+        while bj < bufSorted.length() {
+            if bj > 0 {
+                s = s + ";";
+            }
+            let bat2 = this.bufferIndexOf(bufSorted[bj]);
+            s = s + bufSorted[bj].toString() + "x" + this.buffers[bat2].data.length().toString() + ":" + rtReactorHex(this.buffers[bat2].data);
+            bj = bj + 1;
+        }
+        s = s + "]|SOCK[";
+        let sockHandles: Array<Int> = [];
+        let si = 0;
+        while si < this.sockets.length() {
+            sockHandles.push(this.sockets[si].handle);
+            si = si + 1;
+        }
+        let sockSorted = rtSyncSortedInts(sockHandles);
+        let sj = 0;
+        while sj < sockSorted.length() {
+            if sj > 0 {
+                s = s + ";";
+            }
+            let rec = this.sockets[this.socketIndex(sockSorted[sj])];
+            s = s + rec.handle.toString() + "=" + rec.token.toString() + "," + rtReactorBit(rec.closed).toString() + "," + rtReactorBit(rec.writeWatch).toString() + "," + rec.err + "," + rtReactorHex(rec.readBuf) + "," + rtReactorHex(rec.writeBuf) + "," + rec.writePos.toString() + "," + rtReactorHex(rec.readAvail) + "," + rtReactorBit(rec.readErrHas).toString() + ":" + rec.readErr + "," + rec.writeBudget.toString() + "," + rtReactorBit(rec.writeErrHas).toString() + ":" + rec.writeErr + "," + rec.connKind.toString() + "," + rec.connCode.toString() + "," + rec.connErr;
+            sj = sj + 1;
+        }
+        s = s + "]|LIS[";
+        let lisHandles: Array<Int> = [];
+        let li = 0;
+        while li < this.listeners.length() {
+            lisHandles.push(this.listeners[li].handle);
+            li = li + 1;
+        }
+        let lisSorted = rtSyncSortedInts(lisHandles);
+        let lj = 0;
+        while lj < lisSorted.length() {
+            if lj > 0 {
+                s = s + ";";
+            }
+            let lrec = this.listeners[this.listenerIndex(lisSorted[lj])];
+            s = s + lrec.handle.toString() + "=" + lrec.token.toString() + "," + rtReactorBit(lrec.closed).toString() + "," + lrec.pend.toString() + "," + rtReactorBit(lrec.regOk).toString() + "," + rtReactorBit(lrec.acceptErrHas).toString() + ":" + lrec.acceptErr;
+            lj = lj + 1;
+        }
+        s = s + "]|SL[";
+        let sli = 0;
+        while sli < this.slots.length() {
+            if sli > 0 {
+                s = s + ";";
+            }
+            let slot = this.slots[sli];
+            s = s + (sli + 1).toString() + ":" + slot.task.toString() + "," + rtReactorBit(slot.done).toString() + "," + rtReactorBit(slot.cancelled).toString() + "," + slot.result.toString();
+            sli = sli + 1;
+        }
+        s = s + "]|Q[ord=" + rtSyncJoinInts(this.qOrder) + "|bh[" + this.dumpQueueRows(this.qHandles, this.qQueues) + "]|wait[" + this.dumpQueueRows(this.waitHandles, this.waitQueues) + "]|pa[" + this.dumpQueueRows(this.paHandles, this.paQueues) + "]]|PK[";
+        let parkedSorted = rtSyncSortedInts(this.parkedIds);
+        let ki = 0;
+        while ki < parkedSorted.length() {
+            if ki > 0 {
+                s = s + ";";
+            }
+            let pat = rtSyncFindInt(this.parkedIds, parkedSorted[ki]);
+            s = s + parkedSorted[ki].toString() + "@" + this.parkedHandles[pat].toString() + ":" + (this.parkedSlots[pat] + 1).toString();
+            ki = ki + 1;
+        }
+        s = s + "]|PBH[";
+        let pbhSorted = rtSyncSortedInts(this.pbhHandles);
+        let pj = 0;
+        while pj < pbhSorted.length() {
+            if pj > 0 {
+                s = s + ";";
+            }
+            let pat2 = rtSyncFindInt(this.pbhHandles, pbhSorted[pj]);
+            s = s + pbhSorted[pj].toString() + "#" + rtSyncJoinInts(this.pbhIds[pat2]);
+            pj = pj + 1;
+        }
+        s = s + "]|DL[";
+        let heapSorted: Array<RtReactorHeapRec> = [];
+        let hi = 0;
+        while hi < this.dlHeap.length() {
+            heapSorted.push(this.dlHeap[hi]);
+            hi = hi + 1;
+        }
+        let ha = 0;
+        while ha < heapSorted.length() {
+            let hb = ha + 1;
+            while hb < heapSorted.length() {
+                let swap = false;
+                if heapSorted[hb].deadline < heapSorted[ha].deadline {
+                    swap = true;
+                } else if heapSorted[hb].deadline == heapSorted[ha].deadline && heapSorted[hb].seq < heapSorted[ha].seq {
+                    swap = true;
+                }
+                if swap {
+                    let tmp = heapSorted[ha];
+                    heapSorted[ha] = heapSorted[hb];
+                    heapSorted[hb] = tmp;
+                }
+                hb = hb + 1;
+            }
+            ha = ha + 1;
+        }
+        let hj = 0;
+        while hj < heapSorted.length() {
+            if hj > 0 {
+                s = s + ",";
+            }
+            s = s + heapSorted[hj].deadline.toString() + ":" + heapSorted[hj].seq.toString();
+            hj = hj + 1;
+        }
+        s = s + "|ops[";
+        let seqs: Array<Int> = [];
+        let oi = 0;
+        while oi < this.dlOps.length() {
+            seqs.push(this.dlOps[oi].seq);
+            oi = oi + 1;
+        }
+        let seqSorted = rtSyncSortedInts(seqs);
+        let oj = 0;
+        while oj < seqSorted.length() {
+            if oj > 0 {
+                s = s + ";";
+            }
+            let rec2 = this.dlOps[this.dlOpIndex(seqSorted[oj])];
+            s = s + rec2.seq.toString() + ":" + (rec2.slotIdx + 1).toString() + "," + rec2.handle.toString() + "," + rec2.op.toString();
+            oj = oj + 1;
+        }
+        s = s + "]|TO[" + rtSyncJoinInts(rtSyncSortedInts(this.tombTasks)) + "]|PD[";
+        let pdSorted = rtSyncSortedInts(this.pdHandles);
+        let pdj = 0;
+        while pdj < pdSorted.length() {
+            if pdj > 0 {
+                s = s + ";";
+            }
+            let pat3 = this.pendingDnsIndex(pdSorted[pdj]);
+            if this.pdHasMsg[pat3] {
+                s = s + pdSorted[pdj].toString() + "#" + this.pdMsgs[pat3];
+            } else {
+                s = s + pdSorted[pdj].toString() + "#none";
+            }
+            pdj = pdj + 1;
+        }
+        s = s + "]|DN[";
+        let dnsIds: Array<Int> = [];
+        let di = 0;
+        while di < this.dnsRecs.length() {
+            dnsIds.push(this.dnsRecs[di].slotId);
+            di = di + 1;
+        }
+        let dnsSorted = rtSyncSortedInts(dnsIds);
+        let dj = 0;
+        while dj < dnsSorted.length() {
+            if dj > 0 {
+                s = s + ";";
+            }
+            let drec = this.dnsRecs[this.dnsIndexOf(dnsSorted[dj])];
+            let ipText = "~";
+            if drec.ipHas {
+                ipText = drec.ip;
+            }
+            let errText = "~";
+            if drec.errHas {
+                errText = drec.err;
+            }
+            s = s + drec.slotId.toString() + ":" + (drec.slotIdx + 1).toString() + "," + ipText + "," + errText;
+            dj = dj + 1;
+        }
+        s = s + "]]]";
+        return s;
+    }
+}
