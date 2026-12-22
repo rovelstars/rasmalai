@@ -1,0 +1,64 @@
+//! Phase 10am directed tests: RtFsForeignDecls declaration
+//! data for the rnx_fs_* cluster (34 std::fs records plus
+//! 8 memmap2 records). Signatures are pinned verbatim
+//! against the Rust extern definitions in native/fs.rs by
+//! the differential oracle in fsforeigndecl_oracle.rnx;
+//! these tests pin the lookup surface, the cluster counts,
+//! and the unsafe split (all 42 Rust externs are unsafe).
+import { RtFsForeignDecls } from "../lib";
+
+test fn fsForeignDeclCountAndOrder(): Void {
+    assert(RtFsForeignDecls.count() == 42, "cluster holds 42 declarations");
+    assert(RtFsForeignDecls.mmapCount() == 8, "mmap cluster holds 8 declarations");
+    assert(RtFsForeignDecls.nonMmapCount() == 34, "non-mmap cluster holds 34 declarations");
+    assert(RtFsForeignDecls.indexOfSymbol("rnx_fs_canonicalize") == 0, "first symbol alphabetical");
+    assert(RtFsForeignDecls.indexOfSymbol("rnx_fs_mmap") == 11, "mmap block starts at 11");
+    assert(RtFsForeignDecls.indexOfSymbol("rnx_fs_mmap_len") == 18, "mmap block ends at 18");
+    assert(RtFsForeignDecls.indexOfSymbol("rnx_fs_write_text_err") == 41, "last symbol alphabetical");
+    assert(RtFsForeignDecls.indexOfSymbol("rnx_not_a_symbol") == -1, "missing symbol index");
+}
+
+test fn fsForeignDeclSignaturesVerbatim(): Void {
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_stat") == "pub unsafe extern \"C\" fn rnx_fs_stat(path: *const u8) -> *mut u8", "stat signature");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap_flush") == "pub unsafe extern \"C\" fn rnx_fs_mmap_flush(handle: *mut u8)", "mmap_flush has no return type");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap_anon") == "pub unsafe extern \"C\" fn rnx_fs_mmap_anon(len: i64) -> *mut u8", "mmap_anon signature");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_write_bytes") == "pub unsafe extern \"C\" fn rnx_fs_write_bytes(path: *const u8, buf: *mut u8, mode: i64) -> i64", "write_bytes signature");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_pool_depth") == "pub unsafe extern \"C\" fn rnx_fs_pool_depth(delta: i64) -> i64", "pool_depth signature");
+    assert(RtFsForeignDecls.signatureOf("rnx_not_a_symbol") == "", "missing signature empty");
+}
+
+test fn fsForeignDeclUnsafeSplit(): Void {
+    assert(RtFsForeignDecls.isUnsafe("rnx_fs_exists"), "exists declared unsafe");
+    assert(RtFsForeignDecls.isUnsafe("rnx_fs_mmap"), "mmap declared unsafe");
+    assert(RtFsForeignDecls.isUnsafe("rnx_fs_mmap_close"), "mmap_close declared unsafe");
+    assert(RtFsForeignDecls.isUnsafe("rnx_fs_pool_depth"), "pool_depth declared unsafe");
+    assert(!RtFsForeignDecls.isUnsafe("rnx_not_a_symbol"), "missing symbol not unsafe");
+}
+
+test fn fsForeignDeclUnderlyingMapping(): Void {
+    assert(RtFsForeignDecls.underlyingOf("rnx_fs_exists") == "std-path-exists", "exists underlying std path");
+    assert(RtFsForeignDecls.underlyingOf("rnx_fs_read_text") == "std-fs-read-to-string", "read_text underlying std fs");
+    assert(RtFsForeignDecls.underlyingOf("rnx_fs_pool_depth") == "std-thread-local-cell", "pool_depth underlying thread local");
+    assert(RtFsForeignDecls.underlyingOf("rnx_fs_mmap") == "stageb-libc-mmap-not-rust-named", "mmap underlying stageb libc target");
+    assert(RtFsForeignDecls.underlyingOf("rnx_fs_mmap_flush") == "stageb-libc-msync-not-rust-named", "mmap_flush underlying stageb msync target");
+    assert(RtFsForeignDecls.underlyingOf("rnx_fs_mmap_close") == "stageb-libc-munmap-not-rust-named", "mmap_close underlying stageb munmap target");
+    assert(RtFsForeignDecls.underlyingOf("rnx_fs_mmap_addr") == "stageb-handle-addr-not-rust-named", "mmap_addr underlying handle accessor");
+    assert(RtFsForeignDecls.underlyingOf("rnx_not_a_symbol") == "", "missing underlying empty");
+}
+
+test fn fsForeignDeclDumpShape(): Void {
+    let dump = RtFsForeignDecls.dumpText();
+    assert(dump.length() > 0, "dump non-empty");
+    assert(dump.charCodeAt(dump.length() - 1) == 10, "dump ends with newline");
+    let lines = dump.split("\n");
+    assert(lines.length() == 43, "42 records plus trailing empty segment");
+    assert(lines[0].indexOf("rnx_fs_canonicalize\t") == 0, "first record symbol");
+    assert(lines[41].indexOf("rnx_fs_write_text_err\t") == 0, "last record symbol");
+    let i = 0;
+    while i < 42 {
+        let parts = lines[i].split("\t");
+        assert(parts.length() == 3, "record has symbol signature underlying at " + i.toString());
+        assert(parts[0].length() > 0, "symbol non-empty at " + i.toString());
+        i = i + 1;
+    }
+}

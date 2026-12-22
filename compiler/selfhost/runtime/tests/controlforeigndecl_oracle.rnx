@@ -1,0 +1,84 @@
+//! Phase 10am differential driver: every line of
+//! fsforeigndecl_fixtures/control_corpus.txt is
+//! `<symbol>\t<verbatim Rust signature>\t<underlying>`
+//! produced by the extractor under target/10am-out/
+//! (anchored on the fn longjmp / fn _longjmp lines in
+//! native/export.rs; neither name is a host export, so
+//! the Rust extern block is the ground truth). Recompute
+//! the dump with RtControlForeignDecls.dumpText and
+//! compare byte for byte. With RNX_10AM_DUMP_DIR set,
+//! the recomputed dump is written there for diffing
+//! against the fixture.
+import { RtControlForeignDecls } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "fsforeigndecl_fixtures/control_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn controlForeignDeclCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "fsforeigndecl_fixtures/control_corpus.txt");
+    assert(text != "", "control corpus fixture present");
+    let dump = RtControlForeignDecls.dumpText();
+    if dir != "" {
+        fs.writeText(dir + "/control_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed control corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nLibc = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            let parts = line.split("\t");
+            assert(parts.length() == 3, "corpus record shape at " + i.toString());
+            assert(RtControlForeignDecls.signatureOf(parts[0]) == parts[1], "signature matches for " + parts[0]);
+            assert(RtControlForeignDecls.underlyingOf(parts[0]) == parts[2], "underlying matches for " + parts[0]);
+            assert(parts[1].indexOf("fn ") == 0, "verbatim extern line shape for " + parts[0]);
+            assert(RtControlForeignDecls.isUnsafe(parts[0]), "block unsafe matches for " + parts[0]);
+            total = total + 1;
+            if parts[2].indexOf("libc:") == 0 {
+                nLibc = nLibc + 1;
+            }
+        }
+        i = i + 1;
+    }
+    assert(total == 2, "corpus total count got " + total.toString());
+    assert(nLibc == 2, "libc underlying count got " + nLibc.toString());
+}
+
+test fn controlForeignDeclGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

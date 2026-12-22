@@ -9787,3 +9787,219 @@ then the fs/mmap B1 declaration pocket
 the underlying `mmap/munmap/msync` tokens come from
 `sys/mman.h` since memmap2 hides them), or the
 `longjmp` pocket if a smaller slice is preferred.
+
+## Slice 10am boundary: Stage B fs/mmap/longjmp pocket (recorded before coding)
+
+Survey at HEAD 898c7c07 over `compiler/runtime/src/native/fs.rs`
+(1,330 lines), `compiler/runtime/src/native/export.rs` (138 lines),
+`compiler/runtime/host_exports.txt`, and the system headers on this
+machine. `fs.rs` carries exactly 42 `pub unsafe extern "C" fn
+rnx_fs_*` definitions, every one single-line with the trailing body
+brace, and every one of the 42 names is present verbatim in
+`host_exports.txt` (lines 195-236). There are no safe `rnx_fs_*`
+externs and no cfg twins on the extern signature lines (the
+`*_impl` helpers below them carry the cfg arms; the extern lines do
+not), so the 10al anchor extraction applies without a twin-agreement
+assert. The 42 split by substrate:
+
+| Cluster | Symbols | Rust substrate | Underlying token shape |
+|---|---|---|---|
+| fs (34, non-mmap) | `rnx_fs_canonicalize{,_err}`, `rnx_fs_chmod_err`, `rnx_fs_copy_err`, `rnx_fs_exists`, `rnx_fs_fsync_err`, `rnx_fs_glob{,_err}`, `rnx_fs_is_dir`, `rnx_fs_is_file`, `rnx_fs_mkdir_err`, `rnx_fs_move_err`, `rnx_fs_pool_depth`, `rnx_fs_read_bytes{,_err}`, `rnx_fs_read_dir{,_err}`, `rnx_fs_read_link{,_err}`, `rnx_fs_read_text{,_err}`, `rnx_fs_remove{,_err}`, `rnx_fs_remove_all{,_err}`, `rnx_fs_rename_err`, `rnx_fs_stat{,_err}`, `rnx_fs_symlink_err`, `rnx_fs_truncate_err`, `rnx_fs_write_bytes{,_err}`, `rnx_fs_write_text{,_err}` | `std::fs::*` (`canonicalize`, `copy`, `create_dir{,_all}`, `read`, `read_dir`, `read_link`, `read_to_string`, `remove_file`, `remove_dir{,_all}`, `rename`, `symlink_metadata`, `OpenOptions` write/set_len/sync arms, `set_permissions`, `PermissionsExt::from_mode`), `std::path::Path::{exists,is_file,is_dir}`, the glob walk over `read_dir` + `symlink_metadata`, and a `thread_local!` `Cell` for `rnx_fs_pool_depth` (fs.rs:672-687). No `libc::` call site appears in `fs.rs`. | `std-fs-*`, `std-path-*`, `std-os-unix-fs-symlink`, `std-thread-local-cell`, named per the Rust impl (10al precedent: the token names the Rust impl, not an invented libc lowering) |
+| mmap (8) | `rnx_fs_mmap`, `rnx_fs_mmap_err`, `rnx_fs_mmap_anon`, `rnx_fs_mmap_anon_err`, `rnx_fs_mmap_addr`, `rnx_fs_mmap_len`, `rnx_fs_mmap_flush`, `rnx_fs_mmap_close` | `memmap2` 0.9.11 (`compiler/runtime/Cargo.toml:21`): `Mmap::map(&file)` at fs.rs:753 (mode 0), `MmapMut::map_mut(&file)` at fs.rs:762 (other modes), `MmapMut::map_anon(len as usize)` at fs.rs:797, `MmapMut::flush()` at fs.rs:863-865, drop of the boxed `MmapState` at fs.rs:889, `as_ptr()`/`len()` at fs.rs:724-736. Lengths: file length from `std::fs::metadata` (fs.rs:744-746, empty file rejected fs.rs:747-749); anon length checked positive (fs.rs:794-796). Flags and protections are chosen inside the memmap2 crate and are not named in Rust text here. | Stage B target tokens `stageb-libc-mmap-not-rust-named`, `stageb-libc-munmap-not-rust-named`, `stageb-libc-msync-not-rust-named`, plus `stageb-handle-{addr,len}-not-rust-named` for the two accessors that read the stored mapping. Every mmap token says plainly that the libc name is not Rust-named today; the records describe the Stage B target and the trampoline owes the mapping |
+| longjmp (2) | `longjmp`, `_longjmp` | Verbatim extern blocks in `native/export.rs:130-138`: `#[cfg(all(not(target_arch = "wasm32"), windows))] unsafe extern "C" { fn longjmp(env: *mut u8, val: i32) -> !; }` and the `not(windows)` twin for `_longjmp`. Called only from `export_trap` (export.rs:107-128). Neither name is in `host_exports.txt`: they are foreign imports, not exports, so their ground truth is the Rust extern block plus the system header. | `libc:longjmp`, `libc:_longjmp` (Rust-named verbatim; control-flow semantics stay in the substrate `export_trap`) |
+
+Header verification against `/usr/include/sys/mman.h` on this
+machine (not from memory): `mmap` at lines 57-58
+(`extern void *mmap (void *__addr, size_t __len, int __prot, int
+__flags, int __fd, __off_t __offset) __THROW;`), `munmap` at line 76
+(`extern int munmap (void *__addr, size_t __len) __THROW;`),
+`mprotect` at line 81 (`extern int mprotect (void *__addr, size_t
+__len, int __prot) __THROW;`), `msync` at line 89
+(`extern int msync (void *__addr, size_t __len, int __flags);`).
+`mprotect` is verified but unused by this pocket: no Rust site in
+`fs.rs` maps it to a `rnx_fs_*` operation, so no record claims it.
+Against `/usr/include/setjmp.h`: `longjmp` at lines 58-59 and
+`_longjmp` at lines 65-66, both
+`extern void <name> (struct __jmp_buf_tag __env[1], int __val)
+__THROWNL __attribute__ ((__noreturn__));`, matching the Rust
+`-> !` return. `kill` (`native/io.rs:1988-1990`, verbatim
+`fn kill(pid: i32, sig: i32) -> i32;` inside `#[cfg(unix)] unsafe
+extern "C"`, header `/usr/include/signal.h:112`) is surveyed here
+and deferred as its own small cluster with the process pocket; it
+is not in this slice's record set.
+
+Landing shape (declarations-as-data, per the 10al precedent): no
+call-site rewiring, no Rust edits. `RtFsForeignDecls` in `lib.rnx`
+records all 42 `rnx_fs_*` symbols in alphabetical order with the
+verbatim Rust signature line (trailing body brace dropped) and the
+underlying token per the table above, plus `count`, `mmapCount`,
+`nonMmapCount`, `indexOfSymbol`, `signatureOf`, `underlyingOf`,
+`isUnsafe`, `dumpText` (parts-buffer join, trailing newline).
+`RtControlForeignDecls` records the two longjmp externs verbatim
+including the trailing `;` (the 10al normalization drops a trailing
+body brace; an extern declaration has none), with the same lookup
+surface; its `isUnsafe` reads the enclosing `unsafe extern "C"`
+block in `export.rs`, since the `fn` lines carry no `unsafe`
+keyword of their own. All 42 fs records are `pub unsafe extern`
+(42 unsafe, 0 safe); both control records are unsafe by block
+context. Equivalence is a fixture corpus under
+`tests/fsforeigndecl_fixtures/` (`fs_corpus.txt` 34 lines,
+`mmap_corpus.txt` 8 lines, `control_corpus.txt` 2 lines) generated
+by an oracle extractor (`target/10am-out/extract.py`, kept out of
+git) anchored on the `pub unsafe extern "C" fn rnx_fs_*` lines in
+`fs.rs` and the `fn longjmp`/`fn _longjmp` lines in `export.rs`,
+asserting every `rnx_fs_*` symbol verbatim in `host_exports.txt`.
+
+Out: execution wiring or call-site rewiring into any landed pocket,
+Rust edits, `rustdep/`/`linker/`/`cli/` changes, invented symbol
+names (the mmap libc tokens are Stage B targets, marked
+`not-rust-named`, never presented as Rust spellings), the `kill`
+cluster, and `mprotect` records. Perf is n/a for declaration data;
+a smoke bench per the 10al precedent only.
+
+## Slice 10am: fs/mmap foreign-declaration pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtFsForeignDecls` in `lib.rnx` (+176 lines with item 2,
+   additive at end of file): declaration records for all 42
+   `rnx_fs_*` symbols in alphabetical order. Each record carries
+   the symbol verbatim, the verbatim Rust signature line with the
+   trailing body brace dropped, and the underlying token from the
+   boundary table (29 `std-fs-*`, 3 `std-path-*`, 1
+   `std-os-unix-fs-symlink`, 1 `std-thread-local-cell`, 8
+   `stageb-*-not-rust-named`). Lookup surface: `count`,
+   `mmapCount`, `nonMmapCount`, `indexOfSymbol`, `signatureOf`,
+   `underlyingOf`, `isUnsafe`, `dumpText` (parts-buffer join,
+   trailing newline). All 42 records are `pub unsafe extern` in
+   Rust (42 unsafe, 0 safe); there is no safe pin to record in
+   this cluster, unlike `rnx_print_i64` in 10al. The 8 mmap
+   records sit at indices 11-18 and their tokens name the Stage B
+   libc target (`mmap` x4 including both anon records, `msync`
+   for flush, `munmap` for close, handle addr/len for the two
+   accessors) with `not-rust-named` spelled into every token.
+2. `RtControlForeignDecls`: the `longjmp`/`_longjmp` pocket fell
+   out as pure declaration data, so it landed. Signatures are the
+   verbatim `export.rs` extern lines including the trailing `;`
+   (`fn _longjmp(env: *mut u8, val: i32) -> !;`), underlying
+   tokens `libc:_longjmp`/`libc:longjmp`, same lookup surface
+   over 2 records. `isUnsafe` returns true for both records
+   because the enclosing block is `unsafe extern "C"`
+   (export.rs:131,136); the `fn` lines carry no `unsafe` keyword
+   of their own, and the oracle test asserts that shape instead
+   of the 10al prefix rule. No `export_trap` semantics were
+   modeled; the records are data for the future trampoline.
+3. No Rust source was touched and no minimal hook was needed.
+   The parallel `rustdep/` work and the four unstaged
+   `benches/*.rnx` tweaks in the tree are untouched.
+
+Equivalence evidence:
+
+- The oracle (`target/10am-out/extract.py`, kept out of git;
+  probe, generated snippet, gated dumps and logs removed after
+  the run) anchors on the `pub unsafe extern "C" fn rnx_fs_*`
+  lines in `native/fs.rs` and the `fn longjmp`/`fn _longjmp`
+  lines in `native/export.rs`, verifies the four `sys/mman.h`
+  signatures and both `setjmp.h` signatures against the actual
+  header text, and asserts all 42 `rnx_fs_*` symbols present
+  verbatim in `compiler/runtime/host_exports.txt` while neither
+  longjmp name is (foreign imports, ground truth is the Rust
+  extern block). It generated
+  `tests/fsforeigndecl_fixtures/fs_corpus.txt` (34 lines),
+  `mmap_corpus.txt` (8 lines) and `control_corpus.txt` (2 lines);
+  generation ran twice byte-identical (md5 `13de6d0bc8e1efc883535ffc7778fd62`,
+  `3c87919931968237937c91027956e650`, `b8bbc03e11341fb22789c676a5194c60`).
+  `tests/fsforeigndecl_oracle.rnx` recomputes the per-cluster
+  dumps from `RtFsForeignDecls` byte for byte and asserts
+  coverage classified from the corpora itself: 42 total, 34 fs
+  + 8 mmap, 42 unsafe + 0 safe, 29 `std-fs-`, 3 `std-path-`, 1
+  `std-os-`, 1 `std-thread-local-cell`, and the stageb split
+  (mmap 4, msync 1, munmap 1, handle 2), with every mmap token
+  asserted to contain `not-rust-named`.
+  `tests/controlforeigndecl_oracle.rnx` does the same for the 2
+  control records (2 total, 2 `libc:`, both block-unsafe). The
+  gated direction (`RNX_10AM_DUMP_DIR`) diffed identical against
+  all three fixtures before cleanup.
+- Directed tests: `tests/fs_foreign_decls.rnx` (5: cluster
+  counts 42/34/8 and block indices 11/18, verbatim signatures
+  including the return-less `rnx_fs_mmap_flush`, unsafe pins,
+  underlying mapping including all three stageb libc targets,
+  dump shape) and `tests/control_foreign_decls.rnx` (3: count
+  and order, verbatim `-> !;` signatures, block-unsafe and
+  underlying pins, dump shape).
+- Regression: gated 10al io corpus identical (bounded rerun of
+  the 10al oracle subset, 7 passed, gated dump diffed clean
+  against `tests/foreigndecl_fixtures/io_corpus.txt`). Full
+  bounded `rnx test --project runtime` from `compiler/selfhost`:
+  first attempt hit the 120 s bound under load averaging 13-28
+  with no summary (exit 124, no failures recorded in the tail);
+  the rerun completed green, observed 640 passed, 0 failed
+  (627 prior + 5 fs directed + 2 fs oracle + 3 control directed
+  + 2 control oracle + 1 bench), closing the 627 count the 10al
+  section left open.
+
+Perf: n/a for declaration data; no hot path was touched and no
+pocket was rewired. `tests/bench_fs_foreign_decls.rnx` smokes
+registry construction (20,000 rounds over `all()`/`dumpText()`,
+386 ms single-test time under load) only to catch accidental
+quadratic blowups in the registry itself.
+
+Deviations and findings:
+
+- The mmap underlying tokens cannot be diffed against
+  Rust-extracted text because memmap2 names no libc symbol in
+  `fs.rs` (the 10al boundary said the same). The extractor
+  therefore verifies the libc spellings against `/usr/include/sys/mman.h`
+  text and the records mark every such token `not-rust-named`;
+  the declaration describes the Stage B target and the
+  trampoline owes the mapping from `Mmap::map`/`map_mut`/
+  `map_anon`/`flush`/drop onto `mmap`/`msync`/`munmap` with the
+  flags and protections memmap2 chooses today.
+- `mprotect` was verified against `sys/mman.h:81` as instructed
+  but no record claims it: no `rnx_fs_*` operation needs a
+  protection change separate from the initial mapping, so
+  recording it would invent a mapping the Rust side does not
+  have.
+- `longjmp`/`_longjmp` are not in `host_exports.txt` (they are
+  imports, and cfg-split windows-only vs not-windows). Their
+  corpus anchors on the `export.rs` extern lines instead; the
+  extractor asserts both the Rust lines and the `setjmp.h`
+  signatures, and asserts the names are absent from the export
+  registry so the distinction cannot blur silently.
+- The first extractor regex anchored on `) {` and matched only
+  the 2 return-less signatures; fixed to the trailing-brace
+  anchor and re-verified 42/42 against `host_exports.txt`
+  before generation. No product code changed for this.
+
+Files: `lib.rnx` (+176 lines: `RtFsForeignDecls`,
+`RtControlForeignDecls`), `tests/fs_foreign_decls.rnx` (64),
+`tests/control_foreign_decls.rnx` (38),
+`tests/fsforeigndecl_oracle.rnx` (152),
+`tests/controlforeigndecl_oracle.rnx` (84),
+`tests/bench_fs_foreign_decls.rnx` (23),
+`tests/fsforeigndecl_fixtures/{fs,mmap,control}_corpus.txt`
+(34 + 8 + 2 lines), this README section (boundary plus landed).
+Verification: bounded ForeignDecl subset (14 passed incl. the
+10al bench), bounded 10al oracle subset (7 passed, gated dump
+identical), full bounded runtime suite 640 passed on rerun
+(first attempt 120 s timeout, no summary), oracle generation
+twice byte-identical, gated dumps identical, all 42 fs symbols
+verbatim in `host_exports.txt`, `rnx fmt --check` clean on
+touched rnx files. No Rust tiers were needed (no Rust touched).
+
+Deferred, named: execution wiring (the trampoline mapping each
+record onto its underlying operation, including the memmap2
+flags/protections question and the `std::fs` to libc lowering),
+the `kill` verbatim-extern cluster (io.rs:1988, surveyed in the
+boundary), socket/epoll declaration data behind the B2
+mio-driver blocker, the type-name registry decisions (ranked
+item 6, still no consumer), box-identity unification (ranked
+item 7), and the substrate/decision items (ii)/(iii) in the
+10ai boundary. Declarations-as-data with equivalence tests
+remains the landing pattern until a trampoline shape is chosen.
+
+Recommended 10an: the `kill` cluster is the smallest remaining
+pure-declaration pocket (one verbatim extern in io.rs, header
+verified at `signal.h:112`), or the socket/epoll B1 declaration
+data if a larger slice is preferred; execution wiring for the
+42 fs/mmap records waits on the trampoline shape decision.

@@ -1,0 +1,8 @@
+rnx_fs_mmap	pub unsafe extern "C" fn rnx_fs_mmap(path: *const u8, mode: i64) -> *mut u8	stageb-libc-mmap-not-rust-named
+rnx_fs_mmap_addr	pub unsafe extern "C" fn rnx_fs_mmap_addr(handle: *mut u8) -> i64	stageb-handle-addr-not-rust-named
+rnx_fs_mmap_anon	pub unsafe extern "C" fn rnx_fs_mmap_anon(len: i64) -> *mut u8	stageb-libc-mmap-not-rust-named
+rnx_fs_mmap_anon_err	pub unsafe extern "C" fn rnx_fs_mmap_anon_err(len: i64) -> *mut u8	stageb-libc-mmap-not-rust-named
+rnx_fs_mmap_close	pub unsafe extern "C" fn rnx_fs_mmap_close(handle: *mut u8)	stageb-libc-munmap-not-rust-named
+rnx_fs_mmap_err	pub unsafe extern "C" fn rnx_fs_mmap_err(path: *const u8, mode: i64) -> *mut u8	stageb-libc-mmap-not-rust-named
+rnx_fs_mmap_flush	pub unsafe extern "C" fn rnx_fs_mmap_flush(handle: *mut u8)	stageb-libc-msync-not-rust-named
+rnx_fs_mmap_len	pub unsafe extern "C" fn rnx_fs_mmap_len(handle: *mut u8) -> i64	stageb-handle-len-not-rust-named

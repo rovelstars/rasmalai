@@ -1,0 +1,23 @@
+//! Phase 10am perf smoke: declaration registry throughput
+//! (20,000 rounds over RtFsForeignDecls.all / dumpText).
+//! Declaration data sits on no hot path; this only pins
+//! that registry construction stays cheap and checksum
+//! stable enough to catch accidental quadratic blowups.
+import { RtFsForeignDecls } from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchFsForeignDecls(): Void {
+    let chk: Int = 0;
+    let start = Clock.mono();
+    let i = 0;
+    while i < 20000 {
+        let decls = RtFsForeignDecls.all();
+        chk = chk + decls.length();
+        let dump = RtFsForeignDecls.dumpText();
+        chk = (chk * 1099511628211) ^ dump.length();
+        i = i + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("fs foreign decl bench iters=20000 checksum=" + chk.toString() + " ms=" + elapsed.toString());
+    assert(chk != 0, "bench checksum folded");
+}

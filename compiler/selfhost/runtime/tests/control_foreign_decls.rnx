@@ -1,0 +1,38 @@
+//! Phase 10am directed tests: RtControlForeignDecls
+//! declaration data for the longjmp/_longjmp verbatim
+//! extern pocket in native/export.rs. Signatures are
+//! pinned verbatim by the differential oracle in
+//! controlforeigndecl_oracle.rnx; these tests pin the
+//! lookup surface and the block-unsafe spelling. The
+//! control-flow semantics stay in the substrate
+//! export_trap and are not modeled here.
+import { RtControlForeignDecls } from "../lib";
+
+test fn controlForeignDeclCountAndOrder(): Void {
+    assert(RtControlForeignDecls.count() == 2, "cluster holds 2 declarations");
+    assert(RtControlForeignDecls.indexOfSymbol("_longjmp") == 0, "_longjmp first");
+    assert(RtControlForeignDecls.indexOfSymbol("longjmp") == 1, "longjmp second");
+    assert(RtControlForeignDecls.indexOfSymbol("rnx_not_a_symbol") == -1, "missing symbol index");
+}
+
+test fn controlForeignDeclSignaturesVerbatim(): Void {
+    assert(RtControlForeignDecls.signatureOf("_longjmp") == "fn _longjmp(env: *mut u8, val: i32) -> !;", "_longjmp signature verbatim");
+    assert(RtControlForeignDecls.signatureOf("longjmp") == "fn longjmp(env: *mut u8, val: i32) -> !;", "longjmp signature verbatim");
+    assert(RtControlForeignDecls.signatureOf("rnx_not_a_symbol") == "", "missing signature empty");
+}
+
+test fn controlForeignDeclUnsafeUnderlyingDump(): Void {
+    assert(RtControlForeignDecls.isUnsafe("_longjmp"), "_longjmp unsafe by extern block");
+    assert(RtControlForeignDecls.isUnsafe("longjmp"), "longjmp unsafe by extern block");
+    assert(!RtControlForeignDecls.isUnsafe("rnx_not_a_symbol"), "missing symbol not unsafe");
+    assert(RtControlForeignDecls.underlyingOf("_longjmp") == "libc:_longjmp", "_longjmp underlying token");
+    assert(RtControlForeignDecls.underlyingOf("longjmp") == "libc:longjmp", "longjmp underlying token");
+    assert(RtControlForeignDecls.underlyingOf("rnx_not_a_symbol") == "", "missing underlying empty");
+    let dump = RtControlForeignDecls.dumpText();
+    assert(dump.length() > 0, "dump non-empty");
+    assert(dump.charCodeAt(dump.length() - 1) == 10, "dump ends with newline");
+    let lines = dump.split("\n");
+    assert(lines.length() == 3, "2 records plus trailing empty segment");
+    assert(lines[0].indexOf("_longjmp\t") == 0, "first record symbol");
+    assert(lines[1].indexOf("longjmp\t") == 0, "second record symbol");
+}

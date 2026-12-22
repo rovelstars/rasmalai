@@ -27489,3 +27489,179 @@ export class RtForeignDecls {
         return parts.join("\n") + "\n";
     }
 }
+
+export class RtFsForeignDecls {
+    static fn all(): Array<RtForeignDecl> {
+        let out: Array<RtForeignDecl> = [];
+        out.push(new RtForeignDecl("rnx_fs_canonicalize", "pub unsafe extern \"C\" fn rnx_fs_canonicalize(path: *const u8) -> *mut u8", "std-fs-canonicalize"));
+        out.push(new RtForeignDecl("rnx_fs_canonicalize_err", "pub unsafe extern \"C\" fn rnx_fs_canonicalize_err(path: *const u8) -> *mut u8", "std-fs-canonicalize"));
+        out.push(new RtForeignDecl("rnx_fs_chmod_err", "pub unsafe extern \"C\" fn rnx_fs_chmod_err(path: *const u8, mode: i64) -> *mut u8", "std-fs-set-permissions"));
+        out.push(new RtForeignDecl("rnx_fs_copy_err", "pub unsafe extern \"C\" fn rnx_fs_copy_err(from: *const u8, to: *const u8, mode: i64) -> *mut u8", "std-fs-copy"));
+        out.push(new RtForeignDecl("rnx_fs_exists", "pub unsafe extern \"C\" fn rnx_fs_exists(path: *const u8) -> bool", "std-path-exists"));
+        out.push(new RtForeignDecl("rnx_fs_fsync_err", "pub unsafe extern \"C\" fn rnx_fs_fsync_err(path: *const u8) -> *mut u8", "std-fs-openoptions-sync-all"));
+        out.push(new RtForeignDecl("rnx_fs_glob", "pub unsafe extern \"C\" fn rnx_fs_glob(pattern: *const u8) -> *mut u8", "std-fs-glob-walk"));
+        out.push(new RtForeignDecl("rnx_fs_glob_err", "pub unsafe extern \"C\" fn rnx_fs_glob_err(pattern: *const u8) -> *mut u8", "std-fs-glob-walk"));
+        out.push(new RtForeignDecl("rnx_fs_is_dir", "pub unsafe extern \"C\" fn rnx_fs_is_dir(path: *const u8) -> bool", "std-path-is-dir"));
+        out.push(new RtForeignDecl("rnx_fs_is_file", "pub unsafe extern \"C\" fn rnx_fs_is_file(path: *const u8) -> bool", "std-path-is-file"));
+        out.push(new RtForeignDecl("rnx_fs_mkdir_err", "pub unsafe extern \"C\" fn rnx_fs_mkdir_err(path: *const u8, recursive: i64) -> *mut u8", "std-fs-create-dir"));
+        out.push(new RtForeignDecl("rnx_fs_mmap", "pub unsafe extern \"C\" fn rnx_fs_mmap(path: *const u8, mode: i64) -> *mut u8", "stageb-libc-mmap-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_fs_mmap_addr", "pub unsafe extern \"C\" fn rnx_fs_mmap_addr(handle: *mut u8) -> i64", "stageb-handle-addr-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_fs_mmap_anon", "pub unsafe extern \"C\" fn rnx_fs_mmap_anon(len: i64) -> *mut u8", "stageb-libc-mmap-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_fs_mmap_anon_err", "pub unsafe extern \"C\" fn rnx_fs_mmap_anon_err(len: i64) -> *mut u8", "stageb-libc-mmap-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_fs_mmap_close", "pub unsafe extern \"C\" fn rnx_fs_mmap_close(handle: *mut u8)", "stageb-libc-munmap-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_fs_mmap_err", "pub unsafe extern \"C\" fn rnx_fs_mmap_err(path: *const u8, mode: i64) -> *mut u8", "stageb-libc-mmap-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_fs_mmap_flush", "pub unsafe extern \"C\" fn rnx_fs_mmap_flush(handle: *mut u8)", "stageb-libc-msync-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_fs_mmap_len", "pub unsafe extern \"C\" fn rnx_fs_mmap_len(handle: *mut u8) -> i64", "stageb-handle-len-not-rust-named"));
+        out.push(new RtForeignDecl("rnx_fs_move_err", "pub unsafe extern \"C\" fn rnx_fs_move_err(from: *const u8, to: *const u8) -> *mut u8", "std-fs-rename-copy-remove"));
+        out.push(new RtForeignDecl("rnx_fs_pool_depth", "pub unsafe extern \"C\" fn rnx_fs_pool_depth(delta: i64) -> i64", "std-thread-local-cell"));
+        out.push(new RtForeignDecl("rnx_fs_read_bytes", "pub unsafe extern \"C\" fn rnx_fs_read_bytes(path: *const u8) -> *mut u8", "std-fs-read"));
+        out.push(new RtForeignDecl("rnx_fs_read_bytes_err", "pub unsafe extern \"C\" fn rnx_fs_read_bytes_err(path: *const u8) -> *mut u8", "std-fs-read"));
+        out.push(new RtForeignDecl("rnx_fs_read_dir", "pub unsafe extern \"C\" fn rnx_fs_read_dir(path: *const u8) -> *mut u8", "std-fs-read-dir"));
+        out.push(new RtForeignDecl("rnx_fs_read_dir_err", "pub unsafe extern \"C\" fn rnx_fs_read_dir_err(path: *const u8) -> *mut u8", "std-fs-read-dir"));
+        out.push(new RtForeignDecl("rnx_fs_read_link", "pub unsafe extern \"C\" fn rnx_fs_read_link(path: *const u8) -> *mut u8", "std-fs-read-link"));
+        out.push(new RtForeignDecl("rnx_fs_read_link_err", "pub unsafe extern \"C\" fn rnx_fs_read_link_err(path: *const u8) -> *mut u8", "std-fs-read-link"));
+        out.push(new RtForeignDecl("rnx_fs_read_text", "pub unsafe extern \"C\" fn rnx_fs_read_text(path: *const u8) -> *mut u8", "std-fs-read-to-string"));
+        out.push(new RtForeignDecl("rnx_fs_read_text_err", "pub unsafe extern \"C\" fn rnx_fs_read_text_err(path: *const u8) -> *mut u8", "std-fs-read-to-string"));
+        out.push(new RtForeignDecl("rnx_fs_remove", "pub unsafe extern \"C\" fn rnx_fs_remove(path: *const u8) -> bool", "std-fs-remove-file-dir"));
+        out.push(new RtForeignDecl("rnx_fs_remove_all", "pub unsafe extern \"C\" fn rnx_fs_remove_all(path: *const u8) -> bool", "std-fs-remove-file-dir-all"));
+        out.push(new RtForeignDecl("rnx_fs_remove_all_err", "pub unsafe extern \"C\" fn rnx_fs_remove_all_err(path: *const u8) -> *mut u8", "std-fs-remove-file-dir-all"));
+        out.push(new RtForeignDecl("rnx_fs_remove_err", "pub unsafe extern \"C\" fn rnx_fs_remove_err(path: *const u8) -> *mut u8", "std-fs-remove-file-dir"));
+        out.push(new RtForeignDecl("rnx_fs_rename_err", "pub unsafe extern \"C\" fn rnx_fs_rename_err(from: *const u8, to: *const u8) -> *mut u8", "std-fs-rename"));
+        out.push(new RtForeignDecl("rnx_fs_stat", "pub unsafe extern \"C\" fn rnx_fs_stat(path: *const u8) -> *mut u8", "std-fs-symlink-metadata"));
+        out.push(new RtForeignDecl("rnx_fs_stat_err", "pub unsafe extern \"C\" fn rnx_fs_stat_err(path: *const u8) -> *mut u8", "std-fs-symlink-metadata"));
+        out.push(new RtForeignDecl("rnx_fs_symlink_err", "pub unsafe extern \"C\" fn rnx_fs_symlink_err(target: *const u8, link: *const u8) -> *mut u8", "std-os-unix-fs-symlink"));
+        out.push(new RtForeignDecl("rnx_fs_truncate_err", "pub unsafe extern \"C\" fn rnx_fs_truncate_err(path: *const u8, len: i64) -> *mut u8", "std-fs-openoptions-set-len"));
+        out.push(new RtForeignDecl("rnx_fs_write_bytes", "pub unsafe extern \"C\" fn rnx_fs_write_bytes(path: *const u8, buf: *mut u8, mode: i64) -> i64", "std-fs-openoptions-write-all"));
+        out.push(new RtForeignDecl("rnx_fs_write_bytes_err", "pub unsafe extern \"C\" fn rnx_fs_write_bytes_err(path: *const u8, buf: *mut u8, mode: i64) -> *mut u8", "std-fs-openoptions-write-all"));
+        out.push(new RtForeignDecl("rnx_fs_write_text", "pub unsafe extern \"C\" fn rnx_fs_write_text(path: *const u8, text: *const u8, mode: i64) -> i64", "std-fs-openoptions-write-all"));
+        out.push(new RtForeignDecl("rnx_fs_write_text_err", "pub unsafe extern \"C\" fn rnx_fs_write_text_err(path: *const u8, text: *const u8, mode: i64) -> *mut u8", "std-fs-openoptions-write-all"));
+        return out;
+    }
+
+    static fn count(): Int {
+        return RtFsForeignDecls.all().length();
+    }
+
+    static fn mmapCount(): Int {
+        let decls = RtFsForeignDecls.all();
+        let n = 0;
+        let i = 0;
+        while i < decls.length() {
+            if decls[i].symbol.indexOf("rnx_fs_mmap") == 0 {
+                n = n + 1;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    static fn nonMmapCount(): Int {
+        return RtFsForeignDecls.count() - RtFsForeignDecls.mmapCount();
+    }
+
+    static fn indexOfSymbol(symbol: String): Int {
+        let decls = RtFsForeignDecls.all();
+        let i = 0;
+        while i < decls.length() {
+            if decls[i].symbol == symbol {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    static fn signatureOf(symbol: String): String {
+        let idx = RtFsForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtFsForeignDecls.all()[idx].signature;
+    }
+
+    static fn underlyingOf(symbol: String): String {
+        let idx = RtFsForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtFsForeignDecls.all()[idx].underlying;
+    }
+
+    static fn isUnsafe(symbol: String): Bool {
+        let sig = RtFsForeignDecls.signatureOf(symbol);
+        return sig.indexOf("pub unsafe extern") == 0;
+    }
+
+    static fn dumpText(): String {
+        let decls = RtFsForeignDecls.all();
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < decls.length() {
+            parts.push(decls[i].text());
+            i = i + 1;
+        }
+        if parts.length() == 0 {
+            return "";
+        }
+        return parts.join("\n") + "\n";
+    }
+}
+
+export class RtControlForeignDecls {
+    static fn all(): Array<RtForeignDecl> {
+        let out: Array<RtForeignDecl> = [];
+        out.push(new RtForeignDecl("_longjmp", "fn _longjmp(env: *mut u8, val: i32) -> !;", "libc:_longjmp"));
+        out.push(new RtForeignDecl("longjmp", "fn longjmp(env: *mut u8, val: i32) -> !;", "libc:longjmp"));
+        return out;
+    }
+
+    static fn count(): Int {
+        return RtControlForeignDecls.all().length();
+    }
+
+    static fn indexOfSymbol(symbol: String): Int {
+        let decls = RtControlForeignDecls.all();
+        let i = 0;
+        while i < decls.length() {
+            if decls[i].symbol == symbol {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    static fn signatureOf(symbol: String): String {
+        let idx = RtControlForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtControlForeignDecls.all()[idx].signature;
+    }
+
+    static fn underlyingOf(symbol: String): String {
+        let idx = RtControlForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtControlForeignDecls.all()[idx].underlying;
+    }
+
+    static fn isUnsafe(symbol: String): Bool {
+        return RtControlForeignDecls.indexOfSymbol(symbol) >= 0;
+    }
+
+    static fn dumpText(): String {
+        let decls = RtControlForeignDecls.all();
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < decls.length() {
+            parts.push(decls[i].text());
+            i = i + 1;
+        }
+        if parts.length() == 0 {
+            return "";
+        }
+        return parts.join("\n") + "\n";
+    }
+}

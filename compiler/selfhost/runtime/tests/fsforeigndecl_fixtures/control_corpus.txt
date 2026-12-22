@@ -1,0 +1,2 @@
+_longjmp	fn _longjmp(env: *mut u8, val: i32) -> !;	libc:_longjmp
+longjmp	fn longjmp(env: *mut u8, val: i32) -> !;	libc:longjmp
