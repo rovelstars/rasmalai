@@ -23,12 +23,11 @@
 //! Deferred (each fails with an `AbiUnsupportedItem` reason rather
 //! than emitting divergent code): bitflags conversions, std scalar
 //! conversions (`PathBuf`, `Cow`, durations, string-pair slices),
-//! and the whole Category 3 slice: trait adapters beyond the plain
-//! method-owner receiver, facade class declarations, default and
-//! deref constructor synthesis, and opaque constructor/method
-//! tables from project config. Async promises and `abi.rs` state
-//! globals stay deferred too. See the README for the full
-//! boundary list.
+//! and the rest of the Category 3 surface: facade specialization
+//! unsupported reports, trait adapters beyond the plain
+//! method-owner receiver, and the workspace emission wiring. Async
+//! promises and `abi.rs` state globals stay deferred too. See the
+//! README for the full boundary list.
 import {
     Map,
     Set
@@ -7104,11 +7103,17 @@ class AbiLowerPair {
     let fns: Array<BridgeFn>;
     let unsupported: Array<AbiUnsupportedItem>;
     let opaqueKeys: Array<String>;
+    let structs: Map<String, StructInfo>;
+    let enums: Map<String, EnumInfo>;
+    let opaques: Map<String, OpaqueInfo>;
 
-    init(fns: Array<BridgeFn>, unsupported: Array<AbiUnsupportedItem>, opaqueKeys: Array<String>) {
+    init(fns: Array<BridgeFn>, unsupported: Array<AbiUnsupportedItem>, opaqueKeys: Array<String>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>) {
         this.fns = fns;
         this.unsupported = unsupported;
         this.opaqueKeys = opaqueKeys;
+        this.structs = structs;
+        this.enums = enums;
+        this.opaques = opaques;
     }
 }
 
@@ -9488,12 +9493,18 @@ export class AbiPromisePair {
     let unsupported: Array<AbiUnsupportedItem>;
     let asyncShim: Bool;
     let opaqueKeys: Array<String>;
+    let structs: Map<String, StructInfo>;
+    let enums: Map<String, EnumInfo>;
+    let opaques: Map<String, OpaqueInfo>;
 
-    init(fns: Array<BridgeFn>, unsupported: Array<AbiUnsupportedItem>, asyncShim: Bool, opaqueKeys: Array<String>) {
+    init(fns: Array<BridgeFn>, unsupported: Array<AbiUnsupportedItem>, asyncShim: Bool, opaqueKeys: Array<String>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>) {
         this.fns = fns;
         this.unsupported = unsupported;
         this.asyncShim = asyncShim;
         this.opaqueKeys = opaqueKeys;
+        this.structs = structs;
+        this.enums = enums;
+        this.opaques = opaques;
     }
 }
 
@@ -9830,17 +9841,17 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
         }
         a = a + 1;
     }
-    return new AbiPromisePair(deduped, unsupported, asyncShim, opaques.sortedKeys());
+    return new AbiPromisePair(deduped, unsupported, asyncShim, opaques.sortedKeys(), structsPair.structs, enums, opaques);
 }
 
 fn lowerItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>): AbiLowerPair {
     let core = lowerAbiCore(module, items, monomorphs, null, false, false, null, null, null, null);
-    return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys);
+    return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 
 fn lowerItemsWithHints(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?): AbiLowerPair {
     let core = lowerAbiCore(module, items, monomorphs, hints, false, false, null, null, null, null);
-    return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys);
+    return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 
 fn lowerItemsWithPromise(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?, asyncPromise: Bool): AbiPromisePair {
@@ -15180,12 +15191,12 @@ fn prepareAbiItems(module: String, items: Array<RustItem>, traits: Array<TraitDe
 }
 fn lowerItemsWithTraits(module: String, items: Array<RustItem>, traits: Array<TraitDef>, monomorphs: Array<Array<String>>, hints: AbiState?): AbiLowerPair {
     let core = lowerAbiCore(module, items, monomorphs, hints, false, false, traits, null, null, null);
-    return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys);
+    return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 
 fn lowerItemsWithConfig(module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>, methods: Map<String, Map<String, String>>?): AbiLowerPair {
     let core = lowerAbiCore(module, items, [], null, false, false, null, externals, constructors, methods);
-    return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys);
+    return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 
 enum MethodReceiverKind {
@@ -16113,4 +16124,1440 @@ fn opaqueMethodFnsOf(module: String, externals: Map<String, String>, methods: Ma
         tk = tk + 1;
     }
     return new CtorFnsResult(fns, unsupported);
+}
+
+fn rustLinesOf(text: String): Array<String> {
+    if text.length() == 0 {
+        return[];
+    }
+    let raw = text.split("\n");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < raw.length() {
+        let line = raw[i];
+        if line.length() != 0 && line.charCodeAt(line.length() - 1) == 13 {
+            line = line.slice(0, line.length() - 1);
+        }
+        out.push(line);
+        i = i + 1;
+    }
+    if text.charCodeAt(text.length() - 1) == 10 && out.length() != 0 && out[out.length() - 1] == "" {
+        let trimmed: Array<String> = [];
+        let k = 0;
+        while k < out.length() - 1 {
+            trimmed.push(out[k]);
+            k = k + 1;
+        }
+        return trimmed;
+    }
+    return out;
+}
+
+fn trimEndOfWs(text: String): String {
+    let end = text.length();
+    while end > 0 {
+        let c = text.charCodeAt(end - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    return text.slice(0, end);
+}
+
+fn trimTrailingMarksOf(text: String, mark: String): String {
+    let out = text;
+    while out.endsWith(mark) {
+        out = out.slice(0, out.length() - mark.length());
+    }
+    return out;
+}
+
+fn replaceFirstOf(text: String, target: String, replacement: String): String {
+    let at = text.indexOf(target);
+    if at < 0 {
+        return text;
+    }
+    return text.slice(0, at) + replacement + text.slice(at + target.length(), text.length());
+}
+
+fn stringListHas(xs: Array<String>, value: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sortedUniqueStrings(xs: Array<String>): Array<String> {
+    let sorted: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        let value = xs[i];
+        let pos = 0;
+        while pos < sorted.length() && compareStrings(sorted[pos], value) < 0 {
+            pos = pos + 1;
+        }
+        let next: Array<String> = [];
+        let j = 0;
+        while j <= sorted.length() {
+            if j == pos {
+                next.push(value);
+            }
+            if j < sorted.length() {
+                next.push(sorted[j]);
+            }
+            j = j + 1;
+        }
+        sorted = next;
+        i = i + 1;
+    }
+    let out: Array<String> = [];
+    let k = 0;
+    while k < sorted.length() {
+        if k == 0 || sorted[k] != sorted[k - 1] {
+            out.push(sorted[k]);
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn sortedUniqueInts(xs: Array<Int>): Array<Int> {
+    let sorted: Array<Int> = [];
+    let i = 0;
+    while i < xs.length() {
+        let value = xs[i];
+        let pos = 0;
+        while pos < sorted.length() && sorted[pos] < value {
+            pos = pos + 1;
+        }
+        let next: Array<Int> = [];
+        let j = 0;
+        while j <= sorted.length() {
+            if j == pos {
+                next.push(value);
+            }
+            if j < sorted.length() {
+                next.push(sorted[j]);
+            }
+            j = j + 1;
+        }
+        sorted = next;
+        i = i + 1;
+    }
+    let out: Array<Int> = [];
+    let k = 0;
+    while k < sorted.length() {
+        if k == 0 || sorted[k] != sorted[k - 1] {
+            out.push(sorted[k]);
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn insertAtOf(xs: Array<String>, at: Int, value: String): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i <= xs.length() {
+        if i == at {
+            out.push(value);
+        }
+        if i < xs.length() {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn insertManyAtOf(xs: Array<String>, at: Int, extras: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i <= xs.length() {
+        if i == at {
+            let k = 0;
+            while k < extras.length() {
+                out.push(extras[k]);
+                k = k + 1;
+            }
+        }
+        if i < xs.length() {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn stableSortVariantsOf(variants: Array<OpaqueInfo>): Array<OpaqueInfo> {
+    let out: Array<OpaqueInfo> = [];
+    let i = 0;
+    while i < variants.length() {
+        let value = variants[i];
+        let pos = 0;
+        while pos < out.length() && out[pos].variantIndex < value.variantIndex {
+            pos = pos + 1;
+        }
+        let next: Array<OpaqueInfo> = [];
+        let j = 0;
+        while j <= out.length() {
+            if j == pos {
+                next.push(value);
+            }
+            if j < out.length() {
+                next.push(out[j]);
+            }
+            j = j + 1;
+        }
+        out = next;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn facadeIsTargetOf(rustType: String): String {
+    let t = trimStr(rustType);
+    if t == "bool" {
+        return "Bool";
+    }
+    if t == "f32" || t == "f64" {
+        return "Float";
+    }
+    if t == "str" {
+        return "String";
+    }
+    if isPrimitiveText(rustType) {
+        return "Int";
+    }
+    let parts = rustType.split("<");
+    let base = parts[0];
+    let at = lastDoubleColonIndexOf(base);
+    let seg = base;
+    if at >= 0 {
+        seg = base.slice(at + 2, base.length());
+    }
+    return rnxTypeName(seg);
+}
+
+fn facadeZeroPrimitiveOf(rnxType: String): String {
+    if rnxType == "Float" {
+        return "0.0";
+    }
+    if rnxType == "Bool" {
+        return "false";
+    }
+    if rnxType == "String" {
+        return "\"\"";
+    }
+    if rnxType.endsWith("?") {
+        return "null";
+    }
+    return "0";
+}
+
+fn nonzeroValidatedParamsOf(bridgeCode: String): Array<String> {
+    let marker = "parameter `";
+    let names: Array<String> = [];
+    let rest = bridgeCode;
+    let at = rest.indexOf(marker);
+    while at >= 0 {
+        let after = rest.slice(at + marker.length(), rest.length());
+        let end = after.indexOf("`");
+        if end >= 0 && after.slice(end, after.length()).startsWith("` must be non-zero") {
+            names.push(after.slice(0, end));
+        }
+        rest = rest.slice(at + 1, rest.length());
+        at = rest.indexOf(marker);
+    }
+    return sortedUniqueStrings(names);
+}
+
+fn facadeCtorDefaultOf(enums: Map<String, EnumInfo>, structs: Map<String, StructInfo>, opaques: Map<String, OpaqueInfo>, rnxType: String): String? {
+    let ty = rnxType.trim();
+    if ty.endsWith("?") {
+        return "null";
+    }
+    if ty == "Float" {
+        return "0.0";
+    }
+    if ty == "Bool" {
+        return "false";
+    }
+    if ty == "String" {
+        return "\"\"";
+    }
+    if ty == "Int" {
+        return "0";
+    }
+    if ty.startsWith("fn(") {
+        return "0";
+    }
+    if ty.contains("<") || ty.contains("[") || ty.contains("|") || ty.contains(".") {
+        return null;
+    }
+    if opaques.has(ty) {
+        return null;
+    }
+    let okeys = opaques.sortedKeys();
+    let oi = 0;
+    while oi < okeys.length() {
+        let info = opaques.get(okeys[oi]) as OpaqueInfo;
+        if info.facadeName == ty || info.rnxName == ty {
+            return null;
+        }
+        oi = oi + 1;
+    }
+    let einfo = enums.get(ty);
+    if einfo != null {
+        let info = einfo as EnumInfo;
+        let unit = "";
+        let vi = 0;
+        while vi < info.variants.length() {
+            let variant = info.variants[vi];
+            if variant.fields.length() == 0 && variant.name != "None" {
+                unit = variant.name;
+                break;
+            }
+            vi = vi + 1;
+        }
+        if unit.length() == 0 {
+            let vi2 = 0;
+            while vi2 < info.variants.length() {
+                if info.variants[vi2].fields.length() == 0 {
+                    unit = info.variants[vi2].name;
+                    break;
+                }
+                vi2 = vi2 + 1;
+            }
+        }
+        if unit.length() == 0 {
+            return null;
+        }
+        return ty + "." + unit;
+    }
+    let sinfo = structs.get(ty);
+    if sinfo != null {
+        let info = sinfo as StructInfo;
+        if info.bitflags != null {
+            return null;
+        }
+        let fields: Array<String> = [];
+        let fi = 0;
+        while fi < info.fields.length() {
+            let field = info.fields[fi];
+            let value = facadeCtorDefaultOf(enums, structs, opaques, field.rnxType);
+            if value == null {
+                return null;
+            }
+            fields.push(value as String);
+            fi = fi + 1;
+        }
+        return ty + "(" + fields.join(", ") + ")";
+    }
+    return null;
+}
+
+fn facadeZeroOf(enums: Map<String, EnumInfo>, structs: Map<String, StructInfo>, opaques: Map<String, OpaqueInfo>, rnxType: String): String {
+    let value = facadeCtorDefaultOf(enums, structs, opaques, rnxType);
+    if value != null {
+        return value as String;
+    }
+    return facadeZeroPrimitiveOf(rnxType);
+}
+
+fn noopCallbackExprOf(param: String): String {
+    if !param.startsWith("fn(") {
+        return "((__rnx_noop: Int): Void => \{ })";
+    }
+    let rest = param.slice(3, param.length());
+    let close = rest.indexOf(")");
+    if close < 0 {
+        return "((__rnx_noop: Int): Void => \{ })";
+    }
+    let argsText = rest.slice(0, close);
+    let after = rest.slice(close + 1, rest.length());
+    let count = 0;
+    if argsText.trim().length() != 0 {
+        count = argsText.split(",").length();
+    }
+    let args: Array<String> = [];
+    let i = 0;
+    while i < count {
+        args.push("__rnx_noop" + i.toString() + ": Int");
+        i = i + 1;
+    }
+    let ret = "Void";
+    let trimmed = after.trim();
+    if trimmed.startsWith(":") {
+        ret = trimmed.slice(1, trimmed.length()).trim();
+    }
+    let zero = "";
+    if ret == "Int" {
+        zero = " return 0";
+    } else if ret == "Float" || ret == "Double" {
+        zero = " return 0.0";
+    } else if ret == "Bool" {
+        zero = " return false";
+    } else if ret == "String" {
+        zero = " return \"\"";
+    } else if ret.endsWith("?") {
+        zero = " return null";
+    }
+    return "((" + args.join(", ") + "): " + ret + " => \{" + zero + " })";
+}
+
+fn facadeTypeOf(ty: String, variant: OpaqueInfo, tparams: Array<String>, index: Int): String {
+    if index >= 0 && index < variant.genericTypes.length() {
+        if ty == facadeIsTargetOf(variant.genericTypes[index]) {
+            if index < tparams.length() {
+                return tparams[index];
+            }
+            return ty;
+        }
+    }
+    return ty;
+}
+
+fn outSlotsPreludeOf(f: BridgeFn): String? {
+    let hasSlots = false;
+    let ni = 0;
+    while ni < f.nativeArgs.length() {
+        if f.nativeArgs[ni] == "out_slots.handle" {
+            hasSlots = true;
+        }
+        ni = ni + 1;
+    }
+    if !hasSlots {
+        return null;
+    }
+    let lines = rustLinesOf(f.wrapperBody);
+    let li = 0;
+    while li < lines.length() {
+        if trimLeadingSpaces(lines[li]).startsWith("let out_slots = ") {
+            return lines[li].trim();
+        }
+        li = li + 1;
+    }
+    return null;
+}
+
+fn facadeCastTargetsOf(f: BridgeFn, variant: OpaqueInfo, tparams: Array<String>): Map<String, String> {
+    let out = new Map<String, String>();
+    let pi = 0;
+    while pi < f.facadeParams.length() {
+        let param = f.facadeParams[pi];
+        let slot = f.facadeTypeParams.get(param.name);
+        if param.name == param.slotName && slot != null {
+            let mapped = facadeTypeOf(param.rnxType, variant, tparams, slot as Int);
+            if mapped != param.rnxType {
+                out.set(param.name, param.rnxType);
+            }
+        }
+        pi = pi + 1;
+    }
+    return out;
+}
+
+fn facadeRebindNameOf(name: String): String {
+    return "__facade_" + name;
+}
+
+fn facadeNativeCallOf(f: BridgeFn, variant: OpaqueInfo, tparams: Array<String>): String {
+    let casts = facadeCastTargetsOf(f, variant, tparams);
+    let args: Array<String> = [];
+    let ai = 0;
+    while ai < f.nativeArgs.length() {
+        let arg = f.nativeArgs[ai];
+        let ty = casts.get(arg);
+        if ty != null {
+            args.push(facadeRebindNameOf(arg) + " as " + (ty as String));
+        } else {
+            args.push(arg);
+        }
+        ai = ai + 1;
+    }
+    return f.nativeAlias + "(" + args.join(", ") + ")";
+}
+
+fn facadeTagCheckOf(f: BridgeFn, variant: OpaqueInfo): String {
+    let checks: Array<String> = [];
+    let pi = 0;
+    while pi < f.facadeParams.length() {
+        let param = f.facadeParams[pi];
+        let slot = f.facadeTypeParams.get(param.name);
+        if slot != null {
+            let rustType = "";
+            let idx = slot as Int;
+            if idx >= 0 && idx < variant.genericTypes.length() {
+                rustType = variant.genericTypes[idx];
+            }
+            checks.push(param.name + " is " + facadeIsTargetOf(rustType));
+        }
+        pi = pi + 1;
+    }
+    return checks.join(" && ");
+}
+
+fn dispatchChainOf(branches: Array<Array<String>>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < branches.length() {
+        if i == 0 {
+            parts.push("if " + branches[i][0] + " " + branches[i][1]);
+        } else {
+            parts.push(" else if " + branches[i][0] + " " + branches[i][1]);
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn signatureParamsOf(line: String): String {
+    let start = line.indexOf("(");
+    if start < 0 {
+        return "";
+    }
+    let depth = 0;
+    let i = start;
+    while i < line.length() {
+        let ch = line.slice(i, i + 1);
+        if ch == "(" {
+            depth = depth + 1;
+        } else if ch == ")" {
+            depth = depth - 1;
+            if depth == 0 {
+                return line.slice(start + 1, i).trim();
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn firstLineStartingWith(lines: Array<String>, prefix: String): String? {
+    let li = 0;
+    while li < lines.length() {
+        if trimLeadingSpaces(lines[li]).startsWith(prefix) {
+            return lines[li];
+        }
+        li = li + 1;
+    }
+    return null;
+}
+
+fn retainedBufferViewsOf(info: OpaqueInfo, fnIndex: BridgeFnIndex): Array<String> {
+    let ownerFns = fnIndex.ownerFns(info.rnxName);
+    let ctor = null as BridgeFn?;
+    let fi = 0;
+    while fi < ownerFns.length() {
+        let f = ownerFns[fi];
+        let hasView = false;
+        let bi = 0;
+        while bi < f.bufferTypes.length() {
+            if f.bufferTypes[bi].endsWith("View") {
+                hasView = true;
+            }
+            bi = bi + 1;
+        }
+        if f.isStatic && hasView && f.wrapperBody.contains("new " + info.rnxName + "(result") {
+            ctor = f;
+            break;
+        }
+        fi = fi + 1;
+    }
+    if ctor == null {
+        return[];
+    }
+    let line = firstLineStartingWith(rustLinesOf((ctor as BridgeFn).wrapperBody), "fn ");
+    if line == null {
+        return[];
+    }
+    let params = splitParamsOf(signatureParamsOf(line as String));
+    let views: Array<String> = [];
+    let pi = 0;
+    while pi < params.length() {
+        let param = params[pi];
+        let at = param.indexOf(":");
+        if at >= 0 {
+            let ty = param.slice(at + 1, param.length()).trim();
+            ty = trimTrailingMarksOf(ty, "?");
+            if ty.endsWith("View") {
+                views.push(ty);
+            }
+        }
+        pi = pi + 1;
+    }
+    return views;
+}
+
+fn destroyAliasIxOf(info: OpaqueInfo, fnIndex: BridgeFnIndex): String {
+    let found = fnIndex.bySymbol.get(info.destroySymbol);
+    if found == null {
+        found = fnIndex.byRnxName.get(info.destroyAlias);
+    }
+    if found != null {
+        let alias = (found as BridgeFn).nativeAlias;
+        if alias.length() != 0 {
+            return alias;
+        }
+    }
+    return info.destroyAlias;
+}
+
+fn facadeBufferViewOf(f: BridgeFn): String? {
+    if f.facadeResultType != "Int" {
+        return null;
+    }
+    let lines = rustLinesOf(f.wrapperBody);
+    let li = 0;
+    while li < lines.length() {
+        let trimmed = lines[li].trim();
+        if trimmed.endsWith("fromHandle(result)") {
+            if !trimmed.startsWith("return ") {
+                return null;
+            }
+            return trimmed.slice(7, trimmed.length() - 19);
+        }
+        li = li + 1;
+    }
+    return null;
+}
+
+fn facadeOpaqueHandleOnGenericOf(f: BridgeFn, variant: OpaqueInfo, tparams: Array<String>): Bool {
+    let pi = 0;
+    while pi < f.facadeParams.length() {
+        let param = f.facadeParams[pi];
+        let slot = f.facadeTypeParams.get(param.name);
+        let mapped = facadeTypeOf(param.rnxType, variant, tparams, slot == null? -1: slot as Int);
+        let inParams = false;
+        let ti = 0;
+        while ti < tparams.length() {
+            if tparams[ti] == mapped {
+                inParams = true;
+            }
+            ti = ti + 1;
+        }
+        if inParams {
+            let needle = param.name + ".handle";
+            let ai = 0;
+            while ai < f.nativeArgs.length() {
+                if f.nativeArgs[ai] == needle {
+                    return true;
+                }
+                ai = ai + 1;
+            }
+        }
+        pi = pi + 1;
+    }
+    return false;
+}
+
+fn opaqueForRustPathOf(opaques: Map<String, OpaqueInfo>, rust: String): OpaqueInfo? {
+    let target = trimCratePrefixes(rust);
+    let keys = opaques.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = opaques.get(keys[ki]) as OpaqueInfo;
+        if trimCratePrefixes(info.rustPath) == target {
+            return info;
+        }
+        ki = ki + 1;
+    }
+    return null;
+}
+
+class BridgeFnIndex {
+    let fns: Array<BridgeFn>;
+    let byOwner: Map<String, Array<Int>>;
+    let byOwnerName: Map<String, BridgeFn>;
+    let bySymbol: Map<String, BridgeFn>;
+    let byRnxName: Map<String, BridgeFn>;
+
+    init(fns: Array<BridgeFn>) {
+        this.fns = fns;
+        this.byOwner = new Map<String, Array<Int>>();
+        this.byOwnerName = new Map<String, BridgeFn>();
+        this.bySymbol = new Map<String, BridgeFn>();
+        this.byRnxName = new Map<String, BridgeFn>();
+        let oi = 0;
+        while oi < fns.length() {
+            let function = fns[oi];
+            if function.owner != null {
+                pushOrd(this.byOwner, function.owner as String, oi);
+                let key = tupleKey2(function.owner as String, function.rnxName);
+                if !this.byOwnerName.has(key) {
+                    this.byOwnerName.set(key, function);
+                }
+            }
+            if !this.bySymbol.has(function.symbol) {
+                this.bySymbol.set(function.symbol, function);
+            }
+            if !this.byRnxName.has(function.rnxName) {
+                this.byRnxName.set(function.rnxName, function);
+            }
+            oi = oi + 1;
+        }
+    }
+
+    ownerFns(owner: String): Array<BridgeFn> {
+        let out: Array<BridgeFn> = [];
+        let bucket = this.byOwner.get(owner);
+        if bucket != null {
+            let ords = bucket as Array<Int>;
+            let i = 0;
+            while i < ords.length() {
+                out.push(this.fns[ords[i]]);
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    mergedOwnerFns(owners: Array<String>): Array<BridgeFn> {
+        let ordinals: Array<Int> = [];
+        let oi = 0;
+        while oi < owners.length() {
+            let bucket = this.byOwner.get(owners[oi]);
+            if bucket != null {
+                let ords = bucket as Array<Int>;
+                let i = 0;
+                while i < ords.length() {
+                    ordinals.push(ords[i]);
+                    i = i + 1;
+                }
+            }
+            oi = oi + 1;
+        }
+        let sorted = sortedUniqueInts(ordinals);
+        let out: Array<BridgeFn> = [];
+        let si = 0;
+        while si < sorted.length() {
+            out.push(this.fns[sorted[si]]);
+            si = si + 1;
+        }
+        return out;
+    }
+}
+
+fn concreteClassDeclarationNamedOf(className: String, info: OpaqueInfo, fnIndex: BridgeFnIndex, specialization: Array<String>?, enums: Map<String, EnumInfo>, structs: Map<String, StructInfo>, opaques: Map<String, OpaqueInfo>): String {
+    let parts: Array<String> = [];
+    if info.doc.length() != 0 {
+        parts.push(docsToRnx(info.doc));
+    }
+    if specialization != null {
+        let spec = specialization as Array<String>;
+        parts.push("#[RustSpecialization(" + spec[0] + ", " + spec[1] + ")]\n");
+    }
+    let retainedViews = retainedBufferViewsOf(info, fnIndex);
+    parts.push("export class " + className + " \{\n");
+    parts.push("    let handle: Int;\n");
+    let vi = 0;
+    while vi < retainedViews.length() {
+        parts.push("    let __buf" + vi.toString() + ": " + retainedViews[vi] + "?;\n");
+        vi = vi + 1;
+    }
+    let retainedParams: Array<String> = [];
+    vi = 0;
+    while vi < retainedViews.length() {
+        retainedParams.push("__buf" + vi.toString() + ": " + retainedViews[vi] + "? = null");
+        vi = vi + 1;
+    }
+    let retainedAssignments: Array<String> = [];
+    vi = 0;
+    while vi < retainedViews.length() {
+        retainedAssignments.push("        this.__buf" + vi.toString() + " = __buf" + vi.toString() + "\n");
+        vi = vi + 1;
+    }
+    let constructor = null as BridgeFn?;
+    let ownerFns = fnIndex.ownerFns(info.rnxName);
+    let fi = 0;
+    while fi < ownerFns.length() {
+        let f = ownerFns[fi];
+        if f.rnxName == "create" && !f.facadeResultType.endsWith("?") && !f.facadeResultType.startsWith("Result<") && !f.wrapperBody.contains("out_slots") {
+            constructor = f;
+            break;
+        }
+        fi = fi + 1;
+    }
+    let usesBufferInit = retainedViews.length() != 0;
+    let ctorDefaults = null as Array<Array<String>>?;
+    if constructor != null && !usesBufferInit {
+        let ctor = constructor as BridgeFn;
+        let nonzeroParams = nonzeroValidatedParamsOf(ctor.bridgeCode);
+        let sigLine = firstLineStartingWith(rustLinesOf(ctor.wrapperBody), "fn ");
+        if sigLine != null {
+            let parsed = splitParamsOf(signatureParamsOf(sigLine as String));
+            let values: Array<Array<String>> = [];
+            let ok = true;
+            let pi = 0;
+            while pi < parsed.length() {
+                let param = parsed[pi];
+                if param.contains(":") {
+                    let at = param.indexOf(":");
+                    let name = param.slice(0, at).trim();
+                    let ty = param.slice(at + 1, param.length()).trim();
+                    let value = facadeCtorDefaultOf(enums, structs, opaques, ty);
+                    if value == null {
+                        ok = false;
+                    } else {
+                        let v = value as String;
+                        if v == "0" && stringListHas(nonzeroParams, name) {
+                            v = "1";
+                        }
+                        values.push([v, ty]);
+                    }
+                }
+                pi = pi + 1;
+            }
+            if ok {
+                ctorDefaults = values;
+            }
+        }
+    }
+    let promotable = constructor != null && !usesBufferInit && ctorDefaults != null;
+    if promotable {
+        let ctor = constructor as BridgeFn;
+        let sigLine = firstLineStartingWith(rustLinesOf(ctor.wrapperBody), "fn ");
+        let signatureLine = "";
+        if sigLine != null {
+            signatureLine = sigLine as String;
+        }
+        let rawParams = signatureParamsOf(signatureLine);
+        let params = "";
+        if rawParams != ": Void" && rawParams.length() != 0 {
+            params = rawParams;
+        }
+        parts.push("    init(" + params + ") \{\n");
+        let assignAfterCallback = false;
+        let lines = rustLinesOf(ctor.wrapperBody);
+        let li = 0;
+        while li < lines.length() {
+            let line = lines[li];
+            if line != "}" {
+                let tl = line.trim();
+                let skip = tl.startsWith("static fn ") || tl.startsWith("fn ") || tl.startsWith("return ") || tl.startsWith("/**") || tl.startsWith("*") || tl.startsWith("*/");
+                if !skip {
+                    if tl.startsWith("let result") {
+                        parts.push("        let result = 0\n");
+                    } else if tl.startsWith("unsafe \{") {
+                        parts.push("        ");
+                        parts.push(tl);
+                        parts.push("\n");
+                        assignAfterCallback = tl.contains("=>");
+                        if !assignAfterCallback {
+                            parts.push("        this.handle = result\n");
+                        }
+                    } else {
+                        parts.push("        ");
+                        parts.push(tl);
+                        parts.push("\n");
+                    }
+                }
+            }
+            li = li + 1;
+        }
+        if assignAfterCallback {
+            parts.push("        this.handle = result\n");
+        }
+        parts.push("    }\n");
+    } else if usesBufferInit {
+        let separator = "";
+        if retainedParams.length() != 0 {
+            separator = ", ";
+        }
+        parts.push("    init(handle: Int" + separator + retainedParams.join(", ") + ") \{\n");
+        parts.push("        this.handle = handle\n");
+        let ra = 0;
+        while ra < retainedAssignments.length() {
+            parts.push(retainedAssignments[ra]);
+            ra = ra + 1;
+        }
+        parts.push("    }\n");
+    } else {
+        parts.push("    init(handle: Int) \{ this.handle = handle }\n");
+    }
+    let destroyAlias = destroyAliasIxOf(info, fnIndex);
+    parts.push("    deinit \{ if this.handle != 0 \{ unsafe \{ " + destroyAlias + "(this.handle) } } }\n");
+    if ctorDefaults != null {
+        let values = ctorDefaults as Array<Array<String>>;
+        let argsText: Array<String> = [];
+        let vi2 = 0;
+        while vi2 < values.length() {
+            let pair = values[vi2];
+            if pair[1].startsWith("fn(") {
+                argsText.push(noopCallbackExprOf(pair[1]));
+            } else {
+                argsText.push(pair[0]);
+            }
+            vi2 = vi2 + 1;
+        }
+        parts.push("    static fn wrap(handle: Int): " + className + " \{\n        let out = new " + className + "(" + argsText.join(", ") + ")\n        let old = out.handle\n        out.handle = handle\n        if old != 0 \{ unsafe \{ " + destroyAlias + "(old) } }\n        return out\n    }\n");
+    } else {
+        parts.push("    static fn wrap(handle: Int): " + className + " \{ return new " + className + "(handle) }\n");
+    }
+    let emitted: Array<String> = [];
+    fi = 0;
+    while fi < ownerFns.length() {
+        let function = ownerFns[fi];
+        fi = fi + 1;
+        let skipCreate = function.rnxName == "create" && promotable;
+        if skipCreate {
+            pass;
+        } else if stringListHas(emitted, function.rnxName) {
+            pass;
+        } else {
+            emitted.push(function.rnxName);
+            let bodyLines = rustLinesOf(trimEndOfWs(function.wrapperBody));
+            let li2 = 0;
+            while li2 < bodyLines.length() {
+                let line = bodyLines[li2];
+                parts.push("    ");
+                if function.isStatic && trimLeadingSpaces(line).startsWith("fn ") {
+                    parts.push("static ");
+                }
+                let tl = trimLeadingSpaces(line);
+                if !(function.isStatic && tl == "return this") {
+                    let outLine = tl;
+                    if function.rnxName == "poll" {
+                        outLine = replaceFirstOf(tl, "fn poll(", "fn pollNative(");
+                    }
+                    parts.push(outLine);
+                    parts.push("\n");
+                }
+                li2 = li2 + 1;
+            }
+        }
+    }
+    parts.push("}\n\n");
+    return parts.join("");
+}
+
+fn facadeSigOf(f: BridgeFn, variant: OpaqueInfo, tparams: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let pi = 0;
+    while pi < f.facadeParams.length() {
+        let param = f.facadeParams[pi];
+        let slot = f.facadeTypeParams.get(param.name);
+        out.push(param.name);
+        out.push(facadeTypeOf(param.rnxType, variant, tparams, slot == null? -1: slot as Int));
+        pi = pi + 1;
+    }
+    out.push(facadeTypeOf(f.facadeResultType, variant, tparams, f.hasFacadeResultTypeParam? f.facadeResultTypeParam: -1));
+    return out;
+}
+
+fn facadeClassDeclarationOf(facadeName: String, variants: Array<OpaqueInfo>, fnIndex: BridgeFnIndex, opaques: Map<String, OpaqueInfo>, enums: Map<String, EnumInfo>, structs: Map<String, StructInfo>): String {
+    let first = variants[0];
+    let tparams: Array<String> = [];
+    if first.typeParams.length() == 0 {
+        let ti = 0;
+        while ti < first.genericTypes.length() {
+            tparams.push("T" + ti.toString());
+            ti = ti + 1;
+        }
+    } else {
+        tparams = copyList(first.typeParams);
+    }
+    let tparamText = "";
+    if tparams.length() != 0 {
+        tparamText = "<" + tparams.join(", ") + ">";
+    }
+    let parts: Array<String> = [];
+    if first.doc.length() != 0 {
+        parts.push(docsToRnx(first.doc));
+    }
+    parts.push("export class " + facadeName + tparamText + " \{\n");
+    parts.push("    let handle: Int;\n");
+    parts.push("    let tag: Int;\n");
+    let ctorFns: Array<BridgeFn> = [];
+    let ctorIndices: Array<Int> = [];
+    let vidx = 0;
+    while vidx < variants.length() {
+        let info = variants[vidx];
+        let f = fnIndex.byOwnerName.get(tupleKey2(info.rnxName, "create"));
+        if f != null {
+            let ctorFn = f as BridgeFn;
+            let opaqueParam = false;
+            let tpKeys = ctorFn.facadeTypeParams.sortedKeys();
+            let tk = 0;
+            while tk < tpKeys.length() {
+                let slot = ctorFn.facadeTypeParams.get(tpKeys[tk]) as Int;
+                if slot >= 0 && slot < info.genericTypes.length() {
+                    if opaqueForRustPathOf(opaques, info.genericTypes[slot]) != null {
+                        opaqueParam = true;
+                    }
+                }
+                tk = tk + 1;
+            }
+            if !opaqueParam && facadeOpaqueHandleOnGenericOf(ctorFn, info, tparams) {
+                opaqueParam = true;
+            }
+            let safeDefaults = true;
+            let pi = 0;
+            while pi < ctorFn.facadeParams.length() {
+                if facadeCtorDefaultOf(enums, structs, opaques, ctorFn.facadeParams[pi].rnxType) == null {
+                    safeDefaults = false;
+                }
+                pi = pi + 1;
+            }
+            if !opaqueParam && safeDefaults {
+                ctorFns.push(ctorFn);
+                ctorIndices.push(vidx);
+            }
+        }
+        vidx = vidx + 1;
+    }
+    if ctorFns.length() == variants.length() {
+        let ctor = ctorFns[0];
+        let paramTexts: Array<String> = [];
+        let pi2 = 0;
+        while pi2 < ctor.facadeParams.length() {
+            let param = ctor.facadeParams[pi2];
+            let slot = ctor.facadeTypeParams.get(param.name);
+            paramTexts.push(param.name + ": " + facadeTypeOf(param.rnxType, first, tparams, slot == null? -1: slot as Int));
+            pi2 = pi2 + 1;
+        }
+        parts.push("    init(" + paramTexts.join(", ") + ") \{\n");
+        parts.push("        let tag = 0\n");
+        let ci = 0;
+        while ci < ctorFns.length() {
+            let check = facadeTagCheckOf(ctorFns[ci], variants[ctorIndices[ci]]);
+            if check.length() != 0 {
+                parts.push("        if " + check + " \{ tag = " + ci.toString() + " }\n");
+            }
+            ci = ci + 1;
+        }
+        let branches: Array<Array<String>> = [];
+        ci = 0;
+        while ci < ctorFns.length() {
+            let call = facadeNativeCallOf(ctorFns[ci], variants[ctorIndices[ci]], tparams);
+            branches.push(["tag == " + ci.toString(), "\{ unsafe \{ result = " + call + " } }"]);
+            ci = ci + 1;
+        }
+        let slotsLine = "";
+        let foundSlots = false;
+        ci = 0;
+        while ci < ctorFns.length() && !foundSlots {
+            let pre = outSlotsPreludeOf(ctorFns[ci]);
+            if pre != null {
+                slotsLine = pre as String;
+                foundSlots = true;
+            }
+            ci = ci + 1;
+        }
+        if !foundSlots {
+            slotsLine = "let out_slots = ByteBuffer.allocate(16)";
+        }
+        let rebindNames: Array<String> = [];
+        ci = 0;
+        while ci < ctorFns.length() {
+            let targets = facadeCastTargetsOf(ctorFns[ci], variants[ctorIndices[ci]], tparams);
+            let tkeys = targets.sortedKeys();
+            let tk2 = 0;
+            while tk2 < tkeys.length() {
+                rebindNames.push(tkeys[tk2]);
+                tk2 = tk2 + 1;
+            }
+            ci = ci + 1;
+        }
+        let sortedRebinds = sortedUniqueStrings(rebindNames);
+        parts.push("        " + slotsLine + "\n        let result = 0\n");
+        let rb = 0;
+        while rb < sortedRebinds.length() {
+            parts.push("        let " + facadeRebindNameOf(sortedRebinds[rb]) + ": Any = " + sortedRebinds[rb] + "\n");
+            rb = rb + 1;
+        }
+        parts.push("        " + dispatchChainOf(branches) + "\n");
+        parts.push("        this.handle = result\n        this.tag = tag\n    }\n");
+    } else {
+        parts.push("    init(handle: Int, tag: Int) \{ this.handle = handle; this.tag = tag }\n");
+    }
+    let destroyBranches: Array<Array<String>> = [];
+    let vidx2 = 0;
+    while vidx2 < variants.length() {
+        let alias = destroyAliasIxOf(variants[vidx2], fnIndex);
+        destroyBranches.push(["this.tag == " + vidx2.toString(), "\{ unsafe \{ " + alias + "(this.handle) } }"]);
+        vidx2 = vidx2 + 1;
+    }
+    parts.push("    deinit \{ if this.handle != 0 \{ " + dispatchChainOf(destroyBranches) + " } }\n");
+    if ctorFns.length() == variants.length() {
+        let facadeNonzero = nonzeroValidatedParamsOf(ctorFns[0].bridgeCode);
+        let defaultTexts: Array<String> = [];
+        let pi3 = 0;
+        while pi3 < ctorFns[0].facadeParams.length() {
+            let param = ctorFns[0].facadeParams[pi3];
+            let value = facadeZeroOf(enums, structs, opaques, param.rnxType);
+            if value == "0" && stringListHas(facadeNonzero, param.name) {
+                value = "1";
+            }
+            defaultTexts.push(value);
+            pi3 = pi3 + 1;
+        }
+        let alias0 = destroyAliasIxOf(variants[0], fnIndex);
+        parts.push("    static fn wrap(handle: Int, tag: Int): " + facadeName + tparamText + " \{\n        let out = new " + facadeName + "(" + defaultTexts.join(", ") + ")\n        let old = out.handle\n        out.handle = handle\n        out.tag = tag\n        unsafe \{ " + alias0 + "(old) }\n        return out\n    }\n");
+    } else {
+        parts.push("    static fn wrap(handle: Int, tag: Int): " + facadeName + tparamText + " \{ return new " + facadeName + "(handle, tag) }\n");
+    }
+    let ownerNames: Array<String> = [];
+    let vidx3 = 0;
+    while vidx3 < variants.length() {
+        ownerNames.push(variants[vidx3].rnxName);
+        vidx3 = vidx3 + 1;
+    }
+    let merged = fnIndex.mergedOwnerFns(ownerNames);
+    let createFn = null as BridgeFn?;
+    let mi = 0;
+    while mi < merged.length() {
+        let f = merged[mi];
+        if rnxIdent(f.rnxName) == "create" && f.wrapperBody.length() != 0 {
+            createFn = f;
+            break;
+        }
+        mi = mi + 1;
+    }
+    if createFn != null {
+        let f = createFn as BridgeFn;
+        let variantIndex = 0;
+        let vidx4 = 0;
+        while vidx4 < variants.length() {
+            if f.owner != null && f.owner == variants[vidx4].rnxName {
+                variantIndex = vidx4;
+                break;
+            }
+            vidx4 = vidx4 + 1;
+        }
+        let firstFlag = true;
+        let lines = rustLinesOf(trimEndOfWs(f.wrapperBody));
+        let li3 = 0;
+        while li3 < lines.length() {
+            let line = lines[li3];
+            parts.push("    ");
+            if firstFlag && trimLeadingSpaces(line).startsWith("fn ") {
+                parts.push("static ");
+            }
+            let tl = trimLeadingSpaces(line);
+            if tl.startsWith("return new ") {
+                parts.push("return new " + facadeName + "(result, " + variantIndex.toString() + ")\n");
+            } else {
+                parts.push(tl);
+                parts.push("\n");
+            }
+            firstFlag = false;
+            li3 = li3 + 1;
+        }
+    }
+    let methodNames: Array<String> = [];
+    mi = 0;
+    while mi < merged.length() {
+        let f = merged[mi];
+        if rnxIdent(f.rnxName) != "create" {
+            methodNames.push(f.rnxName);
+        }
+        mi = mi + 1;
+    }
+    let sortedMethodNames = sortedUniqueStrings(methodNames);
+    let mni = 0;
+    while mni < sortedMethodNames.length() {
+        let name = sortedMethodNames[mni];
+        let entryFns: Array<BridgeFn> = [];
+        let entryIndices: Array<Int> = [];
+        let vidx5 = 0;
+        while vidx5 < variants.length() {
+            let f = fnIndex.byOwnerName.get(tupleKey2(variants[vidx5].rnxName, name));
+            if f != null {
+                entryFns.push(f as BridgeFn);
+                entryIndices.push(vidx5);
+            }
+            vidx5 = vidx5 + 1;
+        }
+        if entryFns.length() != 0 {
+            let lead = entryFns[0];
+            let leadIndex = entryIndices[0];
+            let leadSig = facadeSigOf(lead, variants[leadIndex], tparams);
+            let keepFns: Array<BridgeFn> = [];
+            let keepIndices: Array<Int> = [];
+            let ei = 0;
+            while ei < entryFns.length() {
+                let f = entryFns[ei];
+                let variant = variants[entryIndices[ei]];
+                if compareStringArrays(facadeSigOf(f, variant, tparams), leadSig) == 0 {
+                    let boundToOpaque = false;
+                    let tpKeys = f.facadeTypeParams.sortedKeys();
+                    let tk3 = 0;
+                    while tk3 < tpKeys.length() {
+                        let slot = f.facadeTypeParams.get(tpKeys[tk3]) as Int;
+                        if slot >= 0 && slot < variant.genericTypes.length() {
+                            if opaqueForRustPathOf(opaques, variant.genericTypes[slot]) != null {
+                                boundToOpaque = true;
+                            }
+                        }
+                        tk3 = tk3 + 1;
+                    }
+                    if !boundToOpaque && !facadeOpaqueHandleOnGenericOf(f, variant, tparams) {
+                        keepFns.push(f);
+                        keepIndices.push(entryIndices[ei]);
+                    }
+                }
+                ei = ei + 1;
+            }
+            if keepFns.length() != 0 {
+                let leadVariant = variants[keepIndices[0]];
+                let paramTexts2: Array<String> = [];
+                let pi4 = 0;
+                while pi4 < lead.facadeParams.length() {
+                    let param = lead.facadeParams[pi4];
+                    let slot = lead.facadeTypeParams.get(param.name);
+                    paramTexts2.push(param.name + ": " + facadeTypeOf(param.rnxType, leadVariant, tparams, slot == null? -1: slot as Int));
+                    pi4 = pi4 + 1;
+                }
+                let bufferView = facadeBufferViewOf(lead);
+                let resultType = "";
+                if bufferView != null {
+                    resultType = bufferView as String;
+                } else {
+                    let mappedFound = "";
+                    let ki = 0;
+                    while ki < keepFns.length() && mappedFound.length() == 0 {
+                        let f = keepFns[ki];
+                        let mapped = facadeTypeOf(f.facadeResultType, variants[keepIndices[ki]], tparams, f.hasFacadeResultTypeParam? f.facadeResultTypeParam: -1);
+                        if mapped != f.facadeResultType {
+                            mappedFound = mapped;
+                        }
+                        ki = ki + 1;
+                    }
+                    if mappedFound.length() != 0 {
+                        resultType = mappedFound;
+                    } else {
+                        resultType = facadeTypeOf(lead.facadeResultType, first, tparams, lead.hasFacadeResultTypeParam? lead.facadeResultTypeParam: -1);
+                    }
+                }
+                let staticPrefix = "";
+                if lead.isStatic {
+                    staticPrefix = "static ";
+                }
+                parts.push("    " + staticPrefix + "fn " + rnxIdent(name) + "(" + paramTexts2.join(", ") + "): " + resultType + " \{\n");
+                let tagSource = "";
+                if lead.isStatic {
+                    if lead.facadeParams.length() != 0 {
+                        tagSource = lead.facadeParams[0].name;
+                    }
+                } else {
+                    tagSource = "this";
+                }
+                let branches: Array<Array<String>> = [];
+                let ki2 = 0;
+                while ki2 < keepFns.length() {
+                    let f = keepFns[ki2];
+                    let variant = variants[keepIndices[ki2]];
+                    let bparts: Array<String> = ["\{\n"];
+                    let li4 = 0;
+                    while li4 < f.preludeLines.length() {
+                        bparts.push("            " + f.preludeLines[li4] + "\n");
+                        li4 = li4 + 1;
+                    }
+                    let outPre = outSlotsPreludeOf(f);
+                    if outPre != null {
+                        bparts.push("            " + (outPre as String) + "\n");
+                    }
+                    let targets = facadeCastTargetsOf(f, variant, tparams);
+                    let tkeys = targets.sortedKeys();
+                    let tk4 = 0;
+                    while tk4 < tkeys.length() {
+                        bparts.push("            let " + facadeRebindNameOf(tkeys[tk4]) + ": Any = " + tkeys[tk4] + "\n");
+                        tk4 = tk4 + 1;
+                    }
+                    let call = facadeNativeCallOf(f, variant, tparams);
+                    let view = facadeBufferViewOf(f);
+                    if view != null {
+                        bparts.push("            let result = 0\n");
+                        bparts.push("            unsafe \{ result = " + call + " }\n");
+                        bparts.push("            return " + (view as String) + ".fromHandle(result)\n");
+                    } else if f.facadeResultType == "Void" {
+                        bparts.push("            unsafe \{ " + call + " }\n");
+                        if !f.isStatic {
+                            bparts.push("            return this\n");
+                        }
+                    } else {
+                        let concrete = f.facadeResultType;
+                        if resultType != concrete {
+                            bparts.push("            let result: Any = 0\n");
+                            bparts.push("            unsafe \{ result = " + call + " }\n");
+                            bparts.push("            return result as " + resultType + "\n");
+                        } else {
+                            bparts.push("            let result = " + facadeZeroPrimitiveOf(concrete) + "\n");
+                            bparts.push("            unsafe \{ result = " + call + " }\n");
+                            bparts.push("            return result\n");
+                        }
+                    }
+                    let block = bparts.join("");
+                    let keepAlive = keepAliveLocals(f.preludeLines);
+                    let hasKeepBufs = false;
+                    let li5 = 0;
+                    while li5 < f.preludeLines.length() {
+                        if f.preludeLines[li5].contains("__rnx_keep_bufs.push") {
+                            hasKeepBufs = true;
+                        }
+                        li5 = li5 + 1;
+                    }
+                    if hasKeepBufs || keepAlive.length() != 0 {
+                        let lines2 = rustLinesOf(block);
+                        if hasKeepBufs {
+                            lines2 = insertAtOf(lines2, 1, "            let __rnx_keep_bufs: Array<ByteBuffer> = []");
+                        }
+                        let at = -1;
+                        let lj = 0;
+                        while lj < lines2.length() {
+                            if lines2[lj].contains("unsafe \{") {
+                                at = lj;
+                                break;
+                            }
+                            lj = lj + 1;
+                        }
+                        if at >= 0 {
+                            let extras: Array<String> = [];
+                            if hasKeepBufs {
+                                extras.push("            __rnx_keep_bufs.length()");
+                            }
+                            let ka = 0;
+                            while ka < keepAlive.length() {
+                                extras.push("            " + keepAlive[ka] + ".handle = 0");
+                                ka = ka + 1;
+                            }
+                            lines2 = insertManyAtOf(lines2, at + 1, extras);
+                        }
+                        block = lines2.join("\n") + "\n";
+                    }
+                    let condition = "";
+                    if tagSource.length() == 0 {
+                        condition = keepIndices[ki2].toString() + " == 0";
+                    } else {
+                        condition = tagSource + ".tag == " + keepIndices[ki2].toString();
+                    }
+                    branches.push([condition, block + "        }"]);
+                    ki2 = ki2 + 1;
+                }
+                parts.push("        " + dispatchChainOf(branches) + "\n");
+                let leadView = facadeBufferViewOf(lead);
+                if leadView != null {
+                    parts.push("        return " + (leadView as String) + ".fromHandle(0)\n");
+                } else if lead.facadeResultType == "Void" {
+                    if !lead.isStatic {
+                        parts.push("        return this\n");
+                    }
+                } else if resultType == lead.facadeResultType {
+                    parts.push("        return " + facadeZeroPrimitiveOf(resultType) + "\n");
+                } else {
+                    parts.push("        let fallback: Any = " + facadeZeroPrimitiveOf(lead.facadeResultType) + "\n        return fallback as " + resultType + "\n");
+                }
+                parts.push("    }\n");
+            }
+        }
+        mni = mni + 1;
+    }
+    parts.push("}\n\n");
+    return parts.join("");
+}
+
+fn classDeclarations(opaques: Map<String, OpaqueInfo>, fns: Array<BridgeFn>, enums: Map<String, EnumInfo>, structs: Map<String, StructInfo>): String {
+    let fnIndex = new BridgeFnIndex(fns);
+    let groups = new Map<String, Array<OpaqueInfo>>();
+    let keys = opaques.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = opaques.get(keys[ki]) as OpaqueInfo;
+        if info.destroySymbol.length() != 0 {
+            let existing = groups.get(info.facadeName);
+            if existing == null {
+                groups.set(info.facadeName, [info]);
+            } else {
+                (existing as Array<OpaqueInfo>).push(info);
+            }
+        }
+        ki = ki + 1;
+    }
+    let gkeys = groups.sortedKeys();
+    let cNames: Array<String> = [];
+    let cGroups: Array<Array<OpaqueInfo>> = [];
+    let fNames: Array<String> = [];
+    let fGroups: Array<Array<OpaqueInfo>> = [];
+    let gi = 0;
+    while gi < gkeys.length() {
+        let variants = groups.get(gkeys[gi]) as Array<OpaqueInfo>;
+        if variants.length() == 1 {
+            cNames.push(gkeys[gi]);
+            cGroups.push(variants);
+        } else {
+            fNames.push(gkeys[gi]);
+            fGroups.push(variants);
+        }
+        gi = gi + 1;
+    }
+    let parts: Array<String> = [];
+    let total = cNames.length() + fNames.length();
+    let ti = 0;
+    while ti < total {
+        let name = "";
+        let variants: Array<OpaqueInfo> = [];
+        if ti < cNames.length() {
+            name = cNames[ti];
+            variants = cGroups[ti];
+        } else {
+            name = fNames[ti - cNames.length()];
+            variants = fGroups[ti - cNames.length()];
+        }
+        let sorted = stableSortVariantsOf(variants);
+        if sorted.length() > 1 {
+            let counts = new Map<String, Int>();
+            let si = 0;
+            while si < sorted.length() {
+                let suffix = facadeSuffixOf(sorted[si]);
+                if suffix != null {
+                    let text = suffix as String;
+                    let current = counts.get(text);
+                    if current == null {
+                        counts.set(text, 1);
+                    } else {
+                        counts.set(text, (current as Int) + 1);
+                    }
+                }
+                si = si + 1;
+            }
+            let emitted: Array<String> = [];
+            let si2 = 0;
+            while si2 < sorted.length() {
+                let suffix = facadeSuffixOf(sorted[si2]);
+                if suffix != null {
+                    let text = suffix as String;
+                    let count = counts.get(text);
+                    if count != null && count == 1 {
+                        let className = name + text;
+                        if !stringListHas(emitted, className) {
+                            emitted.push(className);
+                            parts.push(concreteClassDeclarationNamedOf(className, sorted[si2], fnIndex, [name, text], enums, structs, opaques));
+                        }
+                    }
+                }
+                si2 = si2 + 1;
+            }
+            parts.push(facadeClassDeclarationOf(name, sorted, fnIndex, opaques, enums, structs));
+        } else {
+            let info = sorted[0];
+            parts.push(concreteClassDeclarationNamedOf(info.rnxName, info, fnIndex, null, enums, structs, opaques));
+            let specClass = specializedClassnameOf(opaques, info.rnxName);
+            if specClass != null {
+                let suffix = facadeSuffixOf(info);
+                if suffix != null {
+                    parts.push(concreteClassDeclarationNamedOf(specClass as String, info, fnIndex, [name, suffix as String], enums, structs, opaques));
+                }
+            }
+        }
+        ti = ti + 1;
+    }
+    return parts.join("");
 }

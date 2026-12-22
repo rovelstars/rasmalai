@@ -108,8 +108,15 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   synthesis, the config constructor tables
   (`lowerItemsWithConfig`), and the config method tables
   (`opaqueMethodFnsOf` with `parseMethodSignatureOf`, fed through
-  the same `lowerItemsWithConfig` entry). See Deviations for the
-  boundary.
+  the same `lowerItemsWithConfig` entry). The facade slice adds
+  `classDeclarations` (the Rust `class_declarations` emission) with
+  its facade helpers (`facadeCtorDefault`, `facadeSuffixOf`,
+  `specializedClassnameOf`, the `BridgeFnIndex` owner buckets, and
+  the concrete and generic class declaration emitters); the
+  lowering pair now carries the `structs`, `enums`, and `opaques`
+  maps so the declaration pass sees the final collect state.
+  `facadeSpecializationUnsupported` stays deferred with the
+  rustdoc pipeline. See Deviations for the boundary.
 - `wrapper.rnx` - the legacy C export lowering from
   `wrapper.rs`: signature-string classification, `CExport`
   records, `bridgeCExports`, and `wrapperRnxSource` text
@@ -132,13 +139,12 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
 - `tests/abi_dump_evidence.rnx` - gated equivalence harness.
   With `RNX_ABI_DUMP_DIR` or `RNX_CAT3_DUMP_DIR` set it writes
   per-case BridgeFn dumps plus bridge and wrapper sources for
-  comparison with the Rust oracle. The Cat3 harness mirrors 28
-  oracle fixtures (adapter, constructor, and owner-method
-  cases, including the JSON vtable case, which feeds the oracle
-  `TRAIT_VTABLE_JSON` through `parseTraitDefs` and
-  `parseRustdocJson` before lowering, and the opaque method
-  case), all byte-identical; two oracle fixtures stay unmirrored
-  because their inputs are deferred (the two facade cases).
+  comparison with the Rust oracle. The Cat3 harness mirrors 30
+  oracle fixtures (adapter, constructor, owner-method, and facade
+  class-declaration cases, including the JSON vtable case, which
+  feeds the oracle `TRAIT_VTABLE_JSON` through `parseTraitDefs`
+  and `parseRustdocJson` before lowering, the opaque method
+  case, and the two facade cases), all byte-identical.
   Without the variables the tests are no-ops. The harness lives
   in a test because the interpreter path (`rnx run`) and the S501
   fuel limit on `rnx build` both reject a program of this size
@@ -468,6 +474,34 @@ inside the two oracle tests that call it stay deferred with the
 facade slice; every other assertion ports verbatim. The 2000-function
 perf fixture is unchanged at 1186513 bytes on both sides.
 
+The facade class declaration slice extends the Cat3 harness with
+the `facadesimple` and `facadeadapter` fixtures (30 mirrored
+fixtures, all byte-identical). `classDeclarations` ports the Rust
+`class_declarations` emission: facade-name grouping with
+concrete-first ordering, unique-suffix specialized classes with
+`#[RustSpecialization]` attributes, generic facade classes with
+tag-dispatched constructors and methods, facade default values
+(scalars, unit enum variants, all-default structs), the
+noop-callback wrapper argument, retained buffer views,
+destroy-alias index resolution, out-slot preludes, cast-target
+rebinds, and the keep-alive invalidation inserts. The deferred
+assertions are restored: four append to
+`opaqueMethodsLowerExternalInherentAndConversionCalls`, and
+`opaqueConstructorGeneratesStaticWrapperAndBoxingExport` (the
+other call-site test, which the opaque slice left unported) is
+ported in full with its class assertion. The generic
+multi-variant path has no oracle fixture, so a scratch probe in
+`target/abi8-out/oracle-probe/` compares three synthetic cases
+byte for byte against a temporary Rust binary calling
+`class_declarations` on the same synthetic `OpaqueInfo` and
+`BridgeFn` data: two monomorphs with unique suffixes (specialized
+classes plus the generic class with rebind casts, tag dispatch,
+buffer-view and static-void methods), duplicate-suffix collapse
+with a missing constructor (handle init and plain wrap), and a
+single generic monomorph with a doc comment. All three are
+byte-identical; the probe source is archived under
+`target/abi8-out/rnx-probe/`.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -665,10 +699,14 @@ Deferred to later Phase 7 slices, with their tests:
   reference forms, array and slice elements, template calls, and
   method results covering void, status, scalar, opaque, tagged
   enum, text, and optional shapes, with the enum-bucket result
-  resolution and the tagged rebuild). Out of profile, each
+  resolution and the tagged rebuild). The facade slice adds the
+  class-declaration emission (`classDeclarations` with the
+  concrete and generic class emitters, the facade default-value
+  chain, the noop-callback wrapper, the retained buffer views,
+  and the destroy-alias index resolution). Out of profile, each
   reported unsupported with a reason rather than emitted
   differently: bitflags and std scalar conversions, Cow slices,
-  string-pair slices, and facade class declarations.
+  and string-pair slices.
   The parameter side of the
   Category 2 field kinds stays in: a struct parameter carrying
   an array, enum-slice, tuple-view, or payload-slice field lowers
@@ -678,9 +716,9 @@ Deferred to later Phase 7 slices, with their tests:
   payload-vector results (the `RowsResult`-style declaration
   rewrite) is also unported, so a `Vec<tuple>` result keeps the
   plain element type instead of a named struct. The rest of the
-  Category 3 surface stays deferred: facade class declarations
-  (about 800 lines closing over the adapter machinery), the
-  blanket-impl owner substitution and the `RESOLUTION_HINTS` owner-resolution
+  Category 3 surface stays deferred: `facadeSpecializationUnsupported`
+  and the workspace `type_declarations` / class emission wiring,
+  the blanket-impl owner substitution and the `RESOLUTION_HINTS` owner-resolution
   hints, and the workspace-registry canonicalization and routing
   that the selfhost config model does not carry. One narrowing
   stays inside the landed adapter path: for a generic function
@@ -765,8 +803,9 @@ Deferred to later Phase 7 slices, with their tests:
   an unsupported error naming it, because the workspace
   registry canonicalization that handles those cases is not
   ported), `generateWrappers` only for modules whose lowered
-  type maps are empty (non-empty maps throw; the Rust
-  `type_declarations` / `class_declarations` emission is not
+  type maps are empty (non-empty maps throw; the workspace
+  emission wiring that calls the ported `classDeclarations`
+  per module is not ported, and `type_declarations` is not
   ported), `cExportsFromLowering` /
   `cExportSymbolsFromLowering` only in used-symbols mode
   (the `usedSymbols = null` full-surface validator is not
@@ -984,10 +1023,10 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 365 listed across the eighteen test files (349 ported
-plus sixteen gated harness tests), run with a hard timeout on every
-invocation. The largest files are docs (56), abi (82),
-build_layout (53), infer (30), bridge (29), and lowering (26); the gated
+Test count: 377 listed across the eighteen test files, run with a
+hard timeout on every invocation. The largest files are docs (56),
+abi (94), build_layout (53), infer (30), bridge (29), and
+lowering (26); the gated
 harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,
 `lowering_dump_evidence`, and `validator_dump_evidence` and are
 no-ops without their dump-dir variables. Ported
