@@ -78,6 +78,12 @@ import {
     flattenInstrs,
     TAG_F64,
     TAG_I64,
+    TAG_POINTER,
+    TAG_TUPLE,
+    AsmOperand,
+    InlineAsmData,
+    MethodRef,
+    containsStr,
 } from "./instr";
 import {
     LowerState,
@@ -105,7 +111,8 @@ import {
     lowerInitBody,
     lowerBareBody,
     lowerClosureBody,
-    ExprRes
+    ExprRes,
+    StrRes
 } from "./walker";
 import {
     traitIfaceDesc,
@@ -1873,6 +1880,690 @@ fn genrefScanUnrestricted(state: LowerState, marked: Array<Bool>): DtorFlags {
     return flags;
 }
 
+export class ReachScan {
+    let callKind: Int;
+    let callFnId: Int;
+    let dynMethod: String;
+    let foreignKey: String;
+    let closureFunc: Int;
+    let spawnFunc: Int;
+    let objClass: Int;
+    let enumEnu: Int;
+    let staticSlot: Int;
+    let castDst: Int;
+    let asmSyms: Array<String>;
+
+    init(callKind: Int, callFnId: Int, dynMethod: String, foreignKey: String, closureFunc: Int, spawnFunc: Int, objClass: Int, enumEnu: Int, staticSlot: Int, castDst: Int, asmSyms: Array<String>) {
+        this.callKind = callKind;
+        this.callFnId = callFnId;
+        this.dynMethod = dynMethod;
+        this.foreignKey = foreignKey;
+        this.closureFunc = closureFunc;
+        this.spawnFunc = spawnFunc;
+        this.objClass = objClass;
+        this.enumEnu = enumEnu;
+        this.staticSlot = staticSlot;
+        this.castDst = castDst;
+        this.asmSyms = asmSyms;
+    }
+}
+
+export class ReachCall {
+    let kind: Int;
+    let fnId: Int;
+    let dynMethod: String;
+    let foreignKey: String;
+
+    init(kind: Int, fnId: Int, dynMethod: String, foreignKey: String) {
+        this.kind = kind;
+        this.fnId = fnId;
+        this.dynMethod = dynMethod;
+        this.foreignKey = foreignKey;
+    }
+}
+
+fn reachCallOf(t: CallTarget): ReachCall {
+    switch t {
+        case.Fn(id): return new ReachCall(1, id, "", "");
+        case.Method(_, mid): return new ReachCall(2, mid, "", "");
+        case.Dyn(_, meth): return new ReachCall(3, -1, meth, "");
+        case.Builtin(_): return new ReachCall(4, -1, "", "");
+        case.Value(_): return new ReachCall(5, -1, "", "");
+        case.Foreign(lib, sym): return new ReachCall(6, -1, "", specKey(lib, sym));
+    }
+    return new ReachCall(0, -1, "", "");
+}
+
+fn asmSymNamesOf(data: InlineAsmData): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < data.operands.length() {
+        let nm = asmSymNameOf(data.operands[i]);
+        if nm.present {
+            out.push(nm.text);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn asmSymNameOf(op: AsmOperand): StrRes {
+    switch op {
+        case.Sym(name):
+        return new StrRes(true, name);
+        case.Reg(_, _, _, _, _): return new StrRes(false, "");
+        case.Imm(_): return new StrRes(false, "");
+        case.Mem(_): return new StrRes(false, "");
+        case.Label(_): return new StrRes(false, "");
+    }
+    return new StrRes(false, "");
+}
+
+fn reachScanOf(ins: Instr): ReachScan {
+    let noSyms: Array<String> = [];
+    let base = new ReachScan(0, -1, "", "", -1, -1, -1, -1, -1, -1, noSyms);
+    switch ins {
+        case.Cast(_, dstC, _): return new ReachScan(0, -1, "", "", -1, -1, -1, -1, -1, dstC, noSyms);
+        case.Copy(_, _, _): return base;
+        case.Const(_, _, _): return base;
+        case.Convert(_, _, _, _): return base;
+        case.Arith(_, _, _, _, _, _): return base;
+        case.Fma(_, _, _, _, _): return base;
+        case.Cmp(_, _, _, _, _, _): return base;
+        case.Not(_, _, _): return base;
+        case.Neg(_, _, _, _): return base;
+        case.Concat(_, _, _, _): return base;
+        case.ToStr(_, _, _): return base;
+        case.Range(_, _, _, _, _): return base;
+        case.Stride(_, _, _, _): return base;
+        case.ArrayNew(_, _, _, _): return base;
+        case.ArrayPush(_, _, _, _): return base;
+        case.ArrayPop(_, _, _): return base;
+        case.ArrayLen(_, _, _): return base;
+        case.ArrayGet(_, _, _, _, _, _): return base;
+        case.ArraySet(_, _, _, _, _, _): return base;
+        case.ObjNew(_, _, klassO, _): return new ReachScan(0, -1, "", "", -1, -1, klassO, -1, -1, -1, noSyms);
+        case.ObjNewArena(_, _, _, klassOA, _): return new ReachScan(0, -1, "", "", -1, -1, klassOA, -1, -1, -1, noSyms);
+        case.StackAlloc(_, _, klassS, _): return new ReachScan(0, -1, "", "", -1, -1, klassS, -1, -1, -1, noSyms);
+        case.EnumNew(_, _, enuE, _, _): return new ReachScan(0, -1, "", "", -1, -1, -1, enuE, -1, -1, noSyms);
+        case.EnumPayload(_, _, _, _): return base;
+        case.EnumTag(_, _, _): return base;
+        case.Extract(_, _, _, _, _): return base;
+        case.AddrOf(_, _, _): return base;
+        case.PtrLoad(_, _, _, _): return base;
+        case.PtrStore(_, _, _, _): return base;
+        case.RangeLo(_, _, _): return base;
+        case.RangeHi(_, _, _): return base;
+        case.RangeStep(_, _, _): return base;
+        case.GetField(_, _, _, _): return base;
+        case.GetFieldByName(_, _, _, _): return base;
+        case.SetField(_, _, _, _): return base;
+        case.SetFieldByName(_, _, _, _): return base;
+        case.ClosureNew(_, _, fnC, _, _, _): return new ReachScan(0, -1, "", "", fnC, -1, -1, -1, -1, -1, noSyms);
+        case.Call(callR): let rc = reachCallOf(callR.target);
+        return new ReachScan(rc.kind, rc.fnId, rc.dynMethod, rc.foreignKey, -1, -1, -1, -1, -1, -1, noSyms);
+        case.GenRefOf(_, _, _): return base;
+        case.GenRefEmpty(_, _): return base;
+        case.GenRefGet(_, _, _): return base;
+        case.GenRefInvalidate(_, _): return base;
+        case.ThreadSpawn(_, _, fnT, _, _): return new ReachScan(0, -1, "", "", -1, fnT, -1, -1, -1, -1, noSyms);
+        case.ThreadJoin(_, _, _): return base;
+        case.PoolInit(_, _, _, _): return base;
+        case.PoolSubmit(_, _, _, fnP, _, _, _): return new ReachScan(0, -1, "", "", -1, fnP, -1, -1, -1, -1, noSyms);
+        case.PoolParallelFor(_, _, _, _, _, fnPF, _): return new ReachScan(0, -1, "", "", -1, fnPF, -1, -1, -1, -1, noSyms);
+        case.PoolJoin(_, _): return base;
+        case.PoolShutdown(_, _): return base;
+        case.VecNew(_, _, _, _, _, _, _): return base;
+        case.VecSplat(_, _, _, _): return base;
+        case.VecExtract(_, _, _, _): return base;
+        case.VecInsert(_, _, _, _, _): return base;
+        case.VecArith(_, _, _, _, _, _): return base;
+        case.VecUnary(_, _, _, _): return base;
+        case.VecDot(_, _, _, _): return base;
+        case.ReleaseField(_, _, _, _): return base;
+        case.Retain(_, _, _): return base;
+        case.Release(_, _, _): return base;
+        case.ReleaseAs(_, _, _, _): return base;
+        case.Defer(_, _): return base;
+        case.RunDefers(_, _): return base;
+        case.Assert(_, _, _): return base;
+        case.Panic(_, _): return base;
+        case.StaticLoad(_, _, slotL): return new ReachScan(0, -1, "", "", -1, -1, -1, -1, slotL, -1, noSyms);
+        case.StaticStore(_, _, slotS2): return new ReachScan(0, -1, "", "", -1, -1, -1, -1, slotS2, -1, noSyms);
+        case.InlineAsm(dataI): return new ReachScan(0, -1, "", "", -1, -1, -1, -1, -1, -1, asmSymNamesOf(dataI));
+        case.AsmLabel(_, _): return base;
+    }
+    return base;
+}
+
+fn collectRefsGR(state: LowerState, ty: LirType, refClasses: Array<Bool>, refEnums: Array<Bool>, refIfaces: Array<Bool>): Void {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_OBJ {
+        let name = objNameOf(ty);
+        let hits = classHits(state, name);
+        let i = 0;
+        while i < hits.length() {
+            refClasses[hits[i]] = true;
+            i = i + 1;
+        }
+        let ikeys = state.out.interfaceIndex.sortedKeys();
+        let ii = 0;
+        while ii < ikeys.length() {
+            let iname = ikeys[ii];
+            if iname == name || endsWithStr(iname, "." + name) || endsWithStr(name, "." + iname) {
+                refIfaces[state.out.interfaceIndex.get(iname) as Int] = true;
+            }
+            ii = ii + 1;
+        }
+        return;
+    }
+    if tag == TAG_ENUM {
+        let ei = enumIdOf(ty);
+        if ei >= 0 && ei < refEnums.length() {
+            refEnums[ei] = true;
+        }
+        return;
+    }
+    if tag == TAG_ARRAY || tag == TAG_POINTER {
+        collectRefsGR(state, innerOf(ty), refClasses, refEnums, refIfaces);
+        return;
+    }
+    if tag == TAG_TUPLE {
+        let items = tupleItemsOf(ty);
+        let i2 = 0;
+        while i2 < items.length() {
+            collectRefsGR(state, items[i2], refClasses, refEnums, refIfaces);
+            i2 = i2 + 1;
+        }
+        return;
+    }
+    if tag == TAG_GENREF {
+        let gname = genRefNameOf(ty);
+        if gname.length() > 0 {
+            let hits2 = classHits(state, gname);
+            let i3 = 0;
+            while i3 < hits2.length() {
+                refClasses[hits2[i3]] = true;
+                i3 = i3 + 1;
+            }
+        }
+        return;
+    }
+}
+
+fn pushClassGR(state: LowerState, ci0: Int, work: Array<Int>, refClasses: Array<Bool>, methodsDone: Array<Bool>): Void {
+    let cur = ci0;
+    let guardN = 0;
+    while cur >= 0 {
+        guardN = guardN + 1;
+        if guardN > state.out.classes.length() + 1 {
+            break;
+        }
+        if cur < refClasses.length() {
+            refClasses[cur] = true;
+        }
+        if cur < methodsDone.length() && !methodsDone[cur] {
+            methodsDone[cur] = true;
+            if cur < state.out.classes.length() {
+                let cls = state.out.classes[cur];
+                let mkeys = cls.methods.sortedKeys();
+                let mi = 0;
+                while mi < mkeys.length() {
+                    work.push((cls.methods.get(mkeys[mi]) as MethodRef).id);
+                    mi = mi + 1;
+                }
+                if cls.deinitSentinel >= 0 {
+                    work.push(cls.deinitSentinel);
+                }
+                let ifi = 0;
+                while ifi < cls.ifaces.length() {
+                    let iface = state.out.interfaces[cls.ifaces[ifi]];
+                    let imi = 0;
+                    while imi < iface.methods.length() {
+                        let imName = iface.methods[imi].name;
+                        let c2 = cur;
+                        let g2 = 0;
+                        while c2 >= 0 {
+                            g2 = g2 + 1;
+                            if g2 > state.out.classes.length() + 1 {
+                                break;
+                            }
+                            let cls2 = state.out.classes[c2];
+                            if cls2.methods.has(imName) {
+                                work.push((cls2.methods.get(imName) as MethodRef).id);
+                                break;
+                            }
+                            c2 = state.parentOfIdx(c2);
+                        }
+                        imi = imi + 1;
+                    }
+                    ifi = ifi + 1;
+                }
+                let shortN = shortName(cls.name);
+                let candA = cls.name + ".init";
+                if state.out.fnIndex.has(candA) {
+                    work.push(state.out.fnIndex.get(candA) as Int);
+                }
+                let candB = shortN + ".init";
+                if state.out.fnIndex.has(candB) {
+                    work.push(state.out.fnIndex.get(candB) as Int);
+                }
+            }
+        }
+        cur = state.parentOfIdx(cur);
+    }
+}
+
+fn nameHasCh(s: String, ch: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        if s.slice(i, i + 1) == ch {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn genrefScanRestricted(state: LowerState, marked: Array<Bool>): DtorFlags {
+    let flags = new DtorFlags(false, marked, false);
+    let nCls = state.out.classes.length();
+    let nFn = state.out.functions.length();
+    let live: Array<Bool> = [];
+    let li0 = 0;
+    while li0 < nFn {
+        live.push(false);
+        li0 = li0 + 1;
+    }
+    let refClasses: Array<Bool> = [];
+    let ci0 = 0;
+    while ci0 < nCls {
+        refClasses.push(false);
+        ci0 = ci0 + 1;
+    }
+    let refEnums: Array<Bool> = [];
+    let ei0 = 0;
+    while ei0 < state.out.enums.length() {
+        refEnums.push(false);
+        ei0 = ei0 + 1;
+    }
+    let refIfaces: Array<Bool> = [];
+    let ii0 = 0;
+    while ii0 < state.out.interfaces.length() {
+        refIfaces.push(false);
+        ii0 = ii0 + 1;
+    }
+    let usedSlots: Array<Bool> = [];
+    let si0 = 0;
+    while si0 < state.out.statics.length() {
+        usedSlots.push(false);
+        si0 = si0 + 1;
+    }
+    let usedForeign: Array<String> = [];
+    let methodsDone: Array<Bool> = [];
+    let md0 = 0;
+    while md0 < nCls {
+        methodsDone.push(false);
+        md0 = md0 + 1;
+    }
+    let work: Array<Int> = [];
+    if state.out.fnIndex.has("Main") {
+        work.push(state.out.fnIndex.get("Main") as Int);
+    }
+    if state.out.fnIndex.has("main") {
+        work.push(state.out.fnIndex.get("main") as Int);
+    }
+    let fi0 = 0;
+    while fi0 < nFn {
+        let f0 = state.out.functions[fi0];
+        if f0.asmExport != null {
+            work.push(fi0);
+        }
+        if f0.isPub && !nameHasCh(f0.name, ".") && !nameHasCh(f0.name, "#") {
+            work.push(fi0);
+        }
+        fi0 = fi0 + 1;
+    }
+    let sawValue = false;
+    let valueDone = false;
+    while work.length() > 0 || (sawValue && !valueDone) {
+        if work.length() == 0 && sawValue && !valueDone {
+            let cf = 0;
+            while cf < nFn {
+                if state.out.functions[cf].isClosure {
+                    work.push(cf);
+                }
+                cf = cf + 1;
+            }
+            valueDone = true;
+        }
+        if work.length() == 0 {
+            break;
+        }
+        let fi = work[work.length() - 1];
+        let keptWork: Array<Int> = [];
+        let kwi = 0;
+        while kwi < work.length() - 1 {
+            keptWork.push(work[kwi]);
+            kwi = kwi + 1;
+        }
+        work = keptWork;
+        if fi < 0 || fi >= nFn {
+            continue;
+        }
+        if live[fi] {
+            continue;
+        }
+        live[fi] = true;
+        let func = state.out.functions[fi];
+        let tlists: Array<Array<LirType>> = [func.locals, func.params, func.sigParams, [func.ret]];
+        let tli = 0;
+        while tli < tlists.length() {
+            let tl = tlists[tli];
+            let ti = 0;
+            while ti < tl.length() {
+                collectRefsGR(state, tl[ti], refClasses, refEnums, refIfaces);
+                ti = ti + 1;
+            }
+            tli = tli + 1;
+        }
+        let rci = 0;
+        while rci < nCls {
+            if refClasses[rci] {
+                pushClassGR(state, rci, work, refClasses, methodsDone);
+            }
+            rci = rci + 1;
+        }
+        let bi = 0;
+        while bi < func.blocks.length() {
+            let flat = flattenInstrs(func.blocks[bi].instrs);
+            let ii2 = 0;
+            while ii2 < flat.length() {
+                let rs = reachScanOf(flat[ii2]);
+                if rs.callKind == 1 || rs.callKind == 2 {
+                    if rs.callFnId >= 0 {
+                        work.push(rs.callFnId);
+                    }
+                } else if rs.callKind == 3 {
+                    let suffix = "." + rs.dynMethod;
+                    let fkeys = state.out.fnIndex.sortedKeys();
+                    let fki = 0;
+                    while fki < fkeys.length() {
+                        if endsWithStr(fkeys[fki], suffix) {
+                            work.push(state.out.fnIndex.get(fkeys[fki]) as Int);
+                        }
+                        fki = fki + 1;
+                    }
+                    let dci = 0;
+                    while dci < nCls {
+                        let dcls = state.out.classes[dci];
+                        if dcls.methods.has(rs.dynMethod) {
+                            work.push((dcls.methods.get(rs.dynMethod) as MethodRef).id);
+                        }
+                        dci = dci + 1;
+                    }
+                } else if rs.callKind == 5 {
+                    sawValue = true;
+                } else if rs.callKind == 6 {
+                    if !containsStr(usedForeign, rs.foreignKey) {
+                        usedForeign.push(rs.foreignKey);
+                    }
+                }
+                if rs.closureFunc >= 0 && rs.closureFunc < nFn {
+                    work.push(rs.closureFunc);
+                }
+                if rs.spawnFunc >= 0 && rs.spawnFunc < nFn {
+                    work.push(rs.spawnFunc);
+                }
+                if rs.objClass >= 0 && rs.objClass < nCls {
+                    pushClassGR(state, rs.objClass, work, refClasses, methodsDone);
+                }
+                if rs.enumEnu >= 0 && rs.enumEnu < refEnums.length() {
+                    refEnums[rs.enumEnu] = true;
+                }
+                if rs.staticSlot >= 0 && rs.staticSlot < usedSlots.length() {
+                    usedSlots[rs.staticSlot] = true;
+                }
+                if rs.castDst >= 0 && rs.castDst < func.locals.length() {
+                    collectRefsGR(state, func.locals[rs.castDst], refClasses, refEnums, refIfaces);
+                }
+                let sri = 0;
+                while sri < rs.asmSyms.length() {
+                    if state.out.fnIndex.has(rs.asmSyms[sri]) {
+                        work.push(state.out.fnIndex.get(rs.asmSyms[sri]) as Int);
+                    }
+                    sri = sri + 1;
+                }
+                ii2 = ii2 + 1;
+            }
+            bi = bi + 1;
+        }
+    }
+    let stable = false;
+    while !stable {
+        let beforeC = 0;
+        let bi2 = 0;
+        while bi2 < refClasses.length() {
+            if refClasses[bi2] {
+                beforeC = beforeC + 1;
+            }
+            bi2 = bi2 + 1;
+        }
+        let beforeE = 0;
+        let bi3 = 0;
+        while bi3 < refEnums.length() {
+            if refEnums[bi3] {
+                beforeE = beforeE + 1;
+            }
+            bi3 = bi3 + 1;
+        }
+        let aci = 0;
+        while aci < nCls {
+            if refClasses[aci] {
+                let acls = state.out.classes[aci];
+                let ifi2 = 0;
+                while ifi2 < acls.ifaces.length() {
+                    if acls.ifaces[ifi2] < refIfaces.length() {
+                        refIfaces[acls.ifaces[ifi2]] = true;
+                    }
+                    ifi2 = ifi2 + 1;
+                }
+                let ffi = 0;
+                while ffi < acls.fields.length() {
+                    collectRefsGR(state, acls.fields[ffi].ty, refClasses, refEnums, refIfaces);
+                    ffi = ffi + 1;
+                }
+            }
+            aci = aci + 1;
+        }
+        let aei = 0;
+        while aei < state.out.enums.length() {
+            if refEnums[aei] {
+                let vars = state.out.enums[aei].variants;
+                let vvi = 0;
+                while vvi < vars.length() {
+                    let ppi = 0;
+                    while ppi < vars[vvi].payload.length() {
+                        collectRefsGR(state, vars[vvi].payload[ppi], refClasses, refEnums, refIfaces);
+                        ppi = ppi + 1;
+                    }
+                    vvi = vvi + 1;
+                }
+            }
+            aei = aei + 1;
+        }
+        let afterC = 0;
+        let ai2 = 0;
+        while ai2 < refClasses.length() {
+            if refClasses[ai2] {
+                afterC = afterC + 1;
+            }
+            ai2 = ai2 + 1;
+        }
+        let afterE = 0;
+        let ai3 = 0;
+        while ai3 < refEnums.length() {
+            if refEnums[ai3] {
+                afterE = afterE + 1;
+            }
+            ai3 = ai3 + 1;
+        }
+        stable = afterC == beforeC && afterE == beforeE;
+    }
+    let sci = 0;
+    while sci < nCls {
+        if refClasses[sci] {
+            let scls = state.out.classes[sci];
+            let sfi = 0;
+            while sfi < scls.fields.length() {
+                scanTyGR(state, scls.fields[sfi].ty, flags, true);
+                sfi = sfi + 1;
+            }
+        }
+        sci = sci + 1;
+    }
+    let sei = 0;
+    while sei < state.out.enums.length() {
+        if refEnums[sei] {
+            let svars = state.out.enums[sei].variants;
+            let svi = 0;
+            while svi < svars.length() {
+                let spi = 0;
+                while spi < svars[svi].payload.length() {
+                    scanTyGR(state, svars[svi].payload[spi], flags, true);
+                    spi = spi + 1;
+                }
+                svi = svi + 1;
+            }
+        }
+        sei = sei + 1;
+    }
+    let ssi = 0;
+    while ssi < state.out.statics.length() {
+        if usedSlots[ssi] {
+            scanTyGR(state, state.out.statics[ssi], flags, true);
+        }
+        ssi = ssi + 1;
+    }
+    let sii = 0;
+    while sii < state.out.interfaces.length() {
+        if refIfaces[sii] {
+            let smeths = state.out.interfaces[sii].methods;
+            let smi = 0;
+            while smi < smeths.length() {
+                let spi2 = 0;
+                while spi2 < smeths[smi].params.length() {
+                    scanTyGR(state, smeths[smi].params[spi2], flags, true);
+                    spi2 = spi2 + 1;
+                }
+                scanTyGR(state, smeths[smi].ret, flags, true);
+                smi = smi + 1;
+            }
+        }
+        sii = sii + 1;
+    }
+    let sfo = 0;
+    while sfo < state.out.foreign.length() {
+        let sff = state.out.foreign[sfo];
+        if containsStr(usedForeign, specKey(sff.lib, sff.symbol)) {
+            let seenEnums: Array<Int> = [];
+            let spi3 = 0;
+            while spi3 < sff.params.length() {
+                scanForeignTyGR(state, sff.params[spi3], flags, seenEnums);
+                spi3 = spi3 + 1;
+            }
+            scanForeignTyGR(state, sff.ret, flags, seenEnums);
+        }
+        sfo = sfo + 1;
+    }
+    let sfi2 = 0;
+    while sfi2 < nFn {
+        if live[sfi2] {
+            let sf = state.out.functions[sfi2];
+            if sf.naked {
+                flags.all = true;
+            }
+            let sli = 0;
+            while sli < sf.locals.length() {
+                scanTyGR(state, sf.locals[sli], flags, false);
+                sli = sli + 1;
+            }
+            let lists2: Array<Array<LirType>> = [sf.params, sf.sigParams];
+            let lli = 0;
+            while lli < lists2.length() {
+                let ll = lists2[lli];
+                let lpi = 0;
+                while lpi < ll.length() {
+                    scanTyGR(state, ll[lpi], flags, true);
+                    lpi = lpi + 1;
+                }
+                lli = lli + 1;
+            }
+            scanTyGR(state, sf.ret, flags, true);
+            let sbi = 0;
+            while sbi < sf.blocks.length() {
+                let sflat = flattenInstrs(sf.blocks[sbi].instrs);
+                let sii2 = 0;
+                while sii2 < sflat.length() {
+                    let sc = scanInstrOf(sflat[sii2]);
+                    if sc.isInlineAsm {
+                        flags.all = true;
+                    }
+                    if sc.genRefObj >= 0 {
+                        let objLocal = sc.genRefObj;
+                        if objLocal >= 0 && objLocal < sf.locals.length() && lirTypeTag(sf.locals[objLocal]) == TAG_OBJ {
+                            let hits2 = classHits(state, objNameOf(sf.locals[objLocal]));
+                            if hits2.length() == 0 {
+                                flags.all = true;
+                            }
+                            let hi2 = 0;
+                            while hi2 < hits2.length() {
+                                markRelated(state, flags.marked, hits2[hi2]);
+                                hi2 = hi2 + 1;
+                            }
+                        } else {
+                            flags.all = true;
+                        }
+                    }
+                    if sc.genRefGet >= 0 {
+                        let gLocal = sc.genRefGet;
+                        if gLocal >= 0 && gLocal < sf.locals.length() && lirTypeTag(sf.locals[gLocal]) == TAG_GENREF && genRefNameOf(sf.locals[gLocal]).length() > 0 {
+                            let hits3 = classHits(state, genRefNameOf(sf.locals[gLocal]));
+                            let hi3 = 0;
+                            while hi3 < hits3.length() {
+                                markRelated(state, flags.marked, hits3[hi3]);
+                                hi3 = hi3 + 1;
+                            }
+                        } else {
+                            flags.all = true;
+                        }
+                    }
+                    if sc.castSrc >= 0 {
+                        let srcLocal2 = sc.castSrc;
+                        if srcLocal2 >= 0 && srcLocal2 < sf.locals.length() && lirTypeTag(sf.locals[srcLocal2]) == TAG_ANY {
+                            flags.all = true;
+                        }
+                    }
+                    if sc.callKind != 0 && sc.callKind != 1 && sc.callKind != 2 {
+                        let di2 = 0;
+                        while di2 < sc.callDsts.length() {
+                            let dLocal = sc.callDsts[di2];
+                            if dLocal >= 0 && dLocal < sf.locals.length() && lirTypeTag(sf.locals[dLocal]) == TAG_GENREF && genRefNameOf(sf.locals[dLocal]).length() == 0 {
+                                flags.all = true;
+                            }
+                            di2 = di2 + 1;
+                        }
+                    }
+                    sii2 = sii2 + 1;
+                }
+                sbi = sbi + 1;
+            }
+        }
+        sfi2 = sfi2 + 1;
+    }
+    return flags;
+}
+
 fn genrefInvalidateClasses(state: LowerState): DtorFlags {
     let n = state.out.classes.length();
     let marked: Array<Bool> = [];
@@ -1883,11 +2574,8 @@ fn genrefInvalidateClasses(state: LowerState): DtorFlags {
     }
     let hasGenRef = moduleHasGenRef(state);
     let hasEntry = state.out.fnIndex.has("Main") || state.out.fnIndex.has("main");
-    if hasGenRef && hasEntry {
-        return new DtorFlags(false, marked, true);
-    }
-    if hasEntry && state.out.foreign.length() > 0 {
-        return new DtorFlags(false, marked, true);
+    if hasEntry {
+        return genrefScanRestricted(state, marked);
     }
     if hasGenRef {
         return genrefScanUnrestricted(state, marked);
@@ -2085,7 +2773,7 @@ fn isOwnedFieldTy(ty: LirType): Bool {
 fn synthesizeDtors(state: LowerState): Bool {
     let flags = genrefInvalidateClasses(state);
     if flags.deferred {
-        state.diags.push(derr(Code.E108, "lowering of GenRef invalidation analysis is deferred in the selfhost port (phase 8e)", Span(0, 0)));
+        state.diags.push(derr(Code.E108, "lowering of GenRef invalidation analysis is deferred in the selfhost port (phase 8f)", Span(0, 0)));
         state.stageDiag = lastPushDiag(state);
         state.hasStageDiag = true;
         return false;

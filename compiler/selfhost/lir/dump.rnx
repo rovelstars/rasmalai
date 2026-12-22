@@ -234,6 +234,13 @@ fn inlineAsmDump(data: InlineAsmData): String {
     return "InlineAsm span=" + spanText(data.span) + " arch=" + data.arch + " mnemonic=" + data.mnemonic + " operands=[" + parts.join(",") + "] tail=" + data.implicitTail.toString();
 }
 
+fn funcIdxText(n: Int): String {
+    if n < 0 {
+        return "18446744073709551615";
+    }
+    return n.toString();
+}
+
 fn instrDump(ins: Instr): String {
     switch ins {
         case.Const(s, dst, lit): return "Const span=" + spanText(s) + " dst=" + locText(dst) + " lit=" + litDump(lit);
@@ -272,7 +279,7 @@ fn instrDump(ins: Instr): String {
         case.GetFieldByName(s, dst, obj, field): return "GetFieldByName span=" + spanText(s) + " dst=" + locText(dst) + " obj=" + locText(obj) + " field=" + field;
         case.SetField(s, obj, field, value): return "SetField span=" + spanText(s) + " obj=" + locText(obj) + " field=" + field.toString() + " value=" + locText(value);
         case.SetFieldByName(s, obj, field, value): return "SetFieldByName span=" + spanText(s) + " obj=" + locText(obj) + " field=" + field + " value=" + locText(value);
-        case.ClosureNew(s, dst, func, captures, decay, decayThis): return "ClosureNew span=" + spanText(s) + " dst=" + locText(dst) + " func=" + func.toString() + " captures=" + locList(captures) + " decay=" + boolText(decay) + " decay_this=" + boolText(decayThis);
+        case.ClosureNew(s, dst, func, captures, decay, decayThis): return "ClosureNew span=" + spanText(s) + " dst=" + locText(dst) + " func=" + funcIdxText(func) + " captures=" + locList(captures) + " decay=" + boolText(decay) + " decay_this=" + boolText(decayThis);
         case.Call(call): return callDump(call);
         case.GenRefOf(s, dst, obj): return "GenRefOf span=" + spanText(s) + " dst=" + locText(dst) + " obj=" + locText(obj);
         case.GenRefEmpty(s, dst): return "GenRefEmpty span=" + spanText(s) + " dst=" + locText(dst);
@@ -283,7 +290,7 @@ fn instrDump(ins: Instr): String {
         if closure != null {
             closureText = "%" + (closure as Int).toString();
         }
-        return "ThreadSpawn span=" + spanText(s) + " dst=" + locText(dst) + " func=" + func.toString() + " closure=" + closureText + " ret_tag=" + retTag.toString();
+        return "ThreadSpawn span=" + spanText(s) + " dst=" + locText(dst) + " func=" + funcIdxText(func) + " closure=" + closureText + " ret_tag=" + retTag.toString();
         case.ThreadJoin(s, dst, handle): return "ThreadJoin span=" + spanText(s) + " dst=" + locText(dst) + " handle=" + locText(handle);
         case.PoolInit(s, dst, id, workers): return "PoolInit span=" + spanText(s) + " dst=" + locText(dst) + " id=" + locText(id) + " workers=" + locText(workers);
         case.PoolSubmit(s, dst, pool, func, arg, closure, retTag):
@@ -295,13 +302,13 @@ fn instrDump(ins: Instr): String {
         if closure != null {
             closureText2 = "%" + (closure as Int).toString();
         }
-        return "PoolSubmit span=" + spanText(s) + " dst=" + locText(dst) + " pool=" + locText(pool) + " func=" + func.toString() + " arg=" + argText + " closure=" + closureText2 + " ret_tag=" + retTag.toString();
+        return "PoolSubmit span=" + spanText(s) + " dst=" + locText(dst) + " pool=" + locText(pool) + " func=" + funcIdxText(func) + " arg=" + argText + " closure=" + closureText2 + " ret_tag=" + retTag.toString();
         case.PoolParallelFor(s, pool, start, end, chunk, func, closure):
         let closureText3 = "-";
         if closure != null {
             closureText3 = "%" + (closure as Int).toString();
         }
-        return "PoolParallelFor span=" + spanText(s) + " pool=" + locText(pool) + " start=" + locText(start) + " end=" + locText(end) + " chunk=" + locText(chunk) + " func=" + func.toString() + " closure=" + closureText3;
+        return "PoolParallelFor span=" + spanText(s) + " pool=" + locText(pool) + " start=" + locText(start) + " end=" + locText(end) + " chunk=" + locText(chunk) + " func=" + funcIdxText(func) + " closure=" + closureText3;
         case.PoolJoin(s, pool): return "PoolJoin span=" + spanText(s) + " pool=" + locText(pool);
         case.PoolShutdown(s, pool): return "PoolShutdown span=" + spanText(s) + " pool=" + locText(pool);
         case.VecNew(s, dst, kind, x, y, z, w): return "VecNew span=" + spanText(s) + " dst=" + locText(dst) + " kind=" + vecKindText(kind) + " x=" + locText(x) + " y=" + locText(y) + " z=" + locText(z) + " w=" + locText(w);

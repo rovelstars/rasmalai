@@ -309,6 +309,11 @@ export class Builder {
     let fnTparams: Array<String>;
     let deferCount: Int;
     let unsafeDepth: Int;
+    let asmLabels: Map<String, Bool>;
+    let eraseNextSet: Bool;
+    let eraseNextVal: Bool;
+    let asmLabelRefNames: Array<String>;
+    let asmLabelRefSpans: Array<Span>;
     let closurePrefix: String;
     let diags: Array<Diagnostic>;
     let failed: Bool;
@@ -397,6 +402,11 @@ export class Builder {
         this.fnTparams = [];
         this.deferCount = 0;
         this.unsafeDepth = 0;
+        this.asmLabels = new Map<String, Bool>();
+        this.eraseNextSet = false;
+        this.eraseNextVal = false;
+        this.asmLabelRefNames = [];
+        this.asmLabelRefSpans = [];
         this.closurePrefix = prefix;
         this.diags = [];
         this.failed = false;
@@ -418,7 +428,7 @@ export class Builder {
     }
 
     fn deferred(what: String, span: Span): Void {
-        this.failDiag(this.err(Code.E108, "lowering of " + what + " is deferred in the selfhost port (phase 8e)", span));
+        this.failDiag(this.err(Code.E108, "lowering of " + what + " is deferred in the selfhost port (phase 8f)", span));
     }
 
     fn iceNote(msg: String, hasSpan: Bool, span: Span): Void {
@@ -1543,6 +1553,19 @@ export class Builder {
                 ni = ni + 1;
             }
         }
+        if this.func.naked {
+            let reported: Array<String> = [];
+            let rfi = 0;
+            while rfi < this.asmLabelRefNames.length() {
+                let rname = this.asmLabelRefNames[rfi];
+                if !this.asmLabels.has(rname) && !containsStrB(reported, rname) {
+                    reported.push(rname);
+                    this.diags.push(this.err(Code.E108, "unknown label `" + rname + "` in `#[RootASM]` function", this.asmLabelRefSpans[rfi]));
+                    this.failed = true;
+                }
+                rfi = rfi + 1;
+            }
+        }
         let blocks: Array<Block> = [];
         let bi = 0;
         while bi < this.blocks.length() {
@@ -1563,6 +1586,17 @@ export class Builder {
         let noVals: Array<Int> = [];
         return Terminator.Ret(noVals);
     }
+}
+
+fn containsStrB(xs: Array<String>, v: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
 }
 
 fn startsWithLocal(s: String, prefix: String): Bool {

@@ -104,10 +104,42 @@ fn synthesizeConstMain(m: Module): Void {
     m.decls.push(new Spanned<Decl>(Decl.Fn(entryFn), constSpan));
 }
 
-fn evidenceText(src: String): String {
+fn renameResultDecl(m: Module): Void {
+    let i = 0;
+    while i < m.decls.length() {
+        let decl = m.decls[i];
+        let node = decl.node;
+        switch node {
+            case.Enum(vis, name, tps, members, attrs, docs):
+            if name == "Result" {
+                m.decls[i] = new Spanned<Decl>(Decl.Enum(vis, "std.prelude.Result", tps, members, attrs, docs), decl.span);
+            }
+            pass;
+            case.Class(_, _, _, _, _, _, _, _): pass;
+            case.Struct(_, _, _, _, _, _): pass;
+            case.Trait(_, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Fn(_): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        i = i + 1;
+    }
+}
+
+fn evidenceText(src: String, renameResult: Bool): String {
     let pr = parseModule(src);
     switch pr {
         case.Ok(m2):
+        if renameResult {
+            renameResultDecl(m2);
+        }
         synthesizeConstMain(m2);
         let res = lowerModule(m2);
         if res.hasErr {
@@ -122,11 +154,11 @@ fn evidenceText(src: String): String {
 }
 
 fn runFixture(name: String, src: String, kind: Int): Void {
-    let text = evidenceText(src);
+    let text = evidenceText(src, kind == 3 || kind == 4);
     let isErr = text.startsWith("ERR ");
-    if kind == 0 {
+    if kind == 0 || kind == 3 {
         assert(!isErr, name + " lowers clean");
-    } else if kind == 1 {
+    } else if kind == 1 || kind == 4 {
         assert(isErr, name + " fails");
     } else {
         assert(isErr, name + " fails deferred");
@@ -243,5 +275,30 @@ test fn loweringFixtures() {
     runFixture("f37_emitcopy_arrays", "fn pickA(c: Bool, xs: Array): Array<String> \{\n    return c ? [\"a\"] : xs;\n}\nfn pickB(c: Bool, xs: Array): Array<String> \{\n    return c ? xs : [\"a\"];\n}\n", 0);
     runFixture("f38_genref", "class Widget \{\n    let x: Int = 3;\n}\nclass Holder \{\n    let g: GenRef<Widget>;\n    init(g: GenRef<Widget>) \{\n        this.g = g;\n    }\n}\nfn makeRef(w: Widget): GenRef<Widget> \{\n    return GenRef.of(w);\n}\nfn useIt(): Int \{\n    let w: Widget = new Widget();\n    let h: Holder = new Holder(makeRef(w));\n    return 0;\n}\n", 0);
     runFixture("f39_genref_erased", "class Widget2 \{\n    let x: Int = 3;\n}\nclass Plain2 \{\n    let y: Int = 4;\n}\nclass HolderE \{\n    let g: GenRef;\n    init(g: GenRef) \{\n        this.g = g;\n    }\n}\nfn useE(): Int \{\n    return 0;\n}\n", 0);
-    runFixture("e18_genref_entry", "class Widget3 \{\n    let x: Int = 3;\n}\nfn Main(): Int \{\n    let w: Widget3 = new Widget3();\n    let g: GenRef<Widget3> = GenRef.of(w);\n    return 0;\n}\n", 2);
+    runFixture("e18_genref_entry", "class Widget3 \{\n    let x: Int = 3;\n}\nfn Main(): Int \{\n    let w: Widget3 = new Widget3();\n    let g: GenRef<Widget3> = GenRef.of(w);\n    return 0;\n}\n", 0);
+    runFixture("f40_vecfloat", "fn splatF(x: Float): Vec4f \{\n    return Vec4f.splat(x);\n}\nfn splatI(n: Int): Vec4i \{\n    return Vec4i.splat(n);\n}\nfn lanes(v: Vec4f): Float \{\n    return v.x + v.y + v.z + v.w;\n}\nfn laneGet(v: Vec4i, i: Int): Int \{\n    return v.get(i);\n}\nfn dotF(a: Vec4f, b: Vec4f): Float \{\n    return a.dot(b);\n}\nfn minF(a: Vec4f, b: Vec4f): Vec4f \{\n    return a.min(b);\n}\nfn maxF(a: Vec4f, b: Vec4f): Vec4f \{\n    return a.max(b);\n}\nfn sqrtF(a: Vec4f): Vec4f \{\n    return a.sqrt();\n}\nfn isnan(x: Float): Bool \{\n    return Float.isNaN(x);\n}\nfn nanv(): Float \{\n    return Float.nan();\n}\nfn fmaV(a: Float, b: Float, c: Float): Float \{\n    return Float.fma(a, b, c);\n}\nfn fromBitsV(n: Int): Float \{\n    return Float.fromBits(n);\n}\nfn isnan32(x: Float32): Bool \{\n    return Float32.isNaN(x);\n}\nfn nan32(): Float32 \{\n    return Float32.nan();\n}\nfn fma32(a: Float32, b: Float32, c: Float32): Float32 \{\n    return Float32.fma(a, b, c);\n}\nfn fromBits32(n: Int): Float32 \{\n    return Float32.fromBits(n);\n}\nfn intStr(n: Int): String \{\n    return n.toString();\n}\nfn uintStr(u: UInt): String \{\n    return u.toString();\n}\nfn boolStr(b: Bool): String \{\n    return b.toString();\n}\nfn floatStr(x: Float): String \{\n    return x.toString();\n}\nfn float32Str(x: Float32): String \{\n    return x.toString();\n}\nfn floatBits(x: Float): Int \{\n    return x.toBits();\n}\nfn float32Bits(x: Float32): Int \{\n    return x.toBits();\n}\nclass Vec4f \{\n}\nclass Vec4i \{\n}\n", 0);
+    runFixture("f41_pointer", "fn readInt(p: Pointer<Int>): Int \{\n    unsafe \{\n        return p.read();\n    }\n}\nfn readVol(p: Pointer<Float>): Float \{\n    unsafe \{\n        return p.readVolatile();\n    }\n}\nfn writeInt(p: Pointer<Int>, v: Int) \{\n    unsafe \{\n        p.write(v);\n    }\n}\nfn writeVol(p: Pointer<Byte>, v: Byte) \{\n    unsafe \{\n        p.writeVolatile(v);\n    }\n}\nfn atomicLoadV(p: Pointer<Int>): Int \{\n    unsafe \{\n        return p.atomicLoad();\n    }\n}\nfn atomicStoreV(p: Pointer<Int>, v: Int) \{\n    unsafe \{\n        p.atomicStore(v);\n    }\n}\nfn atomicFetch(p: Pointer<Byte>, v: Byte): Byte \{\n    unsafe \{\n        return p.atomicFetchAdd(v);\n    }\n}\nfn atomicCasV(p: Pointer<Int>, e: Int, n: Int): Bool \{\n    unsafe \{\n        return p.atomicCas(e, n);\n    }\n}\nfn fromAddr(addr: Int): Pointer<Int> \{\n    unsafe \{\n        return Pointer.fromAddress<Int>(addr);\n    }\n}\n", 0);
+    runFixture("f42_threadpool", "fn worker(): Int \{\n    return 42;\n}\nfn workerArg(n: Int): Int \{\n    return n + 1;\n}\nfn spawnFn(dummy: Int): Int \{\n    return Thread.spawn(worker);\n}\nfn spawnClo(dummy: Int): Int \{\n    return Thread.spawn(() => 42);\n}\nfn poolNew(): Int \{\n    let p = ThreadPool.new(2);\n    return 0;\n}\nfn poolById(): Int \{\n    let p = ThreadPool.byId(7, 3);\n    return 0;\n}\nfn poolUse(): Int \{\n    let p = ThreadPool.new(2);\n    let t = p.submit(worker);\n    p.join();\n    p.shutdown();\n    return 0;\n}\nfn poolUse2(n: Int): Int \{\n    let p = ThreadPool.new(2);\n    let t = p.submitArg(workerArg, n + 1);\n    return 0;\n}\nfn poolPar(): Int \{\n    let p = ThreadPool.new(2);\n    p.parallelFor(0, 10, 2, workerArg);\n    return 0;\n}\nfn poolClo(): Int \{\n    let p = ThreadPool.new(2);\n    let t = p.submit(() => 5);\n    return 0;\n}\nfn hasAvx(): Bool \{\n    return CPU.has(\"avx2\");\n}\nclass Channel \{\n    let id: Int;\n}\nfn sendInt(ch: Channel, v: Int) \{\n    ch.send(v);\n}\nfn sendStr(ch: Channel, s: String) \{\n    ch.send(s);\n}\nfn sendFloat(ch: Channel, x: Float) \{\n    ch.send(x);\n}\nfn sendArr(ch: Channel, xs: Array<Int>) \{\n    ch.send(xs);\n}\nfn sendObj(ch: Channel, o: Channel) \{\n    ch.send(o);\n}\n", 0);
+    runFixture("f43_hw", "fn handler(): Int \{\n    return 1;\n}\nenum Irq \{\n    Timer,\n    Keyboard,\n    Disk\n}\nfn irqOn(vec: Irq): Bool \{\n    return Interrupts.register(vec, handler);\n}\nfn irqEnd(n: Int) \{\n    Interrupts.end(n);\n}\nfn irqEnable() \{\n    Interrupts.enable();\n}\nfn irqDisable() \{\n    Interrupts.disable();\n}\nfn irqEnabled(): Bool \{\n    return Interrupts.enabled();\n}\nfn asmPause() \{\n    Asm.pause();\n}\nfn asmWait() \{\n    Asm.waitForInterrupt();\n}\nfn asmBarrier() \{\n    Asm.memoryBarrier();\n}\nfn asmRdtsc(): Int \{\n    return Asm.rdtsc();\n}\nfn asmDsb() \{\n    Asm.dsb();\n}\nfn asmDmb() \{\n    Asm.dmb();\n}\nfn asmIsb() \{\n    Asm.isb();\n}\nfn portIn(p: Int): Int \{\n    unsafe \{\n        return Ports.in(p);\n    }\n}\nfn portOut(p: Int, v: Int) \{\n    unsafe \{\n        Ports.out(p, v);\n    }\n}\nfn sysRead(r: Int): Int \{\n    return SysRegs.read(r);\n}\nfn sysWrite(r: Int, v: Int) \{\n    SysRegs.write(r, v);\n}\nfn msrRead(i: Int): Int \{\n    return Msrs.read(i);\n}\nfn msrWrite(i: Int, v: Int) \{\n    unsafe \{\n        Msrs.write(i, v);\n    }\n}\nfn cpuidEax(leaf: Int, sub: Int): Int \{\n    return Cpuid.eax(leaf, sub);\n}\nfn cpuidEdx(leaf: Int, sub: Int): Int \{\n    return Cpuid.edx(leaf, sub);\n}\nfn cr3Read(): Int \{\n    return Paging.cr3Read();\n}\nfn cr3Write(v: Int) \{\n    unsafe \{\n        Paging.cr3Write(v);\n    }\n}\nfn invlpgV(a: Int) \{\n    unsafe \{\n        Paging.invlpg(a);\n    }\n}\nfn dcCvacV(a: Int) \{\n    unsafe \{\n        Cache.dcCvac(a);\n    }\n}\nfn icIvauV(a: Int) \{\n    unsafe \{\n        Cache.icIvau(a);\n    }\n}\n", 0);
+    runFixture("f44_prelude", "enum Result<T, E> \{\n    Ok(T),\n    Err(E)\n}\nfn isOkV(r: Result<Int, String>): Bool \{\n    return r.isOk();\n}\nfn isErrV(r: Result<Int, String>): Bool \{\n    return r.isErr();\n}\nfn unwrapV(r: Result<Int, String>): Int \{\n    return r.unwrap();\n}\nfn unwrapOrV(r: Result<Int, String>): Int \{\n    return r.unwrapOr(9);\n}\nfn mapV(r: Result<Int, String>): Result<Int, String> \{\n    return r.map((x) => x + 1);\n}\nfn makeOk(): Result<Int, String> \{\n    return Ok(3);\n}\nfn makeErr(): Result<Int, String> \{\n    return Err(\"bad\");\n}\nfn anyIsOk(r: Any): Bool \{\n    return r.isOk();\n}\nfn worker(): Int \{\n    return 7;\n}\nfn joinThread(dummy: Int): Result<Int, String> \{\n    let h: Int = Thread.spawn(worker);\n    return h.join();\n}\n", 3);
+    runFixture("f45_json", "class JSON \{\n}\nrecord PointJson(x: Int, y: String, z: Float, b: Bool)\nclass CfgJson \{\n    let host: String;\n    let port: Int;\n}\nfn parsePoint(text: String): PointJson \{\n    return JSON.parse<PointJson>(text);\n}\nfn parseCfg(text: String): CfgJson \{\n    return JSON.parse<CfgJson>(text);\n}\n", 0);
+    runFixture("f46_macro_label", "fn checked(x: Int): Int \{\n    Assert!(x > 0);\n    return x;\n}\nfn panicNeg(x: Int): Int \{\n    PanicIf!(x < 0, \"neg\");\n    return x;\n}\n#[RootASM]\nunsafe fn Code(): Int \{\n    label(done);\n    return 1;\n}\nfn Main(): Int \{\n    unsafe \{\n        return Code();\n    }\n}\n", 0);
+    runFixture("f47_seed", "fn apply<T>(f: fn(Int): T): T \{\n    return f(1);\n}\nfn useIt(): Int \{\n    return apply((x: Int) => x + 1);\n}\nfn useItStr(): String \{\n    return apply((x: Int) => \"s\");\n}\nfn idOf<T>(x: T): T \{\n    return x;\n}\nfn useId(): Float \{\n    return idOf(1.5);\n}\n", 0);
+    runFixture("e30_extseed", "extension Int \{\n    fn twice<T>(f: fn(Int): T): T \{\n        return f(this);\n    }\n}\nfn useIt(): Int \{\n    return 3.twice((x: Int) => x + 1);\n}\n", 1);
+    runFixture("f48_asm", "enum Reg \{ Rax, Rcx, Rdx, Rbx, X0, X1, None }\nclass X86Asm \{}\nfn Target(): Int \{ return 1 }\n#[RootASM]\nunsafe fn Code(): Int \{\nX86Asm.mov(Reg.Rax, sym(Target));\nX86Asm.jmp(done);\nlabel(done);\nX86Asm.ret();\n}\nfn Caller(): Int \{\nunsafe \{ X86Asm.mov(Reg.Rax, X86Asm.sym(Target)); return X86Asm.read(Reg.Rax); }\n}\nfn Main(): Int \{ return Caller(); }\nfn Ops(base: Int, idx: Int): Int \{\n    unsafe \{\n        let a: Int = X86Asm.mem(base, idx, 2, 8);\n        X86Asm.mov(Reg.Rax, a);\n        X86Asm.add(Reg.Rax, 5);\n        X86Asm.cpuid();\n        return X86Asm.read(Reg.Rcx);\n    }\n}\nclass A64Asm \{\n}\nfn A64Read(): Int \{\n    unsafe \{\n        A64Asm.mov(Reg.X1, 3);\n        return A64Asm.read(Reg.X0);\n    }\n}\n", 0);
+    runFixture("f49_asm_a64", "enum Reg \{ Rax, X1, None }\nclass A64Asm \{}\nfn f(): Int \{\n    unsafe \{\n        A64Asm.mov(Reg.X1, 3);\n        return 0;\n    }\n}\n", 0);
+    runFixture("e31_asm_noform", "enum Reg64 \{\n    X1,\n    None\n}\nclass A64Asm \{}\nfn f(): Int \{\n    unsafe \{\n        A64Asm.mov(Reg64.X1, 3);\n        return 0;\n    }\n}\n", 1);
+    runFixture("e32_asm_label", "enum Reg \{ Rax, None }\nclass X86Asm \{}\n#[RootASM]\nunsafe fn Code(): Int \{\n    X86Asm.jmp(missing);\n    X86Asm.ret();\n}\n", 1);
+    runFixture("e33_asm_sym", "enum Reg \{ Rax, None }\nclass X86Asm \{}\nfn Caller(): Int \{\n    unsafe \{ X86Asm.mov(Reg.Rax, sym(Nope)); return 0; }\n}\n", 1);
+    runFixture("e19_float_static", "fn f(x: Float): Float \{\n    return Float.nope(x);\n}\n", 1);
+    runFixture("e20_vec_splat", "fn f(): Vec4f \{\n    return Vec4f.splat(1);\n}\nclass Vec4f \{\n}\n", 1);
+    runFixture("e21_cpu_unknown", "fn f(): Bool \{\n    return CPU.has(\"nope\");\n}\n", 1);
+    runFixture("e22_pointer_unsafe", "fn f(p: Pointer<Int>): Int \{\n    return p.read();\n}\n", 1);
+    runFixture("e23_thread_bad", "fn f(dummy: Int): Int \{\n    return Thread.spawn(42);\n}\n", 1);
+    runFixture("e24_prelude_unknown", "enum Result<T, E> \{\n    Ok(T),\n    Err(E)\n}\nfn f(r: Result<Int, String>): Int \{\n    return r.frobnicate();\n}\n", 4);
+    runFixture("e25_json_notarg", "class JSON \{\n}\nfn f(text: String): Int \{\n    return JSON.parse(text);\n}\n", 1);
+    runFixture("e26_channel_bad", "enum Wrap \{\n    I(Int)\n}\nclass Channel \{\n    let id: Int;\n}\nfn f(ch: Channel, w: Wrap) \{\n    ch.send(w);\n}\n", 1);
+    runFixture("e27_hw_unknown", "fn f(p: Int) \{\n    unsafe \{\n        Ports.nope(p);\n    }\n}\n", 1);
+    runFixture("e28_asm_label_dup", "#[RootASM]\nunsafe fn Code(): Int \{\n    label(done);\n    label(done);\n    return 1;\n}\n", 1);
+    runFixture("e29_macro_unknown", "fn f(): Int \{\n    Frobnicate!(1);\n    return 0;\n}\n", 1);
 }

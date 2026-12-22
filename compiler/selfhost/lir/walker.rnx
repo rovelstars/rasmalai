@@ -51,6 +51,11 @@ import {
     ConvertKind,
     VecKind,
     VecOp,
+    VecUnaryOp,
+    floatFromBits,
+    AsmOperand,
+    InlineAsmData,
+    AsmRegKind,
     FloatKind,
     CallData,
     CallTarget,
@@ -427,9 +432,8 @@ fn lowerExpr(b: Builder, e: Expr, span: Span): ExprRes {
         }
         b.failDiag(b.err(Code.E108, "implicit member `." + vnameI + "` needs an enum type context", span));
         return new ExprRes(-1, Simple.Other);
-        case.Macro(_, _, _):
-        b.deferred("macro expression", span);
-        return new ExprRes(-1, Simple.Other);
+        case.Macro(mnameM, margsM, _):
+        return lowerMacroExpr(b, mnameM, margsM, span);
         case.Closure(decayC, asyncC, paramsC, retOptC, throwsC, bodyC):
         let retPresentC = retOptC != null;
         let retC = Type.named("Any");
@@ -3404,10 +3408,107 @@ fn lowerBareBody(b: Builder, params: Array<Param>, body: Block): Void {
 
 export class ResolveRes {
     let locals: Array<Int>;
+    let seed: Map<String, LirType>;
 
-    init(locals: Array<Int>) {
+    init(locals: Array<Int>, seed: Map<String, LirType>) {
         this.locals = locals;
+        this.seed = seed;
     }
+}
+
+fn emptySeedW(): Map<String, LirType> {
+    return new Map<String, LirType>();
+}
+
+fn closureHintForW(b: Builder, fname: String, idx: Int, prefixDecls: Array<Type>, prefixActuals: Array<LirType>): OptLirList {
+    let noneH = new OptLirList(false, []);
+    if !b.state.paramTys.has(fname) {
+        return noneH;
+    }
+    let tys = b.state.paramTys.get(fname) as Array<ParamTy>;
+    if idx < 0 || idx >= tys.length() {
+        return noneH;
+    }
+    let pty = tys[idx].ty;
+    if pty.fnSig == null {
+        return noneH;
+    }
+    let sig = pty.fnSig as FnType;
+    let subst: Map<String, LirType> = new Map<String, LirType>();
+    if b.state.genericFns.has(fname) {
+        let g = b.state.genericFns.get(fname) as GenericSig;
+        let pi = 0;
+        while pi < prefixDecls.length() {
+            unifyGeneric(b, g.tparams, prefixDecls[pi], prefixActuals[pi], subst);
+            pi = pi + 1;
+        }
+    }
+    let out: Array<LirType> = [];
+    let i = 0;
+    while i < sig.params.length() {
+        let pt = sig.params[i];
+        let bare = pt.fnSig == null && pt.args.length() == 0 && pt.tuple.length() == 0 && pt.path.length() == 1;
+        if bare && subst.has(pt.path[0]) {
+            out.push(subst.get(pt.path[0]) as LirType);
+        } else {
+            out.push(b.resolveHere(pt));
+        }
+        i = i + 1;
+    }
+    return new OptLirList(true, out);
+}
+
+fn erasesGenericRetW(b: Builder, fname: String, decl: Type): Bool {
+    if decl.fnSig == null {
+        return false;
+    }
+    let sig = decl.fnSig as FnType;
+    if sig.ret == null {
+        return false;
+    }
+    let ret = sig.ret as Type;
+    if ret.fnSig != null || ret.args.length() > 0 || ret.tuple.length() > 0 || ret.path.length() != 1 {
+        return false;
+    }
+    if !b.state.genericFns.has(fname) {
+        return false;
+    }
+    let g = b.state.genericFns.get(fname) as GenericSig;
+    let i = 0;
+    while i < g.tparams.length() {
+        if g.tparams[i] == ret.path[0] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn seedForClosureArg(b: Builder, fname: String, idx: Int, decl: Type, hasDecl: Bool, value: Spanned<Expr>, prefixDecls: Array<Type>, prefixActuals: Array<LirType>, seed: Map<String, LirType>): Void {
+    let info = cloInfoOf(value.node);
+    if !info.isClosure {
+        return;
+    }
+    let hint = closureHintForW(b, fname, idx, prefixDecls, prefixActuals);
+    if !hint.present {
+        return;
+    }
+    let part = closureRetSeed(b, fname, info.params, info.body, hint.list, prefixDecls, prefixActuals);
+    let keys = part.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        seed.set(keys[i], part.get(keys[i]) as LirType);
+        i = i + 1;
+    }
+    if hasDecl && erasesGenericRetW(b, fname, decl) {
+        b.eraseNextSet = true;
+        b.eraseNextVal = true;
+    }
+}
+
+fn clearEraseNext(b: Builder): Void {
+    b.eraseNextSet = false;
+    b.eraseNextVal = false;
 }
 
 export class PairRes {
@@ -3679,7 +3780,11 @@ fn lowerValueArg(b: Builder, hasDecl: Bool, decl: Type, value: Spanned<Expr>): E
             hi = hi + 1;
         }
         b.closureHints.push(hint);
-        b.closureEraseRet.push(false);
+        let eraseV = false;
+        if b.eraseNextSet {
+            eraseV = b.eraseNextVal;
+        }
+        b.closureEraseRet.push(eraseV);
         let inner = lowerValueArgInner(b, hasDecl, decl, value);
         let keptHints: Array<Array<LirType>> = [];
         let khi = 0;
@@ -3965,8 +4070,11 @@ fn resolveCallArgs(b: Builder, id: Int, args: Array<CallArg>, span: Span): Resol
         }
         ii = ii + 1;
     }
+    let seed: Map<String, LirType> = new Map<String, LirType>();
     if allPos && noneDefault {
         let argv: Array<Int> = [];
+        let prefixDecls: Array<Type> = [];
+        let prefixActuals: Array<LirType> = [];
         let i = 0;
         while i < args.length() {
             let hasDecl = hasPtys && i < ptys.length();
@@ -3974,14 +4082,18 @@ fn resolveCallArgs(b: Builder, id: Int, args: Array<CallArg>, span: Span): Resol
             if hasDecl {
                 decl = ptys[i].ty;
             }
+            seedForClosureArg(b, fname, i, decl, hasDecl, args[i].value, prefixDecls, prefixActuals, seed);
             let r = lowerValueArg(b, hasDecl, decl, args[i].value);
+            clearEraseNext(b);
             if b.failed {
-                return new ResolveRes(argv);
+                return new ResolveRes(argv, seed);
             }
             argv.push(r.local);
+            prefixDecls.push(decl);
+            prefixActuals.push(b.localTy(r.local));
             i = i + 1;
         }
-        return new ResolveRes(argv);
+        return new ResolveRes(argv, seed);
     }
     let n = info.length();
     let slots: Array<Int> = [];
@@ -4012,43 +4124,51 @@ fn resolveCallArgs(b: Builder, id: Int, args: Array<CallArg>, span: Span): Resol
             }
             if idx < 0 {
                 b.failDiag(b.err(Code.E108, "unknown parameter `" + nm + "`", a.value.span));
-                return new ResolveRes([]);
+                return new ResolveRes([], seed);
             }
             if hasSlot[idx] {
                 b.failDiag(b.err(Code.E108, "duplicate argument for parameter `" + nm + "`", a.value.span));
-                return new ResolveRes([]);
+                return new ResolveRes([], seed);
             }
             let hasDecl2 = hasPtys && idx < ptys.length();
             let decl2 = Type.named("Any");
             if hasDecl2 {
                 decl2 = ptys[idx].ty;
             }
+            let noPrefixD: Array<Type> = [];
+            let noPrefixA: Array<LirType> = [];
+            seedForClosureArg(b, fname, idx, decl2, hasDecl2, a.value, noPrefixD, noPrefixA, seed);
             let r2 = lowerValueArg(b, hasDecl2, decl2, a.value);
+            clearEraseNext(b);
             if b.failed {
-                return new ResolveRes([]);
+                return new ResolveRes([], seed);
             }
             slots[idx] = r2.local;
             hasSlot[idx] = true;
         } else {
             if namedStarted {
                 b.failDiag(b.err(Code.E108, "positional argument follows a named argument", a.value.span));
-                return new ResolveRes([]);
+                return new ResolveRes([], seed);
             }
             while pos < n && hasSlot[pos] {
                 pos = pos + 1;
             }
             if pos >= n {
                 b.failDiag(b.err(Code.E108, "call to `" + fname + "` takes " + n.toString() + " arguments but " + given.toString() + " were given", span));
-                return new ResolveRes([]);
+                return new ResolveRes([], seed);
             }
             let hasDecl3 = hasPtys && pos < ptys.length();
             let decl3 = Type.named("Any");
             if hasDecl3 {
                 decl3 = ptys[pos].ty;
             }
+            let noPrefixD2: Array<Type> = [];
+            let noPrefixA2: Array<LirType> = [];
+            seedForClosureArg(b, fname, pos, decl3, hasDecl3, a.value, noPrefixD2, noPrefixA2, seed);
             let r3 = lowerValueArg(b, hasDecl3, decl3, a.value);
+            clearEraseNext(b);
             if b.failed {
-                return new ResolveRes([]);
+                return new ResolveRes([], seed);
             }
             slots[pos] = r3.local;
             hasSlot[pos] = true;
@@ -4064,16 +4184,16 @@ fn resolveCallArgs(b: Builder, id: Int, args: Array<CallArg>, span: Span): Resol
         } else if info[oi].hasDefault {
             let r4 = lowerExprSpanned(b, info[oi].defaultValue);
             if b.failed {
-                return new ResolveRes(argv2);
+                return new ResolveRes(argv2, seed);
             }
             argv2.push(r4.local);
         } else {
             b.failDiag(b.err(Code.E108, "missing argument for parameter `" + info[oi].name + "`", span));
-            return new ResolveRes(argv2);
+            return new ResolveRes(argv2, seed);
         }
         oi = oi + 1;
     }
-    return new ResolveRes(argv2);
+    return new ResolveRes(argv2, seed);
 }
 
 fn emitArraySyncs(b: Builder, origs: Array<Int>, copies: Array<Int>, elems: Array<LirType>, span: Span): Void {
@@ -4115,9 +4235,13 @@ fn resultPayloadType(t: Type): OptType {
 }
 
 fn callFnEx(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, selfArg: Int, hasSelfArg: Bool, span: Span): ExprRes {
+    return callFnExSeed(b, id, targs, argv, emptySeedW(), selfArg, hasSelfArg, span);
+}
+
+fn callFnExSeed(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, seed: Map<String, LirType>, selfArg: Int, hasSelfArg: Bool, span: Span): ExprRes {
     let funcRec = b.state.out.functions[id];
     let fname = funcRec.name;
-    if !solveGeneric(b, id, targs, argv, span) {
+    if !solveGeneric(b, id, targs, argv, seed, span) {
         return new ExprRes(-1, Simple.Other);
     }
     if funcRec.isUnsafe && b.unsafeDepth == 0 {
@@ -4350,6 +4474,10 @@ fn callFnEx(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, selfArg: 
 
 fn callFnPlain(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, span: Span): ExprRes {
     return callFnEx(b, id, targs, argv, -1, false, span);
+}
+
+fn callFnPlainSeed(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, seed: Map<String, LirType>, span: Span): ExprRes {
+    return callFnExSeed(b, id, targs, argv, seed, -1, false, span);
 }
 
 export class CatchTarget {
@@ -5039,8 +5167,7 @@ fn callForeign(b: Builder, fid: Int, args: Array<CallArg>, span: Span): ExprRes 
 fn lowerCallIdent(b: Builder, n0: String, calleeSpan: Span, targs: Array<Type>, args: Array<CallArg>, span: Span): ExprRes {
     let n = n0;
     if n == "label" && b.func.naked {
-        b.deferred("asm label", span);
-        return new ExprRes(-1, Simple.Other);
+        return lowerAsmLabel(b, args, span);
     }
     if n == "label" {
         let entry0 = b.lookup(n);
@@ -5100,7 +5227,7 @@ fn lowerCallIdent(b: Builder, n0: String, calleeSpan: Span, targs: Array<Type>, 
         if b.failed {
             return new ExprRes(-1, Simple.Other);
         }
-        return callFnPlain(b, fid0, targs, rv.locals, span);
+        return callFnPlainSeed(b, fid0, targs, rv.locals, rv.seed, span);
     }
     let vo = variantOfName(b, n);
     if vo.present {
@@ -5473,8 +5600,10 @@ fn findExtensionOf(b: Builder, ty: LirType, method: String): Int {
 fn lowerExtCall(b: Builder, eid: Int, obj: Int, args: Array<CallArg>, argv: Array<Int>, targs: Array<Type>, span: Span): ExprRes {
     let mname = b.state.out.functions[eid].name;
     let full: Array<Int> = [obj];
+    let extSeed: Map<String, LirType> = new Map<String, LirType>();
     if needsResolveArgs(b, mname, args) {
         let rv = resolveCallArgs(b, eid, args, span);
+        extSeed = rv.seed;
         if b.failed {
             return new ExprRes(-1, Simple.Other);
         }
@@ -5490,7 +5619,7 @@ fn lowerExtCall(b: Builder, eid: Int, obj: Int, args: Array<CallArg>, argv: Arra
             ai = ai + 1;
         }
     }
-    return callFnEx(b, eid, targs, full, obj, true, span);
+    return callFnExSeed(b, eid, targs, full, extSeed, obj, true, span);
 }
 
 fn emitConstBool(b: Builder, dst: Int, val: Bool, span: Span): Void {
@@ -5931,41 +6060,59 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
             return lowerGenRefStatic(b, field, args, span);
         }
         if root == "Thread" || root == "std.sync.Thread" {
-            b.deferred("thread call", span);
-            return new ExprRes(-1, Simple.Other);
+            return lowerThread(b, root, field, args, span);
         }
         if root == "ThreadPool" {
-            b.deferred("thread pool call", span);
-            return new ExprRes(-1, Simple.Other);
+            return lowerPoolInit(b, field, args, span);
         }
         if root == "CPU" || endsWithStr(root, ".CPU") {
-            b.deferred("CPU call", span);
-            return new ExprRes(-1, Simple.Other);
+            return lowerCpu(b, field, args, span);
         }
-        if root == "Interrupts" || endsWithStr(root, ".Interrupts") || root == "Asm" || endsWithStr(root, ".Asm") || root == "X86Asm" || endsWithStr(root, ".X86Asm") || root == "A64Asm" || endsWithStr(root, ".A64Asm") || root == "Ports" || endsWithStr(root, ".Ports") || root == "SysRegs" || endsWithStr(root, ".SysRegs") || root == "Msrs" || endsWithStr(root, ".Msrs") || root == "Cpuid" || endsWithStr(root, ".Cpuid") || root == "Paging" || endsWithStr(root, ".Paging") || root == "Cache" || endsWithStr(root, ".Cache") {
-            b.deferred("hardware static call", span);
-            return new ExprRes(-1, Simple.Other);
+        if root == "Interrupts" || endsWithStr(root, ".Interrupts") {
+            return lowerHw(b, "Interrupts", field, args, span);
+        }
+        if root == "Asm" || endsWithStr(root, ".Asm") {
+            return lowerHw(b, "Asm", field, args, span);
+        }
+        if root == "X86Asm" || endsWithStr(root, ".X86Asm") {
+            return lowerAsmTable(b, "X86Asm", field, args, span);
+        }
+        if root == "A64Asm" || endsWithStr(root, ".A64Asm") {
+            return lowerAsmTable(b, "A64Asm", field, args, span);
+        }
+        if root == "Ports" || endsWithStr(root, ".Ports") {
+            return lowerHw(b, "Ports", field, args, span);
+        }
+        if root == "SysRegs" || endsWithStr(root, ".SysRegs") {
+            return lowerHw(b, "SysRegs", field, args, span);
+        }
+        if root == "Msrs" || endsWithStr(root, ".Msrs") {
+            return lowerHw(b, "Msrs", field, args, span);
+        }
+        if root == "Cpuid" || endsWithStr(root, ".Cpuid") {
+            return lowerHw(b, "Cpuid", field, args, span);
+        }
+        if root == "Paging" || endsWithStr(root, ".Paging") {
+            return lowerHw(b, "Paging", field, args, span);
+        }
+        if root == "Cache" || endsWithStr(root, ".Cache") {
+            return lowerHw(b, "Cache", field, args, span);
         }
         if root == "Pointer" || endsWithStr(root, ".Pointer") {
-            b.deferred("Pointer.fromAddress call", span);
-            return new ExprRes(-1, Simple.Other);
+            return lowerPointerFromAddress(b, field, targs, args, span);
         }
         if vecKindOfName(root) != 0 {
-            b.deferred("Vec static method", span);
-            return new ExprRes(-1, Simple.Other);
+            return lowerVecStatic(b, vecKindOfName(root), field, args, span);
         }
         if root == "Float" || endsWithStr(root, ".Float") || root == "Float64" || endsWithStr(root, ".Float64") {
-            b.deferred("Float static method", span);
-            return new ExprRes(-1, Simple.Other);
+            return lowerFloatStatic(b, field, args, span, false);
         }
         if root == "Float32" || endsWithStr(root, ".Float32") {
-            b.deferred("Float32 static method", span);
-            return new ExprRes(-1, Simple.Other);
+            return lowerFloatStatic(b, field, args, span, true);
         }
         if b.state.out.classIndex.has(root) {
             if (field == "parse" || field == "decode") && targs.length() > 0 && shortName(root) == "JSON" {
-                b.deferred("JSON typed parse call", span);
-                return new ExprRes(-1, Simple.Other);
+                return lowerJsonParseTyped(b, args, targs, span);
             }
             let q = root + "." + field;
             let qid = fnIdOf(b, q);
@@ -5975,7 +6122,7 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
                     if b.failed {
                         return new ExprRes(-1, Simple.Other);
                     }
-                    return callFnPlain(b, qid, targs, rv.locals, span);
+                    return callFnPlainSeed(b, qid, targs, rv.locals, rv.seed, span);
                 }
                 let ptys: Array<ParamTy> = [];
                 let hasPtys = false;
@@ -6039,7 +6186,7 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
                 if b.failed {
                     return new ExprRes(-1, Simple.Other);
                 }
-                return callFnPlain(b, qid, targs, rv.locals, span);
+                return callFnPlainSeed(b, qid, targs, rv.locals, rv.seed, span);
             }
             let ptys: Array<ParamTy> = [];
             let hasPtys = false;
@@ -6101,12 +6248,10 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
         }
     }
     if ttag == TAG_POOL {
-        b.deferred("thread pool method", span);
-        return new ExprRes(-1, Simple.Other);
+        return lowerPoolMethod(b, obj, field, args, span);
     }
     if ttag == TAG_POINTER && (field == "read" || field == "readVolatile" || field == "write" || field == "writeVolatile" || field == "atomicLoad" || field == "atomicStore" || field == "atomicFetchAdd" || field == "atomicCas") {
-        b.deferred("pointer method", span);
-        return new ExprRes(-1, Simple.Other);
+        return lowerPointerMethod(b, obj, innerOf(ty), field, args, span);
     }
     let methodPtys: Array<ParamTy> = [];
     let hasMethodPtys = false;
@@ -6155,12 +6300,10 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
         b.closureHints = keptHints2;
     }
     if ttag == TAG_OBJ && shortName(objNameOf(ty)) == "Channel" && field == "send" {
-        b.deferred("channel send", span);
-        return new ExprRes(-1, Simple.Other);
+        return lowerChannelSend(b, obj, argv, span, objNameOf(ty));
     }
     if ttag == TAG_VEC4F || ttag == TAG_VEC4I {
-        b.deferred("vector method", span);
-        return new ExprRes(-1, Simple.Other);
+        return lowerVecMethod(b, obj, ty, field, argv, span);
     }
     if ttag == TAG_OBJ {
         let cname3 = objNameOf(ty);
@@ -6174,8 +6317,10 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
                 }
                 let mname = b.state.out.functions[mid].name;
                 let full: Array<Int> = [obj];
+                let callSeed: Map<String, LirType> = new Map<String, LirType>();
                 if needsResolveArgs(b, mname, args) {
                     let rv = resolveCallArgs(b, mid, args, span);
+                    callSeed = rv.seed;
                     if b.failed {
                         return new ExprRes(-1, Simple.Other);
                     }
@@ -6191,7 +6336,7 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
                         fi2 = fi2 + 1;
                     }
                 }
-                return callFnEx(b, mid, targs, full, obj, true, span);
+                return callFnExSeed(b, mid, targs, full, callSeed, obj, true, span);
             }
             if cdesc.fieldIndex.has(field) {
                 let fi = cdesc.fieldIndex.get(field) as Int;
@@ -6219,14 +6364,13 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
     if ttag == TAG_ENUM {
         let ei = enumIdOf(ty);
         if ei >= 0 && ei < b.state.out.enums.length() && b.state.out.enums[ei].name == "std.prelude.Result" {
-            b.deferred("prelude enum method", span);
-            return new ExprRes(-1, Simple.Other);
+            return lowerPreludeEnumMethod(b, obj, ei, b.state.out.enums[ei].name, field, args, argv, span);
         }
     }
     if ttag == TAG_ANY && (field == "isOk" || field == "isErr" || field == "unwrap" || field == "unwrapOr" || field == "map") {
         if b.state.out.enumIndex.has("std.prelude.Result") {
-            b.deferred("prelude enum method", span);
-            return new ExprRes(-1, Simple.Other);
+            let rei = b.state.out.enumIndex.get("std.prelude.Result") as Int;
+            return lowerPreludeEnumMethod(b, obj, rei, b.state.out.enums[rei].name, field, args, argv, span);
         }
     }
     if ttag == TAG_GENREF && field == "get" {
@@ -6334,19 +6478,16 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
                 b.failDiag(b.err(Code.E108, "`join` takes no args", span));
                 return new ExprRes(-1, Simple.Other);
             }
-            b.deferred("thread join method", span);
-            return new ExprRes(-1, Simple.Other);
+            return lowerHandleResult(b, obj, "__rnx_thread_join_val", "__rnx_thread_join_err", span);
         }
-        b.deferred("primitive method", span);
-        return new ExprRes(-1, Simple.Other);
+        return lowerPrimMethod(b, obj, ty, field, argv, span);
     }
     if ttag == TAG_POINTER && field == "join" {
         if args.length() != 0 {
             b.failDiag(b.err(Code.E108, "`join` takes no args", span));
             return new ExprRes(-1, Simple.Other);
         }
-        b.deferred("task join method", span);
-        return new ExprRes(-1, Simple.Other);
+        return lowerHandleResult(b, obj, "__rnx_task_await_val", "__rnx_task_await_err", span);
     }
     if ttag == TAG_POINTER && field == "await" {
         b.failDiag(b.err(Code.E108, "`task.await()` was renamed to `task.join()`; `await` is only a keyword for `Promise<T>`", span));
@@ -7481,7 +7622,7 @@ fn unifyGeneric(b: Builder, tparams: Array<String>, decl: Type, actual: LirType,
     return "argument type does not match parameter type";
 }
 
-fn solveGeneric(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, span: Span): Bool {
+fn solveGeneric(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, seed: Map<String, LirType>, span: Span): Bool {
     let fname = b.state.out.functions[id].name;
     if !b.state.genericFns.has(fname) {
         if targs.length() > 0 {
@@ -7492,6 +7633,12 @@ fn solveGeneric(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, span:
     }
     let g = b.state.genericFns.get(fname) as GenericSig;
     let subst: Map<String, LirType> = new Map<String, LirType>();
+    let seedKeys = seed.sortedKeys();
+    let ski = 0;
+    while ski < seedKeys.length() {
+        subst.set(seedKeys[ski], seed.get(seedKeys[ski]) as LirType);
+        ski = ski + 1;
+    }
     if targs.length() > 0 {
         if targs.length() != g.tparams.length() {
             b.failDiag(b.err(Code.E108, "`" + fname + "` takes " + g.tparams.length().toString() + " type arguments but " + targs.length().toString() + " were given", span));
@@ -7628,6 +7775,3374 @@ fn lowerStringMethod(b: Builder, obj: Int, field: String, argv: Array<Int>, span
     }
     b.failDiag(b.err(Code.E108, "unknown method `" + field + "` on `String`", span));
     return new ExprRes(-1, Simple.Other);
+}
+
+fn builtinDst(b: Builder, name: String, argv: Array<Int>, ret: LirType, span: Span): Int {
+    let dst = b.localOf(ret);
+    let noErr: Int? = null;
+    b.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Builtin(name), argv)));
+    return dst;
+}
+
+fn voidBuiltinNull(b: Builder, name: String, argv: Array<Int>, span: Span): ExprRes {
+    let noErr: Int? = null;
+    b.emit(Instr.Call(new CallData(span, [], noErr, CallTarget.Builtin(name), argv)));
+    let dst = b.localOf(LirType.Null);
+    b.emit(Instr.Const(span, dst, Lit.Null));
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn tyNameOfL(ty: LirType): String {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_F64 {
+        return "Float";
+    }
+    if tag == TAG_F32 {
+        return "Float32";
+    }
+    if tag == TAG_I64 {
+        return "Int";
+    }
+    if tag == TAG_VEC4F {
+        return "Vec4f";
+    }
+    if tag == TAG_VEC4I {
+        return "Vec4i";
+    }
+    return "other";
+}
+
+fn resultTagOf(ty: LirType): Int {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_I64 {
+        return 0;
+    }
+    if tag == TAG_BOOL {
+        return 1;
+    }
+    if tag == TAG_F64 || tag == TAG_F32 {
+        return 2;
+    }
+    if tag == TAG_STR {
+        return 3;
+    }
+    if tag == TAG_VOID || tag == TAG_NULL || tag == TAG_ANY {
+        return 6;
+    }
+    return -1;
+}
+
+fn lowerPlainArg(b: Builder, a: CallArg): ExprRes {
+    return lowerExprSpanned(b, a.value);
+}
+
+fn lowerFloatStatic(b: Builder, field: String, args: Array<CallArg>, span: Span, is32: Bool): ExprRes {
+    let staticTy: LirType = LirType.F64(FloatKind.Strict);
+    if is32 {
+        staticTy = LirType.F32(FloatKind.Strict);
+    }
+    if field == "isNaN" {
+        if args.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`Float.isNaN` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let rr = lowerPlainArg(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let v = rr.local;
+        let vt = lirTypeTag(b.localTy(v));
+        if vt != TAG_F64 && vt != TAG_F32 {
+            b.failDiag(b.err(Code.E108, "`Float.isNaN` needs a Float argument", args[0].value.span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(span, CmpOp.NotEq, NumKind.Float(FloatKind.Strict), dst, v, v));
+        return new ExprRes(dst, Simple.Other);
+    }
+    if field == "nan" {
+        if args.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`Float.nan` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if is32 {
+            let dst = b.localOf(staticTy);
+            b.emit(Instr.Const(span, dst, Lit.Float(floatFromBits(9221120237041090560), FloatKind.Strict)));
+            return new ExprRes(dst, Simple.Strict32);
+        }
+        let nd = builtinDst(b, "__rnx_float_nan", [], staticTy, span);
+        return new ExprRes(nd, simpleOf(staticTy));
+    }
+    if field == "fma" {
+        if args.length() != 3 {
+            b.failDiag(b.err(Code.E108, "`Float.fma` takes 3 args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let argv: Array<Int> = [];
+        let i = 0;
+        while i < args.length() {
+            let rr2 = lowerPlainArg(b, args[i]);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let vt2 = lirTypeTag(b.localTy(rr2.local));
+            if vt2 != TAG_F64 && vt2 != TAG_F32 {
+                b.failDiag(b.err(Code.E108, "`Float.fma` needs a Float argument", args[i].value.span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            argv.push(rr2.local);
+            i = i + 1;
+        }
+        if is32 {
+            let dst2 = b.localOf(staticTy);
+            b.emit(Instr.Fma(span, dst2, argv[0], argv[1], argv[2]));
+            return new ExprRes(dst2, Simple.Strict32);
+        }
+        let fd = builtinDst(b, "__rnx_float_fma", argv, staticTy, span);
+        return new ExprRes(fd, simpleOf(staticTy));
+    }
+    if field == "fromBits" {
+        if args.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`Float.fromBits` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let rr3 = lowerPlainArg(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if lirTypeTag(b.localTy(rr3.local)) != TAG_I64 {
+            b.failDiag(b.err(Code.E108, "`Float.fromBits` needs an Int argument", args[0].value.span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let nm = "__rnx_float_from_bits";
+        if is32 {
+            nm = "__rnx_float32_from_bits";
+        }
+        let bd = builtinDst(b, nm, [rr3.local], staticTy, span);
+        return new ExprRes(bd, simpleOf(staticTy));
+    }
+    b.failDiag(b.err(Code.E108, "unknown static `Float." + field + "`", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn lowerVecStatic(b: Builder, kindTag: Int, field: String, args: Array<CallArg>, span: Span): ExprRes {
+    let name = "Vec4i";
+    if kindTag == 1 {
+        name = "Vec4f";
+    }
+    if field != "splat" {
+        b.failDiag(b.err(Code.E108, "unknown `" + name + "." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if args.length() != 1 {
+        b.failDiag(b.err(Code.E108, "`" + name + ".splat` takes 1 arg", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let rr = lowerPlainArg(b, args[0]);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let got = b.localTy(rr.local);
+    let gtag = lirTypeTag(got);
+    let ok = false;
+    if kindTag == 1 && gtag == TAG_F64 {
+        ok = true;
+    }
+    if kindTag == 2 && gtag == TAG_I64 {
+        ok = true;
+    }
+    if !ok {
+        let wantName = "Int";
+        if kindTag == 1 {
+            wantName = "Float";
+        }
+        b.failDiag(b.err(Code.E108, "`" + name + ".splat` needs " + wantName + ", got " + tyNameOfL(got), args[0].value.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let outTy: LirType = LirType.Vec4i;
+    let vk = VecKind.I;
+    if kindTag == 1 {
+        outTy = LirType.Vec4f;
+        vk = VecKind.F;
+    }
+    let dst = b.localOf(outTy);
+    b.emit(Instr.VecSplat(span, dst, vk, rr.local));
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerVecMethod(b: Builder, obj: Int, ty: LirType, field: String, argv: Array<Int>, span: Span): ExprRes {
+    let isF = lirTypeTag(ty) == TAG_VEC4F;
+    let laneTy: LirType = LirType.I64;
+    let laneSimple = Simple.Int;
+    if isF {
+        laneTy = LirType.F64(FloatKind.Strict);
+        laneSimple = Simple.Strict;
+    }
+    if field == "x" || field == "y" || field == "z" || field == "w" {
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`" + field + "` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let lane = 3;
+        if field == "x" {
+            lane = 0;
+        } else if field == "y" {
+            lane = 1;
+        } else if field == "z" {
+            lane = 2;
+        }
+        let li = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, li, Lit.Int(lane)));
+        let dst = b.localOf(laneTy);
+        b.emit(Instr.VecExtract(span, dst, obj, li));
+        return new ExprRes(dst, laneSimple);
+    }
+    if field == "get" {
+        if argv.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`get` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if lirTypeTag(b.localTy(argv[0])) != TAG_I64 {
+            b.failDiag(b.err(Code.E108, "`get` needs an Int lane", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst2 = b.localOf(laneTy);
+        b.emit(Instr.VecExtract(span, dst2, obj, argv[0]));
+        return new ExprRes(dst2, laneSimple);
+    }
+    if field == "dot" {
+        if !isF {
+            b.failDiag(b.err(Code.E108, "`dot` needs Vec4f", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if argv.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`dot` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if lirTypeTag(b.localTy(argv[0])) != TAG_VEC4F {
+            b.failDiag(b.err(Code.E108, "`dot` needs a Vec4f argument", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst3 = b.localOf(LirType.F64(FloatKind.Strict));
+        b.emit(Instr.VecDot(span, dst3, obj, argv[0]));
+        return new ExprRes(dst3, Simple.Strict);
+    }
+    if field == "min" || field == "max" {
+        if !isF {
+            b.failDiag(b.err(Code.E108, "`" + field + "` needs Vec4f", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if argv.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`" + field + "` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if lirTypeTag(b.localTy(argv[0])) != TAG_VEC4F {
+            b.failDiag(b.err(Code.E108, "`" + field + "` needs a Vec4f argument", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let op = VecOp.Max;
+        if field == "min" {
+            op = VecOp.Min;
+        }
+        let dst4 = b.localOf(LirType.Vec4f);
+        b.emit(Instr.VecArith(span, dst4, op, VecKind.F, obj, argv[0]));
+        return new ExprRes(dst4, Simple.Other);
+    }
+    if field == "sqrt" {
+        if !isF {
+            b.failDiag(b.err(Code.E108, "`sqrt` needs Vec4f", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`sqrt` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst5 = b.localOf(LirType.Vec4f);
+        b.emit(Instr.VecUnary(span, dst5, VecUnaryOp.Sqrt, obj));
+        return new ExprRes(dst5, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "unknown vector method `" + field + "`", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn lowerPrimMethod(b: Builder, obj: Int, ty: LirType, field: String, argv: Array<Int>, span: Span): ExprRes {
+    let ttag = lirTypeTag(ty);
+    if field == "toBits" {
+        if ttag != TAG_F64 && ttag != TAG_F32 {
+            b.failDiag(b.err(Code.E108, "unknown method `" + field + "`", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`toBits` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let nm = "__rnx_float_to_bits";
+        if ttag == TAG_F32 {
+            nm = "__rnx_float32_to_bits";
+        }
+        let dst = builtinDst(b, nm, [obj], LirType.I64, span);
+        return new ExprRes(dst, Simple.Other);
+    }
+    if field != "toString" {
+        b.failDiag(b.err(Code.E108, "unknown method `" + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if argv.length() != 0 {
+        b.failDiag(b.err(Code.E108, "`toString` takes no args", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let nm2 = "";
+    if ttag == TAG_I64 {
+        nm2 = "__rnx_int_to_str";
+    } else if ttag == TAG_U64 {
+        nm2 = "__rnx_uint_to_str";
+    } else if ttag == TAG_F64 {
+        nm2 = "__rnx_float_to_str";
+    } else if ttag == TAG_F32 {
+        nm2 = "__rnx_float32_to_str";
+    } else if ttag == TAG_BOOL {
+        nm2 = "__rnx_bool_to_str";
+    } else {
+        b.failDiag(b.err(Code.E108, "unknown method `" + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let dst2 = builtinDst(b, nm2, [obj], LirType.Str, span);
+    return new ExprRes(dst2, Simple.Other);
+}
+
+fn pointerScalarOf(b: Builder, pointee: LirType, span: Span): OptLirRes {
+    let tag = lirTypeTag(pointee);
+    if tag == TAG_I64 || tag == TAG_I8 || tag == TAG_F64 || tag == TAG_BOOL {
+        return new OptLirRes(true, pointee);
+    }
+    if tag == TAG_ANY {
+        let d = b.err(Code.E108, "pointer dereference needs a `Pointer<Int>`, `Pointer<Float>`, `Pointer<Byte>`, or `Pointer<Bool>`", span);
+        d.withHint("annotate the pointer type or use `Pointer.fromAddress<T>(addr)`");
+        b.failDiag(d);
+        return new OptLirRes(false, LirType.Any);
+    }
+    b.failDiag(b.err(Code.E108, "pointer dereference needs an Int, Float, Byte, or Bool pointee", span));
+    return new OptLirRes(false, LirType.Any);
+}
+
+fn lowerPointerMethod(b: Builder, obj: Int, pointee: LirType, field: String, args: Array<CallArg>, span: Span): ExprRes {
+    if b.unsafeDepth == 0 {
+        b.failDiag(b.err(Code.E202, "pointer dereference requires unsafe block", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let isAtomic = field == "atomicLoad" || field == "atomicStore" || field == "atomicFetchAdd" || field == "atomicCas";
+    if isAtomic {
+        let ptag = lirTypeTag(pointee);
+        if ptag != TAG_I64 && ptag != TAG_I8 {
+            b.failDiag(b.err(Code.E108, "`" + field + "` needs a `Pointer<Int>` or `Pointer<Byte>` pointee", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+    }
+    let sc = pointerScalarOf(b, pointee, span);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let scalar = sc.ty;
+    let isI64 = lirTypeTag(scalar) == TAG_I64;
+    if field == "atomicLoad" {
+        if args.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`atomicLoad` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let nm = "__rnx_ptr_atomic_load_i8";
+        if isI64 {
+            nm = "__rnx_ptr_atomic_load_i64";
+        }
+        let dst = builtinDst(b, nm, [obj], scalar, span);
+        return new ExprRes(dst, simpleOf(scalar));
+    }
+    if field == "atomicStore" {
+        if args.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`atomicStore` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let rr = lowerPlainArg(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if !b.denyTuple(rr.local, "in a pointer atomic op", args[0].value.span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let v = b.coerceToSlot(rr.local, scalar, args[0].value.span);
+        let nm2 = "__rnx_ptr_atomic_store_i8";
+        if isI64 {
+            nm2 = "__rnx_ptr_atomic_store_i64";
+        }
+        return voidBuiltinNull(b, nm2, [obj, v], span);
+    }
+    if field == "atomicFetchAdd" {
+        if args.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`atomicFetchAdd` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let rr2 = lowerPlainArg(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if !b.denyTuple(rr2.local, "in a pointer atomic op", args[0].value.span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let v2 = b.coerceToSlot(rr2.local, scalar, args[0].value.span);
+        let nm3 = "__rnx_ptr_atomic_fetch_add_i8";
+        if isI64 {
+            nm3 = "__rnx_ptr_atomic_fetch_add_i64";
+        }
+        let dst2 = builtinDst(b, nm3, [obj, v2], scalar, span);
+        return new ExprRes(dst2, simpleOf(scalar));
+    }
+    if field == "atomicCas" {
+        if args.length() != 2 {
+            b.failDiag(b.err(Code.E108, "`atomicCas` takes 2 args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let r0 = lowerPlainArg(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if !b.denyTuple(r0.local, "in a pointer atomic op", args[0].value.span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let expected = b.coerceToSlot(r0.local, scalar, args[0].value.span);
+        let r1 = lowerPlainArg(b, args[1]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if !b.denyTuple(r1.local, "in a pointer atomic op", args[1].value.span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let newVal = b.coerceToSlot(r1.local, scalar, args[1].value.span);
+        let nm4 = "__rnx_ptr_atomic_cas_i8";
+        if isI64 {
+            nm4 = "__rnx_ptr_atomic_cas_i64";
+        }
+        let dst3 = builtinDst(b, nm4, [obj, expected, newVal], LirType.Bool, span);
+        return new ExprRes(dst3, Simple.Other);
+    }
+    if field == "read" || field == "readVolatile" {
+        if args.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`" + field + "` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst4 = b.localOf(scalar);
+        b.emit(Instr.PtrLoad(span, dst4, obj, field == "readVolatile"));
+        return new ExprRes(dst4, simpleOf(scalar));
+    }
+    if field == "write" || field == "writeVolatile" {
+        if args.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`" + field + "` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let rr3 = lowerPlainArg(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if !b.denyTuple(rr3.local, "in a pointer write", args[0].value.span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let v3 = b.coerceToSlot(rr3.local, scalar, args[0].value.span);
+        b.emit(Instr.PtrStore(span, obj, v3, field == "writeVolatile"));
+        let dst5 = b.localOf(LirType.Null);
+        b.emit(Instr.Const(span, dst5, Lit.Null));
+        return new ExprRes(dst5, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "unknown method `" + field + "` on `Pointer`", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn lowerPointerFromAddress(b: Builder, field: String, targs: Array<Type>, args: Array<CallArg>, span: Span): ExprRes {
+    if field != "fromAddress" {
+        b.failDiag(b.err(Code.E108, "unknown static `" + field + "` on `Pointer`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if args.length() != 1 {
+        b.failDiag(b.err(Code.E108, "`fromAddress` takes 1 arg", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if b.unsafeDepth == 0 {
+        b.failDiag(b.err(Code.E202, "pointer dereference requires unsafe block", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let rr = lowerPlainArg(b, args[0]);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(rr.local, "in `fromAddress`", args[0].value.span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let atag = lirTypeTag(b.localTy(rr.local));
+    let bits = rr.local;
+    if atag == TAG_I64 {
+        bits = rr.local;
+    } else if atag == TAG_ANY {
+        bits = b.unboxOperand(rr.local, args[0].value.span);
+    } else {
+        b.failDiag(b.err(Code.E108, "`fromAddress` takes an Int address", args[0].value.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let inner: LirType = LirType.Any;
+    if targs.length() > 0 {
+        inner = mapTy(targs[0]);
+    }
+    let dst = b.localOf(LirType.Pointer(inner));
+    b.emitCopy(dst, bits, span);
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn jsonFieldCode(ty: LirType): String {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_I64 {
+        return "i";
+    }
+    if tag == TAG_F64 {
+        return "f";
+    }
+    if tag == TAG_BOOL {
+        return "b";
+    }
+    if tag == TAG_STR {
+        return "s";
+    }
+    if tag == TAG_ARRAY {
+        return "a";
+    }
+    return "v";
+}
+
+fn lowerJsonParseTyped(b: Builder, args: Array<CallArg>, targs: Array<Type>, span: Span): ExprRes {
+    if targs.length() != 1 {
+        b.failDiag(b.err(Code.E108, "`JSON.parse` takes exactly 1 type argument (the Record or Class to decode)", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if args.length() != 1 || argsAnyNamed(args) {
+        b.failDiag(b.err(Code.E108, "`JSON.parse<T>` takes exactly 1 argument (the JSON text)", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let resolvedR = resolveExplicit(b, targs[0], span);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let resolved = resolvedR.ty;
+    let short = "";
+    if lirTypeTag(resolved) == TAG_OBJ {
+        short = objNameOf(resolved);
+    } else {
+        b.failDiag(b.err(Code.E108, "`JSON.parse<T>` needs a Record or Class type argument", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let hitCi = -1;
+    let hitCount = 0;
+    let keys = b.state.out.classIndex.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        if shortName(keys[ki]) == shortName(short) {
+            hitCi = b.state.out.classIndex.get(keys[ki]) as Int;
+            hitCount = hitCount + 1;
+        }
+        ki = ki + 1;
+    }
+    if hitCount > 1 {
+        b.failDiag(b.err(Code.E108, "ambiguous type argument `" + short + "` for `JSON.parse<T>`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if hitCi < 0 {
+        b.failDiag(b.err(Code.E108, "unknown type `" + short + "` in `JSON.parse<T>`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let cls = b.state.out.classes[hitCi];
+    if cls.typeParams.length() > 0 {
+        b.failDiag(b.err(Code.E108, "`JSON.parse<T>` needs a concrete Record or Class (no type parameters)", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let cname = cls.name;
+    if fnExists(b, cname + ".init") {
+        b.failDiag(b.err(Code.E108, "`JSON.parse<" + short + ">` needs a Record or Class without a custom `init`; decode with `JSON.parse` and construct manually", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let fields = cls.fields;
+    if fields.length() == 0 {
+        b.failDiag(b.err(Code.E108, "`JSON.parse<" + short + ">` needs at least one field to decode into", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let parts: Array<String> = [];
+    let fi = 0;
+    while fi < fields.length() {
+        let fname2 = fields[fi].name;
+        let esc = "";
+        let ci2 = 0;
+        while ci2 < fname2.length() {
+            let ch = fname2.slice(ci2, ci2 + 1);
+            if ch == "\\" || ch == ";" || ch == ":" {
+                esc = esc + "\\";
+            }
+            esc = esc + ch;
+            ci2 = ci2 + 1;
+        }
+        parts.push(esc + ":" + jsonFieldCode(fields[fi].ty));
+        fi = fi + 1;
+    }
+    let desc = parts.join(";");
+    let textR = lowerPlainArg(b, args[0]);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let descv = b.localOf(LirType.Str);
+    b.emit(Instr.Const(span, descv, Lit.Str(desc)));
+    let arrv = b.localOf(LirType.Array(LirType.Any));
+    let noErrJ: Int? = null;
+    b.emit(Instr.Call(new CallData(span, [arrv], noErrJ, CallTarget.Builtin("__rnx_json_parse_typed"), [textR.local, descv])));
+    let obj = b.localOf(LirType.Obj(cname));
+    b.emit(Instr.ObjNew(span, obj, hitCi, instanceSize(fields.length())));
+    let fi2 = 0;
+    while fi2 < fields.length() {
+        let idx = b.constInt(fi2, span);
+        let ev = b.localOf(LirType.Any);
+        b.emit(Instr.ArrayGet(span, ev, arrv, idx, 8, false));
+        let cv = b.coerceToSlot(ev, fields[fi2].ty, span);
+        b.emit(Instr.SetField(span, obj, fi2, cv));
+        fi2 = fi2 + 1;
+    }
+    return new ExprRes(obj, Simple.Other);
+}
+
+export class CloInfoW {
+    let isClosure: Bool;
+    let paramCount: Int;
+    let hasRet: Bool;
+    let retTy: Type?;
+    let body: FnBody;
+    let params: Array<Param>;
+
+    init(isClosure: Bool, paramCount: Int, hasRet: Bool, retTy: Type?, body: FnBody, params: Array<Param>) {
+        this.isClosure = isClosure;
+        this.paramCount = paramCount;
+        this.hasRet = hasRet;
+        this.retTy = retTy;
+        this.body = body;
+        this.params = params;
+    }
+}
+
+fn cloInfoOf(node: Expr): CloInfoW {
+    switch node {
+        case.Closure(_, _, paramsC2, retOptC2, _, bodyC2):
+        let hasRet2 = retOptC2 != null;
+        let ret2: Type? = null;
+        if hasRet2 {
+            ret2 = retOptC2 as Type;
+        }
+        return new CloInfoW(true, paramsC2.length(), hasRet2, ret2, bodyC2, paramsC2);
+        case.Ident(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.This: return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Super: return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Bool(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Null: return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Int(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.UInt(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Bytes(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Float(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Interp(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Array(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Record(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.MapLiteral(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Binary(_, _, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Unary(_, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Postfix(_, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Ternary(_, _, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Coalesce(_, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.OptChain(_, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.OptCall(_, _, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Range(_, _, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Call(_, _, _, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.New(_, _, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Index(_, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Member(_, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Cast(_, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Is(_, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.ImplicitMember(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Macro(_, _, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.UnsafeBlock(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Await(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Propagate(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Tuple(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.TupleGet(_, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Switch(_, _, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.RegexLit(_, _, _): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+        case.Markup(_): return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+    }
+    return new CloInfoW(false, 0, false, null, FnBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0))), []);
+}
+
+fn wrapThreadHandle(b: Builder, handle: Int, span: Span): ExprRes {
+    if !b.state.out.classIndex.has("std.sync.Thread") {
+        return new ExprRes(handle, Simple.Other);
+    }
+    let ci = b.state.out.classIndex.get("std.sync.Thread") as Int;
+    let fi = b.checkField(ci, "id", span);
+    if b.failed {
+        return new ExprRes(handle, Simple.Other);
+    }
+    let nfields = b.state.out.classes[ci].fields.length();
+    let obj = b.localOf(LirType.Obj("std.sync.Thread"));
+    b.emit(Instr.ObjNew(span, obj, ci, instanceSize(nfields)));
+    b.emit(Instr.SetField(span, obj, fi, handle));
+    return new ExprRes(obj, Simple.Other);
+}
+
+fn lowerThread(b: Builder, root: String, field: String, args: Array<CallArg>, span: Span): ExprRes {
+    let wrap = root != "Thread";
+    if field != "spawn" {
+        b.failDiag(b.err(Code.E108, "unknown `Thread." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if args.length() != 1 {
+        b.failDiag(b.err(Code.E108, "`Thread.spawn` takes 1 arg", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let idName = identNameOfValue(args[0].value);
+    if idName.present {
+        let name = idName.text;
+        let id = fnIdOf(b, name);
+        if id < 0 {
+            b.failDiag(b.err(Code.E108, "unknown function `" + name + "`", args[0].value.span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let target = b.state.out.functions[id];
+        if target.params.length() != 0 || target.throwsFlag {
+            b.failDiag(b.err(Code.E108, "`Thread.spawn` needs a zero-arg non-throwing function", args[0].value.span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let retTag = resultTagOf(target.ret);
+        if retTag < 0 {
+            b.failDiag(b.err(Code.E108, "spawned functions must return Int/Bool/Float/String/Null", args[0].value.span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let clo = b.localOf(LirType.Closure);
+        let noCaps: Array<Int> = [];
+        b.emit(Instr.ClosureNew(span, clo, id, noCaps, false, false));
+        b.state.out.functions[id].isClosure = true;
+        let dst = b.localOf(LirType.I64);
+        b.emit(Instr.ThreadSpawn(span, dst, -1, clo, retTag));
+        if !wrap {
+            return new ExprRes(dst, Simple.Other);
+        }
+        return wrapThreadHandle(b, dst, span);
+    }
+    let rr = lowerPlainArg(b, args[0]);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let cb = rr.local;
+    if lirTypeTag(b.localTy(cb)) != TAG_CLOSURE {
+        b.failDiag(b.err(Code.E108, "`Thread.spawn` needs a function name or closure", args[0].value.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let info = cloInfoOf(args[0].value.node);
+    if !info.isClosure {
+        b.failDiag(b.err(Code.E108, "`Thread.spawn` needs a function name or closure literal", args[0].value.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if info.paramCount != 0 {
+        b.failDiag(b.err(Code.E108, "`Thread.spawn` needs a zero-arg closure", args[0].value.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let retTy: LirType = LirType.Any;
+    if info.hasRet {
+        retTy = b.resolveHere(info.retTy as Type);
+    } else {
+        let noHints: Array<LirType> = [];
+        let inferred = inferClosureRet(b, info.body, info.params, noHints);
+        if !inferred.present {
+            b.failDiag(b.err(Code.E108, "annotate the spawned closure return type", args[0].value.span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        retTy = inferred.ty;
+    }
+    let retTag2 = resultTagOf(retTy);
+    if retTag2 < 0 {
+        b.failDiag(b.err(Code.E108, "spawned closures must return Int/Bool/Float/String/Null", args[0].value.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let dst2 = b.localOf(LirType.I64);
+    b.emit(Instr.ThreadSpawn(span, dst2, -1, cb, retTag2));
+    if !wrap {
+        return new ExprRes(dst2, Simple.Other);
+    }
+    return wrapThreadHandle(b, dst2, span);
+}
+
+fn lowerPoolInit(b: Builder, field: String, args: Array<CallArg>, span: Span): ExprRes {
+    if field == "new" {
+        if args.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`ThreadPool.new` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let rr = lowerPlainArg(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst = builtinDst(b, "__rnx_pool_new", [rr.local], LirType.Pool, span);
+        return new ExprRes(dst, Simple.Other);
+    }
+    if field != "byId" {
+        b.failDiag(b.err(Code.E108, "unknown `ThreadPool." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if args.length() != 2 {
+        b.failDiag(b.err(Code.E108, "`ThreadPool.byId` takes 2 args", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let r0 = lowerPlainArg(b, args[0]);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let r1 = lowerPlainArg(b, args[1]);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let dst2 = b.localOf(LirType.Pool);
+    b.emit(Instr.PoolInit(span, dst2, r0.local, r1.local));
+    return new ExprRes(dst2, Simple.Other);
+}
+
+export class PoolTargetRes {
+    let funcId: Int;
+    let closureLocal: Int;
+    let hasClosure: Bool;
+    let tag: Int;
+
+    init(funcId: Int, closureLocal: Int, hasClosure: Bool, tag: Int) {
+        this.funcId = funcId;
+        this.closureLocal = closureLocal;
+        this.hasClosure = hasClosure;
+        this.tag = tag;
+    }
+}
+
+fn poolTaskTarget(b: Builder, arg: CallArg, what: String, needParams: Int, needTag: Bool): PoolTargetRes {
+    let failRes = new PoolTargetRes(-1, -1, false, 0);
+    let idName = identNameOfValue(arg.value);
+    if idName.present {
+        let name = idName.text;
+        let id = fnIdOf(b, name);
+        if id < 0 {
+            b.failDiag(b.err(Code.E108, "unknown function `" + name + "`", arg.value.span));
+            return failRes;
+        }
+        let target = b.state.out.functions[id];
+        if target.throwsFlag {
+            b.failDiag(b.err(Code.E108, "`" + what + "` needs a non-throwing function", arg.value.span));
+            return failRes;
+        }
+        if target.params.length() != needParams {
+            b.failDiag(b.err(Code.E108, "`" + what + "` needs a " + needParams.toString() + "-arg function", arg.value.span));
+            return failRes;
+        }
+        if needParams == 1 && lirTypeTag(target.params[0]) != TAG_I64 {
+            b.failDiag(b.err(Code.E108, "`" + what + "` needs a one-Int-arg function", arg.value.span));
+            return failRes;
+        }
+        let tag = resultTagOf(target.ret);
+        if tag < 0 {
+            if needTag {
+                b.failDiag(b.err(Code.E108, "tasks must return Int/Bool/Float/String/Null", arg.value.span));
+                return failRes;
+            }
+            tag = 6;
+        }
+        return new PoolTargetRes(id, -1, false, tag);
+    }
+    let rr = lowerPlainArg(b, arg);
+    if b.failed {
+        return failRes;
+    }
+    let cb = rr.local;
+    if lirTypeTag(b.localTy(cb)) != TAG_CLOSURE {
+        b.failDiag(b.err(Code.E108, "`" + what + "` needs a function name or closure literal", arg.value.span));
+        return failRes;
+    }
+    let info = cloInfoOf(arg.value.node);
+    if !info.isClosure {
+        b.failDiag(b.err(Code.E108, "`" + what + "` needs a function name or closure literal", arg.value.span));
+        return failRes;
+    }
+    if info.paramCount != needParams {
+        b.failDiag(b.err(Code.E108, "`" + what + "` needs a " + needParams.toString() + "-arg closure", arg.value.span));
+        return failRes;
+    }
+    let retTy: LirType = LirType.Null;
+    if needTag {
+        if info.hasRet {
+            retTy = b.resolveHere(info.retTy as Type);
+        } else {
+            let noHints: Array<LirType> = [];
+            let inferred = inferClosureRet(b, info.body, info.params, noHints);
+            if !inferred.present {
+                b.failDiag(b.err(Code.E108, "annotate the task closure return type", arg.value.span));
+                return failRes;
+            }
+            retTy = inferred.ty;
+        }
+    }
+    let tag2 = resultTagOf(retTy);
+    if tag2 < 0 {
+        if needTag {
+            b.failDiag(b.err(Code.E108, "tasks must return Int/Bool/Float/String/Null", arg.value.span));
+            return failRes;
+        }
+        tag2 = 6;
+    }
+    return new PoolTargetRes(-1, cb, true, tag2);
+}
+
+fn lowerPoolMethod(b: Builder, obj: Int, field: String, args: Array<CallArg>, span: Span): ExprRes {
+    if field == "submit" {
+        if args.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`submit` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let tgt = poolTaskTarget(b, args[0], "submit", 0, true);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst = b.localOf(LirType.Pointer(LirType.Any));
+        let noArg: Int? = null;
+        let noClo: Int? = null;
+        if tgt.hasClosure {
+            b.emit(Instr.PoolSubmit(span, dst, obj, tgt.funcId, noArg, tgt.closureLocal, tgt.tag));
+        } else {
+            b.emit(Instr.PoolSubmit(span, dst, obj, tgt.funcId, noArg, noClo, tgt.tag));
+        }
+        return new ExprRes(dst, Simple.Other);
+    }
+    if field == "submitArg" {
+        if args.length() != 2 {
+            b.failDiag(b.err(Code.E108, "`submitArg` takes 2 args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let tgt2 = poolTaskTarget(b, args[0], "submitArg", 1, true);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let ra = lowerPlainArg(b, args[1]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst2 = b.localOf(LirType.Pointer(LirType.Any));
+        let noClo2: Int? = null;
+        if tgt2.hasClosure {
+            b.emit(Instr.PoolSubmit(span, dst2, obj, tgt2.funcId, ra.local, tgt2.closureLocal, tgt2.tag));
+        } else {
+            b.emit(Instr.PoolSubmit(span, dst2, obj, tgt2.funcId, ra.local, noClo2, tgt2.tag));
+        }
+        return new ExprRes(dst2, Simple.Other);
+    }
+    if field == "parallelFor" {
+        if args.length() != 4 {
+            b.failDiag(b.err(Code.E108, "`parallelFor` takes 4 args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let tgt3 = poolTaskTarget(b, args[3], "parallelFor", 1, false);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let rs = lowerPlainArg(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let re = lowerPlainArg(b, args[1]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let rc = lowerPlainArg(b, args[2]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let noClo3: Int? = null;
+        if tgt3.hasClosure {
+            b.emit(Instr.PoolParallelFor(span, obj, rs.local, re.local, rc.local, tgt3.funcId, tgt3.closureLocal));
+        } else {
+            b.emit(Instr.PoolParallelFor(span, obj, rs.local, re.local, rc.local, tgt3.funcId, noClo3));
+        }
+        let dst3 = b.localOf(LirType.Null);
+        b.emit(Instr.Const(span, dst3, Lit.Null));
+        return new ExprRes(dst3, Simple.Other);
+    }
+    if field == "join" {
+        if args.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`join` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        b.emit(Instr.PoolJoin(span, obj));
+        let dst4 = b.localOf(LirType.Null);
+        b.emit(Instr.Const(span, dst4, Lit.Null));
+        return new ExprRes(dst4, Simple.Other);
+    }
+    if field == "shutdown" {
+        if args.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`shutdown` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        b.emit(Instr.PoolShutdown(span, obj));
+        let dst5 = b.localOf(LirType.Null);
+        b.emit(Instr.Const(span, dst5, Lit.Null));
+        return new ExprRes(dst5, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "unknown pool method `" + field + "`", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn cpuFeatureIndexOf(name: String): Int {
+    let names: Array<String> = ["sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "cmpxchg16b", "sahf", "avx", "avx-os", "xsave-os", "fma", "f16c", "movbe", "lzcnt", "bmi1", "bmi2", "avx2", "avx512f", "avx512dq", "avx512cd", "avx512bw", "avx512vl", "avx512-os", "aes", "sha", "tsc", "neon", "sve", "sve2", "fp", "crc", "lse", "sme",];
+    let i = 0;
+    while i < names.length() {
+        if names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn interpPartTextOf(part: InterpPart): StrRes {
+    switch part {
+        case.Text(t):
+        return new StrRes(true, t);
+        case.Expr(_):
+        return new StrRes(false, "");
+    }
+    return new StrRes(false, "");
+}
+
+fn interpTextOf(node: Expr): StrRes {
+    switch node {
+        case.Interp(parts):
+        let text = "";
+        let i = 0;
+        while i < parts.length() {
+            let partR = interpPartTextOf(parts[i]);
+            if !partR.present {
+                return new StrRes(false, "");
+            }
+            text = text + partR.text;
+            i = i + 1;
+        }
+        return new StrRes(true, text);
+        case.Ident(_): return new StrRes(false, "");
+        case.This: return new StrRes(false, "");
+        case.Super: return new StrRes(false, "");
+        case.Bool(_): return new StrRes(false, "");
+        case.Null: return new StrRes(false, "");
+        case.Int(_): return new StrRes(false, "");
+        case.UInt(_): return new StrRes(false, "");
+        case.Bytes(_): return new StrRes(false, "");
+        case.Float(_): return new StrRes(false, "");
+        case.Array(_): return new StrRes(false, "");
+        case.Record(_): return new StrRes(false, "");
+        case.MapLiteral(_): return new StrRes(false, "");
+        case.Binary(_, _, _): return new StrRes(false, "");
+        case.Unary(_, _): return new StrRes(false, "");
+        case.Postfix(_, _): return new StrRes(false, "");
+        case.Ternary(_, _, _): return new StrRes(false, "");
+        case.Coalesce(_, _): return new StrRes(false, "");
+        case.OptChain(_, _): return new StrRes(false, "");
+        case.OptCall(_, _, _): return new StrRes(false, "");
+        case.Range(_, _, _): return new StrRes(false, "");
+        case.Call(_, _, _, _): return new StrRes(false, "");
+        case.New(_, _, _): return new StrRes(false, "");
+        case.Index(_, _): return new StrRes(false, "");
+        case.Member(_, _): return new StrRes(false, "");
+        case.Cast(_, _): return new StrRes(false, "");
+        case.Is(_, _): return new StrRes(false, "");
+        case.ImplicitMember(_): return new StrRes(false, "");
+        case.Macro(_, _, _): return new StrRes(false, "");
+        case.Closure(_, _, _, _, _, _): return new StrRes(false, "");
+        case.UnsafeBlock(_): return new StrRes(false, "");
+        case.Await(_): return new StrRes(false, "");
+        case.Propagate(_): return new StrRes(false, "");
+        case.Tuple(_): return new StrRes(false, "");
+        case.TupleGet(_, _): return new StrRes(false, "");
+        case.Switch(_, _, _): return new StrRes(false, "");
+        case.RegexLit(_, _, _): return new StrRes(false, "");
+        case.Markup(_): return new StrRes(false, "");
+    }
+    return new StrRes(false, "");
+}
+
+fn lowerCpu(b: Builder, field: String, args: Array<CallArg>, span: Span): ExprRes {
+    if field == "has" {
+        if args.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`CPU.has` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let argSpan = args[0].value.span;
+        let nm = interpTextOf(args[0].value.node);
+        if !nm.present {
+            b.failDiag(b.err(Code.E108, "`CPU.has` needs a string literal feature name", argSpan));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let idx = cpuFeatureIndexOf(nm.text);
+        if idx < 0 {
+            b.failDiag(b.err(Code.E108, "unknown CPU feature `" + nm.text + "`", argSpan));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let idxLocal = b.constInt(idx, argSpan);
+        let dst = builtinDst(b, "__rnx_cpu_has", [idxLocal], LirType.Bool, span);
+        return new ExprRes(dst, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "unknown `CPU." + field + "`", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn hwArity(b: Builder, cat: String, field: String, args: Array<CallArg>, want: Int, span: Span): Bool {
+    if args.length() != want {
+        let msg = "`" + cat + "." + field + "` takes " + want.toString() + " args";
+        if want == 0 {
+            msg = "`" + cat + "." + field + "` takes no args";
+        }
+        b.failDiag(b.err(Code.E108, msg, span));
+        return false;
+    }
+    return true;
+}
+
+fn hwIntArg(b: Builder, args: Array<CallArg>, idx: Int, enumTagOk: Bool, irqVector: Bool): Int {
+    let a = args[idx];
+    let rr = lowerPlainArg(b, a);
+    if b.failed {
+        return -1;
+    }
+    let v = rr.local;
+    if !b.denyTuple(v, "in a hardware call", a.value.span) {
+        return -1;
+    }
+    let ty = b.localTy(v);
+    if lirTypeTag(ty) == TAG_ANY && b.precise.has(v) {
+        ty = b.precise.get(v) as LirType;
+    }
+    if enumTagOk && lirTypeTag(ty) == TAG_ENUM {
+        let ei = enumIdOf(ty);
+        let dst = b.localOf(LirType.I64);
+        b.emit(Instr.EnumTag(a.value.span, dst, v));
+        if irqVector && ei >= 0 && ei < b.state.out.enums.length() && shortName(b.state.out.enums[ei].name) == "Irq" {
+            let base = b.constInt(32, a.value.span);
+            let shifted = b.localOf(LirType.I64);
+            b.emit(Instr.Arith(a.value.span, ArithOp.Add, NumKind.Int, shifted, dst, base));
+            return shifted;
+        }
+        return dst;
+    }
+    return b.coerceToSlot(v, LirType.I64, a.value.span);
+}
+
+fn lowerHw(b: Builder, cat: String, field: String, args: Array<CallArg>, span: Span): ExprRes {
+    if cat == "Interrupts" {
+        if field == "register" {
+            if !hwArity(b, cat, field, args, 2, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let nm = identNameOfValue(args[1].value);
+            if !nm.present {
+                b.failDiag(b.err(Code.E108, "`Interrupts.register` needs a function name", args[1].value.span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let name = nm.text;
+            let id = fnIdOf(b, name);
+            if id < 0 {
+                let suffix = "." + name;
+                let found: Array<Int> = [];
+                let keys = b.state.out.fnIndex.sortedKeys();
+                let ki = 0;
+                while ki < keys.length() {
+                    if endsWithStr(keys[ki], suffix) {
+                        found.push(b.state.out.fnIndex.get(keys[ki]) as Int);
+                    }
+                    ki = ki + 1;
+                }
+                if found.length() == 1 {
+                    id = found[0];
+                } else if found.length() == 0 {
+                    b.failDiag(b.err(Code.E108, "unknown function `" + name + "`", args[1].value.span));
+                    return new ExprRes(-1, Simple.Other);
+                } else {
+                    b.failDiag(b.err(Code.E108, "ambiguous function `" + name + "`", args[1].value.span));
+                    return new ExprRes(-1, Simple.Other);
+                }
+            }
+            let target = b.state.out.functions[id];
+            if target.params.length() != 0 || target.throwsFlag {
+                b.failDiag(b.err(Code.E108, "`Interrupts.register` needs a zero-arg non-throwing function", args[1].value.span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let vector = hwIntArg(b, args, 0, true, true);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let fid = b.localOf(LirType.I64);
+            b.emit(Instr.Const(span, fid, Lit.Int(id)));
+            let clo = b.localOf(LirType.Closure);
+            let noCaps2: Array<Int> = [];
+            b.emit(Instr.ClosureNew(span, clo, id, noCaps2, false, false));
+            b.state.out.functions[id].isClosure = true;
+            let noErrR: Int? = null;
+            b.emit(Instr.Call(new CallData(span, [], noErrR, CallTarget.Builtin("__rnx_hw_register_code"), [fid, clo])));
+            let dst = builtinDst(b, "__rnx_hw_register", [vector, fid], LirType.Bool, span);
+            return new ExprRes(dst, Simple.Other);
+        }
+        if field == "enable" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_hw_enable", [], span);
+        }
+        if field == "disable" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_hw_disable", [], span);
+        }
+        if field == "enabled" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let dst2 = builtinDst(b, "__rnx_hw_enabled", [], LirType.Bool, span);
+            return new ExprRes(dst2, Simple.Other);
+        }
+        if field == "end" {
+            if !hwArity(b, cat, field, args, 1, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let vector2 = hwIntArg(b, args, 0, true, true);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_hw_end", [vector2], span);
+        }
+        b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if cat == "Asm" {
+        if field == "waitForInterrupt" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_asm_wait", [], span);
+        }
+        if field == "pause" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_asm_pause", [], span);
+        }
+        if field == "memoryBarrier" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_asm_barrier", [], span);
+        }
+        if field == "rdtsc" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let dst3 = builtinDst(b, "__rnx_rdtsc", [], LirType.I64, span);
+            return new ExprRes(dst3, Simple.Int);
+        }
+        if field == "dsb" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_asm_dsb", [], span);
+        }
+        if field == "dmb" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_asm_dmb", [], span);
+        }
+        if field == "isb" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_asm_isb", [], span);
+        }
+        b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if cat == "Ports" {
+        if field == "in" || field == "out" {
+            let want2 = 1;
+            if field == "out" {
+                want2 = 2;
+            }
+            if !hwArity(b, cat, field, args, want2, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            if b.unsafeDepth == 0 {
+                b.failDiag(b.err(Code.E202, "`Ports." + field + "` requires unsafe block", span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            if field == "in" {
+                let port = hwIntArg(b, args, 0, false, false);
+                if b.failed {
+                    return new ExprRes(-1, Simple.Other);
+                }
+                let dst4 = builtinDst(b, "__rnx_port_in", [port], LirType.I64, span);
+                return new ExprRes(dst4, Simple.Int);
+            }
+            let port2 = hwIntArg(b, args, 0, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let value2 = hwIntArg(b, args, 1, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_port_out", [port2, value2], span);
+        }
+        b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if cat == "SysRegs" {
+        if field == "read" {
+            if !hwArity(b, cat, field, args, 1, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let reg = hwIntArg(b, args, 0, true, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let dst5 = builtinDst(b, "__rnx_sysreg_read", [reg], LirType.I64, span);
+            return new ExprRes(dst5, Simple.Int);
+        }
+        if field == "write" {
+            if !hwArity(b, cat, field, args, 2, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let reg2 = hwIntArg(b, args, 0, true, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let value3 = hwIntArg(b, args, 1, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_sysreg_write", [reg2, value3], span);
+        }
+        b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if cat == "Msrs" {
+        if field == "read" {
+            if !hwArity(b, cat, field, args, 1, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let index2 = hwIntArg(b, args, 0, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let dst6 = builtinDst(b, "__rnx_msr_read", [index2], LirType.I64, span);
+            return new ExprRes(dst6, Simple.Int);
+        }
+        if field == "write" {
+            if !hwArity(b, cat, field, args, 2, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            if b.unsafeDepth == 0 {
+                b.failDiag(b.err(Code.E202, "`Msrs." + field + "` requires unsafe block", span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let index3 = hwIntArg(b, args, 0, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let value4 = hwIntArg(b, args, 1, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_msr_write", [index3, value4], span);
+        }
+        b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if cat == "Cpuid" {
+        let which = -1;
+        if field == "eax" {
+            which = 0;
+        } else if field == "ebx" {
+            which = 1;
+        } else if field == "ecx" {
+            which = 2;
+        } else if field == "edx" {
+            which = 3;
+        }
+        if which < 0 {
+            b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "`", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if !hwArity(b, cat, field, args, 2, span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let leaf = hwIntArg(b, args, 0, false, false);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let subleaf = hwIntArg(b, args, 1, false, false);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let whichLocal = b.constInt(which, span);
+        let dst7 = builtinDst(b, "__rnx_cpuid", [leaf, subleaf, whichLocal], LirType.I64, span);
+        return new ExprRes(dst7, Simple.Int);
+    }
+    if cat == "Paging" {
+        if field == "cr3Read" {
+            if !hwArity(b, cat, field, args, 0, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let dst8 = builtinDst(b, "__rnx_cr3_read", [], LirType.I64, span);
+            return new ExprRes(dst8, Simple.Int);
+        }
+        if field == "cr3Write" {
+            if !hwArity(b, cat, field, args, 1, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            if b.unsafeDepth == 0 {
+                b.failDiag(b.err(Code.E202, "`Paging." + field + "` requires unsafe block", span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let value5 = hwIntArg(b, args, 0, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_cr3_write", [value5], span);
+        }
+        if field == "invlpg" {
+            if !hwArity(b, cat, field, args, 1, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            if b.unsafeDepth == 0 {
+                b.failDiag(b.err(Code.E202, "`Paging." + field + "` requires unsafe block", span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let addr = hwIntArg(b, args, 0, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            return voidBuiltinNull(b, "__rnx_invlpg", [addr], span);
+        }
+        b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if cat == "Cache" {
+        if field == "dcCvac" || field == "icIvau" {
+            if !hwArity(b, cat, field, args, 1, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            if b.unsafeDepth == 0 {
+                b.failDiag(b.err(Code.E202, "`Cache." + field + "` requires unsafe block", span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let addr2 = hwIntArg(b, args, 0, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let nm3 = "__rnx_dc_cvac";
+            if field == "icIvau" {
+                nm3 = "__rnx_ic_ivau";
+            }
+            return voidBuiltinNull(b, nm3, [addr2], span);
+        }
+        b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "`", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn lowerChannelSend(b: Builder, obj: Int, argv: Array<Int>, span: Span, className: String): ExprRes {
+    if argv.length() != 1 {
+        b.failDiag(b.err(Code.E108, "`Channel.send` takes 1 arg", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let v = argv[0];
+    if !b.denyTuple(v, "in a channel send", span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let vtag = lirTypeTag(b.localTy(v));
+    let builtin = "";
+    if vtag == TAG_I64 || vtag == TAG_BOOL || vtag == TAG_F64 || vtag == TAG_NULL || vtag == TAG_POINTER {
+        builtin = "__rnx_sync_channel_send";
+    } else if vtag == TAG_STR {
+        builtin = "__rnx_sync_channel_send_str";
+    } else if vtag == TAG_OBJ {
+        builtin = "__rnx_sync_channel_send_obj";
+    } else if vtag == TAG_ARRAY {
+        builtin = "__rnx_sync_channel_send_array";
+    } else {
+        b.failDiag(b.err(Code.E108, "channel send needs Int, Float, String, Array, or Object; cast with `as` first", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.state.out.classIndex.has(className) {
+        b.failDiag(b.err(Code.E108, "unknown class `" + className + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let ci = b.state.out.classIndex.get(className) as Int;
+    let fi = b.checkField(ci, "id", span);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let idl = b.localOf(LirType.I64);
+    b.emit(Instr.GetField(span, idl, obj, fi));
+    let v2 = v;
+    if builtin == "__rnx_sync_channel_send" {
+        v2 = b.coerceToSlot(v, LirType.Any, span);
+    }
+    let noErrC: Int? = null;
+    b.emit(Instr.Call(new CallData(span, [], noErrC, CallTarget.Builtin(builtin), [idl, v2])));
+    let dst = b.localOf(LirType.Null);
+    b.emit(Instr.Const(span, dst, Lit.Null));
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerHandleResult(b: Builder, handle: Int, valBuiltin: String, errBuiltin: String, span: Span): ExprRes {
+    if !b.state.out.enumIndex.has("std.prelude.Result") {
+        b.failDiag(b.err(Code.E108, "missing `std.prelude.Result`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let resEi = b.state.out.enumIndex.get("std.prelude.Result") as Int;
+    let edesc = b.state.out.enums[resEi];
+    if !edesc.variantIndex.has("Ok") {
+        b.failDiag(b.err(Code.E108, "missing `Result::Ok`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !edesc.variantIndex.has("Err") {
+        b.failDiag(b.err(Code.E108, "missing `Result::Err`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let okVi = edesc.variantIndex.get("Ok") as Int;
+    let errVi = edesc.variantIndex.get("Err") as Int;
+    let val = builtinDst(b, valBuiltin, [handle], LirType.Any, span);
+    let emsg = builtinDst(b, errBuiltin, [handle], LirType.Str, span);
+    let n = builtinDst(b, "__rnx_string_len", [emsg], LirType.I64, span);
+    let zero = b.localOf(LirType.I64);
+    b.emit(Instr.Const(span, zero, Lit.Int(0)));
+    let ok = b.localOf(LirType.Bool);
+    b.emit(Instr.Cmp(span, CmpOp.Eq, NumKind.Int, ok, n, zero));
+    let okBb = b.newBlock();
+    let errBb = b.newBlock();
+    let merge = b.newBlock();
+    b.setTerm(Terminator.BrIf(span, ok, okBb, errBb));
+    let dst = b.localOf(LirType.Enum(resEi));
+    b.setCurrent(okBb);
+    b.emit(Instr.EnumNew(span, dst, resEi, okVi, [val]));
+    b.setTerm(Terminator.Br(merge));
+    b.setCurrent(errBb);
+    b.emit(Instr.EnumNew(span, dst, resEi, errVi, [emsg]));
+    b.setTerm(Terminator.Br(merge));
+    b.setCurrent(merge);
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn paramPayloadTypeOf(b: Builder, obj: Int): OptLirRes {
+    let noneR = new OptLirRes(false, LirType.Any);
+    if !b.state.paramTys.has(b.func.name) {
+        return noneR;
+    }
+    let params = b.state.paramTys.get(b.func.name) as Array<ParamTy>;
+    let idx = 0;
+    if b.hasSelfLocal {
+        idx = 1;
+    }
+    let i = 0;
+    while i < params.length() {
+        let lty = b.resolveHere(params[i].ty);
+        let width = flatSig(lty).length();
+        if obj == idx {
+            if width != 1 {
+                return noneR;
+            }
+            let argR = resultPayloadType(params[i].ty);
+            if !argR.present {
+                return noneR;
+            }
+            let pt = b.resolveHere(argR.ty);
+            let ptag = lirTypeTag(pt);
+            if ptag == TAG_ANY || ptag == TAG_NULL {
+                return noneR;
+            }
+            if !typeResolved(b.state.out, pt) {
+                return noneR;
+            }
+            return new OptLirRes(true, pt);
+        }
+        let stepW = width;
+        if stepW < 1 {
+            stepW = 1;
+        }
+        idx = idx + stepW;
+        i = i + 1;
+    }
+    return noneR;
+}
+
+fn payloadTypeOf(b: Builder, obj: Int, fallback: Int, slot: LirType): LirType {
+    if b.payloadChain.has(obj) {
+        let chain0 = b.payloadChain.get(obj) as Array<LirType>;
+        if chain0.length() > 0 {
+            let t0 = chain0[0];
+            let tg0 = lirTypeTag(t0);
+            if tg0 != TAG_ANY && tg0 != TAG_NULL {
+                return t0;
+            }
+        }
+    }
+    let ppt = paramPayloadTypeOf(b, obj);
+    if ppt.present {
+        return ppt.ty;
+    }
+    if b.localTargs.has(obj) {
+        let lt = b.localTargs.get(obj) as Array<LirType>;
+        if lt.length() > 0 {
+            let tg1 = lirTypeTag(lt[0]);
+            if tg1 != TAG_ANY && tg1 != TAG_NULL {
+                return lt[0];
+            }
+        }
+    }
+    let hasPrecise = b.precise.has(obj);
+    let preciseTy: LirType = LirType.Any;
+    if hasPrecise {
+        preciseTy = b.precise.get(obj) as LirType;
+    }
+    if fallback >= 0 {
+        let fbTy = b.localTy(fallback);
+        let fbTag = lirTypeTag(fbTy);
+        if fbTag != TAG_ANY && fbTag != TAG_NULL {
+            if hasPrecise {
+                let pTag = lirTypeTag(preciseTy);
+                if pTag != TAG_ANY && pTag != TAG_NULL {
+                    if typeKey(preciseTy) == typeKey(fbTy) {
+                        return preciseTy;
+                    }
+                    if typeKey(b.localTy(obj)) == typeKey(preciseTy) {
+                        return fbTy;
+                    }
+                    return preciseTy;
+                }
+            }
+            return fbTy;
+        }
+    }
+    if hasPrecise {
+        let pTag2 = lirTypeTag(preciseTy);
+        if pTag2 != TAG_ANY && pTag2 != TAG_NULL {
+            return preciseTy;
+        }
+    }
+    return slot;
+}
+
+fn shiftedResultChainOf(b: Builder, src: Int): Array<LirType> {
+    let out: Array<LirType> = [];
+    if b.payloadChain.has(src) {
+        let chainS = b.payloadChain.get(src) as Array<LirType>;
+        let i = 1;
+        while i < chainS.length() {
+            out.push(chainS[i]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn noteExtractedW(b: Builder, dst: Int, innerTy: LirType, chain: Array<LirType>): Void {
+    let isResultValue = false;
+    if lirTypeTag(innerTy) == TAG_ENUM {
+        let ei = enumIdOf(innerTy);
+        if ei >= 0 && ei < b.state.out.enums.length() && b.state.out.enums[ei].name == "std.prelude.Result" {
+            isResultValue = true;
+        }
+    }
+    if isResultValue {
+        if chain.length() > 0 {
+            b.precise.set(dst, chain[0]);
+            b.payloadChain.set(dst, chain);
+        } else {
+            b.payloadChain.delete(dst);
+            b.precise.delete(dst);
+        }
+    } else {
+        b.payloadChain.delete(dst);
+        b.precise.set(dst, innerTy);
+    }
+}
+
+fn enumVariantPayloadTy(b: Builder, ei: Int, vi: Int): LirType {
+    let vars = b.state.out.enums[ei].variants;
+    if vi >= 0 && vi < vars.length() && vars[vi].payload.length() > 0 {
+        return vars[vi].payload[0];
+    }
+    return LirType.Any;
+}
+
+fn lowerPreludeEnumMethod(b: Builder, obj: Int, ei: Int, ename: String, field: String, args: Array<CallArg>, argv: Array<Int>, span: Span): ExprRes {
+    let edesc = b.state.out.enums[ei];
+    if !edesc.variantIndex.has("Ok") {
+        b.failDiag(b.err(Code.E108, "`" + ename + "` has no `Ok`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !edesc.variantIndex.has("Err") {
+        b.failDiag(b.err(Code.E108, "`" + ename + "` has no `Err`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let someVi = edesc.variantIndex.get("Ok") as Int;
+    let noneVi = edesc.variantIndex.get("Err") as Int;
+    if field == "isOk" || field == "isErr" {
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`" + field + "` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let tagL = b.localOf(LirType.I64);
+        b.emit(Instr.EnumTag(span, tagL, obj));
+        let wantVi = noneVi;
+        if field == "isOk" {
+            wantVi = someVi;
+        }
+        let want = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, want, Lit.Int(wantVi)));
+        let dst = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(span, CmpOp.Eq, NumKind.Int, dst, tagL, want));
+        return new ExprRes(dst, Simple.Other);
+    }
+    if field == "unwrap" {
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`unwrap` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let payloadTy = enumVariantPayloadTy(b, ei, someVi);
+        let tagL2 = b.localOf(LirType.I64);
+        b.emit(Instr.EnumTag(span, tagL2, obj));
+        let want2 = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, want2, Lit.Int(someVi)));
+        let isSome = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(span, CmpOp.Eq, NumKind.Int, isSome, tagL2, want2));
+        let panicBb = b.newBlock();
+        let cont = b.newBlock();
+        b.setTerm(Terminator.BrIf(span, isSome, cont, panicBb));
+        b.setCurrent(panicBb);
+        let msg = b.localOf(LirType.Str);
+        let prefix = b.localOf(LirType.Str);
+        b.emit(Instr.Const(span, prefix, Lit.Str("unwrap of Err: ")));
+        let reasonTy = enumVariantPayloadTy(b, ei, noneVi);
+        let reasonRaw = b.localOf(reasonTy);
+        b.emit(Instr.EnumPayload(span, reasonRaw, obj, 0));
+        let reason = b.localOf(LirType.Str);
+        emitToStr(b, reason, reasonRaw, span);
+        b.emit(Instr.Concat(span, msg, prefix, reason));
+        let catchT = catchTargetOf(b);
+        setThrowTerm(b, span, msg, catchT);
+        b.setCurrent(cont);
+        let innerTy = payloadTypeOf(b, obj, -1, payloadTy);
+        let dst2 = b.localOf(innerTy);
+        let innerTag = lirTypeTag(innerTy);
+        let boxable = innerTag == TAG_I64 || innerTag == TAG_BOOL || innerTag == TAG_F64 || innerTag == TAG_STR;
+        if boxable && typeKey(innerTy) != typeKey(payloadTy) {
+            let tmp = b.localOf(payloadTy);
+            b.emit(Instr.EnumPayload(span, tmp, obj, 0));
+            b.emitAnyUnbox(dst2, tmp, span);
+        } else {
+            b.emit(Instr.EnumPayload(span, dst2, obj, 0));
+        }
+        let chainU = shiftedResultChainOf(b, obj);
+        noteExtractedW(b, dst2, innerTy, chainU);
+        return new ExprRes(dst2, simpleOf(innerTy));
+    }
+    if field == "unwrapOr" {
+        if argv.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`unwrapOr` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let payloadTy2 = enumVariantPayloadTy(b, ei, someVi);
+        let tagL3 = b.localOf(LirType.I64);
+        b.emit(Instr.EnumTag(span, tagL3, obj));
+        let want3 = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, want3, Lit.Int(someVi)));
+        let isSome2 = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(span, CmpOp.Eq, NumKind.Int, isSome2, tagL3, want3));
+        let someBb = b.newBlock();
+        let noneBb = b.newBlock();
+        let merge = b.newBlock();
+        b.setTerm(Terminator.BrIf(span, isSome2, someBb, noneBb));
+        b.setCurrent(someBb);
+        let innerTy2 = payloadTypeOf(b, obj, argv[0], payloadTy2);
+        let got = b.localOf(innerTy2);
+        let innerTag2 = lirTypeTag(innerTy2);
+        let boxable2 = innerTag2 == TAG_I64 || innerTag2 == TAG_BOOL || innerTag2 == TAG_F64 || innerTag2 == TAG_STR;
+        if boxable2 && typeKey(innerTy2) != typeKey(payloadTy2) {
+            let tmp2 = b.localOf(payloadTy2);
+            b.emit(Instr.EnumPayload(span, tmp2, obj, 0));
+            b.emitAnyUnbox(got, tmp2, span);
+        } else {
+            b.emit(Instr.EnumPayload(span, got, obj, 0));
+        }
+        b.setTerm(Terminator.Br(merge));
+        b.setCurrent(noneBb);
+        let fb = b.coerceToSlot(argv[0], innerTy2, span);
+        b.emitCopy(got, fb, span);
+        b.setTerm(Terminator.Br(merge));
+        b.setCurrent(merge);
+        let chain2: Array<LirType> = [];
+        if b.payloadChain.has(argv[0]) {
+            chain2 = b.payloadChain.get(argv[0]) as Array<LirType>;
+        }
+        if chain2.length() == 0 {
+            chain2 = shiftedResultChainOf(b, obj);
+        }
+        if chain2.length() == 0 && b.localTargs.has(argv[0]) {
+            let lt2 = b.localTargs.get(argv[0]) as Array<LirType>;
+            if lt2.length() > 0 {
+                let ltTag = lirTypeTag(lt2[0]);
+                if ltTag != TAG_ANY && ltTag != TAG_NULL {
+                    chain2 = [lt2[0]];
+                }
+            }
+        }
+        noteExtractedW(b, got, innerTy2, chain2);
+        return new ExprRes(got, simpleOf(innerTy2));
+    }
+    if field == "map" {
+        if argv.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`Result.map` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if lirTypeTag(b.localTy(argv[0])) != TAG_CLOSURE {
+            b.failDiag(b.err(Code.E108, "`Result.map` needs a closure", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let infoM = cloInfoOf(args[0].value.node);
+        if !infoM.isClosure || infoM.paramCount != 1 {
+            b.failDiag(b.err(Code.E108, "`Result.map` needs a one-parameter closure", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let cb = argv[0];
+        let tagL4 = b.localOf(LirType.I64);
+        b.emit(Instr.EnumTag(span, tagL4, obj));
+        let want4 = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, want4, Lit.Int(someVi)));
+        let isSome3 = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(span, CmpOp.Eq, NumKind.Int, isSome3, tagL4, want4));
+        let someBb2 = b.newBlock();
+        let noneBb2 = b.newBlock();
+        let merge2 = b.newBlock();
+        b.setTerm(Terminator.BrIf(span, isSome3, someBb2, noneBb2));
+        b.setCurrent(someBb2);
+        let inner = b.localOf(LirType.Any);
+        b.emit(Instr.EnumPayload(span, inner, obj, 0));
+        let mapped = b.emitValueCall(cb, [inner], span);
+        let mappedTy: LirType = LirType.Any;
+        let hasMappedTy = false;
+        if b.closureRet.has(cb) {
+            mappedTy = b.closureRet.get(cb) as LirType;
+            hasMappedTy = true;
+        } else {
+            let mt = b.localTy(mapped);
+            let mtTag = lirTypeTag(mt);
+            if mtTag != TAG_ANY && mtTag != TAG_NULL {
+                mappedTy = mt;
+                hasMappedTy = true;
+            }
+        }
+        let dst3 = b.localOf(LirType.Enum(ei));
+        b.emit(Instr.EnumNew(span, dst3, ei, someVi, [mapped]));
+        b.setTerm(Terminator.Br(merge2));
+        b.setCurrent(noneBb2);
+        let kept = b.localOf(LirType.Any);
+        b.emit(Instr.EnumPayload(span, kept, obj, 0));
+        b.emit(Instr.EnumNew(span, dst3, ei, noneVi, [kept]));
+        b.setTerm(Terminator.Br(merge2));
+        b.setCurrent(merge2);
+        if hasMappedTy {
+            let mmTag = lirTypeTag(mappedTy);
+            if mmTag != TAG_ANY && mmTag != TAG_NULL {
+                b.precise.set(dst3, mappedTy);
+            }
+        }
+        return new ExprRes(dst3, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "unknown method `" + field + "` on `Result`", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn validAsmLabelNameW(n: String): Bool {
+    if n.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < n.length() {
+        let c = n.charCodeAt(i);
+        let isAlpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        let isDigit = c >= 48 && c <= 57;
+        if i == 0 {
+            if !isAlpha {
+                return false;
+            }
+        } else if !isAlpha && !isDigit {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn lowerAsmLabel(b: Builder, args: Array<CallArg>, span: Span): ExprRes {
+    if args.length() != 1 {
+        b.failDiag(b.err(Code.E108, "`label` takes 1 arg", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let nm = identNameOfValue(args[0].value);
+    if !nm.present {
+        b.failDiag(b.err(Code.E108, "`label(...)` needs a label name", args[0].value.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !validAsmLabelNameW(nm.text) {
+        b.failDiag(b.err(Code.E108, "invalid label `" + nm.text + "` in `#[RootASM]` function", args[0].value.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if b.asmLabels.has(nm.text) {
+        b.failDiag(b.err(Code.E108, "duplicate label `" + nm.text + "` in `#[RootASM]` function", args[0].value.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    b.asmLabels.set(nm.text, true);
+    b.emit(Instr.AsmLabel(span, nm.text));
+    let dst = b.localOf(LirType.Null);
+    b.emit(Instr.Const(span, dst, Lit.Null));
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerMacroExpr(b: Builder, name: String, args: Array<Spanned<Expr>>, span: Span): ExprRes {
+    if b.state.macroFns.has(name) {
+        b.deferred("macro `" + name + "` call", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    if name == "Assert" {
+        if args.length() == 0 {
+            b.failDiag(b.err(Code.E108, "`Assert!` needs a condition", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let cr = lowerExprSpanned(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let msg = 0;
+        if args.length() > 1 {
+            let mr = lowerExprSpanned(b, args[1]);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            msg = mr.local;
+        } else {
+            msg = b.localOf(LirType.Str);
+            b.emit(Instr.Const(span, msg, Lit.Str("assertion failed")));
+        }
+        b.emit(Instr.Assert(span, cr.local, msg));
+        let dst = b.localOf(LirType.Null);
+        b.emit(Instr.Const(span, dst, Lit.Null));
+        return new ExprRes(dst, Simple.Other);
+    }
+    if name == "PanicIf" {
+        if args.length() == 0 {
+            b.failDiag(b.err(Code.E108, "`PanicIf!` needs a condition", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let cr2 = lowerExprSpanned(b, args[0]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let msg2 = 0;
+        if args.length() > 1 {
+            let mr2 = lowerExprSpanned(b, args[1]);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            msg2 = mr2.local;
+        } else {
+            msg2 = b.localOf(LirType.Str);
+            b.emit(Instr.Const(span, msg2, Lit.Str("panic")));
+        }
+        let panicBb = b.newBlock();
+        let cont = b.newBlock();
+        b.setTerm(Terminator.BrIf(span, cr2.local, panicBb, cont));
+        b.setCurrent(panicBb);
+        let catchT2 = catchTargetOf(b);
+        setThrowTerm(b, span, msg2, catchT2);
+        b.setCurrent(cont);
+        let dst2 = b.localOf(LirType.Null);
+        b.emit(Instr.Const(span, dst2, Lit.Null));
+        return new ExprRes(dst2, Simple.Other);
+    }
+    if name == "CompTime" {
+        b.failDiag(b.err(Code.E122, "`CompTime!` runs only in static initializers", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if name == "EmbedBytes" {
+        b.failDiag(b.err(Code.E122, "`EmbedBytes!` must expand during syntax expansion before lowering", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if name == "StaticAssert" {
+        b.deferred("`StaticAssert!` macro", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    if name == "vec" {
+        b.deferred("`vec!` macro", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "macro `" + name + "!` pending", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+export class IntResW {
+    let present: Bool;
+    let val: Int;
+
+    init(present: Bool, val: Int) {
+        this.present = present;
+        this.val = val;
+    }
+}
+
+export class ChaseRes {
+    let kind: Int;
+    let val: Int;
+
+    init(kind: Int, val: Int) {
+        this.kind = kind;
+        this.val = val;
+    }
+}
+
+fn litIntOfW(lit: Lit): IntResW {
+    switch lit {
+        case.Int(v):
+        return new IntResW(true, v);
+        case.UInt(_): return new IntResW(false, 0);
+        case.Float(_, _): return new IntResW(false, 0);
+        case.Str(_): return new IntResW(false, 0);
+        case.Bool(_): return new IntResW(false, 0);
+        case.Null: return new IntResW(false, 0);
+        case.Bytes(_): return new IntResW(false, 0);
+    }
+    return new IntResW(false, 0);
+}
+
+fn constChaseOf(ins: Instr, local: Int): ChaseRes {
+    let noneC = new ChaseRes(0, 0);
+    switch ins {
+        case.Const(_, dstC3, litC):
+        if dstC3 == local {
+            let iv = litIntOfW(litC);
+            if iv.present {
+                return new ChaseRes(1, iv.val);
+            }
+            return new ChaseRes(3, 0);
+        }
+        return noneC;
+        case.EnumNew(_, dstE3, _, variantE, _):
+        if dstE3 == local {
+            return new ChaseRes(1, variantE);
+        }
+        return noneC;
+        case.Copy(_, dstCp, srcCp):
+        if dstCp == local {
+            return new ChaseRes(2, srcCp);
+        }
+        return noneC;
+        case.Cast(_, dstCt, srcCt):
+        if dstCt == local {
+            return new ChaseRes(2, srcCt);
+        }
+        return noneC;
+        case.EnumTag(_, dstEt, scrutEt):
+        if dstEt == local {
+            return new ChaseRes(2, scrutEt);
+        }
+        return noneC;
+        case.Cmp(_, _, _, _, _, _): return noneC;
+        case.Arith(_, _, _, _, _, _): return noneC;
+        case.Fma(_, _, _, _, _): return noneC;
+        case.Not(_, _, _): return noneC;
+        case.Neg(_, _, _, _): return noneC;
+        case.Concat(_, _, _, _): return noneC;
+        case.ToStr(_, _, _): return noneC;
+        case.Range(_, _, _, _, _): return noneC;
+        case.Stride(_, _, _, _): return noneC;
+        case.ArrayNew(_, _, _, _): return noneC;
+        case.ArrayPush(_, _, _, _): return noneC;
+        case.ArrayPop(_, _, _): return noneC;
+        case.ArrayLen(_, _, _): return noneC;
+        case.ArrayGet(_, _, _, _, _, _): return noneC;
+        case.ArraySet(_, _, _, _, _, _): return noneC;
+        case.ObjNew(_, _, _, _): return noneC;
+        case.ObjNewArena(_, _, _, _, _): return noneC;
+        case.StackAlloc(_, _, _, _): return noneC;
+        case.EnumPayload(_, _, _, _): return noneC;
+        case.Extract(_, _, _, _, _): return noneC;
+        case.AddrOf(_, _, _): return noneC;
+        case.PtrLoad(_, _, _, _): return noneC;
+        case.PtrStore(_, _, _, _): return noneC;
+        case.RangeLo(_, _, _): return noneC;
+        case.RangeHi(_, _, _): return noneC;
+        case.RangeStep(_, _, _): return noneC;
+        case.GetField(_, _, _, _): return noneC;
+        case.GetFieldByName(_, _, _, _): return noneC;
+        case.SetField(_, _, _, _): return noneC;
+        case.SetFieldByName(_, _, _, _): return noneC;
+        case.ClosureNew(_, _, _, _, _, _): return noneC;
+        case.Call(_): return noneC;
+        case.GenRefOf(_, _, _): return noneC;
+        case.GenRefEmpty(_, _): return noneC;
+        case.GenRefGet(_, _, _): return noneC;
+        case.GenRefInvalidate(_, _): return noneC;
+        case.ThreadSpawn(_, _, _, _, _): return noneC;
+        case.ThreadJoin(_, _, _): return noneC;
+        case.PoolInit(_, _, _, _): return noneC;
+        case.PoolSubmit(_, _, _, _, _, _, _): return noneC;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return noneC;
+        case.PoolJoin(_, _): return noneC;
+        case.PoolShutdown(_, _): return noneC;
+        case.VecNew(_, _, _, _, _, _, _): return noneC;
+        case.VecSplat(_, _, _, _): return noneC;
+        case.VecExtract(_, _, _, _): return noneC;
+        case.VecInsert(_, _, _, _, _): return noneC;
+        case.VecArith(_, _, _, _, _, _): return noneC;
+        case.VecUnary(_, _, _, _): return noneC;
+        case.VecDot(_, _, _, _): return noneC;
+        case.ReleaseField(_, _, _, _): return noneC;
+        case.Retain(_, _, _): return noneC;
+        case.Release(_, _, _): return noneC;
+        case.ReleaseAs(_, _, _, _): return noneC;
+        case.Defer(_, _): return noneC;
+        case.RunDefers(_, _): return noneC;
+        case.Assert(_, _, _): return noneC;
+        case.Panic(_, _): return noneC;
+        case.StaticLoad(_, _, _): return noneC;
+        case.StaticStore(_, _, _): return noneC;
+        case.InlineAsm(_): return noneC;
+        case.AsmLabel(_, _): return noneC;
+        case.Convert(_, _, _, _): return noneC;
+    }
+    return noneC;
+}
+
+fn asmConstLocal(b: Builder, local0: Int): IntResW {
+    let local = local0;
+    let iter = 0;
+    while iter < 16 {
+        let foundKind = 0;
+        let foundVal = 0;
+        let bi = 0;
+        while bi < b.blocks.length() {
+            let blk = b.blocks[bi];
+            let ii = 0;
+            while ii < blk.length() {
+                let ch = constChaseOf(blk[ii], local);
+                if ch.kind != 0 {
+                    foundKind = ch.kind;
+                    foundVal = ch.val;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        if foundKind == 1 {
+            return new IntResW(true, foundVal);
+        }
+        if foundKind == 2 && foundVal != local {
+            local = foundVal;
+        } else {
+            return new IntResW(false, 0);
+        }
+        iter = iter + 1;
+    }
+    return new IntResW(false, 0);
+}
+
+export class RegOpRes {
+    let present: Bool;
+    let reg: Int;
+    let out: Int;
+
+    init(present: Bool, reg: Int, out: Int) {
+        this.present = present;
+        this.reg = reg;
+        this.out = out;
+    }
+}
+
+fn asmOperandRegOf(op: AsmOperand): RegOpRes {
+    switch op {
+        case.Reg(_, regR, _, outR, _):
+        return new RegOpRes(true, regR, outR);
+        case.Imm(_): return new RegOpRes(false, 0, 0);
+        case.Mem(_): return new RegOpRes(false, 0, 0);
+        case.Sym(_): return new RegOpRes(false, 0, 0);
+        case.Label(_): return new RegOpRes(false, 0, 0);
+    }
+    return new RegOpRes(false, 0, 0);
+}
+
+export class OptInlineAsm {
+    let present: Bool;
+    let data: InlineAsmData;
+
+    init(present: Bool, data: InlineAsmData) {
+        this.present = present;
+        this.data = data;
+    }
+}
+
+fn inlineAsmDataOf(ins: Instr): OptInlineAsm {
+    let dummy = new InlineAsmData(Span(0, 0), "", "", [], 0);
+    switch ins {
+        case.InlineAsm(dataIA):
+        return new OptInlineAsm(true, dataIA);
+        case.Const(_, _, _): return new OptInlineAsm(false, dummy);
+        case.Cmp(_, _, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.Arith(_, _, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.Fma(_, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.Not(_, _, _): return new OptInlineAsm(false, dummy);
+        case.Neg(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.Concat(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ToStr(_, _, _): return new OptInlineAsm(false, dummy);
+        case.Range(_, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.Stride(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ArrayNew(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ArrayPush(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ArrayPop(_, _, _): return new OptInlineAsm(false, dummy);
+        case.ArrayLen(_, _, _): return new OptInlineAsm(false, dummy);
+        case.ArrayGet(_, _, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ArraySet(_, _, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ObjNew(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ObjNewArena(_, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.StackAlloc(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.EnumNew(_, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.EnumPayload(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.EnumTag(_, _, _): return new OptInlineAsm(false, dummy);
+        case.Extract(_, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.AddrOf(_, _, _): return new OptInlineAsm(false, dummy);
+        case.PtrLoad(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.PtrStore(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.RangeLo(_, _, _): return new OptInlineAsm(false, dummy);
+        case.RangeHi(_, _, _): return new OptInlineAsm(false, dummy);
+        case.RangeStep(_, _, _): return new OptInlineAsm(false, dummy);
+        case.GetField(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.GetFieldByName(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.SetField(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.SetFieldByName(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ClosureNew(_, _, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.Call(_): return new OptInlineAsm(false, dummy);
+        case.GenRefOf(_, _, _): return new OptInlineAsm(false, dummy);
+        case.GenRefEmpty(_, _): return new OptInlineAsm(false, dummy);
+        case.GenRefGet(_, _, _): return new OptInlineAsm(false, dummy);
+        case.GenRefInvalidate(_, _): return new OptInlineAsm(false, dummy);
+        case.ThreadSpawn(_, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ThreadJoin(_, _, _): return new OptInlineAsm(false, dummy);
+        case.PoolInit(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.PoolSubmit(_, _, _, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.PoolParallelFor(_, _, _, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.PoolJoin(_, _): return new OptInlineAsm(false, dummy);
+        case.PoolShutdown(_, _): return new OptInlineAsm(false, dummy);
+        case.VecNew(_, _, _, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.VecSplat(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.VecExtract(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.VecInsert(_, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.VecArith(_, _, _, _, _, _): return new OptInlineAsm(false, dummy);
+        case.VecUnary(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.VecDot(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.ReleaseField(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.Retain(_, _, _): return new OptInlineAsm(false, dummy);
+        case.Release(_, _, _): return new OptInlineAsm(false, dummy);
+        case.ReleaseAs(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.Defer(_, _): return new OptInlineAsm(false, dummy);
+        case.RunDefers(_, _): return new OptInlineAsm(false, dummy);
+        case.Assert(_, _, _): return new OptInlineAsm(false, dummy);
+        case.Panic(_, _): return new OptInlineAsm(false, dummy);
+        case.StaticLoad(_, _, _): return new OptInlineAsm(false, dummy);
+        case.StaticStore(_, _, _): return new OptInlineAsm(false, dummy);
+        case.AsmLabel(_, _): return new OptInlineAsm(false, dummy);
+        case.Convert(_, _, _, _): return new OptInlineAsm(false, dummy);
+        case.Copy(_, _, _): return new OptInlineAsm(false, dummy);
+        case.Cast(_, _, _): return new OptInlineAsm(false, dummy);
+    }
+    return new OptInlineAsm(false, dummy);
+}
+
+fn asmTrackedRegs(b: Builder): Map<Int, Int> {
+    let out: Map<Int, Int> = new Map<Int, Int>();
+    let bi = 0;
+    while bi < b.blocks.length() {
+        let blk = b.blocks[bi];
+        let ii = 0;
+        while ii < blk.length() {
+            let ia = inlineAsmDataOf(blk[ii]);
+            if ia.present {
+                let ops = ia.data.operands;
+                let oi = 0;
+                while oi < ops.length() {
+                    let ro = asmOperandRegOf(ops[oi]);
+                    if ro.present && ro.reg >= 0 {
+                        out.set(ro.reg, ro.out);
+                    }
+                    oi = oi + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return out;
+}
+
+fn memberPathOf(node: Expr): Array<String> {
+    switch node {
+        case.Ident(nmP):
+        return[shortName(nmP)];
+        case.Member(baseP, fieldP):
+        let pth = memberPathOf(baseP.node);
+        pth.push(fieldP);
+        return pth;
+        case.This: return[];
+        case.Super: return[];
+        case.Bool(_): return[];
+        case.Null: return[];
+        case.Int(_): return[];
+        case.UInt(_): return[];
+        case.Bytes(_): return[];
+        case.Float(_): return[];
+        case.Interp(_): return[];
+        case.Array(_): return[];
+        case.Record(_): return[];
+        case.MapLiteral(_): return[];
+        case.Binary(_, _, _): return[];
+        case.Unary(_, _): return[];
+        case.Postfix(_, _): return[];
+        case.Ternary(_, _, _): return[];
+        case.Coalesce(_, _): return[];
+        case.OptChain(_, _): return[];
+        case.OptCall(_, _, _): return[];
+        case.Range(_, _, _): return[];
+        case.Call(_, _, _, _): return[];
+        case.New(_, _, _): return[];
+        case.Index(_, _): return[];
+        case.Cast(_, _): return[];
+        case.Is(_, _): return[];
+        case.ImplicitMember(_): return[];
+        case.Macro(_, _, _): return[];
+        case.Closure(_, _, _, _, _, _): return[];
+        case.UnsafeBlock(_): return[];
+        case.Await(_): return[];
+        case.Propagate(_): return[];
+        case.Tuple(_): return[];
+        case.TupleGet(_, _): return[];
+        case.Switch(_, _, _): return[];
+        case.RegexLit(_, _, _): return[];
+        case.Markup(_): return[];
+    }
+    return[];
+}
+
+fn strContainsW(s: String, sub: String): Bool {
+    let i = 0;
+    while i + sub.length() <= s.length() {
+        if s.slice(i, i + sub.length()) == sub {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn asmLiteralRegOf(b: Builder, node: Expr, arch: String): IntResW {
+    let noneR = new IntResW(false, 0);
+    let path = memberPathOf(node);
+    if path.length() == 0 {
+        return noneR;
+    }
+    let vname = path[path.length() - 1];
+    let fallback = -1;
+    let hasFallback = false;
+    let ei = 0;
+    while ei < b.state.out.enums.length() {
+        let edesc = b.state.out.enums[ei];
+        if shortName(edesc.name) == "Reg" && edesc.variantIndex.has(vname) {
+            let vi = edesc.variantIndex.get(vname) as Int;
+            if strContainsW(edesc.name, arch) {
+                return new IntResW(true, vi);
+            }
+            if !hasFallback {
+                fallback = vi;
+                hasFallback = true;
+            }
+        }
+        ei = ei + 1;
+    }
+    if hasFallback {
+        return new IntResW(true, fallback);
+    }
+    return noneR;
+}
+
+fn asmArchOf(cat: String): String {
+    if cat == "A64Asm" {
+        return "aarch64";
+    }
+    return "x86_64";
+}
+
+fn asmRegCountOf(arch: String): Int {
+    if arch == "aarch64" {
+        return 48;
+    }
+    return 32;
+}
+
+fn asmIsVreg(arch: String, reg: Int): Bool {
+    if arch == "aarch64" {
+        return reg >= 32 && reg < 48;
+    }
+    return reg >= 16 && reg < 32;
+}
+
+fn asmImplicitRegs(arch: String, field: String, explicitCount: Int): Array<Int> {
+    if arch == "aarch64" {
+        if field == "bl" {
+            return[0];
+        }
+        return[];
+    }
+    if field == "call" {
+        return[0];
+    }
+    if field == "div" || field == "idiv" || field == "mul" {
+        return[0, 2];
+    }
+    if field == "imul" {
+        if explicitCount == 1 {
+            return[0, 2];
+        }
+        return[];
+    }
+    if field == "rdtsc" {
+        return[0, 2];
+    }
+    if field == "rdtscp" {
+        return[0, 2, 1];
+    }
+    if field == "syscall" {
+        return[0, 1, 11];
+    }
+    if field == "cmpxchg" || field == "lock_cmpxchg" {
+        return[0];
+    }
+    if field == "monitor" {
+        return[0, 1, 2];
+    }
+    if field == "mwait" {
+        return[0, 1];
+    }
+    if field == "xsetbv" || field == "rdpmc" || field == "rdpkru" {
+        return[1, 0, 2];
+    }
+    if field == "wrpkru" {
+        return[0, 1, 2];
+    }
+    if field == "xsave" || field == "xrstor" || field == "xsaveopt" || field == "xsavec" || field == "xsaves" || field == "xrstors" {
+        return[0, 2];
+    }
+    if field == "rol" || field == "ror" || field == "shl" || field == "shr" || field == "sar" {
+        if explicitCount == 1 {
+            return[1];
+        }
+        return[];
+    }
+    if field == "cbw" || field == "cwde" || field == "cdqe" {
+        return[0];
+    }
+    if field == "cwd" || field == "cdq" || field == "cqo" {
+        return[0, 2];
+    }
+    if field == "xgetbv" {
+        return[1, 0, 2];
+    }
+    if startsWithStr(field, "rep_") {
+        let base = field.slice(4, field.length());
+        if startsWithStr(base, "movs") || startsWithStr(base, "cmps") {
+            return[6, 7, 1];
+        }
+        if startsWithStr(base, "lods") {
+            return[6, 1];
+        }
+        return[7, 1];
+    }
+    if startsWithStr(field, "movs") || startsWithStr(field, "lods") || startsWithStr(field, "cmps") {
+        return[6, 7];
+    }
+    if startsWithStr(field, "stos") || startsWithStr(field, "scas") {
+        return[7];
+    }
+    return[];
+}
+
+fn asmZeroValue(b: Builder, arch: String, reg: Int, span: Span): Int {
+    if asmIsVreg(arch, reg) {
+        let dst = b.localOf(LirType.Vec4i);
+        let z = b.constInt(0, span);
+        b.emit(Instr.VecNew(span, dst, VecKind.I, z, z, z, z));
+        return dst;
+    }
+    return b.constInt(0, span);
+}
+
+fn asmTrackedValue(b: Builder, arch: String, reg: Int, span: Span): Int {
+    let tracked = asmTrackedRegs(b);
+    if tracked.has(reg) {
+        return tracked.get(reg) as Int;
+    }
+    return asmZeroValue(b, arch, reg, span);
+}
+
+export class RegOperandRes {
+    let present: Bool;
+    let reg: Int;
+    let idxLocal: Int;
+
+    init(present: Bool, reg: Int, idxLocal: Int) {
+        this.present = present;
+        this.reg = reg;
+        this.idxLocal = idxLocal;
+    }
+}
+
+fn asmRegOperand(b: Builder, args: Array<CallArg>, idx: Int, arch: String): RegOperandRes {
+    let noneO = new RegOperandRes(false, 0, -1);
+    let a = args[idx];
+    let lit = asmLiteralRegOf(b, a.value.node, arch);
+    if lit.present {
+        let idxLocal = b.constInt(lit.val, a.value.span);
+        return new RegOperandRes(true, lit.val, idxLocal);
+    }
+    let rr = lowerPlainArg(b, a);
+    if b.failed {
+        return noneO;
+    }
+    let cv = asmConstLocal(b, rr.local);
+    if cv.present {
+        if cv.val >= 0 && cv.val <= asmRegCountOf(arch) {
+            let idxLocal2 = b.constInt(cv.val, a.value.span);
+            return new RegOperandRes(true, cv.val, idxLocal2);
+        }
+        b.failDiag(b.err(Code.E108, "`" + idx.toString() + "` register index " + cv.val.toString() + " is out of range for " + arch, a.value.span));
+        return noneO;
+    }
+    b.failDiag(b.err(Code.E108, "register operand must be a literal `Reg` name (for example `Reg.Rax`)", a.value.span));
+    return noneO;
+}
+
+fn asmIntValue(b: Builder, args: Array<CallArg>, idx: Int, literalRegOk: Bool, arch: String): Int {
+    let a = args[idx];
+    if literalRegOk {
+        let lit = asmLiteralRegOf(b, a.value.node, arch);
+        if lit.present {
+            let tracked = asmTrackedRegs(b);
+            if tracked.has(lit.val) {
+                return tracked.get(lit.val) as Int;
+            }
+            return asmZeroValue(b, arch, lit.val, a.value.span);
+        }
+    }
+    let rr = lowerPlainArg(b, a);
+    if b.failed {
+        return -1;
+    }
+    let v = rr.local;
+    if !b.denyTuple(v, "in an asm call", a.value.span) {
+        return -1;
+    }
+    let ty = b.localTy(v);
+    if lirTypeTag(ty) == TAG_ENUM {
+        if literalRegOk {
+            let cv = asmConstLocal(b, v);
+            if cv.present {
+                let tracked2 = asmTrackedRegs(b);
+                if tracked2.has(cv.val) {
+                    return tracked2.get(cv.val) as Int;
+                }
+                return asmZeroValue(b, arch, cv.val, a.value.span);
+            }
+            b.failDiag(b.err(Code.E108, "register operand must be a literal `Reg` name", a.value.span));
+            return -1;
+        }
+        let dst = b.localOf(LirType.I64);
+        b.emit(Instr.EnumTag(a.value.span, dst, v));
+        return dst;
+    }
+    return b.coerceToSlot(v, LirType.I64, a.value.span);
+}
+
+fn asmNullRes(b: Builder, span: Span): ExprRes {
+    let dst = b.localOf(LirType.Null);
+    b.emit(Instr.Const(span, dst, Lit.Null));
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn asmTableText(): String {
+    return "x86_64|mov|reg,reg;x86_64|mov|reg,imm;x86_64|movzx|reg,reg;x86_64|movsx|reg,reg;x86_64|lea|reg,mem;x86_64|push|reg;x86_64|push|imm;x86_64|pop|reg;x86_64|xchg|reg,reg;x86_64|bswap|reg;x86_64|add|reg,reg;x86_64|add|reg,imm;x86_64|adc|reg,reg;x86_64|sub|reg,reg;x86_64|sub|reg,imm;x86_64|sbb|reg,reg;x86_64|cmp|reg,reg;x86_64|cmp|reg,imm;x86_64|and|reg,reg;x86_64|and|reg,imm;x86_64|or|reg,reg;x86_64|or|reg,imm;x86_64|xor|reg,reg;x86_64|xor|reg,imm;x86_64|test|reg,reg;x86_64|test|reg,imm;x86_64|not|reg;x86_64|neg|reg;x86_64|inc|reg;x86_64|dec|reg;x86_64|shl|reg,imm;x86_64|shr|reg,imm;x86_64|sar|reg,imm;x86_64|rol|reg,imm;x86_64|ror|reg,imm;x86_64|shl|reg;x86_64|shr|reg;x86_64|sar|reg;x86_64|rol|reg;x86_64|ror|reg;x86_64|shl|mem;x86_64|shr|mem;x86_64|sar|mem;x86_64|rol|mem;x86_64|ror|mem;x86_64|mul|reg;x86_64|imul|reg;x86_64|imul|reg,reg;x86_64|imul|reg,reg,imm;x86_64|div|reg;x86_64|idiv|reg;x86_64|cbw|;x86_64|cwde|;x86_64|cdqe|;x86_64|cwd|;x86_64|cdq|;x86_64|cqo|;x86_64|jmp|imm;x86_64|call|imm;x86_64|ret|;x86_64|je|imm;x86_64|jne|imm;x86_64|jl|imm;x86_64|jge|imm;x86_64|jle|imm;x86_64|jg|imm;x86_64|ja|imm;x86_64|jb|imm;x86_64|jae|imm;x86_64|jbe|imm;x86_64|cmove|reg,reg;x86_64|cmovne|reg,reg;x86_64|cmovl|reg,reg;x86_64|cmovge|reg,reg;x86_64|cmovle|reg,reg;x86_64|cmovg|reg,reg;x86_64|cmova|reg,reg;x86_64|cmovb|reg,reg;x86_64|cmovae|reg,reg;x86_64|cmovbe|reg,reg;x86_64|setb|reg;x86_64|sete|reg;x86_64|setne|reg;x86_64|setl|reg;x86_64|setge|reg;x86_64|setle|reg;x86_64|setg|reg;x86_64|seta|reg;x86_64|setae|reg;x86_64|setbe|reg;x86_64|bt|reg,reg;x86_64|bts|reg,reg;x86_64|btr|reg,reg;x86_64|popcnt|reg,reg;x86_64|lzcnt|reg,reg;x86_64|tzcnt|reg,reg;x86_64|cpuid|;x86_64|xgetbv|;x86_64|rdtsc|;x86_64|rdtscp|;x86_64|syscall|;x86_64|sysret|;x86_64|iretq|;x86_64|int3|;x86_64|ud2|;x86_64|lgdt|mem;x86_64|lidt|mem;x86_64|sgdt|mem;x86_64|sidt|mem;x86_64|invlpg|mem;x86_64|swapgs|;x86_64|cli|;x86_64|sti|;x86_64|hlt|;x86_64|nop|;x86_64|mfence|;x86_64|lfence|;x86_64|sfence|;x86_64|cmpxchg|reg,reg;x86_64|xadd|reg,reg;x86_64|mov|reg,mem;x86_64|mov|mem,reg;x86_64|add|reg,mem;x86_64|sub|reg,mem;x86_64|adc|reg,mem;x86_64|sbb|reg,mem;x86_64|and|reg,mem;x86_64|or|reg,mem;x86_64|xor|reg,mem;x86_64|cmp|reg,mem;x86_64|test|reg,mem;x86_64|inc|mem;x86_64|dec|mem;x86_64|not|mem;x86_64|neg|mem;x86_64|xchg|mem,reg;x86_64|cmpxchg|mem,reg;x86_64|xadd|mem,reg;x86_64|lock_inc|mem;x86_64|lock_dec|mem;x86_64|lock_add|mem,reg;x86_64|lock_sub|mem,reg;x86_64|lock_adc|mem,reg;x86_64|lock_sbb|mem,reg;x86_64|lock_and|mem,reg;x86_64|lock_or|mem,reg;x86_64|lock_xor|mem,reg;x86_64|lock_xadd|mem,reg;x86_64|lock_cmpxchg|mem,reg;x86_64|vmxon|mem;x86_64|vmxoff|;x86_64|vmclear|mem;x86_64|vmptrld|mem;x86_64|vmptrst|mem;x86_64|vmread|reg,reg;x86_64|vmread|reg,mem;x86_64|vmwrite|reg,reg;x86_64|vmwrite|mem,reg;x86_64|vmcall|;x86_64|vmlaunch|;x86_64|vmresume|;x86_64|invept|reg,mem;x86_64|invvpid|reg,mem;x86_64|pause|;x86_64|sysenter|;x86_64|sysexit|;x86_64|int|imm;x86_64|invpcid|reg,mem;x86_64|clflush|mem;x86_64|clflushopt|mem;x86_64|clwb|mem;x86_64|rdfsbase|reg;x86_64|rdgsbase|reg;x86_64|wrfsbase|reg;x86_64|wrgsbase|reg;x86_64|rdpid|reg;x86_64|monitor|;x86_64|mwait|;x86_64|xsetbv|;x86_64|rdpmc|;x86_64|rdpkru|;x86_64|wrpkru|;x86_64|xsave|mem;x86_64|xrstor|mem;x86_64|xsaveopt|mem;x86_64|xsavec|mem;x86_64|xsaves|mem;x86_64|xrstors|mem;x86_64|movsb|;x86_64|stosb|;x86_64|lodsb|;x86_64|scasb|;x86_64|cmpsb|;x86_64|rep_movsb|;x86_64|rep_stosb|;x86_64|movaps|vreg,vreg;x86_64|movapd|vreg,vreg;x86_64|movups|vreg,vreg;x86_64|movupd|vreg,vreg;x86_64|movdqa|vreg,vreg;x86_64|movdqu|vreg,vreg;x86_64|pxor|vreg,vreg;x86_64|paddb|vreg,vreg;x86_64|paddw|vreg,vreg;x86_64|paddd|vreg,vreg;x86_64|paddq|vreg,vreg;x86_64|psubb|vreg,vreg;x86_64|psubw|vreg,vreg;x86_64|psubd|vreg,vreg;x86_64|psubq|vreg,vreg;x86_64|pmullw|vreg,vreg;x86_64|pmuludq|vreg,vreg;x86_64|pand|vreg,vreg;x86_64|pandn|vreg,vreg;x86_64|por|vreg,vreg;x86_64|pcmpeqb|vreg,vreg;x86_64|pcmpeqw|vreg,vreg;x86_64|pcmpeqd|vreg,vreg;x86_64|pmovmskb|reg,vreg;x86_64|movmskps|reg,vreg;x86_64|movmskpd|reg,vreg;x86_64|cvtsi2sd|vreg,reg;x86_64|cvtsi2ss|vreg,reg;x86_64|cvttsd2si|reg,vreg;x86_64|cvttss2si|reg,vreg;x86_64|cvtsd2ss|vreg,vreg;x86_64|cvtss2sd|vreg,vreg;x86_64|aesenc|vreg,vreg;x86_64|aesdec|vreg,vreg;x86_64|aesimc|vreg,vreg;x86_64|crc32|reg,reg;x86_64|vzeroupper|;x86_64|vmovdqu|vreg,vreg;x86_64|vmovups|vreg,vreg;x86_64|vpxor|vreg,vreg,vreg;x86_64|vpaddb|vreg,vreg,vreg;x86_64|vpaddw|vreg,vreg,vreg;x86_64|vpaddd|vreg,vreg,vreg;x86_64|vpaddq|vreg,vreg,vreg;x86_64|vpor|vreg,vreg,vreg;x86_64|vpand|vreg,vreg,vreg;x86_64|vperm2f128|vreg,vreg,vreg,imm;x86_64|vbroadcastss|vreg,vreg;x86_64|vextractf128|vreg,vreg,imm;x86_64|vinsertf128|vreg,vreg,vreg,imm;aarch64|mov|reg,imm;aarch64|mov|reg,reg;aarch64|add|reg,reg,reg;aarch64|add|reg,reg,imm;aarch64|adds|reg,reg,reg;aarch64|sub|reg,reg,reg;aarch64|sub|reg,reg,imm;aarch64|subs|reg,reg,reg;aarch64|cmp|reg,reg;aarch64|cmn|reg,reg;aarch64|and|reg,reg,reg;aarch64|and|reg,reg,imm;aarch64|ands|reg,reg,reg;aarch64|orr|reg,reg,reg;aarch64|orr|reg,reg,imm;aarch64|eor|reg,reg,reg;aarch64|eor|reg,reg,imm;aarch64|bic|reg,reg,reg;aarch64|orn|reg,reg,reg;aarch64|bics|reg,reg,reg;aarch64|lsl|reg,reg,reg;aarch64|lsr|reg,reg,reg;aarch64|asr|reg,reg,reg;aarch64|ror|reg,reg,reg;aarch64|mul|reg,reg,reg;aarch64|madd|reg,reg,reg,reg;aarch64|msub|reg,reg,reg,reg;aarch64|udiv|reg,reg,reg;aarch64|sdiv|reg,reg,reg;aarch64|rev|reg,reg;aarch64|rev16|reg,reg;aarch64|rev32|reg,reg;aarch64|clz|reg,reg;aarch64|cls|reg,reg;aarch64|rbit|reg,reg;aarch64|smin|vreg,vreg,vreg;aarch64|smax|vreg,vreg,vreg;aarch64|umin|vreg,vreg,vreg;aarch64|umax|vreg,vreg,vreg;aarch64|ccmp|reg,reg,imm,imm;aarch64|csel|reg,reg,reg,imm;aarch64|csinc|reg,reg,reg,imm;aarch64|csinv|reg,reg,reg,imm;aarch64|csneg|reg,reg,reg,imm;aarch64|cset|reg,imm;aarch64|csetm|reg,imm;aarch64|movw|wreg,imm;aarch64|addw|wreg,wreg,wreg;aarch64|subw|wreg,wreg,wreg;aarch64|cmpw|wreg,wreg;aarch64|andw|wreg,wreg,wreg;aarch64|orrw|wreg,wreg,wreg;aarch64|eorw|wreg,wreg,wreg;aarch64|mulw|wreg,wreg,wreg;aarch64|adr|reg,imm;aarch64|adrp|reg,imm;aarch64|ldr|reg,mem;aarch64|str|reg,mem;aarch64|ldrb|reg,mem;aarch64|strb|reg,mem;aarch64|ldrh|reg,mem;aarch64|strh|reg,mem;aarch64|ldrsw|reg,mem;aarch64|prfm|imm,mem;aarch64|b|imm;aarch64|bl|imm;aarch64|br|reg;aarch64|blr|reg;aarch64|ret|;aarch64|cbz|reg,imm;aarch64|cbnz|reg,imm;aarch64|tbz|reg,imm,imm;aarch64|tbnz|reg,imm,imm;aarch64|beq|imm;aarch64|bne|imm;aarch64|blt|imm;aarch64|bge|imm;aarch64|ble|imm;aarch64|bgt|imm;aarch64|bhi|imm;aarch64|bls|imm;aarch64|bhs|imm;aarch64|blo|imm;aarch64|svc|imm;aarch64|brk|imm;aarch64|nop|;aarch64|yield|;aarch64|wfi|;aarch64|wfe|;aarch64|eret|;aarch64|sev|;aarch64|tlbi_vmalle1is|;aarch64|tlbi_vaae1is|reg;aarch64|dsb|imm;aarch64|dmb|imm;aarch64|isb|;aarch64|smc|imm;aarch64|hvc|imm;aarch64|hlt|imm;aarch64|sevl|;aarch64|ldxr|reg,mem;aarch64|stxr|wreg,reg,mem;aarch64|ldaxr|reg,mem;aarch64|stlxr|wreg,reg,mem;aarch64|ldar|reg,mem;aarch64|stlr|reg,mem;aarch64|ldxrb|wreg,mem;aarch64|stxrb|wreg,wreg,mem;aarch64|ldaxrb|wreg,mem;aarch64|stlxrb|wreg,wreg,mem;aarch64|ldarb|wreg,mem;aarch64|stlrb|wreg,mem;aarch64|ldxrh|wreg,mem;aarch64|stxrh|wreg,wreg,mem;aarch64|ldaxrh|wreg,mem;aarch64|stlxrh|wreg,wreg,mem;aarch64|ldarh|wreg,mem;aarch64|stlrh|wreg,mem;aarch64|crc32b|wreg,wreg,wreg;aarch64|crc32h|wreg,wreg,wreg;aarch64|crc32w|wreg,wreg,wreg;aarch64|crc32x|wreg,wreg,reg;aarch64|crc32cb|wreg,wreg,wreg;aarch64|crc32ch|wreg,wreg,wreg;aarch64|crc32cw|wreg,wreg,wreg;aarch64|crc32cx|wreg,wreg,reg;aarch64|aesd|vreg,vreg;aarch64|aese|vreg,vreg;aarch64|aesimc|vreg,vreg;aarch64|aesmc|vreg,vreg;aarch64|dup|vreg,reg;aarch64|fadd|vreg,vreg,vreg;aarch64|fsub|vreg,vreg,vreg;aarch64|fmul|vreg,vreg,vreg;aarch64|fdiv|vreg,vreg,vreg;aarch64|fmax|vreg,vreg,vreg;aarch64|fmin|vreg,vreg,vreg;aarch64|scvtf|vreg,reg;aarch64|ucvtf|vreg,reg;aarch64|fcvtzs|reg,vreg;aarch64|fcvtzu|reg,vreg";
+}
+
+fn splitStrW(s: String, sep: String): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i <= s.length() {
+        if i == s.length() || s.slice(i, i + sep.length()) == sep {
+            out.push(s.slice(start, i));
+            start = i + sep.length();
+            i = i + sep.length();
+            continue;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn asmFormsOf(arch: String, mnemonic: String): Array<Array<String>> {
+    let out: Array<Array<String>> = [];
+    let entries = splitStrW(asmTableText(), ";");
+    let i = 0;
+    while i < entries.length() {
+        let parts = splitStrW(entries[i], "|");
+        if parts.length() == 3 && parts[0] == arch && parts[1] == mnemonic {
+            let kinds: Array<String> = [];
+            if parts[2].length() > 0 {
+                kinds = splitStrW(parts[2], ",");
+            }
+            out.push(kinds);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+export class AsmClsRes {
+    let kind: Int;
+    let reg: Int;
+    let name: String;
+
+    init(kind: Int, reg: Int, name: String) {
+        this.kind = kind;
+        this.reg = reg;
+        this.name = name;
+    }
+}
+
+fn isSymCallNode(node: Expr, cat: String): Bool {
+    switch node {
+        case.Call(calleeS, _, _, _):
+        return isSymCalleeNode(calleeS.node, cat);
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Member(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn isSymCalleeNode(node: Expr, cat: String): Bool {
+    switch node {
+        case.Member(baseS, fieldS):
+        if fieldS != "sym" {
+            return false;
+        }
+        return baseIsCatNode(baseS.node, cat);
+        case.Ident(nS):
+        return shortName(nS) == "sym";
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+        case.Call(_, _, _, _): return false;
+    }
+    return false;
+}
+
+fn baseIsCatNode(node: Expr, cat: String): Bool {
+    switch node {
+        case.Ident(rootB):
+        return shortName(rootB) == cat || endsWithStr(rootB, "." + cat);
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.Call(_, _, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Member(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn symCallNameNode(node: Expr, cat: String): StrRes {
+    let noneS = new StrRes(false, "");
+    switch node {
+        case.Call(calleeS2, _, cargsS, _):
+        if !isSymCalleeNode(calleeS2.node, cat) {
+            return noneS;
+        }
+        if cargsS.length() != 1 {
+            return noneS;
+        }
+        let idn = identNameOfNode(cargsS[0].value.node);
+        if idn.present {
+            return new StrRes(true, idn.text);
+        }
+        return noneS;
+        case.Ident(_): return noneS;
+        case.This: return noneS;
+        case.Super: return noneS;
+        case.Bool(_): return noneS;
+        case.Null: return noneS;
+        case.Int(_): return noneS;
+        case.UInt(_): return noneS;
+        case.Bytes(_): return noneS;
+        case.Float(_): return noneS;
+        case.Interp(_): return noneS;
+        case.Array(_): return noneS;
+        case.Record(_): return noneS;
+        case.MapLiteral(_): return noneS;
+        case.Binary(_, _, _): return noneS;
+        case.Unary(_, _): return noneS;
+        case.Postfix(_, _): return noneS;
+        case.Ternary(_, _, _): return noneS;
+        case.Coalesce(_, _): return noneS;
+        case.OptChain(_, _): return noneS;
+        case.OptCall(_, _, _): return noneS;
+        case.Range(_, _, _): return noneS;
+        case.New(_, _, _): return noneS;
+        case.Index(_, _): return noneS;
+        case.Member(_, _): return noneS;
+        case.Cast(_, _): return noneS;
+        case.Is(_, _): return noneS;
+        case.ImplicitMember(_): return noneS;
+        case.Macro(_, _, _): return noneS;
+        case.Closure(_, _, _, _, _, _): return noneS;
+        case.UnsafeBlock(_): return noneS;
+        case.Await(_): return noneS;
+        case.Propagate(_): return noneS;
+        case.Tuple(_): return noneS;
+        case.TupleGet(_, _): return noneS;
+        case.Switch(_, _, _): return noneS;
+        case.RegexLit(_, _, _): return noneS;
+        case.Markup(_): return noneS;
+    }
+    return noneS;
+}
+
+fn isMemCallNode(node: Expr, cat: String): Bool {
+    switch node {
+        case.Call(calleeM, _, _, _):
+        return isMemCalleeNode(calleeM.node, cat);
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Member(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn isMemCalleeNode(node: Expr, cat: String): Bool {
+    switch node {
+        case.Member(baseM2, fieldM2):
+        if fieldM2 != "mem" {
+            return false;
+        }
+        return baseIsCatNode(baseM2.node, cat);
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.Call(_, _, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn asmIsBranchField(field: String): Bool {
+    let branches: Array<String> = ["jmp", "je", "jne", "jl", "jge", "jle", "jg", "ja", "jae", "jbe", "jb", "call", "b", "bl", "beq", "bne", "blt", "bge", "ble", "bgt", "bhi", "bls", "bhs", "blo", "cbz", "cbnz", "tbz", "tbnz"];
+    let i = 0;
+    while i < branches.length() {
+        if branches[i] == field {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn lowerAsmTable(b: Builder, cat: String, field: String, args: Array<CallArg>, span: Span): ExprRes {
+    let arch = asmArchOf(cat);
+    if b.unsafeDepth == 0 {
+        b.failDiag(b.err(Code.E202, "`" + cat + "." + field + "` requires unsafe block", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if field == "read" {
+        if !hwArity(b, cat, field, args, 1, span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let ro = asmRegOperand(b, args, 0, arch);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if ro.reg == asmRegCountOf(arch) {
+            b.failDiag(b.err(Code.E108, "`" + cat + ".read` cannot read `Reg.None`", args[0].value.span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst = b.localOf(LirType.I64);
+        let tracked = asmTrackedRegs(b);
+        if tracked.has(ro.reg) {
+            let srcT = tracked.get(ro.reg) as Int;
+            if !asmIsVreg(arch, ro.reg) {
+                b.emitCopy(dst, srcT, span);
+            } else {
+                let lane = b.constInt(0, span);
+                b.emit(Instr.VecExtract(span, dst, srcT, lane));
+            }
+        } else {
+            b.emit(Instr.Const(span, dst, Lit.Int(0)));
+        }
+        return new ExprRes(dst, Simple.Int);
+    }
+    if field == "mem" {
+        if args.length() != 4 && args.length() != 3 {
+            b.failDiag(b.err(Code.E108, "`" + cat + ".mem` takes 4 args (base, index, scale, disp)", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let baseA = asmIntValue(b, args, 0, true, arch);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let addr = baseA;
+        let idxLit = asmLiteralRegOf(b, args[1].value.node, arch);
+        let idxIsNone = idxLit.present && idxLit.val == asmRegCountOf(arch);
+        if !idxIsNone {
+            let indexA = asmIntValue(b, args, 1, true, arch);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let scaleA = 0;
+            let scaleLit = -1;
+            let hasScaleLit = false;
+            if args.length() >= 3 {
+                scaleA = hwIntArg(b, args, 2, false, false);
+                if b.failed {
+                    return new ExprRes(-1, Simple.Other);
+                }
+                let scl = asmConstLocal(b, scaleA);
+                if scl.present {
+                    scaleLit = scl.val;
+                    hasScaleLit = true;
+                }
+            } else {
+                scaleA = b.constInt(1, span);
+                scaleLit = 1;
+                hasScaleLit = true;
+            }
+            if hasScaleLit && scaleLit != 1 && scaleLit != 2 && scaleLit != 4 && scaleLit != 8 {
+                b.failDiag(b.err(Code.E108, "`" + cat + ".mem` scale must be 1, 2, 4, or 8, got " + scaleLit.toString(), span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let termA = indexA;
+            if !hasScaleLit || scaleLit != 1 {
+                let tA = b.localOf(LirType.I64);
+                b.emit(Instr.Arith(span, ArithOp.Mul, NumKind.Int, tA, indexA, scaleA));
+                termA = tA;
+            }
+            let summedA = b.localOf(LirType.I64);
+            b.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, summedA, addr, termA));
+            addr = summedA;
+        } else if args.length() >= 3 {
+            let sA = hwIntArg(b, args, 2, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let scl2 = asmConstLocal(b, sA);
+            if scl2.present && scl2.val != 1 && scl2.val != 2 && scl2.val != 4 && scl2.val != 8 {
+                b.failDiag(b.err(Code.E108, "`" + cat + ".mem` scale must be 1, 2, 4, or 8, got " + scl2.val.toString(), span));
+                return new ExprRes(-1, Simple.Other);
+            }
+        }
+        if args.length() == 4 {
+            let dispA = hwIntArg(b, args, 3, false, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let dcl = asmConstLocal(b, dispA);
+            let dispIsZero = dcl.present && dcl.val == 0;
+            if !dispIsZero {
+                let summedB = b.localOf(LirType.I64);
+                b.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, summedB, addr, dispA));
+                addr = summedB;
+            }
+        }
+        return new ExprRes(addr, Simple.Int);
+    }
+    if field == "cpuid" && arch == "x86_64" {
+        if !hwArity(b, cat, field, args, 0, span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let operands: Array<AsmOperand> = [];
+        let regs: Array<Int> = [0, 1, 2, 3];
+        let rgi = 0;
+        while rgi < regs.length() {
+            let reg = regs[rgi];
+            let idxLocal = b.constInt(reg, span);
+            let srcV = asmTrackedValue(b, arch, reg, span);
+            let outV = b.localOf(LirType.I64);
+            operands.push(AsmOperand.Reg(idxLocal, reg, srcV, outV, AsmRegKind.Reg));
+            rgi = rgi + 1;
+        }
+        b.emit(Instr.InlineAsm(new InlineAsmData(span, arch, "cpuid", operands, 4)));
+        return asmNullRes(b, span);
+    }
+    if field == "label" {
+        b.failDiag(b.err(Code.E108, "`#[RootASM]` labels are not supported yet", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let forms = asmFormsOf(arch, field);
+    if forms.length() == 0 {
+        b.failDiag(b.err(Code.E108, "unknown `" + cat + "." + field + "` instruction for " + arch, span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let isBranch = asmIsBranchField(field);
+    let classes: Array<AsmClsRes> = [];
+    let ci3 = 0;
+    while ci3 < args.length() {
+        let a = args[ci3];
+        let symName = symCallNameNode(a.value.node, cat);
+        if symName.present {
+            classes.push(new AsmClsRes(2, 0, symName.text));
+        } else if isSymCallNode(a.value.node, cat) {
+            b.failDiag(b.err(Code.E108, "`sym(...)` needs a function name", a.value.span));
+            return new ExprRes(-1, Simple.Other);
+        } else {
+            let lit = asmLiteralRegOf(b, a.value.node, arch);
+            if lit.present {
+                classes.push(new AsmClsRes(0, lit.val, ""));
+            } else if isMemCallNode(a.value.node, cat) {
+                classes.push(new AsmClsRes(1, 0, ""));
+            } else if isBranch {
+                let idn = identNameOfValue(a.value);
+                if idn.present {
+                    if b.func.naked {
+                        if !validAsmLabelNameW(idn.text) {
+                            b.failDiag(b.err(Code.E108, "invalid label `" + idn.text + "` in `#[RootASM]` function", a.value.span));
+                            return new ExprRes(-1, Simple.Other);
+                        }
+                        classes.push(new AsmClsRes(3, 0, idn.text));
+                    } else if b.lookup(idn.text).found {
+                        classes.push(new AsmClsRes(4, 0, ""));
+                    } else if b.state.modConsts.has(idn.text) {
+                        classes.push(new AsmClsRes(4, 0, ""));
+                    } else {
+                        b.failDiag(b.err(Code.E108, "`#[RootASM]` labels are not supported yet", a.value.span));
+                        return new ExprRes(-1, Simple.Other);
+                    }
+                } else {
+                    classes.push(new AsmClsRes(4, 0, ""));
+                }
+            } else {
+                classes.push(new AsmClsRes(4, 0, ""));
+            }
+        }
+        ci3 = ci3 + 1;
+    }
+    let si4 = 0;
+    while si4 < classes.length() {
+        let clsS = classes[si4];
+        if clsS.kind == 2 {
+            let nmS = clsS.name;
+            let resolved = "";
+            let hasResolved = false;
+            if fnExists(b, nmS) {
+                resolved = nmS;
+                hasResolved = true;
+            } else {
+                let suffix = "." + nmS;
+                let keys = b.state.out.fnIndex.sortedKeys();
+                let hits: Array<String> = [];
+                let ki4 = 0;
+                while ki4 < keys.length() {
+                    if endsWithStr(keys[ki4], suffix) {
+                        hits.push(keys[ki4]);
+                    }
+                    ki4 = ki4 + 1;
+                }
+                if hits.length() == 1 {
+                    resolved = hits[0];
+                    hasResolved = true;
+                }
+            }
+            if hasResolved {
+                classes[si4] = new AsmClsRes(2, 0, resolved);
+            } else {
+                b.failDiag(b.err(Code.E108, "unknown function `" + nmS + "` in `sym(...)`", args[si4].value.span));
+                return new ExprRes(-1, Simple.Other);
+            }
+        }
+        si4 = si4 + 1;
+    }
+    let bestKinds: Array<String> = [];
+    let hasBest = false;
+    let bestScore = 0;
+    let fi4 = 0;
+    while fi4 < forms.length() {
+        let kinds = forms[fi4];
+        if kinds.length() == args.length() {
+            let score = 0;
+            let okF = true;
+            let ki5 = 0;
+            while ki5 < kinds.length() {
+                let want = kinds[ki5];
+                let clsF = classes[ki5];
+                let mScore = -1;
+                if clsF.kind == 0 && want == "vreg" && asmIsVreg(arch, clsF.reg) {
+                    mScore = 0;
+                } else if clsF.kind == 0 && want == "reg" && !asmIsVreg(arch, clsF.reg) {
+                    mScore = 0;
+                } else if clsF.kind == 0 && want == "wreg" && !asmIsVreg(arch, clsF.reg) {
+                    mScore = 1;
+                } else if clsF.kind == 1 && want == "mem" {
+                    mScore = 0;
+                } else if (clsF.kind == 2 || clsF.kind == 3) && want == "imm" {
+                    mScore = 0;
+                } else if clsF.kind == 4 && (want == "imm" || want == "mem") {
+                    mScore = 0;
+                }
+                if mScore < 0 {
+                    okF = false;
+                    break;
+                }
+                score = score + mScore;
+                ki5 = ki5 + 1;
+            }
+            if okF && (!hasBest || score < bestScore) {
+                hasBest = true;
+                bestScore = score;
+                bestKinds = kinds;
+            }
+        }
+        fi4 = fi4 + 1;
+    }
+    if !hasBest {
+        let availParts: Array<String> = [];
+        let ai5 = 0;
+        while ai5 < forms.length() {
+            availParts.push("[" + forms[ai5].join(", ") + "]");
+            ai5 = ai5 + 1;
+        }
+        b.failDiag(b.err(Code.E108, "`" + cat + "." + field + "` has no form for these operands; available forms: " + availParts.join(" "), span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let operands2: Array<AsmOperand> = [];
+    let oi5 = 0;
+    while oi5 < bestKinds.length() {
+        let want2 = bestKinds[oi5];
+        let a2 = args[oi5];
+        let clsO = classes[oi5];
+        if want2 == "mem" {
+            let addrO = hwIntArg(b, args, oi5, true, false);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            operands2.push(AsmOperand.Mem(addrO));
+        } else if want2 == "imm" {
+            if clsO.kind == 2 {
+                operands2.push(AsmOperand.Sym(clsO.name));
+                oi5 = oi5 + 1;
+                continue;
+            }
+            if clsO.kind == 3 {
+                b.asmLabelRefNames.push(clsO.name);
+                b.asmLabelRefSpans.push(a2.value.span);
+                operands2.push(AsmOperand.Label(clsO.name));
+                oi5 = oi5 + 1;
+                continue;
+            }
+            let rrO = lowerPlainArg(b, a2);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let vO = rrO.local;
+            if !b.denyTuple(vO, "in an asm instruction", a2.value.span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let tyO = b.localTy(vO);
+            let srcO = vO;
+            if lirTypeTag(tyO) == TAG_ENUM {
+                let cvO = asmConstLocal(b, vO);
+                if !cvO.present {
+                    b.failDiag(b.err(Code.E108, "register operand must be a literal `Reg` name", a2.value.span));
+                    return new ExprRes(-1, Simple.Other);
+                }
+                srcO = hwIntArg(b, args, oi5, true, false);
+                if b.failed {
+                    return new ExprRes(-1, Simple.Other);
+                }
+            } else {
+                srcO = b.coerceToSlot(vO, LirType.I64, a2.value.span);
+            }
+            operands2.push(AsmOperand.Imm(srcO));
+        } else if want2 == "reg" || want2 == "wreg" || want2 == "vreg" {
+            let ro2 = asmRegOperand(b, args, oi5, arch);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            if ro2.reg == asmRegCountOf(arch) {
+                b.failDiag(b.err(Code.E108, "`Reg.None` is not a `" + field + "` operand", a2.value.span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let kindO = AsmRegKind.Reg;
+            if want2 == "vreg" || asmIsVreg(arch, ro2.reg) {
+                kindO = AsmRegKind.VReg;
+            } else if want2 == "wreg" {
+                kindO = AsmRegKind.WReg;
+            }
+            let srcO2 = asmTrackedValue(b, arch, ro2.reg, a2.value.span);
+            let outTyO: LirType = LirType.I64;
+            if kindO == AsmRegKind.VReg {
+                outTyO = LirType.Vec4i;
+            }
+            let outO = b.localOf(outTyO);
+            operands2.push(AsmOperand.Reg(ro2.idxLocal, ro2.reg, srcO2, outO, kindO));
+        } else {
+            b.failDiag(b.err(Code.E108, "unknown operand kind `" + want2 + "` for `" + field + "`", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        oi5 = oi5 + 1;
+    }
+    let explicitCount = operands2.length();
+    let implicitKind = AsmRegKind.Reg;
+    let hasImplicitKind = false;
+    let iki = 0;
+    while iki < operands2.length() {
+        let rop = asmOperandRegOf(operands2[iki]);
+        if rop.present {
+            let knd = asmOperandKindOf(operands2[iki]);
+            implicitKind = knd;
+            hasImplicitKind = true;
+            break;
+        }
+        iki = iki + 1;
+    }
+    let imRegs = asmImplicitRegs(arch, field, explicitCount);
+    let iri = 0;
+    while iri < imRegs.length() {
+        let regI = imRegs[iri];
+        let dup = false;
+        let dpi = 0;
+        while dpi < operands2.length() {
+            let rop2 = asmOperandRegOf(operands2[dpi]);
+            if rop2.present && rop2.reg == regI {
+                dup = true;
+            }
+            dpi = dpi + 1;
+        }
+        if !dup {
+            let kindI = AsmRegKind.Reg;
+            if (field == "div" || field == "idiv" || field == "cmpxchg") && hasImplicitKind && implicitKind == AsmRegKind.WReg {
+                kindI = AsmRegKind.WReg;
+            }
+            let srcI = asmTrackedValue(b, arch, regI, span);
+            let outI = b.localOf(LirType.I64);
+            let idxI = b.constInt(regI, span);
+            operands2.push(AsmOperand.Reg(idxI, regI, srcI, outI, kindI));
+        }
+        iri = iri + 1;
+    }
+    let implicitTail = operands2.length() - explicitCount;
+    b.emit(Instr.InlineAsm(new InlineAsmData(span, arch, field, operands2, implicitTail)));
+    return asmNullRes(b, span);
+}
+
+fn asmOperandKindOf(op: AsmOperand): AsmRegKind {
+    switch op {
+        case.Reg(_, _, _, _, kindK):
+        return kindK;
+        case.Imm(_): return AsmRegKind.Reg;
+        case.Mem(_): return AsmRegKind.Reg;
+        case.Sym(_): return AsmRegKind.Reg;
+        case.Label(_): return AsmRegKind.Reg;
+    }
+    return AsmRegKind.Reg;
 }
 
 export class FreeState {

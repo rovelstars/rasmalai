@@ -907,3 +907,170 @@ the predicate now matches Rust. `rnx fmt --check` flagged
 only the new `bindParams` branch indentation in
 `walker.rnx`; the formatter was applied to that file and the
 result re-verified byte-identical.
+
+## Survey of the remaining defer sites (phase 8f, recorded before coding)
+
+Defer sites at HEAD `ecc4800`, cross-checked against the 8e out-list
+and `grep "deferred"` in `walker.rnx`/`builder.rnx`/`lower.rnx`:
+
+- Method-table dispatch in `lowerCallMember` (root-name statics) and
+  the instance branches: `Thread`/`std.sync.Thread` spawn,
+  `ThreadPool.new`/`byId`, `CPU.has`, hardware statics
+  (`Interrupts`, `Asm`, `X86Asm`, `A64Asm`, `Ports`, `SysRegs`,
+  `Msrs`, `Cpuid`, `Paging`, `Cache`), `Pointer.fromAddress`,
+  `Vec4f`/`Vec4i.splat`, `Float`/`Float64`/`Float32` statics,
+  `JSON.parse<T>`/`decode<T>`, pool methods, pointer methods,
+  channel `send`, vector methods, prelude `Result` methods
+  (enum-typed and `Any`-typed receivers), primitive methods
+  (`toString`/`toBits`), thread `join` on `Int`, task `join` on
+  `Pointer`.
+- `lower/calls/intrinsics.rs` tables behind those sites:
+  `lower_float_static`, `lower_vec_static`, `lower_pointer_method`,
+  `lower_pointer_from_address`, `lower_prim_method`,
+  `lower_prelude_enum_method`, `lower_thread`, `lower_pool_init`,
+  `lower_cpu`, `lower_hw`, `lower_pool_method`,
+  `lower_channel_send`, `lower_json_parse_typed`, and
+  `lower_vec_method` in `lower/mod.rs`. `lower_handle_result`
+  lives in `lower/expr.rs`. `lower_asm_table` (with
+  `crate::asm_table::lookup_all` form selection and the
+  tracked-register helpers) sits behind `X86Asm`/`A64Asm`.
+- Arena construction: `lower_stmt_arena_block` in `stmt.rs` plus
+  `emit_arena_exit` call sites woven through return, break,
+  continue, throw, and try paths, `ObjNewArena` tracking in
+  `lower_construct`, and the escape check.
+- Macros lowering-side: `lower_macro` (`Assert!`, `PanicIf!`,
+  `StaticAssert!`, `CompTime!`, `EmbedBytes!`, `vec!`, macro-fn
+  synthetic calls) behind the `Macro` expression defer, and the
+  naked-function `label(...)` ident-call defer.
+- Attempts from 8e: the restricted GenRef reachability scan
+  (`genref_invalidate_classes`, entry-point branch) and the
+  generic seed channel (`resolve_call_args` seed,
+  `closure_hint_for`, `erases_generic_ret`, `closure_ret_seed`
+  wiring into `solve_generic`).
+
+## Phase 8f boundary
+
+In, in land order (top-down, byte-verified per area, whole areas
+deferred rather than half-ported):
+
+1. Method tables: vector statics and methods, float statics,
+   primitive methods, pointer methods and `fromAddress`, JSON
+   typed parse, and the prelude-enum (`Result`) table. For the
+   prelude table the single-file harness cannot spell
+   `std.prelude.Result`, so both sides rename the fixture's
+   `Result` enum declaration to `std.prelude.Result` before
+   lowering (the oracle via an env-gated decl rename, the rnx
+   harness via a decl rebuild in `lowering_evidence.rnx`); the
+   dumps then compare byte for byte.
+2. Runtime-facing intrinsics: thread spawn (plain and
+   `std.sync.Thread`-wrapped), pool init and methods, `CPU.has`,
+   the non-asm hardware tables, channel send, and thread/task
+   join through `lower_handle_result`.
+3. Asm labels (`label(...)` in naked functions, with duplicate
+   and invalid-name checks and finish-time unknown-label
+   validation) and the lowering-side macro forms (`Assert!`,
+   `PanicIf!`, `CompTime!`, `EmbedBytes!`), plus the full
+   `X86Asm`/`A64Asm` form table (`lower_asm_table` with embedded
+   operand-kind table generated from `asm_table.rs`).
+4. Attempts, landed only if byte-exact: the restricted GenRef
+   reachability scan (retires the `e18_genref_entry` gate) and
+   the generic seed channel (`closureHintFor` +
+   `ResolveRes.seed` + `solveGeneric` seed, with
+   `erasesGenericRet` wired through the builder override).
+
+Out, still failing loud with named E108 diagnostics (9x):
+arena blocks and arena construction (the exit calls are woven
+into return/break/continue/throw/try paths and constructor
+tracking, so the statement form alone would be a half-port),
+`StaticAssert!` (needs the frontend const evaluator),
+`vec!` (desugar rewrites it to an array literal before
+lowering; the lowering-side arm is unreachable through the
+harness pipeline), macro-fn synthetic calls, incremental
+reuse, and `lower_parallel` (pipeline-level; nothing in the
+landed areas makes it trivially byte-exact).
+
+## Phase 8f results (method tables, runtime intrinsics, asm, seed channel, restricted GenRef scan)
+
+Landed, in land order: `lowerVecStatic`/`lowerVecMethod`,
+`lowerFloatStatic` (both widths), `lowerPrimMethod`,
+`lowerPointerMethod`/`lowerPointerFromAddress`,
+`lowerJsonParseTyped`, `lowerThread` (bare-function and closure
+forms, plus `std.sync.Thread` handle wrapping),
+`lowerPoolInit`/`lowerPoolMethod`/`poolTaskTarget`,
+`lowerCpu` (feature table embedded from
+`frontend::runtime::CPU_FEATURES`), `lowerHw` for
+Interrupts/Asm/Ports/SysRegs/Msrs/Cpuid/Paging/Cache,
+`lowerChannelSend`, `lowerHandleResult` for thread and task
+joins, `lowerPreludeEnumMethod` (`isOk`/`isErr`/`unwrap`/
+`unwrapOr`/`map`, with `payloadTypeOf`/`paramPayloadTypeOf`/
+`shiftedResultChainOf`/`noteExtractedW` ported from
+`intrinsics.rs` and `mod.rs`), `lowerAsmLabel` with builder
+label-ref validation at `finish`, `lowerMacroExpr` for
+`Assert!`/`PanicIf!`/`CompTime!`/`EmbedBytes!`,
+`lowerAsmTable` with `asmFormsOf` form selection over the
+embedded kinds table and the tracked-register helpers, the
+restricted GenRef reachability scan (`genrefScanRestricted`
+with a `ReachScan` extractor, live-set worklist over call,
+closure, spawn, construction, static, cast, and asm-sym
+edges), and the generic seed channel (`closureHintForW`,
+`erasesGenericRetW`, `seedForClosureArg`, `ResolveRes.seed`
+threaded through `callFnExSeed`/`callFnPlainSeed` at the
+resolve-args call sites).
+
+Equivalence: fixtures f40_vecfloat, f41_pointer,
+f42_threadpool, f43_hw, f44_prelude, f45_json, f46_macro_label,
+f47_seed, f48_asm, f49_asm_a64, and error fixtures
+e19_float_static, e20_vec_splat, e21_cpu_unknown,
+e22_pointer_unsafe, e23_thread_bad, e24_prelude_unknown,
+e25_json_notarg, e26_channel_bad, e27_hw_unknown,
+e28_asm_label_dup, e29_macro_unknown, e30_extseed,
+e31_asm_noform, e32_asm_label, e33_asm_sym are byte-identical
+against the Rust oracle. `e18_genref_entry` graduates from
+kind 2 (deferred) to kind 0 (identical) now that the
+restricted scan is landed. All 8b-8e fixtures (f01-f39,
+e01-e17, and the generated `biggen`) remain byte-identical;
+the comparison re-ran the oracle over every prior fixture
+file (excluding `probe_genref.rnx` and 8d's `f25_trailing.rnx`,
+which panic the oracle desugar assert and are not harness
+fixtures). Oracle dumps are under `target/8f-out/rust` and
+`target/8f-out/rust-all`, rnx dumps under `target/8f-out/rnx2`,
+fixture sources under `target/8f-out/fixtures` (the `/tmp`
+tmpfs hit its quota mid-phase, so the 8f evidence tree lives
+on disk in the repo target directory instead of
+`/tmp/opencode/8f-*`). The oracle binary from 8b was rebuilt
+once with an env-gated `RNX8F_RENAME_RESULT` decl rename for
+the prelude fixture.
+
+Perf (lower plus dump, 10 iterations, identical 1,666,910-byte
+dumps on both sides): Rust oracle 23-27 ms, rnx (JIT, gated
+`perfEvidence` test) 402 ms, about 16x slower, in line with
+the 8e baseline (about 17-20x).
+
+Deviations specific to 8f: `ThreadSpawn`/`PoolSubmit`/
+`PoolParallelFor` `Int?` payloads are passed directly at
+construction (an `Int?` local round-trip reads garbage in
+the JIT, the known pitfall); dump renders the `usize::MAX`
+function sentinel (`-1` in rnx) as `18446744073709551615` to
+match the oracle text. Synthetic `ClosureNew` emissions for
+thread spawn and interrupt registration mark their targets
+`isClosure` directly, mirroring the Rust backend marking.
+The seed channel does not cover the extension fast path
+(`lower_call_member` positional-ext hint subst): the oracle
+also fails to infer there (see `e30_extseed`, identical error
+on both sides), and the closure-param hint subst for
+extensions (`ext_closure_hint`) remains unported as a
+pre-existing 8c gap. `PanicIf!` with a message argument
+emits no copy in this port because the macro-arg lowering
+already produces the oracle's `Copy`. Arena blocks stay
+deferred whole (see the boundary note).
+
+New stage-0 findings: `guard` cannot be a local variable
+name (parser keyword); `Array.pop()` on the reachability
+worklist returned garbage indices and panicked, so the
+worklist truncates by rebuild instead; `Instr.Neg` binds 4
+payloads and `ArraySet` 6 in the rnx IR (patterns in new
+extractors must match); a `switch` over an `InterpPart`
+extracted from an array fails with "payload of non-enum"
+(the usual param-typed helper pattern applies); the
+prelude-rename harness transform works because the dump
+prints the renamed enum name on both sides.
