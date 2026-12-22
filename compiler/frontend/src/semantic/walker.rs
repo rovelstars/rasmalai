@@ -2057,6 +2057,100 @@ impl<'a> ScopeCheck<'a> {
         }
     }
 
+    pub(super) fn check_panic_handler(&mut self, module: &Module) {
+        let mut first: Option<(String, Span)> = None;
+        let mut non_fn = |this: &mut Self, attrs: &[Attr]| {
+            for attr in attrs {
+                if &*attr.name == "PanicHandler" {
+                    this.diags.push(
+                        Diagnostic::new(Code::E108, "`#[PanicHandler]` is only allowed on functions")
+                            .with_span(this.span(attr.span)),
+                    );
+                }
+            }
+        };
+        for decl in module.decls.iter() {
+            match &decl.node {
+                Decl::Fn(f) => {
+                    for attr in &f.attrs {
+                        if &*attr.name != "PanicHandler" {
+                            continue;
+                        }
+                        if !attr.args.is_empty() {
+                            self.diags.push(
+                                Diagnostic::new(Code::E108, "`#[PanicHandler]` takes no arguments")
+                                    .with_span(self.span(attr.span)),
+                            );
+                        }
+                        if f.name.contains('.') {
+                            self.diags.push(
+                                Diagnostic::new(Code::E108, "`#[PanicHandler]` is only allowed on functions")
+                                    .with_span(self.span(attr.span)),
+                            );
+                            continue;
+                        }
+                        if let Some((first_name, _)) = &first {
+                            self.diags.push(
+                                Diagnostic::new(Code::E108, format!("only one `#[PanicHandler]` function is allowed per program; `{}` is a second one after `{first_name}`", f.name))
+                                    .with_span(self.span(attr.span)),
+                            );
+                            continue;
+                        }
+                        first = Some((f.name.to_string(), attr.span));
+                        let sig_ok = !f.is_async
+                            && !f.throws
+                            && !f.is_macro
+                            && f.type_params.is_empty()
+                            && f.params.len() == 1
+                            && f.params.iter().all(|p| {
+                                p.default.is_none()
+                                    && p.ty.as_ref().and_then(ty_name).map(|t| crate::prelude::short_name(&t).to_string()) == Some("String".to_string())
+                            })
+                            && (f.ret.as_ref().and_then(ty_name).map(|t| crate::prelude::short_name(&t).to_string()) == Some("Void".to_string())
+                                || f.ret.is_none());
+                        if !sig_ok {
+                            self.diags.push(
+                                Diagnostic::new(Code::E108, format!("`#[PanicHandler]` function `{}` must declare `fn {}(msg: String): Void`", f.name, f.name))
+                                    .with_span(self.span(attr.span)),
+                            );
+                        }
+                    }
+                }
+                Decl::Class { attrs, members, .. } => {
+                    non_fn(self, attrs);
+                    for m in members {
+                        match &m.node {
+                            ClassMember::Method(f) => non_fn(self, &f.attrs),
+                            ClassMember::Field(fd) => non_fn(self, &fd.attrs),
+                            _ => {}
+                        }
+                    }
+                }
+                Decl::Struct { attrs, members, .. } => {
+                    non_fn(self, &attrs[..]);
+                    for m in members {
+                        match &m.node {
+                            ClassMember::Method(f) => non_fn(self, &f.attrs),
+                            ClassMember::Field(fd) => non_fn(self, &fd.attrs),
+                            _ => {}
+                        }
+                    }
+                }
+                Decl::Record { attrs, .. } | Decl::Enum { attrs, .. } => non_fn(self, &attrs[..]),
+                Decl::Trait { members, .. } | Decl::Interface { members, .. } | Decl::Extension { members, .. } => {
+                    for m in members {
+                        match &m.node {
+                            ClassMember::Method(f) => non_fn(self, &f.attrs),
+                            ClassMember::Field(fd) => non_fn(self, &fd.attrs),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn check_regex_literal(&mut self, value: &Spanned<Expr>) {
         let Expr::Interp(parts) = &value.node else {
             return;

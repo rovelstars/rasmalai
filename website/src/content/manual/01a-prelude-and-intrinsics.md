@@ -51,6 +51,33 @@ println!("alive");
 
 There is no bare `panic(...)` function; calling one is an `E303` error. Failure inside fallible functions uses `throw`; see [Functions and Closures](/manual/05-functions-and-closures).
 
+### The panic handler
+
+`#[PanicHandler]` marks the one function that runs when the runtime panics, instead of the default print-and-abort path:
+
+<!-- rnx-example: host-example needs entry-time panic handler registration, which the wasm checker does not provide -->
+```rnx
+#[PanicHandler]
+fn onPanic(msg: String): Void {
+    println!("panic caught: {}", msg);
+}
+```
+
+The function takes the panic message as a `String` and returns `Void`. That message is all the runtime panic path carries today: there is no source location and no thread identity in it, so neither is passed. Runtime panics come from the runtime itself, such as an array index out of bounds. A `throw` that no `catch` handles is a different path and does not go through the panic handler.
+
+Only one function in a program may carry the attribute, and it must be a plain top-level function with exactly that signature: no type parameters, no `throws`, not async, and no parameter default. The compiler rejects a second registration, an attribute on a class or a method, and any other signature with an E108 error pointing at the attribute.
+
+Registration happens at program entry, before `Main` runs, and it is set-once for the life of the process. Your code does not install anything by hand. On the native run and build paths the compiler registers the handler before the entry function starts. The interpreter and dev hot-reload paths do not install it yet, so programs there keep the default path.
+
+The handler is expected not to return. A panic cannot resume where it stopped, so if the handler does return, the runtime prints the usual `rnx panic: <message>` line to stderr and aborts, exactly as it would have without a handler. That line is also what a program with no handler prints, byte for byte.
+
+Two rules follow from where the handler runs:
+
+- A panic inside the handler does not dispatch to the handler again. The runtime prints the default line for the inner panic and aborts at once.
+- The handler runs on the thread that panicked, in a context where allocation may already be the thing that failed. The runtime builds the message `String` through the normal allocator before calling you, and falls back to the default path if that allocation fails. Keep the handler small and write its output with the print macros, as in the example. Do not build large structures or acquire locks that the panicking code may have held.
+
+`println!("panic caught: {}", msg);` in the handler of a program that reads past the end of an array prints `panic caught: index out of bounds` on stdout, followed by the default `rnx panic: index out of bounds` line on stderr and an abort.
+
 `print!`, `println!`, `eprint!`, and `eprintln!` are prelude-visible `@std/io` macros: every argument runs through the shared pretty-printer (see [Hardware and FFI](/manual/13-hardware-and-ffi)). `print!` writes no newline; `println!` adds one.
 
 ## Foundation types

@@ -307,8 +307,8 @@ tests.
 5. P3 `#[GlobalAllocator]` registration, reusing the existing
    `rnx_set_allocator` hook. Unblocks `native/common` arena/freelist
    logic and `native/collections` representations.
-6. P4 `#[PanicHandler]` registration. Unblocks faithful `rnx_panic`
-   routing and the `native/error` backtrace-adjacent paths.
+6. (done, 10i) P4 `#[PanicHandler]` registration. Unblocks faithful
+   `rnx_panic` routing and the `native/error` backtrace-adjacent paths.
 7. Stage A bulk: `native/collections` (representation-first, then
    operations), `native/string`, `native/common` logic over P1+P3;
    `native/sync`/`native/io`/`native/fs` logic over P2+substrate;
@@ -554,6 +554,14 @@ exit path, unregistered programs keep today's output byte for byte.
 Size: roughly 250-400 compiler-side lines plus tests. Risk: low-medium
 (init ordering, and handler must not allocate through an allocator
 that may itself be panicking; document the restriction).
+
+Status: landed in 10i (see the 10i section below). The signature is a
+free function `(msg: String): Void`; the panic path carries only the
+message, so no location or thread identity is passed. Registration
+rides on a synthesized `__rnx_panic_handler_init` LIR function exactly
+like P3, and the runtime hook `rnx_set_panic_handler` in
+`native/io.rs` dispatches from `rnx_panic` with a thread-local
+reentrancy guard. Throws and `ErrorVal` handling are untouched.
 
 ### Sequence rationale
 
@@ -1449,15 +1457,126 @@ passed on the rerun with no other change already covered above;
 the deterministic failures traced to the harness-program
 allocator, fixed by moving that file).
 
-## Recommended 10i slice
+## Slice 10i: P4 `#[PanicHandler]` registration (landed)
 
-P4 `#[PanicHandler]` on the same synthesized-init machinery as
-10g, which also unblocks the `rnx_panic` stub above. Then the
-checked allocation-failure slice (design A in the 10h section,
-with its null-caller audit across the canonical suite), the
-`cli/` registration parity fix for `run_source` and the dev path,
-and the `native/collections` representation port over P1+P3 (the
-largest remaining common-adjacent module; the freelist/arena core
-above is its substrate). The `Shared<T>` thread-token shape over
-the 10h accessor pattern and the `pretty` printer over module
-descriptor tables remain queued behind those.
+Survey of the panic path before coding. Every runtime panic goes
+through `rnx_panic(msg_ptr, msg_len)` in `native/io.rs`: it builds the
+message text, records an export trap when inside an export wrapper,
+prints `rnx panic: <msg>` to stderr, optionally prints a backtrace,
+and aborts. `rnx_panic_str` delegates to it. No location and no
+thread identity travel with the message, so the handler signature is
+the message alone. The rnx-level triggers `PanicIf!` and uncaught
+`throw` are a separate mechanism (the throw/ErrorVal path) and are
+not touched. A real runtime panic in rnx code is an array index out
+of bounds, which reaches `rnx_array_get` and then `rnx_panic`. No
+existing registration hook fit: the allocator hook takes a pair and
+owns its own dispatch, and the issue-handler slot in
+`native/interrupt.rs` is hardware-interrupt machinery. The slice
+therefore adds one small hook next to `rnx_panic`, mirroring
+`rnx_set_allocator`: `rnx_set_panic_handler`, set-once, addr stored
+in an atomic, with an embedder `reset_panic_handler` beside
+`reset_allocator`.
+
+Semantics as implemented:
+
+- Signature: one free function `fn name(msg: String): Void` (a
+  missing return annotation counts as `Void`), marked
+  `#[PanicHandler]`. Validation is E108 with spans in the semantic
+  walker, in the GlobalAllocator style: only on free functions (a
+  desugared static-method lift is rejected by its dotted name), no
+  arguments, at most one per program, no type parameters, no
+  `throws`, not async, not a macro, exactly one `String` parameter
+  with no default.
+- Registration: a synthesized public LIR function
+  `__rnx_panic_handler_init` holds one `ClosureNew` reference to the
+  handler and a `__rnx_set_panic_handler` builtin call, following
+  the 10g shape. The body compiles but is never executed (executing
+  it would allocate a closure object before install). Backends read
+  the handler id at entry time: the Cranelift JIT installs inside
+  `Jit::call` and the LLVM JIT on first call, both before the
+  allocator install; the LLVM synthesized `main` calls
+  `rnx_set_panic_handler` before `rnx_set_allocator` and before
+  `rnx_init`. Installing the panic handler first means a failure in
+  the allocator install itself dispatches through it.
+- Dispatch: `rnx_panic` consults the handler after the existing
+  export-trap record and before the default print. The runtime
+  builds a fresh rnx string from the message (through the normal
+  allocator; a null result falls back to the default path) and calls
+  the handler on the panicking thread. Handler state is process-wide
+  (the handler pointer), with a thread-local in-handler flag.
+- Noreturn expectation: the handler is expected not to return. If it
+  does, the runtime prints the default `rnx panic: <msg>` line and
+  aborts, so a returning handler's stderr is byte-identical to the
+  no-handler path. With no handler registered the path is unchanged,
+  including the optional backtrace, which the handler path skips.
+- Reentrancy: a panic inside the handler sees the in-handler flag,
+  skips dispatch, and takes the default print-and-abort path at
+  once. No recursion, no second handler invocation.
+- Threading: the handler pointer is global and set-once; a panic on
+  any thread invokes the handler on that thread. There is no
+  per-thread handler registration.
+- Not covered: the interpreter (`run_source`) and the Cranelift dev
+  hot-reload path (`resolve_entry` + `invoke`) do not install the
+  handler, the same gap 10g recorded for the allocator. Those paths
+  keep the default behavior. The freestanding stub gains a no-op
+  `rnx_set_panic_handler` so freestanding links resolve; its
+  `rnx_panic` still loops forever. The selfhost frontend/LIR ports
+  were not updated in this slice.
+
+Tests and evidence:
+
+- Frontend: 9 cases in `tests/suites/panic_handler.rs` (valid,
+  duplicate, wrong parameter, missing parameter, wrong return,
+  `throws`, on a class, on a method, with an argument).
+- LIR: the synthesized registration function carries the handler id;
+  absent attribute synthesizes nothing (`compiler/lir/tests/lower.rs`).
+- Runtime unit tests (`native/io.rs`): no-handler dispatch is false,
+  a recording fake handler receives the exact message and a nested
+  dispatch attempt returns false, a null install keeps the default
+  path. The set-once abort on a second non-null install is covered
+  by construction (it aborts the process, so it cannot run
+  in-process).
+- Execution, both backends (`jit_panic_handler_dispatch_child`,
+  `llvm_panic_handler_dispatch_child`): a self-exec child pattern,
+  because a real dispatch ends in abort and cannot run inside the
+  test harness process. Three modes: handler prints
+  `PANIC-HANDLER: index out of bounds` and returns (marker once,
+  default stderr line, abort), handler panics again (marker exactly
+  once, abort, no hang), no handler (no marker, default line,
+  abort). The parent asserts the child never recovers.
+- Manual `rnx run` probes (bounded): handler program on Cranelift
+  JIT and on `--backend llvm` prints the marker plus the default
+  line and exits 134 (SIGABRT); the release `rnx build` binary does
+  the same; the handler-panics program prints the marker exactly
+  once; the no-handler program prints only the default line.
+- Mutation check: the no-handler program is the handler program
+  with registration removed, and it produces no marker, so a
+  silently ignored registration fails the child tests' marker
+  assertion.
+- Tiers: `package(frontend) and kind(lib)` + `package(lir) and
+  kind(lib)` (1,577 tests), `package(runtime) and kind(lib)` (383),
+  `package(cranelift)` + `package(llvm)` (184), the targeted
+  panic-handler tests by name, the pre-existing default-path test
+  `test_bce_short_array_still_traps` in the cli suite, and bounded
+  `rnx test --project runtime` (86 passed) all pass. The canonical
+  full gate is the parent's pre-push job.
+
+Docs: manual 01a ("Prelude and Intrinsics") gained a "The panic
+handler" subsection after the `PanicIf!` paragraph, with the
+signature, timing, noreturn and reentrancy rules, the allocation
+warning, and thread semantics as implemented.
+
+## Recommended 10j slice
+
+The checked allocation-failure slice (design A in the 10h section:
+a null from `rnx_alloc` dispatch panics inside `rnx_alloc` for a
+valid layout, with its null-caller audit across the canonical
+suite). With P4 landed, that panic now reaches a registered handler
+when one exists, which is part of the audit. Then the `cli/`
+registration parity fix for `run_source` and the dev path (now
+covering both the allocator and the panic handler), and the
+`native/collections` representation port over P1+P3 (the largest
+remaining common-adjacent module; the freelist/arena core above is
+its substrate). The `Shared<T>` thread-token shape over the 10h
+accessor pattern and the `pretty` printer over module descriptor
+tables remain queued behind those.

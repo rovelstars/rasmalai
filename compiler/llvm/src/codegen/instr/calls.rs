@@ -2890,6 +2890,37 @@ pub(super) fn lower_calls(
                     cx.builder.build_call(setter, &[ptrs[0].into(), ptrs[1].into()], "").map_err(err)?;
                     return Ok(());
                 }
+                if &**n == "__rnx_set_panic_handler" {
+                    let mut handler: Option<usize> = None;
+                    if let Some(cur) = lir.functions.iter().find(|f| &*f.name == fname) {
+                        for b in &cur.blocks {
+                            for ins in &b.instrs {
+                                if let Instr::ClosureNew { dst: cdst, func, .. } = ins
+                                    && *cdst == args[0]
+                                {
+                                    handler = Some(*func);
+                                }
+                            }
+                        }
+                    }
+                    let handler = handler.ok_or_else(|| {
+                        Diagnostic::new(
+                            Code::E108,
+                            "llvm subset: panic handler arg is not a function name",
+                        )
+                    })?;
+                    let setter = cx.bytes_fns.get("rnx_set_panic_handler").copied().ok_or_else(|| {
+                        Diagnostic::new(Code::E108, "llvm subset: missing runtime `rnx_set_panic_handler`")
+                    })?;
+                    let hname = &lir.functions[handler].name;
+                    let fv = cx.func_get(hname).ok_or_else(|| {
+                        Diagnostic::new(Code::E108, format!("llvm subset: unknown panic handler fn `{hname}`"))
+                    })?;
+                    cx.builder
+                        .build_call(setter, &[fv.as_global_value().as_pointer_value().into()], "")
+                        .map_err(err)?;
+                    return Ok(());
+                }
                 if &**n == "__rnx_hw_register_code" {
                     let fid = load(cx, args[0])?;
                     let mut handler: Option<usize> = None;

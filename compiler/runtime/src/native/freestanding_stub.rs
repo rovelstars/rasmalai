@@ -1775,6 +1775,8 @@ pub extern "C" fn rnx_io_warn_missing_arg() {}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_panic(msg_ptr: *const u8, msg_len: usize) -> ! { loop {} }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_set_panic_handler(_handler: Option<unsafe extern "C" fn(*const u8)>) {}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_init(argc: i32, argv: *const *const u8) {}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 { 0 }

@@ -117,10 +117,11 @@ impl Jit {
         step = Instant::now();
         let vec_rets = Self::finalize_module(&mut module, lir, &ids, &table, &import_addrs)?;
         let global_allocator = Self::global_allocator_addrs(&module, lir, &ids);
+        let panic_handler = Self::panic_handler_addr(&module, lir, &ids);
         timings.finalize = step.elapsed();
         let static_seq = statics.len();
         let cell_seq = cells.len();
-        Ok((Jit { module, funcs: ids, sizes, vec_rets, hot, slots, slot_names, table, versions: BTreeMap::new(), sigs, rt, bytes_fns, statics, static_seq, cells, cell_seq, foreign_ids, imports: import_addrs, epoch: runtime::native::current_closure_epoch(), global_allocator, global_allocator_done: false }, timings))
+        Ok((Jit { module, funcs: ids, sizes, vec_rets, hot, slots, slot_names, table, versions: BTreeMap::new(), sigs, rt, bytes_fns, statics, static_seq, cells, cell_seq, foreign_ids, imports: import_addrs, epoch: runtime::native::current_closure_epoch(), global_allocator, global_allocator_done: false, panic_handler, panic_handler_done: false }, timings))
     }
 
     fn global_allocator_addrs(module: &JITModule, lir: &LirModule, ids: &BTreeMap<Arc<str>, FuncId>) -> Option<(usize, usize)> {
@@ -142,6 +143,24 @@ impl Jit {
             Some(module.get_finalized_function(*fid) as usize)
         };
         Some((addr(funcs[0])?, addr(funcs[1])?))
+    }
+
+    fn panic_handler_addr(module: &JITModule, lir: &LirModule, ids: &BTreeMap<Arc<str>, FuncId>) -> Option<usize> {
+        let init = lir.functions.iter().find(|f| &*f.name == "__rnx_panic_handler_init")?;
+        let mut funcs: Vec<usize> = Vec::new();
+        for block in &init.blocks {
+            for ins in &block.instrs {
+                if let lir::instr::Instr::ClosureNew { func, .. } = ins {
+                    funcs.push(*func);
+                }
+            }
+        }
+        if funcs.len() != 1 {
+            return None;
+        }
+        let name = &lir.functions[funcs[0]].name;
+        let fid = ids.get(name)?;
+        Some(module.get_finalized_function(*fid) as usize)
     }
 
     fn jit_module_for(lir: &LirModule, loaded: Option<&runtime::stdlib_cache::LoadedStdlib>) -> Result<JITModule, Diagnostic> {
@@ -236,6 +255,7 @@ impl Jit {
         builder.symbol("rnx_arena_alloc_fn", runtime::native::rnx_arena_alloc_fn as *const u8);
         builder.symbol("rnx_arena_free_fn", runtime::native::rnx_arena_free_fn as *const u8);
         builder.symbol("rnx_set_allocator", runtime::native::rnx_set_allocator as *const u8);
+        builder.symbol("rnx_set_panic_handler", runtime::native::rnx_set_panic_handler as *const u8);
         builder.symbol("rnx_dev_tick", runtime::native::rnx_dev_tick as *const u8);
         builder.symbol("rnx_sleep_nanos", runtime::native::rnx_sleep_nanos as *const u8);
         builder.symbol("rnx_crypto_random_u64", runtime::native::rnx_crypto_random_u64 as *const u8);
@@ -1231,6 +1251,7 @@ impl Jit {
             ("rnx_arena_destroy", &file_close_sig),
             ("rnx_arena_global_reset", &io_warn_missing_arg_sig),
             ("rnx_set_allocator", &void2_sig),
+            ("rnx_set_panic_handler", &void1_sig),
             ("rnx_arena_alloc_fn", &str2_sig),
             ("rnx_arena_free_fn", &array_push_sig),
         ] {
@@ -2597,7 +2618,7 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_features" || &**n == "__rnx_cpu_has" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_set_global_allocator" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || &**n == "__rnx_msr_read" || &**n == "__rnx_msr_write" || &**n == "__rnx_cpuid" || &**n == "__rnx_rdtsc" || &**n == "__rnx_cr3_read" || &**n == "__rnx_cr3_write" || &**n == "__rnx_invlpg" || &**n == "__rnx_dc_cvac" || &**n == "__rnx_ic_ivau" || &**n == "__rnx_asm_dsb" || &**n == "__rnx_asm_dmb" || &**n == "__rnx_asm_isb" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_features" || &**n == "__rnx_cpu_has" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_set_global_allocator" || &**n == "__rnx_set_panic_handler" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || &**n == "__rnx_msr_read" || &**n == "__rnx_msr_write" || &**n == "__rnx_cpuid" || &**n == "__rnx_rdtsc" || &**n == "__rnx_cr3_read" || &**n == "__rnx_cr3_write" || &**n == "__rnx_invlpg" || &**n == "__rnx_dc_cvac" || &**n == "__rnx_ic_ivau" || &**n == "__rnx_asm_dsb" || &**n == "__rnx_asm_dmb" || &**n == "__rnx_asm_isb" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(

@@ -1110,6 +1110,31 @@ impl<M: Module> FnLower<'_, M> {
                         b.ins().call(set_callee, &[addrs[0], addrs[1]]);
                         return Ok(());
                     }
+                    CallTarget::Builtin(n) if &**n == "__rnx_set_panic_handler" => {
+                        let mut handler: Option<usize> = None;
+                        if self.cur_func != usize::MAX {
+                            for b in &self.lir.functions[self.cur_func].blocks {
+                                for ins in &b.instrs {
+                                    if let Instr::ClosureNew { dst: cdst, func, .. } = ins
+                                        && *cdst == args[0]
+                                    {
+                                        handler = Some(*func);
+                                    }
+                                }
+                            }
+                        }
+                        let handler = handler.ok_or("__rnx_set_panic_handler arg is not a function name")?;
+                        let set_fid = *self.bytes_fns.get("rnx_set_panic_handler").ok_or_else(|| {
+                            "cranelift subset: missing runtime `rnx_set_panic_handler`".to_string()
+                        })?;
+                        let set_callee = self.module.declare_func_in_func(set_fid, &mut b.func);
+                        let hname = self.lir.functions[handler].name.clone();
+                        let hid = *self.ids.get(&*hname).ok_or("unknown panic handler fn".to_string())?;
+                        let fr = self.module.declare_func_in_func(hid, &mut b.func);
+                        let addr = b.ins().func_addr(types::I64, fr);
+                        b.ins().call(set_callee, &[addr]);
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n) if &**n == "__rnx_hw_register_code" => {
                         let mut handler: Option<usize> = None;
                         if self.cur_func != usize::MAX {

@@ -211,6 +211,7 @@ fn lower_expanded_impl<'x>(
     l.synthesize_dtors();
     l.resolve_arena_dtors();
     l.synthesize_global_allocator(m);
+    l.synthesize_panic_handler(m);
     stage_trace(&mut step, "lir dtors");
     if let Some(d) = l.diags.into_iter().next() {
         return Err(d);
@@ -2429,6 +2430,54 @@ impl<'x> Lower<'x> {
                 }],
             });
             self.out.fn_index.insert(Arc::from("__rnx_global_allocator_init"), id);
+            return;
+        }
+    }
+
+    fn synthesize_panic_handler(&mut self, m: &A::Module) {
+        for decl in m.decls.iter() {
+            let A::Decl::Fn(f) = &decl.node else {
+                continue;
+            };
+            if !f.attrs.iter().any(|a| &*a.name == "PanicHandler") {
+                continue;
+            }
+            let Some(handler_id) = self.out.fn_index.get(f.name.as_ref()).copied() else {
+                continue;
+            };
+            let span = decl.span;
+            let id = self.out.functions.len();
+            self.out.functions.push(Function {
+                name: Arc::from("__rnx_panic_handler_init"),
+                params: Arc::from(Vec::new()),
+                sig_params: Arc::from(Vec::new()),
+                ret: LirType::Void,
+                throws: false,
+                is_unsafe: false,
+                method_self: false,
+                is_pub: true,
+                is_closure: false,
+                target_features: Arc::from(Vec::new()),
+                naked: false,
+                section: Arc::from(""),
+                align: 0,
+                asm_export: None,
+                locals: vec![LirType::Closure],
+                blocks: vec![Block {
+                    instrs: vec![
+                        Instr::ClosureNew { span, dst: 0, func: handler_id, captures: Vec::new(), decay: false, decay_this: false },
+                        Instr::Call(Box::new(CallData {
+                            span,
+                            dsts: Vec::new(),
+                            err: None,
+                            target: CallTarget::Builtin(Arc::from("__rnx_set_panic_handler")),
+                            args: vec![0],
+                        })),
+                    ],
+                    term: Terminator::Ret(Vec::new()),
+                }],
+            });
+            self.out.fn_index.insert(Arc::from("__rnx_panic_handler_init"), id);
             return;
         }
     }

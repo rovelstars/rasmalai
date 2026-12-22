@@ -22,6 +22,7 @@ mod macros;
 mod markup;
 mod modules;
 mod package_alias;
+mod panic_handler;
 mod parser;
 mod passes;
 mod prelude;

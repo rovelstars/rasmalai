@@ -210,6 +210,7 @@ const KNOWN_ATTRS: &[&str] = &[
     "InferFrom",
     "RootASM",
     "GlobalAllocator",
+    "PanicHandler",
     "Align",
     "Export",
     "Ignore",

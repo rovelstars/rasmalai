@@ -319,6 +319,8 @@ pub struct Jit {
     epoch: u64,
     global_allocator: Option<(usize, usize)>,
     global_allocator_done: bool,
+    panic_handler: Option<usize>,
+    panic_handler_done: bool,
 }
 
 // Dropping a JITModule releases the memory its code lives in. Workers
@@ -697,6 +699,15 @@ impl Jit {
         };
         if args.len() > 4 {
             return Err(Diagnostic::new(Code::E108, "jit arity > 4 pending"));
+        }
+        if !self.panic_handler_done {
+            self.panic_handler_done = true;
+            if let Some(handler) = self.panic_handler {
+                let set: unsafe extern "C" fn(Option<runtime::native::RnxPanicHandlerFn>) =
+                    unsafe { std::mem::transmute(runtime::native::rnx_set_panic_handler as *const u8) };
+                let handler_fn: runtime::native::RnxPanicHandlerFn = unsafe { std::mem::transmute(handler as *const u8) };
+                unsafe { set(Some(handler_fn)) };
+            }
         }
         if !self.global_allocator_done {
             self.global_allocator_done = true;

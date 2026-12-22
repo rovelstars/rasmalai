@@ -180,6 +180,77 @@ pub(crate) fn panic_backtrace_enabled() -> bool {
     })
 }
 
+pub type RnxPanicHandlerFn = unsafe extern "C" fn(*const u8);
+
+static PANIC_HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PANIC_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IN_PANIC_HANDLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs the handler `rnx_panic` dispatches to before its default
+/// print-and-abort path. Set-once like `rnx_set_allocator`: the first
+/// non-null handler wins, a null call keeps the default path, and a
+/// second non-null call aborts directly instead of dispatching through
+/// the installed handler. The handler receives the panic message as a
+/// fresh rnx string; it runs on the panicking thread, and an allocation
+/// failure while building that string falls back to the default path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_set_panic_handler(handler: Option<RnxPanicHandlerFn>) {
+    let Some(found) = handler else {
+        return;
+    };
+    if PANIC_HANDLER_INSTALLED.swap(true, Ordering::SeqCst) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "rnx_panic: panic handler already installed"
+        );
+        std::process::abort();
+    }
+    PANIC_HANDLER.store(found as *const () as usize, Ordering::Release);
+}
+
+/// Embedder-only: clear the installed handler so a later program in the
+/// same process can install its own. The caller must have dropped every
+/// value from the previous run, mirroring `reset_allocator`.
+pub fn reset_panic_handler() {
+    PANIC_HANDLER.store(0, Ordering::Release);
+    PANIC_HANDLER_INSTALLED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_panic_handler_for_test() {
+    reset_panic_handler();
+}
+
+pub(crate) fn panic_handler_active() -> Option<RnxPanicHandlerFn> {
+    let addr = PANIC_HANDLER.load(Ordering::Acquire);
+    if addr == 0 {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<usize, RnxPanicHandlerFn>(addr) })
+    }
+}
+
+pub(crate) fn try_dispatch_panic_handler(msg: &str) -> bool {
+    let in_handler = IN_PANIC_HANDLER.with(|flag| flag.get());
+    if in_handler {
+        return false;
+    }
+    let Some(handler) = panic_handler_active() else {
+        return false;
+    };
+    let text = alloc_str(msg);
+    if text.is_null() {
+        return false;
+    }
+    IN_PANIC_HANDLER.with(|flag| flag.set(true));
+    unsafe { handler(text) };
+    IN_PANIC_HANDLER.with(|flag| flag.set(false));
+    true
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_panic(msg_ptr: *const u8, msg_len: usize) -> ! {
     let msg = if msg_ptr.is_null() || msg_len == 0 {
@@ -191,7 +262,11 @@ pub unsafe extern "C" fn rnx_panic(msg_ptr: *const u8, msg_len: usize) -> ! {
         }
     };
     if super::export::export_depth() > 0 {
-        super::export::export_trap(msg);
+        super::export::export_trap(msg.clone());
+    }
+    if try_dispatch_panic_handler(&msg) {
+        let _ = writeln!(std::io::stderr(), "rnx panic: {msg}");
+        std::process::abort();
     }
     let _ = writeln!(std::io::stderr(), "rnx panic: {msg}");
     #[cfg(any(debug_assertions, rnx_panic_backtrace))]
@@ -3140,6 +3215,51 @@ mod env_tests {
             let c = rnx_env_cwd();
             assert!(!str_bytes(c).is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod panic_handler_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    static RECORDED: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+    static SERIAL: StdMutex<()> = StdMutex::new(());
+
+    unsafe extern "C" fn recording_handler(text: *const u8) {
+        let seen = String::from_utf8_lossy(str_bytes(text)).into_owned();
+        let inner = try_dispatch_panic_handler("nested panic");
+        RECORDED.lock().unwrap().push(format!("{seen}|inner={inner}"));
+    }
+
+    #[test]
+    fn dispatch_without_handler_is_false() {
+        let _guard = SERIAL.lock().unwrap();
+        reset_panic_handler_for_test();
+        assert!(!try_dispatch_panic_handler("index out of bounds"));
+    }
+
+    #[test]
+    fn dispatch_invokes_handler_with_message_and_blocks_reentry() {
+        let _guard = SERIAL.lock().unwrap();
+        reset_panic_handler_for_test();
+        RECORDED.lock().unwrap().clear();
+        unsafe { rnx_set_panic_handler(Some(recording_handler)) };
+        assert!(try_dispatch_panic_handler("index out of bounds"));
+        assert_eq!(
+            RECORDED.lock().unwrap().as_slice(),
+            ["index out of bounds|inner=false"]
+        );
+        reset_panic_handler_for_test();
+        assert!(!try_dispatch_panic_handler("index out of bounds"));
+    }
+
+    #[test]
+    fn set_null_handler_keeps_default_path() {
+        let _guard = SERIAL.lock().unwrap();
+        reset_panic_handler_for_test();
+        unsafe { rnx_set_panic_handler(None) };
+        assert!(!try_dispatch_panic_handler("index out of bounds"));
     }
 }
 

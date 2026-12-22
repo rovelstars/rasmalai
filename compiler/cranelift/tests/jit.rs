@@ -707,3 +707,60 @@ fn jit_global_allocator_counting() {
     runtime::native::reset_allocator();
     assert_eq!(result.unwrap(), 0);
 }
+
+const PANIC_BOOM: &str = r##"fn boom(): Int {
+    let a = [1, 2];
+    let s = 0;
+    let i = 0;
+    while i < 5 {
+        s = s + a[i];
+        i = i + 1;
+    }
+    return s;
+}
+fn Main(): Int { return boom(); }
+"##;
+
+const PANIC_HANDLER_SRC: &str = r##"#[PanicHandler]
+fn onPanic(msg: String): Void {
+    println!("PANIC-HANDLER: {}", msg);
+}
+"##;
+
+const PANIC_HANDLER_PANICS_SRC: &str = r##"#[PanicHandler]
+fn onPanic(msg: String): Void {
+    println!("PANIC-HANDLER: {}", msg);
+    boom();
+}
+"##;
+
+#[test]
+fn jit_panic_handler_dispatch_child() {
+    let mode = std::env::var("RNX_PANIC_HANDLER_CHILD").unwrap_or_default();
+    if !mode.is_empty() {
+        let src = match mode.as_str() {
+            "handler" => format!("{PANIC_HANDLER_SRC}{PANIC_BOOM}"),
+            "handler-panics" => format!("{PANIC_HANDLER_PANICS_SRC}{PANIC_BOOM}"),
+            _ => PANIC_BOOM.to_string(),
+        };
+        let lir = jit_of(&src);
+        let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+        let _ = jit.call("Main", &[]);
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    for (mode, expect_marker) in [("handler", 1usize), ("handler-panics", 1), ("none", 0)] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", "jit_panic_handler_dispatch_child", "--nocapture"])
+            .env("RNX_PANIC_HANDLER_CHILD", mode)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{mode}: child recovered from panic: {}", String::from_utf8_lossy(&out.stdout));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let markers = stdout.matches("PANIC-HANDLER: index out of bounds").count();
+        assert_eq!(markers, expect_marker, "{mode}: markers in stdout `{stdout}` stderr `{stderr}`");
+        assert!(stderr.contains("rnx panic: index out of bounds"), "{mode}: stderr `{stderr}`");
+    }
+    runtime::native::reset_panic_handler();
+}

@@ -29,6 +29,8 @@ pub struct Jit<'ctx> {
     epoch: u64,
     global_allocator: Option<(Arc<str>, Arc<str>)>,
     global_allocator_done: std::sync::atomic::AtomicBool,
+    panic_handler: Option<Arc<str>>,
+    panic_handler_done: std::sync::atomic::AtomicBool,
 }
 
 pub(super) fn global_allocator_fn_names(lir: &Module) -> Option<(Arc<str>, Arc<str>)> {
@@ -45,6 +47,22 @@ pub(super) fn global_allocator_fn_names(lir: &Module) -> Option<(Arc<str>, Arc<s
         return None;
     }
     Some((names[0].clone(), names[1].clone()))
+}
+
+pub(super) fn panic_handler_fn_name(lir: &Module) -> Option<Arc<str>> {
+    let init = lir.functions.iter().find(|f| &*f.name == "__rnx_panic_handler_init")?;
+    let mut names: Vec<Arc<str>> = Vec::new();
+    for block in &init.blocks {
+        for ins in &block.instrs {
+            if let Instr::ClosureNew { func, .. } = ins {
+                names.push(lir.functions[*func].name.clone());
+            }
+        }
+    }
+    if names.len() != 1 {
+        return None;
+    }
+    Some(names[0].clone())
 }
 
 // Dropping the ExecutionEngine releases the memory its code lives in.
@@ -708,6 +726,10 @@ impl<'ctx> Jit<'ctx> {
             (
                 "rnx_set_allocator",
                 runtime::native::rnx_set_allocator as *const () as usize,
+            ),
+            (
+                "rnx_set_panic_handler",
+                runtime::native::rnx_set_panic_handler as *const () as usize,
             ),
             (
                 "rnx_arena_alloc_fn",
@@ -2088,6 +2110,8 @@ impl<'ctx> Jit<'ctx> {
             epoch,
             global_allocator: global_allocator_fn_names(lir),
             global_allocator_done: std::sync::atomic::AtomicBool::new(false),
+            panic_handler: panic_handler_fn_name(lir),
+            panic_handler_done: std::sync::atomic::AtomicBool::new(false),
             vec_rets: lir
                 .functions
                 .iter()
@@ -2099,6 +2123,16 @@ impl<'ctx> Jit<'ctx> {
 
     pub fn call(&self, name: &str, args: &[i64]) -> Result<i64, Diagnostic> {
         runtime::guard::guard_install();
+        if !self.panic_handler_done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if let Some(handler_name) = &self.panic_handler {
+                let handler_addr = {
+                    let _guard = jit_lock();
+                    self.engine.get_function_address(handler_name).map_err(|e| Diagnostic::new(Code::E108, format!("addr: {e}")))?
+                };
+                let handler_fn: runtime::native::RnxPanicHandlerFn = unsafe { std::mem::transmute(handler_addr) };
+                unsafe { runtime::native::rnx_set_panic_handler(Some(handler_fn)) };
+            }
+        }
         if !self.global_allocator_done.swap(true, std::sync::atomic::Ordering::SeqCst) {
             if let Some((alloc_name, free_name)) = &self.global_allocator {
                 let (alloc_addr, free_addr) = {
@@ -2946,6 +2980,20 @@ fn synthesize_glue<'ctx>(
     let mut main_params = main_fn.get_param_iter();
     let argc = main_params.next().map(|v| v.into_int_value());
     let argv = main_params.next().map(|v| v.into_pointer_value());
+    if let Some(handler_name) = panic_handler_fn_name(lir) {
+        let setter = module.get_function("rnx_set_panic_handler").ok_or_else(|| {
+            Diagnostic::new(Code::E108, "build: missing runtime `rnx_set_panic_handler`")
+        })?;
+        let handler_fv = funcs.get(&*handler_name).copied().ok_or_else(|| {
+            Diagnostic::new(Code::E108, format!("build: missing panic handler `{handler_name}`"))
+        })?;
+        wb.build_call(
+            setter,
+            &[handler_fv.as_global_value().as_pointer_value().into()],
+            "",
+        )
+        .map_err(err)?;
+    }
     if let Some((alloc_name, free_name)) = global_allocator_fn_names(lir) {
         let setter = module.get_function("rnx_set_allocator").ok_or_else(|| {
             Diagnostic::new(Code::E108, "build: missing runtime `rnx_set_allocator`")

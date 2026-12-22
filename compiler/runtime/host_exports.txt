@@ -323,6 +323,7 @@ rnx_os_tmpdir
 rnx_os_uptime
 rnx_panic
 rnx_panic_str
+rnx_set_panic_handler
 rnx_path_exists
 rnx_path_remove
 rnx_pool_new
