@@ -1,0 +1,323 @@
+//! Phase 10f TLS registry tests. Thread tests use real spawned
+//! threads (@std/sync Thread.spawn on the shared pool) with barrier
+//! phases, never sleeps. Every worker writes its marker through one
+//! declaration site, rendezvous at a barrier, then reads the same
+//! site back: a process-global slot in place of a threadlocal would
+//! make the workers observe each other's values (see the README 10f
+//! mutation check). Pool threads persist TLS values across tasks
+//! (10e), so assertions use within-task before/after deltas and
+//! identity invariants at one declaration site, never per-spawn
+//! freshness.
+import {
+    JsonDoc,
+    JsonTape,
+    RtArena,
+    RtArrayTable,
+    RtGenericMapTable,
+    RtJsonContext,
+    TapeHandleTable
+} from "../lib";
+import {
+    AtomicInt,
+    Barrier,
+    Thread
+} from "@std/sync";
+import { ByteBuffer } from "@std/bytes";
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn parseOk(text: String): JsonDoc {
+    let res = JsonTape.parseTape(ByteBuffer.fromString(text));
+    assert(res.ok, "parse should succeed: " + text);
+    return res.doc;
+}
+
+fn docWorker(): Int {
+    let marker = AtomicInt.byId(742001).fetchAdd(1);
+    let table = new TapeHandleTable();
+    let doc = parseOk("\u{7b}\"a\":1\u{7d}");
+    let h = table.materialize(doc, 0);
+    Barrier.byId(742002, 2).wait();
+    let code = 0;
+    if table.resolveFastRoot(h) == 0 {
+        code = code + 1;
+    }
+    if table.materializeFast(doc, 0) == h {
+        code = code + 2;
+    }
+    if table.releaseFast(h) {
+        code = code + 4;
+    }
+    if !table.releaseFast(h) {
+        code = code + 8;
+    }
+    if table.retain(h) {
+        code = code + 16;
+    }
+    if table.releaseFast(h) {
+        code = code + 32;
+    }
+    if table.release(h) {
+        code = code + 64;
+    }
+    if table.resolveFastRoot(h) == -1 {
+        code = code + 128;
+    }
+    if table.resolveRoot(h) == -1 {
+        code = code + 256;
+    }
+    AtomicInt.byId(742010 + marker).set(code);
+    return marker;
+}
+
+fn sharedWorker(): Int {
+    let table = TapeHandleTable.shared();
+    let doc = parseOk("\u{7b}\"b\":2\u{7d}");
+    let h = table.materialize(doc, 0);
+    let code = 0;
+    if h > 0 {
+        code = code + 1;
+    }
+    if table.resolveRoot(h) == 0 {
+        code = code + 2;
+    }
+    if JsonTape.tapeDocSlot().entryId == TapeHandleTable.idOf(h) {
+        code = code + 4;
+    }
+    AtomicInt.byId(742101).set(TapeHandleTable.idOf(h));
+    if table.release(h) {
+        code = code + 8;
+    }
+    AtomicInt.byId(742102).set(code);
+    return code;
+}
+
+fn internWorker(): Int {
+    let marker = AtomicInt.byId(742201).fetchAdd(1);
+    let doc = parseOk("\u{7b}\"alpha\":1,\"beta\":2,\"gamma\":3\u{7d}");
+    let slot = JsonTape.internSlot();
+    let hits0 = slot.hits;
+    let a0 = JsonTape.internKey(doc, bytesOf("alpha"));
+    let a1 = JsonTape.internKey(doc, bytesOf("alpha"));
+    let a2 = JsonTape.internKey(doc, bytesOf("alpha"));
+    Barrier.byId(742202, 2).wait();
+    let a3 = JsonTape.internKey(doc, bytesOf("alpha"));
+    let b0 = JsonTape.internKey(doc, bytesOf("beta"));
+    let g0 = JsonTape.internKey(doc, bytesOf("gamma"));
+    let code = 0;
+    if a0 == 0 && a1 == 0 && a2 == 0 && a3 == 0 {
+        code = code + 1;
+    }
+    if b0 == 1 {
+        code = code + 2;
+    }
+    if g0 == 2 {
+        code = code + 4;
+    }
+    if slot.doc == doc {
+        code = code + 8;
+    }
+    if slot.keyId == 2 {
+        code = code + 16;
+    }
+    AtomicInt.byId(742210 + marker).set(slot.hits - hits0);
+    AtomicInt.byId(742220 + marker).set(code);
+    return marker;
+}
+
+fn rtWorker(): Int {
+    let marker = AtomicInt.byId(742301).fetchAdd(1);
+    let ctx = RtJsonContext.current();
+    let code = 0;
+    if RtJsonContext.current() == ctx {
+        code = code + 1;
+    }
+    let beforeLen = ctx.jsonMapHandles.length();
+    let doc = parseOk("\u{7b}\"a\":\u{7b}\"b\":1\u{7d},\"c\":2\u{7d}");
+    let res = ctx.jsonFromTape(doc, 0);
+    if res.ok {
+        code = code + 2;
+    }
+    let hOuter = res.value.a;
+    let hInner = -1;
+    let i = 0;
+    while i < ctx.jsonMapHandles.length() {
+        if ctx.jsonMapHandles[i] != hOuter {
+            hInner = ctx.jsonMapHandles[i];
+        }
+        i = i + 1;
+    }
+    if hInner > 0 {
+        code = code + 4;
+    }
+    Barrier.byId(742302, 2).wait();
+    let delta = ctx.jsonMapHandles.length() - beforeLen;
+    if delta == 2 {
+        code = code + 8;
+    }
+    if RtJsonContext.current() == ctx {
+        code = code + 16;
+    }
+    AtomicInt.byId(742310 + marker).set(hOuter);
+    AtomicInt.byId(742320 + marker).set(hInner);
+    AtomicInt.byId(742330 + marker).set(delta);
+    AtomicInt.byId(742340 + marker).set(code);
+    Barrier.byId(742303, 2).wait();
+    let rel = ctx.releaseRef(hOuter);
+    if rel.ok && ctx.jsonMapHandles.length() == beforeLen {
+        code = code + 32;
+    }
+    AtomicInt.byId(742340 + marker).set(code);
+    return code;
+}
+
+test fn tlsDocSlotFastPathSameThread() {
+    let table = new TapeHandleTable();
+    let doc = parseOk("\u{7b}\"a\":1\u{7d}");
+    let h = table.materialize(doc, 0);
+    assert(table.resolveFastRoot(h) == 0, "fast resolve via tls slot");
+    assert(table.materializeFast(doc, 0) == h, "fast materialize via tls slot");
+    assert(table.releaseFast(h), "fast release above one ref");
+    assert(!table.releaseFast(h), "fast release refuses at one ref");
+    assert(table.retain(h), "retain above one ref");
+    assert(table.releaseFast(h), "fast release after retain");
+    assert(table.release(h), "slow release removes");
+    assert(table.resolveFastRoot(h) == -1, "no fast resolve after removal");
+    let h2 = table.materialize(doc, 0);
+    assert(TapeHandleTable.idOf(h2) != TapeHandleTable.idOf(h), "rematerialize new id");
+    let other = new TapeHandleTable();
+    let docB = parseOk("\u{7b}\"b\":2\u{7d}");
+    let hB = other.materialize(docB, 0);
+    assert(other.materializeFast(docB, 0) == hB, "second table fast path");
+    assert(table.materializeFast(doc, 0) == -1, "tls slot now names second table");
+    assert(table.resolveRoot(h2) == 0, "slow resolve still works");
+    assert(table.materializeFast(doc, 0) == h2, "slow resolve remembered slot");
+    assert(table.release(h2) == false, "refs remain after fast materialize");
+    assert(table.release(h2) == true, "balanced release removes");
+    assert(other.release(hB) == false, "second table refs remain");
+    assert(other.release(hB) == true, "second table cleanup");
+}
+
+test fn tlsDocSlotIsolatesAcrossWorkers() {
+    AtomicInt.byId(742001).set(0);
+    AtomicInt.byId(742010).set(-1);
+    AtomicInt.byId(742011).set(-1);
+    let w1 = Thread.spawn(docWorker);
+    let w2 = Thread.spawn(docWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    assert(r1 + r2 == 1, "workers claimed distinct markers");
+    assert(AtomicInt.byId(742010).get() == 511, "worker slot fast path complete");
+    assert(AtomicInt.byId(742011).get() == 511, "other worker fast path complete");
+}
+
+test fn sharedTableCrossThreadKeepsMainSlot() {
+    let table = TapeHandleTable.shared();
+    let docA = parseOk("\u{7b}\"a\":1\u{7d}");
+    let hA = table.materialize(docA, 0);
+    assert(table.retain(hA), "retain shared handle on main");
+    assert(JsonTape.tapeDocSlot().entryId == TapeHandleTable.idOf(hA), "main slot names handle");
+    AtomicInt.byId(742101).set(-1);
+    AtomicInt.byId(742102).set(-1);
+    let w = Thread.spawn(sharedWorker);
+    let code: Int = w.join().unwrap();
+    assert(code == 15, "worker shared table path complete");
+    let idB = AtomicInt.byId(742101).get();
+    assert(idB > 0 && idB != TapeHandleTable.idOf(hA), "worker got distinct shared id");
+    assert(JsonTape.tapeDocSlot().entryId == TapeHandleTable.idOf(hA), "main tls slot untouched by worker");
+    assert(table.releaseFast(hA), "main fast release still works");
+    assert(table.release(hA), "main cleanup release");
+}
+
+test fn internCacheSameThreadAndClearInvalidation() {
+    let doc = parseOk("\u{7b}\"alpha\":1,\"beta\":2\u{7d}");
+    let slot = JsonTape.internSlot();
+    assert(JsonTape.internSlot() == slot, "intern slot is one object per thread");
+    let hits0 = slot.hits;
+    assert(JsonTape.internKey(doc, bytesOf("alpha")) == 0, "alpha first id");
+    assert(JsonTape.internKey(doc, bytesOf("alpha")) == 0, "alpha again id");
+    assert(slot.hits - hits0 == 1, "second alpha is a memo hit");
+    assert(JsonTape.internKey(doc, bytesOf("beta")) == 1, "beta first id");
+    assert(JsonTape.internKey(doc, bytesOf("beta")) == 1, "beta again id");
+    assert(slot.hits - hits0 == 2, "second beta is a memo hit");
+    doc.keyIndex.clear();
+    let hits1 = slot.hits;
+    assert(JsonTape.internKey(doc, bytesOf("alpha")) == 0, "alpha rebuilds after clear");
+    assert(slot.hits - hits1 == 0, "clear invalidated the memo entry");
+    assert(JsonTape.internKey(doc, bytesOf("alpha")) == 0, "alpha again after rebuild");
+    assert(slot.hits - hits1 == 1, "rebuilt alpha memoizes again");
+    let doc2 = parseOk("\u{7b}\"alpha\":1,\"beta\":2\u{7d}");
+    let hits2 = slot.hits;
+    assert(JsonTape.internKey(doc2, bytesOf("alpha")) == 0, "other doc alpha id");
+    assert(slot.hits - hits2 == 0, "other doc is a memo miss");
+    assert(JsonTape.internKey(doc2, bytesOf("alpha")) == 0, "other doc alpha again");
+    assert(slot.hits - hits2 == 1, "other doc memoizes on its own slot entry");
+    assert(doc.keyEnds.length() == 2, "no duplicate keys from memo hits");
+}
+
+test fn internCacheIsolatesAcrossWorkers() {
+    AtomicInt.byId(742201).set(0);
+    AtomicInt.byId(742210).set(-1);
+    AtomicInt.byId(742211).set(-1);
+    AtomicInt.byId(742220).set(-1);
+    AtomicInt.byId(742221).set(-1);
+    let w1 = Thread.spawn(internWorker);
+    let w2 = Thread.spawn(internWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    assert(r1 + r2 == 1, "intern workers claimed distinct markers");
+    assert(AtomicInt.byId(742210).get() == 3, "worker intern hits are its own");
+    assert(AtomicInt.byId(742211).get() == 3, "other worker intern hits are its own");
+    assert(AtomicInt.byId(742220).get() == 31, "worker intern ids and slot identity");
+    assert(AtomicInt.byId(742221).get() == 31, "other worker intern ids and slot identity");
+}
+
+test fn rtJsonCurrentSameThread() {
+    let ctx = RtJsonContext.current();
+    assert(RtJsonContext.current() == ctx, "current context is one object per thread");
+    let explicit = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    assert(explicit != ctx, "explicit context is distinct from current");
+    assert(explicit.jsonMapHandles.length() == 0, "explicit context starts empty");
+    let before = ctx.jsonMapHandles.length();
+    let doc = parseOk("\u{7b}\"a\":\u{7b}\"b\":1\u{7d},\"c\":2\u{7d}");
+    let res = ctx.jsonFromTape(doc, 0);
+    assert(res.ok, "current context converts object");
+    assert(ctx.jsonMapHandles.length() == before + 2, "nested registries registered");
+    assert(explicit.jsonMapHandles.length() == 0, "explicit context unaffected");
+    let written = ctx.jsonWrite(res.value);
+    assert(written.ok, "current context writes");
+    assert(written.text == "\u{7b}\"a\":\u{7b}\"b\":1\u{7d},\"c\":2\u{7d}", "current context write text");
+    let rel = ctx.releaseRef(res.value.a);
+    assert(rel.ok, "current context release ok");
+    assert(ctx.jsonMapHandles.length() == before, "release cleans registries");
+}
+
+test fn rtJsonCurrentIsolatesAcrossWorkers() {
+    AtomicInt.byId(742301).set(0);
+    let m = 0;
+    while m < 2 {
+        AtomicInt.byId(742310 + m).set(-1);
+        AtomicInt.byId(742320 + m).set(-1);
+        AtomicInt.byId(742330 + m).set(-1);
+        AtomicInt.byId(742340 + m).set(-1);
+        m = m + 1;
+    }
+    let w1 = Thread.spawn(rtWorker);
+    let w2 = Thread.spawn(rtWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    assert(r1 + r2 == 126, "both workers completed every check");
+    let k = 0;
+    while k < 2 {
+        let hOuter = AtomicInt.byId(742310 + k).get();
+        let hInner = AtomicInt.byId(742320 + k).get();
+        assert(hOuter >= 1 && hOuter <= 2, "worker outer handle from its own table");
+        assert(hInner >= 1 && hInner <= 2, "worker inner handle from its own table");
+        assert(hOuter != hInner, "worker handles distinct");
+        assert(AtomicInt.byId(742330 + k).get() == 2, "worker registry delta is its own");
+        assert(AtomicInt.byId(742340 + k).get() == 63, "worker current identity stable");
+        k = k + 1;
+    }
+}

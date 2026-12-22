@@ -1,4 +1,4 @@
-# Runtime in rnx (Phases 10a-10d)
+# Runtime in rnx (Phases 10a-10f)
 
 Staged replacement of the Rust runtime (`compiler/runtime/src`, 51,524 lines
 including in-file tests, at HEAD 3ddc9d9) with rnx implementations behind the
@@ -18,7 +18,9 @@ foreign-declaration surface, the same shape as Rust std over libc.
 Slice 10a delivers the survey, the staging plan, the prerequisite
 designs, and one byte-verified logic port (`json_scanner`). Slice 10b
 adds the `json_tape` core port. Slice 10d adds the `value.rs`
-representation port below. None makes Rust compiler or runtime edits.
+representation port below. Slice 10f collapses the explicit registries
+onto the 10e threadlocal substrate. None makes Rust compiler or
+runtime edits.
 
 ## Running the ported package
 
@@ -297,8 +299,9 @@ tests.
    Smallest prerequisite, no IR or backend change. Unblocks stating
    header sizes in rnx (`STR_HEADER`, `Value` size assert,
    byte-buffer state).
-4. P2 TLS statics, substrate-backed first (slot table in the Rust
-   runtime), native TLS as a follow-up. Unblocks `native/sync`,
+4. (done, 10e; registries collapsed in 10f) P2 TLS statics,
+   substrate-backed first (slot table in the Rust runtime),
+   native TLS as a follow-up. Unblocks `native/sync`,
    `native/error`, `native/common` per-thread caches, `guard.rs`
    bounds cache, `json_tape` intern cache.
 5. P3 `#[GlobalAllocator]` registration, reusing the existing
@@ -1001,19 +1004,126 @@ binaries (101), the ten new threadlocal tests, `rnx test
 --project runtime` (65), and the end-to-end program on both
 backends, default jobs and `--jobs 2`.
 
-## Recommended 10f slice
+## Slice 10f: registries collapsed onto the TLS substrate (landed)
 
-Collapse the explicit-parameter registries onto the landed TLS
-substrate first (the follow-up this slice was sequenced for):
-`TapeHandleTable` drops its per-instance last-entry hint for a
-threadlocal fast slot matching the Rust `TLS_DOC`, `TapeKeyIndex`
-becomes the intern cache shape from `json_tape.rs`, and the
-`RtJsonContext` registries take the Rust global forms. It is a
-small slice, it proves P2 against the real shapes the Rust modules
-use, and it unblocks the `Shared<T>` thread-token tests. P3
-`#[GlobalAllocator]` follows it: larger, and it unblocks the
-`native/common` and `native/collections` representations rather
-than one registry at a time. After P3, the remaining value-side
-work is the `pretty` printer over module descriptor tables and
-the `MapTable` substrate decision, then machine/exec integration
-over the contexts landed in 10d.
+Each collapsed registry follows the landed 10e pattern: one
+function-local `threadlocal let` declaration site inside a single
+accessor function, initializer evaluated lazily per OS thread, the
+heap object behind the accessor carrying the per-thread state.
+Registry by registry:
+
+- `TapeHandleTable` fast slot (collapsed). The per-instance
+  `lastId`/`lastSerial` hint is gone. `tapeDocSlot()` returns the
+  thread's `TapeDocSlot` (table serial, entry id, doc serial), the
+  analogue of Rust `TLS_DOC` holding `(id, Weak<DocEntry>)`:
+  materialize and resolve remember into it, `materializeFast`,
+  `releaseFast` and the new `resolveFastRoot` validate it against
+  the table (a stale slot misses once the entry is removed, exactly
+  as a dead `Weak` fails to upgrade), and `retain` gained the Rust
+  fast path (its slow path still does not remember, as in Rust).
+  `resolveRoot` now remembers before the bounds check, matching
+  `tape_resolve`; the 10b port remembered only on success, which
+  was observable only through a fast path after a failed resolve.
+  Entry ids, refcount arithmetic, the refuse-at-one fast release,
+  and the 5d39dd9 multi-pass invariant are unchanged. The table
+  itself stays an explicit instance: Rust `TAPE_DOCS` is a
+  process-global locked registry, so the shared form is
+  `TapeHandleTable.shared()`, a `static let` global instance in
+  the Rust shape. Two documented gaps against Rust: `shared()`
+  has no mutex (the Rust lock is substrate; callers must not
+  mutate the shared table concurrently from several threads, and
+  the tests phase accesses across joins), and entry ids are a
+  per-table counter where Rust draws them from the global
+  `NEXT_DOC_ID` (explicit instances are separable registries by
+  design; `shared()` is the one global id space). Table identity
+  for the slot guard comes from `AtomicInt.byId(761010001)`,
+  the `NEXT_DOC_ID` analogue for tables only.
+- `TapeKeyIndex` intern cache (collapsed as a memo, index stays
+  per-document). Rust `key_index` is per-`JsonDoc`, rebuilt lazily
+  by `intern_key`; the 10a survey line calling it a thread-local
+  cache was wrong, and the per-document hash index (with the
+  FNV-1a `keyHashOf` keys and first-seen ids) is unchanged. What
+  TLS adds is a one-entry memo in `internKey`: `tapeInternSlot()`
+  returns the thread's `TapeInternSlot` (document, index
+  generation, hash, key id, hit count). A hit requires document
+  identity, a matching index generation (`clear()` bumps it), the
+  hash, and key-byte equality, so the memo can never return a stale
+  id or skip inserting into the index: it is populated only after
+  the index lookup or insert that establishes the id. The slot
+  strongly retains the last interned document on each thread (one
+  document bound). Dumps are unchanged (see equivalence below).
+- `RtJsonContext` registries (TLS form added, explicit form kept).
+  Rust keeps the arena, array table, generic map table and the
+  `json_maps`/`json_refs` registries as per-`Machine` fields over
+  the `Shared<T>` tables, which are cross-thread visible by
+  design (handles produced on one thread are used on another), so
+  the tables and registries must stay explicit/shared state; a
+  threadlocal table would collide ids across threads. The
+  collapsed form is `RtJsonContext.current()`: a threadlocal
+  context with its own tables, the machine-per-thread analogue.
+  Explicit contexts remain the shared form (several contexts on
+  one thread, or one context used by several threads under caller
+  synchronization). Within `current()`, the json map/ref
+  registries are per-thread because the context is.
+
+Tests (`tests/threads_tls.rnx`, 7 new tests, suite 65 to 72): real
+`Thread.spawn` workers with barrier phases and `AtomicInt` result
+slots, no sleeps, following the 10e precedent (same declaration
+site before and after the barrier, per-spawn freshness never
+assumed because pooled threads keep their TLS values). Same-thread
+tests pin fast-path semantics, slot identity, intern memo hits and
+clear invalidation, and `current()` persistence plus registries
+cleanup. Worker tests pin: doc-slot fast paths complete
+independently per worker (511 code), the shared table resolves
+cross-thread while the main thread's slot is untouched, intern
+memo hit deltas (3 per worker) and first-seen ids are per-thread,
+and `current()` contexts allocate disjoint handle pairs with
+per-thread registry deltas. A worker's handles are asserted in
+the 1..2 range its own freshly cleaned table produces, which is
+what a process-global context would break.
+
+Mutation check (performed and reverted): all three `threadlocal
+let` sites replaced by `static let`, `threads_tls` run twice. Both
+runs: the four worker tests fail deterministically (each worker
+observes the other's slot values) and the three same-thread tests
+pass, exactly the isolation property. The mutation was reverted
+by hand (no checkout) and the suite re-verified green.
+
+Equivalence: `rnx test --project runtime` passes 72 tests. Gated
+evidence rerun and compared file by file against the committed
+fixtures: `RNX_10B_DUMP_DIR` emits 858 tape dumps, 0 mismatches
+against `tests/tape_fixtures/`; `RNX_10D_DUMP_DIR` emits 1,973
+files, 0 mismatches against `tests/value_fixtures/` (the emitted
+words files are byte-identical to the committed oracle words, so
+the 10d cross-decode direction carries over unchanged).
+
+Perf (bounded `rnx test` bench singles, before and after on this
+machine, generated 1,171,965-byte tape document in place of the
+absent 10b bench file): tape build+write 20 iterations 5.4-5.8 s
+before, 4.1 s after (no regression; the parse path does not use
+the intern memo, so treat the delta as load variance with a
+parallel agent active). Value bench (20,000 iterations) 85-93 ms
+before, 87-92 ms after, against the 10d baseline of 89 ms.
+
+Files: `lib.rnx` edits (slot classes and accessors, handle-table
+fast paths, intern memo, `current()`, generation counter),
+`tests/threads_tls.rnx` (new), this README section. No Rust
+sources touched; no new substrate gap found (the missing mutex
+around `shared()` is named above as port work, in the `native/sync`
+slice, not a substrate gap).
+
+## Recommended 10g slice
+
+P3 `#[GlobalAllocator]` registration next: larger than one
+registry, and it unblocks the `native/common` arena/freelist
+logic and the `native/collections` representations rather than
+one registry at a time. The `Shared<T>` thread-token shape can
+now be ported over the same accessor pattern (`HEAP_THREAD_TOKEN`
+in `value.rs` is a threadlocal cell with lazy token assignment),
+which unblocks its two Rust thread tests; a mutex wrapper for
+`TapeHandleTable.shared()` belongs with the `native/sync` port.
+After P3, the remaining value-side work is the `pretty` printer
+over module descriptor tables and the `MapTable` substrate
+decision, then machine/exec integration over the contexts landed
+in 10d (with `RtJsonContext.current()` as the per-thread machine
+context shape).

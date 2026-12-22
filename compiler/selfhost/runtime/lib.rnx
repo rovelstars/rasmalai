@@ -18,6 +18,7 @@
 //! Byte codes used below: 34 is `"`, 92 is `\`, 123 and 125 are the object
 //! braces, 91 and 93 are the array brackets, 58 is `:`, 44 is `,`.
 import { ByteBuffer } from "@std/bytes";
+import { AtomicInt } from "@std/sync";
 
 export class ScanCarry {
     let inString: Bool;
@@ -198,12 +199,15 @@ export class JsonScanner {
 // raw input bytes >= 0x80 through inside strings).
 //
 // Deferrals (see README.md): tape handle upgraded-map raw pointers, the
-// machine Value conversion (builtin_json.rs), typed decode
-// (parse_typed / TypedVal), and every TLS/global registry. The handle
-// table below is an explicit-parameter analogue of the Rust registry:
-// same refcount arithmetic, no globals, no thread-local fast slot shared
-// between instances (each table owns its last-entry hint, the role the
-// Rust TLS_DOC cell plays per thread).
+// machine Value conversion (builtin_json.rs), and typed decode
+// (parse_typed / TypedVal). Phase 10f collapses the registries onto the
+// P2 threadlocal substrate in the Rust shapes: the handle table fast
+// slot is a threadlocal (the TLS_DOC cell), the intern path has a
+// threadlocal one-entry memo (keyed by document identity, hash and
+// index generation, so it can never return a stale id), and the
+// process-global table is reachable through TapeHandleTable.shared().
+// Explicit TapeHandleTable and RtJsonContext instances stay available
+// as the shared/cross-thread form (see the README 10f section).
 
 const TAPE_NULL: Int = 0;
 const TAPE_BOOL: Int = 1;
@@ -318,6 +322,7 @@ export class TapeKeyIndex {
     let entryHash: Array<Int>;
     let entryKey: Array<Int>;
     let entryNext: Array<Int>;
+    let generation: Int;
 
     init() {
         this.slotOf = [];
@@ -329,6 +334,7 @@ export class TapeKeyIndex {
         this.entryHash = [];
         this.entryKey = [];
         this.entryNext = [];
+        this.generation = 0;
     }
 
     fn size(): Int {
@@ -336,6 +342,7 @@ export class TapeKeyIndex {
     }
 
     fn clear(): Void {
+        this.generation = this.generation + 1;
         let i = 0;
         while i < this.slotOf.length() {
             this.slotOf[i] = 0;
@@ -449,6 +456,51 @@ fn emptyTapeDoc(): JsonDoc {
 
 fn dummyTapeError(): JsonError {
     return new JsonError("", 0, false);
+}
+
+// The intern slot strongly retains the last interned document on each
+// thread (one document bound); a hit still requires identity, hash,
+// generation and key-byte equality, so retention cannot affect results.
+export class TapeInternSlot {
+    let doc: JsonDoc;
+    let indexGeneration: Int;
+    let hash: Int;
+    let keyId: Int;
+    let hits: Int;
+
+    init(doc: JsonDoc, indexGeneration: Int, hash: Int, keyId: Int, hits: Int) {
+        this.doc = doc;
+        this.indexGeneration = indexGeneration;
+        this.hash = hash;
+        this.keyId = keyId;
+        this.hits = hits;
+    }
+}
+
+fn tapeInternSlot(): TapeInternSlot {
+    threadlocal let slot: TapeInternSlot = new TapeInternSlot(emptyTapeDoc(), 0, 0, -1, 0);
+    return slot;
+}
+
+export class TapeDocSlot {
+    let tableSerial: Int;
+    let entryId: Int;
+    let docSerial: Int;
+
+    init(tableSerial: Int, entryId: Int, docSerial: Int) {
+        this.tableSerial = tableSerial;
+        this.entryId = entryId;
+        this.docSerial = docSerial;
+    }
+}
+
+fn tapeDocSlot(): TapeDocSlot {
+    threadlocal let slot: TapeDocSlot = new TapeDocSlot(0, 0, 0);
+    return slot;
+}
+
+fn nextTapeTableSerial(): Int {
+    return AtomicInt.byId(761010001).fetchAdd(1) + 1;
 }
 
 // Exact decimal-to-binary64 conversion. The Rust parser uses
@@ -2531,8 +2583,19 @@ export class JsonTape {
             }
         }
         let h2 = keyHashOf(bytes, 0, bytes.length());
+        let slot = tapeInternSlot();
+        if slot.doc == doc && slot.indexGeneration == doc.keyIndex.generation && slot.hash == h2 && slot.keyId >= 0 {
+            if keySliceEq(doc.keys, doc.keyEnds, slot.keyId, bytes, 0, bytes.length()) {
+                slot.hits = slot.hits + 1;
+                return slot.keyId;
+            }
+        }
         let found = doc.keyIndex.lookup(doc.keys, doc.keyEnds, bytes, 0, bytes.length(), h2);
         if found >= 0 {
+            slot.doc = doc;
+            slot.indexGeneration = doc.keyIndex.generation;
+            slot.hash = h2;
+            slot.keyId = found;
             return found;
         }
         let i2 = 0;
@@ -2543,7 +2606,19 @@ export class JsonTape {
         doc.keyEnds.push(doc.keys.length());
         let idx = doc.keyEnds.length() - 1;
         doc.keyIndex.insert(h2, idx);
+        slot.doc = doc;
+        slot.indexGeneration = doc.keyIndex.generation;
+        slot.hash = h2;
+        slot.keyId = idx;
         return idx;
+    }
+
+    static fn tapeDocSlot(): TapeDocSlot {
+        return tapeDocSlot();
+    }
+
+    static fn internSlot(): TapeInternSlot {
+        return tapeInternSlot();
     }
 
     static fn writeDoc(doc: JsonDoc, idx: Int): String {
@@ -2572,8 +2647,7 @@ export class TapeHandleTable {
     let entryDocs: Array<JsonDoc>;
     let nextId: Int;
     let nextSerial: Int;
-    let lastId: Int;
-    let lastSerial: Int;
+    let serial: Int;
 
     init() {
         this.entryIds = [];
@@ -2582,8 +2656,12 @@ export class TapeHandleTable {
         this.entryDocs = [];
         this.nextId = 1;
         this.nextSerial = 1;
-        this.lastId = 0;
-        this.lastSerial = 0;
+        this.serial = nextTapeTableSerial();
+    }
+
+    static fn shared(): TapeHandleTable {
+        static let sharedTable: TapeHandleTable = new TapeHandleTable();
+        return sharedTable;
     }
 
     static fn idOf(handle: Int): Int {
@@ -2628,6 +2706,24 @@ export class TapeHandleTable {
         return -1;
     }
 
+    fn rememberDoc(id: Int, docSerial: Int): Void {
+        let slot = tapeDocSlot();
+        slot.tableSerial = this.serial;
+        slot.entryId = id;
+        slot.docSerial = docSerial;
+    }
+
+    fn slotHit(id: Int): Int {
+        let slot = tapeDocSlot();
+        if slot.tableSerial != this.serial {
+            return -1;
+        }
+        if slot.entryId != id {
+            return -1;
+        }
+        return this.findById(id);
+    }
+
     fn materialize(doc: JsonDoc, root: Int): Int {
         if doc.serial == 0 {
             doc.serial = this.nextSerial;
@@ -2636,8 +2732,7 @@ export class TapeHandleTable {
         let at = this.findBySerial(doc.serial);
         if at >= 0 {
             this.entryRefs[at] = this.entryRefs[at] + 1;
-            this.lastId = this.entryIds[at];
-            this.lastSerial = doc.serial;
+            this.rememberDoc(this.entryIds[at], doc.serial);
             return this.pack(this.entryIds[at], root);
         }
         let id = this.nextId;
@@ -2649,8 +2744,7 @@ export class TapeHandleTable {
         this.entryRefs.push(1);
         this.entrySerials.push(doc.serial);
         this.entryDocs.push(doc);
-        this.lastId = id;
-        this.lastSerial = doc.serial;
+        this.rememberDoc(id, doc.serial);
         return this.pack(id, root);
     }
 
@@ -2658,14 +2752,18 @@ export class TapeHandleTable {
         if doc.serial == 0 {
             return -1;
         }
-        if this.lastSerial != doc.serial {
+        let slot = tapeDocSlot();
+        if slot.tableSerial != this.serial {
+            return -1;
+        }
+        if slot.docSerial != doc.serial {
             return -1;
         }
         let at = this.findBySerial(doc.serial);
         if at < 0 {
             return -1;
         }
-        if this.entryIds[at] != this.lastId {
+        if this.entryIds[at] != slot.entryId {
             return -1;
         }
         this.entryRefs[at] = this.entryRefs[at] + 1;
@@ -2677,7 +2775,10 @@ export class TapeHandleTable {
         if !this.idOk(id) {
             return false;
         }
-        let at = this.findById(id);
+        let at = this.slotHit(id);
+        if at < 0 {
+            at = this.findById(id);
+        }
         if at < 0 {
             return false;
         }
@@ -2725,10 +2826,7 @@ export class TapeHandleTable {
         if !this.idOk(id) {
             return false;
         }
-        if this.lastId != id {
-            return false;
-        }
-        let at = this.findById(id);
+        let at = this.slotHit(id);
         if at < 0 {
             return false;
         }
@@ -2756,12 +2854,27 @@ export class TapeHandleTable {
         if at < 0 {
             return -1;
         }
+        this.rememberDoc(id, this.entrySerials[at]);
         let root = TapeHandleTable.rootOf(handle);
         if root >= this.entryDocs[at].words.length() {
             return -1;
         }
-        this.lastId = id;
-        this.lastSerial = this.entrySerials[at];
+        return root;
+    }
+
+    fn resolveFastRoot(handle: Int): Int {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return -1;
+        }
+        let at = this.slotHit(id);
+        if at < 0 {
+            return -1;
+        }
+        let root = TapeHandleTable.rootOf(handle);
+        if root >= this.entryDocs[at].words.length() {
+            return -1;
+        }
         return root;
     }
 
@@ -5381,6 +5494,11 @@ fn rtBytesEq(a: Array<Int>, b: Array<Int>): Bool {
     return true;
 }
 
+fn rtJsonContextCurrent(): RtJsonContext {
+    threadlocal let ctx: RtJsonContext = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    return ctx;
+}
+
 export class RtJsonContext {
     let arena: RtArena;
     let arrays: RtArrayTable;
@@ -5400,6 +5518,10 @@ export class RtJsonContext {
         this.jsonRefCounts = [];
         this.dropped = [];
         this.writeError = "";
+    }
+
+    static fn current(): RtJsonContext {
+        return rtJsonContextCurrent();
     }
 
     fn sharedValue(v: RtValue): RtValue {
