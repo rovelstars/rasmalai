@@ -45,6 +45,8 @@ import {
     ScalarInfo,
     TypeIndexes as AbiTypeIndexes,
     lowerItems,
+    lowerParam,
+    ParamState,
     lowerItemsWithHints,
     lowerItemsWithPromise,
     lowerItemsWithConfig,
@@ -2613,4 +2615,25 @@ test fn nonMethodOwnerPushRegistersOwnerKey() {
     assert(info.rnxName == "Line", "owner rnx name: " + info.rnxName);
     assert(info.destroyAlias == "rustLineDestroy", "owner destroy alias: " + info.destroyAlias);
     assert(collect.opaqueById.get(tupleKey2("0:71", "")) == "Line", "by-id key value");
+}
+
+test fn namedParamWithOpaqueClassTwinEncodesAsHandleNotTagged() {
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("VelloCpuPaintType", new OpaqueInfo("VelloCpuPaintType", "crate::vello_cpu::PaintType", ["vello_cpu", "PaintType"], "rnx_destroy_PaintType", "rustPaintTypeDestroy", "", false, "VelloCpuPaintType", null, 0, [], [], true));
+    let enums = new Map<String, EnumInfo>();
+    enums.set("VelloCpuPaintTypeEnum", new EnumInfo("VelloCpuPaintTypeEnum", "crate::vello_cpu::peniko::PaintType", ["vello_cpu"], [], [new EnumVariant("Solid", [RnxTy.I32])], new Map<String, Array<String>>(), "", false));
+    let ty = RnxTy.Named(["vello_cpu", "peniko", "PaintType"], []);
+    let indexes = new TypeIndexes(new Map<String, StructInfo>(), enums, opaques);
+    let state = new ParamState();
+    let ok = lowerParam(ty, "paint", state, indexes);
+    assert(ok, "param must lower as opaque handle");
+    assert(state.facadeParams.length() == 1, "facade params: " + state.facadeParams.length());
+    assert(state.facadeParams[0].name == "paint", "facade param name");
+    assert(state.facadeParams[0].rnxType == "VelloCpuPaintType", "facade param type: " + state.facadeParams[0].rnxType);
+    assert(state.nativeArgs.join(",") == "paint.handle", "native args: " + state.nativeArgs.join(","));
+    let pi = 0;
+    while pi < state.prelude.length() {
+        assert(!state.prelude[pi].contains("switch"), "prelude has switch: " + state.prelude[pi]);
+        pi = pi + 1;
+    }
 }

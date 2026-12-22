@@ -1951,6 +1951,15 @@ fn cat3CasesFor(which: String): Array<String> {
         let caller = item("use_mode", "", "", RustItemKind.Method, "Widget", sig([new NamedTy("m", named("Mode"))], null));
         caller.rustDefPath = ["alpha", "sub", "Widget", "use_mode"];
         out.push(cat3ModuleDump("hintenum", "alpha", [widget, sub, other, caller], [], [], null));
+    } else if which == "paramref" {
+        let paramInner = RnxTy.Named(["Box2"], [named("String")]);
+        let paramTy = RnxTy.Ref(false, paramInner);
+        let param = new NamedTy("value", paramTy);
+        let caller = item("use_ref", "", "", RustItemKind.Function, null, sig([param], RnxTy.I32));
+        caller.reachable = true;
+        let method = item("make", "", "", RustItemKind.Method, "Box2", sig([], named("String")));
+        method.ownerId = "0:80";
+        out.push(cat3ModuleDump("paramref", "probe", [caller, method], [], [], null));
     } else if which == "hintenumnohint" {
         let widget = cat3OpaqueStruct("Widget", "alpha::Widget", "alpha::Widget", false);
         let sub = item("Mode", "", "", RustItemKind.Enum, null, null);
@@ -1973,7 +1982,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);

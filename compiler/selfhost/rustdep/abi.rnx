@@ -10131,11 +10131,12 @@ fn lowerParam(ty: RnxTy, name: String, state: ParamState, indexes: TypeIndexes):
             let structHit = indexes.structFor(inner);
             if opaqueHit != null && structHit == null {
                 let oinfo = opaqueHit as OpaqueInfo;
+                let pointee = opaqueRustPathIx(oinfo, namedArgsOf(inner), indexes);
                 state.slots.push(new SlotEntry(name, "Int", "i64"));
                 if mutable {
-                    state.lifts.push("&mut *((" + name + " as usize) as *mut " + oinfo.rustPath + ")");
+                    state.lifts.push("&mut *((" + name + " as usize) as *mut " + pointee + ")");
                 } else {
-                    state.lifts.push("&*((" + name + " as usize) as *const " + oinfo.rustPath + ")");
+                    state.lifts.push("&*((" + name + " as usize) as *const " + pointee + ")");
                 }
                 state.facadeParams.push(new FacadeParam(name, oinfo.rnxName, name));
                 state.nativeArgs.push(name + ".handle");
@@ -10193,12 +10194,19 @@ fn lowerParam(ty: RnxTy, name: String, state: ParamState, indexes: TypeIndexes):
         let info = taggedInfo(ty, indexes, 0);
         let enumHit = indexes.enumFor(ty);
         if info != null && enumHit != null {
-            let einfo = enumHit as EnumInfo;
-            let rnxType = payloadRnxType(ty, indexes);
-            if rnxType == null {
-                rnxType = einfo.rnxName;
+            let twin = findOpaquePathHit(indexes.opaques, namedPathOf(ty), namedArgsOf(ty));
+            let skipTagged: Bool = false;
+            if twin != null {
+                skipTagged = lastSegOfText((twin as OpaqueInfo).rustPath) == lastSegOfText((info as TaggedInfo).rustPath);
             }
-            return lowerTaggedParam(info as TaggedInfo, name, name, rnxType as String, state, indexes);
+            if !skipTagged {
+                let einfo = enumHit as EnumInfo;
+                let rnxType = payloadRnxType(ty, indexes);
+                if rnxType == null {
+                    rnxType = einfo.rnxName;
+                }
+                return lowerTaggedParam(info as TaggedInfo, name, name, rnxType as String, state, indexes);
+            }
         }
         let structHit2 = indexes.structFor(ty);
         if structHit2 != null {
@@ -10231,10 +10239,13 @@ fn lowerParam(ty: RnxTy, name: String, state: ParamState, indexes: TypeIndexes):
             return true;
         }
         let opaqueHit2 = indexes.opaqueFor(ty);
+        if opaqueHit2 == null {
+            opaqueHit2 = findOpaquePathHit(indexes.opaques, namedPathOf(ty), namedArgsOf(ty));
+        }
         if opaqueHit2 != null {
             let oinfo = opaqueHit2 as OpaqueInfo;
             state.slots.push(new SlotEntry(name, "Int", "i64"));
-            state.lifts.push("std::ptr::read((" + name + " as usize) as *const " + oinfo.rustPath + ")");
+            state.lifts.push("std::ptr::read((" + name + " as usize) as *const " + opaqueRustPathIx(oinfo, namedArgsOf(ty), indexes) + ")");
             state.facadeParams.push(new FacadeParam(name, oinfo.rnxName, name));
             state.nativeArgs.push(name + ".handle");
             state.needsPlainFn = true;
@@ -10249,11 +10260,12 @@ fn lowerParam(ty: RnxTy, name: String, state: ParamState, indexes: TypeIndexes):
             let opaqueHit = indexes.opaqueFor(inner);
             if opaqueHit != null {
                 let oinfo = opaqueHit as OpaqueInfo;
+                let pointee = opaqueRustPathIx(oinfo, namedArgsOf(inner), indexes);
                 state.slots.push(new SlotEntry(name, "Int", "i64"));
                 if refMutableOf(ty) {
-                    state.lifts.push("&mut *((" + name + " as usize) as *mut " + oinfo.rustPath + ")");
+                    state.lifts.push("&mut *((" + name + " as usize) as *mut " + pointee + ")");
                 } else {
-                    state.lifts.push("&*((" + name + " as usize) as *const " + oinfo.rustPath + ")");
+                    state.lifts.push("&*((" + name + " as usize) as *const " + pointee + ")");
                 }
                 state.facadeParams.push(new FacadeParam(name, oinfo.rnxName, name));
                 state.nativeArgs.push(name + ".handle");
@@ -12819,6 +12831,26 @@ fn qualifiedRustTy(ty: RnxTy, indexes: TypeIndexes): String? {
         return null;
     }
     return publicRustPath(text as String);
+}
+
+fn opaqueRustPathIx(info: OpaqueInfo, args: Array<RnxTy>, indexes: TypeIndexes): String {
+    if args.length() == 0 {
+        return publicRustPath(info.rustPath);
+    }
+    let rendered: Array<String> = [];
+    let i = 0;
+    while i < args.length() {
+        let t = qualifiedRustTy(args[i], indexes);
+        if t != null {
+            rendered.push(t as String);
+        }
+        i = i + 1;
+    }
+    if rendered.length() != args.length() {
+        return publicRustPath(info.rustPath);
+    }
+    let base = publicRustPath(trimEndOfWs(rustPathBase(info.rustPath)));
+    return base + "<" + rendered.join(", ") + ">";
 }
 
 fn rustVariantPattern(info: TaggedInfo, variant: String): String {

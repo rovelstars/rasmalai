@@ -143,7 +143,10 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   report, the `method generic parameters ... need a concrete
   binding` report, and the no-monomorph-instances report (the
   trailing sweep now runs for every lowering entry, matching the
-  oracle's unconditional sweep in `lower_module`).
+  oracle's unconditional sweep in `lower_module`). The param-side
+  opaque re-render adds the opaque-twin tagged skip and the
+  `opaqueRustPathIx` lift rendering at the borrowed, pointer, and
+  by-value param sites.
   `collectOpaques` returns an `OpaqueCollect` pair: the opaque
   map, the sorted-and-deduped collect unsupported list, and the
   owner-id-to-key table keyed as `(item_id, suffix)` tuple keys
@@ -196,7 +199,11 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   values. The payload layout opaque branch resolves its wrapper
   class name through the specialized-or-resolved class name chain,
   so an alias reexport entry whose key differs from its rnx name
-  lowers under the twin class name as the oracle does.
+  lowers under the twin class name as the oracle does. The opaque
+  param lifts render through `opaqueRustPathIx` (registered base
+  path plus re-rendered param type args) at the borrowed, pointer,
+  and by-value sites, and the tagged param branch skips to the
+  opaque handle when an opaque class twin shares the rust leaf.
   See Deviations for the narrowed edges. The
   `facadeSpecializationUnsupported` stays deferred with the
   rustdoc pipeline. See Deviations for the boundary.
@@ -802,6 +809,35 @@ directions (bearer rejects without a hint preference, the hint
 prefers the enum and keeps the tagged payload). The method
 wrapper void branch now emits `return this` for owned methods as
 the oracle does. Perf bytes are unchanged at 1186513 and 220521.
+
+The ParamState opaque-arg slice extends the probe with `paramref`
+(54 mirrored fixtures, all byte-identical), a copy of the oracle
+probe crate in `target/abi17-out/oracle-probe/`, with dumps in
+`target/abi17-out/evidence-oracle/` and
+`target/abi17-out/evidence-rnx/`; the 53 prior fixture dumps
+regenerate byte-identical on both sides against the untouched
+`target/abi16-out/` baseline. The opaque param lifts now render
+through the oracle's `opaque_rust_path_ix` transcription: the base
+path is the registered rust path stripped at `<`, trimmed, and
+public-normalized, then the param type args render through
+`qualifiedRustTy` and join as `base<args>`, falling back to the
+public registered path when args are empty or any arg fails to
+render. The re-render fires at all four oracle lift sites: the
+borrowed (`&T`) and pointer (`*T`) opaque params and both by-value
+opaque arms. The `paramref` fixture pins the divergence the re-render
+fixes: the bare owner registers rust path `probe::Box2` with no
+generics, the borrowed param carries `Box2<String>`, and the oracle
+lift reads `probe::Box2<String>` while the raw registered path used
+to lift `probe::Box2`. The by-value arms cannot diverge on their own
+(the lookup suffix-matches the param args against the registered
+suffix, so the registered generics and the param args always agree);
+they carry the transcription for oracle fidelity. The tag-dispatch
+branch now skips the tagged encoding when an opaque class twin shares
+the rust leaf, and the by-value opaque lookup falls back to the path
+hit beyond the map-key chain, so
+`namedParamWithOpaqueClassTwinEncodesAsHandleNotTagged` ports 1:1
+(the test drives `lowerParam` directly through the exported
+`ParamState`). Perf bytes are unchanged at 1186513 and 220521.
 
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
