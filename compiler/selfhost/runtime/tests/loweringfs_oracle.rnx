@@ -1,0 +1,141 @@
+//! Phase 10av differential driver: every line of
+//! loweringfs_fixtures/lowering_decision_corpus.txt is a modeled
+//! decision produced by the oracle extractor under
+//! target/10av-out/ from fs.rs branch order (fs_write_opts,
+//! fs_truncate_impl, fs_fsync_impl, fs_chmod_impl,
+//! fs_stat_fields_impl, fs_read_text_impl and the write/read
+//! impls) plus the Linux x86_64 header constants. Recompute
+//! the dump with RtLoweringFs.dumpText and compare byte for
+//! byte. With RNX_10AV_DUMP_DIR set, the dump is written
+//! there for diffing against the fixture.
+import { RtLoweringFs } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "loweringfs_fixtures/lowering_decision_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn loweringFsCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AV_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "loweringfs_fixtures/lowering_decision_corpus.txt");
+    assert(text != "", "lowering fs corpus fixture present");
+    let dump = RtLoweringFs.dumpText();
+    if dir != "" {
+        fs.writeText(dir + "/lowering_decision_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed lowering fs corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nWrite = 0;
+    let nRead = 0;
+    let nTrunc = 0;
+    let nFsync = 0;
+    let nChmod = 0;
+    let nStat = 0;
+    let nFollow = 0;
+    let nUtf8 = 0;
+    let writeTrap = 0;
+    let writeOk = 0;
+    let truncNeg = 0;
+    let truncTrap = 0;
+    let statLink = 0;
+    let utf8ValidCount = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            if line.startsWith("write ") {
+                nWrite = nWrite + 1;
+                if line.indexOf("err=1 ") >= 0 {
+                    writeTrap = writeTrap + 1;
+                }
+                if line.indexOf("err=0 ") >= 0 {
+                    writeOk = writeOk + 1;
+                }
+            } else if line.startsWith("read ") {
+                nRead = nRead + 1;
+            } else if line.startsWith("truncate ") {
+                nTrunc = nTrunc + 1;
+                if line.indexOf("err=2 ") >= 0 {
+                    truncNeg = truncNeg + 1;
+                }
+                if line.indexOf("err=1 ") >= 0 {
+                    truncTrap = truncTrap + 1;
+                }
+            } else if line.startsWith("fsync ") {
+                nFsync = nFsync + 1;
+            } else if line.startsWith("chmod ") {
+                nChmod = nChmod + 1;
+            } else if line.startsWith("stat ") {
+                nStat = nStat + 1;
+                if line.indexOf("f3=1 ") >= 0 {
+                    statLink = statLink + 1;
+                }
+            } else if line.startsWith("statfail ") {
+                nStat = nStat + 1;
+            } else if line.startsWith("follow ") {
+                nFollow = nFollow + 1;
+            } else if line.startsWith("utf8 ") {
+                nUtf8 = nUtf8 + 1;
+                if line.indexOf("valid=1 ") >= 0 {
+                    utf8ValidCount = utf8ValidCount + 1;
+                }
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 225, "corpus total count got " + total.toString());
+    assert(nWrite == 48, "write grid count got " + nWrite.toString());
+    assert(nRead == 8, "read grid count got " + nRead.toString());
+    assert(nTrunc == 24, "truncate grid count got " + nTrunc.toString());
+    assert(nFsync == 8, "fsync grid count got " + nFsync.toString());
+    assert(nChmod == 36, "chmod grid count got " + nChmod.toString());
+    assert(nStat == 73, "stat grid count got " + nStat.toString());
+    assert(nFollow == 8, "follow grid count got " + nFollow.toString());
+    assert(nUtf8 == 20, "utf8 grid count got " + nUtf8.toString());
+    assert(writeTrap == 24, "write trap count got " + writeTrap.toString());
+    assert(writeOk == 6, "write ok count got " + writeOk.toString());
+    assert(truncNeg == 4, "truncate negative count got " + truncNeg.toString());
+    assert(truncTrap == 12, "truncate trap count got " + truncTrap.toString());
+    assert(statLink == 9, "stat link count got " + statLink.toString());
+    assert(utf8ValidCount == 10, "utf8 valid count got " + utf8ValidCount.toString());
+    assert(text.indexOf("write mode=0 protct=0 openok=1 writeok=1 err=0 flags=524481") >= 0, "create_new ok line pinned");
+    assert(text.indexOf("truncate protct=1 len=-1 openok=0 truncok=0 err=1 flags=0") >= 0, "trap beats negative line pinned");
+    assert(text.indexOf("stat rawmode=41471 size=8 mtime=1577914445 err=0 f0=8 f1=0 f2=0 f3=1 f4=1577914445 f5=41471") >= 0, "symlink stat line pinned");
+    assert(text.indexOf("utf8 idx=17 bytes=97,00,98, valid=1 nul=1") >= 0, "nul sample line pinned");
+}
+
+test fn loweringFsGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AV_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

@@ -1,0 +1,1334 @@
+//! Phase 10av: Stage B lowering-class wrapper pocket, the fs
+//! file-io core (16 std-fs lowering records from
+//! RtTrampolineMap, 10ao) as export fn wrappers over
+//! from native "c" declarations. Pointer parameters and
+//! returns cross as Int addresses (the 10ao convention).
+//!
+//! Handle encoding verdict (survey gate, fs.rs + io.rs):
+//! none of these 16 symbols carries an fd handle. Path and
+//! text parameters are substrate string pointers (length
+//! word at +16, bytes at +32, STR_HEADER 32 in
+//! native/common.rs; native_str applies from_utf8_lossy,
+//! which the wrappers replicate by normalizing only invalid
+//! UTF-8 inputs through rnx_string_from_utf8). Returns are
+//! substrate strings built the same way, substrate arrays
+//! from rnx_array_new/rnx_array_push exactly as
+//! rnx_fs_stat does, and byte buffers from
+//! rnx_bytes_alloc/rnx_bytes_data with the length read back
+//! through rnx_bytes_len, so a Rust-produced buffer is
+//! consumed through the substrate accessors and a
+//! wrapper-produced buffer frees through rnx_bytes_free
+//! like the Box<Vec<u8>> buffers rnx_fs_read_bytes returns
+//! today (bytes_free_impl accepts both shapes). The
+//! array and bytes substrate imports are aliased
+//! (lowerArrayNew and friends): an unaliased
+//! Int-returning rnx_array_new declaration changes the
+//! signature the compiler's ArrayNew intrinsic expects
+//! and panics LLVM codegen the moment the file also
+//! contains an array literal, so this file spells every
+//! fixed byte sequence as put calls and reaches the
+//! substrate constructors through the aliases. The one
+//! fd-handle family, rnx_file_open/rnx_file_close, is not
+//! in this pocket: its handle is a Box<std::fs::File>
+//! pointer registered in the Rust FILES table (io.rs), so
+//! a raw fd or a wrapper cell would fail file_is_live in
+//! the remaining rnx_file_* entries; both stay deferred.
+//!
+//! Decision fidelity (fs.rs): write modes follow
+//! fs_write_opts (0 create_new, 1 create, 3 append, any
+//! other create+truncate, always O_CLOEXEC and mode 0666
+//! like Rust OpenOptions); truncate rejects a negative
+//! length after the protected check and before the open;
+//! fsync opens readonly and syncs; stat fields are
+//! fs_stat_fields_impl over lstat with the raw st_mode
+//! (PermissionsExt::mode returns the full st_mode, probed
+//! 33188 for a 0644 regular file), mtime seconds clamped
+//! at 0, and zeros on failure. Error texts are the Rust
+//! format strings with the std::io error Display:
+//! "{strerror} (os error {errno})" for OS errors, "stream
+//! did not contain valid UTF-8" for read_to_string
+//! failures (validated before the lossy constructor can
+//! hide them), "file name contained an unexpected NUL
+//! byte" for embedded NUL paths, and "negative length {n}"
+//! for truncate. Protected writes (write/truncate/fsync/
+//! chmod impls) run the 10au pop-on-hit sequence: verdict
+//! on the untouched path, pop this export fn's own
+//! generated boundary, then __rnx_check_protected_write.
+//!
+//! Accepted limits: struct stat field offsets are the
+//! glibc x86_64 layout (st_size +48 as in 10ar, st_mode
+//! +24, st_mtime +88), so aarch64 mode reads are wrong
+//! the same way 10ar accepted for st_size; a null byte
+//! buffer for write_bytes answers -1/empty here where
+//! Rust panics in bytes_state (caller-contract violation
+//! path); a zero-length write return is reported as an
+//! OS error with the current errno where Rust reports
+//! its WriteZero text.
+import {
+    fn open(path: Int, flags: Int, mode: Int): Int,
+    fn close(fd: Int): Int,
+    fn read(fd: Int, buf: Int, count: Int): Int,
+    fn write(fd: Int, buf: Int, count: Int): Int,
+    fn ftruncate(fd: Int, len: Int): Int,
+    fn fsync(fd: Int): Int,
+    fn stat(path: Int, buf: Int): Int,
+    fn lstat(path: Int, buf: Int): Int,
+    fn chmod(path: Int, mode: Int): Int,
+    fn malloc(n: Int): Int,
+    fn calloc(count: Int, size: Int): Int,
+    fn free(p: Int): Void,
+    fn memset(p: Int, v: Int, n: Int): Int,
+    fn strerror(num: Int): Int,
+    fn rnx_string_from_utf8(ptr: Int, len: Int): Int,
+    fn rnx_str_free(ptr: Int): Void as lowerStrFree,
+    fn rnx_array_new(cap: Int, elem: Int): Int as lowerArrayNew,
+    fn rnx_array_push(arr: Int, val: Int, elem: Int): Void as lowerArrayPush,
+    fn rnx_bytes_alloc(cap: Int): Int as lowerBytesAlloc,
+    fn rnx_bytes_data(buf: Int): Int as lowerBytesData,
+    fn rnx_bytes_len(buf: Int): Int as lowerBytesLen,
+    fn rnx_bytes_free(buf: Int): Void as lowerBytesFree,
+    fn __rnx_check_protected_write(path: Int): Void,
+    fn __rnx_is_protected_path(path: Int): Bool,
+    fn rnx_export_pop(): Void,
+    fn __errno_location(): Int
+} from native "c";
+
+export class LowerTable {
+    let lastErr: Int;
+    let f0: Int;
+    let f1: Int;
+    let f2: Int;
+    let f3: Int;
+    let f4: Int;
+    let f5: Int;
+    let statErrno: Int;
+    let statNul: Int;
+
+    init() {
+        this.lastErr = 0;
+        this.f0 = 0;
+        this.f1 = 0;
+        this.f2 = 0;
+        this.f3 = 0;
+        this.f4 = 0;
+        this.f5 = 0;
+        this.statErrno = 0;
+        this.statNul = 0;
+    }
+}
+
+fn lowerTable(): LowerTable {
+    static let shared: LowerTable = new LowerTable();
+    return shared;
+}
+
+fn lowerByteAt(addr: Int): Int {
+    unsafe {
+        let p = Pointer.fromAddress<Byte>(addr);
+        let b = p.read();
+        let n: Int = b + 0;
+        return n;
+    }
+}
+
+fn lowerPutByte(addr: Int, v: Int): Void {
+    unsafe {
+        let p = Pointer.fromAddress<Byte>(addr);
+        p.write(v & 255);
+    }
+}
+
+fn lowerSlotAt(addr: Int): Int {
+    unsafe {
+        let p = Pointer.fromAddress<Int>(addr);
+        return p.read();
+    }
+}
+
+fn lowerPutSlot(addr: Int, v: Int): Void {
+    unsafe {
+        let p = Pointer.fromAddress<Int>(addr);
+        p.write(v);
+    }
+}
+
+fn lowerErrno(): Int {
+    let loc: Int = unsafe {
+        __errno_location()
+    };
+    if loc == 0 {
+        return 0;
+    }
+    return lowerSlotAt(loc);
+}
+
+fn lowerI32(v: Int): Int {
+    let masked: Int = v & 4294967295;
+    if masked >= 2147483648 {
+        return masked - 4294967296;
+    }
+    return masked;
+}
+
+fn lowerRawLen(ptr: Int): Int {
+    if ptr == 0 {
+        return 0;
+    }
+    let n: Int = lowerSlotAt(ptr + 16);
+    if n < 0 {
+        return 0;
+    }
+    return n;
+}
+
+fn lowerUtf8ValidAddr(addr: Int, len: Int): Int {
+    let i: Int = 0;
+    while i < len {
+        let b0: Int = lowerByteAt(addr + i);
+        if b0 < 128 {
+            i = i + 1;
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= len {
+                return 0;
+            }
+            let b1: Int = lowerByteAt(addr + i + 1);
+            if b1 < 128 || b1 > 191 {
+                return 0;
+            }
+            i = i + 2;
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= len {
+                return 0;
+            }
+            let c1: Int = lowerByteAt(addr + i + 1);
+            let c2: Int = lowerByteAt(addr + i + 2);
+            if c1 < 128 || c1 > 191 || c2 < 128 || c2 > 191 {
+                return 0;
+            }
+            if b0 == 224 && c1 < 160 {
+                return 0;
+            }
+            if b0 == 237 && c1 > 159 {
+                return 0;
+            }
+            i = i + 3;
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= len {
+                return 0;
+            }
+            let d1: Int = lowerByteAt(addr + i + 1);
+            let d2: Int = lowerByteAt(addr + i + 2);
+            let d3: Int = lowerByteAt(addr + i + 3);
+            if d1 < 128 || d1 > 191 || d2 < 128 || d2 > 191 || d3 < 128 || d3 > 191 {
+                return 0;
+            }
+            if b0 == 240 && d1 < 144 {
+                return 0;
+            }
+            if b0 == 244 && d1 > 143 {
+                return 0;
+            }
+            i = i + 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+fn lowerHasNulAddr(addr: Int, len: Int): Int {
+    let i: Int = 0;
+    while i < len {
+        if lowerByteAt(addr + i) == 0 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn lowerProtected(path: Int): Void {
+    let hit: Bool = unsafe {
+        __rnx_is_protected_path(path)
+    };
+    if hit {
+        unsafe {
+            rnx_export_pop();
+        }
+        unsafe {
+            __rnx_check_protected_write(path);
+        }
+    }
+}
+
+fn lowerCopyCString(data: Int, len: Int): Int {
+    let out: Int = unsafe {
+        malloc(len + 1)
+    };
+    if out == 0 {
+        return 0;
+    }
+    let i: Int = 0;
+    while i < len {
+        lowerPutByte(out + i, lowerByteAt(data + i));
+        i = i + 1;
+    }
+    lowerPutByte(out + len, 0);
+    return out;
+}
+
+fn lowerPut(buf: Int, pos: Int, code: Int): Int {
+    lowerPutByte(buf + pos, code);
+    return pos + 1;
+}
+
+fn lowerPutBytes(buf: Int, pos: Int, src: Int, n: Int): Int {
+    let i: Int = 0;
+    while i < n {
+        lowerPutByte(buf + pos + i, lowerByteAt(src + i));
+        i = i + 1;
+    }
+    return pos + n;
+}
+
+fn lowerDigitsOf(value: Int): Int {
+    if value == 0 - 9223372036854775807 - 1 {
+        return 19;
+    }
+    let v: Int = value;
+    if v < 0 {
+        v = 0 - v;
+    }
+    let digits: Int = 1;
+    let fuel: Int = 0;
+    while fuel < 32 {
+        fuel = fuel + 1;
+        if v < 10 {
+            return digits;
+        }
+        v = v / 10;
+        digits = digits + 1;
+    }
+    return digits;
+}
+
+fn lowerPutI64(buf: Int, pos: Int, value: Int): Int {
+    let outPos: Int = pos;
+    if value < 0 {
+        outPos = lowerPut(buf, outPos, 45);
+    }
+    let scratch: Int = unsafe {
+        malloc(32)
+    };
+    if scratch == 0 {
+        return outPos;
+    }
+    let v: Int = value;
+    let used: Int = 0;
+    let fuel: Int = 0;
+    while fuel < 32 {
+        fuel = fuel + 1;
+        let digit: Int = v % 10;
+        if digit < 0 {
+            digit = 0 - digit;
+        }
+        lowerPutByte(scratch + used, 48 + digit);
+        used = used + 1;
+        v = v / 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let j: Int = used - 1;
+    while j >= 0 {
+        outPos = lowerPut(buf, outPos, lowerByteAt(scratch + j));
+        j = j - 1;
+    }
+    unsafe {
+        free(scratch);
+    }
+    return outPos;
+}
+
+fn lowerCStrLen(src: Int): Int {
+    let n: Int = 0;
+    let fuel: Int = 0;
+    while fuel < 4096 {
+        fuel = fuel + 1;
+        if src == 0 {
+            return n;
+        }
+        if lowerByteAt(src + n) == 0 {
+            return n;
+        }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn lowerScratch(total: Int): Int {
+    let out: Int = unsafe {
+        calloc(1, 33 + total)
+    };
+    return out;
+}
+
+fn lowerFinishString(scratch: Int, total: Int): Int {
+    if scratch == 0 {
+        return 0;
+    }
+    let made: Int = unsafe {
+        rnx_string_from_utf8(scratch + 32, total)
+    };
+    unsafe {
+        free(scratch);
+    }
+    return made;
+}
+
+fn lowerEmptyString(): Int {
+    return lowerFinishString(lowerScratch(0), 0);
+}
+
+fn lowerPutOpWord(buf: Int, pos: Int, kind: Int): Int {
+    let p: Int = pos;
+    if kind == 0 {
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 84);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 120);
+        p = lowerPut(buf, p, 116);
+    } else if kind == 1 {
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 66);
+        p = lowerPut(buf, p, 121);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 115);
+    } else if kind == 2 {
+        p = lowerPut(buf, p, 119);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 84);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 120);
+        p = lowerPut(buf, p, 116);
+    } else if kind == 3 {
+        p = lowerPut(buf, p, 119);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 66);
+        p = lowerPut(buf, p, 121);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 115);
+    } else if kind == 4 {
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 101);
+    } else if kind == 5 {
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 121);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 99);
+    } else if kind == 6 {
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 104);
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 100);
+    } else {
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 116);
+    }
+    return p;
+}
+
+fn lowerOpLen(kind: Int): Int {
+    if kind == 0 {
+        return 8;
+    }
+    if kind == 1 {
+        return 9;
+    }
+    if kind == 2 {
+        return 9;
+    }
+    if kind == 3 {
+        return 10;
+    }
+    if kind == 4 {
+        return 8;
+    }
+    if kind == 5 {
+        return 5;
+    }
+    if kind == 6 {
+        return 5;
+    }
+    return 4;
+}
+
+fn lowerPutTailCodes(buf: Int, pos: Int, tailKind: Int): Int {
+    let p: Int = pos;
+    if tailKind == 1 {
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 118);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 85);
+        p = lowerPut(buf, p, 84);
+        p = lowerPut(buf, p, 70);
+        p = lowerPut(buf, p, 45);
+        p = lowerPut(buf, p, 56);
+    }
+    if tailKind == 2 {
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 120);
+        p = lowerPut(buf, p, 112);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 78);
+        p = lowerPut(buf, p, 85);
+        p = lowerPut(buf, p, 76);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 98);
+        p = lowerPut(buf, p, 121);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 101);
+    }
+    return p;
+}
+
+fn lowerTailLen(tailKind: Int): Int {
+    if tailKind == 1 {
+        return 34;
+    }
+    if tailKind == 2 {
+        return 42;
+    }
+    return 0;
+}
+
+fn lowerMakeErr(kind: Int, pdata: Int, plen: Int, tailKind: Int, errnum: Int, negLen: Int): Int {
+    let tailLen: Int = lowerTailLen(tailKind);
+    let osText: Int = 0;
+    let osTextLen: Int = 0;
+    if tailKind == 0 {
+        osText = unsafe {
+            strerror(errnum & 4294967295)
+        };
+        osTextLen = lowerCStrLen(osText);
+        tailLen = osTextLen + 11 + lowerDigitsOf(errnum) + 1;
+    }
+    if tailKind == 3 {
+        tailLen = 16 + lowerDigitsOf(negLen);
+        if negLen < 0 {
+            tailLen = tailLen + 1;
+        }
+    }
+    let total: Int = lowerOpLen(kind) + 13 + plen + 3 + tailLen;
+    let out: Int = lowerScratch(total);
+    if out == 0 {
+        return 0;
+    }
+    let p: Int = lowerPutOpWord(out, 32, kind);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 102);
+    p = lowerPut(out, p, 97);
+    p = lowerPut(out, p, 105);
+    p = lowerPut(out, p, 108);
+    p = lowerPut(out, p, 101);
+    p = lowerPut(out, p, 100);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 102);
+    p = lowerPut(out, p, 111);
+    p = lowerPut(out, p, 114);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 96);
+    p = lowerPutBytes(out, p, pdata, plen);
+    p = lowerPut(out, p, 96);
+    p = lowerPut(out, p, 58);
+    p = lowerPut(out, p, 32);
+    if tailKind == 0 {
+        p = lowerPutBytes(out, p, osText, osTextLen);
+        p = lowerPut(out, p, 32);
+        p = lowerPut(out, p, 40);
+        p = lowerPut(out, p, 111);
+        p = lowerPut(out, p, 115);
+        p = lowerPut(out, p, 32);
+        p = lowerPut(out, p, 101);
+        p = lowerPut(out, p, 114);
+        p = lowerPut(out, p, 114);
+        p = lowerPut(out, p, 111);
+        p = lowerPut(out, p, 114);
+        p = lowerPut(out, p, 32);
+        p = lowerPutI64(out, p, errnum);
+        p = lowerPut(out, p, 41);
+    } else if tailKind == 3 {
+        p = lowerPut(out, p, 110);
+        p = lowerPut(out, p, 101);
+        p = lowerPut(out, p, 103);
+        p = lowerPut(out, p, 97);
+        p = lowerPut(out, p, 116);
+        p = lowerPut(out, p, 105);
+        p = lowerPut(out, p, 118);
+        p = lowerPut(out, p, 101);
+        p = lowerPut(out, p, 32);
+        p = lowerPut(out, p, 108);
+        p = lowerPut(out, p, 101);
+        p = lowerPut(out, p, 110);
+        p = lowerPut(out, p, 103);
+        p = lowerPut(out, p, 116);
+        p = lowerPut(out, p, 104);
+        p = lowerPut(out, p, 32);
+        p = lowerPutI64(out, p, negLen);
+    } else {
+        p = lowerPutTailCodes(out, p, tailKind);
+    }
+    return lowerFinishString(out, total);
+}
+
+fn lowerPathData(path: Int): Int {
+    let len: Int = lowerRawLen(path);
+    let data: Int = path + 32;
+    if lowerUtf8ValidAddr(data, len) == 1 {
+        return 0;
+    }
+    return unsafe {
+        rnx_string_from_utf8(data, len)
+    };
+}
+
+fn lowerEffPath(path: Int, norm: Int): Int {
+    if norm != 0 {
+        return norm + 32;
+    }
+    return path + 32;
+}
+
+fn lowerEffLen(path: Int, norm: Int): Int {
+    if norm != 0 {
+        return lowerRawLen(norm);
+    }
+    return lowerRawLen(path);
+}
+
+fn lowerFreeNorm(norm: Int): Void {
+    if norm != 0 {
+        unsafe {
+            lowerStrFree(norm);
+        }
+    }
+}
+
+fn lowerReadCore(path: Int, isText: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    let kind: Int = 1;
+    if isText == 1 {
+        kind = 0;
+    }
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(kind, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let fd: Int = unsafe {
+        lowerI32(open(cpath, 524288, 438))
+    };
+    if fd < 0 {
+        let errnum: Int = lowerErrno();
+        table.lastErr = lowerMakeErr(kind, pdata, plen, 0, errnum, 0);
+        unsafe {
+            free(cpath);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let cap: Int = 8192;
+    let buf: Int = unsafe {
+        malloc(cap)
+    };
+    if buf == 0 {
+        unsafe {
+            close(fd);
+            free(cpath);
+        }
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let len: Int = 0;
+    let failed: Int = 0;
+    let failErrno: Int = 0;
+    let fuel: Int = 0;
+    let done: Int = 0;
+    while done == 0 {
+        fuel = fuel + 1;
+        if fuel > 4194304 {
+            failed = 1;
+            failErrno = lowerErrno();
+            done = 1;
+        } else if len >= cap {
+            let newCap: Int = cap * 2;
+            let next: Int = unsafe {
+                malloc(newCap)
+            };
+            if next == 0 {
+                failed = 1;
+                failErrno = lowerErrno();
+                done = 1;
+            } else {
+                let ci: Int = 0;
+                while ci < len {
+                    lowerPutByte(next + ci, lowerByteAt(buf + ci));
+                    ci = ci + 1;
+                }
+                unsafe {
+                    free(buf);
+                }
+                buf = next;
+                cap = newCap;
+            }
+        } else {
+            let n: Int = unsafe {
+                lowerI32(read(fd, buf + len, cap - len))
+            };
+            if n < 0 {
+                if lowerErrno() == 4 {
+                    done = 0;
+                } else {
+                    failed = 1;
+                    failErrno = lowerErrno();
+                    done = 1;
+                }
+            } else if n == 0 {
+                done = 1;
+            } else {
+                len = len + n;
+            }
+        }
+    }
+    unsafe {
+        close(fd);
+        free(cpath);
+    }
+    if failed == 1 {
+        table.lastErr = lowerMakeErr(kind, pdata, plen, 0, failErrno, 0);
+        unsafe {
+            free(buf);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    if isText == 1 {
+        if lowerUtf8ValidAddr(buf, len) == 0 {
+            table.lastErr = lowerMakeErr(kind, pdata, plen, 1, 0, 0);
+            unsafe {
+                free(buf);
+            }
+            lowerFreeNorm(norm);
+            return 0;
+        }
+        let made: Int = unsafe {
+            rnx_string_from_utf8(buf, len)
+        };
+        unsafe {
+            free(buf);
+        }
+        lowerFreeNorm(norm);
+        return made;
+    }
+    let outBuf: Int = unsafe {
+        lowerBytesAlloc(len)
+    };
+    if outBuf != 0 {
+        let dest: Int = unsafe {
+            lowerBytesData(outBuf)
+        };
+        let ci2: Int = 0;
+        while ci2 < len {
+            lowerPutByte(dest + ci2, lowerByteAt(buf + ci2));
+            ci2 = ci2 + 1;
+        }
+    }
+    unsafe {
+        free(buf);
+    }
+    lowerFreeNorm(norm);
+    return outBuf;
+}
+
+fn lowerWriteCore(path: Int, data: Int, dataLen: Int, mode: Int, kind: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    lowerProtected(path);
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(kind, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return -1;
+    }
+    let flags: Int = (1 | 64 | 512 | 524288);
+    if mode == 0 {
+        flags = (1 | 64 | 128 | 524288);
+    }
+    if mode == 1 {
+        flags = (1 | 64 | 524288);
+    }
+    if mode == 3 {
+        flags = (1 | 64 | 1024 | 524288);
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return -1;
+    }
+    let fd: Int = unsafe {
+        lowerI32(open(cpath, flags, 438))
+    };
+    unsafe {
+        free(cpath);
+    }
+    if fd < 0 {
+        let errnum: Int = lowerErrno();
+        table.lastErr = lowerMakeErr(kind, pdata, plen, 0, errnum, 0);
+        lowerFreeNorm(norm);
+        return -1;
+    }
+    let off: Int = 0;
+    let failed: Int = 0;
+    let failErrno: Int = 0;
+    while off < dataLen {
+        let n: Int = unsafe {
+            lowerI32(write(fd, data + off, dataLen - off))
+        };
+        if n < 0 {
+            if lowerErrno() == 4 {
+                off = off;
+            } else {
+                failed = 1;
+                failErrno = lowerErrno();
+                off = dataLen;
+            }
+        } else if n == 0 {
+            failed = 1;
+            failErrno = lowerErrno();
+            off = dataLen;
+        } else {
+            off = off + n;
+        }
+    }
+    unsafe {
+        close(fd);
+    }
+    if failed == 1 {
+        let madeErr: Int = lowerMakeErr(kind, pdata, plen, 0, failErrno, 0);
+        lowerFreeNorm(norm);
+        table.lastErr = madeErr;
+        return -1;
+    }
+    lowerFreeNorm(norm);
+    return dataLen;
+}
+
+fn lowerTruncateCore(path: Int, lenValue: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    lowerProtected(path);
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lenValue < 0 {
+        table.lastErr = lowerMakeErr(4, pdata, plen, 3, 0, lenValue);
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(4, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let fd: Int = unsafe {
+        lowerI32(open(cpath, (1 | 524288), 438))
+    };
+    unsafe {
+        free(cpath);
+    }
+    if fd < 0 {
+        let errnum: Int = lowerErrno();
+        table.lastErr = lowerMakeErr(4, pdata, plen, 0, errnum, 0);
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let rc: Int = unsafe {
+        lowerI32(ftruncate(fd, lenValue))
+    };
+    let failed: Int = 0;
+    if rc != 0 {
+        failed = 1;
+    }
+    let failErrno: Int = lowerErrno();
+    unsafe {
+        close(fd);
+    }
+    if failed == 1 {
+        let madeErr: Int = lowerMakeErr(4, pdata, plen, 0, failErrno, 0);
+        lowerFreeNorm(norm);
+        table.lastErr = madeErr;
+        return 1;
+    }
+    lowerFreeNorm(norm);
+    return 0;
+}
+
+fn lowerFsyncCore(path: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    lowerProtected(path);
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(5, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let fd: Int = unsafe {
+        lowerI32(open(cpath, 524288, 438))
+    };
+    unsafe {
+        free(cpath);
+    }
+    if fd < 0 {
+        let errnum: Int = lowerErrno();
+        table.lastErr = lowerMakeErr(5, pdata, plen, 0, errnum, 0);
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let rc: Int = unsafe {
+        lowerI32(fsync(fd))
+    };
+    let failed: Int = 0;
+    if rc != 0 {
+        failed = 1;
+    }
+    let failErrno: Int = lowerErrno();
+    unsafe {
+        close(fd);
+    }
+    if failed == 1 {
+        let madeErr: Int = lowerMakeErr(5, pdata, plen, 0, failErrno, 0);
+        lowerFreeNorm(norm);
+        table.lastErr = madeErr;
+        return 1;
+    }
+    lowerFreeNorm(norm);
+    return 0;
+}
+
+fn lowerChmodCore(path: Int, mode: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    lowerProtected(path);
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(6, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let rc: Int = unsafe {
+        lowerI32(chmod(cpath, mode & 4095))
+    };
+    let failed: Int = 0;
+    if rc != 0 {
+        failed = 1;
+    }
+    let failErrno: Int = lowerErrno();
+    unsafe {
+        free(cpath);
+    }
+    if failed == 1 {
+        let madeErr: Int = lowerMakeErr(6, pdata, plen, 0, failErrno, 0);
+        lowerFreeNorm(norm);
+        table.lastErr = madeErr;
+        return 1;
+    }
+    lowerFreeNorm(norm);
+    return 0;
+}
+
+fn lowerStatCore(path: Int, follow: Int): Int {
+    let table = lowerTable();
+    table.f0 = 0;
+    table.f1 = 0;
+    table.f2 = 0;
+    table.f3 = 0;
+    table.f4 = 0;
+    table.f5 = 0;
+    table.statErrno = 0;
+    table.statNul = 0;
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.statNul = 1;
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let buf: Int = unsafe {
+        malloc(144)
+    };
+    if buf == 0 {
+        unsafe {
+            free(cpath);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    unsafe {
+        memset(buf, 0, 144);
+    }
+    let rc: Int = 0;
+    if follow == 1 {
+        rc = unsafe {
+            lowerI32(stat(cpath, buf))
+        };
+    } else {
+        rc = unsafe {
+            lowerI32(lstat(cpath, buf))
+        };
+    }
+    if rc != 0 {
+        table.statErrno = lowerErrno();
+        unsafe {
+            free(buf);
+            free(cpath);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let sizeValue: Int = lowerSlotAt(buf + 48);
+    let rawMode: Int = lowerSlotAt(buf + 24) & 4294967295;
+    let mtimeSec: Int = lowerSlotAt(buf + 88);
+    let typeBits: Int = rawMode & 61440;
+    table.f0 = sizeValue;
+    if typeBits == 32768 {
+        table.f1 = 1;
+    }
+    if typeBits == 16384 {
+        table.f2 = 1;
+    }
+    if follow == 0 && typeBits == 40960 {
+        table.f3 = 1;
+    }
+    if mtimeSec < 0 {
+        table.f4 = 0;
+    } else {
+        table.f4 = mtimeSec;
+    }
+    table.f5 = rawMode;
+    unsafe {
+        free(buf);
+        free(cpath);
+    }
+    lowerFreeNorm(norm);
+    return 1;
+}
+
+fn lowerErrResult(): Int {
+    let table = lowerTable();
+    if table.lastErr != 0 {
+        return table.lastErr;
+    }
+    return lowerEmptyString();
+}
+
+export fn rnx_fs_exists(path: Int): Bool {
+    let ok: Int = lowerStatCore(path, 1);
+    return ok == 1;
+}
+
+export fn rnx_fs_is_file(path: Int): Bool {
+    let table = lowerTable();
+    let ok: Int = lowerStatCore(path, 1);
+    return ok == 1 && table.f1 == 1;
+}
+
+export fn rnx_fs_is_dir(path: Int): Bool {
+    let table = lowerTable();
+    let ok: Int = lowerStatCore(path, 1);
+    return ok == 1 && table.f2 == 1;
+}
+
+export fn rnx_fs_stat_err(path: Int): Int {
+    let table = lowerTable();
+    let ok: Int = lowerStatCore(path, 0);
+    if ok == 1 {
+        return lowerEmptyString();
+    }
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    let made: Int = 0;
+    if table.statNul == 1 {
+        made = lowerMakeErr(7, pdata, plen, 2, 0, 0);
+    } else {
+        made = lowerMakeErr(7, pdata, plen, 0, table.statErrno, 0);
+    }
+    lowerFreeNorm(norm);
+    if made != 0 {
+        return made;
+    }
+    return lowerEmptyString();
+}
+
+export fn rnx_fs_stat(path: Int): Int {
+    let table = lowerTable();
+    lowerStatCore(path, 0);
+    let out: Int = unsafe {
+        lowerArrayNew(6, 8)
+    };
+    if out == 0 {
+        return 0;
+    }
+    unsafe {
+        lowerArrayPush(out, table.f0, 8);
+        lowerArrayPush(out, table.f1, 8);
+        lowerArrayPush(out, table.f2, 8);
+        lowerArrayPush(out, table.f3, 8);
+        lowerArrayPush(out, table.f4, 8);
+        lowerArrayPush(out, table.f5, 8);
+    }
+    return out;
+}
+
+export fn rnx_fs_read_text(path: Int): Int {
+    let made: Int = lowerReadCore(path, 1);
+    if made != 0 {
+        return made;
+    }
+    return lowerEmptyString();
+}
+
+export fn rnx_fs_read_text_err(path: Int): Int {
+    let made: Int = lowerReadCore(path, 1);
+    if made != 0 {
+        unsafe {
+            lowerStrFree(made);
+        }
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_read_bytes(path: Int): Int {
+    return lowerReadCore(path, 0);
+}
+
+export fn rnx_fs_read_bytes_err(path: Int): Int {
+    let made: Int = lowerReadCore(path, 0);
+    if made != 0 {
+        unsafe {
+            lowerBytesFree(made);
+        }
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+fn lowerWriteTextEntry(path: Int, text: Int, mode: Int): Int {
+    let tlen: Int = lowerRawLen(text);
+    let tdata: Int = text + 32;
+    let norm: Int = 0;
+    let ddata: Int = tdata;
+    let dlen: Int = tlen;
+    if lowerUtf8ValidAddr(tdata, tlen) == 0 {
+        norm = unsafe {
+            rnx_string_from_utf8(tdata, tlen)
+        };
+        ddata = norm + 32;
+        dlen = lowerRawLen(norm);
+    }
+    let rc: Int = lowerWriteCore(path, ddata, dlen, mode, 2);
+    lowerFreeNorm(norm);
+    return rc;
+}
+
+fn lowerWriteBytesEntry(path: Int, buf: Int, mode: Int): Int {
+    if buf == 0 {
+        return -1;
+    }
+    let blen: Int = unsafe {
+        lowerBytesLen(buf)
+    };
+    let data: Int = unsafe {
+        lowerBytesData(buf)
+    };
+    let useLen: Int = blen;
+    if useLen < 0 {
+        useLen = 0;
+    }
+    return lowerWriteCore(path, data, useLen, mode, 3);
+}
+
+export fn rnx_fs_write_text(path: Int, text: Int, mode: Int): Int {
+    return lowerWriteTextEntry(path, text, mode);
+}
+
+export fn rnx_fs_write_text_err(path: Int, text: Int, mode: Int): Int {
+    let saved: Int = lowerWriteTextEntry(path, text, mode);
+    if saved >= 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_write_bytes(path: Int, buf: Int, mode: Int): Int {
+    return lowerWriteBytesEntry(path, buf, mode);
+}
+
+export fn rnx_fs_write_bytes_err(path: Int, buf: Int, mode: Int): Int {
+    if buf == 0 {
+        return lowerEmptyString();
+    }
+    let saved: Int = lowerWriteBytesEntry(path, buf, mode);
+    if saved >= 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_truncate_err(path: Int, lenValue: Int): Int {
+    let rc: Int = lowerTruncateCore(path, lenValue);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_fsync_err(path: Int): Int {
+    let rc: Int = lowerFsyncCore(path);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_chmod_err(path: Int, mode: Int): Int {
+    let rc: Int = lowerChmodCore(path, mode);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}

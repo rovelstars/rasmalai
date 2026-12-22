@@ -11699,3 +11699,223 @@ Recommended next slice: the net trio's thin edge, or
 the stageb-handle class for the next record family
 whose Rust side is a plain libc forward. The mmap
 cluster no longer blocks either.
+
+## Slice 10av: lowering-class survey; fs file-io core wrappers; cli COVERED extended (landed)
+
+Survey of the 46 `lowering` records in `RtTrampolineMap`
+(10ao), grouped by underlying token (counts from
+`trampoline_corpus.txt`): `std-fs-*` 29 one-shot path
+operations in `fs.rs` plus `rnx_file_open`/`rnx_file_close`
+(2, `io.rs`); `std-path-{exists,is-file,is-dir}` 3;
+`std-os-unix-fs-symlink` 1 (`rnx_fs_symlink_err`);
+`std-thread-local-cell` 1 (`rnx_fs_pool_depth`);
+`std-io-stdout` 3 (`rnx_print_*`); `std-time-*` 2
+(`rnx_clock_*`); `std-thread-sleep` 1; `std-env-var{,-os}`
+2; `std-net-to-socket-addrs` 1 (`rnx_dns_lookup_start`);
+`pretty-profile-isatty-env` 1 (`rnx_io_pretty`).
+
+Handle encoding verdict (the survey gate for cli
+weakening): none of the 29 `fs.rs` one-shot symbols
+carries an fd. Paths and texts are substrate string
+pointers (length word at +16, bytes at +32, `STR_HEADER`
+32; `native_str` applies `from_utf8_lossy`). Returns are
+substrate strings (`alloc_str`), substrate arrays
+(`rnx_array_new`/`rnx_array_push` in `rnx_fs_stat`), or
+byte buffers: `rnx_fs_read_bytes` returns a
+`Box<ByteBufferState>` whose `Owned(Vec)` variant sits
+behind the identical C surface as the inline variant
+`rnx_bytes_alloc` builds (`rnx_bytes_len`,
+`rnx_bytes_data`, `rnx_bytes_free` dispatch on
+`block_total`), and `rnx_fs_write_bytes` reads its input
+the same way. So wrappers that build strings through
+`rnx_string_from_utf8`, arrays through the substrate
+constructors, and buffers through `rnx_bytes_alloc` are
+consumable and freeable by Rust code, and Rust-produced
+buffers are readable through those accessors without
+touching the `ByteDataInner` layout. The fd-handle
+family is the opposite: `rnx_file_open` returns a
+`Box<std::fs::File>` pointer registered in the Rust
+`FILES` shards (plus the stdio cache), and `file_of`
+rejects anything not live there, so a raw fd or a
+wrapper cell cannot weaken `rnx_file_open`/
+`rnx_file_close` piecemeal while `rnx_file_read_*` and
+friends stay Rust. Both stay deferred, named.
+
+Per-family verdicts: fs one-shot file-io core (this
+slice, below) is libc-equivalent with Rust error
+mapping. The remaining `fs.rs` symbols are also
+libc-shaped but larger: `canonicalize{,_err}` (realpath),
+`read_link{,_err}` (readlink), `mkdir_err` (mkdir plus
+the recursive walk), `remove{,_err}` (unlink then rmdir
+fallback chain), `remove_all{,_err}` (recursive walk),
+`copy_err` (copy loop plus the destination-permissions
+copy `std::fs::copy` performs), `rename_err` (rename(2)),
+`move_err` (rename, then copy and remove), `glob{,_err}`
+(the `**` walk over read_dir and symlink_metadata, logic
+already modeled in `fs.rs`), `read_dir{,_err}`
+(opendir/readdir with sort) and `std-os-unix-fs-symlink`
+`symlink_err` (symlink(2)) are deferred as the next fs
+cluster, each with its protected-write sites to survey.
+`rnx_fs_pool_depth` is substrate TLS
+(`__rnx_tls_load/store`), not libc. Time: monotonic
+needs the first-call origin `Instant` anchors (state,
+not a bare `clock_gettime`), wall and sleep are close
+(`clock_gettime(CLOCK_REALTIME)`, an EINTR-retrying
+`nanosleep` loop) and stay deferred. Env: `getenv`
+matches except that `std::env::var` also answers empty
+for non-Unicode values where a raw byte copy would not;
+deferred. Print: raw `write(1)` would bypass the Rust
+stdout lock and line buffer that order output against
+file writes to fd 1, so `rnx_print_*` stay deferred.
+`rnx_io_pretty` is the `Value` pretty printer, not a
+libc call. `rnx_dns_lookup_start` is a blocking
+`ToSocketAddrs` behind an async reactor slot; a libc
+lowering changes the threading semantics and stays
+deferred with the reactor classes.
+
+Landed, in order:
+
+1. Decision pocket `RtLoweringFs` in `lib.rnx` (+388
+   lines): write flags per `fs_write_opts` mode (0
+   create_new, 1 create, 3 append, other
+   create+truncate, always O_CLOEXEC with mode 0666),
+   read/truncate/fsync outcomes in `fs.rs` branch order
+   (protected trap first, then the truncate
+   negative-length reject, then open, then the
+   operation), stat fields over the raw `st_mode`
+   (`PermissionsExt::mode` returns the full mode;
+   probed 33188 for a 0644 file) with mtime clamped at
+   0 and follow/no-follow kinds, chmod mode masking to
+   07777, and a strict UTF-8 validator plus NUL scan
+   (the two non-OS error tails: `stream did not contain
+   valid UTF-8` and `file name contained an unexpected
+   NUL byte`, both probed from the Rust std surface).
+2. Wrappers `trampoline_lowering.rnx` (1,334 lines)
+   over `from native "c"` declarations: the 16-symbol
+   file-io core (`exists`, `is_file`, `is_dir`, `stat`,
+   `stat_err`, `read_text{,_err}`, `read_bytes{,_err}`,
+   `write_text{,_err}`, `write_bytes{,_err}`,
+   `truncate_err`, `fsync_err`, `chmod_err`). Paths and
+   texts are normalized through `rnx_string_from_utf8`
+   only when invalid UTF-8, replicating `native_str`
+   lossy conversion branch for branch. Protected sites
+   (write, truncate, fsync, chmod) run the 10au
+   verdict/pop/check sequence; disassembly of the built
+   `user.o` shows exactly one `rnx_export_push` per
+   wrapper including every protected site, and the
+   `_err` exports call the shared cores directly (not
+   the sibling plain exports, whose extra generated
+   boundary would eat the pop). Two substrate
+   collisions shaped the file: an unaliased
+   Int-returning `rnx_array_new` declaration changes
+   the signature the compiler's `ArrayNew` intrinsic
+   expects and panics LLVM codegen as soon as the file
+   also contains an array literal, so the array/bytes
+   substrate imports are aliased (`lowerArrayNew` and
+   friends) and every fixed byte sequence is spelled
+   as put calls with no array literal anywhere. Libc
+   `int` returns are masked through a signed-32 helper:
+   the differential probe caught a failed `open`
+   reading back as a large positive `Int` (zero-extended
+   -1) and surfacing as `Bad file descriptor (os error
+   9)` on the following read.
+3. Cli COVERED extended (`compiler/cli/src/cmd/
+   trampoline.rs` only): `LOWERING_COVERED` names the
+   16 exports, `filter_lowering_source` filters
+   `runtime/trampoline_lowering.rnx` (embedded by the
+   existing selfhost walk; no export-name collision
+   with the direct or stageb files, verified by grep),
+   `build_object` returns three objects through the
+   existing generic link mapping in `build.rs`, and
+   `weaken_runtime_archive` weakens all 16 definitions
+   alongside the prior 13. Deviation, named: the build
+   cache key in `cmd/build.rs` hashes only the direct
+   and stageb sources, so a future edit to
+   `trampoline_lowering.rnx` alone would not change the
+   key; adding the lowering source to that hash is a
+   one-line follow-up outside this slice's write scope.
+
+Evidence: the oracle extractor (kept under
+`target/10av-out/`, 41 anchors into `fs.rs`) generated
+`tests/loweringfs_fixtures/lowering_decision_corpus.txt`
+(225 lines: write 48, read 8, truncate 24, fsync 8,
+chmod 36, stat 72, statfail 1, follow 8, utf8 20)
+twice byte-identical (md5
+`96d8057ec2874a53c7f2a66de7ac1bc6`); its UTF-8 samples
+are cross-checked against a strict decoder in the
+extractor. Directed tests (8) pin every branch above;
+the oracle test recomputes the corpus and asserts the
+in-test coverage counts (write traps 24, truncate
+traps 12 because the trap precedes the length reject
+at all three lengths, symlink stat rows 9, valid UTF-8
+samples 10). Targeted subsets on the stable binary
+copy: `loweringFs` 10 passed, `stagebMmap` 6 passed
+(the gated 10ar/10as corpora are untouched; `lib.rnx`
+is append-only in this slice). The gated 10av dump
+diffed byte-identical against the fixture. A full
+bounded runtime suite run was in flight under the
+parent slice; its summary line was lost under vendor
+warnings in the captured tail, so no full-suite count
+is claimed for this slice, and per the verification
+policy change no further full pass was run.
+
+Hand-linked probe (`target/10av-out/probe10av/probe.c`,
+kept out of tree): one C source linked against the
+Rust archive alone and against the wrapper `user.o`
+ahead of it (`--allow-multiple-definition`). The main
+arm (exists/is_file/is_dir over file, dir, symlink and
+broken symlink; all stat fields including symlink
+lstat rows; every error text for missing paths,
+invalid UTF-8, embedded NUL and empty paths; write
+modes 0/1/2/3/99 with file contents read back;
+write_bytes through a substrate buffer and read_bytes
+back through `rnx_bytes_len`/`rnx_bytes_data` with
+`rnx_bytes_free`; truncate negative/ok/grow; fsync;
+chmod 0600 and -1) is byte-identical between the two
+binaries modulo the scratch directory name and the
+symlink mtime second (md5
+`1ee40fc144b28f7120dd11a670a80f52` for both normalized
+outputs). Protected arms match Rust exactly: plain
+write to a scratch `.git/config` exits 1 with the S301
+stderr, the export-boundary arm catches the longjmp
+with `rnx_last_error()` byte-equal, and read_text on
+the protected path succeeds. `nm` on the wrapper
+`user.o`: exactly the 16 expected `T` exports.
+Perf smoke, same probe `bench` arm (200 reads of a
+64 KiB file through `rnx_fs_read_text`): Rust about
+4.2 ms, wrapper about 54.5 ms in one observation each
+(byte-wise copy loops; recorded honestly, not a gate).
+
+Cli tier: `cargo nextest run -p cli --profile ci
+--cargo-profile ci-test -E 'test(trampoline)'` passes
+14/14 (8 unit including the two new lowering filter
+tests and the 29-symbol weakening assertion, plus the
+4 trampoline-archive integration tests over the
+three-object build). `cargo check -p cli --profile
+ci-test` passes with only the pre-existing
+`parsed_part` warning. `rnx fmt --check` is clean on
+all touched `.rnx` files.
+
+Accepted limits, named: struct stat offsets are the
+glibc x86_64 layout (st_mode +24, st_size +48,
+st_mtime +88), so aarch64 mode reads are wrong the way
+10ar accepted for st_size; a null byte buffer to
+write_bytes answers -1/empty where Rust panics in
+`bytes_state`; a zero-length write return reports the
+current errno where Rust reports its WriteZero text.
+
+Deferred, named: the remaining 16 `fs.rs` one-shot
+symbols (canonicalize, glob, read_dir, read_link,
+mkdir, remove, remove_all, copy, rename, move pairs
+above), `rnx_fs_symlink_err`, `rnx_fs_pool_depth`,
+`rnx_file_open`/`rnx_file_close` (Box<File> handle,
+above), the clock pair, sleep, env pair, `rnx_print_*`
+trio, `rnx_io_pretty`, and `rnx_dns_lookup_start`;
+the `build.rs` cache-key line for the lowering
+source; the aarch64 stat offsets.
+
+Recommended next slice: the remaining fs one-shot
+cluster (read_dir/read_link/canonicalize/mkdir/
+remove/rename/symlink are the thin libc forwards;
+glob, copy, move and remove_all carry walk logic),
+then clocks and env.

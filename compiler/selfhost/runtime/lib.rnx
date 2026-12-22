@@ -28249,3 +28249,391 @@ export class RtStagebMmap {
         return parts.join("\n") + "\n";
     }
 }
+
+export class RtLoweringFsPlan {
+    let err: Int;
+    let flags: Int;
+    let outLen: Int;
+    let field0: Int;
+    let field1: Int;
+    let field2: Int;
+    let field3: Int;
+    let field4: Int;
+    let field5: Int;
+    let chmodMode: Int;
+
+    init(errIn: Int, flagsIn: Int, outLenIn: Int, f0: Int, f1: Int, f2: Int, f3: Int, f4: Int, f5: Int, chmodIn: Int) {
+        this.err = errIn;
+        this.flags = flagsIn;
+        this.outLen = outLenIn;
+        this.field0 = f0;
+        this.field1 = f1;
+        this.field2 = f2;
+        this.field3 = f3;
+        this.field4 = f4;
+        this.field5 = f5;
+        this.chmodMode = chmodIn;
+    }
+}
+
+export class RtLoweringFs {
+    static fn cloexec(): Int {
+        return 524288;
+    }
+
+    static fn writeFlags(mode: Int): Int {
+        if mode == 0 {
+            return 1 | 64 | 128 | 524288;
+        }
+        if mode == 1 {
+            return 1 | 64 | 524288;
+        }
+        if mode == 3 {
+            return 1 | 64 | 1024 | 524288;
+        }
+        return 1 | 64 | 512 | 524288;
+    }
+
+    static fn readFlags(): Int {
+        return 524288;
+    }
+
+    static fn truncFlags(): Int {
+        return 1 | 524288;
+    }
+
+    static fn perm666(): Int {
+        return 438;
+    }
+
+    static fn writeOutcome(mode: Int, protectedHit: Int, openOk: Int, writeOk: Int): RtLoweringFsPlan {
+        if protectedHit == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if openOk == 0 {
+            return new RtLoweringFsPlan(2, RtLoweringFs.writeFlags(mode), 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if writeOk == 0 {
+            return new RtLoweringFsPlan(3, RtLoweringFs.writeFlags(mode), 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(0, RtLoweringFs.writeFlags(mode), 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn readOutcome(openOk: Int, readOk: Int, utf8Ok: Int): RtLoweringFsPlan {
+        if openOk == 0 {
+            return new RtLoweringFsPlan(1, RtLoweringFs.readFlags(), 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if readOk == 0 {
+            return new RtLoweringFsPlan(2, RtLoweringFs.readFlags(), 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if utf8Ok == 0 {
+            return new RtLoweringFsPlan(3, RtLoweringFs.readFlags(), 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(0, RtLoweringFs.readFlags(), 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn truncateOutcome(protectedHit: Int, lenValue: Int, openOk: Int, truncOk: Int): RtLoweringFsPlan {
+        if protectedHit == 1 {
+            return new RtLoweringFsPlan(1, 0, lenValue, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if lenValue < 0 {
+            return new RtLoweringFsPlan(2, 0, lenValue, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if openOk == 0 {
+            return new RtLoweringFsPlan(3, RtLoweringFs.truncFlags(), lenValue, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if truncOk == 0 {
+            return new RtLoweringFsPlan(4, RtLoweringFs.truncFlags(), lenValue, 0, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(0, RtLoweringFs.truncFlags(), lenValue, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn fsyncOutcome(protectedHit: Int, openOk: Int, syncOk: Int): RtLoweringFsPlan {
+        if protectedHit == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if openOk == 0 {
+            return new RtLoweringFsPlan(2, RtLoweringFs.readFlags(), 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if syncOk == 0 {
+            return new RtLoweringFsPlan(3, RtLoweringFs.readFlags(), 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(0, RtLoweringFs.readFlags(), 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn chmodOutcome(protectedHit: Int, chmodOk: Int): RtLoweringFsPlan {
+        if protectedHit == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if chmodOk == 0 {
+            return new RtLoweringFsPlan(2, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn chmodMode(mode: Int): Int {
+        return mode & 4095;
+    }
+
+    static fn statPlan(ok: Int, rawMode: Int, sizeValue: Int, mtimeSec: Int): RtLoweringFsPlan {
+        if ok == 0 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        let modeField: Int = rawMode & 4294967295;
+        let typeBits: Int = modeField & 61440;
+        let isFile: Int = 0;
+        let isDir: Int = 0;
+        let isLink: Int = 0;
+        if typeBits == 32768 {
+            isFile = 1;
+        }
+        if typeBits == 16384 {
+            isDir = 1;
+        }
+        if typeBits == 40960 {
+            isLink = 1;
+        }
+        let modified: Int = mtimeSec;
+        if modified < 0 {
+            modified = 0;
+        }
+        return new RtLoweringFsPlan(0, 0, sizeValue, sizeValue, isFile, isDir, isLink, modified, modeField, 0);
+    }
+
+    static fn followKind(ok: Int, rawMode: Int): Int {
+        if ok == 0 {
+            return 0;
+        }
+        let typeBits: Int = (rawMode & 4294967295) & 61440;
+        if typeBits == 32768 {
+            return 1;
+        }
+        if typeBits == 16384 {
+            return 2;
+        }
+        return 3;
+    }
+
+    static fn utf8Valid(data: Array<Int>): Int {
+        let n: Int = data.length();
+        let i: Int = 0;
+        while i < n {
+            let b0: Int = data[i] & 255;
+            if b0 < 128 {
+                i = i + 1;
+            } else if b0 >= 194 && b0 <= 223 {
+                if i + 1 >= n {
+                    return 0;
+                }
+                let b1: Int = data[i + 1] & 255;
+                if b1 < 128 || b1 > 191 {
+                    return 0;
+                }
+                i = i + 2;
+            } else if b0 >= 224 && b0 <= 239 {
+                if i + 2 >= n {
+                    return 0;
+                }
+                let c1: Int = data[i + 1] & 255;
+                let c2: Int = data[i + 2] & 255;
+                if c1 < 128 || c1 > 191 || c2 < 128 || c2 > 191 {
+                    return 0;
+                }
+                if b0 == 224 && c1 < 160 {
+                    return 0;
+                }
+                if b0 == 237 && c1 > 159 {
+                    return 0;
+                }
+                i = i + 3;
+            } else if b0 >= 240 && b0 <= 244 {
+                if i + 3 >= n {
+                    return 0;
+                }
+                let d1: Int = data[i + 1] & 255;
+                let d2: Int = data[i + 2] & 255;
+                let d3: Int = data[i + 3] & 255;
+                if d1 < 128 || d1 > 191 || d2 < 128 || d2 > 191 || d3 < 128 || d3 > 191 {
+                    return 0;
+                }
+                if b0 == 240 && d1 < 144 {
+                    return 0;
+                }
+                if b0 == 244 && d1 > 143 {
+                    return 0;
+                }
+                i = i + 4;
+            } else {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    static fn hasNul(data: Array<Int>): Int {
+        let i: Int = 0;
+        while i < data.length() {
+            if (data[i] & 255) == 0 {
+                return 1;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    static fn dumpText(): String {
+        let parts: Array<String> = [];
+        let modes: Array<Int> = [-1, 0, 1, 2, 3, 4];
+        let mi: Int = 0;
+        while mi < modes.length() {
+            let mode: Int = modes[mi];
+            let pi: Int = 0;
+            while pi < 2 {
+                let oi: Int = 0;
+                while oi < 2 {
+                    let wi: Int = 0;
+                    while wi < 2 {
+                        let plan = RtLoweringFs.writeOutcome(mode, pi, oi, wi);
+                        parts.push("write mode=" + mode.toString() + " protct=" + pi.toString() + " openok=" + oi.toString() + " writeok=" + wi.toString() + " err=" + plan.err.toString() + " flags=" + plan.flags.toString());
+                        wi = wi + 1;
+                    }
+                    oi = oi + 1;
+                }
+                pi = pi + 1;
+            }
+            mi = mi + 1;
+        }
+        let oi2: Int = 0;
+        while oi2 < 2 {
+            let ri: Int = 0;
+            while ri < 2 {
+                let ui: Int = 0;
+                while ui < 2 {
+                    let plan2 = RtLoweringFs.readOutcome(oi2, ri, ui);
+                    parts.push("read openok=" + oi2.toString() + " readok=" + ri.toString() + " utf8ok=" + ui.toString() + " err=" + plan2.err.toString() + " flags=" + plan2.flags.toString());
+                    ui = ui + 1;
+                }
+                ri = ri + 1;
+            }
+            oi2 = oi2 + 1;
+        }
+        let lens: Array<Int> = [-1, 0, 3];
+        let li: Int = 0;
+        while li < lens.length() {
+            let lenValue: Int = lens[li];
+            let pi2: Int = 0;
+            while pi2 < 2 {
+                let oi3: Int = 0;
+                while oi3 < 2 {
+                    let ti: Int = 0;
+                    while ti < 2 {
+                        let plan3 = RtLoweringFs.truncateOutcome(pi2, lenValue, oi3, ti);
+                        parts.push("truncate protct=" + pi2.toString() + " len=" + lenValue.toString() + " openok=" + oi3.toString() + " truncok=" + ti.toString() + " err=" + plan3.err.toString() + " flags=" + plan3.flags.toString());
+                        ti = ti + 1;
+                    }
+                    oi3 = oi3 + 1;
+                }
+                pi2 = pi2 + 1;
+            }
+            li = li + 1;
+        }
+        let pi3: Int = 0;
+        while pi3 < 2 {
+            let oi4: Int = 0;
+            while oi4 < 2 {
+                let si: Int = 0;
+                while si < 2 {
+                    let plan4 = RtLoweringFs.fsyncOutcome(pi3, oi4, si);
+                    parts.push("fsync protct=" + pi3.toString() + " openok=" + oi4.toString() + " syncok=" + si.toString() + " err=" + plan4.err.toString() + " flags=" + plan4.flags.toString());
+                    si = si + 1;
+                }
+                oi4 = oi4 + 1;
+            }
+            pi3 = pi3 + 1;
+        }
+        let chmodModes: Array<Int> = [-1, 0, 1, 420, 511, 4095, 4096, 8191, -9223372036854775807 - 1];
+        let ci: Int = 0;
+        while ci < chmodModes.length() {
+            let cmode: Int = chmodModes[ci];
+            let resolved: Int = RtLoweringFs.chmodMode(cmode);
+            let pi4: Int = 0;
+            while pi4 < 2 {
+                let oi5: Int = 0;
+                while oi5 < 2 {
+                    let plan5 = RtLoweringFs.chmodOutcome(pi4, oi5);
+                    parts.push("chmod mode=" + cmode.toString() + " resolved=" + resolved.toString() + " protct=" + pi4.toString() + " ok=" + oi5.toString() + " err=" + plan5.err.toString());
+                    oi5 = oi5 + 1;
+                }
+                pi4 = pi4 + 1;
+            }
+            ci = ci + 1;
+        }
+        let rawModes: Array<Int> = [33188, 16877, 41471, 0, 32768, 8192, 24576, 49152];
+        let sizes: Array<Int> = [0, 8, 4096];
+        let mtimes: Array<Int> = [-5, 0, 1577914445];
+        let ri2: Int = 0;
+        while ri2 < rawModes.length() {
+            let rawMode: Int = rawModes[ri2];
+            let si2: Int = 0;
+            while si2 < sizes.length() {
+                let sizeValue: Int = sizes[si2];
+                let ti2: Int = 0;
+                while ti2 < mtimes.length() {
+                    let mtimeSec: Int = mtimes[ti2];
+                    let plan6 = RtLoweringFs.statPlan(1, rawMode, sizeValue, mtimeSec);
+                    parts.push("stat rawmode=" + rawMode.toString() + " size=" + sizeValue.toString() + " mtime=" + mtimeSec.toString() + " err=0 f0=" + plan6.field0.toString() + " f1=" + plan6.field1.toString() + " f2=" + plan6.field2.toString() + " f3=" + plan6.field3.toString() + " f4=" + plan6.field4.toString() + " f5=" + plan6.field5.toString());
+                    ti2 = ti2 + 1;
+                }
+                si2 = si2 + 1;
+            }
+            ri2 = ri2 + 1;
+        }
+        let planFail = RtLoweringFs.statPlan(0, 33188, 8, 100);
+        parts.push("statfail err=" + planFail.err.toString() + " f0=" + planFail.field0.toString() + " f1=" + planFail.field1.toString() + " f2=" + planFail.field2.toString() + " f3=" + planFail.field3.toString() + " f4=" + planFail.field4.toString() + " f5=" + planFail.field5.toString());
+        let fi: Int = 0;
+        while fi < rawModes.length() {
+            let rawMode2: Int = rawModes[fi];
+            parts.push("follow rawmode=" + rawMode2.toString() + " ok1=" + RtLoweringFs.followKind(1, rawMode2).toString() + " ok0=" + RtLoweringFs.followKind(0, rawMode2).toString());
+            fi = fi + 1;
+        }
+        let samples: Array<Array<Int>> = [];
+        samples.push([]);
+        samples.push([97, 98, 99]);
+        samples.push([255]);
+        samples.push([195, 169]);
+        samples.push([195]);
+        samples.push([195, 40]);
+        samples.push([192, 128]);
+        samples.push([224, 128, 128]);
+        samples.push([224, 160, 128]);
+        samples.push([237, 160, 128]);
+        samples.push([237, 159, 191]);
+        samples.push([238, 128, 128]);
+        samples.push([240, 128, 128, 128]);
+        samples.push([240, 144, 128, 128]);
+        samples.push([244, 143, 191, 191]);
+        samples.push([244, 144, 128, 128]);
+        samples.push([245, 128, 128, 128]);
+        samples.push([97, 0, 98]);
+        samples.push([226, 130, 172]);
+        samples.push([226, 82]);
+        let pi5: Int = 0;
+        while pi5 < samples.length() {
+            let sample: Array<Int> = samples[pi5];
+            let hex: String = "";
+            let hi: Int = 0;
+            while hi < sample.length() {
+                let hv: Int = sample[hi] & 255;
+                if hv < 16 {
+                    hex = hex + "0";
+                }
+                hex = hex + hv.toString();
+                hex = hex + ",";
+                hi = hi + 1;
+            }
+            parts.push("utf8 idx=" + pi5.toString() + " bytes=" + hex + " valid=" + RtLoweringFs.utf8Valid(sample).toString() + " nul=" + RtLoweringFs.hasNul(sample).toString());
+            pi5 = pi5 + 1;
+        }
+        return parts.join("\n") + "\n";
+    }
+}

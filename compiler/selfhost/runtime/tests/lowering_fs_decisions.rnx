@@ -1,0 +1,141 @@
+//! Phase 10av directed tests: RtLoweringFs modeled decisions
+//! transcribed from fs.rs branch order. Write flags follow
+//! fs_write_opts (mode 0 create_new, 1 create, 3 append, any
+//! other create+truncate, all write-only). Truncate checks the
+//! protected path before the negative-length reject, which
+//! precedes the open. Stat fields follow fs_stat_fields_impl:
+//! length, is_file, is_dir, is_symlink, modified seconds
+//! clamped at 0, and the raw st_mode from PermissionsExt::mode.
+import { RtLoweringFs } from "../lib";
+
+test fn loweringFsWriteFlags(): Void {
+    assert(RtLoweringFs.writeFlags(0) == 524481, "mode 0 create_new flags");
+    assert(RtLoweringFs.writeFlags(1) == 524353, "mode 1 create flags");
+    assert(RtLoweringFs.writeFlags(3) == 525377, "mode 3 append flags");
+    assert(RtLoweringFs.writeFlags(2) == 524865, "mode 2 truncates");
+    assert(RtLoweringFs.writeFlags(-1) == 524865, "negative mode truncates");
+    assert(RtLoweringFs.writeFlags(99) == 524865, "unknown mode truncates");
+    assert(RtLoweringFs.readFlags() == 524288, "read flags readonly cloexec");
+    assert(RtLoweringFs.truncFlags() == 524289, "truncate flags writeonly cloexec");
+    assert(RtLoweringFs.perm666() == 438, "open permission bits 0666");
+    assert(RtLoweringFs.cloexec() == 524288, "O_CLOEXEC value");
+}
+
+test fn loweringFsWriteBranches(): Void {
+    let trapped = RtLoweringFs.writeOutcome(0, 1, 0, 0);
+    assert(trapped.err == 1, "protected write traps first");
+    assert(trapped.flags == 0, "no flags chosen on trap");
+    let openErr = RtLoweringFs.writeOutcome(0, 0, 0, 0);
+    assert(openErr.err == 2, "open failure before write");
+    assert(openErr.flags == 524481, "create_new flags on open failure");
+    let writeErr = RtLoweringFs.writeOutcome(3, 0, 1, 0);
+    assert(writeErr.err == 3, "write failure after open");
+    assert(writeErr.flags == 525377, "append flags on write failure");
+    let ok = RtLoweringFs.writeOutcome(1, 0, 1, 1);
+    assert(ok.err == 0, "write ok");
+    let okOther = RtLoweringFs.writeOutcome(2, 0, 1, 1);
+    assert(okOther.flags == 524865, "mode 2 default arm flags");
+}
+
+test fn loweringFsReadBranches(): Void {
+    assert(RtLoweringFs.readOutcome(0, 0, 0).err == 1, "open failure first");
+    assert(RtLoweringFs.readOutcome(1, 0, 0).err == 2, "read failure before utf8");
+    assert(RtLoweringFs.readOutcome(1, 1, 0).err == 3, "invalid utf8 after read");
+    let ok = RtLoweringFs.readOutcome(1, 1, 1);
+    assert(ok.err == 0, "read ok");
+    assert(ok.flags == 524288, "read flags on ok");
+}
+
+test fn loweringFsTruncateBranches(): Void {
+    let trappedNeg = RtLoweringFs.truncateOutcome(1, -1, 0, 0);
+    assert(trappedNeg.err == 1, "protected trap beats negative length");
+    let neg = RtLoweringFs.truncateOutcome(0, -1, 0, 0);
+    assert(neg.err == 2, "negative length before open");
+    assert(neg.flags == 0, "no open flags on negative length");
+    let negMin = RtLoweringFs.truncateOutcome(0, 0 - 9223372036854775807 - 1, 1, 1);
+    assert(negMin.err == 2, "i64 min length rejected");
+    let openErr = RtLoweringFs.truncateOutcome(0, 3, 0, 0);
+    assert(openErr.err == 3, "open failure after length check");
+    assert(openErr.flags == 524289, "truncate open flags");
+    let truncErr = RtLoweringFs.truncateOutcome(0, 3, 1, 0);
+    assert(truncErr.err == 4, "set_len failure last");
+    let ok = RtLoweringFs.truncateOutcome(0, 0, 1, 1);
+    assert(ok.err == 0, "truncate to zero ok");
+    assert(ok.outLen == 0, "out length verbatim");
+}
+
+test fn loweringFsFsyncChmodBranches(): Void {
+    assert(RtLoweringFs.fsyncOutcome(1, 0, 0).err == 1, "fsync protected traps first");
+    assert(RtLoweringFs.fsyncOutcome(0, 0, 0).err == 2, "fsync open failure");
+    assert(RtLoweringFs.fsyncOutcome(0, 0, 0).flags == 524288, "fsync opens readonly");
+    assert(RtLoweringFs.fsyncOutcome(0, 1, 0).err == 3, "fsync sync failure");
+    assert(RtLoweringFs.fsyncOutcome(0, 1, 1).err == 0, "fsync ok");
+    assert(RtLoweringFs.chmodOutcome(1, 0).err == 1, "chmod protected traps");
+    assert(RtLoweringFs.chmodOutcome(0, 0).err == 2, "chmod failure");
+    assert(RtLoweringFs.chmodOutcome(0, 1).err == 0, "chmod ok");
+    assert(RtLoweringFs.chmodMode(-1) == 4095, "chmod mode masks to 07777");
+    assert(RtLoweringFs.chmodMode(0) == 0, "chmod mode zero");
+    assert(RtLoweringFs.chmodMode(420) == 420, "chmod 0644 verbatim");
+    assert(RtLoweringFs.chmodMode(8191) == 4095, "chmod mode high bits dropped");
+    assert(RtLoweringFs.chmodMode(4096) == 0, "chmod mode 010000 drops to zero");
+}
+
+test fn loweringFsStatFields(): Void {
+    let file = RtLoweringFs.statPlan(1, 33188, 8, 1577914445);
+    assert(file.err == 0, "stat file ok");
+    assert(file.field0 == 8, "stat length field");
+    assert(file.field1 == 1, "stat is_file for regular");
+    assert(file.field2 == 0, "stat not dir for regular");
+    assert(file.field3 == 0, "stat not link for regular");
+    assert(file.field4 == 1577914445, "stat mtime seconds");
+    assert(file.field5 == 33188, "stat mode is raw st_mode");
+    let dir = RtLoweringFs.statPlan(1, 16877, 4096, 100);
+    assert(dir.field1 == 0, "dir not file");
+    assert(dir.field2 == 1, "stat is_dir");
+    assert(dir.field5 == 16877, "dir raw mode");
+    let link = RtLoweringFs.statPlan(1, 41471, 4, 100);
+    assert(link.field3 == 1, "stat is_symlink");
+    assert(link.field1 == 0, "link not file via lstat");
+    let failing = RtLoweringFs.statPlan(0, 33188, 8, 100);
+    assert(failing.err == 1, "stat failure code");
+    assert(failing.field0 == 0, "stat failure zero length");
+    assert(failing.field5 == 0, "stat failure zero mode");
+    let preEpoch = RtLoweringFs.statPlan(1, 33188, 8, -5);
+    assert(preEpoch.field4 == 0, "pre-epoch mtime clamps to zero");
+    let fifo = RtLoweringFs.statPlan(1, 8192, 0, 0);
+    assert(fifo.field1 == 0, "fifo not file");
+    assert(fifo.field2 == 0, "fifo not dir");
+    assert(fifo.field3 == 0, "fifo not link");
+}
+
+test fn loweringFsFollowKind(): Void {
+    assert(RtLoweringFs.followKind(1, 33188) == 1, "follow regular kind");
+    assert(RtLoweringFs.followKind(1, 16877) == 2, "follow dir kind");
+    assert(RtLoweringFs.followKind(1, 41471) == 3, "follow other kind");
+    assert(RtLoweringFs.followKind(1, 0) == 3, "follow zero mode other");
+    assert(RtLoweringFs.followKind(0, 33188) == 0, "follow failure kind zero");
+}
+
+test fn loweringFsUtf8AndNul(): Void {
+    assert(RtLoweringFs.utf8Valid([]) == 1, "empty is valid");
+    assert(RtLoweringFs.utf8Valid([97, 98, 99]) == 1, "ascii valid");
+    assert(RtLoweringFs.utf8Valid([255]) == 0, "0xff invalid");
+    assert(RtLoweringFs.utf8Valid([195, 169]) == 1, "two byte valid");
+    assert(RtLoweringFs.utf8Valid([195]) == 0, "truncated two byte invalid");
+    assert(RtLoweringFs.utf8Valid([195, 40]) == 0, "bad continuation invalid");
+    assert(RtLoweringFs.utf8Valid([192, 128]) == 0, "overlong nul invalid");
+    assert(RtLoweringFs.utf8Valid([224, 128, 128]) == 0, "overlong three byte invalid");
+    assert(RtLoweringFs.utf8Valid([224, 160, 128]) == 1, "three byte valid");
+    assert(RtLoweringFs.utf8Valid([237, 160, 128]) == 0, "surrogate invalid");
+    assert(RtLoweringFs.utf8Valid([237, 159, 191]) == 1, "below surrogate valid");
+    assert(RtLoweringFs.utf8Valid([240, 128, 128, 128]) == 0, "overlong four byte invalid");
+    assert(RtLoweringFs.utf8Valid([240, 144, 128, 128]) == 1, "four byte valid");
+    assert(RtLoweringFs.utf8Valid([244, 143, 191, 191]) == 1, "max code point valid");
+    assert(RtLoweringFs.utf8Valid([244, 144, 128, 128]) == 0, "past max code point invalid");
+    assert(RtLoweringFs.utf8Valid([245, 128, 128, 128]) == 0, "0xf5 lead invalid");
+    assert(RtLoweringFs.utf8Valid([226, 130, 172]) == 1, "euro sign valid");
+    assert(RtLoweringFs.utf8Valid([226, 82]) == 0, "truncated three byte invalid");
+    assert(RtLoweringFs.hasNul([97, 0, 98]) == 1, "embedded nul detected");
+    assert(RtLoweringFs.hasNul([97, 98]) == 0, "no nul in plain bytes");
+    assert(RtLoweringFs.hasNul([]) == 0, "no nul in empty");
+}

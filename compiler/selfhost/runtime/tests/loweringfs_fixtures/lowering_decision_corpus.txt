@@ -1,0 +1,225 @@
+write mode=-1 protct=0 openok=0 writeok=0 err=2 flags=524865
+write mode=-1 protct=0 openok=0 writeok=1 err=2 flags=524865
+write mode=-1 protct=0 openok=1 writeok=0 err=3 flags=524865
+write mode=-1 protct=0 openok=1 writeok=1 err=0 flags=524865
+write mode=-1 protct=1 openok=0 writeok=0 err=1 flags=0
+write mode=-1 protct=1 openok=0 writeok=1 err=1 flags=0
+write mode=-1 protct=1 openok=1 writeok=0 err=1 flags=0
+write mode=-1 protct=1 openok=1 writeok=1 err=1 flags=0
+write mode=0 protct=0 openok=0 writeok=0 err=2 flags=524481
+write mode=0 protct=0 openok=0 writeok=1 err=2 flags=524481
+write mode=0 protct=0 openok=1 writeok=0 err=3 flags=524481
+write mode=0 protct=0 openok=1 writeok=1 err=0 flags=524481
+write mode=0 protct=1 openok=0 writeok=0 err=1 flags=0
+write mode=0 protct=1 openok=0 writeok=1 err=1 flags=0
+write mode=0 protct=1 openok=1 writeok=0 err=1 flags=0
+write mode=0 protct=1 openok=1 writeok=1 err=1 flags=0
+write mode=1 protct=0 openok=0 writeok=0 err=2 flags=524353
+write mode=1 protct=0 openok=0 writeok=1 err=2 flags=524353
+write mode=1 protct=0 openok=1 writeok=0 err=3 flags=524353
+write mode=1 protct=0 openok=1 writeok=1 err=0 flags=524353
+write mode=1 protct=1 openok=0 writeok=0 err=1 flags=0
+write mode=1 protct=1 openok=0 writeok=1 err=1 flags=0
+write mode=1 protct=1 openok=1 writeok=0 err=1 flags=0
+write mode=1 protct=1 openok=1 writeok=1 err=1 flags=0
+write mode=2 protct=0 openok=0 writeok=0 err=2 flags=524865
+write mode=2 protct=0 openok=0 writeok=1 err=2 flags=524865
+write mode=2 protct=0 openok=1 writeok=0 err=3 flags=524865
+write mode=2 protct=0 openok=1 writeok=1 err=0 flags=524865
+write mode=2 protct=1 openok=0 writeok=0 err=1 flags=0
+write mode=2 protct=1 openok=0 writeok=1 err=1 flags=0
+write mode=2 protct=1 openok=1 writeok=0 err=1 flags=0
+write mode=2 protct=1 openok=1 writeok=1 err=1 flags=0
+write mode=3 protct=0 openok=0 writeok=0 err=2 flags=525377
+write mode=3 protct=0 openok=0 writeok=1 err=2 flags=525377
+write mode=3 protct=0 openok=1 writeok=0 err=3 flags=525377
+write mode=3 protct=0 openok=1 writeok=1 err=0 flags=525377
+write mode=3 protct=1 openok=0 writeok=0 err=1 flags=0
+write mode=3 protct=1 openok=0 writeok=1 err=1 flags=0
+write mode=3 protct=1 openok=1 writeok=0 err=1 flags=0
+write mode=3 protct=1 openok=1 writeok=1 err=1 flags=0
+write mode=4 protct=0 openok=0 writeok=0 err=2 flags=524865
+write mode=4 protct=0 openok=0 writeok=1 err=2 flags=524865
+write mode=4 protct=0 openok=1 writeok=0 err=3 flags=524865
+write mode=4 protct=0 openok=1 writeok=1 err=0 flags=524865
+write mode=4 protct=1 openok=0 writeok=0 err=1 flags=0
+write mode=4 protct=1 openok=0 writeok=1 err=1 flags=0
+write mode=4 protct=1 openok=1 writeok=0 err=1 flags=0
+write mode=4 protct=1 openok=1 writeok=1 err=1 flags=0
+read openok=0 readok=0 utf8ok=0 err=1 flags=524288
+read openok=0 readok=0 utf8ok=1 err=1 flags=524288
+read openok=0 readok=1 utf8ok=0 err=1 flags=524288
+read openok=0 readok=1 utf8ok=1 err=1 flags=524288
+read openok=1 readok=0 utf8ok=0 err=2 flags=524288
+read openok=1 readok=0 utf8ok=1 err=2 flags=524288
+read openok=1 readok=1 utf8ok=0 err=3 flags=524288
+read openok=1 readok=1 utf8ok=1 err=0 flags=524288
+truncate protct=0 len=-1 openok=0 truncok=0 err=2 flags=0
+truncate protct=0 len=-1 openok=0 truncok=1 err=2 flags=0
+truncate protct=0 len=-1 openok=1 truncok=0 err=2 flags=0
+truncate protct=0 len=-1 openok=1 truncok=1 err=2 flags=0
+truncate protct=1 len=-1 openok=0 truncok=0 err=1 flags=0
+truncate protct=1 len=-1 openok=0 truncok=1 err=1 flags=0
+truncate protct=1 len=-1 openok=1 truncok=0 err=1 flags=0
+truncate protct=1 len=-1 openok=1 truncok=1 err=1 flags=0
+truncate protct=0 len=0 openok=0 truncok=0 err=3 flags=524289
+truncate protct=0 len=0 openok=0 truncok=1 err=3 flags=524289
+truncate protct=0 len=0 openok=1 truncok=0 err=4 flags=524289
+truncate protct=0 len=0 openok=1 truncok=1 err=0 flags=524289
+truncate protct=1 len=0 openok=0 truncok=0 err=1 flags=0
+truncate protct=1 len=0 openok=0 truncok=1 err=1 flags=0
+truncate protct=1 len=0 openok=1 truncok=0 err=1 flags=0
+truncate protct=1 len=0 openok=1 truncok=1 err=1 flags=0
+truncate protct=0 len=3 openok=0 truncok=0 err=3 flags=524289
+truncate protct=0 len=3 openok=0 truncok=1 err=3 flags=524289
+truncate protct=0 len=3 openok=1 truncok=0 err=4 flags=524289
+truncate protct=0 len=3 openok=1 truncok=1 err=0 flags=524289
+truncate protct=1 len=3 openok=0 truncok=0 err=1 flags=0
+truncate protct=1 len=3 openok=0 truncok=1 err=1 flags=0
+truncate protct=1 len=3 openok=1 truncok=0 err=1 flags=0
+truncate protct=1 len=3 openok=1 truncok=1 err=1 flags=0
+fsync protct=0 openok=0 syncok=0 err=2 flags=524288
+fsync protct=0 openok=0 syncok=1 err=2 flags=524288
+fsync protct=0 openok=1 syncok=0 err=3 flags=524288
+fsync protct=0 openok=1 syncok=1 err=0 flags=524288
+fsync protct=1 openok=0 syncok=0 err=1 flags=0
+fsync protct=1 openok=0 syncok=1 err=1 flags=0
+fsync protct=1 openok=1 syncok=0 err=1 flags=0
+fsync protct=1 openok=1 syncok=1 err=1 flags=0
+chmod mode=-1 resolved=4095 protct=0 ok=0 err=2
+chmod mode=-1 resolved=4095 protct=0 ok=1 err=0
+chmod mode=-1 resolved=4095 protct=1 ok=0 err=1
+chmod mode=-1 resolved=4095 protct=1 ok=1 err=1
+chmod mode=0 resolved=0 protct=0 ok=0 err=2
+chmod mode=0 resolved=0 protct=0 ok=1 err=0
+chmod mode=0 resolved=0 protct=1 ok=0 err=1
+chmod mode=0 resolved=0 protct=1 ok=1 err=1
+chmod mode=1 resolved=1 protct=0 ok=0 err=2
+chmod mode=1 resolved=1 protct=0 ok=1 err=0
+chmod mode=1 resolved=1 protct=1 ok=0 err=1
+chmod mode=1 resolved=1 protct=1 ok=1 err=1
+chmod mode=420 resolved=420 protct=0 ok=0 err=2
+chmod mode=420 resolved=420 protct=0 ok=1 err=0
+chmod mode=420 resolved=420 protct=1 ok=0 err=1
+chmod mode=420 resolved=420 protct=1 ok=1 err=1
+chmod mode=511 resolved=511 protct=0 ok=0 err=2
+chmod mode=511 resolved=511 protct=0 ok=1 err=0
+chmod mode=511 resolved=511 protct=1 ok=0 err=1
+chmod mode=511 resolved=511 protct=1 ok=1 err=1
+chmod mode=4095 resolved=4095 protct=0 ok=0 err=2
+chmod mode=4095 resolved=4095 protct=0 ok=1 err=0
+chmod mode=4095 resolved=4095 protct=1 ok=0 err=1
+chmod mode=4095 resolved=4095 protct=1 ok=1 err=1
+chmod mode=4096 resolved=0 protct=0 ok=0 err=2
+chmod mode=4096 resolved=0 protct=0 ok=1 err=0
+chmod mode=4096 resolved=0 protct=1 ok=0 err=1
+chmod mode=4096 resolved=0 protct=1 ok=1 err=1
+chmod mode=8191 resolved=4095 protct=0 ok=0 err=2
+chmod mode=8191 resolved=4095 protct=0 ok=1 err=0
+chmod mode=8191 resolved=4095 protct=1 ok=0 err=1
+chmod mode=8191 resolved=4095 protct=1 ok=1 err=1
+chmod mode=-9223372036854775808 resolved=0 protct=0 ok=0 err=2
+chmod mode=-9223372036854775808 resolved=0 protct=0 ok=1 err=0
+chmod mode=-9223372036854775808 resolved=0 protct=1 ok=0 err=1
+chmod mode=-9223372036854775808 resolved=0 protct=1 ok=1 err=1
+stat rawmode=33188 size=0 mtime=-5 err=0 f0=0 f1=1 f2=0 f3=0 f4=0 f5=33188
+stat rawmode=33188 size=0 mtime=0 err=0 f0=0 f1=1 f2=0 f3=0 f4=0 f5=33188
+stat rawmode=33188 size=0 mtime=1577914445 err=0 f0=0 f1=1 f2=0 f3=0 f4=1577914445 f5=33188
+stat rawmode=33188 size=8 mtime=-5 err=0 f0=8 f1=1 f2=0 f3=0 f4=0 f5=33188
+stat rawmode=33188 size=8 mtime=0 err=0 f0=8 f1=1 f2=0 f3=0 f4=0 f5=33188
+stat rawmode=33188 size=8 mtime=1577914445 err=0 f0=8 f1=1 f2=0 f3=0 f4=1577914445 f5=33188
+stat rawmode=33188 size=4096 mtime=-5 err=0 f0=4096 f1=1 f2=0 f3=0 f4=0 f5=33188
+stat rawmode=33188 size=4096 mtime=0 err=0 f0=4096 f1=1 f2=0 f3=0 f4=0 f5=33188
+stat rawmode=33188 size=4096 mtime=1577914445 err=0 f0=4096 f1=1 f2=0 f3=0 f4=1577914445 f5=33188
+stat rawmode=16877 size=0 mtime=-5 err=0 f0=0 f1=0 f2=1 f3=0 f4=0 f5=16877
+stat rawmode=16877 size=0 mtime=0 err=0 f0=0 f1=0 f2=1 f3=0 f4=0 f5=16877
+stat rawmode=16877 size=0 mtime=1577914445 err=0 f0=0 f1=0 f2=1 f3=0 f4=1577914445 f5=16877
+stat rawmode=16877 size=8 mtime=-5 err=0 f0=8 f1=0 f2=1 f3=0 f4=0 f5=16877
+stat rawmode=16877 size=8 mtime=0 err=0 f0=8 f1=0 f2=1 f3=0 f4=0 f5=16877
+stat rawmode=16877 size=8 mtime=1577914445 err=0 f0=8 f1=0 f2=1 f3=0 f4=1577914445 f5=16877
+stat rawmode=16877 size=4096 mtime=-5 err=0 f0=4096 f1=0 f2=1 f3=0 f4=0 f5=16877
+stat rawmode=16877 size=4096 mtime=0 err=0 f0=4096 f1=0 f2=1 f3=0 f4=0 f5=16877
+stat rawmode=16877 size=4096 mtime=1577914445 err=0 f0=4096 f1=0 f2=1 f3=0 f4=1577914445 f5=16877
+stat rawmode=41471 size=0 mtime=-5 err=0 f0=0 f1=0 f2=0 f3=1 f4=0 f5=41471
+stat rawmode=41471 size=0 mtime=0 err=0 f0=0 f1=0 f2=0 f3=1 f4=0 f5=41471
+stat rawmode=41471 size=0 mtime=1577914445 err=0 f0=0 f1=0 f2=0 f3=1 f4=1577914445 f5=41471
+stat rawmode=41471 size=8 mtime=-5 err=0 f0=8 f1=0 f2=0 f3=1 f4=0 f5=41471
+stat rawmode=41471 size=8 mtime=0 err=0 f0=8 f1=0 f2=0 f3=1 f4=0 f5=41471
+stat rawmode=41471 size=8 mtime=1577914445 err=0 f0=8 f1=0 f2=0 f3=1 f4=1577914445 f5=41471
+stat rawmode=41471 size=4096 mtime=-5 err=0 f0=4096 f1=0 f2=0 f3=1 f4=0 f5=41471
+stat rawmode=41471 size=4096 mtime=0 err=0 f0=4096 f1=0 f2=0 f3=1 f4=0 f5=41471
+stat rawmode=41471 size=4096 mtime=1577914445 err=0 f0=4096 f1=0 f2=0 f3=1 f4=1577914445 f5=41471
+stat rawmode=0 size=0 mtime=-5 err=0 f0=0 f1=0 f2=0 f3=0 f4=0 f5=0
+stat rawmode=0 size=0 mtime=0 err=0 f0=0 f1=0 f2=0 f3=0 f4=0 f5=0
+stat rawmode=0 size=0 mtime=1577914445 err=0 f0=0 f1=0 f2=0 f3=0 f4=1577914445 f5=0
+stat rawmode=0 size=8 mtime=-5 err=0 f0=8 f1=0 f2=0 f3=0 f4=0 f5=0
+stat rawmode=0 size=8 mtime=0 err=0 f0=8 f1=0 f2=0 f3=0 f4=0 f5=0
+stat rawmode=0 size=8 mtime=1577914445 err=0 f0=8 f1=0 f2=0 f3=0 f4=1577914445 f5=0
+stat rawmode=0 size=4096 mtime=-5 err=0 f0=4096 f1=0 f2=0 f3=0 f4=0 f5=0
+stat rawmode=0 size=4096 mtime=0 err=0 f0=4096 f1=0 f2=0 f3=0 f4=0 f5=0
+stat rawmode=0 size=4096 mtime=1577914445 err=0 f0=4096 f1=0 f2=0 f3=0 f4=1577914445 f5=0
+stat rawmode=32768 size=0 mtime=-5 err=0 f0=0 f1=1 f2=0 f3=0 f4=0 f5=32768
+stat rawmode=32768 size=0 mtime=0 err=0 f0=0 f1=1 f2=0 f3=0 f4=0 f5=32768
+stat rawmode=32768 size=0 mtime=1577914445 err=0 f0=0 f1=1 f2=0 f3=0 f4=1577914445 f5=32768
+stat rawmode=32768 size=8 mtime=-5 err=0 f0=8 f1=1 f2=0 f3=0 f4=0 f5=32768
+stat rawmode=32768 size=8 mtime=0 err=0 f0=8 f1=1 f2=0 f3=0 f4=0 f5=32768
+stat rawmode=32768 size=8 mtime=1577914445 err=0 f0=8 f1=1 f2=0 f3=0 f4=1577914445 f5=32768
+stat rawmode=32768 size=4096 mtime=-5 err=0 f0=4096 f1=1 f2=0 f3=0 f4=0 f5=32768
+stat rawmode=32768 size=4096 mtime=0 err=0 f0=4096 f1=1 f2=0 f3=0 f4=0 f5=32768
+stat rawmode=32768 size=4096 mtime=1577914445 err=0 f0=4096 f1=1 f2=0 f3=0 f4=1577914445 f5=32768
+stat rawmode=8192 size=0 mtime=-5 err=0 f0=0 f1=0 f2=0 f3=0 f4=0 f5=8192
+stat rawmode=8192 size=0 mtime=0 err=0 f0=0 f1=0 f2=0 f3=0 f4=0 f5=8192
+stat rawmode=8192 size=0 mtime=1577914445 err=0 f0=0 f1=0 f2=0 f3=0 f4=1577914445 f5=8192
+stat rawmode=8192 size=8 mtime=-5 err=0 f0=8 f1=0 f2=0 f3=0 f4=0 f5=8192
+stat rawmode=8192 size=8 mtime=0 err=0 f0=8 f1=0 f2=0 f3=0 f4=0 f5=8192
+stat rawmode=8192 size=8 mtime=1577914445 err=0 f0=8 f1=0 f2=0 f3=0 f4=1577914445 f5=8192
+stat rawmode=8192 size=4096 mtime=-5 err=0 f0=4096 f1=0 f2=0 f3=0 f4=0 f5=8192
+stat rawmode=8192 size=4096 mtime=0 err=0 f0=4096 f1=0 f2=0 f3=0 f4=0 f5=8192
+stat rawmode=8192 size=4096 mtime=1577914445 err=0 f0=4096 f1=0 f2=0 f3=0 f4=1577914445 f5=8192
+stat rawmode=24576 size=0 mtime=-5 err=0 f0=0 f1=0 f2=0 f3=0 f4=0 f5=24576
+stat rawmode=24576 size=0 mtime=0 err=0 f0=0 f1=0 f2=0 f3=0 f4=0 f5=24576
+stat rawmode=24576 size=0 mtime=1577914445 err=0 f0=0 f1=0 f2=0 f3=0 f4=1577914445 f5=24576
+stat rawmode=24576 size=8 mtime=-5 err=0 f0=8 f1=0 f2=0 f3=0 f4=0 f5=24576
+stat rawmode=24576 size=8 mtime=0 err=0 f0=8 f1=0 f2=0 f3=0 f4=0 f5=24576
+stat rawmode=24576 size=8 mtime=1577914445 err=0 f0=8 f1=0 f2=0 f3=0 f4=1577914445 f5=24576
+stat rawmode=24576 size=4096 mtime=-5 err=0 f0=4096 f1=0 f2=0 f3=0 f4=0 f5=24576
+stat rawmode=24576 size=4096 mtime=0 err=0 f0=4096 f1=0 f2=0 f3=0 f4=0 f5=24576
+stat rawmode=24576 size=4096 mtime=1577914445 err=0 f0=4096 f1=0 f2=0 f3=0 f4=1577914445 f5=24576
+stat rawmode=49152 size=0 mtime=-5 err=0 f0=0 f1=0 f2=0 f3=0 f4=0 f5=49152
+stat rawmode=49152 size=0 mtime=0 err=0 f0=0 f1=0 f2=0 f3=0 f4=0 f5=49152
+stat rawmode=49152 size=0 mtime=1577914445 err=0 f0=0 f1=0 f2=0 f3=0 f4=1577914445 f5=49152
+stat rawmode=49152 size=8 mtime=-5 err=0 f0=8 f1=0 f2=0 f3=0 f4=0 f5=49152
+stat rawmode=49152 size=8 mtime=0 err=0 f0=8 f1=0 f2=0 f3=0 f4=0 f5=49152
+stat rawmode=49152 size=8 mtime=1577914445 err=0 f0=8 f1=0 f2=0 f3=0 f4=1577914445 f5=49152
+stat rawmode=49152 size=4096 mtime=-5 err=0 f0=4096 f1=0 f2=0 f3=0 f4=0 f5=49152
+stat rawmode=49152 size=4096 mtime=0 err=0 f0=4096 f1=0 f2=0 f3=0 f4=0 f5=49152
+stat rawmode=49152 size=4096 mtime=1577914445 err=0 f0=4096 f1=0 f2=0 f3=0 f4=1577914445 f5=49152
+statfail err=1 f0=0 f1=0 f2=0 f3=0 f4=0 f5=0
+follow rawmode=33188 ok1=1 ok0=0
+follow rawmode=16877 ok1=2 ok0=0
+follow rawmode=41471 ok1=3 ok0=0
+follow rawmode=0 ok1=3 ok0=0
+follow rawmode=32768 ok1=1 ok0=0
+follow rawmode=8192 ok1=3 ok0=0
+follow rawmode=24576 ok1=3 ok0=0
+follow rawmode=49152 ok1=3 ok0=0
+utf8 idx=0 bytes= valid=1 nul=0
+utf8 idx=1 bytes=97,98,99, valid=1 nul=0
+utf8 idx=2 bytes=255, valid=0 nul=0
+utf8 idx=3 bytes=195,169, valid=1 nul=0
+utf8 idx=4 bytes=195, valid=0 nul=0
+utf8 idx=5 bytes=195,40, valid=0 nul=0
+utf8 idx=6 bytes=192,128, valid=0 nul=0
+utf8 idx=7 bytes=224,128,128, valid=0 nul=0
+utf8 idx=8 bytes=224,160,128, valid=1 nul=0
+utf8 idx=9 bytes=237,160,128, valid=0 nul=0
+utf8 idx=10 bytes=237,159,191, valid=1 nul=0
+utf8 idx=11 bytes=238,128,128, valid=1 nul=0
+utf8 idx=12 bytes=240,128,128,128, valid=0 nul=0
+utf8 idx=13 bytes=240,144,128,128, valid=1 nul=0
+utf8 idx=14 bytes=244,143,191,191, valid=1 nul=0
+utf8 idx=15 bytes=244,144,128,128, valid=0 nul=0
+utf8 idx=16 bytes=245,128,128,128, valid=0 nul=0
+utf8 idx=17 bytes=97,00,98, valid=1 nul=1
+utf8 idx=18 bytes=226,130,172, valid=1 nul=0
+utf8 idx=19 bytes=226,82, valid=0 nul=0
