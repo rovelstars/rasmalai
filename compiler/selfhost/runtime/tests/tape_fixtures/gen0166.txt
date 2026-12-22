@@ -1,0 +1,8 @@
+OK nodes=3 strings=0 keys=0 keyends=0
+W0 0000000000000205
+W1 0000000000000002
+W2 0000000100000001
+S:
+K:
+E:
+WRITE:[0,true]

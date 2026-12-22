@@ -1,0 +1,2 @@
+ERR depth=0 offset=10 msg=expected , or ]
+ERRTEXT:json parse error: expected , or ] at offset 10

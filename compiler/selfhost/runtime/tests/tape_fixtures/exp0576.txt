@@ -1,0 +1,6 @@
+OK nodes=1 strings=0 keys=0 keyends=0
+W0 ffff05c500000002
+S:
+K:
+E:
+WRITE:-64059

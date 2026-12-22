@@ -1,0 +1,2 @@
+ERR depth=0 offset=3 msg=unexpected character
+ERRTEXT:json parse error: unexpected character at offset 3

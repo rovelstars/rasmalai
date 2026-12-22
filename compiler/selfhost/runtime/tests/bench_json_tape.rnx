@@ -1,0 +1,50 @@
+//! Perf smoke for tape build plus canonical write. Reads
+//! target/10b-out/bench.json (a roughly 512 KiB JSON document built by
+//! the oracle script) when present and skips silently otherwise, so the
+//! suite stays green on a clean checkout. Method and numbers are in
+//! ../README.md.
+import { JsonTape } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Clock } from "@std/time";
+import { ByteBuffer } from "@std/bytes";
+
+test fn benchTapeBuildAndWrite() {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/../../../target/10b-out/bench.json");
+    candidates.push(Env.cwd() + "/../../target/10b-out/bench.json");
+    candidates.push(Env.cwd() + "/target/10b-out/bench.json");
+    let input = ByteBuffer.allocate(0);
+    let found = false;
+    let i = 0;
+    while i < candidates.length() {
+        let read = fs.readBytes(candidates[i]);
+        if read.isOk() {
+            input = read.unwrap();
+            found = true;
+            break;
+        }
+        i = i + 1;
+    }
+    if !found {
+        println!("bench skipped: bench.json missing");
+        assert(true, "skip");
+        return;
+    }
+    let probe = JsonTape.parseTape(input);
+    assert(probe.ok, "bench document parses");
+    let iters = 20;
+    let start = Clock.mono();
+    let acc = 0;
+    let round = 0;
+    while round < iters {
+        let res = JsonTape.parseTape(input);
+        assert(res.ok, "bench parse ok");
+        let text = JsonTape.writeDoc(res.doc, 0);
+        acc = acc + text.length();
+        round = round + 1;
+    }
+    let elapsed = Clock.mono().nanos - start.nanos;
+    println!("rnx tapeBuildWrite iters=20 bytes=" + input.length().toString() + " out_acc=" + acc.toString() + " elapsed_ms=" + (elapsed / 1000000).toString());
+    assert(acc > 0, "empty bench");
+}

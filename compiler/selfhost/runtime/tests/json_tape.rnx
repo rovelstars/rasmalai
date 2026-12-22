@@ -1,0 +1,430 @@
+//! Tests ported 1:1 loBound the #[cfg(test)] module in
+//! compiler/runtime/src/json_tape.rs (16 tests), with these adaptations:
+//!
+//! - `typedStringRuns` is deferred with parse_typed/TypedVal (see README).
+//! - `numericDocDoesNotRetainStringCapacity` asserts the string pool is
+//!   empty; Vec capacity is not observable through rnx arrays.
+//! - Handle tests use an explicit TapeHandleTable instance instead of the
+//!   Rust global registry + TLS fast slot (same refcount arithmetic).
+//! - Find-key absence is -1 here, where Rust returns None.
+//! - Braces inside string literals use the \u{7b} / \u{7d} escapes, and
+//!   backslash-built expected texts use the bs() helper, per the rnx
+//!   string-literal pitfalls recorded in the runtime README.
+import {
+    JsonDoc,
+    JsonTape,
+    TapeHandleTable
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn bytesOf(text: String): ByteBuffer {
+    return ByteBuffer.fromString(text);
+}
+
+fn byteArr(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn bs(): String {
+    return ByteBuffer.fromArray([92]).readString(0, 1);
+}
+
+fn parseOk(text: String): JsonDoc {
+    let res = JsonTape.parseTape(bytesOf(text));
+    assert(res.ok, "parse should succeed: " + text + " err " + res.error.msg + " at " + res.error.offset.toString());
+    return res.doc;
+}
+
+fn parseErr(text: String): Bool {
+    let res = JsonTape.parseTape(bytesOf(text));
+    return !res.ok;
+}
+
+fn rootTag(doc: JsonDoc): Int {
+    return JsonTape.tagAt(doc, 0);
+}
+
+fn repeatText(text: String, n: Int): String {
+    let out = "";
+    let i = 0;
+    while i < n {
+        out = out + text;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn objectKeys(doc: JsonDoc): Array<String> {
+    let out: Array<String> = [];
+    let cur = 1;
+    let left = JsonTape.objectCount(doc, 0);
+    while left > 0 {
+        let k = cur;
+        let v = k + 1;
+        out.push(JsonTape.keyTextAt(doc, k));
+        cur = v + JsonTape.nodeWords(doc, v);
+        left = left - 1;
+    }
+    return out;
+}
+
+fn sumInts(doc: JsonDoc, idx: Int): Int {
+    let tag = JsonTape.tagAt(doc, idx);
+    let total = 0;
+    if tag == 2 {
+        return JsonTape.intAt(doc, idx);
+    }
+    if tag == 5 {
+        let cur = idx + 1;
+        let left = JsonTape.arrayCount(doc, idx);
+        while left > 0 {
+            total = total + sumInts(doc, cur);
+            cur = cur + JsonTape.nodeWords(doc, cur);
+            left = left - 1;
+        }
+        return total;
+    }
+    if tag == 6 {
+        let cur2 = idx + 1;
+        let left2 = JsonTape.objectCount(doc, idx);
+        while left2 > 0 {
+            let v = cur2 + 1;
+            total = total + sumInts(doc, v);
+            cur2 = v + JsonTape.nodeWords(doc, v);
+            left2 = left2 - 1;
+        }
+        return total;
+    }
+    return 0;
+}
+
+fn countNodes(doc: JsonDoc, idx: Int): Int {
+    let tag = JsonTape.tagAt(doc, idx);
+    if tag == 5 {
+        let total = 1;
+        let cur = idx + 1;
+        let left = JsonTape.arrayCount(doc, idx);
+        while left > 0 {
+            total = total + countNodes(doc, cur);
+            cur = cur + JsonTape.nodeWords(doc, cur);
+            left = left - 1;
+        }
+        return total;
+    }
+    if tag == 6 {
+        let total2 = 1;
+        let cur2 = idx + 1;
+        let left2 = JsonTape.objectCount(doc, idx);
+        while left2 > 0 {
+            let v = cur2 + 1;
+            total2 = total2 + 1;
+            total2 = total2 + countNodes(doc, v);
+            cur2 = v + JsonTape.nodeWords(doc, v);
+            left2 = left2 - 1;
+        }
+        return total2;
+    }
+    return JsonTape.nodeWords(doc, idx);
+}
+
+test fn scalars() {
+    assert(rootTag(parseOk("null")) == 0, "null tag");
+    assert(rootTag(parseOk("true")) == 1, "bool tag");
+    assert(JsonTape.boolAt(parseOk("true"), 0), "bool value");
+    assert(JsonTape.intAt(parseOk("12345"), 0) == 12345, "int 12345");
+    assert(JsonTape.intAt(parseOk("-7"), 0) == -7, "int -7");
+    assert(JsonTape.floatAt(parseOk("3.1415"), 0) == 3.1415, "float 3.1415");
+    assert(rootTag(parseOk("3.0")) == 3, "float tag");
+    let d = parseOk("\"hello\"");
+    assert(JsonTape.strTextAt(d, 0) == "hello", "string hello");
+}
+
+test fn keyOrderMixedLengths() {
+    let doc = parseOk("\u{7b}\"name\":\"a\",\"version\":1,\"features\":[],\"meta\":\u{7b}\u{7d},\"a\":0,\"abcdefghij\":1,\"abcdefghi\":2\u{7d}");
+    let keys = objectKeys(doc);
+    let sorted: Array<String> = [];
+    sorted.push("a");
+    sorted.push("abcdefghi");
+    sorted.push("abcdefghij");
+    sorted.push("features");
+    sorted.push("meta");
+    sorted.push("name");
+    sorted.push("version");
+    assert(keys.length() == sorted.length(), "key count");
+    let i = 0;
+    while i < sorted.length() {
+        assert(keys[i] == sorted[i], "key order " + i.toString() + " got " + keys[i]);
+        i = i + 1;
+    }
+}
+
+test fn nestedSortedLastWins() {
+    let doc = parseOk("\u{7b}\"b\":1,\"a\":2,\"b\":3\u{7d}");
+    assert(JsonTape.objectCount(doc, 0) == 2, "object count 2");
+    assert(doc.keyEnds.length() == 2, "key ends 2");
+    let k0 = JsonTape.objectKeyAt(doc, 0, 0);
+    assert(JsonTape.keyTextAt(doc, k0) == "a", "first key a");
+    let vb = JsonTape.findKey(doc, 0, byteArr("b"));
+    assert(vb >= 0, "find b");
+    assert(JsonTape.intAt(doc, vb) == 3, "b last wins 3");
+    let arr = parseOk("[1,[2,3],\u{7b}\"x\":null\u{7d}]");
+    assert(JsonTape.arrayCount(arr, 0) == 3, "array count 3");
+}
+
+test fn escapesUnicode() {
+    let doc = parseOk("\u{7b}\"q\":\"a\\\"b\\\\c\\nd\",\"e\":\"\\u00e9\\uD83D\\uDE00\"\u{7d}");
+    let q = JsonTape.findKey(doc, 0, byteArr("q"));
+    assert(q >= 0, "find q");
+    assert(JsonTape.strTextAt(doc, q) == "a\"b\\c\nd", "q text");
+    let e = JsonTape.findKey(doc, 0, byteArr("e"));
+    assert(e >= 0, "find e");
+    assert(JsonTape.strTextAt(doc, e) == "\u{e9}\u{1f600}", "e text");
+}
+
+test fn rejectsInvalid() {
+    let bad: Array<String> = [];
+    bad.push("\u{7b}unquoted: 1\u{7d}");
+    bad.push("[");
+    bad.push("\u{7b}\"a\":\u{7d}");
+    bad.push("[1,]");
+    bad.push("\u{7b}\"a\" 1\u{7d}");
+    bad.push("[01]");
+    bad.push("[1.]");
+    bad.push("[.5]");
+    bad.push("[1e]");
+    bad.push("[+1]");
+    bad.push("\"\\uD83D\"");
+    bad.push("\"\u{1}\"");
+    bad.push("nul");
+    bad.push("[1 2]");
+    bad.push("\u{7b}\"a\":1\u{7d} trailing");
+    bad.push("");
+    bad.push("[[]]]");
+    let i = 0;
+    while i < bad.length() {
+        assert(parseErr(bad[i]), "should reject case " + i.toString());
+        i = i + 1;
+    }
+}
+
+test fn depthLimit() {
+    let deep = repeatText("[", 70) + repeatText("]", 70);
+    let res = JsonTape.parseTape(bytesOf(deep));
+    assert(!res.ok, "deep should fail");
+    assert(res.error.isDepth, "depth error kind");
+    assert(res.error.msg == "json max depth exceeded", "depth message");
+    let at64 = repeatText("[", 63) + repeatText("]", 63);
+    assert(!parseErr(at64), "63 levels ok");
+    let at65 = repeatText("[", 64) + repeatText("]", 64);
+    assert(!parseErr(at65), "64 levels ok");
+}
+
+test fn numbersEdge() {
+    assert(JsonTape.intAt(parseOk("0"), 0) == 0, "zero");
+    assert(rootTag(parseOk("9223372036854775807")) == 2, "i64 max int tag");
+    assert(rootTag(parseOk("9223372036854775808")) == 3, "i64 max plus one float tag");
+    assert(rootTag(parseOk("1e3")) == 3, "1e3 float tag");
+    assert(JsonTape.floatAt(parseOk("-0.5e-2"), 0) == -0.005, "small float");
+    assert(JsonTape.intAt(parseOk("-9223372036854775808"), 0) == -9223372036854775807 - 1, "i64 min");
+    assert(JsonTape.floatAt(parseOk("0.1"), 0).toBits() == (0.1).toBits(), "0.1 bits");
+    assert(JsonTape.floatAt(parseOk("5e-324"), 0).toBits() == 1, "min subnormal bits");
+    assert(parseErr("1e400"), "overflow to infinity is invalid number");
+}
+
+test fn writeCanonicalExact() {
+    assert(JsonTape.writeDoc(parseOk("null"), 0) == "null", "write null");
+    assert(JsonTape.writeDoc(parseOk("true"), 0) == "true", "write true");
+    assert(JsonTape.writeDoc(parseOk("12345"), 0) == "12345", "write 12345");
+    assert(JsonTape.writeDoc(parseOk("-7"), 0) == "-7", "write -7");
+    assert(JsonTape.writeDoc(parseOk("3.1415"), 0) == "3.1415", "write 3.1415");
+    assert(JsonTape.writeDoc(parseOk("3.0"), 0) == "3.0", "write 3.0");
+    assert(JsonTape.writeDoc(parseOk("1e3"), 0) == "1000.0", "write 1e3");
+    assert(JsonTape.writeDoc(parseOk("\"hello world\""), 0) == "\"hello world\"", "write hello");
+    let big = JsonTape.writeDoc(parseOk("\u{7b}\"name\":\"Rasmalai\",\"version\":1,\"features\":[\"fast\",\"arc\",\"mio\"],\"meta\":\u{7b}\"ok\":true\u{7d}\u{7d}"), 0);
+    assert(big == "\u{7b}\"features\":[\"fast\",\"arc\",\"mio\"],\"meta\":\u{7b}\"ok\":true\u{7d},\"name\":\"Rasmalai\",\"version\":1\u{7d}", "write big object");
+    assert(JsonTape.writeDoc(parseOk("\u{7b}\"b\":1,\"a\":2,\"b\":3\u{7d}"), 0) == "\u{7b}\"a\":2,\"b\":3\u{7d}", "write dedup");
+    assert(JsonTape.writeDoc(parseOk("\u{7b}\"q\":\"a\\\"b\\\\c\\nd\",\"tab\":\"x\\ty\"\u{7d}"), 0) == "\u{7b}\"q\":\"a\\\"b\\\\c\\nd\",\"tab\":\"x\\ty\"\u{7d}", "write escapes");
+    assert(JsonTape.writeDoc(parseOk("\u{7b}\"e\":\"\\u00e9\\uD83D\\uDE00\"\u{7d}"), 0) == "\u{7b}\"e\":\"\u{e9}\u{1f600}\"\u{7d}", "write unicode");
+    assert(JsonTape.writeDoc(parseOk("[]"), 0) == "[]", "write empty array");
+    assert(JsonTape.writeDoc(parseOk("\u{7b}\u{7d}"), 0) == "\u{7b}\u{7d}", "write empty object");
+    assert(JsonTape.writeDoc(parseOk("[1,[2,3],\u{7b}\"x\":null\u{7d}]"), 0) == "[1,[2,3],\u{7b}\"x\":null\u{7d}]", "write nested");
+}
+
+test fn writeNumbersExact() {
+    assert(JsonTape.writeDoc(parseOk("0"), 0) == "0", "write 0");
+    assert(JsonTape.writeDoc(parseOk("9223372036854775807"), 0) == "9223372036854775807", "write i64 max");
+    assert(JsonTape.writeDoc(parseOk("9223372036854775808"), 0) == "9223372036854775808.0", "write float big");
+    assert(JsonTape.writeDoc(parseOk("-9223372036854775808"), 0) == "-9223372036854775808", "write i64 min");
+    assert(JsonTape.writeDoc(parseOk("-0.0"), 0) == "-0.0", "write neg zero");
+    assert(JsonTape.writeDoc(parseOk("1.5"), 0) == "1.5", "write 1.5");
+    assert(JsonTape.writeDoc(parseOk("-0.5e-2"), 0) == "-0.005", "write small");
+}
+
+test fn writeControlEscapesExact() {
+    let b = bs();
+    let input = "\"" + b + "u0001" + b + "u001f\"";
+    let expected = "\"" + b + "u0001" + b + "u001f\"";
+    assert(JsonTape.writeDoc(parseOk(input), 0) == expected, "write controls");
+    let input2 = "\"" + b + "b" + b + "f\"";
+    let expected2 = "\"" + b + "b" + b + "f\"";
+    assert(JsonTape.writeDoc(parseOk(input2), 0) == expected2, "write bf");
+}
+
+test fn escapedThenPlainRuns() {
+    let doc = parseOk("\u{7b}\"s\":\"ab\\ncdefghij\",\"u\":\"x\\u00e9yz\",\"q\":\"a\\\"bcd\"\u{7d}");
+    let s = JsonTape.findKey(doc, 0, byteArr("s"));
+    assert(s >= 0, "find s");
+    assert(JsonTape.strTextAt(doc, s) == "ab\ncdefghij", "s text");
+    let u = JsonTape.findKey(doc, 0, byteArr("u"));
+    assert(u >= 0, "find u");
+    assert(JsonTape.strTextAt(doc, u) == "x\u{e9}yz", "u text");
+    let q = JsonTape.findKey(doc, 0, byteArr("q"));
+    assert(q >= 0, "find q");
+    assert(JsonTape.strTextAt(doc, q) == "a\"bcd", "q text");
+    let big = "[\"" + repeatText("a", 5000) + "\\n" + repeatText("b", 5000) + "\"]";
+    let bigDoc = parseOk(big);
+    let first = JsonTape.arrayElemAt(bigDoc, 0, 0);
+    assert(JsonTape.strLen(bigDoc, first) == 10001, "big string length");
+    assert(JsonTape.strByteAt(bigDoc, first, 5000) == 10, "big string newline");
+}
+
+test fn numericDocDoesNotRetainStrings() {
+    let input = "[";
+    let i = 0;
+    while i < 50000 {
+        if i > 0 {
+            input = input + ",";
+        }
+        input = input + "12345";
+        i = i + 1;
+    }
+    input = input + "]";
+    let doc = parseOk(input);
+    assert(doc.strings.length() == 0, "no string bytes retained");
+    assert(doc.words.length() == 50001, "node count");
+}
+
+test fn internKeyRebuildsIndexWithoutCopyingKeys() {
+    let doc = parseOk("\u{7b}\"alpha\":1\u{7d}");
+    doc.keyIndex.clear();
+    assert(JsonTape.internKey(doc, byteArr("alpha")) == 0, "alpha rebuilds to 0");
+    assert(JsonTape.internKey(doc, byteArr("beta")) == 1, "beta takes 1");
+    assert(JsonTape.internKey(doc, byteArr("alpha")) == 0, "alpha again 0");
+    assert(doc.keyEnds.length() == 2, "two keys total");
+}
+
+test fn materializeSameDocReusesIdAndReleaseRemovesIt() {
+    let table = new TapeHandleTable();
+    let d1 = parseOk("\u{7b}\"a\":1\u{7d}");
+    let h1 = table.materialize(d1, 0);
+    let h2 = table.materialize(d1, 0);
+    assert(h1 == h2, "same handle reused");
+    assert(table.isHandle(h1), "is handle");
+    assert(table.resolveRoot(h1) == 0, "resolve root 0");
+    let d2 = parseOk("\u{7b}\"b\":2\u{7d}");
+    let hOther = table.materialize(d2, 0);
+    assert(TapeHandleTable.idOf(hOther) != TapeHandleTable.idOf(h1), "other doc other id");
+    assert(table.release(h1) == false, "first release keeps alive");
+    assert(table.release(h2) == true, "second release removes");
+    assert(!table.isHandle(h1), "no longer handle");
+    let h3 = table.materialize(d1, 0);
+    assert(TapeHandleTable.idOf(h3) != TapeHandleTable.idOf(h1), "rematerialize new id");
+    assert(table.resolveRoot(h3) >= 0, "resolve new handle");
+    assert(table.release(h3) == true, "release new handle");
+    assert(table.release(hOther) == true, "release other");
+}
+
+test fn retainKeepsDocAliveUntilBalancedRelease() {
+    let table = new TapeHandleTable();
+    let d = parseOk("\u{7b}\"a\":1\u{7d}");
+    let h = table.materialize(d, 0);
+    assert(TapeHandleTable.hasMagic(h), "handle magic");
+    assert(!TapeHandleTable.hasMagic(0), "zero has no magic");
+    assert(table.retain(h), "retain ok");
+    assert(table.release(h) == false, "release after retain keeps");
+    assert(table.isHandle(h), "still handle");
+    assert(table.release(h) == true, "balanced release removes");
+    assert(!table.isHandle(h), "no longer handle");
+    assert(!table.retain(h), "retain after removal fails");
+}
+
+test fn multiPassTraversalKeepsDocAlive() {
+    let table = new TapeHandleTable();
+    let doc = parseOk("\u{7b}\"b\":[1,2,\u{7b}\"c\":3\u{7d}],\"a\":4\u{7d}");
+    let h = table.materialize(doc, 0);
+    assert(table.retain(h), "retain for extra roundIdx");
+    let roundIdx = 0;
+    while roundIdx < 3 {
+        let root = table.resolveRoot(h);
+        assert(root == 0, "resolve root each roundIdx");
+        assert(sumInts(doc, root) == 10, "sum roundIdx " + roundIdx.toString());
+        assert(countNodes(doc, root) == 10, "count roundIdx " + roundIdx.toString());
+        roundIdx = roundIdx + 1;
+    }
+    let vb = JsonTape.findKey(doc, 0, byteArr("b"));
+    assert(vb >= 0, "partial read find b");
+    assert(sumInts(doc, vb) == 6, "partial subtree sum");
+    assert(sumInts(doc, 0) == 10, "full traversal after partial");
+    assert(table.release(h) == false, "release one ref keeps doc");
+    assert(table.resolveRoot(h) == 0, "still resolvable");
+    assert(sumInts(doc, 0) == 10, "traverse after release");
+    assert(table.release(h) == true, "final release removes");
+    assert(table.resolveRoot(h) == -1, "unresolvable after final release");
+}
+
+test fn sharedHandlesBothTraverse() {
+    let table = new TapeHandleTable();
+    let doc = parseOk("\u{7b}\"outer\":\u{7b}\"inner\":[10,20]\u{7d},\"n\":5\u{7d}");
+    let hRoot = table.materialize(doc, 0);
+    let hInner = table.materialize(doc, JsonTape.objectValAt(doc, 0, 1));
+    assert(TapeHandleTable.idOf(hRoot) == TapeHandleTable.idOf(hInner), "same doc same id");
+    assert(TapeHandleTable.rootOf(hInner) == JsonTape.objectValAt(doc, 0, 1), "subroot recorded");
+    assert(table.retain(hRoot), "retain root handle");
+    let round = 0;
+    while round < 2 {
+        assert(sumInts(doc, table.resolveRoot(hRoot)) == 35, "root traversal");
+        assert(sumInts(doc, table.resolveRoot(hInner)) == 30, "inner traversal");
+        round = round + 1;
+    }
+    assert(table.release(hRoot) == false, "root release 1");
+    assert(table.release(hInner) == false, "inner release 2");
+    assert(table.isHandle(hRoot), "doc alive with one ref left");
+    assert(table.refCountOf(hRoot) == 1, "one ref left");
+    assert(table.release(hRoot) == true, "last release removes");
+    assert(!table.isHandle(hInner), "inner handle gone too");
+}
+
+test fn errorThenRetry() {
+    let bad = JsonTape.parseErrorText(bytesOf("[1,"));
+    assert(bad == "json parse error: unexpected end at offset 3", "tryParse style error text got " + bad);
+    let good = JsonTape.parseErrorText(bytesOf("[1,2]"));
+    assert(good == "", "valid input gives empty error");
+    let doc = parseOk("[1,2]");
+    assert(JsonTape.arrayCount(doc, 0) == 2, "retry parse works");
+    let deep = JsonTape.parseErrorText(bytesOf(repeatText("[", 70) + repeatText("]", 70)));
+    assert(deep == "json max depth exceeded", "depth error text");
+    let doc2 = parseOk("\u{7b}\"again\":true\u{7d}");
+    let v = JsonTape.findKey(doc2, 0, byteArr("again"));
+    assert(v >= 0 && JsonTape.boolAt(doc2, v), "fresh parse after errors");
+}
+
+test fn invalidUtf8StringWritesInvalidPlaceholder() {
+    let input = ByteBuffer.fromArray([34, 255, 34]);
+    let res = JsonTape.parseTape(input);
+    assert(res.ok, "raw byte string parses");
+    assert(JsonTape.writeDoc(res.doc, 0) == "\"<invalid>\"", "invalid placeholder");
+    assert(JsonTape.strByteAt(res.doc, 0, 0) == 255, "raw byte preserved");
+}
+
+test fn wordPackingMatchesRustLayout() {
+    let w = JsonTape.mkWord(4, 5, 9);
+    assert(w == 38654706948, "packed word value");
+    assert(JsonTape.tagOfWord(w) == 4, "tag roundtrip");
+    assert(JsonTape.auxOfWord(w) == 5, "aux roundtrip");
+    assert(JsonTape.payloadOfWord(w) == 9, "payload roundtrip");
+    let doc = parseOk("\u{7b}\"a\":1\u{7d}");
+    assert(JsonTape.wordAt(doc, 0) == 262, "object header word");
+    assert(JsonTape.wordAt(doc, 1) == 263, "key word tag7 aux1 payload0");
+    let joined = JsonTape.wordAt(parseOk("true"), 0);
+    assert(joined == 4294967297, "bool word");
+}

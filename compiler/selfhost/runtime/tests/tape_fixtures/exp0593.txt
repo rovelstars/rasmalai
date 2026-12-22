@@ -1,0 +1,6 @@
+OK nodes=1 strings=8 keys=0 keyends=0
+W0 0000000000000804
+S:7461620968657265
+K:
+E:
+WRITE:"tab\there"

@@ -1,0 +1,2 @@
+ERR depth=0 offset=0 msg=invalid number
+ERRTEXT:json parse error: invalid number at offset 0

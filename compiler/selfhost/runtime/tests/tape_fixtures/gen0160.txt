@@ -1,0 +1,7 @@
+OK nodes=2 strings=0 keys=0 keyends=0
+W0 0000000080000002
+W1 0582b2bffd9974e4
+S:
+K:
+E:
+WRITE:397076254825215204

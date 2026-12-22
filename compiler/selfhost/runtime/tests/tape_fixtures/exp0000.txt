@@ -1,0 +1,2 @@
+ERR depth=0 offset=0 msg=unexpected end
+ERRTEXT:json parse error: unexpected end at offset 0

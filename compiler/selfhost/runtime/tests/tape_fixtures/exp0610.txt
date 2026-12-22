@@ -1,0 +1,2 @@
+ERR depth=0 offset=0 msg=invalid literal
+ERRTEXT:json parse error: invalid literal at offset 0

@@ -1,0 +1,2 @@
+ERR depth=0 offset=9 msg=unterminated string
+ERRTEXT:json parse error: unterminated string at offset 9

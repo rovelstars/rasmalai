@@ -1,0 +1,2 @@
+ERR depth=0 offset=7 msg=bad unicode escape
+ERRTEXT:json parse error: bad unicode escape at offset 7

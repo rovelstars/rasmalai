@@ -1,0 +1,6 @@
+OK nodes=1 strings=7 keys=0 keyends=0
+W0 0000000000000704
+S:6122625c630a64
+K:
+E:
+WRITE:"a\"b\\c\nd"

@@ -1,0 +1,76 @@
+//! Phase 10b gated dump harness. With RNX_10B_DUMP_DIR set, writes the
+//! tape dump of every fixture (the 667 scanner inputs and the generated
+//! documents) into that directory for byte comparison against the Rust
+//! oracle (`target/10b-out/oracle dump <file>`); without the variable
+//! this test is a no-op beyond resolving the fixture root. The always-on
+//! equivalent is json_tape_oracle.rnx against the committed dumps.
+import {
+    JsonTape
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn testsRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "tape_fixtures/exp0000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    let tail = digits.slice(idx % 10, idx % 10 + 1);
+    let n = idx / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    return tail;
+}
+
+test fn tapeEvidenceDumpsWhenGated() {
+    let dir = Env.get("RNX_10B_DUMP_DIR");
+    let root = testsRoot();
+    if dir == "" {
+        let probe = fs.readBytes(root + "tape_fixtures/exp0000.txt");
+        assert(probe.isOk(), "fixture root resolvable");
+        return;
+    }
+    fs.mkdirAll(dir);
+    let idx = 0;
+    let more = true;
+    while more {
+        let binResult = fs.readBytes(root + "fixtures/case" + caseName(idx) + ".bin");
+        if binResult.isOk() {
+            let text = JsonTape.dumpText(binResult.unwrap());
+            let w = fs.writeText(dir + "/exp" + caseName(idx) + ".txt", text, .Overwrite);
+            assert(w.isOk(), "evidence write case " + idx.toString());
+            idx = idx + 1;
+        } else {
+            more = false;
+        }
+    }
+    let g = 0;
+    let moreGen = true;
+    while moreGen {
+        let binResult2 = fs.readBytes(root + "tape_fixtures/gen" + caseName(g) + ".bin");
+        if binResult2.isOk() {
+            let text2 = JsonTape.dumpText(binResult2.unwrap());
+            let w2 = fs.writeText(dir + "/gen" + caseName(g) + ".txt", text2, .Overwrite);
+            assert(w2.isOk(), "evidence write gen " + g.toString());
+            g = g + 1;
+        } else {
+            moreGen = false;
+        }
+    }
+}

@@ -1,0 +1,2 @@
+ERR depth=0 offset=38 msg=trailing characters
+ERRTEXT:json parse error: trailing characters at offset 38

@@ -1,0 +1,2 @@
+ERR depth=0 offset=5 msg=expected structural character
+ERRTEXT:json parse error: expected structural character at offset 5

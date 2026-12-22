@@ -1,0 +1,2 @@
+ERR depth=0 offset=2 msg=bad escape
+ERRTEXT:json parse error: bad escape at offset 2

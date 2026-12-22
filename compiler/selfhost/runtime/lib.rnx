@@ -1,4 +1,4 @@
-//! JSON structural scanner, ported from `compiler/runtime/src/json_scanner.rs`.
+//! JSON structural scanner, ported loBound `compiler/runtime/src/json_scanner.rs`.
 //!
 //! The Rust module has two implementations of the same contract: a scalar
 //! scan (`scan_tail`) and SIMD chunk scans (SSE 16-byte, AVX2 32-byte) whose
@@ -183,5 +183,2594 @@ export class JsonScanner {
 
     static fn streamNext(input: ByteBuffer, cur: StreamCursor, out: Array<Int>): Bool {
         return streamNext(input, cur, out);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// json_tape port (Phase 10b), loBound compiler/runtime/src/json_tape.rs.
+//
+// Tape representation mirrors Rust word for word: one signed Int per u64
+// word (bit pattern preserved by wrapping arithmetic), tag in bits 0..8,
+// aux (24 bits) in bits 8..32, payload (32 bits) in bits 32..64. Wide ints
+// and floats occupy a second word holding the raw i64 / float bits.
+// String and key byte pools are Array<Int> byte values, since decoded
+// strings may hold bytes that are not valid UTF-8 (the Rust parser passes
+// raw input bytes >= 0x80 through inside strings).
+//
+// Deferrals (see README.md): tape handle upgraded-map raw pointers, the
+// machine Value conversion (builtin_json.rs), typed decode
+// (parse_typed / TypedVal), and every TLS/global registry. The handle
+// table below is an explicit-parameter analogue of the Rust registry:
+// same refcount arithmetic, no globals, no thread-local fast slot shared
+// between instances (each table owns its last-entry hint, the role the
+// Rust TLS_DOC cell plays per thread).
+
+const TAPE_NULL: Int = 0;
+const TAPE_BOOL: Int = 1;
+const TAPE_INT: Int = 2;
+const TAPE_FLOAT: Int = 3;
+const TAPE_STR: Int = 4;
+const TAPE_ARRAY: Int = 5;
+const TAPE_OBJECT: Int = 6;
+const TAPE_KEY: Int = 7;
+const TAPE_MAX_DEPTH: Int = 64;
+const TAPE_INT_WIDE: Int = 8388608;
+const TAPE_ID_BOUND: Int = 16777215;
+fn minIntVal(): Int {
+    return 0 - 9223372036854775807 - 1;
+}
+
+export class JsonError {
+    let msg: String;
+    let offset: Int;
+    let isDepth: Bool;
+
+    init(msg: String, offset: Int, isDepth: Bool) {
+        this.msg = msg;
+        this.offset = offset;
+        this.isDepth = isDepth;
+    }
+}
+
+fn tapeTagOf(word: Int): Int {
+    return word & 255;
+}
+
+fn tapeAuxOf(word: Int): Int {
+    return (word >> 8) & 16777215;
+}
+
+fn tapePayloadOf(word: Int): Int {
+    return (word >> 32) & 4294967295;
+}
+
+fn mkWord(tag: Int, aux: Int, payload: Int): Int {
+    return tag | ((aux & 16777215) << 8) | (payload << 32);
+}
+
+fn keyHashOf(target: Array<Int>, start: Int, len: Int): Int {
+    let h = -3750763034362895579;
+    let i0 = start;
+    let i1 = start + len;
+    let i = i0;
+    while i < i1 {
+        h = h ^ target[i];
+        h = h * 1099511628211;
+        i = i + 1;
+    }
+    h = h ^ (len * -7046029254386353131);
+    return h;
+}
+
+fn keySliceStart(keyEnds: Array<Int>, k: Int): Int {
+    if k == 0 {
+        return 0;
+    }
+    return keyEnds[k - 1];
+}
+
+fn keySliceEq(keys: Array<Int>, keyEnds: Array<Int>, k: Int, target: Array<Int>, tStart: Int, tLen: Int): Bool {
+    let start = keySliceStart(keyEnds, k);
+    let len = keyEnds[k] - start;
+    if len != tLen {
+        return false;
+    }
+    let i = 0;
+    while i < len {
+        if keys[start + i] != target[tStart + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn keySliceCmp(keys: Array<Int>, keyEnds: Array<Int>, kA: Int, kB: Int): Int {
+    let sA = keySliceStart(keyEnds, kA);
+    let sB = keySliceStart(keyEnds, kB);
+    let lenA = keyEnds[kA] - sA;
+    let lenB = keyEnds[kB] - sB;
+    let n = lenA;
+    if lenB < n {
+        n = lenB;
+    }
+    let i = 0;
+    while i < n {
+        if keys[sA + i] != keys[sB + i] {
+            if keys[sA + i] < keys[sB + i] {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if lenA < lenB {
+        return -1;
+    }
+    if lenA > lenB {
+        return 1;
+    }
+    return 0;
+}
+
+export class TapeKeyIndex {
+    let slotOf: Array<Int>;
+    let entryHash: Array<Int>;
+    let entryKey: Array<Int>;
+    let entryNext: Array<Int>;
+
+    init() {
+        this.slotOf = [];
+        let i = 0;
+        while i < 16 {
+            this.slotOf.push(0);
+            i = i + 1;
+        }
+        this.entryHash = [];
+        this.entryKey = [];
+        this.entryNext = [];
+    }
+
+    fn size(): Int {
+        return this.entryHash.length();
+    }
+
+    fn clear(): Void {
+        let i = 0;
+        while i < this.slotOf.length() {
+            this.slotOf[i] = 0;
+            i = i + 1;
+        }
+        while this.entryHash.length() > 0 {
+            this.entryHash.pop();
+        }
+        while this.entryKey.length() > 0 {
+            this.entryKey.pop();
+        }
+        while this.entryNext.length() > 0 {
+            this.entryNext.pop();
+        }
+    }
+
+    fn slotFor(hash: Int): Int {
+        let mixed = hash ^ (hash >> 29);
+        return mixed & (this.slotOf.length() - 1);
+    }
+
+    fn grow(): Void {
+        let oldHash = this.entryHash;
+        let oldKey = this.entryKey;
+        let newCount = this.slotOf.length() * 2;
+        this.slotOf = [];
+        let i = 0;
+        while i < newCount {
+            this.slotOf.push(0);
+            i = i + 1;
+        }
+        this.entryHash = [];
+        this.entryKey = [];
+        this.entryNext = [];
+        let e = 0;
+        while e < oldHash.length() {
+            this.insertRaw(oldHash[e], oldKey[e]);
+            e = e + 1;
+        }
+    }
+
+    fn insertRaw(hash: Int, ki: Int): Void {
+        let s = this.slotFor(hash);
+        let idx = this.entryHash.length();
+        this.entryHash.push(hash);
+        this.entryKey.push(ki);
+        if this.slotOf[s] == 0 {
+            this.entryNext.push(-1);
+            this.slotOf[s] = idx + 1;
+        } else {
+            this.entryNext.push(this.slotOf[s] - 1);
+            this.slotOf[s] = idx + 1;
+        }
+    }
+
+    fn insert(hash: Int, ki: Int): Void {
+        if (this.entryHash.length() + 1) * 10 > this.slotOf.length() * 7 {
+            this.grow();
+        }
+        this.insertRaw(hash, ki);
+    }
+
+    fn lookup(keys: Array<Int>, keyEnds: Array<Int>, target: Array<Int>, tStart: Int, tLen: Int, hash: Int): Int {
+        let s = this.slotFor(hash);
+        let e = this.slotOf[s] - 1;
+        while e >= 0 {
+            if this.entryHash[e] == hash {
+                if keySliceEq(keys, keyEnds, this.entryKey[e], target, tStart, tLen) {
+                    return this.entryKey[e];
+                }
+            }
+            e = this.entryNext[e];
+        }
+        return -1;
+    }
+}
+
+export class JsonDoc {
+    let words: Array<Int>;
+    let strings: Array<Int>;
+    let keys: Array<Int>;
+    let keyEnds: Array<Int>;
+    let keyIndex: TapeKeyIndex;
+    let serial: Int;
+
+    init(words: Array<Int>, strings: Array<Int>, keys: Array<Int>, keyEnds: Array<Int>, keyIndex: TapeKeyIndex) {
+        this.words = words;
+        this.strings = strings;
+        this.keys = keys;
+        this.keyEnds = keyEnds;
+        this.keyIndex = keyIndex;
+        this.serial = 0;
+    }
+}
+
+export class TapeParseResult {
+    let ok: Bool;
+    let doc: JsonDoc;
+    let error: JsonError;
+
+    init(ok: Bool, doc: JsonDoc, error: JsonError) {
+        this.ok = ok;
+        this.doc = doc;
+        this.error = error;
+    }
+}
+
+fn emptyTapeDoc(): JsonDoc {
+    return new JsonDoc([], [], [], [], new TapeKeyIndex());
+}
+
+fn dummyTapeError(): JsonError {
+    return new JsonError("", 0, false);
+}
+
+// Exact decimal-to-binary64 conversion. The Rust parser uses
+// text.parse::<f64>(), which is correctly rounded; this port computes the
+// correctly rounded result with big-integer limbs (base 2^32) instead of
+// floating-point accumulation, so float bits match Rust on every input
+// the JSON number grammar admits (already validated by the caller).
+
+export class FloatBits {
+    let bits: Int;
+    let finite: Bool;
+
+    init(bits: Int, finite: Bool) {
+        this.bits = bits;
+        this.finite = finite;
+    }
+}
+
+fn bigMulSmall(big: Array<Int>, m: Int): Void {
+    let carry = 0;
+    let i = 0;
+    while i < big.length() {
+        let cur = big[i] * m + carry;
+        let q = cur / 4294967296;
+        big[i] = cur - q * 4294967296;
+        carry = q;
+        i = i + 1;
+    }
+    while carry > 0 {
+        let q = carry / 4294967296;
+        big.push(carry - q * 4294967296);
+        carry = q;
+    }
+}
+
+fn bigDivSmall(big: Array<Int>, m: Int): Int {
+    let rem = 0;
+    let i = big.length() - 1;
+    while i >= 0 {
+        let cur = rem * 4294967296 + big[i];
+        let q = cur / m;
+        big[i] = q;
+        rem = cur - q * m;
+        i = i - 1;
+    }
+    while big.length() > 1 {
+        if big[big.length() - 1] != 0 {
+            break;
+        }
+        big.pop();
+    }
+    return rem;
+}
+
+fn bigBitLen(big: Array<Int>): Int {
+    let top = big[big.length() - 1];
+    let bits = (big.length() - 1) * 32;
+    while top > 0 {
+        bits = bits + 1;
+        top = top / 2;
+    }
+    return bits;
+}
+
+fn bigBitAt(big: Array<Int>, pos: Int): Int {
+    let limb = pos / 32;
+    if limb >= big.length() {
+        return 0;
+    }
+    return (big[limb] >> (pos % 32)) & 1;
+}
+
+fn bigAnyBelow(big: Array<Int>, pos: Int): Bool {
+    if pos <= 0 {
+        return false;
+    }
+    let limb = pos / 32;
+    let off = pos % 32;
+    let i = 0;
+    while i < limb {
+        if i < big.length() {
+            if big[i] != 0 {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    if limb < big.length() {
+        if off > 0 {
+            let mask = (1 << off) - 1;
+            if (big[limb] & mask) != 0 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn bigExtract(big: Array<Int>, lo: Int, count: Int): Int {
+    let result = 0;
+    let i = count - 1;
+    while i >= 0 {
+        result = (result << 1) | bigBitAt(big, lo + i);
+        i = i - 1;
+    }
+    return result;
+}
+
+fn bigIntegerValue(big: Array<Int>): Int {
+    let result = 0;
+    let i = big.length() - 1;
+    while i >= 0 {
+        result = (result << 32) | big[i];
+        i = i - 1;
+    }
+    return result;
+}
+
+fn signBitsOf(neg: Bool): Int {
+    if neg {
+        return minIntVal();
+    }
+    return 0;
+}
+
+fn finalizeFloatBits(big: Array<Int>, scale: Int, stickyExt: Bool, neg: Bool): Int {
+    let sign = signBitsOf(neg);
+    let bitLen = bigBitLen(big);
+    if bitLen == 0 {
+        return sign;
+    }
+    let e = bitLen - 1 + scale;
+    if e >= -1022 {
+        if e > 1023 {
+            return sign | (2047 << 52);
+        }
+        let q = 0;
+        let roundBit = 0;
+        let sticky = stickyExt;
+        let drop = bitLen - 53;
+        if drop <= 0 {
+            q = bigIntegerValue(big) << (0 - drop);
+        } else {
+            q = bigExtract(big, drop, 53);
+            roundBit = bigBitAt(big, drop - 1);
+            sticky = bigAnyBelow(big, drop - 1) || stickyExt;
+        }
+        if roundBit == 1 {
+            if sticky || (q & 1) == 1 {
+                q = q + 1;
+            }
+        }
+        if q == 9007199254740992 {
+            q = 4503599627370496;
+            e = e + 1;
+            if e > 1023 {
+                return sign | (2047 << 52);
+            }
+        }
+        return sign | ((e + 1023) << 52) | (q - 4503599627370496);
+    }
+    let sh = scale + 1074;
+    let q2 = 0;
+    if sh >= 0 {
+        q2 = bigIntegerValue(big) << sh;
+    } else {
+        let dropQ = 0 - sh;
+        q2 = bigExtract(big, dropQ, 60);
+        let roundBit2 = bigBitAt(big, dropQ - 1);
+        let sticky2 = bigAnyBelow(big, dropQ - 1) || stickyExt;
+        if roundBit2 == 1 {
+            if sticky2 || (q2 & 1) == 1 {
+                q2 = q2 + 1;
+            }
+        }
+    }
+    if q2 >= 4503599627370496 {
+        return sign | (1 << 52) | (q2 - 4503599627370496);
+    }
+    return sign | q2;
+}
+
+fn parseDecimalFloatBits(bytes: Array<Int>, start: Int, end: Int): FloatBits {
+    let i = start;
+    let neg = false;
+    if i < end {
+        if bytes[i] == 45 {
+            neg = true;
+            i = i + 1;
+        }
+    }
+    let intStart = i;
+    while i < end {
+        let b = bytes[i];
+        if b < 48 || b > 57 {
+            break;
+        }
+        i = i + 1;
+    }
+    let intEnd = i;
+    let fracStart = i;
+    let fracEnd = i;
+    if i < end {
+        if bytes[i] == 46 {
+            i = i + 1;
+            fracStart = i;
+            while i < end {
+                let b2 = bytes[i];
+                if b2 < 48 || b2 > 57 {
+                    break;
+                }
+                i = i + 1;
+            }
+            fracEnd = i;
+        }
+    }
+    let expVal = 0;
+    let expNeg = false;
+    if i < end {
+        let eb = bytes[i];
+        if eb == 101 || eb == 69 {
+            i = i + 1;
+            if i < end {
+                if bytes[i] == 43 {
+                    i = i + 1;
+                } else if bytes[i] == 45 {
+                    expNeg = true;
+                    i = i + 1;
+                }
+            }
+            while i < end {
+                let b3 = bytes[i];
+                if b3 < 48 || b3 > 57 {
+                    break;
+                }
+                if expVal <= 100000000 {
+                    expVal = expVal * 10 + (b3 - 48);
+                }
+                i = i + 1;
+            }
+        }
+    }
+    if expNeg {
+        expVal = 0 - expVal;
+    }
+    let e10 = expVal - (fracEnd - fracStart);
+    let digits: Array<Int> = [];
+    let k = intStart;
+    while k < intEnd {
+        digits.push(bytes[k] - 48);
+        k = k + 1;
+    }
+    k = fracStart;
+    while k < fracEnd {
+        digits.push(bytes[k] - 48);
+        k = k + 1;
+    }
+    let lead = 0;
+    while lead < digits.length() {
+        if digits[lead] != 0 {
+            break;
+        }
+        lead = lead + 1;
+    }
+    if lead == digits.length() {
+        return new FloatBits(signBitsOf(neg), true);
+    }
+    let sig: Array<Int> = [];
+    k = lead;
+    while k < digits.length() {
+        sig.push(digits[k]);
+        k = k + 1;
+    }
+    while sig.length() > 1 {
+        if sig[sig.length() - 1] != 0 {
+            break;
+        }
+        sig.pop();
+        e10 = e10 + 1;
+    }
+    let adj = e10 + sig.length();
+    if adj > 310 {
+        return new FloatBits(signBitsOf(neg) | (2047 << 52), false);
+    }
+    if adj < -330 {
+        return new FloatBits(signBitsOf(neg), true);
+    }
+    let big: Array<Int> = [0];
+    k = 0;
+    while k < sig.length() {
+        bigMulSmall(big, 10);
+        let add = sig[k];
+        let limbIdx = 0;
+        while add > 0 {
+            if limbIdx == big.length() {
+                big.push(0);
+            }
+            let cur = big[limbIdx] + add;
+            let q = cur / 4294967296;
+            big[limbIdx] = cur - q * 4294967296;
+            add = q;
+            limbIdx = limbIdx + 1;
+        }
+        k = k + 1;
+    }
+    while big.length() > 1 {
+        if big[big.length() - 1] != 0 {
+            break;
+        }
+        big.pop();
+    }
+    if e10 >= 0 {
+        let n = 0;
+        while n < e10 {
+            bigMulSmall(big, 5);
+            n = n + 1;
+        }
+        let bitsPos = finalizeFloatBits(big, e10, false, neg);
+        return new FloatBits(bitsPos, (bitsPos & 9218868437227405312) != 9218868437227405312);
+    }
+    let kk = 0 - e10;
+    let bitsD = bigBitLen(big);
+    let t = 70 - bitsD + 2 * kk + kk / 3;
+    if t < 0 {
+        t = 0;
+    }
+    let n2 = 0;
+    while n2 < t {
+        bigMulSmall(big, 2);
+        n2 = n2 + 1;
+    }
+    let remNonzero = false;
+    let n3 = 0;
+    while n3 < kk {
+        let r = bigDivSmall(big, 5);
+        if r != 0 {
+            remNonzero = true;
+        }
+        n3 = n3 + 1;
+    }
+    let scale = e10 - t;
+    let steps = 0;
+    while bigBitLen(big) < 56 {
+        if steps > 100000 {
+            break;
+        }
+        bigMulSmall(big, 2);
+        scale = scale - 1;
+        steps = steps + 1;
+    }
+    let bitsNeg = finalizeFloatBits(big, scale, remNonzero, neg);
+    return new FloatBits(bitsNeg, (bitsNeg & 9218868437227405312) != 9218868437227405312);
+}
+
+class StructFeed {
+    let input: ByteBuffer;
+    let cur: StreamCursor;
+    let pending: Array<Int>;
+    let baseSi: Int;
+    let done: Bool;
+
+    init(input: ByteBuffer) {
+        this.input = input;
+        this.cur = new StreamCursor();
+        this.pending = [];
+        this.baseSi = 0;
+        this.done = false;
+    }
+
+    fn get(si: Int): Int {
+        let steps = 0;
+        while !this.done {
+            if this.baseSi + this.pending.length() > si {
+                break;
+            }
+            if steps > 10000000 {
+                break;
+            }
+            let more = JsonScanner.streamNext(this.input, this.cur, this.pending);
+            if !more {
+                this.done = true;
+            }
+            steps = steps + 1;
+        }
+        if si < this.baseSi {
+            return -1;
+        }
+        let at = si - this.baseSi;
+        if at >= this.pending.length() {
+            return -1;
+        }
+        return this.pending[at];
+    }
+
+    fn compact(si: Int): Void {
+        if si >= this.baseSi + 8192 {
+            let dropCount = si - this.baseSi;
+            let kept: Array<Int> = [];
+            let i = dropCount;
+            while i < this.pending.length() {
+                kept.push(this.pending[i]);
+                i = i + 1;
+            }
+            this.pending = kept;
+            this.baseSi = si;
+        }
+    }
+}
+
+export class FloatCacheHit {
+    let found: Bool;
+    let bits: Int;
+
+    init(found: Bool, bits: Int) {
+        this.found = found;
+        this.bits = bits;
+    }
+}
+
+class TapeFloatCache {
+    let texts: Array<Int>;
+    let lens: Array<Int>;
+    let bitsArr: Array<Int>;
+    let valid: Array<Bool>;
+
+    init() {
+        this.texts = [];
+        let i = 0;
+        while i < 320 {
+            this.texts.push(0);
+            i = i + 1;
+        }
+        this.lens = [];
+        this.bitsArr = [];
+        this.valid = [];
+        i = 0;
+        while i < 8 {
+            this.lens.push(0);
+            this.bitsArr.push(0);
+            this.valid.push(false);
+            i = i + 1;
+        }
+    }
+
+    fn lookup(target: Array<Int>, start: Int, len: Int): FloatCacheHit {
+        if len > 40 {
+            return new FloatCacheHit(false, 0);
+        }
+        let s = 0;
+        while s < 8 {
+            if this.valid[s] {
+                if this.lens[s] == len {
+                    let same = true;
+                    let i = 0;
+                    while i < len {
+                        if this.texts[s * 40 + i] != target[start + i] {
+                            same = false;
+                            break;
+                        }
+                        i = i + 1;
+                    }
+                    if same {
+                        return new FloatCacheHit(true, this.bitsArr[s]);
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        return new FloatCacheHit(false, 0);
+    }
+
+    fn put(target: Array<Int>, start: Int, len: Int, bits: Int): Void {
+        if len > 40 {
+            return;
+        }
+        let s = 7;
+        while s > 0 {
+            this.valid[s] = this.valid[s - 1];
+            this.lens[s] = this.lens[s - 1];
+            this.bitsArr[s] = this.bitsArr[s - 1];
+            let i = 0;
+            while i < 40 {
+                this.texts[s * 40 + i] = this.texts[(s - 1) * 40 + i];
+                i = i + 1;
+            }
+            s = s - 1;
+        }
+        this.valid[0] = true;
+        this.lens[0] = len;
+        this.bitsArr[0] = bits;
+        let j = 0;
+        while j < len {
+            this.texts[j] = target[start + j];
+            j = j + 1;
+        }
+    }
+}
+
+fn truncArray(arr: Array<Int>, len: Int): Void {
+    while arr.length() > len {
+        arr.pop();
+    }
+}
+
+class TapeBuilder {
+    let input: ByteBuffer;
+    let bytes: Array<Int>;
+    let feed: StructFeed;
+    let si: Int;
+    let pos: Int;
+    let words: Array<Int>;
+    let strings: Array<Int>;
+    let keys: Array<Int>;
+    let keyEnds: Array<Int>;
+    let keyIndex: TapeKeyIndex;
+    let floats: TapeFloatCache;
+    let failed: Bool;
+    let errMsg: String;
+    let errOffset: Int;
+    let errDepth: Bool;
+
+    init(input: ByteBuffer) {
+        this.input = input;
+        this.bytes = input.toArray();
+        this.feed = new StructFeed(input);
+        this.si = 0;
+        this.pos = 0;
+        this.words = [];
+        this.strings = [];
+        this.keys = [];
+        this.keyEnds = [];
+        this.keyIndex = new TapeKeyIndex();
+        this.floats = new TapeFloatCache();
+        this.failed = false;
+        this.errMsg = "";
+        this.errOffset = 0;
+        this.errDepth = false;
+    }
+
+    fn fail(msg: String): Void {
+        if !this.failed {
+            this.failed = true;
+            this.errMsg = msg;
+            this.errOffset = this.pos;
+            this.errDepth = false;
+        }
+    }
+
+    fn failDepth(): Void {
+        if !this.failed {
+            this.failed = true;
+            this.errMsg = "json max depth exceeded";
+            this.errOffset = 0;
+            this.errDepth = true;
+        }
+    }
+
+    fn skipWs(): Void {
+        while this.pos < this.bytes.length() {
+            let b = this.bytes[this.pos];
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                this.pos = this.pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expectStruct(ch: Int): Bool {
+        this.skipWs();
+        let off = this.feed.get(this.si);
+        if off == this.pos {
+            if this.pos < this.bytes.length() {
+                if this.bytes[this.pos] == ch {
+                    this.pos = this.pos + 1;
+                    this.si = this.si + 1;
+                    this.feed.compact(this.si);
+                    return true;
+                }
+            }
+        }
+        this.fail("expected structural character");
+        return false;
+    }
+
+    fn peekStruct(): Int {
+        this.skipWs();
+        let off = this.feed.get(this.si);
+        if off == this.pos {
+            if this.pos < this.bytes.length() {
+                return this.bytes[this.pos];
+            }
+        }
+        return -1;
+    }
+
+    fn parseLiteral(lit: Array<Int>, tag: Int, payload: Int): Int {
+        let same = true;
+        if this.pos + lit.length() > this.bytes.length() {
+            same = false;
+        } else {
+            let i = 0;
+            while i < lit.length() {
+                if this.bytes[this.pos + i] != lit[i] {
+                    same = false;
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        if !same {
+            this.fail("invalid literal");
+            return -1;
+        }
+        this.pos = this.pos + lit.length();
+        let idx = this.words.length();
+        this.words.push(mkWord(tag, 0, payload));
+        return idx;
+    }
+
+    fn parseNumber(): Int {
+        let start = this.pos;
+        let len = this.bytes.length();
+        let p = this.pos;
+        let neg = false;
+        if p < len {
+            if this.bytes[p] == 45 {
+                neg = true;
+                p = p + 1;
+            }
+        }
+        let intStart = p;
+        let magHi = 0;
+        let magLo = 0;
+        let magOver = false;
+        let isFloat = false;
+        if p < len {
+            if this.bytes[p] == 48 {
+                p = p + 1;
+            } else {
+                let go = true;
+                while go {
+                    if p >= len {
+                        go = false;
+                    } else {
+                        let b = this.bytes[p];
+                        if b < 48 || b > 57 {
+                            go = false;
+                        } else {
+                            let d = b - 48;
+                            let lo10 = magLo * 10 + d;
+                            let carry = lo10 / 4294967296;
+                            let newLo = lo10 - carry * 4294967296;
+                            let newHi = magHi * 10 + carry;
+                            if newHi > 4294967295 {
+                                magOver = true;
+                            } else {
+                                magHi = newHi;
+                                magLo = newLo;
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+                if p == intStart {
+                    this.fail("invalid number");
+                    return -1;
+                }
+            }
+        }
+        if p == intStart {
+            this.fail("invalid number");
+            return -1;
+        }
+        if p < len {
+            if this.bytes[p] == 46 {
+                isFloat = true;
+                p = p + 1;
+                let fracStart = p;
+                while p < len {
+                    let b = this.bytes[p];
+                    if b < 48 || b > 57 {
+                        break;
+                    }
+                    p = p + 1;
+                }
+                if p == fracStart {
+                    this.fail("invalid number");
+                    return -1;
+                }
+            }
+        }
+        if p < len {
+            let eb = this.bytes[p];
+            if eb == 101 || eb == 69 {
+                isFloat = true;
+                p = p + 1;
+                if p < len {
+                    let sb = this.bytes[p];
+                    if sb == 43 || sb == 45 {
+                        p = p + 1;
+                    }
+                }
+                let expStart = p;
+                while p < len {
+                    let b = this.bytes[p];
+                    if b < 48 || b > 57 {
+                        break;
+                    }
+                    p = p + 1;
+                }
+                if p == expStart {
+                    this.fail("invalid number");
+                    return -1;
+                }
+            }
+        }
+        let sliceLen = p - start;
+        this.pos = p;
+        let idx = this.words.length();
+        if !isFloat {
+            if !magOver {
+                let limHi = 2147483647;
+                let limLo = 4294967295;
+                if neg {
+                    limHi = 2147483648;
+                    limLo = 0;
+                }
+                let within = false;
+                if magHi < limHi {
+                    within = true;
+                } else if magHi == limHi {
+                    if magLo <= limLo {
+                        within = true;
+                    }
+                }
+                if within {
+                    let n = (magHi << 32) | magLo;
+                    if neg {
+                        n = 0 - n;
+                    }
+                    if n >= -2147483648 && n <= 2147483647 {
+                        let pl = n;
+                        if pl < 0 {
+                            pl = pl + 4294967296;
+                        }
+                        this.words.push(mkWord(TAPE_INT, 0, pl));
+                    } else {
+                        this.words.push(mkWord(TAPE_INT, TAPE_INT_WIDE, 0));
+                        this.words.push(n);
+                    }
+                    return idx;
+                }
+            }
+        }
+        let hit = this.floats.lookup(this.bytes, start, sliceLen);
+        if hit.found {
+            this.words.push(mkWord(TAPE_FLOAT, 0, 0));
+            this.words.push(hit.bits);
+            return idx;
+        }
+        let parsed = parseDecimalFloatBits(this.bytes, start, p);
+        if parsed.finite {
+            this.floats.put(this.bytes, start, sliceLen, parsed.bits);
+            this.words.push(mkWord(TAPE_FLOAT, 0, 0));
+            this.words.push(parsed.bits);
+            return idx;
+        }
+        this.fail("invalid number");
+        return -1;
+    }
+
+    fn parseHex4(): Int {
+        if this.pos + 4 > this.bytes.length() {
+            this.fail("bad unicode escape");
+            return -1;
+        }
+        let v = 0;
+        let i = 0;
+        while i < 4 {
+            let c = this.bytes[this.pos + i];
+            let d = 0;
+            if c >= 48 && c <= 57 {
+                d = c - 48;
+            } else if c >= 97 && c <= 102 {
+                d = c - 97 + 10;
+            } else if c >= 65 && c <= 70 {
+                d = c - 65 + 10;
+            } else {
+                this.fail("bad unicode escape");
+                return -1;
+            }
+            v = v * 16 + d;
+            i = i + 1;
+        }
+        this.pos = this.pos + 4;
+        return v;
+    }
+
+    fn appendStringRange(loBound: Int, to: Int): Void {
+        let i = loBound;
+        while i < to {
+            this.strings.push(this.bytes[i]);
+            i = i + 1;
+        }
+    }
+
+    fn appendUtf8(cp: Int): Void {
+        if cp < 128 {
+            this.strings.push(cp);
+        } else if cp < 2048 {
+            this.strings.push(192 | (cp >> 6));
+            this.strings.push(128 | (cp & 63));
+        } else if cp < 65536 {
+            this.strings.push(224 | (cp >> 12));
+            this.strings.push(128 | ((cp >> 6) & 63));
+            this.strings.push(128 | (cp & 63));
+        } else {
+            this.strings.push(240 | (cp >> 18));
+            this.strings.push(128 | ((cp >> 12) & 63));
+            this.strings.push(128 | ((cp >> 6) & 63));
+            this.strings.push(128 | (cp & 63));
+        }
+    }
+
+    fn parseString(): Int {
+        if this.pos >= this.bytes.length() {
+            this.fail("expected string");
+            return -1;
+        }
+        if this.bytes[this.pos] != 34 {
+            this.fail("expected string");
+            return -1;
+        }
+        this.pos = this.pos + 1;
+        let off = this.strings.length();
+        let simple = true;
+        let closed = false;
+        let steps = 0;
+        while steps < 1 {
+            let run = this.pos;
+            let scanning = true;
+            while scanning {
+                if this.pos >= this.bytes.length() {
+                    this.fail("unterminated string");
+                    return -1;
+                }
+                let c = this.bytes[this.pos];
+                if c == 34 {
+                    this.appendStringRange(run, this.pos);
+                    this.pos = this.pos + 1;
+                    closed = true;
+                    scanning = false;
+                    break;
+                }
+                if c == 92 {
+                    this.appendStringRange(run, this.pos);
+                    simple = false;
+                    scanning = false;
+                    break;
+                }
+                if c < 32 {
+                    this.fail("unescaped control character");
+                    return -1;
+                }
+                this.pos = this.pos + 1;
+            }
+            steps = steps + 1;
+        }
+        if !simple {
+            let run2 = this.pos;
+            let done2 = false;
+            let guard2 = 0;
+            let stepMax = this.bytes.length() * 2 + 64;
+            while !done2 {
+                if guard2 > stepMax {
+                    this.fail("unterminated string");
+                    return -1;
+                }
+                guard2 = guard2 + 1;
+                if this.pos >= this.bytes.length() {
+                    this.fail("unterminated string");
+                    return -1;
+                }
+                let c = this.bytes[this.pos];
+                if c == 34 {
+                    this.appendStringRange(run2, this.pos);
+                    this.pos = this.pos + 1;
+                    done2 = true;
+                    break;
+                }
+                if c == 92 {
+                    this.appendStringRange(run2, this.pos);
+                    this.pos = this.pos + 1;
+                    if this.pos >= this.bytes.length() {
+                        this.fail("unterminated string");
+                        return -1;
+                    }
+                    let e = this.bytes[this.pos];
+                    if e == 34 {
+                        this.strings.push(34);
+                    } else if e == 92 {
+                        this.strings.push(92);
+                    } else if e == 47 {
+                        this.strings.push(47);
+                    } else if e == 98 {
+                        this.strings.push(8);
+                    } else if e == 102 {
+                        this.strings.push(12);
+                    } else if e == 110 {
+                        this.strings.push(10);
+                    } else if e == 114 {
+                        this.strings.push(13);
+                    } else if e == 116 {
+                        this.strings.push(9);
+                    } else if e == 117 {
+                        this.pos = this.pos + 1;
+                        let cp = this.parseHex4();
+                        if this.failed {
+                            return -1;
+                        }
+                        if cp >= 55296 && cp < 56320 {
+                            let paired = false;
+                            if this.pos < this.bytes.length() {
+                                if this.bytes[this.pos] == 92 {
+                                    if this.pos + 1 < this.bytes.length() {
+                                        if this.bytes[this.pos + 1] == 117 {
+                                            paired = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !paired {
+                                this.fail("bad unicode escape");
+                                return -1;
+                            }
+                            this.pos = this.pos + 2;
+                            let lo = this.parseHex4();
+                            if this.failed {
+                                return -1;
+                            }
+                            if lo >= 56320 && lo < 57344 {
+                                cp = 65536 + ((cp - 55296) << 10) + (lo - 56320);
+                            } else {
+                                this.fail("bad unicode escape");
+                                return -1;
+                            }
+                        } else if cp >= 56320 && cp < 57344 {
+                            this.fail("bad unicode escape");
+                            return -1;
+                        }
+                        this.appendUtf8(cp);
+                        run2 = this.pos;
+                        continue;
+                    } else {
+                        this.fail("bad escape");
+                        return -1;
+                    }
+                    this.pos = this.pos + 1;
+                    run2 = this.pos;
+                } else {
+                    if c < 32 {
+                        this.fail("unescaped control character");
+                        return -1;
+                    }
+                    this.pos = this.pos + 1;
+                }
+            }
+            closed = true;
+        }
+        if !closed {
+            this.fail("unterminated string");
+            return -1;
+        }
+        let slen = this.strings.length() - off;
+        if slen > 16777215 {
+            this.fail("string too long");
+            return -1;
+        }
+        let idx = this.words.length();
+        this.words.push(mkWord(TAPE_STR, slen, off));
+        return idx;
+    }
+
+    fn findKeyIdxAt(off: Int, len: Int): Int {
+        let h = keyHashOf(this.strings, off, len);
+        return this.keyIndex.lookup(this.keys, this.keyEnds, this.strings, off, len, h);
+    }
+
+    fn keyFpFlipped(kidx: Int): Int {
+        let k = tapePayloadOf(this.words[kidx]);
+        let start = keySliceStart(this.keyEnds, k);
+        let klen = this.keyEnds[k] - start;
+        let be = 0;
+        let n = klen;
+        if n > 8 {
+            n = 8;
+        }
+        let i = 0;
+        while i < n {
+            be = be | (this.keys[start + i] << (8 * (7 - i)));
+            i = i + 1;
+        }
+        let fp = be << 1;
+        if klen > 8 {
+            fp = fp | 1;
+        }
+        return fp ^ minIntVal();
+    }
+
+    fn parseKey(): Int {
+        let off = this.strings.length();
+        let kidx = this.parseString();
+        if this.failed {
+            return -1;
+        }
+        let klen = this.strings.length() - off;
+        let ki = this.findKeyIdxAt(off, klen);
+        if ki < 0 {
+            let h = keyHashOf(this.strings, off, klen);
+            let i = off;
+            while i < off + klen {
+                this.keys.push(this.strings[i]);
+                i = i + 1;
+            }
+            this.keyEnds.push(this.keys.length());
+            ki = this.keyEnds.length() - 1;
+            this.keyIndex.insert(h, ki);
+        }
+        truncArray(this.strings, off);
+        truncArray(this.words, kidx);
+        if klen > 16777215 {
+            this.fail("key too long");
+            return -1;
+        }
+        let idx = this.words.length();
+        this.words.push(mkWord(TAPE_KEY, klen, ki));
+        return idx;
+    }
+
+    fn parseValue(depth: Int): Int {
+        if depth >= TAPE_MAX_DEPTH {
+            this.failDepth();
+            return -1;
+        }
+        this.skipWs();
+        if this.pos >= this.bytes.length() {
+            this.fail("unexpected end");
+            return -1;
+        }
+        let c = this.bytes[this.pos];
+        if c == 123 {
+            return this.parseObject(depth);
+        }
+        if c == 91 {
+            return this.parseArray(depth);
+        }
+        if c == 34 {
+            return this.parseString();
+        }
+        if c == 116 {
+            return this.parseLiteral([116, 114, 117, 101], TAPE_BOOL, 1);
+        }
+        if c == 102 {
+            return this.parseLiteral([102, 97, 108, 115, 101], TAPE_BOOL, 0);
+        }
+        if c == 110 {
+            return this.parseLiteral([110, 117, 108, 108], TAPE_NULL, 0);
+        }
+        if c == 45 || (c >= 48 && c <= 57) {
+            return this.parseNumber();
+        }
+        this.fail("unexpected character");
+        return -1;
+    }
+
+    fn parseArray(depth: Int): Int {
+        if !this.expectStruct(91) {
+            return -1;
+        }
+        let idx = this.words.length();
+        this.words.push(mkWord(TAPE_ARRAY, 0, 0));
+        let count = 0;
+        if this.peekStruct() == 93 {
+            if !this.expectStruct(93) {
+                return -1;
+            }
+            return idx;
+        }
+        let done = false;
+        let steps = 0;
+        let stepMax = this.bytes.length() * 2 + 64;
+        while !done {
+            if steps > stepMax {
+                this.fail("expected , or ]");
+                return -1;
+            }
+            steps = steps + 1;
+            let v = this.parseValue(depth + 1);
+            if this.failed {
+                return -1;
+            }
+            let vv = v;
+            if vv < 0 {
+                return -1;
+            }
+            count = count + 1;
+            let pk = this.peekStruct();
+            if pk == 44 {
+                if !this.expectStruct(44) {
+                    return -1;
+                }
+            } else if pk == 93 {
+                if !this.expectStruct(93) {
+                    return -1;
+                }
+                done = true;
+            } else {
+                this.fail("expected , or ]");
+                return -1;
+            }
+        }
+        this.words[idx] = mkWord(TAPE_ARRAY, count, 0);
+        return idx;
+    }
+
+    fn parseObject(depth: Int): Int {
+        if !this.expectStruct(123) {
+            return -1;
+        }
+        let idx = this.words.length();
+        this.words.push(mkWord(TAPE_OBJECT, 0, 0));
+        if this.peekStruct() == 125 {
+            if !this.expectStruct(125) {
+                return -1;
+            }
+            return idx;
+        }
+        let fps: Array<Int> = [];
+        let kidxs: Array<Int> = [];
+        let vstarts: Array<Int> = [];
+        let vlens: Array<Int> = [];
+        let origs: Array<Int> = [];
+        let pairCount = 0;
+        let done = false;
+        let steps = 0;
+        let stepMax = this.bytes.length() * 2 + 64;
+        while !done {
+            if steps > stepMax {
+                this.fail("expected , or }");
+                return -1;
+            }
+            steps = steps + 1;
+            this.skipWs();
+            if this.pos >= this.bytes.length() {
+                this.fail("expected object key");
+                return -1;
+            }
+            if this.bytes[this.pos] != 34 {
+                this.fail("expected object key");
+                return -1;
+            }
+            let kidx = this.parseKey();
+            if this.failed {
+                return -1;
+            }
+            let fp = this.keyFpFlipped(kidx);
+            if !this.expectStruct(58) {
+                return -1;
+            }
+            let before = this.words.length();
+            let v = this.parseValue(depth + 1);
+            if this.failed {
+                return -1;
+            }
+            let vv = v;
+            if vv < 0 {
+                return -1;
+            }
+            fps.push(fp);
+            kidxs.push(kidx);
+            vstarts.push(before);
+            vlens.push(this.words.length() - before);
+            origs.push(pairCount);
+            pairCount = pairCount + 1;
+            let pk = this.peekStruct();
+            if pk == 44 {
+                if !this.expectStruct(44) {
+                    return -1;
+                }
+            } else if pk == 125 {
+                if !this.expectStruct(125) {
+                    return -1;
+                }
+                done = true;
+            } else {
+                this.fail("expected , or }");
+                return -1;
+            }
+        }
+        if pairCount > 1 {
+            sortTapePairs(this, fps, kidxs, vstarts, vlens, origs, 0, pairCount - 1);
+        }
+        let w = 0;
+        let r = 0;
+        while r < pairCount {
+            let dup = false;
+            if w > 0 {
+                if fps[w - 1] == fps[r] {
+                    let kPrev = tapePayloadOf(this.words[kidxs[w - 1]]);
+                    let kCur = tapePayloadOf(this.words[kidxs[r]]);
+                    if keySliceCmp(this.keys, this.keyEnds, kPrev, kCur) == 0 {
+                        dup = true;
+                    }
+                }
+            }
+            if dup {
+                fps[w - 1] = fps[r];
+                kidxs[w - 1] = kidxs[r];
+                vstarts[w - 1] = vstarts[r];
+                vlens[w - 1] = vlens[r];
+                origs[w - 1] = origs[r];
+            } else {
+                fps[w] = fps[r];
+                kidxs[w] = kidxs[r];
+                vstarts[w] = vstarts[r];
+                vlens[w] = vlens[r];
+                origs[w] = origs[r];
+                w = w + 1;
+            }
+            r = r + 1;
+        }
+        let start = idx + 1;
+        let segSrcs: Array<Int> = [];
+        let segLens: Array<Int> = [];
+        let segDsts: Array<Int> = [];
+        let total = 0;
+        let dst = start;
+        let s = 0;
+        while s < w {
+            let segLen2 = 1 + vlens[s];
+            segSrcs.push(kidxs[s]);
+            segLens.push(segLen2);
+            segDsts.push(dst);
+            dst = dst + segLen2;
+            total = dst - start;
+            s = s + 1;
+        }
+        if total > 0 {
+            let bySrc: Array<Int> = [];
+            let bi = 0;
+            while bi < w {
+                bySrc.push(bi);
+                bi = bi + 1;
+            }
+            let ia = 1;
+            while ia < w {
+                let curSeg = bySrc[ia];
+                let ib = ia - 1;
+                let shifting = true;
+                while shifting {
+                    if ib < 0 {
+                        shifting = false;
+                    } else if segSrcs[bySrc[ib]] <= segSrcs[curSeg] {
+                        shifting = false;
+                    } else {
+                        bySrc[ib + 1] = bySrc[ib];
+                        ib = ib - 1;
+                    }
+                }
+                bySrc[ib + 1] = curSeg;
+                ia = ia + 1;
+            }
+            let span = this.words.length() - start;
+            let visited: Array<Bool> = [];
+            let vi = 0;
+            while vi < span {
+                visited.push(false);
+                vi = vi + 1;
+            }
+            let si2 = 0;
+            while si2 < w {
+                let srcSeg = segSrcs[si2];
+                let lenSeg = segLens[si2];
+                let off = 0;
+                while off < lenSeg {
+                    let posSeg = srcSeg + off;
+                    if !visited[posSeg - start] {
+                        visited[posSeg - start] = true;
+                        let tmp = this.words[posSeg];
+                        let curPos = posSeg;
+                        let cycling = true;
+                        let cycleSteps = 0;
+                        while cycling {
+                            cycleSteps = cycleSteps + 1;
+                            if cycleSteps > span + 2 {
+                                cycling = false;
+                                break;
+                            }
+                            let nxt = -1;
+                            let loB = 0;
+                            let hiB = w;
+                            while loB < hiB {
+                                let midB = loB + (hiB - loB) / 2;
+                                if segSrcs[bySrc[midB]] <= curPos {
+                                    loB = midB + 1;
+                                } else {
+                                    hiB = midB;
+                                }
+                            }
+                            if loB > 0 {
+                                let cand = bySrc[loB - 1];
+                                if curPos < segSrcs[cand] + segLens[cand] {
+                                    nxt = segDsts[cand] + (curPos - segSrcs[cand]);
+                                }
+                            }
+                            if nxt < 0 {
+                                cycling = false;
+                                break;
+                            }
+                            if nxt == posSeg {
+                                this.words[posSeg] = tmp;
+                                cycling = false;
+                                break;
+                            }
+                            if visited[nxt - start] {
+                                this.words[nxt] = tmp;
+                                cycling = false;
+                                break;
+                            }
+                            visited[nxt - start] = true;
+                            let held = tmp;
+                            tmp = this.words[nxt];
+                            this.words[nxt] = held;
+                            curPos = nxt;
+                        }
+                    }
+                    off = off + 1;
+                }
+                si2 = si2 + 1;
+            }
+        }
+        truncArray(this.words, start + total);
+        this.words[idx] = mkWord(TAPE_OBJECT, w, 0);
+        return idx;
+    }
+}
+
+fn tapePairCmp(b: TapeBuilder, fps: Array<Int>, kidxs: Array<Int>, origs: Array<Int>, a: Int, c: Int): Int {
+    if fps[a] != fps[c] {
+        if fps[a] < fps[c] {
+            return -1;
+        }
+        return 1;
+    }
+    let kA = tapePayloadOf(b.words[kidxs[a]]);
+    let kC = tapePayloadOf(b.words[kidxs[c]]);
+    let byKey = keySliceCmp(b.keys, b.keyEnds, kA, kC);
+    if byKey != 0 {
+        return byKey;
+    }
+    if origs[a] < origs[c] {
+        return -1;
+    }
+    if origs[a] > origs[c] {
+        return 1;
+    }
+    return 0;
+}
+
+fn sortTapePairs(b: TapeBuilder, fps: Array<Int>, kidxs: Array<Int>, vstarts: Array<Int>, vlens: Array<Int>, origs: Array<Int>, lo: Int, hi: Int): Void {
+    if lo >= hi {
+        return;
+    }
+    let mid = lo + (hi - lo) / 2;
+    let pivot = mid;
+    let pivFp = fps[pivot];
+    let pivKey = kidxs[pivot];
+    let pivVs = vstarts[pivot];
+    let pivVl = vlens[pivot];
+    let pivOrig = origs[pivot];
+    fps[pivot] = fps[hi];
+    kidxs[pivot] = kidxs[hi];
+    vstarts[pivot] = vstarts[hi];
+    vlens[pivot] = vlens[hi];
+    origs[pivot] = origs[hi];
+    fps[hi] = pivFp;
+    kidxs[hi] = pivKey;
+    vstarts[hi] = pivVs;
+    vlens[hi] = pivVl;
+    origs[hi] = pivOrig;
+    let store = lo;
+    let i = lo;
+    while i < hi {
+        if tapePairCmp(b, fps, kidxs, origs, i, hi) < 0 {
+            if store != i {
+                let tf = fps[store];
+                fps[store] = fps[i];
+                fps[i] = tf;
+                let tk = kidxs[store];
+                kidxs[store] = kidxs[i];
+                kidxs[i] = tk;
+                let tvs = vstarts[store];
+                vstarts[store] = vstarts[i];
+                vstarts[i] = tvs;
+                let tvl = vlens[store];
+                vlens[store] = vlens[i];
+                vlens[i] = tvl;
+                let to = origs[store];
+                origs[store] = origs[i];
+                origs[i] = to;
+            }
+            store = store + 1;
+        }
+        i = i + 1;
+    }
+    if store != hi {
+        let tf = fps[store];
+        fps[store] = fps[hi];
+        fps[hi] = tf;
+        let tk = kidxs[store];
+        kidxs[store] = kidxs[hi];
+        kidxs[hi] = tk;
+        let tvs = vstarts[store];
+        vstarts[store] = vstarts[hi];
+        vstarts[hi] = tvs;
+        let tvl = vlens[store];
+        vlens[store] = vlens[hi];
+        vlens[hi] = tvl;
+        let to = origs[store];
+        origs[store] = origs[hi];
+        origs[hi] = to;
+    }
+    sortTapePairs(b, fps, kidxs, vstarts, vlens, origs, lo, store - 1);
+    sortTapePairs(b, fps, kidxs, vstarts, vlens, origs, store + 1, hi);
+}
+
+fn docNodeWords(doc: JsonDoc, idx: Int): Int {
+    let tag = tapeTagOf(doc.words[idx]);
+    if tag == TAPE_INT {
+        if (tapeAuxOf(doc.words[idx]) & TAPE_INT_WIDE) != 0 {
+            return 2;
+        }
+        return 1;
+    }
+    if tag == TAPE_FLOAT {
+        return 2;
+    }
+    if tag == TAPE_ARRAY {
+        let n = idx + 1;
+        let count = tapeAuxOf(doc.words[idx]);
+        let i = 0;
+        while i < count {
+            n = n + docNodeWords(doc, n);
+            i = i + 1;
+        }
+        return n - idx;
+    }
+    if tag == TAPE_OBJECT {
+        let n2 = idx + 1;
+        let pairs = tapeAuxOf(doc.words[idx]);
+        let j = 0;
+        while j < pairs {
+            n2 = n2 + 1;
+            n2 = n2 + docNodeWords(doc, n2);
+            j = j + 1;
+        }
+        return n2 - idx;
+    }
+    return 1;
+}
+
+fn docKeyStart(doc: JsonDoc, kidx: Int): Int {
+    let k = tapePayloadOf(doc.words[kidx]);
+    return keySliceStart(doc.keyEnds, k);
+}
+
+fn docKeyLen(doc: JsonDoc, kidx: Int): Int {
+    let k = tapePayloadOf(doc.words[kidx]);
+    return doc.keyEnds[k] - keySliceStart(doc.keyEnds, k);
+}
+
+fn parseTapeInput(input: ByteBuffer): TapeParseResult {
+    let b = new TapeBuilder(input);
+    let r = b.parseValue(0);
+    let rr = r;
+    if !b.failed {
+        b.skipWs();
+        if b.pos != b.bytes.length() {
+            b.failed = true;
+            b.errMsg = "trailing characters";
+            b.errOffset = b.pos;
+            b.errDepth = false;
+        } else {
+            let extra = b.feed.get(b.si);
+            if extra >= 0 {
+                b.failed = true;
+                b.errMsg = "trailing characters";
+                b.errOffset = b.pos;
+                b.errDepth = false;
+            }
+        }
+        let r2 = rr;
+        if r2 < 0 {
+            b.failed = true;
+        }
+    }
+    if b.failed {
+        return new TapeParseResult(false, emptyTapeDoc(), new JsonError(b.errMsg, b.errOffset, b.errDepth));
+    }
+    let doc = new JsonDoc(b.words, b.strings, b.keys, b.keyEnds, b.keyIndex);
+    return new TapeParseResult(true, doc, dummyTapeError());
+}
+
+class TapeWriter {
+    let bytes: Array<Int>;
+
+    init() {
+        this.bytes = [];
+    }
+
+    fn pushByte(b: Int): Void {
+        this.bytes.push(b);
+    }
+
+    fn pushText(s: String): Void {
+        let buf = ByteBuffer.fromString(s);
+        let i = 0;
+        while i < buf.length() {
+            this.bytes.push(buf.readUInt8(i));
+            i = i + 1;
+        }
+    }
+
+    fn pushInt(n: Int): Void {
+        if n == 0 {
+            this.bytes.push(48);
+            return;
+        }
+        let v = n;
+        if v < 0 {
+            this.bytes.push(45);
+        }
+        let digits: Array<Int> = [];
+        while v != 0 {
+            let d = v % 10;
+            if d < 0 {
+                d = 0 - d;
+            }
+            digits.push(48 + d);
+            v = v / 10;
+        }
+        let i = digits.length() - 1;
+        while i >= 0 {
+            this.bytes.push(digits[i]);
+            i = i - 1;
+        }
+    }
+
+    fn pushEscaped(doc: JsonDoc, start: Int, len: Int): Void {
+        let hex = "0123456789abcdef";
+        let i = 0;
+        while i < len {
+            let b = doc.strings[start + i];
+            let handled = true;
+            if b == 34 {
+                this.bytes.push(92);
+                this.bytes.push(34);
+            } else if b == 92 {
+                this.bytes.push(92);
+                this.bytes.push(92);
+            } else if b == 10 {
+                this.bytes.push(92);
+                this.bytes.push(110);
+            } else if b == 13 {
+                this.bytes.push(92);
+                this.bytes.push(114);
+            } else if b == 9 {
+                this.bytes.push(92);
+                this.bytes.push(116);
+            } else if b == 8 {
+                this.bytes.push(92);
+                this.bytes.push(98);
+            } else if b == 12 {
+                this.bytes.push(92);
+                this.bytes.push(102);
+            } else if b <= 31 {
+                this.bytes.push(92);
+                this.bytes.push(117);
+                this.bytes.push(48);
+                this.bytes.push(48);
+                this.bytes.push(hex.charCodeAt((b >> 4) & 15));
+                this.bytes.push(hex.charCodeAt(b & 15));
+            } else {
+                handled = false;
+            }
+            if !handled {
+                this.bytes.push(b);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn pushEscapedKeys(doc: JsonDoc, start: Int, len: Int): Void {
+        let hex = "0123456789abcdef";
+        let i = 0;
+        while i < len {
+            let b = doc.keys[start + i];
+            let handled = true;
+            if b == 34 {
+                this.bytes.push(92);
+                this.bytes.push(34);
+            } else if b == 92 {
+                this.bytes.push(92);
+                this.bytes.push(92);
+            } else if b == 10 {
+                this.bytes.push(92);
+                this.bytes.push(110);
+            } else if b == 13 {
+                this.bytes.push(92);
+                this.bytes.push(114);
+            } else if b == 9 {
+                this.bytes.push(92);
+                this.bytes.push(116);
+            } else if b == 8 {
+                this.bytes.push(92);
+                this.bytes.push(98);
+            } else if b == 12 {
+                this.bytes.push(92);
+                this.bytes.push(102);
+            } else if b <= 31 {
+                this.bytes.push(92);
+                this.bytes.push(117);
+                this.bytes.push(48);
+                this.bytes.push(48);
+                this.bytes.push(hex.charCodeAt((b >> 4) & 15));
+                this.bytes.push(hex.charCodeAt(b & 15));
+            } else {
+                handled = false;
+            }
+            if !handled {
+                this.bytes.push(b);
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn validUtf8Bytes(pool: Array<Int>, start: Int, len: Int): Bool {
+    let i = start;
+    let end = start + len;
+    while i < end {
+        let b0 = pool[i];
+        if b0 < 128 {
+            i = i + 1;
+            continue;
+        }
+        let need = 0;
+        let cp = 0;
+        let minCp = 0;
+        if b0 >= 194 && b0 <= 223 {
+            need = 1;
+            cp = b0 & 31;
+            minCp = 128;
+        } else if b0 >= 224 && b0 <= 239 {
+            need = 2;
+            cp = b0 & 15;
+            minCp = 2048;
+        } else if b0 >= 240 && b0 <= 244 {
+            need = 3;
+            cp = b0 & 7;
+            minCp = 65536;
+        } else {
+            return false;
+        }
+        if i + need >= end + 1 {
+            return false;
+        }
+        let j = 1;
+        let bad = false;
+        while j <= need {
+            let bx = pool[i + j];
+            if bx < 128 || bx > 191 {
+                bad = true;
+                break;
+            }
+            cp = (cp << 6) | (bx & 63);
+            j = j + 1;
+        }
+        if bad {
+            return false;
+        }
+        if cp < minCp {
+            return false;
+        }
+        if cp >= 55296 && cp <= 57343 {
+            return false;
+        }
+        if cp > 1114111 {
+            return false;
+        }
+        i = i + need + 1;
+    }
+    return true;
+}
+
+fn writeTapeNode(doc: JsonDoc, idx: Int, depth: Int, w: TapeWriter): Void {
+    if depth > TAPE_MAX_DEPTH {
+        assert(false, "json max depth exceeded");
+    }
+    let tag = tapeTagOf(doc.words[idx]);
+    if tag == TAPE_NULL {
+        w.pushText("null");
+        return;
+    }
+    if tag == TAPE_BOOL {
+        if tapePayloadOf(doc.words[idx]) != 0 {
+            w.pushText("true");
+        } else {
+            w.pushText("false");
+        }
+        return;
+    }
+    if tag == TAPE_INT {
+        w.pushInt(JsonTape.intAt(doc, idx));
+        return;
+    }
+    if tag == TAPE_FLOAT {
+        let f = JsonTape.floatAt(doc, idx);
+        let bits = f.toBits();
+        let expBits = (bits >> 52) & 2047;
+        if expBits == 2047 {
+            w.pushText("null");
+        } else {
+            w.pushText(f.toString());
+        }
+        return;
+    }
+    if tag == TAPE_STR {
+        w.pushByte(34);
+        let off = tapePayloadOf(doc.words[idx]);
+        let slen = tapeAuxOf(doc.words[idx]);
+        if validUtf8Bytes(doc.strings, off, slen) {
+            w.pushEscaped(doc, off, slen);
+        } else {
+            w.pushText("<invalid>");
+        }
+        w.pushByte(34);
+        return;
+    }
+    if tag == TAPE_ARRAY {
+        w.pushByte(91);
+        let count = tapeAuxOf(doc.words[idx]);
+        let cur = idx + 1;
+        let i = 0;
+        let first = true;
+        while i < count {
+            if !first {
+                w.pushByte(44);
+            }
+            first = false;
+            writeTapeNode(doc, cur, depth + 1, w);
+            cur = cur + docNodeWords(doc, cur);
+            i = i + 1;
+        }
+        w.pushByte(93);
+        return;
+    }
+    w.pushByte(123);
+    let pairs = tapeAuxOf(doc.words[idx]);
+    let cur2 = idx + 1;
+    let j = 0;
+    let first2 = true;
+    while j < pairs {
+        if !first2 {
+            w.pushByte(44);
+        }
+        first2 = false;
+        let k = cur2;
+        let v = k + 1;
+        w.pushByte(34);
+        let ks = docKeyStart(doc, k);
+        let kl = docKeyLen(doc, k);
+        if validUtf8Bytes(doc.keys, ks, kl) {
+            w.pushEscapedKeys(doc, ks, kl);
+        } else {
+            w.pushText("<invalid>");
+        }
+        w.pushByte(34);
+        w.pushByte(58);
+        writeTapeNode(doc, v, depth + 1, w);
+        cur2 = v + docNodeWords(doc, v);
+        j = j + 1;
+    }
+    w.pushByte(125);
+}
+
+fn hexWord16(word: Int): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 60;
+    while shift >= 0 {
+        let nib = (word >> shift) & 15;
+        out = out + digits.slice(nib, nib + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn hexBytesOf(pool: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let i = 0;
+    while i < pool.length() {
+        let b = pool[i];
+        out = out + digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1);
+        out = out + digits.slice(b & 15, (b & 15) + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dumpDocText(doc: JsonDoc): String {
+    let parts: Array<String> = [];
+    parts.push("OK nodes=" + doc.words.length().toString() + " strings=" + doc.strings.length().toString() + " keys=" + doc.keys.length().toString() + " keyends=" + doc.keyEnds.length().toString() + "\n");
+    let i = 0;
+    while i < doc.words.length() {
+        parts.push("W" + i.toString() + " " + hexWord16(doc.words[i]) + "\n");
+        i = i + 1;
+    }
+    parts.push("S:" + hexBytesOf(doc.strings) + "\n");
+    parts.push("K:" + hexBytesOf(doc.keys) + "\n");
+    let ends = "";
+    let e = 0;
+    while e < doc.keyEnds.length() {
+        if e > 0 {
+            ends = ends + ",";
+        }
+        ends = ends + doc.keyEnds[e].toString();
+        e = e + 1;
+    }
+    parts.push("E:" + ends + "\n");
+    parts.push("WRITE:" + JsonTape.writeDoc(doc, 0) + "\n");
+    return parts.join("");
+}
+
+fn dumpResultText(res: TapeParseResult): String {
+    if res.ok {
+        return dumpDocText(res.doc);
+    }
+    let e = res.error;
+    let code = "0";
+    if e.isDepth {
+        code = "1";
+    }
+    let text = "";
+    if e.isDepth {
+        text = "json max depth exceeded";
+    } else {
+        text = "json parse error: " + e.msg + " at offset " + e.offset.toString();
+    }
+    return "ERR depth=" + code + " offset=" + e.offset.toString() + " msg=" + e.msg + "\nERRTEXT:" + text + "\n";
+}
+
+export class JsonTape {
+    static fn parseTape(input: ByteBuffer): TapeParseResult {
+        return parseTapeInput(input);
+    }
+
+    static fn parseErrorText(input: ByteBuffer): String {
+        let res = parseTapeInput(input);
+        if res.ok {
+            return "";
+        }
+        if res.error.isDepth {
+            return "json max depth exceeded";
+        }
+        return "json parse error: " + res.error.msg + " at offset " + res.error.offset.toString();
+    }
+
+    static fn tagAt(doc: JsonDoc, idx: Int): Int {
+        return tapeTagOf(doc.words[idx]);
+    }
+
+    static fn auxAt(doc: JsonDoc, idx: Int): Int {
+        return tapeAuxOf(doc.words[idx]);
+    }
+
+    static fn payloadAt(doc: JsonDoc, idx: Int): Int {
+        return tapePayloadOf(doc.words[idx]);
+    }
+
+    static fn wordAt(doc: JsonDoc, idx: Int): Int {
+        return doc.words[idx];
+    }
+
+    static fn tagOfWord(word: Int): Int {
+        return tapeTagOf(word);
+    }
+
+    static fn auxOfWord(word: Int): Int {
+        return tapeAuxOf(word);
+    }
+
+    static fn payloadOfWord(word: Int): Int {
+        return tapePayloadOf(word);
+    }
+
+    static fn mkWord(tag: Int, aux: Int, payload: Int): Int {
+        return mkWord(tag, aux, payload);
+    }
+
+    static fn nodeWords(doc: JsonDoc, idx: Int): Int {
+        return docNodeWords(doc, idx);
+    }
+
+    static fn arrayCount(doc: JsonDoc, idx: Int): Int {
+        return tapeAuxOf(doc.words[idx]);
+    }
+
+    static fn objectCount(doc: JsonDoc, idx: Int): Int {
+        return tapeAuxOf(doc.words[idx]);
+    }
+
+    static fn arrayElemAt(doc: JsonDoc, idx: Int, elem: Int): Int {
+        let n = idx + 1;
+        let i = 0;
+        while i < elem {
+            n = n + docNodeWords(doc, n);
+            i = i + 1;
+        }
+        return n;
+    }
+
+    static fn objectKeyAt(doc: JsonDoc, idx: Int, pair: Int): Int {
+        let n = idx + 1;
+        let i = 0;
+        while i < pair {
+            n = n + 1;
+            n = n + docNodeWords(doc, n);
+            i = i + 1;
+        }
+        return n;
+    }
+
+    static fn objectValAt(doc: JsonDoc, idx: Int, pair: Int): Int {
+        return JsonTape.objectKeyAt(doc, idx, pair) + 1;
+    }
+
+    static fn intAt(doc: JsonDoc, idx: Int): Int {
+        if (tapeAuxOf(doc.words[idx]) & TAPE_INT_WIDE) != 0 {
+            return doc.words[idx + 1];
+        }
+        let p = tapePayloadOf(doc.words[idx]);
+        if p >= 2147483648 {
+            return p - 4294967296;
+        }
+        return p;
+    }
+
+    static fn floatAt(doc: JsonDoc, idx: Int): Float {
+        return Float.fromBits(doc.words[idx + 1]);
+    }
+
+    static fn boolAt(doc: JsonDoc, idx: Int): Bool {
+        return tapePayloadOf(doc.words[idx]) != 0;
+    }
+
+    static fn strLen(doc: JsonDoc, idx: Int): Int {
+        return tapeAuxOf(doc.words[idx]);
+    }
+
+    static fn strByteAt(doc: JsonDoc, idx: Int, off: Int): Int {
+        return doc.strings[tapePayloadOf(doc.words[idx]) + off];
+    }
+
+    static fn strBytesAt(doc: JsonDoc, idx: Int): Array<Int> {
+        let off = tapePayloadOf(doc.words[idx]);
+        let len = tapeAuxOf(doc.words[idx]);
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < len {
+            out.push(doc.strings[off + i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    static fn strTextAt(doc: JsonDoc, idx: Int): String {
+        let bytes = JsonTape.strBytesAt(doc, idx);
+        if bytes.length() == 0 {
+            return "";
+        }
+        let buf = ByteBuffer.fromArray(bytes);
+        return buf.readString(0, buf.length());
+    }
+
+    static fn keyLen(doc: JsonDoc, kidx: Int): Int {
+        return docKeyLen(doc, kidx);
+    }
+
+    static fn keyByteAt(doc: JsonDoc, kidx: Int, off: Int): Int {
+        return doc.keys[docKeyStart(doc, kidx) + off];
+    }
+
+    static fn keyBytesAt(doc: JsonDoc, kidx: Int): Array<Int> {
+        let start = docKeyStart(doc, kidx);
+        let len = docKeyLen(doc, kidx);
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < len {
+            out.push(doc.keys[start + i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    static fn keyTextAt(doc: JsonDoc, kidx: Int): String {
+        let bytes = JsonTape.keyBytesAt(doc, kidx);
+        if bytes.length() == 0 {
+            return "";
+        }
+        let buf = ByteBuffer.fromArray(bytes);
+        return buf.readString(0, buf.length());
+    }
+
+    static fn keyEq(a: Array<Int>, b: Array<Int>): Bool {
+        if a.length() != b.length() {
+            return false;
+        }
+        let i = 0;
+        while i < a.length() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    static fn findKey(doc: JsonDoc, obj: Int, key: Array<Int>): Int {
+        let cur = obj + 1;
+        let left = tapeAuxOf(doc.words[obj]);
+        while left > 0 {
+            let k = cur;
+            let v = k + 1;
+            let ks = docKeyStart(doc, k);
+            let kl = docKeyLen(doc, k);
+            if kl == key.length() {
+                let same = true;
+                let i = 0;
+                while i < kl {
+                    if doc.keys[ks + i] != key[i] {
+                        same = false;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                if same {
+                    return v;
+                }
+            }
+            cur = v + docNodeWords(doc, v);
+            left = left - 1;
+        }
+        return -1;
+    }
+
+    static fn internKey(doc: JsonDoc, bytes: Array<Int>): Int {
+        if doc.keyIndex.size() == 0 {
+            if doc.keyEnds.length() > 0 {
+                let i = 0;
+                while i < doc.keyEnds.length() {
+                    let start = keySliceStart(doc.keyEnds, i);
+                    let len = doc.keyEnds[i] - start;
+                    let h = keyHashOf(doc.keys, start, len);
+                    doc.keyIndex.insert(h, i);
+                    i = i + 1;
+                }
+            }
+        }
+        let h2 = keyHashOf(bytes, 0, bytes.length());
+        let found = doc.keyIndex.lookup(doc.keys, doc.keyEnds, bytes, 0, bytes.length(), h2);
+        if found >= 0 {
+            return found;
+        }
+        let i2 = 0;
+        while i2 < bytes.length() {
+            doc.keys.push(bytes[i2]);
+            i2 = i2 + 1;
+        }
+        doc.keyEnds.push(doc.keys.length());
+        let idx = doc.keyEnds.length() - 1;
+        doc.keyIndex.insert(h2, idx);
+        return idx;
+    }
+
+    static fn writeDoc(doc: JsonDoc, idx: Int): String {
+        let w = new TapeWriter();
+        writeTapeNode(doc, idx, 0, w);
+        if w.bytes.length() == 0 {
+            return "";
+        }
+        let buf = ByteBuffer.fromArray(w.bytes);
+        return buf.readString(0, buf.length());
+    }
+
+    static fn dumpDoc(doc: JsonDoc): String {
+        return dumpDocText(doc);
+    }
+
+    static fn dumpText(input: ByteBuffer): String {
+        return dumpResultText(parseTapeInput(input));
+    }
+}
+
+export class TapeHandleTable {
+    let entryIds: Array<Int>;
+    let entryRefs: Array<Int>;
+    let entrySerials: Array<Int>;
+    let entryDocs: Array<JsonDoc>;
+    let nextId: Int;
+    let nextSerial: Int;
+    let lastId: Int;
+    let lastSerial: Int;
+
+    init() {
+        this.entryIds = [];
+        this.entryRefs = [];
+        this.entrySerials = [];
+        this.entryDocs = [];
+        this.nextId = 1;
+        this.nextSerial = 1;
+        this.lastId = 0;
+        this.lastSerial = 0;
+    }
+
+    static fn idOf(handle: Int): Int {
+        return (handle >> 32) & 16777215;
+    }
+
+    static fn rootOf(handle: Int): Int {
+        return handle & 4294967295;
+    }
+
+    static fn hasMagic(handle: Int): Bool {
+        return (handle >> 56) == 84;
+    }
+
+    fn pack(id: Int, root: Int): Int {
+        return 6052837899185946624 | (id << 32) | root;
+    }
+
+    fn idOk(id: Int): Bool {
+        return id != 0 && id <= TAPE_ID_BOUND;
+    }
+
+    fn findBySerial(serial: Int): Int {
+        let i = 0;
+        while i < this.entrySerials.length() {
+            if this.entrySerials[i] == serial {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn findById(id: Int): Int {
+        let i = 0;
+        while i < this.entryIds.length() {
+            if this.entryIds[i] == id {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn materialize(doc: JsonDoc, root: Int): Int {
+        if doc.serial == 0 {
+            doc.serial = this.nextSerial;
+            this.nextSerial = this.nextSerial + 1;
+        }
+        let at = this.findBySerial(doc.serial);
+        if at >= 0 {
+            this.entryRefs[at] = this.entryRefs[at] + 1;
+            this.lastId = this.entryIds[at];
+            this.lastSerial = doc.serial;
+            return this.pack(this.entryIds[at], root);
+        }
+        let id = this.nextId;
+        this.nextId = this.nextId + 1;
+        if !this.idOk(id) {
+            assert(false, "json doc id exhausted");
+        }
+        this.entryIds.push(id);
+        this.entryRefs.push(1);
+        this.entrySerials.push(doc.serial);
+        this.entryDocs.push(doc);
+        this.lastId = id;
+        this.lastSerial = doc.serial;
+        return this.pack(id, root);
+    }
+
+    fn materializeFast(doc: JsonDoc, root: Int): Int {
+        if doc.serial == 0 {
+            return -1;
+        }
+        if this.lastSerial != doc.serial {
+            return -1;
+        }
+        let at = this.findBySerial(doc.serial);
+        if at < 0 {
+            return -1;
+        }
+        if this.entryIds[at] != this.lastId {
+            return -1;
+        }
+        this.entryRefs[at] = this.entryRefs[at] + 1;
+        return this.pack(this.entryIds[at], root);
+    }
+
+    fn retain(handle: Int): Bool {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return false;
+        }
+        let at = this.findById(id);
+        if at < 0 {
+            return false;
+        }
+        this.entryRefs[at] = this.entryRefs[at] + 1;
+        return true;
+    }
+
+    fn release(handle: Int): Bool {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return false;
+        }
+        let at = this.findById(id);
+        if at < 0 {
+            return false;
+        }
+        if this.entryRefs[at] > 1 {
+            this.entryRefs[at] = this.entryRefs[at] - 1;
+            return false;
+        }
+        if this.entryRefs[at] < 1 {
+            return false;
+        }
+        this.entryRefs[at] = 0;
+        this.removeAt(at);
+        return true;
+    }
+
+    fn removeAt(at: Int): Void {
+        let last = this.entryIds.length() - 1;
+        if at != last {
+            this.entryIds[at] = this.entryIds[last];
+            this.entryRefs[at] = this.entryRefs[last];
+            this.entrySerials[at] = this.entrySerials[last];
+            this.entryDocs[at] = this.entryDocs[last];
+        }
+        this.entryIds.pop();
+        this.entryRefs.pop();
+        this.entrySerials.pop();
+        this.entryDocs.pop();
+    }
+
+    fn releaseFast(handle: Int): Bool {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return false;
+        }
+        if this.lastId != id {
+            return false;
+        }
+        let at = this.findById(id);
+        if at < 0 {
+            return false;
+        }
+        if this.entryRefs[at] <= 1 {
+            return false;
+        }
+        this.entryRefs[at] = this.entryRefs[at] - 1;
+        return true;
+    }
+
+    fn isHandle(handle: Int): Bool {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return false;
+        }
+        return this.findById(id) >= 0;
+    }
+
+    fn resolveRoot(handle: Int): Int {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return -1;
+        }
+        let at = this.findById(id);
+        if at < 0 {
+            return -1;
+        }
+        let root = TapeHandleTable.rootOf(handle);
+        if root >= this.entryDocs[at].words.length() {
+            return -1;
+        }
+        this.lastId = id;
+        this.lastSerial = this.entrySerials[at];
+        return root;
+    }
+
+    fn refCountOf(handle: Int): Int {
+        let id = TapeHandleTable.idOf(handle);
+        let at = this.findById(id);
+        if at < 0 {
+            return -1;
+        }
+        return this.entryRefs[at];
     }
 }

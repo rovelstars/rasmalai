@@ -1,0 +1,2 @@
+ERR depth=1 offset=0 msg=json max depth exceeded
+ERRTEXT:json max depth exceeded

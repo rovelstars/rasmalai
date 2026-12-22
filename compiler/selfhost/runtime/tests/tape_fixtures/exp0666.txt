@@ -1,0 +1,8 @@
+OK nodes=3 strings=2 keys=0 keyends=0
+W0 0000000000000205
+W1 0000000000000204
+W2 0000000200000002
+S:8081
+K:
+E:
+WRITE:["<invalid>",2]

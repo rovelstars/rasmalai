@@ -1,0 +1,96 @@
+//! Differential test against the real Rust json_tape module.
+//!
+//! Inputs: the 667 scanner fixtures in fixtures/ (byte soup included,
+//! so invalid-JSON tape behavior follows the pinned scanner mask rule)
+//! plus the generated documents in tape_fixtures/genNNNN.bin. Expected
+//! outputs in tape_fixtures/expNNNN.txt and genNNNN.txt were produced by
+//! a Rust oracle binary that include!s the real
+//! compiler/runtime/src/json_scanner.rs and json_tape.rs verbatim and
+//! prints the shared dump format (word hex, string/key pool hex, key
+//! ends, canonical write, or the ERR/ERRTEXT lines). Regenerate with
+//! the commands in ../README.md.
+import {
+    JsonTape
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+
+fn testsRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "tape_fixtures/exp0000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    let tail = digits.slice(idx % 10, idx % 10 + 1);
+    let n = idx / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    n = n / 10;
+    tail = digits.slice(n % 10, n % 10 + 1) + tail;
+    return tail;
+}
+
+fn bytesText(data: ByteBuffer): String {
+    if data.length() == 0 {
+        return "";
+    }
+    return data.readString(0, data.length());
+}
+
+test fn scannerCorpusTapeDumpsMatchRustOracle() {
+    let root = testsRoot();
+    let idx = 0;
+    let checked = 0;
+    let more = true;
+    while more {
+        let binResult = fs.readBytes(root + "fixtures/case" + caseName(idx) + ".bin");
+        if binResult.isOk() {
+            let expResult = fs.readBytes(root + "tape_fixtures/exp" + caseName(idx) + ".txt");
+            assert(expResult.isOk(), "missing tape expectation for case " + idx.toString());
+            let expected = bytesText(expResult.unwrap());
+            let actual = JsonTape.dumpText(binResult.unwrap());
+            assert(actual == expected, "tape dump case " + idx.toString());
+            checked = checked + 1;
+            idx = idx + 1;
+        } else {
+            more = false;
+        }
+    }
+    assert(checked == 667, "scanner fixture count changed: " + checked.toString());
+}
+
+test fn generatedDocsTapeDumpsMatchRustOracle() {
+    let root = testsRoot();
+    let idx = 0;
+    let checked = 0;
+    let more = true;
+    while more {
+        let binResult = fs.readBytes(root + "tape_fixtures/gen" + caseName(idx) + ".bin");
+        if binResult.isOk() {
+            let expResult = fs.readBytes(root + "tape_fixtures/gen" + caseName(idx) + ".txt");
+            assert(expResult.isOk(), "missing generated expectation " + idx.toString());
+            let expected = bytesText(expResult.unwrap());
+            let actual = JsonTape.dumpText(binResult.unwrap());
+            assert(actual == expected, "generated tape dump " + idx.toString());
+            checked = checked + 1;
+            idx = idx + 1;
+        } else {
+            more = false;
+        }
+    }
+    assert(checked == 191, "generated fixture count changed: " + checked.toString());
+}

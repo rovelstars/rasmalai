@@ -1,4 +1,4 @@
-# Runtime in rnx (Phase 10a)
+# Runtime in rnx (Phases 10a-10b)
 
 Staged replacement of the Rust runtime (`compiler/runtime/src`, 51,524 lines
 including in-file tests, at HEAD 3ddc9d9) with rnx implementations behind the
@@ -15,9 +15,10 @@ do not change while the logic moves.
 The permanently native end state is only the trampoline and the
 foreign-declaration surface, the same shape as Rust std over libc.
 
-This slice (10a) delivers the survey, the staging plan, the prerequisite
-designs, and one byte-verified logic port (`json_scanner`). It makes no
-Rust compiler or runtime edits.
+Slice 10a delivers the survey, the staging plan, the prerequisite
+designs, and one byte-verified logic port (`json_scanner`). Slice 10b
+adds the `json_tape` core port below. Neither makes Rust compiler or
+runtime edits.
 
 ## Running the ported package
 
@@ -502,16 +503,185 @@ no `rustdep/`/`linker/`/`cli/`/`frontend/` sources touched; the four
 pre-existing unstaged `benches/*.rnx` formatting tweaks were left
 alone.
 
-## Recommended 10b slice
+## Second port: `json_tape.rs` core (done in 10b)
 
-Port `json_tape.rs` core (tape construction/accessors and
-`parse_tape`) over the 10a scanner, with the intern-key cache taken as
-an explicit parameter object instead of the Rust `thread_local!`.
-Fixture corpus from `parse_tape` over the same generated documents
-plus error cases (depth limit, malformed numbers, unterminated
-strings), comparing tape words and `JsonError` fields byte for byte.
-That sets up `machine/builtin_json.rs` and proves the pattern on a
-1,787-line module before any prerequisite work starts. In parallel,
-P1 (layout intrinsics) is the right first prerequisite slice: it is
-the only one with zero backend risk, and `string.rs`/`collections.rs`
-header work cannot be specified precisely without it.
+Survey of `compiler/runtime/src/json_tape.rs` (1,787 lines at HEAD
+9742406), split three ways:
+
+- Core, ported here: the word/dump accessors (`tape_tag`/`tape_aux`/
+  `tape_payload` helpers, `node_words`, array/object counts and
+  element/key/value addressing, `int_at`/`float_at`/`bool_at`,
+  `str_at`/`key_at` slices, `tape_key_eq`, `find_key`), the scanner-fed
+  builder behind `parse_tape` (string/number/literal/array/object
+  parsing, key interning with the FNV `key_hash`, float memo cache,
+  object pair sorting by key fingerprint then key bytes with
+  last-duplicate-wins, depth cap 64, and every `JsonError`
+  message/offset), and the canonical writer behind `tape_write_doc`
+  reimplemented over the same formatting rules as
+  `json_push_int`/`json_fmt_float_into`/`json_escape_into` in
+  `native/collections.rs` (integral floats print with one decimal via
+  the same `fmt_float` path `Float.toString()` uses; invalid UTF-8 in
+  a string or key prints `<invalid>`).
+- Explicit-parameter analogues: the per-document key index (the Rust
+  `key_index` map, here a `TapeKeyIndex` object owned by the doc and
+  rebuilt lazily by `internKey` exactly when the Rust code rebuilds
+  it) and the tape handle registry. The Rust registry is global state
+  (`TAPE_DOCS`, `NEXT_DOC_ID`, `TAPE_UPGRADED`) plus a thread-local
+  fast slot (`TLS_DOC`), so it is not ported as a global: a
+  `TapeHandleTable` instance carries the same entries and the same
+  refcount arithmetic, each instance holding its own last-entry hint
+  where Rust has `TLS_DOC`. No `AtomicInt`-keyed global is faked.
+- Deferred (class (c) sliver and machine glue): the upgraded-map raw
+  pointer table (`TAPE_UPGRADED`, `*mut u8` generic maps owned by the
+  machine), `parse_typed`/`TypedVal`/`split_typed_desc` (typed decode
+  into machine values; its only tape test is deferred with it), and
+  everything in `machine/builtin_json.rs` (`json_from_tape`,
+  `json_write` over `Value`, `typed_to_value`). Those wait on the
+  `value.rs` port and P1 layout intrinsics. Rust sources are
+  untouched.
+
+Tape representation: `JsonDoc.nodes` is a flat `Vec<u64>` word array.
+Each word packs tag (bits 0-8), aux (bits 8-32: counts, string/key
+lengths, the wide-int flag `0x800000`), and payload (bits 32-64:
+string pool offset, interned key id, bool, or the low half of a
+narrow int). Wide ints and floats take a second word with raw bits.
+Strings and keys live in separate byte pools; keys are interned in
+first-seen order (`key_ends` holds cumulative ends) and object pairs
+are sorted by a key fingerprint (first 8 key bytes big-endian,
+shifted, with a length bit) and then by key bytes, duplicates
+collapsed keeping the last pair in source order (the sort is stable
+in effect: the port breaks fingerprint/key ties by source index).
+The rnx port stores one signed `Int` per word (wrapping arithmetic
+preserves the bit pattern) and `Array<Int>` byte pools, which is
+what the dump format below pins word for word.
+
+Refcount invariant (the 5d39dd9 multi-pass crash fix): a tape doc
+handle is a packed `(id, root)` with a magic top byte. Materializing
+increments the doc entry refcount every time (same doc reuses its id);
+`tape_retain` increments without creating a handle; a release that
+leaves the count above zero changes nothing observable, and only the
+release that takes it to zero unregisters the doc. The fast paths
+never drop the last reference (`tape_release_fast` refuses at count
+1) and only work through the remembered last entry. The machine side
+of the same fix (`json_refs` in `builtin_json.rs`, where a map shared
+by two live `Value`s must survive either one's release) is deferred
+with the machine port, but the tape-level half is preserved exactly
+and exercised by repeated-traversal, partial-read, shared-handle,
+and error-then-retry tests in `tests/json_tape.rnx`, alongside the
+two Rust handle tests ported 1:1.
+
+Number parsing deserves a note: Rust accepts the token with
+`parse::<i64>()` (fast path, magnitude tracked in u64 with overflow
+detection) and otherwise `parse::<f64>()`, correctly rounded. The
+rnx port keeps the same int fast path and the same token grammar,
+but computes the float with an exact decimal-to-binary conversion
+over base-2^32 limbs (round-to-nearest-even, subnormals included)
+because rnx has no string-to-float parser. Token-level behavior that
+falls out of the grammar (leading zero ends the int part, overflow
+to infinity is `invalid number`, underflow rounds to signed zero)
+matches the Rust branches, and error offsets are taken at the same
+builder positions as the Rust `self.pos` at each failure point.
+
+Port shape (`compiler/selfhost/runtime/lib.rnx`, appended after the
+scanner): `JsonError`, `JsonDoc`, `TapeParseResult`, `TapeKeyIndex`,
+`FloatBits`, `TapeHandleTable`, and the `JsonTape` facade (static
+methods, following the scanner package shape). `parseTape` returns a
+result holder instead of `Result` so no nullable payload is ever
+read; `findKey` returns -1 for absent (Rust `None`); handle fast
+paths return -1 for "no fast entry" (Rust `None`/`Option<u64>`).
+The builder uses the 10a scanner through `JsonScanner.streamNext`
+with the same 8192-entry pending compaction as `StructFeed`, so
+invalid input follows the pinned mask rule from 10a.
+
+Files: the port appended to `lib.rnx`;
+`tests/json_tape.rnx` (ported tests), `tests/json_tape_oracle.rnx`
+(diff dumps), `tests/json_tape_evidence.rnx` (gated dumps),
+`tests/bench_json_tape.rnx` (perf smoke), `tests/tape_fixtures/`
+(858 committed expectations plus 191 generated inputs). Suite count
+goes from 12 to 36 tests (the tape bench skips when its document is
+absent), passing from both the package directory and
+`compiler/selfhost` with `--project runtime`.
+
+Tests (`tests/json_tape.rnx`): 15 of the 16 Rust tests ported 1:1
+(`typedStringRuns` deferred above), plus five additions:
+`multiPassTraversalKeepsDocAlive`, `sharedHandlesBothTraverse`,
+`errorThenRetry` (the `tryParse` text surface:
+`json parse error: <msg> at offset <n>`, or
+`json max depth exceeded` for depth errors, empty on success),
+`invalidUtf8StringWritesInvalidPlaceholder`, and
+`wordPackingMatchesRustLayout`. One Rust test is weakened to what
+rnx can observe: `numericDocDoesNotRetainStringCapacity` asserts the
+string pool is empty (Vec capacity has no rnx counterpart).
+
+### Equivalence evidence
+
+Dump format (shared by the Rust oracle and `JsonTape.dumpText`):
+`OK nodes=<n> strings=<n> keys=<n> keyends=<n>`, one
+`W<i> <16 hex digits>` line per word, `S:<hex of string pool>`,
+`K:<hex of key pool>`, `E:<comma key ends>`, `WRITE:<canonical
+text>`; on error, `ERR depth=<0|1> offset=<n> msg=<msg>` and
+`ERRTEXT:<parse-error text>`.
+
+The oracle is a small Rust binary under `target/10b-out/` that
+`include!`s the real `json_scanner.rs` and `json_tape.rs` verbatim
+with a thin `super::` scaffold (the `JsonSink` int/float/escape
+helpers copied from `native/collections.rs`). It produced the
+committed expectations in `tests/tape_fixtures/` (1,049 files):
+dumps for all 667 scanner fixtures as tape inputs (`expNNNN.txt` —
+byte soup included, so error offsets on invalid JSON are pinned
+against the real builder over the mask-rule scanner) and 191
+generated documents (`genNNNN.bin`/`.txt`: nested containers,
+escapes, unicode, raw invalid-UTF8 string bytes, number edge forms
+including i64/u64 boundaries, 40-digit ints, subnormal and overflow
+exponents, duplicate keys, 300-key sorted objects, depth 63/64/65/70,
+and a malformed-input set covering each error message). The oracle
+test compares `dumpText` against every expectation; all 858 pass.
+The gated harness `tests/json_tape_evidence.rnx` writes the same
+dumps to `$RNX_10B_DUMP_DIR` when set (no-op otherwise) for diffing
+against a fresh oracle run; verified byte-identical for all 858.
+
+Regenerate: build with
+`rustc --edition 2024 -O -o target/10b-out/oracle target/10b-out/oracle.rs`
+(2024 for the let-chains in `json_tape.rs`), recreate the generator
+from the case list in `tests/json_tape_oracle.rnx` if needed, and
+rerun it. The committed expectations are the contract.
+
+### Perf
+
+Method: 727,773-byte generated document (`target/10b-out/bench.json`,
+6,000 objects with nested values). Rust: oracle `bench` mode
+(parse + canonical write x20). rnx: `tests/bench_json_tape.rnx`
+under `rnx test` (JIT), same 20 iterations, prints elapsed ms; the
+bench skips silently when the document is absent.
+
+- Rust oracle (`rustc -O`): 20 iterations in 167-180 ms, about
+  8-9 ms per build+write, roughly 85 MB/s.
+- rnx port (JIT): 21 build+write iterations (one probe plus 20 timed)
+  in about 4.0 s, about 190 ms per iteration, roughly 3.8 MB/s
+  (about 21x the Rust oracle). The scanner-only bench on the same
+  document is 63 ms for 20 scans, so most of the gap is tape building
+  and writing, not scanning.
+
+Object compaction ports the Rust in-place cycle permutation over the
+segments (source, length, destination triples with a visited set),
+rather than rebuilding the word array per object: a first version
+that rebuilt a fresh prefix per object was correct but quadratic
+(145 s for the bench above) and was replaced before landing. As with
+the scanner (10a, about 9x), the scalar rnx port pays for dropping
+SIMD and for per-byte array pushes instead of `Vec` extension;
+error offsets and float bits are exact either way. If the JSON stack
+later needs the throughput back, the levers are the same as in 10a
+(SIMD intrinsics), plus pool-push batching and a wider scanner chunk.
+
+## Recommended 10c slice
+
+P1 layout intrinsics (`sizeof`/`alignof`/`offsetof`), then the
+`value.rs` representation port: `json_tape` core is no longer the
+blocker for `machine/builtin_json.rs`, `Value` size/alignment is.
+With `Value` stated in rnx, 10c can port `value.rs` heap tables and
+the `builtin_json` conversion (`json_from_tape` over the tape
+accessors here, plus the `json_refs` discipline counterpart to the
+handle table), and close the deferred `parse_typed` tail. P2 (TLS
+statics, substrate-backed) remains the prerequisite for replacing
+the explicit `TapeHandleTable`/`TapeKeyIndex` parameters with the
+Rust global registry shape.
