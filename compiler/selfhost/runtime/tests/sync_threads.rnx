@@ -1,0 +1,188 @@
+//! Phase 10s real-thread counterparts: the deterministic Rust
+//! sync_tests (mutex_try_lock_fails_while_held,
+//! mutex_serializes_increments, barrier_rendezvous_single_leader,
+//! channel_blocks_until_send, condvar_wait_wakes_on_notify)
+//! run against the real @std/sync substrate with barrier/flag
+//! phasing and bounded waits. No sleeps.
+import {
+    AtomicInt,
+    Barrier,
+    Channel,
+    Condvar,
+    Mutex,
+    RwLock,
+    Thread
+} from "@std/sync";
+
+fn incWorker(): Int {
+    let m = Mutex.byId(743100);
+    let counter = AtomicInt.byId(743101);
+    let i = 0;
+    while i < 500 {
+        m.lock();
+        let v = counter.get();
+        counter.set(v + 1);
+        m.unlock();
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn tryLockWorker(): Int {
+    let got = Mutex.byId(743110).tryLock();
+    if got {
+        AtomicInt.byId(743111).set(1);
+        Mutex.byId(743110).unlock();
+        return 1;
+    }
+    AtomicInt.byId(743111).set(0);
+    return 0;
+}
+
+fn barrierWorker(): Int {
+    let gate = Barrier.byId(743120, 4);
+    let leaders = AtomicInt.byId(743121);
+    let round = 0;
+    while round < 3 {
+        if gate.wait() {
+            leaders.fetchAdd(1);
+        }
+        round = round + 1;
+    }
+    return 0;
+}
+
+fn chanRecvWorker(): Int {
+    let inbox = Channel.byId(743130);
+    let v = inbox.recv();
+    if v is Int {
+        return v;
+    }
+    return -1;
+}
+
+fn condvarWorker(): Int {
+    let m = Mutex.byId(743140);
+    let c = Condvar.byId(743140);
+    m.lock();
+    AtomicInt.byId(743141).set(1);
+    let woke = c.waitTimeout(m, 10000);
+    let code = 0;
+    if woke {
+        code = 1;
+    }
+    AtomicInt.byId(743142).set(code);
+    m.unlock();
+    return code;
+}
+
+fn rwProbeWorker(): Int {
+    let r = RwLock.byId(743160);
+    let code = 0;
+    if !r.tryWriteLock() {
+        code = code + 1;
+    }
+    if r.tryReadLock() {
+        code = code + 2;
+        r.readUnlock();
+    }
+    AtomicInt.byId(743161).set(code);
+    return code;
+}
+
+fn rwProbeWorker2(): Int {
+    let r = RwLock.byId(743160);
+    let code = 0;
+    if r.tryReadLock() {
+        code = code + 1;
+        r.readUnlock();
+    }
+    AtomicInt.byId(743162).set(code);
+    return code;
+}
+
+test fn mutexSerializesIncrementsReal() {
+    AtomicInt.byId(743101).set(0);
+    let w1 = Thread.spawn(incWorker);
+    let w2 = Thread.spawn(incWorker);
+    let w3 = Thread.spawn(incWorker);
+    let w4 = Thread.spawn(incWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    let r3: Int = w3.join().unwrap();
+    let r4: Int = w4.join().unwrap();
+    assert(r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0, "workers finish");
+    assert(AtomicInt.byId(743101).get() == 2000, "no lost updates");
+}
+
+test fn mutexTryLockFailsWhileHeldReal() {
+    let m = Mutex.byId(743110);
+    m.lock();
+    let w = Thread.spawn(tryLockWorker);
+    let r: Int = w.join().unwrap();
+    assert(r == 0, "tryLock reported held");
+    assert(AtomicInt.byId(743111).get() == 0, "tryLock false stored");
+    m.unlock();
+    assert(m.tryLock(), "tryLock after release");
+    m.unlock();
+}
+
+test fn barrierRendezvousReal() {
+    AtomicInt.byId(743121).set(0);
+    let w1 = Thread.spawn(barrierWorker);
+    let w2 = Thread.spawn(barrierWorker);
+    let w3 = Thread.spawn(barrierWorker);
+    let w4 = Thread.spawn(barrierWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    let r3: Int = w3.join().unwrap();
+    let r4: Int = w4.join().unwrap();
+    assert(r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0, "workers finish");
+    assert(AtomicInt.byId(743121).get() == 3, "one leader per generation");
+}
+
+test fn channelBlocksUntilSendReal() {
+    let inbox = Channel.byId(743130);
+    let w = Thread.spawn(chanRecvWorker);
+    inbox.send(123);
+    let r: Int = w.join().unwrap();
+    assert(r == 123, "recv got sent value");
+    assert(inbox.len() == 0, "queue drained");
+    assert(inbox.tryRecv() == -1, "empty after recv");
+}
+
+test fn condvarWaitWakesOnNotifyReal() {
+    AtomicInt.byId(743141).set(0);
+    AtomicInt.byId(743142).set(-1);
+    let m = Mutex.byId(743140);
+    let c = Condvar.byId(743140);
+    let w = Thread.spawn(condvarWorker);
+    let spins = 0;
+    while AtomicInt.byId(743141).get() == 0 {
+        spins = spins + 1;
+        if spins > 50000000 {
+            break;
+        }
+    }
+    assert(AtomicInt.byId(743141).get() == 1, "worker holds mutex");
+    m.lock();
+    c.notifyOne();
+    m.unlock();
+    let r: Int = w.join().unwrap();
+    assert(r == 1, "waitTimeout woke");
+    assert(AtomicInt.byId(743142).get() == 1, "woken code stored");
+}
+
+test fn rwlockExclusionReal() {
+    let r = RwLock.byId(743160);
+    r.readLock();
+    let w = Thread.spawn(rwProbeWorker);
+    let got1: Int = w.join().unwrap();
+    assert(got1 == 3, "writer refused, reader shared");
+    r.readUnlock();
+    assert(r.tryWriteLock(), "writer takes free lock");
+    let w2 = Thread.spawn(rwProbeWorker2);
+    let got2: Int = w2.join().unwrap();
+    assert(got2 == 0, "reader refused while writer holds");
+    r.writeUnlock();
+}

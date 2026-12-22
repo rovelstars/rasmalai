@@ -1,0 +1,61 @@
+//! Phase 10s perf smoke: fixed mixed op pattern over RtSyncSim
+//! (50,000 iterations: atomic fetchAdd/cas/get, solo barrier,
+//! defer push/pop, pointer fetchAdd, mutex lock/unlock, rwlock
+//! tryRead/readUnlock). The Rust oracle bench mode under
+//! target/10s-out/ runs the identical pattern and draws; the
+//! checksum must agree. Elapsed printed via Clock.mono, test
+//! harness time is the JIT number.
+import { RtSyncSim } from "../lib";
+import { Clock } from "@std/time";
+
+class BenchLcg10s {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+}
+
+test fn benchSyncSim() {
+    let sim = new RtSyncSim();
+    let gen = new BenchLcg10s(424242);
+    let h = 0;
+    let start = Clock.mono();
+    let i = 0;
+    while i < 50000 {
+        let dl = gen.draw() % 41 - 20;
+        let prev = sim.atomFetchAdd(9001, dl);
+        h = h * 131 + prev;
+        let e = gen.draw() % 2001 - 1000;
+        let nv = gen.draw() % 2001 - 1000;
+        if sim.atomCas(9002, e, nv) {
+            h = h + 7;
+        }
+        h = h + sim.atomGet(9001);
+        if sim.barrierArrive(9300, 1, 1) == "leader" {
+            h = h + 1000;
+        }
+        let v = gen.draw() % 100000;
+        sim.deferPush(v);
+        h = h + sim.deferPop();
+        h = h + sim.ptrFetchAdd(5000, 8, 1);
+        if sim.mutexLockAs(9100, 1) == "acquired" {
+            h = h + sim.atomGet(9001);
+            sim.mutexUnlock(9100);
+        }
+        if sim.rwTryRead(9103) == "true" {
+            h = h + 3;
+            sim.rwReadUnlock(9103);
+        }
+        sim.clearEvents();
+        i = i + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_sync ms=" + elapsed.toString() + " checksum=" + h.toString());
+    assert(h == -1379164001967614614, "bench checksum stable");
+}

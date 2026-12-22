@@ -3750,3 +3750,233 @@ machine/exec JSON dispatch retirement once the exec
 surface moves. The `validUtf8Bytes` fix wants a Rust-side
 look only if the same bound pattern exists in the
 freestanding tape copy's helpers.
+
+## Slice 10s boundary (recorded before coding)
+
+Survey of `compiler/runtime/src/native/sync.rs` (3,044 lines at HEAD
+97e053a1) against the `@std/sync` layer above it
+(`compiler/stdlib/src/sync/lib.rnx`, 970 lines). The stdlib layer is
+handles only: `AtomicInt`, `Channel`, `Mutex`, `RwLock`, `Condvar`,
+`Barrier` and `Thread` carry a registry id (Barrier also a party
+count) and forward every operation to a `__rnx_*` foreign
+declaration. It implements no state machine of its own; the one
+stdlib-side decision is `Barrier.byId` rejecting a non-positive
+party count and `Condvar.waitTimeout` documenting the negative
+millis clamp the native side performs. The native module is
+therefore the whole logic target, and it splits into:
+
+- Atomic cell substrate and its table (lines 42-315): a sharded
+  (16 shards, `sync_shard` by multiplicative hash top bits) slab
+  allocator of `AtomicI64` cells (slabs of 64, free-list reuse,
+  evict zeroes and frees the slot), a thread-local last-cell cache
+  (`ATOMIC_LAST`, served without a registry lookup, stale entries
+  included), the SeqCst get/set/fetch_add/cas entry points, and
+  the raw pointer atomics (`rnx_ptr_atomic_*_i64` / `_i8`, with
+  i8 results zero-extended from the byte).
+- Channels (lines 109-214, 317-426): a registry of per-id queues
+  (`Mutex<VecDeque<ChanItem>>` plus a `Condvar`), a thread-local
+  channel cache capped at 1024 entries (cleared wholesale at the
+  cap), send retaining the payload (raw words through
+  `rnx_any_retain`, heap items through `rnx_retain`), `recv`
+  boxing heap strings on delivery while other heap items and raw
+  words pass through, `try_recv` popping any item and
+  unbox/releasing it (no string special case), `drop` releasing
+  every queued item in order, and `len`. Heap release kinds
+  (string, object with size/dtor, array with elem size/dtor) ride
+  in the queue item.
+- Lock entries (lines 428-583, helpers in
+  `native/collections.rs` lines 2823-2915): `MutexEntry`
+  (a `bool` plus a `Condvar`) and `RwLockEntry` (`readers` count
+  plus `writer` flag plus a `Condvar`), each behind last-entry and
+  1024-cap thread-local caches and a `BTreeMap` registry. The
+  admission rules are exactly the `while` conditions in the Rust:
+  mutex waits while held; readers wait only while a writer holds
+  (readers barge past queued writers); writers wait while a
+  writer or any reader holds. Unlock of an unheld lock panics
+  with the id in the message and no state change is observable
+  (the process aborts). Wakeup choice among waiters is the Rust
+  `Condvar`'s and is unspecified; the port models it FIFO and
+  says so.
+- Condvar and barrier entries (lines 585-770): `CondvarEntry` is a
+  bare `std::sync::Condvar` behind last/cache/registry layers.
+  `wait`/`wait_timeout` require the mutex held (else the same
+  panic shape), release the mutex and notify one mutex waiter,
+  park, then reacquire through the mutex entry loop;
+  `wait_timeout` clamps negative millis to 0 and reports
+  `!timed_out` (a spurious wakeup therefore reports as notified).
+  `BarrierState` is `(count, threshold, generation)`: the first
+  arrival of a generation fixes the threshold, the arrival that
+  reaches it resets the count, bumps the generation, notifies
+  all and returns true (the leader); earlier arrivals park on
+  the generation. A non-positive threshold panics before any
+  state is touched.
+- Eviction (lines 456-472): `__rnx_sync_evict` always evicts the
+  atomic cell (under a try-lock of its shard), evicts the mutex
+  entry only when `SYNC_MUTEX_USED` was ever set, and the
+  condvar entry only when `SYNC_CONDVAR_USED` was set and its
+  registry try-lock succeeds. Rwlock, barrier and channel
+  entries are never evicted. Thread-local caches are not
+  consulted or cleared by eviction, so a cached entry can
+  outlive its registry row. The defer stack (lines 7-24) is a
+  per-thread `Vec<u64>` with `u64::MAX` on empty pop.
+
+Deferred whole, named: the thread/pool/task substrate (lines
+772-2080: shared pool, `ThreadPoolEntry`, thread slots and join
+values, `TaskBox` stall handling, `rnx_thread_spawn*` /
+`rnx_task_*` / pool submit paths), the heap root snapshot
+(`heap_root_words_sync` and the live-task set), the stack check,
+and the hosted asm/HW stub floor (lines 2955-3044). Real-thread
+behavior of the modeled primitives is proven separately through
+the `@std/sync` surface in tests (barrier-phased, bounded waits,
+no sleeps), following the 10e/10o patterns; the port itself is a
+single-threaded explicit-state model over named substrate calls,
+the 10m precedent.
+
+Port shape, top-down: (1) `RtSyncSim` holding the atomic table
+(slots by index, free list, slab count, `ATOMIC_LAST`), the defer
+stack, pointer-atomic cells by address and width, and the five
+registries with their thread-local caches and last slots, with
+FIFO waiter queues and per-entry state transcribed branch for
+branch from the Rust conditions and panic messages. Blocking
+forms return a `blocked` code and enqueue the tag; release forms
+run the modeled FIFO promotion and report the promoted tags.
+Timeout waits take the notify/timeout outcome as an explicit
+scripted input, since a single-threaded model has no clock to
+race one against. (2) The `jsonFromTape` cursor cleanup from 10r:
+the array and object walks keep a running cursor index instead
+of rewalking from the node start per element, with the 10d
+fixtures byte-identical. No Rust sources are touched.
+
+## Slice 10s: native/sync entry state machines (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtSyncSim` in `lib.rnx` (+1,140 lines): the atomic table as 16
+   per-shard `RtSyncAtomShard` tables (slab allocation, free-list
+   reuse, `ATOMIC_LAST` stale hits included), the SeqCst
+   get/set/fetchAdd/cas operations, pointer atomics by address and
+   width with the i8 zero-extension rules, and the defer stack.
+   The five registries (mutex, rwlock, condvar, barrier, channel)
+   carry their thread-local caches and last-entry slots exactly,
+   including the `SYNC_MUTEX_USED` / `SYNC_CONDVAR_USED` gates and
+   the asymmetric `__rnx_sync_evict` (atomics always, mutex and
+   condvar only when their used flag was set, the rest never).
+   Admission conditions transcribe the Rust `while` guards branch
+   for branch: readers barge past queued writers, writers wait
+   for readers and writer, condvar waits release the mutex and
+   reacquire through the modeled mutex queue, barrier threshold
+   fixes at generation start, timeout millis clamp at 0, channel
+   `tryRecv` has no string special case while modeled `recv`
+   boxes heap strings. Panics record the exact Rust message and
+   change no state.
+2. The `jsonFromTape` cursor cleanup: the array walk keeps a
+   running element cursor and the object walk a running key
+   cursor (value at key+1, next key past the value's node words),
+   replacing the per-index `arrayElemAt` / `objectKeyAt` rewalks.
+   Same indices in the same order; the 10d fixtures and the full
+   suite pass unchanged.
+
+Modeled versus proven, explicitly: waiter wake order is FIFO in
+the port and unspecified (OS condvar) in Rust, so contended
+outcomes are decision-level equivalence under that stated
+policy, following the 10m precedent. Condvar notify applies the
+waiter's reacquire at notify time in the model; Rust reacquires
+when the woken thread runs. `waitTimeout` takes the
+notify-versus-timeout outcome as a scripted input (a spurious
+wakeup reports as notified, exactly `!timed_out` in Rust).
+Eviction's condvar try-lock is modeled as always succeeding
+(single-threaded model). The 1024-entry cache-clear branches are
+transcribed but unreachable at corpus pool sizes.
+
+Equivalence evidence:
+
+- The oracle (`target/10s-out/`, sources kept, binary and dumps
+  removed) extracts verbatim from sync.rs at 97e053a1: the defer
+  stack, `SyncAtomicTable` and `sync_shard`, `ATOMIC_LAST` and
+  `atomic_cell`, `sync_channel` and the channel operations, the
+  mutex/rwlock entries and operations, `__rnx_sync_evict`, the
+  condvar/barrier entries with `sync_condvar`/`sync_barrier`,
+  plus `sync_mutex`/`sync_rwlock`/`lock_state` from
+  collections.rs. Transforms: extern "C" dropped so panic stubs
+  unwind (T1), `IntHashMap` to std `HashMap` (T2, iteration
+  never dumps unsorted), Any/heap substrate stubs logging
+  retain/unbox/release/box events (T3; corpus heap values are
+  synthetic addresses and scalar values are unboxed), and the
+  condvar/barrier waits replaced by modeled queues over the real
+  entry state (T4, the 10m T2 shape: the driver calls a real
+  blocking op only when the real state permits immediate
+  completion, and decides from real probes). Generation ran
+  twice byte-identical.
+- Corpus: `tests/syncsim_fixtures/` (12 cases, seeds
+  `81000 + i * 104729`, 120 seeded ops each over all 36 op kinds:
+  atomics, defer, mutex/rwlock try and modeled-blocking forms,
+  condvar wait/timeout/notify, barrier arrivals, channel
+  send/tryRecv/recv/len/drop, sync evict, pointer atomics i64
+  and i8). Every op line pins the result, the event stream and
+  the full state dump (registries sorted, caches, last slots,
+  shard tables). Coverage across the corpus: 120 panics, 94
+  blocked, 114 true, 77 noop notifies, 45 unlocks, 14 parks, 5
+  barrier leaders, timeouts at every clamped millis value.
+  `tests/syncsim_oracle.rnx` recomputes all 12 cases; the gated
+  direction (`RNX_10S_SIM_DUMP_DIR`) diffed identical against
+  the fixtures and against a fresh oracle generation.
+- Ported Rust tests 1:1 in `tests/sync_core.rnx` (20 tests):
+  `atomic_ops`, `channel_send_recv_try_len`,
+  `mutex_lock_unlock_balanced`,
+  `rwlock_readers_share_writer_excludes`, plus modeled
+  FIFO-promotion, panic-text, condvar, barrier, channel-event,
+  defer, pointer-atomic, shard-value and eviction pins.
+  Real-thread counterparts in `tests/sync_threads.rnx` (6
+  tests) run the deterministic Rust scenarios against the
+  `@std/sync` substrate: mutex increments (4x500 = 2000),
+  tryLock-fails-while-held, barrier single leader over 3
+  generations, channel-blocks-until-send, condvar
+  waitTimeout-wakes-on-notify (mutex-phased, 10 s bound), and
+  rwlock exclusion probes. No sleeps anywhere.
+
+Perf: same op pattern on both sides with equal checksums
+(50,000 iterations of atomic fetchAdd/cas/get, solo barrier,
+defer push/pop, pointer fetchAdd, mutex lock/unlock and rwlock
+tryRead/readUnlock; checksum `-1379164001967614614` both
+sides). Rust oracle bench mode: 49-70 ms. rnx bench
+(`tests/bench_sync.rnx`, JIT): about 107 ms harness time,
+roughly 2x the oracle. The gap is per-op entry resolution and
+queue rebuilds in the model against in-place Rust state.
+
+Deviations and findings:
+
+- Pool-thread semantics needed no new handling: no thread
+  identity is modeled (holders are scripted tags), and the
+  real-thread tests assert outcomes only.
+- The oracle dump originally probed entries through the
+  cache-resolving accessors, which updated the thread-local
+  last slots during the dump itself (visible at op 28 of case
+  0). The dump now reads registries directly. The port's dump
+  has no such side effect to fix.
+- Atomic cell identity is per-shard in Rust; an early
+  single-table sim draft was refactored to per-shard tables
+  before the corpus was generated, since slab/free-list state
+  is per shard and dumps would otherwise diverge.
+- No Rust sources were touched and no minimal hook was needed.
+
+Deferred, named: the thread/pool/task substrate (shared pool,
+thread slots, TaskBox stall handling, spawn/join values), the
+heap root snapshot, the stack check, and the hosted asm/HW
+stub floor; real condvar/barrier parking (the substrate the
+model abstracts, still Rust std underneath `@std/sync`).
+
+Files: `lib.rnx` (+1,140 sync port, cursor rewrite in
+`jsonFromTape`), `tests/sync_core.rnx` (20 tests),
+`tests/sync_threads.rnx` (6), `tests/syncsim_oracle.rnx`,
+`tests/bench_sync.rnx`, `tests/syncsim_fixtures/` (12 files),
+this README section. Suite: bounded `rnx test` in the package
+passes 248 tests (220 prior + 28 new), `rnx fmt --check` clean
+on touched files. No Rust tiers were needed (no Rust touched).
+
+Recommended 10t: the thread/pool/task substrate pocket of
+sync.rs (thread slot allocation, join value/error take
+semantics, live-task set) over the modeled queues landed here,
+or the heap root snapshot over those registries. The
+`TapeHandleTable.shared()` story is closed; the remaining
+large native modules are `native/io` file/process substrate
+and the collections representation layers already deferred.

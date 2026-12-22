@@ -1,0 +1,246 @@
+//! Phase 10s directed tests: Rust sync_tests from native/sync.rs
+//! ported 1:1 onto the RtSyncSim decision model (atomic_ops,
+//! channel_send_recv_try_len, mutex_lock_unlock_balanced,
+//! rwlock_readers_share_writer_excludes), plus modeled
+//! contended-transition probes. Real-thread counterparts live in
+//! sync_threads.rnx.
+import { RtSyncSim } from "../lib";
+
+test fn atomicOps() {
+    let sim = new RtSyncSim();
+    assert(sim.atomGet(9001) == 0, "atom starts zero");
+    sim.atomSet(9001, 0);
+    assert(sim.atomGet(9001) == 0, "atom get zero");
+    assert(sim.atomFetchAdd(9001, 10) == 0, "fetchAdd prev");
+    assert(sim.atomGet(9001) == 10, "atom ten");
+    assert(sim.atomCas(9001, 10, 20), "cas swaps");
+    assert(!sim.atomCas(9001, 10, 30), "cas refuses stale");
+    assert(sim.atomGet(9001) == 20, "atom twenty");
+}
+
+test fn syncShardValues() {
+    assert(RtSyncSim.syncShard(9001) == 14, "shard 9001");
+    assert(RtSyncSim.syncShard(9002) == 8, "shard 9002");
+    assert(RtSyncSim.syncShard(-7) == 10, "shard -7");
+    assert(RtSyncSim.syncShard(42) == 15, "shard 42");
+    assert(RtSyncSim.syncShard(123456789) == 11, "shard big");
+    assert(RtSyncSim.syncShard(9100) == 1, "shard 9100");
+    assert(RtSyncSim.syncShard(9101) == 11, "shard 9101");
+    assert(RtSyncSim.syncShard(9200) == 14, "shard 9200");
+}
+
+test fn channelSendRecvTryLen() {
+    let sim = new RtSyncSim();
+    assert(sim.chanTryRecv(9002) == "-1", "empty tryRecv");
+    assert(sim.chanLen(9002) == "0", "empty len");
+    assert(sim.chanSendRaw(9002, 7) == "ok", "send 7");
+    assert(sim.chanSendRaw(9002, 8) == "ok", "send 8");
+    assert(sim.chanLen(9002) == "2", "len two");
+    assert(sim.chanTryRecv(9002) == "7", "tryRecv 7");
+    assert(sim.chanRecvModeled(9002) == "8", "recv 8");
+    assert(sim.chanTryRecv(9002) == "-1", "drained");
+}
+
+test fn mutexLockUnlockBalanced() {
+    let sim = new RtSyncSim();
+    assert(sim.mutexLockAs(9100, 1) == "acquired", "lock");
+    assert(sim.mutexUnlock(9100) == "unlocked", "unlock");
+    assert(sim.mutexTryLock(9100) == "true", "try lock");
+    assert(sim.mutexUnlock(9100) == "unlocked", "unlock again");
+}
+
+test fn mutexFifoPromotion() {
+    let sim = new RtSyncSim();
+    assert(sim.mutexLockAs(9101, 1) == "acquired", "first acquires");
+    assert(sim.mutexTryLock(9101) == "false", "try fails while held");
+    assert(sim.mutexLockAs(9101, 2) == "blocked", "second queues");
+    assert(sim.mutexLockAs(9101, 3) == "blocked", "third queues");
+    sim.clearEvents();
+    assert(sim.mutexUnlock(9101) == "unlocked", "unlock one");
+    assert(sim.eventDump() == "muxRel:9101,muxAcq:9101:2", "fifo head promoted");
+    sim.clearEvents();
+    assert(sim.mutexUnlock(9101) == "unlocked", "unlock two");
+    assert(sim.eventDump() == "muxRel:9101,muxAcq:9101:3", "fifo next promoted");
+    assert(sim.mutexUnlock(9101) == "unlocked", "unlock three");
+    assert(sim.mutexTryLock(9101) == "true", "free again");
+    assert(sim.mutexUnlock(9101) == "unlocked", "final unlock");
+}
+
+test fn mutexUnlockUnheldPanics() {
+    let sim = new RtSyncSim();
+    assert(sim.mutexUnlock(9100) == "panic", "unheld unlock panics");
+    assert(sim.panicMsg == "rnx_mutex_unlock of unheld mutex 9100", "panic text");
+    assert(sim.mutexTryLock(9100) == "true", "state unchanged by panic");
+}
+
+test fn rwlockReadersShareWriterExcludes() {
+    let sim = new RtSyncSim();
+    assert(sim.rwReadLockAs(9103, 1) == "acquired", "read one");
+    assert(sim.rwTryWrite(9103) == "false", "writer excluded by reader");
+    assert(sim.rwTryRead(9103) == "true", "second reader shares");
+    assert(sim.rwReadUnlock(9103) == "unlocked", "read unlock one");
+    assert(sim.rwReadUnlock(9103) == "unlocked", "read unlock two");
+    assert(sim.rwTryWrite(9103) == "true", "writer takes free lock");
+    assert(sim.rwTryRead(9103) == "false", "reader excluded by writer");
+    assert(sim.rwTryWrite(9103) == "false", "second writer excluded");
+    assert(sim.rwWriteUnlock(9103) == "unlocked", "write unlock");
+    assert(sim.rwTryRead(9103) == "true", "reader after write");
+    assert(sim.rwReadUnlock(9103) == "unlocked", "final read unlock");
+}
+
+test fn rwlockWriterPromotionAndReaderBarging() {
+    let sim = new RtSyncSim();
+    assert(sim.rwReadLockAs(9104, 1) == "acquired", "reader one");
+    assert(sim.rwReadLockAs(9104, 2) == "acquired", "reader two");
+    assert(sim.rwWriteLockAs(9104, 3) == "blocked", "writer queues");
+    assert(sim.rwReadLockAs(9104, 4) == "acquired", "reader barges past writer");
+    assert(sim.rwReadUnlock(9104) == "unlocked", "release reader four slot");
+    assert(sim.rwReadUnlock(9104) == "unlocked", "release reader");
+    sim.clearEvents();
+    assert(sim.rwReadUnlock(9104) == "unlocked", "release last reader");
+    assert(sim.eventDump() == "rwReadRel:9104,rwWriteAcq:9104:3", "writer promoted at zero readers");
+    assert(sim.rwReadLockAs(9104, 5) == "blocked", "reader queues behind writer");
+    sim.clearEvents();
+    assert(sim.rwWriteUnlock(9104) == "unlocked", "writer releases");
+    assert(sim.eventDump() == "rwWriteRel:9104,rwReadAcq:9104:5", "reader promoted after writer");
+    assert(sim.rwReadUnlock(9104) == "unlocked", "reader releases");
+}
+
+test fn rwlockUnheldUnlockPanics() {
+    let sim = new RtSyncSim();
+    assert(sim.rwReadUnlock(9103) == "panic", "read unlock unheld");
+    assert(sim.panicMsg == "rnx_rwlock_read_unlock of unheld rwlock 9103", "read panic text");
+    let sim2 = new RtSyncSim();
+    assert(sim2.rwWriteUnlock(9103) == "panic", "write unlock unheld");
+    assert(sim2.panicMsg == "rnx_rwlock_write_unlock of unheld rwlock 9103", "write panic text");
+}
+
+test fn condvarWaitTimeoutSilent() {
+    let sim = new RtSyncSim();
+    assert(sim.mutexLockAs(9201, 1) == "acquired", "hold mutex");
+    assert(sim.cvWaitTimeoutAs(9201, 9201, 1, 20, 0) == "tout20", "silent timeout false");
+    assert(sim.mutexTryLock(9201) == "false", "mutex reacquired after timeout");
+    assert(sim.cvWaitTimeoutAs(9201, 9201, 1, -5, 0) == "tout0", "negative millis clamps to zero");
+    assert(sim.mutexUnlock(9201) == "unlocked", "release after waits");
+}
+
+test fn condvarWaitNotifyModeled() {
+    let sim = new RtSyncSim();
+    assert(sim.mutexLockAs(9200, 1) == "acquired", "waiter holds");
+    assert(sim.cvWaitAs(9200, 9200, 1) == "parked", "waiter parks");
+    assert(sim.mutexLockAs(9200, 2) == "acquired", "mutex free while parked");
+    sim.clearEvents();
+    assert(sim.cvNotifyOne(9200) == "woke", "notify wakes waiter");
+    assert(sim.eventDump() == "muxWait:9200:1", "woken waiter reacquire queues");
+    sim.clearEvents();
+    assert(sim.mutexUnlock(9200) == "unlocked", "notifier releases");
+    assert(sim.eventDump() == "muxRel:9200,muxAcq:9200:1", "waiter reacquires");
+    assert(sim.cvNotifyOne(9200) == "noop", "notify with no waiters");
+    assert(sim.mutexUnlock(9200) == "unlocked", "waiter releases");
+}
+
+test fn condvarWaitUnheldPanics() {
+    let sim = new RtSyncSim();
+    assert(sim.cvWaitAs(9200, 9200, 1) == "panic", "wait unheld panics");
+    assert(sim.panicMsg == "rnx_condvar_wait on unheld mutex 9200", "panic text");
+}
+
+test fn barrierRendezvousSingleLeader() {
+    let sim = new RtSyncSim();
+    assert(sim.barrierArrive(9202, 1, 4) == "blocked", "first parks");
+    assert(sim.barrierArrive(9202, 2, 4) == "blocked", "second parks");
+    assert(sim.barrierArrive(9202, 3, 4) == "blocked", "third parks");
+    sim.clearEvents();
+    assert(sim.barrierArrive(9202, 4, 4) == "leader", "fourth leads");
+    assert(sim.eventDump() == "barRel:1,2,3", "generation released");
+    assert(sim.barrierArrive(9202, 1, 4) == "blocked", "second generation first");
+    assert(sim.barrierArrive(9202, 2, 4) == "blocked", "second generation second");
+    assert(sim.barrierArrive(9202, 3, 4) == "blocked", "second generation third");
+    assert(sim.barrierArrive(9202, 4, 4) == "leader", "second generation leader");
+}
+
+test fn barrierThresholdFixedAtGenerationStart() {
+    let sim = new RtSyncSim();
+    assert(sim.barrierArrive(9203, 1, 2) == "blocked", "first sets threshold two");
+    assert(sim.barrierArrive(9203, 2, 9) == "leader", "later threshold ignored");
+    assert(sim.barrierArrive(9203, 3, 1) == "leader", "solo next generation");
+}
+
+test fn barrierThresholdPanics() {
+    let sim = new RtSyncSim();
+    assert(sim.barrierArrive(9202, 1, 0) == "panic", "zero threshold panics");
+    assert(sim.panicMsg == "Barrier threshold must be greater than 0, got 0", "panic text");
+    let sim2 = new RtSyncSim();
+    assert(sim2.barrierArrive(9202, 1, -3) == "panic", "negative threshold panics");
+    assert(sim2.panicMsg == "Barrier threshold must be greater than 0, got -3", "negative panic text");
+}
+
+test fn channelHeapHandoffEvents() {
+    let sim = new RtSyncSim();
+    sim.clearEvents();
+    assert(sim.chanSendHeap(9103, 2, 700123, 24, 9001, 0, 0) == "ok", "send object");
+    assert(sim.eventDump() == "retainHeap:700123", "send retains heap item");
+    sim.clearEvents();
+    assert(sim.chanTryRecv(9103) == "700123", "tryRecv returns addr");
+    assert(sim.eventDump() == "unbox:700123,releaseAny:700123", "tryRecv unbox release");
+    assert(sim.chanSendHeap(9103, 1, 700999, 0, 0, 0, 0) == "ok", "send string");
+    sim.clearEvents();
+    assert(sim.chanRecvModeled(9103) == "str:700999", "recv boxes string");
+    assert(sim.eventDump() == "boxStr:700999", "box event");
+}
+
+test fn channelDropReleasesInOrder() {
+    let sim = new RtSyncSim();
+    sim.chanSendRaw(9102, 11);
+    sim.chanSendHeap(9102, 1, 700010, 0, 0, 0, 0);
+    sim.chanSendHeap(9102, 3, 700020, 0, 0, 8, 9500);
+    assert(sim.chanLen(9102) == "3", "three queued");
+    sim.clearEvents();
+    assert(sim.chanDrop(9102) == "dropped", "drop");
+    assert(sim.eventDump() == "releaseAny:11,releaseHeap:700010,releaseHeap:700020", "fifo release order");
+    assert(sim.chanLen(9102) == "0", "empty after drop");
+    assert(sim.chanSendRaw(9102, 12) == "ok", "send after drop works");
+    assert(sim.chanTryRecv(9102) == "12", "receive after drop");
+}
+
+test fn deferStack() {
+    let sim = new RtSyncSim();
+    assert(sim.deferPop() == -1, "empty pop sentinel");
+    sim.deferPush(41);
+    sim.deferPush(42);
+    assert(sim.deferStack.length() == 2, "len two");
+    assert(sim.deferPop() == 42, "pop last");
+    assert(sim.deferPop() == 41, "pop first");
+    assert(sim.deferPop() == -1, "empty again");
+}
+
+test fn ptrAtomics() {
+    let sim = new RtSyncSim();
+    sim.ptrStore(6000, 1, -1);
+    assert(sim.ptrLoad(6000, 1) == 255, "i8 load zero extends");
+    assert(sim.ptrFetchAdd(6000, 1, 2) == 255, "i8 fetchAdd prev");
+    assert(sim.ptrLoad(6000, 1) == 1, "i8 wraps");
+    assert(sim.ptrCas(6000, 1, 1, 9), "i8 cas swaps");
+    assert(sim.ptrLoad(6000, 1) == 9, "i8 cas value");
+    assert(!sim.ptrCas(6000, 1, 1, 10), "i8 cas refuses");
+    sim.ptrStore(5000, 8, 40);
+    assert(sim.ptrFetchAdd(5000, 8, 2) == 40, "i64 fetchAdd prev");
+    assert(sim.ptrLoad(5000, 8) == 42, "i64 value");
+    assert(sim.ptrCas(5000, 8, 42, -1), "i64 cas swaps");
+    assert(sim.ptrLoad(5000, 8) == -1, "i64 cas value");
+}
+
+test fn syncEvictSemantics() {
+    let sim = new RtSyncSim();
+    sim.atomSet(9001, 77);
+    assert(sim.mutexTryLock(9100) == "true", "create mutex");
+    assert(sim.mutexUnlock(9100) == "unlocked", "release mutex");
+    assert(sim.syncEvict(9100) == "a0m1c-", "evict mutex only, condvar unused");
+    assert(sim.dumpText().indexOf("|M[]") >= 0, "registry row gone");
+    assert(sim.dumpText().indexOf("9100") >= 0, "thread cache still names id");
+    assert(sim.mutexTryLock(9100) == "true", "cache orphan still serves");
+    assert(sim.dumpText().indexOf("|M[]") >= 0, "orphan not re-registered");
+    assert(sim.mutexUnlock(9100) == "unlocked", "orphan unlock");
+    assert(sim.syncEvict(9001) == "a1m0c-", "evict atom cell");
+    assert(sim.atomGet(9001) == 0, "evicted cell reads zero");
+}

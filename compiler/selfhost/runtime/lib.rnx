@@ -6327,13 +6327,15 @@ export class RtJsonContext {
         if tag == TAPE_ARRAY {
             let elems: Array<RtValue> = [];
             let count = JsonTape.arrayCount(doc, idx);
+            let cursor = idx + 1;
             let i = 0;
             while i < count {
-                let child = this.jsonFromTape(doc, JsonTape.arrayElemAt(doc, idx, i));
+                let child = this.jsonFromTape(doc, cursor);
                 if !child.ok {
                     return child;
                 }
                 elems.push(child.value);
+                cursor = cursor + JsonTape.nodeWords(doc, cursor);
                 i = i + 1;
             }
             return new RtValueResult(true, this.newArray(elems), "");
@@ -6343,11 +6345,11 @@ export class RtJsonContext {
         this.jsonRefHandles.push(h);
         this.jsonRefCounts.push(1);
         let pairs = JsonTape.objectCount(doc, idx);
+        let keyCursor = idx + 1;
         let p = 0;
         while p < pairs {
-            let k = JsonTape.objectKeyAt(doc, idx, p);
-            let vn = JsonTape.objectValAt(doc, idx, p);
-            let keyBytes = JsonTape.keyBytesAt(doc, k);
+            let vn = keyCursor + 1;
+            let keyBytes = JsonTape.keyBytesAt(doc, keyCursor);
             let keyText = "";
             if validUtf8Bytes(keyBytes, 0, keyBytes.length()) {
                 keyText = rtTextOfBytes(keyBytes);
@@ -6363,6 +6365,7 @@ export class RtJsonContext {
             if got.ok {
                 got.state.set(RtGMapKey.keyStr(keyText), kept);
             }
+            keyCursor = vn + JsonTape.nodeWords(doc, vn);
             p = p + 1;
         }
         return new RtValueResult(true, RtValues.pointerOf(h), "");
@@ -11980,5 +11983,1314 @@ export class RtNativeJsonContext {
 
     fn clearEvents(): Void {
         this.events = [];
+    }
+}
+
+// Slice 10s: native/sync.rs entry state machines (atomics table,
+// channels, mutex/rwlock/condvar/barrier entries, eviction, defer
+// stack, pointer atomics) as a single-threaded explicit-state
+// model. Blocking forms enqueue a caller tag and report blocked;
+// release forms run FIFO promotion. Rust panics are recorded in
+// panicMsg (first wins) with no state change, matching the abort
+// semantics observably. Waiter wake order is FIFO here; Rust
+// leaves it to the OS condvar.
+
+fn rtSyncDropFrontInts(items: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 1;
+    while i < items.length() {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rtSyncRemoveIntAt(items: Array<Int>, at: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < items.length() {
+        if i != at {
+            out.push(items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rtSyncSortedInts(items: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < items.length() {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    let a = 0;
+    while a < out.length() {
+        let b = a + 1;
+        while b < out.length() {
+            if out[b] < out[a] {
+                let tmp = out[a];
+                out[a] = out[b];
+                out[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn rtSyncJoinInts(items: Array<Int>): String {
+    let s = "";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            s = s + ",";
+        }
+        s = s + items[i].toString();
+        i = i + 1;
+    }
+    return s;
+}
+
+fn rtSyncFindInt(items: Array<Int>, v: Int): Int {
+    let i = 0;
+    while i < items.length() {
+        if items[i] == v {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export class RtSyncMutexEntry {
+    let id: Int;
+    let held: Bool;
+    let holder: Int;
+    let waiters: Array<Int>;
+
+    init(id: Int) {
+        this.id = id;
+        this.held = false;
+        this.holder = -1;
+        this.waiters = [];
+    }
+}
+
+export class RtSyncRwEntry {
+    let id: Int;
+    let readers: Int;
+    let writer: Bool;
+    let writerTag: Int;
+    let readerTags: Array<Int>;
+    let waitTags: Array<Int>;
+    let waitKinds: Array<Int>;
+
+    init(id: Int) {
+        this.id = id;
+        this.readers = 0;
+        this.writer = false;
+        this.writerTag = -1;
+        this.readerTags = [];
+        this.waitTags = [];
+        this.waitKinds = [];
+    }
+}
+
+export class RtSyncCondvarEntry {
+    let id: Int;
+    let waiters: Array<Int>;
+    let waiterMux: Array<Int>;
+
+    init(id: Int) {
+        this.id = id;
+        this.waiters = [];
+        this.waiterMux = [];
+    }
+}
+
+export class RtSyncBarrierEntry {
+    let id: Int;
+    let count: Int;
+    let threshold: Int;
+    let generation: Int;
+    let waiters: Array<Int>;
+    let waiterGens: Array<Int>;
+
+    init(id: Int) {
+        this.id = id;
+        this.count = 0;
+        this.threshold = 0;
+        this.generation = 0;
+        this.waiters = [];
+        this.waiterGens = [];
+    }
+}
+
+export class RtSyncChanItem {
+    let kind: Int;
+    let val: Int;
+    let addr: Int;
+    let size: Int;
+    let dtor: Int;
+    let elemSize: Int;
+    let elemDtor: Int;
+
+    init(kind: Int, val: Int, addr: Int, size: Int, dtor: Int, elemSize: Int, elemDtor: Int) {
+        this.kind = kind;
+        this.val = val;
+        this.addr = addr;
+        this.size = size;
+        this.dtor = dtor;
+        this.elemSize = elemSize;
+        this.elemDtor = elemDtor;
+    }
+}
+
+export class RtSyncChanEntry {
+    let id: Int;
+    let items: Array<RtSyncChanItem>;
+
+    init(id: Int) {
+        this.id = id;
+        this.items = [];
+    }
+}
+
+export class RtSyncAtomShard {
+    let ids: Array<Int>;
+    let idxs: Array<Int>;
+    let vals: Array<Int>;
+    let free: Array<Int>;
+    let next: Int;
+    let slabs: Int;
+
+    init() {
+        this.ids = [];
+        this.idxs = [];
+        this.vals = [];
+        this.free = [];
+        this.next = 0;
+        this.slabs = 0;
+    }
+}
+
+export class RtSyncSim {
+    let atomShards: Array<RtSyncAtomShard>;
+    let atomHasLast: Bool;
+    let atomLastId: Int;
+    let atomLastShard: Int;
+    let atomLastIdx: Int;
+    let deferStack: Array<Int>;
+    let ptrAddrs: Array<Int>;
+    let ptrWidths: Array<Int>;
+    let ptrVals: Array<Int>;
+    let mutexes: Array<RtSyncMutexEntry>;
+    let mutexCacheIds: Array<Int>;
+    let mutexCacheEntries: Array<RtSyncMutexEntry>;
+    let mutexLastId: Int;
+    let mutexLast: Array<RtSyncMutexEntry>;
+    let mutexUsed: Bool;
+    let rwlocks: Array<RtSyncRwEntry>;
+    let rwCacheIds: Array<Int>;
+    let rwCacheEntries: Array<RtSyncRwEntry>;
+    let rwLastId: Int;
+    let rwLast: Array<RtSyncRwEntry>;
+    let condvars: Array<RtSyncCondvarEntry>;
+    let condvarCacheIds: Array<Int>;
+    let condvarCacheEntries: Array<RtSyncCondvarEntry>;
+    let condvarLastId: Int;
+    let condvarLast: Array<RtSyncCondvarEntry>;
+    let condvarUsed: Bool;
+    let barriers: Array<RtSyncBarrierEntry>;
+    let barrierCacheIds: Array<Int>;
+    let barrierCacheEntries: Array<RtSyncBarrierEntry>;
+    let channels: Array<RtSyncChanEntry>;
+    let channelCacheIds: Array<Int>;
+    let channelCacheEntries: Array<RtSyncChanEntry>;
+    let panicMsg: String;
+    let events: Array<String>;
+
+    init() {
+        this.atomShards = [];
+        let shardInit = 0;
+        while shardInit < 16 {
+            this.atomShards.push(new RtSyncAtomShard());
+            shardInit = shardInit + 1;
+        }
+        this.atomHasLast = false;
+        this.atomLastId = 0;
+        this.atomLastShard = -1;
+        this.atomLastIdx = -1;
+        this.deferStack = [];
+        this.ptrAddrs = [];
+        this.ptrWidths = [];
+        this.ptrVals = [];
+        this.mutexes = [];
+        this.mutexCacheIds = [];
+        this.mutexCacheEntries = [];
+        this.mutexLastId = 0;
+        this.mutexLast = [];
+        this.mutexUsed = false;
+        this.rwlocks = [];
+        this.rwCacheIds = [];
+        this.rwCacheEntries = [];
+        this.rwLastId = 0;
+        this.rwLast = [];
+        this.condvars = [];
+        this.condvarCacheIds = [];
+        this.condvarCacheEntries = [];
+        this.condvarLastId = 0;
+        this.condvarLast = [];
+        this.condvarUsed = false;
+        this.barriers = [];
+        this.barrierCacheIds = [];
+        this.barrierCacheEntries = [];
+        this.channels = [];
+        this.channelCacheIds = [];
+        this.channelCacheEntries = [];
+        this.panicMsg = "";
+        this.events = [];
+    }
+
+    static fn syncShard(id: Int): Int {
+        let m = id * -7046029254386353131;
+        return (m >> 60) & 15;
+    }
+
+    fn recordPanic(msg: String): Void {
+        if this.panicMsg == "" {
+            this.panicMsg = msg;
+        }
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+    }
+
+    fn eventDump(): String {
+        if this.events.length() == 0 {
+            return "-";
+        }
+        return this.events.join(",");
+    }
+
+    fn atomCellIdx(id: Int): Int {
+        if this.atomHasLast {
+            if this.atomLastId == id {
+                return this.atomLastIdx;
+            }
+        }
+        let shardNo = RtSyncSim.syncShard(id);
+        let t = this.atomShards[shardNo];
+        let at = rtSyncFindInt(t.ids, id);
+        if at >= 0 {
+            let idx = t.idxs[at];
+            this.atomHasLast = true;
+            this.atomLastId = id;
+            this.atomLastShard = shardNo;
+            this.atomLastIdx = idx;
+            return idx;
+        }
+        let idx = 0;
+        if t.free.length() > 0 {
+            idx = t.free.pop();
+        } else {
+            idx = t.next;
+            if idx % 64 == 0 {
+                t.slabs = t.slabs + 1;
+            }
+            t.next = t.next + 1;
+            while t.vals.length() <= idx {
+                t.vals.push(0);
+            }
+        }
+        t.ids.push(id);
+        t.idxs.push(idx);
+        this.atomHasLast = true;
+        this.atomLastId = id;
+        this.atomLastShard = shardNo;
+        this.atomLastIdx = idx;
+        return idx;
+    }
+
+    fn atomGet(id: Int): Int {
+        let idx = this.atomCellIdx(id);
+        return this.atomShards[this.atomLastShard].vals[idx];
+    }
+
+    fn atomSet(id: Int, val: Int): Void {
+        let idx = this.atomCellIdx(id);
+        this.atomShards[this.atomLastShard].vals[idx] = val;
+    }
+
+    fn atomFetchAdd(id: Int, delta: Int): Int {
+        let idx = this.atomCellIdx(id);
+        let t = this.atomShards[this.atomLastShard];
+        let prev = t.vals[idx];
+        t.vals[idx] = prev + delta;
+        return prev;
+    }
+
+    fn atomCas(id: Int, expected: Int, newVal: Int): Bool {
+        let idx = this.atomCellIdx(id);
+        let t = this.atomShards[this.atomLastShard];
+        if t.vals[idx] == expected {
+            t.vals[idx] = newVal;
+            return true;
+        }
+        return false;
+    }
+
+    fn atomEvict(id: Int): Bool {
+        let t = this.atomShards[RtSyncSim.syncShard(id)];
+        let at = rtSyncFindInt(t.ids, id);
+        if at < 0 {
+            return false;
+        }
+        let idx = t.idxs[at];
+        t.ids = rtSyncRemoveIntAt(t.ids, at);
+        t.idxs = rtSyncRemoveIntAt(t.idxs, at);
+        t.vals[idx] = 0;
+        t.free.push(idx);
+        return true;
+    }
+
+    fn deferPush(id: Int): Void {
+        this.deferStack.push(id);
+    }
+
+    fn deferPop(): Int {
+        if this.deferStack.length() == 0 {
+            return -1;
+        }
+        return this.deferStack.pop();
+    }
+
+    fn ptrSlot(addr: Int, width: Int): Int {
+        let i = 0;
+        while i < this.ptrAddrs.length() {
+            if this.ptrAddrs[i] == addr {
+                if this.ptrWidths[i] == width {
+                    return i;
+                }
+            }
+            i = i + 1;
+        }
+        this.ptrAddrs.push(addr);
+        this.ptrWidths.push(width);
+        this.ptrVals.push(0);
+        return this.ptrAddrs.length() - 1;
+    }
+
+    fn ptrLoad(addr: Int, width: Int): Int {
+        return this.ptrVals[this.ptrSlot(addr, width)];
+    }
+
+    fn ptrStore(addr: Int, width: Int, val: Int): Void {
+        let at = this.ptrSlot(addr, width);
+        if width == 1 {
+            this.ptrVals[at] = val & 255;
+        } else {
+            this.ptrVals[at] = val;
+        }
+    }
+
+    fn ptrFetchAdd(addr: Int, width: Int, delta: Int): Int {
+        let at = this.ptrSlot(addr, width);
+        let prev = this.ptrVals[at];
+        if width == 1 {
+            this.ptrVals[at] = (prev + (delta & 255)) & 255;
+        } else {
+            this.ptrVals[at] = prev + delta;
+        }
+        return prev;
+    }
+
+    fn ptrCas(addr: Int, width: Int, expected: Int, newVal: Int): Bool {
+        let at = this.ptrSlot(addr, width);
+        if width == 1 {
+            if this.ptrVals[at] == (expected & 255) {
+                this.ptrVals[at] = newVal & 255;
+                return true;
+            }
+            return false;
+        }
+        if this.ptrVals[at] == expected {
+            this.ptrVals[at] = newVal;
+            return true;
+        }
+        return false;
+    }
+
+    fn mutexEntry(id: Int): RtSyncMutexEntry {
+        if this.mutexLast.length() > 0 {
+            if this.mutexLastId == id {
+                return this.mutexLast[0];
+            }
+        }
+        let cat = rtSyncFindInt(this.mutexCacheIds, id);
+        if cat >= 0 {
+            let e = this.mutexCacheEntries[cat];
+            this.mutexLastId = id;
+            this.mutexLast = [e];
+            return e;
+        }
+        this.mutexUsed = true;
+        let rat = -1;
+        let i = 0;
+        while i < this.mutexes.length() {
+            if this.mutexes[i].id == id {
+                rat = i;
+            }
+            i = i + 1;
+        }
+        let e: RtSyncMutexEntry;
+        if rat >= 0 {
+            e = this.mutexes[rat];
+        } else {
+            e = new RtSyncMutexEntry(id);
+            this.mutexes.push(e);
+        }
+        if this.mutexCacheIds.length() >= 1024 {
+            this.mutexCacheIds = [];
+            this.mutexCacheEntries = [];
+        }
+        this.mutexCacheIds.push(id);
+        this.mutexCacheEntries.push(e);
+        this.mutexLastId = id;
+        this.mutexLast = [e];
+        return e;
+    }
+
+    fn rwEntry(id: Int): RtSyncRwEntry {
+        if this.rwLast.length() > 0 {
+            if this.rwLastId == id {
+                return this.rwLast[0];
+            }
+        }
+        let cat = rtSyncFindInt(this.rwCacheIds, id);
+        if cat >= 0 {
+            let e = this.rwCacheEntries[cat];
+            this.rwLastId = id;
+            this.rwLast = [e];
+            return e;
+        }
+        let rat = -1;
+        let i = 0;
+        while i < this.rwlocks.length() {
+            if this.rwlocks[i].id == id {
+                rat = i;
+            }
+            i = i + 1;
+        }
+        let e: RtSyncRwEntry;
+        if rat >= 0 {
+            e = this.rwlocks[rat];
+        } else {
+            e = new RtSyncRwEntry(id);
+            this.rwlocks.push(e);
+        }
+        if this.rwCacheIds.length() >= 1024 {
+            this.rwCacheIds = [];
+            this.rwCacheEntries = [];
+        }
+        this.rwCacheIds.push(id);
+        this.rwCacheEntries.push(e);
+        this.rwLastId = id;
+        this.rwLast = [e];
+        return e;
+    }
+
+    fn condvarEntry(id: Int): RtSyncCondvarEntry {
+        if this.condvarLast.length() > 0 {
+            if this.condvarLastId == id {
+                return this.condvarLast[0];
+            }
+        }
+        let cat = rtSyncFindInt(this.condvarCacheIds, id);
+        if cat >= 0 {
+            let e = this.condvarCacheEntries[cat];
+            this.condvarLastId = id;
+            this.condvarLast = [e];
+            return e;
+        }
+        this.condvarUsed = true;
+        let rat = -1;
+        let i = 0;
+        while i < this.condvars.length() {
+            if this.condvars[i].id == id {
+                rat = i;
+            }
+            i = i + 1;
+        }
+        let e: RtSyncCondvarEntry;
+        if rat >= 0 {
+            e = this.condvars[rat];
+        } else {
+            e = new RtSyncCondvarEntry(id);
+            this.condvars.push(e);
+        }
+        if this.condvarCacheIds.length() >= 1024 {
+            this.condvarCacheIds = [];
+            this.condvarCacheEntries = [];
+        }
+        this.condvarCacheIds.push(id);
+        this.condvarCacheEntries.push(e);
+        this.condvarLastId = id;
+        this.condvarLast = [e];
+        return e;
+    }
+
+    fn barrierEntry(id: Int): RtSyncBarrierEntry {
+        let cat = rtSyncFindInt(this.barrierCacheIds, id);
+        if cat >= 0 {
+            return this.barrierCacheEntries[cat];
+        }
+        let rat = -1;
+        let i = 0;
+        while i < this.barriers.length() {
+            if this.barriers[i].id == id {
+                rat = i;
+            }
+            i = i + 1;
+        }
+        let e: RtSyncBarrierEntry;
+        if rat >= 0 {
+            e = this.barriers[rat];
+        } else {
+            e = new RtSyncBarrierEntry(id);
+            this.barriers.push(e);
+        }
+        if this.barrierCacheIds.length() >= 1024 {
+            this.barrierCacheIds = [];
+            this.barrierCacheEntries = [];
+        }
+        this.barrierCacheIds.push(id);
+        this.barrierCacheEntries.push(e);
+        return e;
+    }
+
+    fn channelEntry(id: Int): RtSyncChanEntry {
+        let cat = rtSyncFindInt(this.channelCacheIds, id);
+        if cat >= 0 {
+            return this.channelCacheEntries[cat];
+        }
+        let rat = -1;
+        let i = 0;
+        while i < this.channels.length() {
+            if this.channels[i].id == id {
+                rat = i;
+            }
+            i = i + 1;
+        }
+        let e: RtSyncChanEntry;
+        if rat >= 0 {
+            e = this.channels[rat];
+        } else {
+            e = new RtSyncChanEntry(id);
+            this.channels.push(e);
+        }
+        if this.channelCacheIds.length() >= 1024 {
+            this.channelCacheIds = [];
+            this.channelCacheEntries = [];
+        }
+        this.channelCacheIds.push(id);
+        this.channelCacheEntries.push(e);
+        return e;
+    }
+
+    fn muxPromote(e: RtSyncMutexEntry): Void {
+        if e.waiters.length() > 0 {
+            let tag = e.waiters[0];
+            e.waiters = rtSyncDropFrontInts(e.waiters);
+            e.held = true;
+            e.holder = tag;
+            this.events.push("muxAcq:" + e.id.toString() + ":" + tag.toString());
+        }
+    }
+
+    fn muxRelease(e: RtSyncMutexEntry): Void {
+        e.held = false;
+        e.holder = -1;
+        this.events.push("muxRel:" + e.id.toString());
+        this.muxPromote(e);
+    }
+
+    fn muxReacquire(e: RtSyncMutexEntry, tag: Int): Void {
+        if !e.held {
+            e.held = true;
+            e.holder = tag;
+            this.events.push("muxAcq:" + e.id.toString() + ":" + tag.toString());
+        } else {
+            e.waiters.push(tag);
+            this.events.push("muxWait:" + e.id.toString() + ":" + tag.toString());
+        }
+    }
+
+    fn mutexTryLock(id: Int): String {
+        let e = this.mutexEntry(id);
+        if e.held {
+            return "false";
+        }
+        e.held = true;
+        e.holder = 0;
+        return "true";
+    }
+
+    fn mutexLockAs(id: Int, tag: Int): String {
+        let e = this.mutexEntry(id);
+        if !e.held {
+            e.held = true;
+            e.holder = tag;
+            return "acquired";
+        }
+        e.waiters.push(tag);
+        return "blocked";
+    }
+
+    fn mutexUnlock(id: Int): String {
+        let e = this.mutexEntry(id);
+        if !e.held {
+            this.recordPanic("rnx_mutex_unlock of unheld mutex " + id.toString());
+            return "panic";
+        }
+        this.muxRelease(e);
+        return "unlocked";
+    }
+
+    fn rwPromote(e: RtSyncRwEntry): Void {
+        let again = true;
+        let steps = 0;
+        while again {
+            again = false;
+            steps = steps + 1;
+            if steps < 100000 {
+                if e.waitTags.length() > 0 {
+                    if e.waitKinds[0] == 0 {
+                        if !e.writer {
+                            let tag = e.waitTags[0];
+                            e.waitTags = rtSyncDropFrontInts(e.waitTags);
+                            e.waitKinds = rtSyncDropFrontInts(e.waitKinds);
+                            e.readers = e.readers + 1;
+                            e.readerTags.push(tag);
+                            this.events.push("rwReadAcq:" + e.id.toString() + ":" + tag.toString());
+                            again = true;
+                        }
+                    } else if e.waitKinds[0] == 1 {
+                        if !e.writer {
+                            if e.readers == 0 {
+                                let tag = e.waitTags[0];
+                                e.waitTags = rtSyncDropFrontInts(e.waitTags);
+                                e.waitKinds = rtSyncDropFrontInts(e.waitKinds);
+                                e.writer = true;
+                                e.writerTag = tag;
+                                this.events.push("rwWriteAcq:" + e.id.toString() + ":" + tag.toString());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn rwReadLockAs(id: Int, tag: Int): String {
+        let e = this.rwEntry(id);
+        if e.writer {
+            e.waitTags.push(tag);
+            e.waitKinds.push(0);
+            return "blocked";
+        }
+        e.readers = e.readers + 1;
+        e.readerTags.push(tag);
+        return "acquired";
+    }
+
+    fn rwTryRead(id: Int): String {
+        let e = this.rwEntry(id);
+        if e.writer {
+            return "false";
+        }
+        e.readers = e.readers + 1;
+        e.readerTags.push(0);
+        return "true";
+    }
+
+    fn rwReadUnlock(id: Int): String {
+        let e = this.rwEntry(id);
+        if e.readers == 0 {
+            this.recordPanic("rnx_rwlock_read_unlock of unheld rwlock " + id.toString());
+            return "panic";
+        }
+        e.readers = e.readers - 1;
+        if e.readerTags.length() > 0 {
+            e.readerTags = rtSyncDropFrontInts(e.readerTags);
+        }
+        this.events.push("rwReadRel:" + id.toString());
+        if e.readers == 0 {
+            this.rwPromote(e);
+        }
+        return "unlocked";
+    }
+
+    fn rwWriteLockAs(id: Int, tag: Int): String {
+        let e = this.rwEntry(id);
+        if e.writer {
+            e.waitTags.push(tag);
+            e.waitKinds.push(1);
+            return "blocked";
+        }
+        if e.readers > 0 {
+            e.waitTags.push(tag);
+            e.waitKinds.push(1);
+            return "blocked";
+        }
+        e.writer = true;
+        e.writerTag = tag;
+        return "acquired";
+    }
+
+    fn rwTryWrite(id: Int): String {
+        let e = this.rwEntry(id);
+        if e.writer {
+            return "false";
+        }
+        if e.readers > 0 {
+            return "false";
+        }
+        e.writer = true;
+        e.writerTag = 0;
+        return "true";
+    }
+
+    fn rwWriteUnlock(id: Int): String {
+        let e = this.rwEntry(id);
+        if !e.writer {
+            this.recordPanic("rnx_rwlock_write_unlock of unheld rwlock " + id.toString());
+            return "panic";
+        }
+        e.writer = false;
+        e.writerTag = -1;
+        this.events.push("rwWriteRel:" + id.toString());
+        this.rwPromote(e);
+        return "unlocked";
+    }
+
+    fn cvWaitAs(cvId: Int, muxId: Int, tag: Int): String {
+        let cv = this.condvarEntry(cvId);
+        let m = this.mutexEntry(muxId);
+        if !m.held {
+            this.recordPanic("rnx_condvar_wait on unheld mutex " + muxId.toString());
+            return "panic";
+        }
+        this.muxRelease(m);
+        cv.waiters.push(tag);
+        cv.waiterMux.push(muxId);
+        return "parked";
+    }
+
+    fn cvWaitTimeoutAs(cvId: Int, muxId: Int, tag: Int, millis: Int, fire: Int): String {
+        let cv = this.condvarEntry(cvId);
+        let m = this.mutexEntry(muxId);
+        if !m.held {
+            this.recordPanic("rnx_condvar_wait on unheld mutex " + muxId.toString());
+            return "panic";
+        }
+        let ms = millis;
+        if ms < 0 {
+            ms = 0;
+        }
+        this.muxRelease(m);
+        cv.waiters.push(tag);
+        cv.waiterMux.push(muxId);
+        cv.waiters = rtSyncRemoveIntAt(cv.waiters, cv.waiters.length() - 1);
+        cv.waiterMux = rtSyncRemoveIntAt(cv.waiterMux, cv.waiterMux.length() - 1);
+        this.muxReacquire(m, tag);
+        if fire == 1 {
+            return "woke" + ms.toString();
+        }
+        return "tout" + ms.toString();
+    }
+
+    fn cvNotifyOne(cvId: Int): String {
+        let cv = this.condvarEntry(cvId);
+        if cv.waiters.length() == 0 {
+            return "noop";
+        }
+        let tag = cv.waiters[0];
+        let muxId = cv.waiterMux[0];
+        cv.waiters = rtSyncDropFrontInts(cv.waiters);
+        cv.waiterMux = rtSyncDropFrontInts(cv.waiterMux);
+        let m = this.mutexEntry(muxId);
+        this.muxReacquire(m, tag);
+        return "woke";
+    }
+
+    fn cvNotifyAll(cvId: Int): String {
+        let cv = this.condvarEntry(cvId);
+        if cv.waiters.length() == 0 {
+            return "noop";
+        }
+        let tags = cv.waiters;
+        let muxes = cv.waiterMux;
+        cv.waiters = [];
+        cv.waiterMux = [];
+        let i = 0;
+        while i < tags.length() {
+            let m = this.mutexEntry(muxes[i]);
+            this.muxReacquire(m, tags[i]);
+            i = i + 1;
+        }
+        return "woke";
+    }
+
+    fn barrierArrive(id: Int, tag: Int, thresh: Int): String {
+        if thresh <= 0 {
+            this.recordPanic("Barrier threshold must be greater than 0, got " + thresh.toString());
+            return "panic";
+        }
+        let e = this.barrierEntry(id);
+        if e.count == 0 {
+            e.threshold = thresh;
+        }
+        e.count = e.count + 1;
+        if e.count >= e.threshold {
+            e.count = 0;
+            e.generation = e.generation + 1;
+            let released = e.waiters;
+            e.waiters = [];
+            e.waiterGens = [];
+            this.events.push("barRel:" + rtSyncJoinInts(released));
+            return "leader";
+        }
+        e.waiters.push(tag);
+        e.waiterGens.push(e.generation);
+        return "blocked";
+    }
+
+    fn chanSendRaw(id: Int, val: Int): String {
+        let e = this.channelEntry(id);
+        this.events.push("retainAny:" + val.toString());
+        e.items.push(new RtSyncChanItem(0, val, 0, 0, 0, 0, 0));
+        return "ok";
+    }
+
+    fn chanSendHeap(id: Int, kind: Int, addr: Int, size: Int, dtor: Int, elemSize: Int, elemDtor: Int): String {
+        let e = this.channelEntry(id);
+        this.events.push("retainHeap:" + addr.toString());
+        e.items.push(new RtSyncChanItem(kind, 0, addr, size, dtor, elemSize, elemDtor));
+        return "ok";
+    }
+
+    fn chanPopFront(e: RtSyncChanEntry): RtSyncChanItem {
+        let item = e.items[0];
+        let rest: Array<RtSyncChanItem> = [];
+        let i = 1;
+        while i < e.items.length() {
+            rest.push(e.items[i]);
+            i = i + 1;
+        }
+        e.items = rest;
+        return item;
+    }
+
+    fn chanTryRecv(id: Int): String {
+        let e = this.channelEntry(id);
+        if e.items.length() == 0 {
+            return "-1";
+        }
+        let item = this.chanPopFront(e);
+        if item.kind == 0 {
+            this.events.push("unbox:" + item.val.toString());
+            this.events.push("releaseAny:" + item.val.toString());
+            return item.val.toString();
+        }
+        this.events.push("unbox:" + item.addr.toString());
+        this.events.push("releaseAny:" + item.addr.toString());
+        return item.addr.toString();
+    }
+
+    fn chanRecvModeled(id: Int): String {
+        let e = this.channelEntry(id);
+        if e.items.length() == 0 {
+            return "blocked";
+        }
+        let item = this.chanPopFront(e);
+        if item.kind == 0 {
+            return item.val.toString();
+        }
+        if item.kind == 1 {
+            this.events.push("boxStr:" + item.addr.toString());
+            return "str:" + item.addr.toString();
+        }
+        return item.addr.toString();
+    }
+
+    fn chanLen(id: Int): String {
+        let e = this.channelEntry(id);
+        return e.items.length().toString();
+    }
+
+    fn chanDrop(id: Int): String {
+        let e = this.channelEntry(id);
+        let n = e.items.length();
+        let i = 0;
+        while i < n {
+            let item = e.items[i];
+            if item.kind == 0 {
+                this.events.push("releaseAny:" + item.val.toString());
+            } else {
+                this.events.push("releaseHeap:" + item.addr.toString());
+            }
+            i = i + 1;
+        }
+        e.items = [];
+        return "dropped";
+    }
+
+    fn syncEvict(id: Int): String {
+        let out = "a";
+        if this.atomEvict(id) {
+            out = out + "1";
+        } else {
+            out = out + "0";
+        }
+        if this.mutexUsed {
+            let at = -1;
+            let i = 0;
+            while i < this.mutexes.length() {
+                if this.mutexes[i].id == id {
+                    at = i;
+                }
+                i = i + 1;
+            }
+            if at >= 0 {
+                let rest: Array<RtSyncMutexEntry> = [];
+                let j = 0;
+                while j < this.mutexes.length() {
+                    if j != at {
+                        rest.push(this.mutexes[j]);
+                    }
+                    j = j + 1;
+                }
+                this.mutexes = rest;
+                out = out + "m1";
+            } else {
+                out = out + "m0";
+            }
+        } else {
+            out = out + "m-";
+        }
+        if this.condvarUsed {
+            let at = -1;
+            let i = 0;
+            while i < this.condvars.length() {
+                if this.condvars[i].id == id {
+                    at = i;
+                }
+                i = i + 1;
+            }
+            if at >= 0 {
+                let rest: Array<RtSyncCondvarEntry> = [];
+                let j = 0;
+                while j < this.condvars.length() {
+                    if j != at {
+                        rest.push(this.condvars[j]);
+                    }
+                    j = j + 1;
+                }
+                this.condvars = rest;
+                out = out + "c1";
+            } else {
+                out = out + "c0";
+            }
+        } else {
+            out = out + "c-";
+        }
+        return out;
+    }
+
+    fn sortedMutexIds(): Array<Int> {
+        let ids: Array<Int> = [];
+        let i = 0;
+        while i < this.mutexes.length() {
+            ids.push(this.mutexes[i].id);
+            i = i + 1;
+        }
+        return rtSyncSortedInts(ids);
+    }
+
+    fn sortedRwIds(): Array<Int> {
+        let ids: Array<Int> = [];
+        let i = 0;
+        while i < this.rwlocks.length() {
+            ids.push(this.rwlocks[i].id);
+            i = i + 1;
+        }
+        return rtSyncSortedInts(ids);
+    }
+
+    fn sortedCondvarIds(): Array<Int> {
+        let ids: Array<Int> = [];
+        let i = 0;
+        while i < this.condvars.length() {
+            ids.push(this.condvars[i].id);
+            i = i + 1;
+        }
+        return rtSyncSortedInts(ids);
+    }
+
+    fn sortedBarrierIds(): Array<Int> {
+        let ids: Array<Int> = [];
+        let i = 0;
+        while i < this.barriers.length() {
+            ids.push(this.barriers[i].id);
+            i = i + 1;
+        }
+        return rtSyncSortedInts(ids);
+    }
+
+    fn sortedChannelIds(): Array<Int> {
+        let ids: Array<Int> = [];
+        let i = 0;
+        while i < this.channels.length() {
+            ids.push(this.channels[i].id);
+            i = i + 1;
+        }
+        return rtSyncSortedInts(ids);
+    }
+
+    fn mutexById(id: Int): RtSyncMutexEntry {
+        let i = 0;
+        while i < this.mutexes.length() {
+            if this.mutexes[i].id == id {
+                return this.mutexes[i];
+            }
+            i = i + 1;
+        }
+        return new RtSyncMutexEntry(-999);
+    }
+
+    fn rwById(id: Int): RtSyncRwEntry {
+        let i = 0;
+        while i < this.rwlocks.length() {
+            if this.rwlocks[i].id == id {
+                return this.rwlocks[i];
+            }
+            i = i + 1;
+        }
+        return new RtSyncRwEntry(-999);
+    }
+
+    fn condvarById(id: Int): RtSyncCondvarEntry {
+        let i = 0;
+        while i < this.condvars.length() {
+            if this.condvars[i].id == id {
+                return this.condvars[i];
+            }
+            i = i + 1;
+        }
+        return new RtSyncCondvarEntry(-999);
+    }
+
+    fn barrierById(id: Int): RtSyncBarrierEntry {
+        let i = 0;
+        while i < this.barriers.length() {
+            if this.barriers[i].id == id {
+                return this.barriers[i];
+            }
+            i = i + 1;
+        }
+        return new RtSyncBarrierEntry(-999);
+    }
+
+    fn channelById(id: Int): RtSyncChanEntry {
+        let i = 0;
+        while i < this.channels.length() {
+            if this.channels[i].id == id {
+                return this.channels[i];
+            }
+            i = i + 1;
+        }
+        return new RtSyncChanEntry(-999);
+    }
+
+    fn dumpText(): String {
+        let s = "U";
+        if this.mutexUsed {
+            s = s + "1";
+        } else {
+            s = s + "0";
+        }
+        if this.condvarUsed {
+            s = s + "1";
+        } else {
+            s = s + "0";
+        }
+        s = s + " P=" + this.panicMsg + " |A sh=[";
+        let shi = 0;
+        let shFirst = true;
+        while shi < 16 {
+            let t = this.atomShards[shi];
+            if t.next > 0 {
+                if !shFirst {
+                    s = s + ",";
+                }
+                shFirst = false;
+                s = s + shi.toString() + ":" + t.next.toString() + ":" + t.slabs.toString() + ":[" + rtSyncJoinInts(t.free) + "]";
+            }
+            shi = shi + 1;
+        }
+        s = s + "] last=";
+        if this.atomHasLast {
+            s = s + this.atomLastId.toString() + ":" + this.atomLastShard.toString() + ":" + this.atomLastIdx.toString();
+        } else {
+            s = s + "-";
+        }
+        s = s + " ids=[";
+        let allAtomIds: Array<Int> = [];
+        let sj = 0;
+        while sj < 16 {
+            let t = this.atomShards[sj];
+            let sk = 0;
+            while sk < t.ids.length() {
+                allAtomIds.push(t.ids[sk]);
+                sk = sk + 1;
+            }
+            sj = sj + 1;
+        }
+        let sortedAtomIds = rtSyncSortedInts(allAtomIds);
+        let ai = 0;
+        while ai < sortedAtomIds.length() {
+            if ai > 0 {
+                s = s + ",";
+            }
+            let aid = sortedAtomIds[ai];
+            let ash = RtSyncSim.syncShard(aid);
+            let atab = this.atomShards[ash];
+            let aat = rtSyncFindInt(atab.ids, aid);
+            let aidx = atab.idxs[aat];
+            s = s + aid.toString() + ":" + ash.toString() + ":" + aidx.toString() + ":" + atab.vals[aidx].toString();
+            ai = ai + 1;
+        }
+        s = s + "] |D[" + rtSyncJoinInts(this.deferStack) + "] |PT[";
+        let pi = 0;
+        while pi < this.ptrAddrs.length() {
+            if pi > 0 {
+                s = s + ",";
+            }
+            s = s + this.ptrAddrs[pi].toString() + ":" + this.ptrWidths[pi].toString() + ":" + this.ptrVals[pi].toString();
+            pi = pi + 1;
+        }
+        s = s + "] |M[";
+        let sortedM = this.sortedMutexIds();
+        let mi = 0;
+        while mi < sortedM.length() {
+            if mi > 0 {
+                s = s + ",";
+            }
+            let e = this.mutexById(sortedM[mi]);
+            let held = "0";
+            if e.held {
+                held = "1";
+            }
+            s = s + e.id.toString() + ":" + held + ":" + e.holder.toString() + ":[" + rtSyncJoinInts(e.waiters) + "]";
+            mi = mi + 1;
+        }
+        s = s + "] cM=[" + rtSyncJoinInts(rtSyncSortedInts(this.mutexCacheIds)) + "] lM=";
+        if this.mutexLast.length() > 0 {
+            s = s + this.mutexLastId.toString();
+        } else {
+            s = s + "-";
+        }
+        s = s + " |RW[";
+        let sortedRW = this.sortedRwIds();
+        let ri = 0;
+        while ri < sortedRW.length() {
+            if ri > 0 {
+                s = s + ",";
+            }
+            let e = this.rwById(sortedRW[ri]);
+            let w = "0";
+            if e.writer {
+                w = "1";
+            }
+            s = s + e.id.toString() + ":" + e.readers.toString() + ":" + w + ":" + e.writerTag.toString() + ":r[" + rtSyncJoinInts(e.readerTags) + "]w[";
+            let wi = 0;
+            while wi < e.waitTags.length() {
+                if wi > 0 {
+                    s = s + ",";
+                }
+                s = s + e.waitKinds[wi].toString() + ":" + e.waitTags[wi].toString();
+                wi = wi + 1;
+            }
+            s = s + "]";
+            ri = ri + 1;
+        }
+        s = s + "] cRW=[" + rtSyncJoinInts(rtSyncSortedInts(this.rwCacheIds)) + "] lRW=";
+        if this.rwLast.length() > 0 {
+            s = s + this.rwLastId.toString();
+        } else {
+            s = s + "-";
+        }
+        s = s + " |CV[";
+        let sortedCV = this.sortedCondvarIds();
+        let ci = 0;
+        while ci < sortedCV.length() {
+            if ci > 0 {
+                s = s + ",";
+            }
+            let e = this.condvarById(sortedCV[ci]);
+            s = s + e.id.toString() + ":[" + rtSyncJoinInts(e.waiters) + "]";
+            ci = ci + 1;
+        }
+        s = s + "] cCV=[" + rtSyncJoinInts(rtSyncSortedInts(this.condvarCacheIds)) + "] lCV=";
+        if this.condvarLast.length() > 0 {
+            s = s + this.condvarLastId.toString();
+        } else {
+            s = s + "-";
+        }
+        s = s + " |B[";
+        let sortedB = this.sortedBarrierIds();
+        let bi = 0;
+        while bi < sortedB.length() {
+            if bi > 0 {
+                s = s + ",";
+            }
+            let e = this.barrierById(sortedB[bi]);
+            s = s + e.id.toString() + ":" + e.count.toString() + ":" + e.threshold.toString() + ":" + e.generation.toString() + ":[" + rtSyncJoinInts(e.waiters) + "]";
+            bi = bi + 1;
+        }
+        s = s + "] cB=[" + rtSyncJoinInts(rtSyncSortedInts(this.barrierCacheIds)) + "] |CH[";
+        let hi = 0;
+        let sortedCH = this.sortedChannelIds();
+        while hi < sortedCH.length() {
+            if hi > 0 {
+                s = s + ",";
+            }
+            let e = this.channelById(sortedCH[hi]);
+            s = s + e.id.toString() + ":";
+            let ii = 0;
+            while ii < e.items.length() {
+                if ii > 0 {
+                    s = s + ",";
+                }
+                let item = e.items[ii];
+                if item.kind == 0 {
+                    s = s + "r" + item.val.toString();
+                } else if item.kind == 1 {
+                    s = s + "s" + item.addr.toString();
+                } else if item.kind == 2 {
+                    s = s + "o" + item.addr.toString() + ":" + item.size.toString() + ":" + item.dtor.toString();
+                } else {
+                    s = s + "a" + item.addr.toString() + ":" + item.elemSize.toString() + ":" + item.elemDtor.toString();
+                }
+                ii = ii + 1;
+            }
+            hi = hi + 1;
+        }
+        s = s + "] cCH=[" + rtSyncJoinInts(rtSyncSortedInts(this.channelCacheIds)) + "]";
+        return s;
     }
 }

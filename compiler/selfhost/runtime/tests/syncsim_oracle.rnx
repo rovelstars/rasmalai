@@ -1,0 +1,298 @@
+//! Phase 10s differential driver: seeded op sequences over
+//! RtSyncSim compared byte for byte against the Rust oracle
+//! fixtures in syncsim_fixtures/ (12 cases, 120 ops each).
+//! Draw order and op mapping mirror the oracle driver under
+//! target/10s-out/ exactly. With RNX_10S_SIM_DUMP_DIR set it
+//! writes dumps there.
+import { RtSyncSim } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+class RtSyncSimGen {
+    let seed: Int;
+    let sim: RtSyncSim;
+
+    init(seed: Int) {
+        this.seed = seed;
+        this.sim = new RtSyncSim();
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn poolA(i: Int): Int {
+        if i == 0 {
+            return 9001;
+        }
+        if i == 1 {
+            return 9002;
+        }
+        if i == 2 {
+            return -7;
+        }
+        if i == 3 {
+            return 42;
+        }
+        return 123456789;
+    }
+
+    fn poolMs(i: Int): Int {
+        if i == 0 {
+            return -5;
+        }
+        if i == 1 {
+            return 0;
+        }
+        if i == 2 {
+            return 1;
+        }
+        if i == 3 {
+            return 20;
+        }
+        return 100;
+    }
+
+    fn step(k: Int): String {
+        let kind = this.draw() % 36;
+        let sim = this.sim;
+        let result = "";
+        if kind == 0 {
+            let id = this.poolA(this.draw() % 5);
+            let v = this.draw() % 2001 - 1000;
+            sim.atomSet(id, v);
+            result = "ok";
+        } else if kind == 1 {
+            let id = this.poolA(this.draw() % 5);
+            result = sim.atomGet(id).toString();
+        } else if kind == 2 {
+            let id = this.poolA(this.draw() % 5);
+            let dl = this.draw() % 41 - 20;
+            result = sim.atomFetchAdd(id, dl).toString();
+        } else if kind == 3 {
+            let id = this.poolA(this.draw() % 5);
+            let e = this.draw() % 2001 - 1000;
+            let n = this.draw() % 2001 - 1000;
+            if sim.atomCas(id, e, n) {
+                result = "true";
+            } else {
+                result = "false";
+            }
+        } else if kind == 4 {
+            let id = this.poolA(this.draw() % 5);
+            sim.atomEvict(id);
+            result = "ok";
+        } else if kind == 5 {
+            let v = this.draw() % 100000;
+            sim.deferPush(v);
+            result = "ok";
+        } else if kind == 6 {
+            result = sim.deferPop().toString();
+        } else if kind == 7 {
+            let id = 9100 + (this.draw() % 2) * 1;
+            result = sim.mutexTryLock(id);
+        } else if kind == 8 {
+            let id = 9100 + (this.draw() % 2) * 1;
+            let tag = 1 + this.draw() % 4;
+            result = sim.mutexLockAs(id, tag);
+        } else if kind == 9 {
+            let id = 9100 + (this.draw() % 2) * 1;
+            result = sim.mutexUnlock(id);
+        } else if kind == 10 {
+            let id = 9103 + (this.draw() % 2) * 1;
+            let tag = 1 + this.draw() % 4;
+            result = sim.rwReadLockAs(id, tag);
+        } else if kind == 11 {
+            let id = 9103 + (this.draw() % 2) * 1;
+            result = sim.rwTryRead(id);
+        } else if kind == 12 {
+            let id = 9103 + (this.draw() % 2) * 1;
+            let tag = 1 + this.draw() % 4;
+            result = sim.rwWriteLockAs(id, tag);
+        } else if kind == 13 {
+            let id = 9103 + (this.draw() % 2) * 1;
+            result = sim.rwTryWrite(id);
+        } else if kind == 14 {
+            let id = 9103 + (this.draw() % 2) * 1;
+            result = sim.rwReadUnlock(id);
+        } else if kind == 15 {
+            let id = 9103 + (this.draw() % 2) * 1;
+            result = sim.rwWriteUnlock(id);
+        } else if kind == 16 {
+            let cv = 9200 + (this.draw() % 2) * 1;
+            let mx = 9100 + (this.draw() % 2) * 1;
+            let tag = 1 + this.draw() % 4;
+            result = sim.cvWaitAs(cv, mx, tag);
+        } else if kind == 17 {
+            let cv = 9200 + (this.draw() % 2) * 1;
+            let mx = 9100 + (this.draw() % 2) * 1;
+            let tag = 1 + this.draw() % 4;
+            let ms = this.poolMs(this.draw() % 5);
+            let fire = this.draw() % 2;
+            result = sim.cvWaitTimeoutAs(cv, mx, tag, ms, fire);
+        } else if kind == 18 {
+            let cv = 9200 + (this.draw() % 2) * 1;
+            result = sim.cvNotifyOne(cv);
+        } else if kind == 19 {
+            let cv = 9200 + (this.draw() % 2) * 1;
+            result = sim.cvNotifyAll(cv);
+        } else if kind == 20 {
+            let id = 9300 + (this.draw() % 2) * 1;
+            let tag = 1 + this.draw() % 4;
+            let th = this.draw() % 4;
+            result = sim.barrierArrive(id, tag, th);
+        } else if kind == 21 {
+            let id = 9400 + (this.draw() % 2) * 1;
+            let v = this.draw() % 2001 - 1000;
+            result = sim.chanSendRaw(id, v);
+        } else if kind == 22 {
+            let id = 9400 + (this.draw() % 2) * 1;
+            let addr = 700000 + this.draw() % 5000;
+            let kc = this.draw() % 3;
+            if kc == 0 {
+                result = sim.chanSendHeap(id, 1, addr, 0, 0, 0, 0);
+            } else if kc == 1 {
+                result = sim.chanSendHeap(id, 2, addr, 16 + (addr % 64), 8000 + (addr % 128), 0, 0);
+            } else {
+                result = sim.chanSendHeap(id, 3, addr, 0, 0, 8, 9500 + (addr % 32));
+            }
+        } else if kind == 23 {
+            let id = 9400 + (this.draw() % 2) * 1;
+            result = sim.chanTryRecv(id);
+        } else if kind == 24 {
+            let id = 9400 + (this.draw() % 2) * 1;
+            result = sim.chanRecvModeled(id);
+        } else if kind == 25 {
+            let id = 9400 + (this.draw() % 2) * 1;
+            result = sim.chanLen(id);
+        } else if kind == 26 {
+            let id = 9400 + (this.draw() % 2) * 1;
+            result = sim.chanDrop(id);
+        } else if kind == 27 {
+            let pick = this.draw() % 6;
+            let id = 9100;
+            if pick == 1 {
+                id = 9101;
+            } else if pick == 2 {
+                id = 9103;
+            } else if pick == 3 {
+                id = 9200;
+            } else if pick == 4 {
+                id = 9300;
+            } else if pick == 5 {
+                id = 9400;
+            }
+            result = sim.syncEvict(id);
+        } else if kind == 28 {
+            let a = 5000 + 8 * (this.draw() % 3);
+            result = sim.ptrLoad(a, 8).toString();
+        } else if kind == 29 {
+            let a = 5000 + 8 * (this.draw() % 3);
+            let v = this.draw() % 2001 - 1000;
+            sim.ptrStore(a, 8, v);
+            result = "ok";
+        } else if kind == 30 {
+            let a = 5000 + 8 * (this.draw() % 3);
+            let dl = this.draw() % 41 - 20;
+            result = sim.ptrFetchAdd(a, 8, dl).toString();
+        } else if kind == 31 {
+            let a = 5000 + 8 * (this.draw() % 3);
+            let e = this.draw() % 2001 - 1000;
+            let n = this.draw() % 2001 - 1000;
+            if sim.ptrCas(a, 8, e, n) {
+                result = "true";
+            } else {
+                result = "false";
+            }
+        } else if kind == 32 {
+            let a = 6000 + this.draw() % 3;
+            result = sim.ptrLoad(a, 1).toString();
+        } else if kind == 33 {
+            let a = 6000 + this.draw() % 3;
+            let v = this.draw() % 512 - 256;
+            sim.ptrStore(a, 1, v);
+            result = "ok";
+        } else if kind == 34 {
+            let a = 6000 + this.draw() % 3;
+            let dl = this.draw() % 512 - 256;
+            result = sim.ptrFetchAdd(a, 1, dl).toString();
+        } else {
+            let a = 6000 + this.draw() % 3;
+            let e = this.draw() % 512 - 256;
+            let n = this.draw() % 512 - 256;
+            if sim.ptrCas(a, 1, e, n) {
+                result = "true";
+            } else {
+                result = "false";
+            }
+        }
+        let line = k.toString() + " r=" + result + " e=" + sim.eventDump() + " " + sim.dumpText() + "\n";
+        sim.clearEvents();
+        return line;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "syncsim_fixtures/sim000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int): String {
+    let gen = new RtSyncSimGen(seed);
+    let out = "seed " + seed.toString() + "\n";
+    let k = 0;
+    while k < 120 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+test fn syncSimOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10S_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let idx = 0;
+    while idx < 12 {
+        let seed = 81000 + idx * 104729;
+        let dump = runCase(seed);
+        let expect = readText(root + "syncsim_fixtures/sim" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        assert(dump == expect, "syncsim corpus case " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/sim" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        idx = idx + 1;
+    }
+}
