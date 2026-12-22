@@ -114,9 +114,23 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   `specializedClassnameOf`, the `BridgeFnIndex` owner buckets, and
   the concrete and generic class declaration emitters); the
   lowering pair now carries the `structs`, `enums`, and `opaques`
-  maps so the declaration pass sees the final collect state.
-  `facadeSpecializationUnsupported` stays deferred with the
-  rustdoc pipeline. See Deviations for the boundary.
+  maps so the declaration pass sees the final collect state. The
+  resolution slice adds the full `resolveItemMonomorphOf` bound
+  chain (`boundArgImplementorIx`, `implBoundImplementorOf`, owner
+  defaults over the opaque facade and module-last buckets, owner
+  position and owner-argument checks, qualified-type application),
+  the blanket-impl owner substitution loop with its
+  `blanket impl of ... needs a monomorph` report, the impl-bounds
+  and fn-type-bounds filters with the `impl bounds not satisfied
+  by monomorph` report, `RESOLUTION_HINTS` as an explicit
+  `resolutionHints` map on `TypeIndexes` (per-item owner hints,
+  per-instance owner-module leaf hints, and the payload
+  struct-versus-opaque rank reader), static no-self method
+  lowering, and the oracle call rendering (impl-trait qualified
+  calls with trait-path normalization, impl/fn type-split
+  turbofish, owner-segment dedup). `facadeSpecializationUnsupported`
+  stays deferred with the rustdoc pipeline. See Deviations for the
+  boundary.
 - `wrapper.rnx` - the legacy C export lowering from
   `wrapper.rs`: signature-string classification, `CExport`
   records, `bridgeCExports`, and `wrapperRnxSource` text
@@ -125,7 +139,9 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   and `wrapper.rs` test subsets for the narrowed profile,
   including the Category 3 adapter, constructor-synthesis,
   constructor-signature, and opaque-method-signature and
-  method-lowering clusters.
+  method-lowering clusters, plus the resolution-chain cluster
+  (bound arguments, impl bounds, owner mismatch, hint selection,
+  payload-layout rank preference, assoc constraints).
 - `infer.rnx` - `infer.rs`: monomorph inference from rustdoc
   defaults and named implementors (`inferMonomorphs`), call-site
   inference over parsed `.rnx` sources (`inferFromRnxSources*`,
@@ -139,12 +155,14 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
 - `tests/abi_dump_evidence.rnx` - gated equivalence harness.
   With `RNX_ABI_DUMP_DIR` or `RNX_CAT3_DUMP_DIR` set it writes
   per-case BridgeFn dumps plus bridge and wrapper sources for
-  comparison with the Rust oracle. The Cat3 harness mirrors 30
+  comparison with the Rust oracle. The Cat3 harness mirrors 34
   oracle fixtures (adapter, constructor, owner-method, and facade
   class-declaration cases, including the JSON vtable case, which
   feeds the oracle `TRAIT_VTABLE_JSON` through `parseTraitDefs`
   and `parseRustdocJson` before lowering, the opaque method
-  case, and the two facade cases), all byte-identical.
+  case, the two facade cases, and the four resolution-chain cases
+  for bound-argument, impl-bound, bounds-reject, and hint
+  selection), all byte-identical.
   Without the variables the tests are no-ops. The harness lives
   in a test because the interpreter path (`rnx run`) and the S501
   fuel limit on `rnx build` both reject a program of this size
@@ -502,6 +520,35 @@ single generic monomorph with a doc comment. All three are
 byte-identical; the probe source is archived under
 `target/abi8-out/rnx-probe/`.
 
+The resolution-chain slice extends the Cat3 harness with the
+`boundfn`, `implboundfn`, `boundreject`, and `hintunique`
+fixtures (34 mirrored fixtures, all byte-identical): an `Into`
+bound argument selects one free-function monomorph over two, a
+unique `impl_bound_implementor` selects `f32` over the module
+monomorph, two implementors fall back to the module monomorph and
+the bounds filter reports `impl bounds not satisfied by monomorph
+String`, and a unique call-site hint selects the unsuffixed
+monomorph through the full pipeline. The oracle probe crate lives
+in `target/abi9-out/oracle-probe/` (a copy of the Cat3 oracle with
+the four cases added), with dumps in `target/abi9-out/evidence-oracle/`
+and `target/abi9-out/evidence-rnx/`; the 30 prior fixture dumps
+regenerate byte-identical against the untouched `target/abi5-out/`
+baseline. Ported `#[cfg(test)]` cases added to `tests/abi.rnx`:
+the bound-argument method instantiation, the two taffy
+impl-bound tests and the owner-mismatch test, the direct
+`resolveItemMonomorphOf` hint test, the two payload-layout
+struct-versus-opaque rank tests, and the assoc-constraint bounds
+test. The blanket-impl owner substitution loop ships without a
+byte fixture: synthetic blanket items reach the oracle's generic
+opaque specialization (`LineString`-style owner opaques) and the
+trait-method-dropped gate, which stay unported (see Deviations),
+so a port-side unit test pins the `blanket impl of ... needs a
+monomorph` reason and the absent generated fn instead; the oracle
+additionally emits `trait method dropped: owner ...` through the
+unported gate, documented under Deviations. Perf
+bytes are unchanged at 1186513 (parameter-side 2000-function run)
+and 220521 (adapter 600-item run).
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -718,8 +765,7 @@ Deferred to later Phase 7 slices, with their tests:
   plain element type instead of a named struct. The rest of the
   Category 3 surface stays deferred: `facadeSpecializationUnsupported`
   and the workspace `type_declarations` / class emission wiring,
-  the blanket-impl owner substitution and the `RESOLUTION_HINTS` owner-resolution
-  hints, and the workspace-registry canonicalization and routing
+  and the workspace-registry canonicalization and routing
   that the selfhost config model does not carry. One narrowing
   stays inside the landed adapter path: for a generic function
   whose parameters are also callback-bound, hint tuples align
@@ -741,16 +787,36 @@ Deferred to later Phase 7 slices, with their tests:
   rnx, so call-site hints, seeded bitflags, type identities,
   media modules, and generated roots land as an explicit
   `AbiState` threaded through `lowerItemsWithHints`,
-  `lowerItemsWithPromise`, and the snapshot helpers. The global
-  readers stay unported: `CLASS_TWIN_NAMES`, `SEEDED_STRUCTS`,
-  `RESOLUTION_HINTS`, `AMBIGUOUS_LEAVES`, and the media and
-  generated-root consumers belong to the Category 3 workspace
-  slice. The full `resolve_item_monomorph` bound-resolution chain
-  (`bound_arg_implementor_ix`, `impl_bound_implementor`, owner
-  defaults, opaque facade buckets) is not ported; hint selection
-  is the narrowed rule (no owner, unique same-arity tuple). The
+  `lowerItemsWithPromise`, and the snapshot helpers. The
+  resolution slice lands `RESOLUTION_HINTS` as an explicit
+  `resolutionHints` map on `TypeIndexes`: the per-item owner
+  hints (from `rust_def_path`), the per-instance owner-module
+  leaf hints, and the payload struct-versus-opaque rank reader
+  are ported. The remaining readers (`enum_for` and `OpaqueIndex`
+  bucket lookups, the `ambiguous_leaf` identity chain, the
+  `tagged_info` bearer gate and its enum-hint producer) stay
+  unported with the `EnumIndexes`/`OpaqueIndex` bucket machinery.
+  `CLASS_TWIN_NAMES`, `SEEDED_STRUCTS`, `AMBIGUOUS_LEAVES`, and
+  the media and generated-root consumers belong to the Category 3
+  workspace slice. The full `resolve_item_monomorph`
+  bound-resolution chain (`bound_arg_implementor_ix`,
+  `impl_bound_implementor`, owner defaults, opaque facade
+  buckets) is ported by the resolution slice; callback items keep
+  the narrowed hint alignment named above. The
   infer-to-abi hints bridge stays an out-parameter seam because
   the port's infer surface returns a flat name set.
+- The fn-loop gate family after the blanket substitution stays
+  unported: the `trait method dropped: owner ... has no generated
+  opaque class` report (with its `owner_id` and def-path rescues),
+  the `generic impl ... needs monomorphs` report, and the
+  callback-mixing report. The port's `collectOpaques` also
+  registers bare method owners by name where the oracle registers
+  them conditionally (external paths, handle-only constructors,
+  generic specialization such as the `LineString` owner opaque).
+  Fixture shapes stay byte-identical on both sides; synthetic
+  shapes that reach those branches diverge and are documented
+  rather than probed, which is why the blanket-impl substitution
+  ships with a port-side reason test instead of a dump fixture.
 - Borrowed struct results (`&Named` without a Copy/Clone trait
   record) are rejected with the generic marshalling reason,
   because the trait-impl registry behind the oracle's
@@ -1023,9 +1089,9 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 377 listed across the eighteen test files, run with a
+Test count: 386 listed across the eighteen test files, run with a
 hard timeout on every invocation. The largest files are docs (56),
-abi (94), build_layout (53), infer (30), bridge (29), and
+abi (103), build_layout (53), infer (30), bridge (29), and
 lowering (26); the gated
 harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,
 `lowering_dump_evidence`, and `validator_dump_evidence` and are

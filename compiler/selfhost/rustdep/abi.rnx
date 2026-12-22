@@ -59,7 +59,8 @@ import {
     specializationTypeName,
     traitBoundShortName,
     tyText,
-    tupleKey2
+    tupleKey2,
+    tupleKey3
 } from "./types";
 import {
     defaultImplPathMatches
@@ -1165,6 +1166,8 @@ export class TypeIndexes {
     let enumNormLastOrd: Map<String, Array<Int>>;
     let opaqueRnxOrd: Map<String, Array<Int>>;
     let opaqueFacadeOrd: Map<String, Array<Int>>;
+    let opaqueModuleLastOrd: Map<String, Array<Int>>;
+    let resolutionHints: Map<String, String>;
 
     init(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>) {
         this.structs = structs;
@@ -1181,6 +1184,8 @@ export class TypeIndexes {
         this.enumNormLastOrd = new Map<String, Array<Int>>();
         this.opaqueRnxOrd = new Map<String, Array<Int>>();
         this.opaqueFacadeOrd = new Map<String, Array<Int>>();
+        this.opaqueModuleLastOrd = new Map<String, Array<Int>>();
+        this.resolutionHints = new Map<String, String>();
         let structKeys = structs.sortedKeys();
         let si = 0;
         while si < structKeys.length() {
@@ -1223,6 +1228,9 @@ export class TypeIndexes {
             }
             pushOrd(this.opaqueRnxOrd, info.rnxName, oi);
             pushOrd(this.opaqueFacadeOrd, info.facadeName, oi);
+            if info.modulePath.length() != 0 {
+                pushOrd(this.opaqueModuleLastOrd, info.modulePath[info.modulePath.length() - 1], oi);
+            }
             oi = oi + 1;
         }
     }
@@ -1420,6 +1428,912 @@ fn opaqueByRnxOrFacadeOf(indexes: TypeIndexes, name: String): OpaqueInfo? {
         mi = mi + 1;
     }
     return null;
+}
+
+fn strListHas(xs: Array<String>, x: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn isPrimitiveScalarName(name: String): Bool {
+    let t = trimStr(name);
+    return t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize"
+    || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize"
+    || t == "bool" || t == "char" || t == "f32" || t == "f64" || t == "str" || t == "()";
+}
+
+fn isMarkerBoundOf(traitName: String): Bool {
+    return traitName == "Send" || traitName == "Sync" || traitName == "Sized"
+    || traitName == "Unpin" || traitName == "UnwindSafe" || traitName == "RefUnwindSafe";
+}
+
+fn isConcreteTypeNameOf(name: String): Bool {
+    if name.length() == 0 || name.slice(0, 1) == "'" {
+        return false;
+    }
+    let i = 0;
+    while i < name.length() {
+        let c = name.slice(i, i + 1);
+        if c == "<" || c == ">" || c == "&" || c == "*" || c == "(" || c == ")" || c == "[" || c == "]" {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn concreteBoundArgOf(ty: RnxTy): String? {
+    let tag = tyTag(ty);
+    if tag == 29 {
+        let path = namedPathOf(ty);
+        let args = namedArgsOf(ty);
+        if args.length() == 0 {
+            let leaf: String? = path.length() != 0? path[path.length() - 1]: null;
+            if leaf == "Path" {
+                return "std::path::PathBuf";
+            }
+            if leaf != null {
+                return leaf;
+            }
+        }
+        return tyText(ty);
+    }
+    if tag == 15 {
+        return "std::string::String";
+    }
+    if tag == 18 {
+        let inner = innerOf(ty);
+        if tyTag(inner) == 7 {
+            return "Vec<u8>";
+        }
+    }
+    if tag == 21 {
+        return tyText(ty);
+    }
+    return null;
+}
+
+fn collectTypeParamNamesOf(ty: RnxTy, params: Set<String>, out: Set<String>) {
+    switch ty {
+        case.Named(path, args):
+        if path.length() == 1 && params.has(path[0]) {
+            out.add(path[0]);
+        }
+        let i = 0;
+        while i < args.length() {
+            collectTypeParamNamesOf(args[i], params, out);
+            i = i + 1;
+        }
+        pass;
+        case.Slice(inner): collectTypeParamNamesOf(inner, params, out);
+        pass;
+        case.Vec(inner): collectTypeParamNamesOf(inner, params, out);
+        pass;
+        case.Option(inner): collectTypeParamNamesOf(inner, params, out);
+        pass;
+        case.Future(inner): collectTypeParamNamesOf(inner, params, out);
+        pass;
+        case.Iterator(inner): collectTypeParamNamesOf(inner, params, out);
+        pass;
+        case.Ref(_, inner2): collectTypeParamNamesOf(inner2, params, out);
+        pass;
+        case.Ptr(_, inner3): collectTypeParamNamesOf(inner3, params, out);
+        pass;
+        case.Array(inner, _): collectTypeParamNamesOf(inner, params, out);
+        pass;
+        case.Result(ok, err):
+        collectTypeParamNamesOf(ok, params, out);
+        collectTypeParamNamesOf(err, params, out);
+        pass;
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            collectTypeParamNamesOf(items[i], params, out);
+            i = i + 1;
+        }
+        pass;
+        case.Assoc(selfTy, _, traitArgs, _, args):
+        collectTypeParamNamesOf(selfTy, params, out);
+        let i = 0;
+        while i < traitArgs.length() {
+            collectTypeParamNamesOf(traitArgs[i], params, out);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < args.length() {
+            collectTypeParamNamesOf(args[j], params, out);
+            j = j + 1;
+        }
+        pass;
+        case.ImplTrait(_, _, traits, _, _, target):
+        let ti = 0;
+        while ti < traits.length() {
+            let bound = traits[ti] as TraitBound;
+            let ai = 0;
+            while ai < bound.args.length() {
+                collectTypeParamNamesOf(bound.args[ai], params, out);
+                ai = ai + 1;
+            }
+            ti = ti + 1;
+        }
+        collectTypeParamNamesOf(target, params, out);
+        pass;
+        case.Callback(_, inputs, output):
+        let i = 0;
+        while i < inputs.length() {
+            collectTypeParamNamesOf(inputs[i], params, out);
+            i = i + 1;
+        }
+        if output != null {
+            collectTypeParamNamesOf(output as RnxTy, params, out);
+        }
+        pass;
+        default:
+        return;
+    }
+}
+
+fn boundArgImplementorIx(item: RustItem, param: String, indexes: TypeIndexes): String? {
+    let boundsOpt = item.traitBounds.get(param);
+    let bounds: Array<String> = boundsOpt != null? boundsOpt as Array<String>: [];
+    let args: Array<RnxTy>? = null;
+    let bi = 0;
+    while bi < bounds.length() {
+        let found = item.traitBoundArgs.get(tupleKey2(param, bounds[bi] as String));
+        if found != null {
+            args = found as Array<RnxTy>;
+            break;
+        }
+        bi = bi + 1;
+    }
+    if args == null {
+        let hasIntoIter = strListHas(bounds, "IntoIterator");
+        if hasIntoIter {
+            let akeys = item.assocBindings.sortedKeys();
+            let elem: RnxTy? = null;
+            let ai = 0;
+            while ai < akeys.length() {
+                let parts = akeys[ai].split(KEY_SEP);
+                if parts.length() == 3 && parts[0] == param && parts[1] == "IntoIterator" && parts[2] == "Item" {
+                    elem = item.assocBindings.get(akeys[ai]) as RnxTy;
+                    break;
+                }
+                ai = ai + 1;
+            }
+            if elem == null {
+                return null;
+            }
+            let text = qualifiedRustTy(elem as RnxTy, indexes);
+            if text == null {
+                return null;
+            }
+            return "Vec<" + (text as String) + ">";
+        }
+        let fkeys = item.traitBoundArgs.sortedKeys();
+        let fi = 0;
+        while fi < fkeys.length() {
+            let parts = fkeys[fi].split(KEY_SEP);
+            if parts.length() == 2 && parts[0] == param {
+                args = item.traitBoundArgs.get(fkeys[fi]) as Array<RnxTy>;
+                break;
+            }
+            fi = fi + 1;
+        }
+        if args == null {
+            return null;
+        }
+    }
+    if args.length() != 1 {
+        return null;
+    }
+    let first = args[0];
+    let itemParams = new Set<String>();
+    let tp = 0;
+    while tp < item.typeParams.length() {
+        itemParams.add(item.typeParams[tp]);
+        tp = tp + 1;
+    }
+    let fp = 0;
+    while fp < item.fnTypeParams.length() {
+        itemParams.add(item.fnTypeParams[fp]);
+        fp = fp + 1;
+    }
+    let referenced = new Set<String>();
+    collectTypeParamNamesOf(first, itemParams, referenced);
+    if referenced.len() != 0 || containsUnsupportedOf(first) {
+        return null;
+    }
+    if strListHas(bounds, "RangeBounds") {
+        let text = rustTyTextOf(first, indexes);
+        if text == null {
+            return null;
+        }
+        let t = text as String;
+        if t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize"
+        || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" {
+            return "std::ops::Range<" + t + ">";
+        }
+        return null;
+    }
+    if strListHas(bounds, "IntoIterator") {
+        let text = qualifiedRustTy(first, indexes);
+        if text == null {
+            return null;
+        }
+        return "Vec<" + (text as String) + ">";
+    }
+    if strListHas(bounds, "Into") {
+        let text = qualifiedRustTy(first, indexes);
+        if text != null {
+            return text;
+        }
+        return concreteBoundArgOf(first);
+    }
+    let name = concreteBoundArgOf(first);
+    if name == null {
+        return null;
+    }
+    if strListHas(item.typeParams, name as String) || strListHas(item.fnTypeParams, name as String) {
+        return null;
+    }
+    return name;
+}
+
+fn implBoundImplementorOf(item: RustItem, param: String): String? {
+    let candidates = new Set<String>();
+    let bi = 0;
+    while bi < item.implBounds.length() {
+        let bound = item.implBounds[bi];
+        bi = bi + 1;
+        if bound.name != param {
+            continue;
+        }
+        let ti = 0;
+        while ti < bound.traits.length() {
+            let traitName = bound.traits[ti];
+            ti = ti + 1;
+            if isMarkerBoundOf(traitName) {
+                continue;
+            }
+            let implKeys = item.traitImpls.sortedValues();
+            let ii = 0;
+            while ii < implKeys.length() {
+                let parts = implKeys[ii].split(KEY_SEP);
+                if parts.length() != 2 || parts[0] != traitName || parts[1] == "*" {
+                    ii = ii + 1;
+                    continue;
+                }
+                let name = lastSegOfText(parts[1]);
+                if isConcreteTypeNameOf(name) {
+                    candidates.add(name);
+                }
+                ii = ii + 1;
+            }
+        }
+    }
+    let cs = candidates.sortedValues();
+    if cs.length() == 1 {
+        return cs[0];
+    }
+    let primitives = new Set<String>();
+    let ci = 0;
+    while ci < cs.length() {
+        if isPrimitiveScalarName(cs[ci]) {
+            primitives.add(cs[ci]);
+        }
+        ci = ci + 1;
+    }
+    let ps = primitives.sortedValues();
+    if ps.length() == 1 {
+        return ps[0];
+    }
+    return null;
+}
+
+fn qualifiedTypesFor(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>): Map<String, String> {
+    let out = new Map<String, String>();
+    let skeys = structs.sortedKeys();
+    let si = 0;
+    while si < skeys.length() {
+        let info = structs.get(skeys[si]) as StructInfo;
+        if !out.has(info.rnxName) {
+            out.set(info.rnxName, info.rustPath);
+        }
+        si = si + 1;
+    }
+    let ekeys = enums.sortedKeys();
+    let ei = 0;
+    while ei < ekeys.length() {
+        let info = enums.get(ekeys[ei]) as EnumInfo;
+        if !out.has(info.rnxName) {
+            out.set(info.rnxName, info.rustPath);
+        }
+        ei = ei + 1;
+    }
+    let okeys = opaques.sortedKeys();
+    let oi = 0;
+    while oi < okeys.length() {
+        let info = opaques.get(okeys[oi]) as OpaqueInfo;
+        if !out.has(okeys[oi]) {
+            out.set(okeys[oi], info.rustPath);
+        }
+        if !out.has(info.rnxName) {
+            out.set(info.rnxName, info.rustPath);
+        }
+        oi = oi + 1;
+    }
+    return out;
+}
+
+fn ownerDefaultsFor(item: RustItem, indexes: TypeIndexes): Array<String>? {
+    if item.owner == null || item.typeParams.length() == 0 {
+        return null;
+    }
+    let owner = item.owner as String;
+    let buckets: Array<Array<Int>> = [];
+    let facadeOrd = indexes.opaqueFacadeOrd.get(owner);
+    if facadeOrd != null {
+        buckets.push(facadeOrd as Array<Int>);
+    }
+    let moduleOrd = indexes.opaqueModuleLastOrd.get(owner);
+    if moduleOrd != null {
+        buckets.push(moduleOrd as Array<Int>);
+    }
+    let merged = mergeOrdinalsOf(buckets);
+    let keys = indexes.opaques.sortedKeys();
+    let sets = new Set<String>();
+    let setTuples = new Map<String, Array<String>>();
+    let mi = 0;
+    while mi < merged.length() {
+        let info = indexes.opaques.get(keys[merged[mi]]) as OpaqueInfo;
+        let moduleLast: String? = info.modulePath.length() != 0? info.modulePath[info.modulePath.length() - 1]: null;
+        let ownerMatch = info.facadeName == owner || moduleLast == owner;
+        let arityOk = info.genericTypes.length() == item.typeParams.length();
+        let simpleArgs = true;
+        let gi = 0;
+        while gi < info.genericTypes.length() {
+            let arg = info.genericTypes[gi];
+            if arg.slice(0, 1) == "'" || (arg.length() == 1 && arg >= "A" && arg <= "Z") {
+                simpleArgs = false;
+            }
+            gi = gi + 1;
+        }
+        if ownerMatch && arityOk && simpleArgs {
+            let key = info.genericTypes.join(KEY_SEP);
+            if !sets.has(key) {
+                sets.add(key);
+                setTuples.set(key, info.genericTypes);
+            }
+        }
+        mi = mi + 1;
+    }
+    if sets.len() == 1 {
+        let only = sets.sortedValues();
+        return setTuples.get(only[0]) as Array<String>;
+    }
+    let simpleKeys = new Set<String>();
+    let sk = sets.sortedValues();
+    let si = 0;
+    while si < sk.length() {
+        let types = setTuples.get(sk[si]) as Array<String>;
+        let allSimple = true;
+        let ti = 0;
+        while ti < types.length() {
+            let arg = types[ti];
+            if arg != "()" && (arg.contains("::") || arg.contains("<") || arg.contains(" ")) {
+                allSimple = false;
+            }
+            ti = ti + 1;
+        }
+        if allSimple {
+            simpleKeys.add(sk[si]);
+        }
+        si = si + 1;
+    }
+    if simpleKeys.len() == 1 {
+        let only = simpleKeys.sortedValues();
+        return setTuples.get(only[0]) as Array<String>;
+    }
+    return null;
+}
+
+fn resolveItemMonomorphOf(item: RustItem, monomorphs: Array<Array<String>>, qualifiedTypes: Map<String, String>, indexes: TypeIndexes, hints: AbiState?): Array<String>? {
+    let params = itemTypeParamsOf(item);
+    if params.length() == 0 {
+        return null;
+    }
+    let hintKey = hintKeyFor(item.name);
+    let hint: Array<String>? = null;
+    if item.owner == null && hints != null {
+        let tuplesOpt = (hints as AbiState).callSiteHints.get(hintKey);
+        if tuplesOpt != null {
+            let tuples = tuplesOpt as Array<Array<String>>;
+            let matching: Array<Array<String>> = [];
+            let ti = 0;
+            while ti < tuples.length() {
+                if tuples[ti].length() == params.length() {
+                    matching.push(tuples[ti]);
+                }
+                ti = ti + 1;
+            }
+            if matching.length() == 1 {
+                hint = matching[0];
+            }
+        }
+    }
+    let ownerDefaults = ownerDefaultsFor(item, indexes);
+    let matchingMonos: Array<Array<String>> = [];
+    let mi = 0;
+    while mi < monomorphs.length() {
+        if monomorphs[mi].length() == params.length() {
+            matchingMonos.push(monomorphs[mi]);
+        }
+        mi = mi + 1;
+    }
+    let moduleTuple: Array<String>? = null;
+    if matchingMonos.length() == 1 {
+        moduleTuple = matchingMonos[0];
+    }
+    let tuple: Array<String> = [];
+    let pi = 0;
+    while pi < params.length() {
+        let param = params[pi];
+        if item.callbackParams.has(param) {
+            tuple.push(param);
+            pi = pi + 1;
+            continue;
+        }
+        let bound = boundArgImplementorIx(item, param, indexes);
+        if bound == null {
+            bound = implBoundImplementorOf(item, param);
+        }
+        if bound == null && ownerDefaults != null && pi < (ownerDefaults as Array<String>).length() {
+            bound = (ownerDefaults as Array<String>)[pi];
+        }
+        let name: String? = null;
+        if hint != null && pi < (hint as Array<String>).length() {
+            name = (hint as Array<String>)[pi];
+        }
+        if name == null {
+            name = bound;
+        }
+        if name == null && moduleTuple != null && pi < (moduleTuple as Array<String>).length() {
+            name = (moduleTuple as Array<String>)[pi];
+        }
+        if name == null {
+            return null;
+        }
+        let qualified = qualifiedTypes.get(name as String);
+        if qualified != null {
+            tuple.push(qualified as String);
+        } else {
+            tuple.push(name as String);
+        }
+        pi = pi + 1;
+    }
+    if item.owner != null {
+        let owner = item.owner as String;
+        let pos = -1;
+        let pi = 0;
+        while pi < params.length() {
+            if params[pi] == owner {
+                pos = pi;
+                break;
+            }
+            pi = pi + 1;
+        }
+        if pos >= 0 {
+            if !isConcreteTypeNameOf(tuple[pos]) {
+                return null;
+            }
+        } else {
+            let oi = 0;
+            while oi < item.ownerArgs.length() {
+                let arg = item.ownerArgs[oi];
+                oi = oi + 1;
+                if arg.slice(0, 1) == "'" || strListHas(params, arg) {
+                    continue;
+                }
+                if oi <= tuple.length() && tuple[oi - 1] != arg {
+                    return null;
+                }
+            }
+        }
+    }
+    return tuple;
+}
+
+fn hintMatchesRustPathOf(rustPath: String, hint: String): Bool {
+    let rustSegments = normalizedPathSegments(rustPath);
+    let hintSegments = normalizedPathSegments(hint);
+    if rustSegments.length() == 0 || hintSegments.length() == 0
+    || rustSegments[rustSegments.length() - 1] != hintSegments[hintSegments.length() - 1] {
+        return false;
+    }
+    if segmentsSuffixOf(rustSegments, hintSegments) || segmentsSuffixOf(hintSegments, rustSegments) {
+        return true;
+    }
+    if rustSegments[0] == hintSegments[0] && (rustSegments.length() <= 2 || hintSegments.length() <= 2) {
+        return true;
+    }
+    let common = 0;
+    let ri = rustSegments.length() - 1;
+    let hi = hintSegments.length() - 1;
+    while ri >= 0 && hi >= 0 && rustSegments[ri] == hintSegments[hi] {
+        common = common + 1;
+        ri = ri - 1;
+        hi = hi - 1;
+    }
+    return common >= 2;
+}
+
+fn hintMatchRankOf(rustPath: String, hint: String): Int {
+    let rustSegments = normalizedPathSegments(rustPath);
+    let hintSegments = normalizedPathSegments(hint);
+    if rustSegments.length() == 0 || hintSegments.length() == 0
+    || rustSegments[rustSegments.length() - 1] != hintSegments[hintSegments.length() - 1] {
+        return 0;
+    }
+    let equal = true;
+    let ei = 0;
+    while ei < rustSegments.length() {
+        if ei >= hintSegments.length() || rustSegments[ei] != hintSegments[ei] {
+            equal = false;
+            break;
+        }
+        ei = ei + 1;
+    }
+    if equal && rustSegments.length() == hintSegments.length() {
+        return 4;
+    }
+    if segmentsSuffixOf(hintSegments, rustSegments) {
+        return 3;
+    }
+    if segmentsSuffixOf(rustSegments, hintSegments) {
+        return 2;
+    }
+    if rustSegments[0] == hintSegments[0] && (rustSegments.length() <= 2 || hintSegments.length() <= 2) {
+        return 1;
+    }
+    let common = 0;
+    let ri = rustSegments.length() - 1;
+    let hi = hintSegments.length() - 1;
+    while ri >= 0 && hi >= 0 && rustSegments[ri] == hintSegments[hi] {
+        common = common + 1;
+        ri = ri - 1;
+        hi = hi - 1;
+    }
+    if common >= 2 {
+        return 1;
+    }
+    return 0;
+}
+
+fn collectLeafOnlyNamesOf(ty: RnxTy, out: Set<String>) {
+    switch ty {
+        case.Named(path, args):
+        if path.length() == 1 && args.length() == 0 {
+            out.add(path[0]);
+        }
+        let i = 0;
+        while i < args.length() {
+            collectLeafOnlyNamesOf(args[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.Slice(inner): collectLeafOnlyNamesOf(inner, out);
+        pass;
+        case.Vec(inner): collectLeafOnlyNamesOf(inner, out);
+        pass;
+        case.Option(inner): collectLeafOnlyNamesOf(inner, out);
+        pass;
+        case.Future(inner): collectLeafOnlyNamesOf(inner, out);
+        pass;
+        case.Iterator(inner): collectLeafOnlyNamesOf(inner, out);
+        pass;
+        case.Ref(_, inner2): collectLeafOnlyNamesOf(inner2, out);
+        pass;
+        case.Ptr(_, inner3): collectLeafOnlyNamesOf(inner3, out);
+        pass;
+        case.Array(inner, _): collectLeafOnlyNamesOf(inner, out);
+        pass;
+        case.Result(ok, err):
+        collectLeafOnlyNamesOf(ok, out);
+        collectLeafOnlyNamesOf(err, out);
+        pass;
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            collectLeafOnlyNamesOf(items[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.Assoc(selfTy, _, traitArgs, _, args):
+        collectLeafOnlyNamesOf(selfTy, out);
+        let i = 0;
+        while i < traitArgs.length() {
+            collectLeafOnlyNamesOf(traitArgs[i], out);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < args.length() {
+            collectLeafOnlyNamesOf(args[j], out);
+            j = j + 1;
+        }
+        pass;
+        case.ImplTrait(_, _, traits, _, _, target):
+        let ti = 0;
+        while ti < traits.length() {
+            let bound = traits[ti] as TraitBound;
+            let ai = 0;
+            while ai < bound.args.length() {
+                collectLeafOnlyNamesOf(bound.args[ai], out);
+                ai = ai + 1;
+            }
+            ti = ti + 1;
+        }
+        collectLeafOnlyNamesOf(target, out);
+        pass;
+        case.Callback(_, inputs, output):
+        let i = 0;
+        while i < inputs.length() {
+            collectLeafOnlyNamesOf(inputs[i], out);
+            i = i + 1;
+        }
+        if output != null {
+            collectLeafOnlyNamesOf(output as RnxTy, out);
+        }
+        pass;
+        default:
+        return;
+    }
+}
+
+// Local copy of the rustdoc scalar-trait predicate: validator.rnx
+// imports abi.rnx, so importing it back would close an import cycle.
+fn scalarTraitSupportedLocal(scalar: String, traitName: String): Bool {
+    let short = lastSegOfText(traitName);
+    if short == "Send" || short == "Sync" || short == "Sized" || short == "Unpin"
+    || short == "Static" || short == "Clone" || short == "Copy" || short == "Debug"
+    || short == "Default" || short == "PartialEq" || short == "Eq"
+    || short == "PartialOrd" || short == "Ord" || short == "Hash"
+    || short == "Display" || short == "ToString" {
+        return true;
+    }
+    if scalar == "i8" || scalar == "i16" || scalar == "i32" || scalar == "i64"
+    || scalar == "i128" || scalar == "isize" || scalar == "u8" || scalar == "u16"
+    || scalar == "u32" || scalar == "u64" || scalar == "u128" || scalar == "usize" {
+        return short == "Add" || short == "Sub" || short == "Mul" || short == "Div"
+        || short == "Rem" || short == "Neg" || short == "Not" || short == "BitAnd"
+        || short == "BitOr" || short == "BitXor" || short == "Shl" || short == "Shr"
+        || short == "AddAssign" || short == "SubAssign" || short == "MulAssign"
+        || short == "DivAssign" || short == "RemAssign" || short == "BitAndAssign"
+        || short == "BitOrAssign" || short == "BitXorAssign" || short == "ShlAssign"
+        || short == "ShrAssign";
+    }
+    if scalar == "f32" || scalar == "f64" {
+        return short == "Add" || short == "Sub" || short == "Mul" || short == "Div"
+        || short == "Rem" || short == "Neg" || short == "AddAssign"
+        || short == "SubAssign" || short == "MulAssign" || short == "DivAssign"
+        || short == "RemAssign";
+    }
+    if scalar == "bool" {
+        return short == "Not" || short == "BitAnd" || short == "BitOr" || short == "BitXor";
+    }
+    if scalar == "String" {
+        return short == "From" || short == "Into" || short == "AsRef" || short == "Deref" || short == "Add";
+    }
+    return false;
+}
+
+fn boundsSatisfiedWithAssocOf(item: RustItem, rustTypes: Array<String>, traitImpls: Set<String>, traitAssocImpls: Map<String, String>): Bool {
+    let allParams = itemTypeParamsOf(item);
+    let bi = 0;
+    while bi < item.implBounds.length() {
+        let bound = item.implBounds[bi];
+        bi = bi + 1;
+        let param: String? = bound.name;
+        if item.callbackParams.has(param as String) {
+            continue;
+        }
+        let index = -1;
+        let pi = 0;
+        while pi < allParams.length() {
+            if allParams[pi] == param {
+                index = pi;
+                break;
+            }
+            pi = pi + 1;
+        }
+        if index < 0 || index >= rustTypes.length() {
+            continue;
+        }
+        let ty = rustTypes[index];
+        let name = trimStr(lastSegOfText(ty));
+        let isPrimitive = isPrimitiveScalarName(name);
+        let ti = 0;
+        while ti < bound.traits.length() {
+            let traitName = bound.traits[ti];
+            ti = ti + 1;
+            if traitName == "Send" || traitName == "Sync" || traitName == "Sized" || traitName == "Unpin" || traitName == "Static" {
+                continue;
+            }
+            if isPrimitive && (traitName == "AsRef" || traitName == "AsMut" || traitName == "Read" || traitName == "Write" || traitName == "Seek" || traitName == "Iterator" || traitName == "IntoIterator" || traitName == "ExactSizeIterator" || traitName == "DoubleEndedIterator" || traitName == "RangeBounds" || traitName == "Source" || traitName == "Sample" || traitName == "Rng" || traitName == "RngCore" || traitName == "SeedableRng") {
+                return false;
+            }
+            if isPrimitive && (traitName == "Clone" || traitName == "Copy" || traitName == "Debug" || traitName == "Default" || traitName == "PartialEq" || traitName == "Eq" || traitName == "PartialOrd" || traitName == "Ord" || traitName == "Hash" || traitName == "Display" || traitName == "ToString") {
+                continue;
+            }
+            if item.traitBoundArgs.has(tupleKey2(param as String, traitName))
+            && (traitName == "AsRef" || traitName == "Into" || traitName == "ToString" || traitName == "RangeBounds" || traitName == "IntoIterator") {
+                continue;
+            }
+            let registered = false;
+            let implKeys = traitImpls.sortedValues();
+            let ri = 0;
+            while ri < implKeys.length() {
+                let parts = implKeys[ri].split(KEY_SEP);
+                if parts.length() == 2 && parts[0] == traitName {
+                    registered = true;
+                    break;
+                }
+                ri = ri + 1;
+            }
+            if !registered {
+                continue;
+            }
+            if !traitImpls.has(tupleKey2(traitName, name)) && !traitImpls.has(tupleKey2(traitName, "*")) {
+                return false;
+            }
+            let akeys = item.assocBindings.sortedKeys();
+            let ai = 0;
+            while ai < akeys.length() {
+                let parts = akeys[ai].split(KEY_SEP);
+                if parts.length() != 3 || parts[0] != param || parts[1] != traitName {
+                    ai = ai + 1;
+                    continue;
+                }
+                let expected = item.assocBindings.get(akeys[ai]) as RnxTy;
+                let actual = traitAssocImpls.get(tupleKey3(traitName, name, parts[2]));
+                if actual == null {
+                    ai = ai + 1;
+                    continue;
+                }
+                let wanted = substituteTyText(expected, allParams, rustTypes);
+                if actual != tyText(wanted) {
+                    return false;
+                }
+                ai = ai + 1;
+            }
+        }
+    }
+    return true;
+}
+
+fn fnTypeBoundsSatisfiedOf(item: RustItem, rustTypes: Array<String>, moduleImpls: Set<String>): Bool {
+    if item.fnTypeParams.length() == 0 {
+        return true;
+    }
+    let allParams = itemTypeParamsOf(item);
+    let pi = 0;
+    while pi < allParams.length() {
+        let param: String? = allParams[pi];
+        pi = pi + 1;
+        if !strListHas(item.fnTypeParams, param as String) || item.callbackParams.has(param as String) {
+            continue;
+        }
+        let boundsOpt = item.traitBounds.get(param as String);
+        if boundsOpt == null {
+            continue;
+        }
+        if pi > rustTypes.length() {
+            return false;
+        }
+        let ty = rustTypes[pi - 1];
+        let leaf = lastSegOfText(ty);
+        let lt = leaf.indexOf("<");
+        if lt >= 0 {
+            leaf = leaf.slice(0, lt);
+        }
+        leaf = trimStr(leaf);
+        let bounds = boundsOpt as Array<String>;
+        let ti = 0;
+        while ti < bounds.length() {
+            let traitName = bounds[ti];
+            ti = ti + 1;
+            let short = lastSegOfText(traitName);
+            if short == "Send" || short == "Sync" || short == "Sized" || short == "Unpin" || short == "Static" || short == "Clone" || short == "Copy" || short == "Debug"
+            || short == "Default" || short == "PartialEq" || short == "Eq" || short == "PartialOrd" || short == "Ord" || short == "Hash" || short == "Display"
+            || short == "ToString" {
+                continue;
+            }
+            if scalarTraitSupportedLocal(leaf, traitName) {
+                continue;
+            }
+            if item.traitBoundArgs.has(tupleKey2(param as String, traitName)) {
+                continue;
+            }
+            let registered = item.traitImpls.has(tupleKey2(traitName, leaf))
+            || item.traitImpls.has(tupleKey2(traitName, "*"))
+            || moduleImpls.has(tupleKey2(traitName, leaf))
+            || moduleImpls.has(tupleKey2(traitName, "*"));
+            if !registered {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn perItemResolutionHintsOf(item: RustItem): Map<String, String> {
+    let hints = new Map<String, String>();
+    if item.owner == null {
+        return hints;
+    }
+    let owner = item.owner as String;
+    let def: Array<String> = [];
+    let di = 0;
+    while di < item.rustDefPath.length() {
+        def.push(item.rustDefPath[di]);
+        di = di + 1;
+    }
+    if def.length() != 0 && def[def.length() - 1] != owner {
+        def.pop();
+    }
+    if def.length() >= 2 {
+        let rustPath = normalizedPathSegments(def.join("::")).join("::");
+        hints.set(owner, rustPath);
+    }
+    return hints;
+}
+
+fn instanceResolutionHintsOf(item: RustItem, sig: FnSig): Map<String, String> {
+    let hints = new Map<String, String>();
+    let ownerModule = normalizedPathSegments(item.rustDefPath.join("::"));
+    if item.owner != null {
+        let owner = item.owner as String;
+        let lastSame = ownerModule.length() != 0 && ownerModule[ownerModule.length() - 1] == owner;
+        if lastSame {
+            ownerModule.pop();
+        } else {
+            if ownerModule.length() != 0 {
+                ownerModule.pop();
+            }
+            if ownerModule.length() != 0 && ownerModule[ownerModule.length() - 1] == owner {
+                ownerModule.pop();
+            }
+        }
+    } else if ownerModule.length() != 0 {
+        ownerModule.pop();
+    }
+    if ownerModule.length() == 0 {
+        return hints;
+    }
+    let leaves = new Set<String>();
+    let pi = 0;
+    while pi < sig.params.length() {
+        collectLeafOnlyNamesOf(sig.params[pi].ty, leaves);
+        pi = pi + 1;
+    }
+    if sig.result != null {
+        collectLeafOnlyNamesOf(sig.result as RnxTy, leaves);
+    }
+    let names = leaves.sortedValues();
+    let ni = 0;
+    while ni < names.length() {
+        let name = names[ni];
+        ni = ni + 1;
+        if !hints.has(name) {
+            hints.set(name, ownerModule.join("::") + "::" + name);
+        }
+    }
+    return hints;
 }
 
 fn facadeSuffixOf(info: OpaqueInfo): String? {
@@ -2444,7 +3358,31 @@ fn payloadLayout(ty: RnxTy, indexes: TypeIndexes, depth: Int): PayloadLayout? {
         let opaqueInfo = indexes.opaqueFor(ty);
         let structInfo = indexes.structFor(ty);
         let enumInfo = indexes.enumFor(ty);
-        if opaqueInfo != null && structInfo == null {
+        let preferStruct = false;
+        if opaqueInfo != null && structInfo != null {
+            let oinfo = opaqueInfo as OpaqueInfo;
+            let sinfo = structInfo as StructInfo;
+            if oinfo.rnxName == sinfo.rnxName && oinfo.rustPath == sinfo.rustPath {
+                preferStruct = true;
+            } else if oinfo.rustPath != sinfo.rustPath {
+                let path = namedPathOf(ty);
+                let name: String? = path.length() != 0? path[path.length() - 1]: null;
+                let hint: String? = null;
+                if name != null {
+                    hint = indexes.resolutionHints.get(name);
+                }
+                if hint == null && name != null && path.length() > 1 {
+                    hint = path.join("::");
+                }
+                if hint != null {
+                    let structRank = hintMatchRankOf(sinfo.rustPath, hint as String);
+                    if structRank > 0 && structRank >= hintMatchRankOf(oinfo.rustPath, hint as String) {
+                        preferStruct = true;
+                    }
+                }
+            }
+        }
+        if opaqueInfo != null && !preferStruct {
             let oinfo = opaqueInfo as OpaqueInfo;
             return new PayloadLayout(PayloadKind.POpaque(oinfo.rustPath, oinfo.rnxName), oinfo.rnxName);
         }
@@ -2477,12 +3415,6 @@ fn payloadLayout(ty: RnxTy, indexes: TypeIndexes, depth: Int): PayloadLayout? {
         }
         if structInfo != null {
             let sinfo = structInfo as StructInfo;
-            if opaqueInfo != null {
-                let oinfo = opaqueInfo as OpaqueInfo;
-                if oinfo.rustPath != sinfo.rustPath {
-                    return new PayloadLayout(PayloadKind.POpaque(oinfo.rustPath, oinfo.rnxName), oinfo.rnxName);
-                }
-            }
             let named: Array<NamedLayout> = [];
             let fi = 0;
             while fi < sinfo.fields.length() {
@@ -7204,7 +8136,54 @@ fn substituteSelfOwnerOf(ty: RnxTy, owner: String): RnxTy {
     }
 }
 
-fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String, rnxSuffixedName: String, callSuffix: String, indexes: TypeIndexes, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, asyncPromise: Bool, reasons: Array<String>): BridgeFn? {
+fn renderGenericsOf(types: Array<String>): String {
+    if types.length() == 0 {
+        return "";
+    }
+    return "::<" + types.join(", ") + ">";
+}
+
+fn crateNameForTraitOf(name: String, traits: Array<TraitDef>?, fallback: String): String {
+    if traits == null {
+        return fallback;
+    }
+    let ti = 0;
+    while ti < (traits as Array<TraitDef>).length() {
+        let def = (traits as Array<TraitDef>)[ti];
+        if def.name == name {
+            if def.crateName != null {
+                return def.crateName as String;
+            }
+            return fallback;
+        }
+        ti = ti + 1;
+    }
+    return fallback;
+}
+
+fn normalizedImplTraitPathOf(traitPath: String, module: String, traits: Array<TraitDef>?): String {
+    let leaf = lastSegOfText(traitPath);
+    if leaf == "Shape" {
+        return "crate::vello::kurbo::Shape";
+    }
+    if traitPath.startsWith("crate::") {
+        let rest = traitPath.slice(7, traitPath.length());
+        let dd = rest.indexOf("::");
+        let first: String = dd >= 0? rest.slice(0, dd): rest;
+        if first == module {
+            return traitPath;
+        }
+        let ownerCrate = crateNameForTraitOf(first, traits, module);
+        return "crate::" + ownerCrate + "::" + rest;
+    }
+    if traitPath.contains("::") {
+        return traitPath;
+    }
+    let ownerCrate = crateNameForTraitOf(traitPath, traits, module);
+    return "crate::" + ownerCrate + "::" + traitPath;
+}
+
+fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String, rnxSuffixedName: String, monomorphTypes: Array<String>, indexes: TypeIndexes, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, asyncPromise: Bool, traits: Array<TraitDef>?, reasons: Array<String>): BridgeFn? {
     let state = new ParamState();
     let isMethod = item.kind == RustItemKind.Method;
     let ownerName: String? = null;
@@ -7216,6 +8195,7 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
     }
     let loweredOwner: String? = null;
     let methodShapeOwner = false;
+    let staticMethod = false;
     if isMethod {
         let owner = ownerName as String;
         let ownerStruct = findStructByRnx(structs, safeRnxName(owner));
@@ -7244,50 +8224,70 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             }
             sig = new FnSig(newParams, newResult);
         } else {
-            if sig.params.length() == 0 || sig.params[0].name != "self" {
-                return null;
-            }
             if ownerOpaque != null {
                 loweredOwner = (ownerOpaque as OpaqueInfo).rnxName;
             }
-            let selfTy = sig.params[0].ty;
-            let pointee = "";
-            if ownerOpaque != null && ownerStruct == null && ownerEnum == null {
-                let candidate = ownerOpaque as OpaqueInfo;
-                let fromShapeKeys = structs.get(owner);
-                if fromShapeKeys == null && candidate.rustPath.contains("::") {
-                    pointee = candidate.rustPath;
+            let firstIsSelf = false;
+            if sig.params.length() != 0 {
+                let pname: String? = sig.params[0].name;
+                if pname == "self" {
+                    firstIsSelf = true;
+                } else {
+                    let ptag = tyTag(sig.params[0].ty);
+                    if ptag == 24 || ptag == 25 {
+                        let inner = innerOf(sig.params[0].ty);
+                        if tyTag(inner) == 29 {
+                            let ipath = namedPathOf(inner);
+                            let last: String? = ipath.length() != 0? ipath[ipath.length() - 1]: null;
+                            if last == "Self" || last == safeRnxName(owner) {
+                                firstIsSelf = true;
+                            }
+                        }
+                    }
                 }
             }
-            if pointee.length() == 0 {
-                let parts2: Array<String> = [];
-                let pi = 0;
-                while pi < item.path.length() {
-                    parts2.push(item.path[pi]);
-                    pi = pi + 1;
-                }
-                parts2.push(owner);
-                pointee = parts2.join("::");
-            }
-            let mutableSelf = false;
-            let selfTag = tyTag(selfTy);
-            if selfTag == 24 {
-                mutableSelf = refMutableOf(selfTy);
-            }
-            if selfTag != 24 {
-                return null;
-            }
-            state.slots.push(new SlotEntry("this", "Int", "i64"));
-            if mutableSelf {
-                state.lifts.push("&mut *((this as usize) as *mut " + pointee + ")");
+            if !firstIsSelf {
+                staticMethod = true;
             } else {
-                state.lifts.push("&*((this as usize) as *const " + pointee + ")");
+                let selfTy = sig.params[0].ty;
+                let pointee = "";
+                if ownerOpaque != null && ownerStruct == null && ownerEnum == null {
+                    let candidate = ownerOpaque as OpaqueInfo;
+                    let fromShapeKeys = structs.get(owner);
+                    if fromShapeKeys == null && candidate.rustPath.contains("::") {
+                        pointee = candidate.rustPath;
+                    }
+                }
+                if pointee.length() == 0 {
+                    let parts2: Array<String> = [];
+                    let pi = 0;
+                    while pi < item.path.length() {
+                        parts2.push(item.path[pi]);
+                        pi = pi + 1;
+                    }
+                    parts2.push(owner);
+                    pointee = parts2.join("::");
+                }
+                let mutableSelf = false;
+                let selfTag = tyTag(selfTy);
+                if selfTag == 24 {
+                    mutableSelf = refMutableOf(selfTy);
+                }
+                if selfTag != 24 {
+                    return null;
+                }
+                state.slots.push(new SlotEntry("this", "Int", "i64"));
+                if mutableSelf {
+                    state.lifts.push("&mut *((this as usize) as *mut " + pointee + ")");
+                } else {
+                    state.lifts.push("&*((this as usize) as *const " + pointee + ")");
+                }
+                state.nativeArgs.push("this.handle");
             }
-            state.nativeArgs.push("this.handle");
         }
     }
     let paramStart = 0;
-    if isMethod && !methodShapeOwner {
+    if isMethod && !methodShapeOwner && !staticMethod {
         paramStart = 1;
     }
     let pi = paramStart;
@@ -7362,9 +8362,50 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         ci = ci + 1;
     }
     if ownerName != null {
-        callPathParts.push(ownerName as String);
+        let lastSeg: String? = callPathParts.length() != 0? callPathParts[callPathParts.length() - 1]: null;
+        if lastSeg != ownerName {
+            callPathParts.push(ownerName as String);
+        }
     }
-    let callText = callPathParts.join("::") + "::" + item.name + callSuffix + "(" + state.lifts.join(", ") + ")";
+    let base = callPathParts.join("::");
+    let split = item.typeParams.length() < monomorphTypes.length()? item.typeParams.length(): monomorphTypes.length();
+    let implTypes: Array<String> = [];
+    let ti = 0;
+    while ti < split {
+        implTypes.push(monomorphTypes[ti]);
+        ti = ti + 1;
+    }
+    let fnTypes: Array<String> = [];
+    let fi = split;
+    while fi < monomorphTypes.length() {
+        fnTypes.push(monomorphTypes[fi]);
+        fi = fi + 1;
+    }
+    let ownerGenericsList: Array<String> = [];
+    let li = 0;
+    while li < item.genericLifetimes {
+        ownerGenericsList.push("'static");
+        li = li + 1;
+    }
+    let gi = 0;
+    while gi < implTypes.length() {
+        ownerGenericsList.push(implTypes[gi]);
+        gi = gi + 1;
+    }
+    let ownerGenerics = renderGenericsOf(ownerGenericsList);
+    let methodGenerics = renderGenericsOf(fnTypes);
+    let renderedCall: String;
+    if item.implTrait != null {
+        let traitPath = normalizedImplTraitPathOf(item.implTrait as String, module, traits);
+        renderedCall = "<" + base + ownerGenerics + " as " + traitPath + ">::" + item.name + methodGenerics;
+    } else if ownerName != null {
+        renderedCall = base + ownerGenerics + "::" + item.name + methodGenerics;
+    } else if monomorphTypes.length() == 0 {
+        renderedCall = base + "::" + item.name;
+    } else {
+        renderedCall = base + "::" + item.name + "::<" + monomorphTypes.join(", ") + ">";
+    }
+    let callText = renderedCall + "(" + state.lifts.join(", ") + ")";
     if item.isAsync && !promiseAsync {
         callText = "rnx_block_on(" + callText + ")";
     }
@@ -7680,7 +8721,7 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         bti = bti + 1;
     }
     let visibility = "fn";
-    if bufferSnapshotList.length() == 0 && !needsPlain {
+    if !isMethod && bufferSnapshotList.length() == 0 && !needsPlain {
         visibility = "export fn";
     }
     let rnxResultType = "Void";
@@ -7973,7 +9014,7 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
     if item.typeParams.length() != 0 {
         let origSig = item.typedSignature as FnSig;
         let selfOffset = 0;
-        if isMethod {
+        if isMethod && !staticMethod {
             selfOffset = 1;
         }
         let fi6 = 0;
@@ -7988,7 +9029,7 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             facadeResultTp = typeParamIndex(origSig.result as RnxTy, item.typeParams);
         }
     }
-    return new BridgeFn(planSymbol, rnxName, segments, loweredOwner, item.doc, planBridgeCode, planImportLine, planWrapperBody, [item.name], bufferSnapshotList, needsPlain, item.isAsync && !promiseAsync, false, state.facadeParams, facadeTypeParams, facadeResultTp, facadeResultTp >= 0, facadeResultType, alias, nativeArgsAll, state.prelude, null, isAsyncPromise);
+    return new BridgeFn(planSymbol, rnxName, segments, loweredOwner, item.doc, planBridgeCode, planImportLine, planWrapperBody, [item.name], bufferSnapshotList, needsPlain, item.isAsync && !promiseAsync, staticMethod, state.facadeParams, facadeTypeParams, facadeResultTp, facadeResultTp >= 0, facadeResultType, alias, nativeArgsAll, state.prelude, null, isAsyncPromise);
 }
 
 export class TypeIdentity {
@@ -9534,22 +10575,94 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
             ei = ei + 1;
         }
     }
+    let traitImplUnion = new Set<String>();
+    let ui = 0;
+    while ui < items.length() {
+        let impls = items[ui].traitImpls.sortedValues();
+        let j = 0;
+        while j < impls.length() {
+            traitImplUnion.add(impls[j]);
+            j = j + 1;
+        }
+        ui = ui + 1;
+    }
     let prepared = items;
     if traits != null {
-        let traitImplUnion = new Set<String>();
-        let ui = 0;
-        while ui < items.length() {
-            let impls = items[ui].traitImpls.sortedValues();
-            let j = 0;
-            while j < impls.length() {
-                traitImplUnion.add(impls[j]);
-                j = j + 1;
-            }
-            ui = ui + 1;
-        }
         prepared = prepareAbiItems(module, items, traits as Array<TraitDef>, monomorphs, hints, structsPair.structs, enums, opaques, traitImplUnion, fns, unsupported);
     }
     let indexes = new TypeIndexes(structsPair.structs, enums, opaques);
+    let qualifiedTypes = qualifiedTypesFor(structsPair.structs, enums, opaques);
+    let itemMonomorphs: Array<Array<String>? > = [];
+    let mi = 0;
+    while mi < prepared.length() {
+        itemMonomorphs.push(resolveItemMonomorphOf(prepared[mi], monomorphs, qualifiedTypes, indexes, hints));
+        mi = mi + 1;
+    }
+    let emitItems: Array<RustItem> = [];
+    mi = 0;
+    while mi < prepared.length() {
+        let item = prepared[mi];
+        mi = mi + 1;
+        if item.owner == null || item.implTrait == null {
+            emitItems.push(item);
+            continue;
+        }
+        let owner = item.owner as String;
+        let index = -1;
+        let ti = 0;
+        while ti < item.typeParams.length() {
+            if item.typeParams[ti] == owner {
+                index = ti;
+                break;
+            }
+            ti = ti + 1;
+        }
+        if index < 0 {
+            emitItems.push(item);
+            continue;
+        }
+        let resolvedOverride = itemMonomorphs[mi - 1];
+        let types: Array<String>? = resolvedOverride;
+        if types == null {
+            let mj = 0;
+            while mj < monomorphs.length() {
+                if monomorphs[mj].length() == item.typeParams.length() {
+                    types = monomorphs[mj];
+                    break;
+                }
+                mj = mj + 1;
+            }
+        }
+        if types == null {
+            unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, "blanket impl of `" + owner + "` needs a monomorph for `" + (item.implTrait as String) + "`"));
+            emitItems.push(item);
+            continue;
+        }
+        let copy = copyItemForBinding(item);
+        copy.owner = types[index];
+        let trimmed: Array<String> = [];
+        let ti = 0;
+        while ti < copy.typeParams.length() {
+            if ti != index {
+                trimmed.push(copy.typeParams[ti]);
+            }
+            ti = ti + 1;
+        }
+        copy.typeParams = trimmed;
+        if resolvedOverride != null {
+            let over = resolvedOverride as Array<String>;
+            let trimmedMono: Array<String> = [];
+            let mj = 0;
+            while mj < over.length() {
+                if mj != index {
+                    trimmedMono.push(over[mj]);
+                }
+                mj = mj + 1;
+            }
+            itemMonomorphs[mi - 1] = trimmedMono;
+        }
+        emitItems.push(copy);
+    }
     let opaqueKeys = opaques.sortedKeys();
     let oi = 0;
     while oi < opaqueKeys.length() {
@@ -9558,8 +10671,8 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
         fns.push(buildDestroyFn(info));
     }
     let ii = 0;
-    while ii < prepared.length() {
-        let item = prepared[ii];
+    while ii < emitItems.length() {
+        let item = emitItems[ii];
         ii = ii + 1;
         let isFn = item.kind == RustItemKind.Function;
         let isMeth = item.kind == RustItemKind.Method;
@@ -9585,21 +10698,41 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
             subParams = filtered;
         }
         if item.isGeneric {
-            let hintTuple = hintTupleFor(item, hints);
-            if hintTuple != null {
-                variants.push(hintTuple as Array<String>);
-            } else {
-                let mi = 0;
-                while mi < monomorphs.length() {
-                    if monomorphs[mi].length() == subParams.length() {
-                        variants.push(monomorphs[mi]);
+            if item.callbackParams.len() != 0 {
+                // Callback items keep the narrowed hint alignment; the
+                // positional-filtering fix is deferred with the adapter slice.
+                let hintTuple = hintTupleFor(item, hints);
+                if hintTuple != null {
+                    variants.push(hintTuple as Array<String>);
+                } else {
+                    let mj = 0;
+                    while mj < monomorphs.length() {
+                        if monomorphs[mj].length() == subParams.length() {
+                            variants.push(monomorphs[mj]);
+                        }
+                        mj = mj + 1;
                     }
-                    mi = mi + 1;
+                    if variants.length() == 0 {
+                        if item.callbackParams.len() != 0 {
+                            variants.push([]);
+                        } else {
+                            continue;
+                        }
+                    }
                 }
-                if variants.length() == 0 {
-                    if item.callbackParams.len() != 0 {
-                        variants.push([]);
-                    } else {
+            } else {
+                let resolved = itemMonomorphs[ii - 1];
+                if resolved != null {
+                    variants.push(resolved as Array<String>);
+                } else {
+                    let mj = 0;
+                    while mj < monomorphs.length() {
+                        if monomorphs[mj].length() == subParams.length() {
+                            variants.push(monomorphs[mj]);
+                        }
+                        mj = mj + 1;
+                    }
+                    if variants.length() == 0 {
                         continue;
                     }
                 }
@@ -9607,11 +10740,29 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
         } else {
             variants.push([]);
         }
+        let validCount = 0;
+        let vci = 0;
+        while vci < variants.length() {
+            let vt = variants[vci];
+            vci = vci + 1;
+            if boundsSatisfiedWithAssocOf(item, vt, item.traitImpls, item.traitAssocImpls)
+            && fnTypeBoundsSatisfiedOf(item, vt, traitImplUnion) {
+                validCount = validCount + 1;
+            }
+        }
         let single = variants.length() == 1;
         let vi = 0;
         while vi < variants.length() {
             let argTexts = variants[vi];
             vi = vi + 1;
+            let satisfied = boundsSatisfiedWithAssocOf(item, argTexts, item.traitImpls, item.traitAssocImpls)
+            && fnTypeBoundsSatisfiedOf(item, argTexts, traitImplUnion);
+            if !satisfied {
+                if validCount == 0 {
+                    unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, "impl bounds not satisfied by monomorph " + argTexts.join(", ")));
+                }
+                continue;
+            }
             let suffix = "";
             if !single {
                 let ai = 0;
@@ -9664,17 +10815,11 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
                 resResult = resolveImplTraitAtOf(sig.result as RnxTy, "return");
             }
             sig = new FnSig(resParams, resResult);
-            let callSuffix = "";
-            // An empty binding tuple (adapter-injected callback params with
-            // no monomorphs) renders no turbofish; the oracle's render_generics
-            // returns an empty string for empty types.
-            if item.isGeneric && argTexts.length() != 0 {
-                callSuffix = "::<" + argTexts.join(", ") + ">";
-            }
             let displayName = suffix;
             let rnxSuffixed = rnxFunctionName(item.name) + suffix;
+            indexes.resolutionHints = instanceResolutionHintsOf(item, sig);
             let reasons: Array<String> = [];
-            let built = buildBridgeFn(module, item, sig, displayName, rnxSuffixed, callSuffix, indexes, structsPair.structs, enums, opaques, asyncPromise, reasons);
+            let built = buildBridgeFn(module, item, sig, displayName, rnxSuffixed, argTexts, indexes, structsPair.structs, enums, opaques, asyncPromise, traits, reasons);
             if built == null {
                 if reasons.length() != 0 {
                     unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, reasons[0]));
@@ -15043,6 +16188,7 @@ fn prepareAbiItems(module: String, items: Array<RustItem>, traits: Array<TraitDe
     i = 0;
     while i < items.length() {
         let item = copyItemForBinding(items[i]);
+        genIndexes.resolutionHints = perItemResolutionHintsOf(item);
         let blocked = false;
         let boundKeys = item.traitBounds.sortedKeys();
         let bi = 0;

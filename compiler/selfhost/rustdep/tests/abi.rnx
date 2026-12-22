@@ -78,6 +78,8 @@ import {
     payloadFromBits,
     payloadLayout,
     payloadSlotCount,
+    resolveItemMonomorphOf,
+    boundsSatisfiedWithAssocOf,
     rustScalar,
     scalarExpr,
     tySuffix
@@ -91,8 +93,10 @@ import {
     TraitDef,
     TraitMethodDef,
     TraitSetKind,
+    ImplBound,
     implTraitTy,
-    tupleKey2
+    tupleKey2,
+    tupleKey3
 } from "../types";
 
 fn item(name: String, signature: String, doc: String, kind: RustItemKind): RustItem {
@@ -2028,4 +2032,144 @@ test fn opaqueMethodsReportUndeclaredTypesInReasons() {
     }
     assert(strokeFound, "stroke reason: " + unsupportedTexts(pair.unsupported));
     assert(missingFound, "missing reason: " + unsupportedTexts(pair.unsupported));
+}
+
+fn taffyLineZero(): RustItem {
+    let zero = titem("zero", RustItemKind.Method, [], named("T"));
+    zero.owner = "Line";
+    zero.path = ["Line"];
+    zero.typeParams = ["T"];
+    zero.isGeneric = true;
+    zero.implBounds = [new ImplBound("T", ["TaffyZero"])];
+    zero.traitImpls.add(tupleKey2("TaffyZero", "f32"));
+    return zero;
+}
+
+test fn methodTypeParamUsesBoundArgumentAsMonomorph() {
+    let method = titem("set_outer_position", RustItemKind.Method, [new NamedTy("value", named("P"))], null);
+    method.owner = "Window";
+    method.path = ["Window"];
+    method.fnTypeParams = ["P"];
+    method.isGeneric = true;
+    method.implTrait = "probe::PositionExt";
+    method.traitBoundArgs.set(tupleKey2("P", "PositionExt"), [named("String")]);
+    let monos: Array<Array<String>> = [["String"], ["smol_str::SmolStr"]];
+    let lowered = lowerItems("probe", [method], monos);
+    assert(lowered.unsupported.length() == 0, "bound arg: " + unsupportedTexts(lowered.unsupported));
+    let function = findRnxFn(lowered.fns, "setOuterPosition");
+    assert(function != null, "bound argument instantiates the method");
+    assert((function as BridgeFn).bridgeCode.contains("::<String>"), "turbofish: " + (function as BridgeFn).bridgeCode);
+    assert((function as BridgeFn).bridgeCode.contains("probe::PositionExt"), "trait path: " + (function as BridgeFn).bridgeCode);
+}
+
+test fn itemScopedImplBoundSelectsItsOwnImplementor() {
+    let unrelated = titem("get", RustItemKind.Method, [], named("U"));
+    unrelated.owner = "Box";
+    unrelated.path = ["Box"];
+    unrelated.typeParams = ["U"];
+    unrelated.isGeneric = true;
+    let monos: Array<Array<String>> = [["String"]];
+    let lowered = lowerItems("taffy", [taffyLineZero(), unrelated], monos);
+    assert(lowered.unsupported.length() == 0, "taffy: " + unsupportedTexts(lowered.unsupported));
+    let zero = findRnxFn(lowered.fns, "zero");
+    assert(zero != null, "zero bridge missing");
+    assert((zero as BridgeFn).bridgeCode.contains("Line::<f32>::zero"), "zero call: " + (zero as BridgeFn).bridgeCode);
+    let get = findRnxFn(lowered.fns, "get");
+    assert(get != null, "get bridge missing");
+    assert((get as BridgeFn).bridgeCode.contains("Box::<String>::get"), "get call: " + (get as BridgeFn).bridgeCode);
+}
+
+test fn multipleImplBoundImplementorsKeepModuleMonomorph() {
+    let zero = taffyLineZero();
+    zero.traitImpls.add(tupleKey2("TaffyZero", "f64"));
+    let monos: Array<Array<String>> = [["String"]];
+    let lowered = lowerItems("taffy", [zero], monos);
+    assert(findRnxFn(lowered.fns, "zero") == null, "zero must not lower");
+    assert(unsupportedHas(lowered, "impl bounds not satisfied by monomorph String"), "bounds reason: " + unsupportedTexts(lowered.unsupported));
+}
+
+test fn concreteOwnerMismatchKeepsModuleMonomorph() {
+    let zero = taffyLineZero();
+    zero.ownerArgs = ["Rect"];
+    let monos: Array<Array<String>> = [["String"]];
+    let lowered = lowerItems("taffy", [zero], monos);
+    assert(findRnxFn(lowered.fns, "zero") == null, "mismatch zero must not lower");
+    assert(unsupportedHas(lowered, "impl bounds not satisfied by monomorph String"), "bounds reason: " + unsupportedTexts(lowered.unsupported));
+}
+
+test fn resolveItemMonomorphUsesTheUniqueHintTuple() {
+    let g = titem("scale", RustItemKind.Function, [], null);
+    g.isGeneric = true;
+    g.typeParams = ["T"];
+    let monomorphs: Array<Array<String>> = [["i32"], ["f64"]];
+    let qualified = new Map<String, String>();
+    let indexes = new TypeIndexes(new Map<String, StructInfo>(), new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>());
+    let state = new AbiState();
+    let ambiguous = new Map<String, Array<Array<String>>>();
+    ambiguous.set("scale", [["i32"], ["f64"]]);
+    setCallSiteHints(state, ambiguous);
+    assert(resolveItemMonomorphOf(g, monomorphs, qualified, indexes, state) == null, "ambiguous hints resolve to nothing");
+    let unique = new Map<String, Array<Array<String>>>();
+    unique.set("scale", [["i32"]]);
+    setCallSiteHints(state, unique);
+    let resolved = resolveItemMonomorphOf(g, monomorphs, qualified, indexes, state);
+    assert(resolved != null && (resolved as Array<String>).length() == 1 && (resolved as Array<String>)[0] == "i32", "unique hint selects i32");
+    setCallSiteHints(state, new Map<String, Array<Array<String>>>());
+}
+
+fn kurboStructFields(): Array<StructField> {
+    return[new StructField("x", "Float", AbiSlot.Float, StructFieldKind.ScalarF("f64")), new StructField("y", "Float", AbiSlot.Float, StructFieldKind.ScalarF("f64"))];
+}
+
+fn velloCpuPointOpaque(): OpaqueInfo {
+    return new OpaqueInfo("VelloCpuPoint", "crate::vello_cpu::kurbo::Point", ["vello_cpu", "kurbo", "Point"], "rnx_vello_cpu_Point_destroy", "rustVelloCpuPointDestroy", "", false, "VelloCpuPoint", null, 0, [], [], false);
+}
+
+test fn payloadLayoutPrefersHintedStructOverSuffixMatchedOpaque() {
+    let structs = new Map<String, StructInfo>();
+    structs.set("Point", new StructInfo("Point", "crate::vello::kurbo::Point", ["vello", "Point"], kurboStructFields(), null, null, "", [], false));
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("VelloCpuPoint", velloCpuPointOpaque());
+    let indexes = new TypeIndexes(structs, new Map<String, EnumInfo>(), opaques);
+    indexes.resolutionHints.set("Point", "vello::kurbo::Point");
+    let layout = payloadLayout(named("Point"), indexes, 0);
+    assert(layout != null, "hinted layout");
+    assert((layout as PayloadLayout).rnxType == "Point", "hinted struct wins: " + (layout as PayloadLayout).rnxType);
+    indexes.resolutionHints = new Map<String, String>();
+}
+
+test fn payloadLayoutDoesNotPairUnrelatedStructWithSuffixNamedOpaque() {
+    let structs = new Map<String, StructInfo>();
+    structs.set("Point", new StructInfo("Point", "crate::accesskit::Point", ["accesskit", "Point"], [new StructField("x", "Float", AbiSlot.Float, StructFieldKind.ScalarF("f64"))], null, null, "", [], false));
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("VelloCpuPoint", velloCpuPointOpaque());
+    let indexes = new TypeIndexes(structs, new Map<String, EnumInfo>(), opaques);
+    let layout = payloadLayout(RnxTy.Named(["accesskit", "Point"], []), indexes, 0);
+    assert(layout != null, "unrelated layout");
+    assert((layout as PayloadLayout).rnxType == "Point", "struct wins on path join: " + (layout as PayloadLayout).rnxType);
+}
+
+test fn assocConstraintRejectsMismatchedImplementor() {
+    let first = titem("first", RustItemKind.Function, [new NamedTy("i", named("I"))], RnxTy.I32);
+    first.isGeneric = true;
+    first.typeParams = ["I"];
+    first.implBounds = [new ImplBound("I", ["Iterator"])];
+    first.traitBounds.set("I", ["Iterator"]);
+    first.assocBindings.set(tupleKey3("I", "Iterator", "Item"), RnxTy.I32);
+    first.traitImpls.add(tupleKey2("Iterator", "Reader"));
+    first.traitAssocImpls.set(tupleKey3("Iterator", "Reader", "Item"), "String");
+    assert(!boundsSatisfiedWithAssocOf(first, ["Reader"], first.traitImpls, first.traitAssocImpls), "mismatched assoc rejected");
+    first.traitAssocImpls.set(tupleKey3("Iterator", "Reader", "Item"), "I32");
+    assert(boundsSatisfiedWithAssocOf(first, ["Reader"], first.traitImpls, first.traitAssocImpls), "matched assoc accepted");
+}
+
+test fn blanketImplOwnerSubstitutionReportsMissingMonomorph() {
+    let method = titem("make", RustItemKind.Method, [], named("String"));
+    method.owner = "T";
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    method.implTrait = "probe::Maker";
+    let pair = lowerItems("probe", [method], []);
+    assert(unsupportedHas(pair, "blanket impl of `T` needs a monomorph for `probe::Maker`"), "blanket reason: " + unsupportedTexts(pair.unsupported));
+    assert(findRnxFn(pair.fns, "make") == null, "no make fn without a monomorph");
 }

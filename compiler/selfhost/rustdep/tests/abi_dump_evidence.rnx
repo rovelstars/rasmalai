@@ -17,6 +17,7 @@ import {
     TraitMethodDef,
     TraitSetKind,
     TypeShape,
+    ImplBound,
     implTraitTy,
     makeRustItem,
     tupleKey2,
@@ -1793,6 +1794,38 @@ fn cat3CasesFor(which: String): Array<String> {
         let ty = cat3ImplTrait([cat3Bound("Handler")], named("Handler"));
         let caller = item("with_handlers", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", ty)], null));
         out.push(cat3FacadeDump("facadeadapter", "consumer", [caller], [def]));
+    } else if which == "boundfn" {
+        let f = item("convert", "", "", RustItemKind.Function, null, sig([new NamedTy("value", named("T"))], named("T")));
+        f.typeParams = ["T"];
+        f.isGeneric = true;
+        let bounds: Array<String> = ["Into"];
+        f.traitBounds.set("T", bounds);
+        f.traitBoundArgs.set(tupleKey2("T", "Into"), [named("String")]);
+        out.push(cat3ModuleDump("boundfn", "probe", [f], [], [["i32"], ["f64"]], null));
+    } else if which == "implboundfn" {
+        let f = item("zero", "", "", RustItemKind.Function, null, sig([], named("T")));
+        f.typeParams = ["T"];
+        f.isGeneric = true;
+        f.implBounds = [new ImplBound("T", ["TaffyZero"])];
+        f.traitImpls.add(tupleKey2("TaffyZero", "f32"));
+        out.push(cat3ModuleDump("implboundfn", "probe", [f], [], [["String"]], null));
+    } else if which == "boundreject" {
+        let f = item("zero", "", "", RustItemKind.Function, null, sig([], named("T")));
+        f.typeParams = ["T"];
+        f.isGeneric = true;
+        f.implBounds = [new ImplBound("T", ["TaffyZero"])];
+        f.traitImpls.add(tupleKey2("TaffyZero", "f32"));
+        f.traitImpls.add(tupleKey2("TaffyZero", "f64"));
+        out.push(cat3ModuleDump("boundreject", "probe", [f], [], [["String"]], null));
+    } else if which == "hintunique" {
+        let f = item("scale", "", "", RustItemKind.Function, null, sig([new NamedTy("value", named("T"))], named("T")));
+        f.typeParams = ["T"];
+        f.isGeneric = true;
+        let state = new AbiState();
+        let hints = new Map<String, Array<Array<String>>>();
+        hints.set("scale", [["i32"]]);
+        setCallSiteHints(state, hints);
+        out.push(cat3ModuleDump("hintunique", "probe", [f], [], [["i32"], ["f64"]], state));
     }
     return out;
 }
@@ -1802,7 +1835,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);
