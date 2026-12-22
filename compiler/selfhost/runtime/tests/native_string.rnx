@@ -1,0 +1,257 @@
+//! Phase 10m directed tests: native string header port.
+//! Rust string tests from native/string.rs ported 1:1 where the
+//! modeled header surface allows (concat, slice, len, indexOf,
+//! trim, char code, eq, immortal, int_to_str, release_str),
+// plus header-layout probes the Rust tests only imply.
+import {
+    RtByteBuffer,
+    RtNativeStr
+} from "../lib";
+
+fn bytesText(s: RtNativeStr): Array<Int> {
+    return s.bytesOf();
+}
+
+fn textOf(s: RtNativeStr): String {
+    return s.textLossy();
+}
+
+test fn concatJoinsAndTerminates() {
+    let a = RtNativeStr.fromText("Hello, ");
+    let b = RtNativeStr.fromText("World!");
+    let c = RtNativeStr.concatStr(a, b);
+    assert(!c.isNull, "concat non-null");
+    assert(textOf(c) == "Hello, World!", "concat text");
+    assert(c.lenOf() == 13, "concat len");
+    assert(c.terminated, "concat terminated");
+    assert(c.bodySize() == 32 + 13 + 1, "concat body size");
+    assert(c.refCount == 1 && c.asciiFlag == 0 && c.scratch == 0, "concat header init");
+    assert(c.charCache == 0, "concat cache init");
+}
+
+test fn concatEmpty() {
+    let a = RtNativeStr.fromText("");
+    let b = RtNativeStr.fromText("x");
+    let c = RtNativeStr.concatStr(a, b);
+    assert(textOf(c) == "x", "concat empty left");
+    let d = RtNativeStr.concatStr(RtNativeStr.nullStr(), b);
+    assert(textOf(d) == "x", "concat null left reads empty");
+    let e = RtNativeStr.concatStr(RtNativeStr.nullStr(), RtNativeStr.nullStr());
+    assert(!e.isNull && e.lenOf() == 0, "concat both null allocates empty");
+}
+
+test fn methodLenCountsChars() {
+    let s = RtNativeStr.fromText("hllo");
+    assert(s.charCountOf() == 4, "len counts chars");
+    assert(s.asciiFlag == 1, "ascii flag stored by char count");
+    let u = RtNativeStr.fromText("hllo");
+    assert(textOf(u.sliceStr(1, 3)) == "ll", "slice ll");
+}
+
+test fn methodSliceClampsAndEmpties() {
+    let s = RtNativeStr.fromText("hello");
+    assert(textOf(s.sliceStr(0, 5)) == "hello", "slice full");
+    assert(textOf(s.sliceStr(1, 3)) == "el", "slice mid");
+    assert(textOf(s.sliceStr(-10, 100)) == "hello", "slice clamps");
+    assert(textOf(s.sliceStr(3, 3)) == "", "slice empty range");
+    assert(textOf(s.sliceStr(4, 2)) == "", "slice inverted");
+    assert(textOf(s.sliceStr(5, 9)) == "", "slice at end");
+}
+
+test fn multibyteSliceAndIndex() {
+    let s = RtNativeStr.fromText("h\u{e9}llo w\u{f6}rld \u{65e5}\u{672c}\u{8a9e}\u{30c6}\u{30ad}\u{30b9}\u{30c8}");
+    assert(s.charCountOf() == 19, "multibyte char len 19");
+    assert(s.asciiFlag == 2, "multibyte flag stored non-ascii");
+    assert(s.charCache == 20, "char cache stored count plus one");
+    assert(textOf(s.sliceStr(0, 5)) == "h\u{e9}llo", "slice prefix chars");
+    assert(textOf(s.sliceStr(6, 11)) == "w\u{f6}rld", "slice middle chars");
+    let nd = RtNativeStr.fromText("w\u{f6}rld");
+    assert(RtNativeStr.indexOfStr(s, nd) == 6, "indexof multibyte needle");
+    let jp = RtNativeStr.fromText("\u{65e5}\u{672c}\u{8a9e}");
+    assert(RtNativeStr.indexOfFromStr(s, jp, 3) == 12, "indexof_from multibyte");
+    let zz = RtNativeStr.fromText("zz");
+    assert(RtNativeStr.indexOfStr(s, zz) == -1, "indexof absent");
+    assert(textOf(s.sliceStr(0, 100)) == textOf(s), "slice whole");
+    let again = s.charCountOf();
+    assert(again == 19 && s.charCache == 20, "char cache reused");
+}
+
+test fn methodIndexOfCharOffsets() {
+    let s = RtNativeStr.fromText("hello world");
+    let n = RtNativeStr.fromText("world");
+    let m = RtNativeStr.fromText("nope");
+    let e = RtNativeStr.fromText("");
+    assert(RtNativeStr.indexOfStr(s, n) == 6, "indexof world");
+    assert(RtNativeStr.indexOfStr(s, m) == -1, "indexof nope");
+    assert(RtNativeStr.indexOfStr(s, e) == 0, "indexof empty needle");
+    assert(RtNativeStr.indexOfFromStr(s, n, 0) == 6, "indexof_from zero");
+    assert(RtNativeStr.indexOfFromStr(s, n, 7) == -1, "indexof_from past");
+    assert(RtNativeStr.indexOfFromStr(s, m, 0) == -1, "indexof_from absent");
+    assert(RtNativeStr.indexOfFromStr(s, e, 4) == 4, "indexof_from empty needle returns start");
+    assert(RtNativeStr.indexOfFromStr(s, n, 99) == -1, "indexof_from beyond end");
+    assert(RtNativeStr.indexOfFromStr(s, n, -5) == 6, "indexof_from negative clamps");
+    let u = RtNativeStr.fromText("h\u{e9}llo w\u{f6}rld");
+    let un = RtNativeStr.fromText("llo");
+    let uo = RtNativeStr.fromText("\u{f6}");
+    assert(RtNativeStr.indexOfFromStr(u, un, 0) == 2, "indexof_from unicode llo");
+    assert(RtNativeStr.indexOfFromStr(u, un, 3) == -1, "indexof_from unicode past llo");
+    assert(RtNativeStr.indexOfFromStr(u, uo, 0) == 7, "indexof_from unicode oe");
+    assert(RtNativeStr.indexOfFromStr(u, uo, 8) == -1, "indexof_from unicode past oe");
+}
+
+test fn methodTrimAndCharCode() {
+    let s = RtNativeStr.fromText("  a  ");
+    let t = s.trimStr();
+    assert(textOf(t) == "a", "trim pads");
+    assert(t.charCodeAtStr(0) == 97, "char code a");
+    assert(t.charCodeAtStr(5) == -1, "char code past end");
+    assert(t.charCodeAtStr(-1) == -1, "char code negative");
+    let u = RtNativeStr.fromText("\t h\u{e9} \n");
+    assert(textOf(u.trimStr()) == "h\u{e9}", "trim whitespace kinds");
+    assert(u.charCodeAtStr(2) == 104, "char code ascii in multibyte");
+    assert(u.charCodeAtStr(3) == 233, "char code multibyte");
+}
+
+test fn eqSemantics() {
+    let a = RtNativeStr.fromText("abc");
+    let b = RtNativeStr.fromText("abc");
+    let c = RtNativeStr.fromText("abd");
+    let d = RtNativeStr.fromText("ab");
+    assert(RtNativeStr.eqStr(a, a), "eq self");
+    assert(RtNativeStr.eqStr(a, b), "eq same text");
+    assert(!RtNativeStr.eqStr(a, c), "eq differ last byte");
+    assert(!RtNativeStr.eqStr(a, d), "eq differ length");
+    assert(!RtNativeStr.eqStr(a, RtNativeStr.nullStr()), "eq null right");
+    assert(RtNativeStr.eqStr(RtNativeStr.nullStr(), RtNativeStr.nullStr()), "eq both null");
+    assert(RtNativeStr.cmpStr(a, c) < 0, "cmp abc below abd");
+    assert(RtNativeStr.cmpStr(c, a) > 0, "cmp abd above abc");
+    assert(RtNativeStr.cmpStr(a, b) == 0, "cmp equal");
+    assert(RtNativeStr.cmpStr(d, a) < 0, "cmp prefix shorter below");
+    assert(RtNativeStr.cmpStr(RtNativeStr.nullStr(), a) == -1, "cmp null left");
+    assert(RtNativeStr.cmpStr(a, RtNativeStr.nullStr()) == 1, "cmp null right");
+    assert(RtNativeStr.cmpStr(a, c) == 99 - 100, "cmp is byte difference");
+}
+
+test fn immortalSkipped() {
+    let s = RtNativeStr.fromBytes([105, 109, 109]);
+    s.forceRefCount(4294967295);
+    s.retainStr();
+    assert(s.refCount == 4294967295, "immortal retain no-op");
+    s.releaseStr();
+    assert(s.refCount == 4294967295, "immortal release no-op");
+    assert(s.freeLog.length() == 0 && !s.released, "immortal never freed");
+    assert(RtNativeStr.eqStr(s, s), "immortal eq self");
+    let a = s.asciiOf();
+    assert(a && s.asciiFlag == 0, "immortal ascii not stored");
+}
+
+test fn intToStrValues() {
+    let cases: Array<Int> = [0, 42, -7];
+    let wants: Array<String> = ["0", "42", "-7"];
+    let i = 0;
+    while i < cases.length() {
+        let p = RtNativeStr.intToStr(cases[i]);
+        assert(!p.isNull && textOf(p) == wants[i], "int to str value");
+        i = i + 1;
+    }
+    let lo = RtNativeStr.intToStr(0 - 9223372036854775807 - 1);
+    assert(textOf(lo) == "-9223372036854775808", "int to str i64 min");
+    let hi = RtNativeStr.intToStr(9223372036854775807);
+    assert(textOf(hi) == "9223372036854775807", "int to str i64 max");
+    let u = RtNativeStr.uintToStr(-1);
+    assert(textOf(u) == "18446744073709551615", "uint to str max");
+    let b1 = RtNativeStr.boolToStr(1);
+    let b0 = RtNativeStr.boolToStr(0);
+    assert(textOf(b1) == "true" && textOf(b0) == "false", "bool to str");
+}
+
+test fn releaseStrNullAndFrees() {
+    let n = RtNativeStr.nullStr();
+    n.releaseStr();
+    n.freeStr();
+    assert(n.freeLog.length() == 0, "null release is no-op");
+    let p = RtNativeStr.intToStr(12345);
+    assert(p.bodySize() == 32 + 5 + 1, "release str body size");
+    p.releaseStr();
+    assert(p.released && p.freeLog.length() == 1 && p.freeLog[0] == 38, "release str frees once");
+    p.releaseStr();
+    assert(p.freeLog.length() == 1, "second release no-op after free");
+    let q = RtNativeStr.fromText("ab");
+    q.retainStr();
+    q.releaseStr();
+    assert(!q.released && q.refCount == 1, "release above one decrements");
+    q.releaseStr();
+    assert(q.released, "release at one frees");
+    let w = RtNativeStr.fromText("w");
+    w.forceRefCount(0);
+    w.releaseStr();
+    assert(w.panicMsg == "rnx_release on zero count", "zero count release panics");
+    assert(w.refCount == 4294967295, "zero count wraps to immortal");
+    assert(w.freeLog.length() == 0, "zero count release did not free");
+}
+
+test fn headerFlagAndCacheStores() {
+    let s = RtNativeStr.fromText("plain");
+    assert(s.lenOf() == 5 && s.charCache == 0, "cache starts unknown");
+    let c1 = s.charCountOf();
+    assert(c1 == 5 && s.charCache == 0, "ascii char count does not touch cache");
+    assert(s.asciiFlag == 1, "ascii flag stored");
+    let wrong = RtNativeStr.fromBytes([255, 97]);
+    wrong.forceAsciiFlag(1);
+    assert(wrong.asciiOf(), "preset ascii flag trusted even when wrong");
+    let wrong2 = RtNativeStr.fromText("abc");
+    wrong2.forceAsciiFlag(2);
+    assert(!wrong2.asciiOf(), "preset non-ascii flag trusted even when wrong");
+    let u = RtNativeStr.fromBytes([255, 97]);
+    let cnt = u.charCountOf();
+    assert(cnt == 2, "lossy char count of invalid bytes");
+    assert(u.charCache == 3, "lossy count cached plus one");
+    u.forceCharCache(9);
+    assert(u.charCountOf() == 8, "preset cache trusted");
+    u.forceScratch(77);
+    assert(u.scratch == 77, "scratch word store");
+}
+
+test fn fromCStrAndUtf8Lossy() {
+    let c = RtNativeStr.fromCStrBytes([97, 0, 98]);
+    assert(textOf(c) == "a" && c.lenOf() == 1, "cstr stops at nul");
+    let empty = RtNativeStr.fromCStrBytes([0, 97]);
+    assert(empty.lenOf() == 0 && !empty.isNull, "cstr leading nul empty");
+    let lossy = RtNativeStr.fromUtf8LossyBytes([255, 97, 128]);
+    let lb = lossy.bytesOf();
+    assert(lb.length == 7, "lossy expands invalid bytes");
+    assert(lb[0] == 239 && lb[1] == 191 && lb[2] == 189, "lossy replacement bytes");
+    assert(lb[3] == 97, "lossy keeps ascii");
+    let code = RtNativeStr.fromCharCodeStr(0xD800);
+    assert(code.lenOf() == 0, "surrogate code empty");
+    let neg = RtNativeStr.fromCharCodeStr(-4);
+    assert(neg.lenOf() == 0, "negative code empty");
+    let big = RtNativeStr.fromCharCodeStr(0x110000);
+    assert(big.lenOf() == 0, "over-range code empty");
+    let jp = RtNativeStr.fromCharCodeStr(0x65E5);
+    assert(jp.lenOf() == 3, "char code encodes three bytes");
+    let nul = RtNativeStr.allocForLen(0);
+    assert(!nul.isNull && !nul.terminated, "allocForLen zero unterminated");
+    let huge = RtNativeStr.allocForLen(268435456);
+    assert(huge.isNull, "oversize alloc modeled null");
+}
+
+test fn byteBufferStringVariants() {
+    let buf = RtByteBuffer.alloc(16);
+    let src = RtNativeStr.fromText("hi!");
+    let wrote = buf.writeStringBytes(2, src.bytesOf());
+    assert(wrote == 3, "bytes write string returns len");
+    let back = buf.readStringBytes(2, 3);
+    assert(back.length == 3 && back[0] == 104 && back[1] == 105 && back[2] == 33, "bytes read string bytes");
+    let invalid = RtByteBuffer.alloc(4);
+    invalid.writeLe(0, 1, 255);
+    invalid.writeLe(1, 1, 97);
+    invalid.writeLe(2, 1, 128);
+    let lossy = invalid.readStringBytes(0, 3);
+    assert(lossy.length == 7, "bytes read string is lossy");
+    let s = RtNativeStr.fromBytes(lossy);
+    assert(s.lenOf() == 7, "lossy bytes become string len");
+    let neg = RtByteBuffer.alloc(4);
+    let bad = neg.readStringBytes(-1, 2);
+    assert(bad.length == 0 && neg.panicMsg == "byte buffer out of bounds", "read string bounds panic recorded");
+}

@@ -1,0 +1,120 @@
+op=0 kind=enter me=3 strong=1 mut=1 cb=0 path=fast fast=1 slow=0 owner=3 active=0 depth=0 mut=0 held=0 log=-
+op=1 kind=drop idx=0 path=dropped-fast fast=1 slow=0 owner=3 active=0 depth=0 mut=0 held=0 log=-
+op=2 kind=enter me=3 strong=2 mut=0 cb=1 path=slow fast=1 slow=1 owner=3 active=0 depth=0 mut=0 held=1 log=lock
+op=3 kind=enter me=1 strong=1 mut=1 cb=0 path=fast fast=2 slow=1 owner=1 active=0 depth=0 mut=0 held=1 log=-
+op=4 kind=enter me=3 strong=2 mut=0 cb=1 path=blocked-lock fast=2 slow=1 owner=1 active=0 depth=0 mut=0 held=1 log=lockblocked
+op=5 kind=force-owner arg=1 path=- fast=2 slow=1 owner=1 active=0 depth=0 mut=0 held=1 log=-
+op=6 kind=drop idx=1 path=dropped-fast fast=2 slow=1 owner=1 active=0 depth=0 mut=0 held=1 log=-
+op=7 kind=drop idx=1 path=dropped-blocked-lock fast=2 slow=1 owner=1 active=0 depth=0 mut=0 held=1 log=-
+op=8 kind=enter me=2 strong=1 mut=1 cb=0 path=fast fast=3 slow=1 owner=2 active=0 depth=0 mut=0 held=1 log=-
+op=9 kind=enter me=1 strong=2 mut=0 cb=1 path=blocked-lock fast=3 slow=1 owner=2 active=0 depth=0 mut=0 held=1 log=lockblocked
+op=10 kind=enter me=2 strong=1 mut=1 cb=0 path=fast fast=4 slow=1 owner=2 active=0 depth=0 mut=0 held=1 log=-
+op=11 kind=enter me=1 strong=2 mut=0 cb=1 path=blocked-lock fast=4 slow=1 owner=2 active=0 depth=0 mut=0 held=1 log=lockblocked
+op=12 kind=drop idx=2 path=dropped-blocked-lock fast=4 slow=1 owner=2 active=0 depth=0 mut=0 held=1 log=-
+op=13 kind=check path=- fast=4 slow=1 owner=2 active=0 depth=0 mut=0 held=1 log=-
+op=14 kind=force-depth arg=2 path=- fast=4 slow=1 owner=2 active=0 depth=2 mut=0 held=1 log=-
+op=15 kind=force-mut arg=0 path=- fast=4 slow=1 owner=2 active=0 depth=2 mut=0 held=1 log=-
+op=16 kind=enter me=1 strong=2 mut=0 cb=1 path=blocked-lock fast=4 slow=1 owner=2 active=0 depth=2 mut=0 held=1 log=lockblocked
+op=17 kind=enter me=1 strong=1 mut=1 cb=0 path=fast fast=5 slow=1 owner=1 active=0 depth=2 mut=0 held=1 log=-
+op=18 kind=enter me=2 strong=2 mut=0 cb=1 path=blocked-lock fast=5 slow=1 owner=1 active=0 depth=2 mut=0 held=1 log=lockblocked
+op=19 kind=force-active arg=1 path=- fast=5 slow=1 owner=1 active=1 depth=2 mut=0 held=1 log=-
+op=20 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=5 slow=1 owner=1 active=1 depth=2 mut=0 held=1 log=spin
+op=21 kind=enter me=2 strong=2 mut=0 cb=1 path=blocked-spin fast=5 slow=1 owner=1 active=1 depth=2 mut=0 held=0 log=spin,unlock
+op=22 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=5 slow=1 owner=1 active=1 depth=2 mut=0 held=0 log=spin
+op=23 kind=force-depth arg=2 path=- fast=5 slow=1 owner=1 active=1 depth=2 mut=0 held=0 log=-
+op=24 kind=force-active arg=0 path=- fast=5 slow=1 owner=1 active=0 depth=2 mut=0 held=0 log=-
+op=25 kind=force-lock arg=0 path=- fast=5 slow=1 owner=1 active=0 depth=2 mut=0 held=0 log=-
+op=26 kind=check path=- fast=5 slow=1 owner=1 active=0 depth=2 mut=0 held=0 log=-
+op=27 kind=enter me=3 strong=1 mut=1 cb=0 path=fast fast=6 slow=1 owner=3 active=0 depth=2 mut=0 held=0 log=-
+op=28 kind=enter me=2 strong=2 mut=0 cb=1 path=slow fast=6 slow=2 owner=3 active=0 depth=2 mut=0 held=1 log=lock
+op=29 kind=force-active arg=3 path=- fast=6 slow=2 owner=3 active=3 depth=2 mut=0 held=1 log=-
+op=30 kind=force-depth arg=1 path=- fast=6 slow=2 owner=3 active=3 depth=1 mut=0 held=1 log=-
+op=31 kind=drop idx=7 path=dropped-slow fast=6 slow=2 owner=3 active=3 depth=1 mut=0 held=0 log=unlock
+op=32 kind=force-active arg=1 path=- fast=6 slow=2 owner=3 active=1 depth=1 mut=0 held=0 log=-
+op=33 kind=enter me=1 strong=1 mut=1 cb=0 path=panic panic=reentrant-interpreter-heap-access fast=6 slow=2 owner=3 active=1 depth=1 mut=0 held=0 log=-
+op=34 kind=force-owner arg=0 path=- fast=6 slow=2 owner=0 active=1 depth=1 mut=0 held=0 log=-
+op=35 kind=drop idx=0 path=dropped-blocked-lock fast=6 slow=2 owner=0 active=1 depth=1 mut=0 held=0 log=-
+op=36 kind=enter me=1 strong=2 mut=0 cb=1 path=active-nested fast=6 slow=2 owner=0 active=1 depth=2 mut=0 held=0 log=-
+op=37 kind=enter me=1 strong=1 mut=1 cb=0 path=panic panic=reentrant-interpreter-heap-access fast=6 slow=2 owner=0 active=1 depth=2 mut=0 held=0 log=-
+op=38 kind=enter me=2 strong=2 mut=0 cb=1 path=blocked-spin fast=6 slow=2 owner=0 active=1 depth=2 mut=0 held=0 log=spin
+op=39 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=6 slow=2 owner=0 active=1 depth=2 mut=0 held=0 log=spin
+op=40 kind=drop idx=4 path=dropped-fast fast=6 slow=2 owner=0 active=1 depth=2 mut=0 held=0 log=-
+op=41 kind=drop idx=6 path=dropped-blocked-spin fast=6 slow=2 owner=0 active=1 depth=2 mut=0 held=0 log=-
+op=42 kind=drop idx=0 path=dropped-blocked-lock fast=6 slow=2 owner=0 active=1 depth=2 mut=0 held=0 log=-
+op=43 kind=enter me=2 strong=2 mut=0 cb=1 path=blocked-spin fast=6 slow=2 owner=0 active=1 depth=2 mut=0 held=0 log=spin
+op=44 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=6 slow=2 owner=0 active=1 depth=2 mut=0 held=0 log=spin
+op=45 kind=force-depth arg=0 path=- fast=6 slow=2 owner=0 active=1 depth=0 mut=0 held=0 log=-
+op=46 kind=force-lock arg=0 path=- fast=6 slow=2 owner=0 active=1 depth=0 mut=0 held=0 log=-
+op=47 kind=drop idx=4 path=dropped-blocked-spin fast=6 slow=2 owner=0 active=1 depth=0 mut=0 held=0 log=-
+op=48 kind=force-owner arg=2 path=- fast=6 slow=2 owner=2 active=1 depth=0 mut=0 held=0 log=-
+op=49 kind=force-mut arg=0 path=- fast=6 slow=2 owner=2 active=1 depth=0 mut=0 held=0 log=-
+op=50 kind=enter me=1 strong=2 mut=0 cb=1 path=active-nested fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=0 log=-
+op=51 kind=enter me=1 strong=1 mut=1 cb=0 path=panic panic=reentrant-interpreter-heap-access fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=0 log=-
+op=52 kind=check path=- fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=0 log=-
+op=53 kind=check path=- fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=0 log=-
+op=54 kind=enter me=2 strong=2 mut=0 cb=1 path=blocked-spin fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=0 log=spin
+op=55 kind=force-lock arg=1 path=- fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=1 log=ilock
+op=56 kind=force-active arg=1 path=- fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=1 log=-
+op=57 kind=force-lock arg=1 path=- fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=1 log=-
+op=58 kind=force-depth arg=1 path=- fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=1 log=-
+op=59 kind=check path=- fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=1 log=-
+op=60 kind=enter me=2 strong=2 mut=0 cb=1 path=blocked-spin fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=1 log=spin
+op=61 kind=enter me=2 strong=1 mut=1 cb=0 path=blocked-spin fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=1 log=spin
+op=62 kind=force-lock arg=0 path=- fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=0 log=iunlock
+op=63 kind=enter me=3 strong=2 mut=0 cb=1 path=blocked-spin fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=0 log=spin
+op=64 kind=force-active arg=1 path=- fast=6 slow=2 owner=2 active=1 depth=1 mut=0 held=0 log=-
+op=65 kind=force-depth arg=3 path=- fast=6 slow=2 owner=2 active=1 depth=3 mut=0 held=0 log=-
+op=66 kind=enter me=2 strong=1 mut=1 cb=0 path=blocked-spin fast=6 slow=2 owner=2 active=1 depth=2 mut=0 held=0 log=spin
+op=67 kind=force-active arg=2 path=- fast=6 slow=2 owner=2 active=2 depth=2 mut=0 held=0 log=-
+op=68 kind=check path=- fast=6 slow=2 owner=2 active=2 depth=2 mut=0 held=0 log=-
+op=69 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=6 slow=2 owner=2 active=2 depth=2 mut=0 held=0 log=spin
+op=70 kind=enter me=2 strong=2 mut=0 cb=1 path=active-nested fast=6 slow=2 owner=2 active=2 depth=3 mut=0 held=0 log=-
+op=71 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=6 slow=2 owner=2 active=2 depth=2 mut=0 held=0 log=spin
+op=72 kind=force-active arg=0 path=- fast=6 slow=2 owner=2 active=0 depth=2 mut=0 held=0 log=-
+op=73 kind=enter me=1 strong=2 mut=0 cb=1 path=slow fast=6 slow=3 owner=2 active=0 depth=2 mut=0 held=1 log=lock
+op=74 kind=enter me=3 strong=1 mut=1 cb=0 path=fast fast=7 slow=3 owner=3 active=0 depth=2 mut=0 held=1 log=-
+op=75 kind=enter me=2 strong=2 mut=0 cb=1 path=blocked-lock fast=7 slow=3 owner=3 active=0 depth=2 mut=0 held=1 log=lockblocked
+op=76 kind=enter me=1 strong=1 mut=1 cb=0 path=fast fast=8 slow=3 owner=1 active=0 depth=2 mut=0 held=1 log=-
+op=77 kind=enter me=3 strong=2 mut=0 cb=1 path=blocked-lock fast=8 slow=3 owner=1 active=0 depth=2 mut=0 held=1 log=lockblocked
+op=78 kind=enter me=3 strong=1 mut=1 cb=0 path=fast fast=9 slow=3 owner=3 active=0 depth=2 mut=0 held=1 log=-
+op=79 kind=enter me=3 strong=2 mut=0 cb=1 path=blocked-lock fast=9 slow=3 owner=3 active=0 depth=1 mut=0 held=1 log=lockblocked
+op=80 kind=force-mut arg=1 path=- fast=9 slow=3 owner=3 active=0 depth=1 mut=1 held=1 log=-
+op=81 kind=force-depth arg=3 path=- fast=9 slow=3 owner=3 active=0 depth=3 mut=1 held=1 log=-
+op=82 kind=enter me=2 strong=1 mut=1 cb=0 path=fast fast=10 slow=3 owner=2 active=0 depth=3 mut=1 held=1 log=-
+op=83 kind=drop idx=6 path=dropped-blocked-lock fast=10 slow=3 owner=2 active=0 depth=3 mut=1 held=1 log=-
+op=84 kind=force-depth arg=0 path=- fast=10 slow=3 owner=2 active=0 depth=0 mut=1 held=1 log=-
+op=85 kind=enter me=3 strong=2 mut=0 cb=1 path=blocked-lock fast=10 slow=3 owner=2 active=0 depth=0 mut=1 held=1 log=lockblocked
+op=86 kind=force-depth arg=3 path=- fast=10 slow=3 owner=2 active=0 depth=3 mut=1 held=1 log=-
+op=87 kind=enter me=2 strong=1 mut=1 cb=0 path=fast fast=11 slow=3 owner=2 active=0 depth=3 mut=1 held=0 log=unlock
+op=88 kind=force-active arg=2 path=- fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=-
+op=89 kind=enter me=2 strong=2 mut=0 cb=1 path=panic panic=reentrant-interpreter-heap-access fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=-
+op=90 kind=drop idx=1 path=dropped-blocked-lock fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=-
+op=91 kind=enter me=2 strong=1 mut=1 cb=0 path=panic panic=reentrant-interpreter-heap-access fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=-
+op=92 kind=enter me=1 strong=2 mut=0 cb=1 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=spin
+op=93 kind=enter me=1 strong=1 mut=1 cb=0 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=spin
+op=94 kind=enter me=1 strong=2 mut=0 cb=1 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=spin
+op=95 kind=force-depth arg=3 path=- fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=-
+op=96 kind=force-mut arg=1 path=- fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=-
+op=97 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=3 mut=1 held=0 log=spin
+op=98 kind=force-depth arg=0 path=- fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=99 kind=drop idx=6 path=dropped-blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=100 kind=enter me=1 strong=2 mut=0 cb=1 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=spin
+op=101 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=spin
+op=102 kind=force-active arg=2 path=- fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=103 kind=enter me=1 strong=2 mut=0 cb=1 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=spin
+op=104 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=spin
+op=105 kind=force-lock arg=0 path=- fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=106 kind=check path=- fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=107 kind=enter me=2 strong=1 mut=1 cb=0 path=panic panic=reentrant-interpreter-heap-access fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=108 kind=enter me=1 strong=2 mut=0 cb=1 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=spin
+op=109 kind=enter me=3 strong=1 mut=1 cb=0 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=spin
+op=110 kind=enter me=2 strong=2 mut=0 cb=1 path=panic panic=reentrant-interpreter-heap-access fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=111 kind=enter me=1 strong=1 mut=1 cb=0 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=spin
+op=112 kind=force-lock arg=0 path=- fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=113 kind=enter me=3 strong=2 mut=0 cb=1 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=spin
+op=114 kind=check path=- fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=115 kind=drop idx=2 path=dropped-blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=-
+op=116 kind=enter me=3 strong=2 mut=0 cb=1 path=blocked-spin fast=11 slow=3 owner=2 active=2 depth=0 mut=1 held=0 log=spin
+op=117 kind=force-depth arg=1 path=- fast=11 slow=3 owner=2 active=2 depth=1 mut=1 held=0 log=-
+op=118 kind=force-active arg=3 path=- fast=11 slow=3 owner=2 active=3 depth=1 mut=1 held=0 log=-
+op=119 kind=enter me=3 strong=1 mut=1 cb=0 path=panic panic=reentrant-interpreter-heap-access fast=11 slow=3 owner=2 active=3 depth=1 mut=1 held=0 log=-

@@ -1,0 +1,65 @@
+//! Phase 10m perf smokes. Same op sequences as the oracle
+//! bench modes (target/10m-out/): decision-path throughput
+//! (50,000 enterAs/release cycles over RtShared) and string
+//! header throughput (2,000 rounds x 12 pool strings of
+//! concat + charcount + slice). Checksums fold path-name
+//! lengths and counters on the shared side, byte lengths on
+//! the string side; the harness elapsed time is the JIT
+//! number the README compares against the oracle ms print.
+import {
+    RtShared,
+    RtNativeStr
+} from "../lib";
+
+test fn benchSharedDecisions() {
+    let s = new RtShared();
+    let sum = 0;
+    let i = 0;
+    while i < 50000 {
+        let me = 1 + i % 3;
+        let strong = 1;
+        if i % 97 == 0 {
+            strong = 2;
+        }
+        let m = i % 5 == 0;
+        let g = s.enterAs(me, strong, m, false);
+        sum = sum + RtShared.guardPathName(g.kind).length();
+        g.release();
+        i = i + 1;
+    }
+    assert(s.fastHits() + s.slowLocks() == 50000, "every enter accounted");
+    assert(sum == 200000, "bench sum matches oracle");
+}
+
+test fn benchNativeStrHeader() {
+    let slots: Array<RtNativeStr> = [];
+    slots.push(RtNativeStr.fromBytes([]));
+    slots.push(RtNativeStr.fromBytes([97]));
+    slots.push(RtNativeStr.fromText("hello"));
+    slots.push(RtNativeStr.fromText("h\u{e9}llo w\u{f6}rld"));
+    slots.push(RtNativeStr.fromText("\u{65e5}\u{672c}\u{8a9e}\u{30c6}\u{30ad}\u{30b9}\u{30c8}"));
+    slots.push(RtNativeStr.fromBytes([255, 97, 128]));
+    slots.push(RtNativeStr.fromBytes([97, 0, 98]));
+    slots.push(RtNativeStr.fromText("  pad  \t"));
+    slots.push(RtNativeStr.fromText("abcdefghijklmnopqrstuvwxyz0123456789ABCD"));
+    slots.push(RtNativeStr.fromBytes([195, 169]));
+    slots.push(RtNativeStr.fromBytes([192, 175, 97]));
+    slots.push(RtNativeStr.fromText("a b  c"));
+    let sum = 0;
+    let round = 0;
+    while round < 2000 {
+        let i = 0;
+        while i < slots.length() {
+            let c = RtNativeStr.concatStr(slots[i], slots[i]);
+            sum = sum + c.lenOf();
+            sum = sum + c.charCountOf();
+            if RtNativeStr.eqStr(RtNativeStr.fromUtf8LossyBytes(c.bytesOf()), c) {
+                let sl = c.sliceStr(0, 3);
+                sum = sum + sl.lenOf();
+            }
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    assert(sum == 840000, "bench str sum matches oracle");
+}

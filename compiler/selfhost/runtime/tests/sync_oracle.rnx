@@ -1,0 +1,211 @@
+//! Differential dump driver for the rnx_array_sync_from_any
+//! port (10m). Recomputes seeded ops (60 per case, draws
+//! identical to the Rust oracle under target/10m-out/, whose
+//! syncm module is the verbatim collections.rs function over
+//! modeled array/Any stubs) over RtNativeArray +
+//! rtSyncFromAny and compares dumps (events, dst words, pool
+//! string refcounts) against tests/sync_fixtures/ (12 cases).
+//! String words are pool ids 1..4 (preset refcount 1000 so no
+//! pool string is ever freed mid-case on either side); src
+//! words arrive pre-unboxed, as the lib port requires.
+//! With RNX_10M_SYNC_DUMP_DIR set it writes dumps there.
+import {
+    RtNativeArray,
+    RtNativeStr,
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+class SyncLcg {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "sync_fixtures/sync000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn joinComma(parts: Array<String>): String {
+    if parts.length() == 0 {
+        return "-";
+    }
+    let out = "";
+    let i = 0;
+    while i < parts.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + parts[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn runCase(seed: Int): String {
+    let lcg = new SyncLcg(seed);
+    let pool: Array<RtNativeStr> = [];
+    pool.push(RtNativeStr.fromText("alpha"));
+    pool.push(RtNativeStr.fromText("b\u{e9}ta"));
+    pool.push(RtNativeStr.fromBytes([]));
+    pool.push(RtNativeStr.fromText("\u{65e5}\u{672c}\u{8a9e}"));
+    let pi = 0;
+    while pi < pool.length() {
+        pool[pi].forceRefCount(1000);
+        pi = pi + 1;
+    }
+    let tagNames: Array<String> = ["int", "float", "str", "bool"];
+    let tags: Array<Int> = [0, 2, 3, 1];
+    let elems: Array<Int> = [1, 2, 4, 8];
+    let floatBits: Array<Int> = [0, 4609434218613702656, -4611123068473966592, 9218868437227405312, 9221120237041090560, 9094988921128908188];
+    let out = "";
+    let op = 0;
+    while op < 60 {
+        let ti = lcg.draw() % 4;
+        let tag = tags[ti];
+        let elem = elems[lcg.draw() % 4];
+        let dlen = lcg.draw() % 7;
+        let slen = lcg.draw() % 7;
+        let dcap = dlen + lcg.draw() % 3;
+        let dwords: Array<Int> = [];
+        let i = 0;
+        while i < dlen {
+            if tag == 3 {
+                dwords.push(lcg.draw() % 5);
+            } else if tag == 2 {
+                dwords.push(floatBits[lcg.draw() % 6]);
+            } else {
+                dwords.push(lcg.draw() % 2000 - 1000);
+            }
+            i = i + 1;
+        }
+        let swords: Array<Int> = [];
+        let j = 0;
+        while j < slen {
+            if tag == 3 {
+                swords.push(lcg.draw() % 5);
+            } else if tag == 2 {
+                swords.push(floatBits[lcg.draw() % 6]);
+            } else {
+                swords.push(lcg.draw() % 2000 - 1000);
+            }
+            j = j + 1;
+        }
+        let dst = RtNativeArray.newArray(dcap, elem);
+        let di = 0;
+        while di < dlen {
+            dst.slots[di] = dwords[di];
+            di = di + 1;
+        }
+        dst.lenVal = dlen;
+        let events: Array<String> = [];
+        dst.scratch = tag;
+        dst.syncFromAny(events, swords);
+        // apply retain/release events in order to the pool objects
+        let ei = 0;
+        while ei < events.length() {
+            let ev = events[ei];
+            let colon = ev.indexOf(":");
+            let kind = ev.slice(0, colon);
+            let idText = ev.slice(colon + 1, ev.length());
+            let id = intOfText(idText);
+            if id >= 1 && id <= 4 {
+                if kind == "retain" {
+                    pool[id - 1].retainStr();
+                } else {
+                    pool[id - 1].releaseStr();
+                }
+            }
+            ei = ei + 1;
+        }
+        let dstWords: Array<String> = [];
+        let wi = 0;
+        while wi < dst.lenVal {
+            dstWords.push(dst.slots[wi].toString());
+            wi = wi + 1;
+        }
+        let poolRc: Array<String> = [];
+        let qi = 0;
+        while qi < pool.length() {
+            poolRc.push(pool[qi].refCount.toString());
+            qi = qi + 1;
+        }
+        out = out + "sync op=" + op.toString() + " tag=" + tagNames[ti] + " elem=" + elem.toString() + " dlen=" + dlen.toString() + " slen=" + slen.toString() + " events=" + joinComma(events) + " dst=" + joinComma(dstWords) + " poolrc=" + joinComma(poolRc) + "\n";
+        op = op + 1;
+    }
+    return out;
+}
+
+fn intOfText(text: String): Int {
+    let neg = false;
+    let i = 0;
+    if text.length() > 0 && text.slice(0, 1) == "-" {
+        neg = true;
+        i = 1;
+    }
+    let v = 0;
+    while i < text.length() {
+        v = v * 10 + (text.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    if neg {
+        return 0 - v;
+    }
+    return v;
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+test fn syncOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10M_SYNC_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let idx = 0;
+    while idx < 12 {
+        let seed = 77000 + idx * 31337;
+        let dump = runCase(seed);
+        let expect = readText(root + "sync_fixtures/sync" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        assert(dump == expect, "sync corpus case " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/sync" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        idx = idx + 1;
+    }
+}

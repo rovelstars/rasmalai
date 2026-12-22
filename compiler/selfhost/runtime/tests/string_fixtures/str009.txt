@@ -1,0 +1,120 @@
+op=0 kind=ascii slot=5 res=1 s5=<null>
+op=1 kind=charcount slot=1 res=0 s1=<null>
+op=2 kind=str-free slot=0 
+op=3 kind=retain slot=2 s2=<null>
+op=4 kind=eqcmp a=0 b=5 res=1 s0=<null> s5=<null>
+op=5 kind=trim slot=3 s3=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=6 kind=indexof-from a=1 b=0 from=6 res=0 s1=<null>
+op=7 kind=release-str slot=5 
+op=8 kind=bool-to-str slot=3 val=0 s3=<rc=1 af=0 scr=0 len=5 cache=0 hex=66616c7365 nul=1>
+op=9 kind=bool-to-str slot=2 val=1 s2=<rc=1 af=0 scr=0 len=4 cache=0 hex=74727565 nul=1>
+op=10 kind=indexof a=3 b=0 res=0 s3=<rc=1 af=0 scr=0 len=5 cache=0 hex=66616c7365 nul=1>
+op=11 kind=int-to-str slot=0 s0=<rc=1 af=0 scr=0 len=5 cache=0 hex=3132333435 nul=1>
+op=12 kind=charcount slot=5 res=0 s5=<null>
+op=13 kind=from-cstr slot=2 pool=11 s2=<rc=1 af=0 scr=0 len=6 cache=0 hex=612062202063 nul=1>
+op=14 kind=from-text slot=5 pool=2 s5=<rc=1 af=0 scr=0 len=6 cache=0 hex=68c3a96c6c6f nul=1>
+op=15 kind=from-utf8 slot=4 pool=5 s4=<rc=1 af=0 scr=0 len=7 cache=0 hex=efbfbd61efbfbd nul=1>
+op=16 kind=uint-to-str slot=5 s5=<rc=1 af=0 scr=0 len=1 cache=0 hex=30 nul=1>
+op=17 kind=from-bytes slot=2 pool=7 s2=<rc=1 af=0 scr=0 len=8 cache=0 hex=2020706164202009 nul=1>
+op=18 kind=retain slot=1 s1=<null>
+op=19 kind=indexof a=1 b=2 res=-1 s1=<null>
+op=20 kind=from-cstr slot=0 pool=7 s0=<rc=1 af=0 scr=0 len=8 cache=0 hex=2020706164202009 nul=1>
+op=21 kind=concat a=1 b=0 dst=1 s1=<rc=1 af=0 scr=0 len=8 cache=0 hex=2020706164202009 nul=1>
+op=22 kind=from-bytes slot=5 pool=10 s5=<rc=1 af=0 scr=0 len=3 cache=0 hex=c0af61 nul=1>
+op=23 kind=bool-to-str slot=4 val=1 s4=<rc=1 af=0 scr=0 len=4 cache=0 hex=74727565 nul=1>
+op=24 kind=force-af slot=3 val=2 s3=<rc=1 af=2 scr=0 len=5 cache=0 hex=66616c7365 nul=1>
+op=25 kind=from-bytes slot=0 pool=11 s0=<rc=1 af=0 scr=0 len=6 cache=0 hex=612062202063 nul=1>
+op=26 kind=release-str slot=1 freedelta=1 s1=<freed>
+op=27 kind=bool-to-str slot=5 val=0 s5=<rc=1 af=0 scr=0 len=5 cache=0 hex=66616c7365 nul=1>
+op=28 kind=indexof a=2 b=1 dead=1 
+op=29 kind=force-rc slot=1 val=2 dead=1 
+op=30 kind=force-cache slot=2 val=1 s2=<rc=1 af=0 scr=0 len=8 cache=1 hex=2020706164202009 nul=1>
+op=31 kind=from-utf8 slot=5 pool=0 s5=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=32 kind=retain slot=2 s2=<rc=2 af=0 scr=0 len=8 cache=1 hex=2020706164202009 nul=1>
+op=33 kind=charcode slot=0 idx=7 res=-1 s0=<rc=1 af=1 scr=0 len=6 cache=0 hex=612062202063 nul=1>
+op=34 kind=release-str slot=1 dead=1 
+op=35 kind=retain slot=3 s3=<rc=2 af=2 scr=0 len=5 cache=0 hex=66616c7365 nul=1>
+op=36 kind=from-cstr slot=5 pool=4 s5=<rc=1 af=0 scr=0 len=21 cache=0 hex=e697a5e69cace8aa9ee38386e382ade382b9e38388 nul=1>
+op=37 kind=str-free slot=0 freedelta=1 s0=<freed>
+op=38 kind=slice slot=4 start=4 end=7 s4=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=39 kind=from-utf8 slot=2 pool=5 s2=<rc=1 af=0 scr=0 len=7 cache=0 hex=efbfbd61efbfbd nul=1>
+op=40 kind=slice slot=1 start=-1 end=8 dead=1 
+op=41 kind=indexof-from a=3 b=0 from=10 dead=1 
+op=42 kind=indexof a=3 b=0 dead=1 
+op=43 kind=force-rc slot=4 val=2 s4=<rc=2 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=44 kind=from-bytes slot=3 pool=10 s3=<rc=1 af=0 scr=0 len=3 cache=0 hex=c0af61 nul=1>
+op=45 kind=trim slot=4 s4=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=46 kind=indexof-from a=2 b=1 from=1 dead=1 
+op=47 kind=release-str slot=2 freedelta=1 s2=<freed>
+op=48 kind=from-utf8 slot=4 pool=9 s4=<rc=1 af=0 scr=0 len=2 cache=0 hex=c3a9 nul=1>
+op=49 kind=uint-to-str slot=5 s5=<rc=1 af=0 scr=0 len=20 cache=0 hex=3132333435363738393031323334353637383930 nul=1>
+op=50 kind=from-text slot=2 pool=5 s2=<rc=1 af=0 scr=0 len=13 cache=0 hex=6c696e650a6665656409746162 nul=1>
+op=51 kind=trim slot=1 dead=1 
+op=52 kind=charcount slot=3 res=3 s3=<rc=1 af=2 scr=0 len=3 cache=4 hex=c0af61 nul=1>
+op=53 kind=from-cstr slot=0 pool=7 s0=<rc=1 af=0 scr=0 len=8 cache=0 hex=2020706164202009 nul=1>
+op=54 kind=release-str slot=3 freedelta=1 s3=<freed>
+op=55 kind=from-bytes slot=5 pool=4 s5=<rc=1 af=0 scr=0 len=21 cache=0 hex=e697a5e69cace8aa9ee38386e382ade382b9e38388 nul=1>
+op=56 kind=from-cstr slot=4 pool=7 s4=<rc=1 af=0 scr=0 len=8 cache=0 hex=2020706164202009 nul=1>
+op=57 kind=from-bytes slot=1 pool=10 s1=<rc=1 af=0 scr=0 len=3 cache=0 hex=c0af61 nul=1>
+op=58 kind=from-utf8 slot=2 pool=9 s2=<rc=1 af=0 scr=0 len=2 cache=0 hex=c3a9 nul=1>
+op=59 kind=slice slot=5 start=9 end=4 s5=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=60 kind=int-to-str slot=1 s1=<rc=1 af=0 scr=0 len=2 cache=0 hex=2d37 nul=1>
+op=61 kind=from-text slot=4 pool=3 s4=<rc=1 af=0 scr=0 len=6 cache=0 hex=e697a5e69cac nul=1>
+op=62 kind=force-rc slot=5 val=0 s5=<rc=0 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=63 kind=force-rc slot=0 val=1 s0=<rc=1 af=0 scr=0 len=8 cache=0 hex=2020706164202009 nul=1>
+op=64 kind=from-cstr slot=3 pool=4 s3=<rc=1 af=0 scr=0 len=21 cache=0 hex=e697a5e69cace8aa9ee38386e382ade382b9e38388 nul=1>
+op=65 kind=eqcmp a=2 b=3 res=0 s2=<rc=1 af=0 scr=0 len=2 cache=0 hex=c3a9 nul=1> s3=<rc=1 af=0 scr=0 len=21 cache=0 hex=e697a5e69cace8aa9ee38386e382ade382b9e38388 nul=1>
+op=66 kind=uint-to-str slot=5 s5=<rc=1 af=0 scr=0 len=1 cache=0 hex=30 nul=1>
+op=67 kind=force-af slot=2 val=1 s2=<rc=1 af=1 scr=0 len=2 cache=0 hex=c3a9 nul=1>
+op=68 kind=from-cstr slot=5 pool=6 s5=<rc=1 af=0 scr=0 len=1 cache=0 hex=61 nul=1>
+op=69 kind=concat a=4 b=3 dst=2 s2=<rc=1 af=0 scr=0 len=27 cache=0 hex=e697a5e69cace697a5e69cace8aa9ee38386e382ade382b9e38388 nul=1>
+op=70 kind=indexof a=2 b=3 res=2 s2=<rc=1 af=2 scr=0 len=27 cache=0 hex=e697a5e69cace697a5e69cace8aa9ee38386e382ade382b9e38388 nul=1>
+op=71 kind=from-utf8 slot=1 pool=0 s1=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=72 kind=from-char-code slot=2 code=1114112 s2=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=73 kind=from-utf8 slot=5 pool=2 s5=<rc=1 af=0 scr=0 len=5 cache=0 hex=68656c6c6f nul=1>
+op=74 kind=from-char-code slot=2 code=0 s2=<rc=1 af=0 scr=0 len=1 cache=0 hex=00 nul=1>
+op=75 kind=from-char-code slot=3 code=233 s3=<rc=1 af=0 scr=0 len=2 cache=0 hex=c3a9 nul=1>
+op=76 kind=from-text slot=2 pool=5 s2=<rc=1 af=0 scr=0 len=13 cache=0 hex=6c696e650a6665656409746162 nul=1>
+op=77 kind=int-to-str slot=5 s5=<rc=1 af=0 scr=0 len=19 cache=0 hex=39323233333732303336383534373735383037 nul=1>
+op=78 kind=from-cstr slot=2 pool=9 s2=<rc=1 af=0 scr=0 len=2 cache=0 hex=c3a9 nul=1>
+op=79 kind=indexof a=1 b=2 res=-1 s1=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=80 kind=indexof-from a=4 b=3 from=5 res=-1 s4=<rc=1 af=2 scr=0 len=6 cache=3 hex=e697a5e69cac nul=1>
+op=81 kind=int-to-str slot=0 s0=<rc=1 af=0 scr=0 len=5 cache=0 hex=3132333435 nul=1>
+op=82 kind=charcode slot=1 idx=-2 res=-1 s1=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=83 kind=indexof a=4 b=5 res=-1 s4=<rc=1 af=2 scr=0 len=6 cache=3 hex=e697a5e69cac nul=1>
+op=84 kind=from-char-code slot=1 code=-1 s1=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=85 kind=concat a=0 b=5 dst=4 s4=<rc=1 af=0 scr=0 len=24 cache=0 hex=313233343539323233333732303336383534373735383037 nul=1>
+op=86 kind=from-cstr slot=0 pool=7 s0=<rc=1 af=0 scr=0 len=8 cache=0 hex=2020706164202009 nul=1>
+op=87 kind=slice slot=1 start=1 end=-2 s1=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=88 kind=uint-to-str slot=1 s1=<rc=1 af=0 scr=0 len=2 cache=0 hex=3432 nul=1>
+op=89 kind=from-bytes slot=4 pool=5 s4=<rc=1 af=0 scr=0 len=3 cache=0 hex=ff6180 nul=1>
+op=90 kind=from-utf8 slot=3 pool=8 s3=<rc=1 af=0 scr=0 len=40 cache=0 hex=6162636465666768696a6b6c6d6e6f707172737475767778797a3031323334353637383941424344 nul=1>
+op=91 kind=from-text slot=0 pool=3 s0=<rc=1 af=0 scr=0 len=6 cache=0 hex=e697a5e69cac nul=1>
+op=92 kind=from-bytes slot=5 pool=2 s5=<rc=1 af=0 scr=0 len=5 cache=0 hex=68656c6c6f nul=1>
+op=93 kind=concat a=0 b=3 dst=4 s4=<rc=1 af=0 scr=0 len=46 cache=0 hex=e697a5e69cac6162636465666768696a6b6c6d6e6f707172737475767778797a3031323334353637383941424344 nul=1>
+op=94 kind=charcode slot=2 idx=7 res=-1 s2=<rc=1 af=2 scr=0 len=2 cache=0 hex=c3a9 nul=1>
+op=95 kind=from-char-code slot=5 code=233 s5=<rc=1 af=0 scr=0 len=2 cache=0 hex=c3a9 nul=1>
+op=96 kind=indexof-from a=0 b=5 from=5 res=-1 s0=<rc=1 af=2 scr=0 len=6 cache=3 hex=e697a5e69cac nul=1>
+op=97 kind=from-bytes slot=4 pool=3 s4=<rc=1 af=0 scr=0 len=13 cache=0 hex=68c3a96c6c6f2077c3b6726c64 nul=1>
+op=98 kind=trim slot=5 s5=<rc=1 af=0 scr=0 len=2 cache=0 hex=c3a9 nul=1>
+op=99 kind=from-cstr slot=3 pool=8 s3=<rc=1 af=0 scr=0 len=40 cache=0 hex=6162636465666768696a6b6c6d6e6f707172737475767778797a3031323334353637383941424344 nul=1>
+op=100 kind=from-char-code slot=0 code=1114112 s0=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=101 kind=slice slot=1 start=-1 end=-2 s1=<rc=1 af=0 scr=0 len=0 cache=0 hex=- nul=1>
+op=102 kind=release-str slot=1 freedelta=1 s1=<freed>
+op=103 kind=trim slot=1 dead=1 
+op=104 kind=from-bytes slot=3 pool=10 s3=<rc=1 af=0 scr=0 len=3 cache=0 hex=c0af61 nul=1>
+op=105 kind=int-to-str slot=0 s0=<rc=1 af=0 scr=0 len=20 cache=0 hex=2d39323233333732303336383534373735383038 nul=1>
+op=106 kind=from-utf8 slot=3 pool=8 s3=<rc=1 af=0 scr=0 len=40 cache=0 hex=6162636465666768696a6b6c6d6e6f707172737475767778797a3031323334353637383941424344 nul=1>
+op=107 kind=from-text slot=4 pool=3 s4=<rc=1 af=0 scr=0 len=6 cache=0 hex=e697a5e69cac nul=1>
+op=108 kind=from-bytes slot=1 pool=2 s1=<rc=1 af=0 scr=0 len=5 cache=0 hex=68656c6c6f nul=1>
+op=109 kind=force-cache slot=2 val=4 s2=<rc=1 af=2 scr=0 len=2 cache=4 hex=c3a9 nul=1>
+op=110 kind=release-str slot=5 freedelta=1 s5=<freed>
+op=111 kind=trim slot=3 s3=<rc=1 af=0 scr=0 len=40 cache=0 hex=6162636465666768696a6b6c6d6e6f707172737475767778797a3031323334353637383941424344 nul=1>
+op=112 kind=bool-to-str slot=1 val=0 s1=<rc=1 af=0 scr=0 len=5 cache=0 hex=66616c7365 nul=1>
+op=113 kind=int-to-str slot=2 s2=<rc=1 af=0 scr=0 len=5 cache=0 hex=3132333435 nul=1>
+op=114 kind=from-bytes slot=1 pool=6 s1=<rc=1 af=0 scr=0 len=3 cache=0 hex=610062 nul=1>
+op=115 kind=charcode slot=4 idx=3 res=-1 s4=<rc=1 af=2 scr=0 len=6 cache=0 hex=e697a5e69cac nul=1>
+op=116 kind=charcount slot=3 res=40 s3=<rc=1 af=1 scr=0 len=40 cache=0 hex=6162636465666768696a6b6c6d6e6f707172737475767778797a3031323334353637383941424344 nul=1>
+op=117 kind=from-utf8 slot=0 pool=3 s0=<rc=1 af=0 scr=0 len=13 cache=0 hex=68c3a96c6c6f2077c3b6726c64 nul=1>
+op=118 kind=concat a=3 b=2 dst=5 s5=<rc=1 af=0 scr=0 len=45 cache=0 hex=6162636465666768696a6b6c6d6e6f707172737475767778797a30313233343536373839414243443132333435 nul=1>
+op=119 kind=ascii slot=5 res=1 s5=<rc=1 af=1 scr=0 len=45 cache=0 hex=6162636465666768696a6b6c6d6e6f707172737475767778797a30313233343536373839414243443132333435 nul=1>

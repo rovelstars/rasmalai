@@ -18,7 +18,10 @@
 //! Byte codes used below: 34 is `"`, 92 is `\`, 123 and 125 are the object
 //! braces, 91 and 93 are the array brackets, 58 is `:`, 44 is `,`.
 import { ByteBuffer } from "@std/bytes";
-import { AtomicInt } from "@std/sync";
+import {
+    AtomicInt,
+    Mutex
+} from "@std/sync";
 import {
     fn malloc(n: Int): Int,
     fn free(p: Int): Void
@@ -4193,6 +4196,8 @@ export class RtArena {
     let counts: Array<Int>;
     let fieldsArr: Array<Array<RtValue>>;
     let freeList: Array<Int>;
+    let sharedState: RtShared;
+    let panicMsg: String;
 
     init() {
         this.epochs = [];
@@ -4200,6 +4205,181 @@ export class RtArena {
         this.counts = [];
         this.fieldsArr = [];
         this.freeList = [];
+        this.sharedState = new RtShared();
+        this.panicMsg = "";
+    }
+
+    fn enterGuard(mutating: Bool, callback: Bool): RtHeapGuard {
+        return this.sharedState.enter(this.sharedState.strongCount(), mutating, callback);
+    }
+
+    fn guardOk(g: RtHeapGuard): Bool {
+        if g.kind == RT_GUARD_PANIC {
+            this.panicMsg = g.panicMsg;
+            return false;
+        }
+        if g.kind == RT_GUARD_BLOCKED_SPIN || g.kind == RT_GUARD_BLOCKED_LOCK {
+            this.panicMsg = "shared enter blocked";
+            return false;
+        }
+        return true;
+    }
+
+    fn share(): RtArena {
+        let out = new RtArena();
+        out.epochs = this.epochs;
+        out.liveClass = this.liveClass;
+        out.counts = this.counts;
+        out.fieldsArr = this.fieldsArr;
+        out.freeList = this.freeList;
+        out.sharedState = this.sharedState;
+        this.sharedState.retainHandle();
+        return out;
+    }
+
+    fn dropHandle(): Void {
+        this.sharedState.dropHandle();
+    }
+
+    fn same(other: RtArena): Bool {
+        return this.sharedState == other.sharedState;
+    }
+
+    fn fastHits(): Int {
+        return this.sharedState.fastHits();
+    }
+
+    fn slowLocks(): Int {
+        return this.sharedState.slowLocks();
+    }
+
+    fn alloc(classId: Int, fields: Array<RtValue>): RtSlotRef {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return new RtSlotRef(-1, 0);
+        }
+        let r = this.allocBody(classId, fields);
+        g.release();
+        return r;
+    }
+
+    fn retain(slot: Int): Void {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return;
+        }
+        this.retainBody(slot);
+        g.release();
+    }
+
+    fn release(slot: Int): RtOptInt {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return new RtOptInt(false, 0);
+        }
+        let r = this.releaseBody(slot);
+        g.release();
+        return r;
+    }
+
+    fn releaseIfLast(slot: Int): Bool {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return false;
+        }
+        let r = this.releaseIfLastBody(slot);
+        g.release();
+        return r;
+    }
+
+    fn count(slot: Int): RtOptInt {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return new RtOptInt(false, 0);
+        }
+        let r = this.countBody(slot);
+        g.release();
+        return r;
+    }
+
+    fn liveCount(): Int {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return 0;
+        }
+        let r = this.liveCountBody();
+        g.release();
+        return r;
+    }
+
+    fn getClass(slot: Int, epoch: Int): RtOptInt {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return new RtOptInt(false, 0);
+        }
+        let r = this.getClassBody(slot, epoch);
+        g.release();
+        return r;
+    }
+
+    fn inspect(slot: Int, epoch: Int): RtInspect {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return new RtInspect(false, 0, 0);
+        }
+        let r = this.inspectBody(slot, epoch);
+        g.release();
+        return r;
+    }
+
+    fn fields(slot: Int, epoch: Int): RtFieldsResult {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return new RtFieldsResult(false, []);
+        }
+        let r = this.fieldsBody(slot, epoch);
+        g.release();
+        return r;
+    }
+
+    fn withFields(slot: Int, epoch: Int): RtFieldsResult {
+        let g = this.enterGuard(false, true);
+        if !this.guardOk(g) {
+            return new RtFieldsResult(false, []);
+        }
+        let r = this.fieldsBody(slot, epoch);
+        g.release();
+        return r;
+    }
+
+    fn field(slot: Int, epoch: Int, index: Int): RtOptValue {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        let r = this.fieldBody(slot, epoch, index);
+        g.release();
+        return r;
+    }
+
+    fn replaceField(slot: Int, epoch: Int, fieldIdx: Int, value: RtValue): RtOptValue {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return new RtOptValue(false, RtValues.nullOf());
+        }
+        let r = this.replaceFieldBody(slot, epoch, fieldIdx, value);
+        g.release();
+        return r;
+    }
+
+    fn setField(slot: Int, epoch: Int, fieldIdx: Int, value: RtValue): Bool {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return false;
+        }
+        let r = this.setFieldBody(slot, epoch, fieldIdx, value);
+        g.release();
+        return r;
     }
 
     fn slotLive(slot: Int, epoch: Int): Bool {
@@ -4212,7 +4392,7 @@ export class RtArena {
         return this.epochs[slot] == epoch;
     }
 
-    fn alloc(classId: Int, fields: Array<RtValue>): RtSlotRef {
+    fn allocBody(classId: Int, fields: Array<RtValue>): RtSlotRef {
         let copy = rtCopyValues(fields);
         if this.freeList.length() > 0 {
             let slot = rtPopInt(this.freeList);
@@ -4229,7 +4409,7 @@ export class RtArena {
         return new RtSlotRef(slot2, 0);
     }
 
-    fn retain(slot: Int): Void {
+    fn retainBody(slot: Int): Void {
         if slot < 0 || slot >= this.epochs.length() {
             return;
         }
@@ -4238,7 +4418,7 @@ export class RtArena {
         }
     }
 
-    fn release(slot: Int): RtOptInt {
+    fn releaseBody(slot: Int): RtOptInt {
         if slot < 0 || slot >= this.epochs.length() {
             return new RtOptInt(false, 0);
         }
@@ -4262,7 +4442,7 @@ export class RtArena {
         return new RtOptInt(true, classId);
     }
 
-    fn releaseIfLast(slot: Int): Bool {
+    fn releaseIfLastBody(slot: Int): Bool {
         if slot < 0 || slot >= this.epochs.length() {
             return false;
         }
@@ -4285,7 +4465,7 @@ export class RtArena {
         return true;
     }
 
-    fn count(slot: Int): RtOptInt {
+    fn countBody(slot: Int): RtOptInt {
         if slot < 0 || slot >= this.epochs.length() {
             return new RtOptInt(false, 0);
         }
@@ -4299,7 +4479,7 @@ export class RtArena {
         return new RtOptInt(true, c);
     }
 
-    fn liveCount(): Int {
+    fn liveCountBody(): Int {
         let n = 0;
         let i = 0;
         while i < this.liveClass.length() {
@@ -4311,14 +4491,14 @@ export class RtArena {
         return n;
     }
 
-    fn getClass(slot: Int, epoch: Int): RtOptInt {
+    fn getClassBody(slot: Int, epoch: Int): RtOptInt {
         if !this.slotLive(slot, epoch) {
             return new RtOptInt(false, 0);
         }
         return new RtOptInt(true, this.liveClass[slot]);
     }
 
-    fn inspect(slot: Int, epoch: Int): RtInspect {
+    fn inspectBody(slot: Int, epoch: Int): RtInspect {
         if !this.slotLive(slot, epoch) {
             return new RtInspect(false, 0, 0);
         }
@@ -4329,14 +4509,14 @@ export class RtArena {
         return new RtInspect(true, this.liveClass[slot], c);
     }
 
-    fn fields(slot: Int, epoch: Int): RtFieldsResult {
+    fn fieldsBody(slot: Int, epoch: Int): RtFieldsResult {
         if !this.slotLive(slot, epoch) {
             return new RtFieldsResult(false, []);
         }
         return new RtFieldsResult(true, rtCopyValues(this.fieldsArr[slot]));
     }
 
-    fn field(slot: Int, epoch: Int, index: Int): RtOptValue {
+    fn fieldBody(slot: Int, epoch: Int, index: Int): RtOptValue {
         if !this.slotLive(slot, epoch) {
             return new RtOptValue(false, RtValues.nullOf());
         }
@@ -4347,7 +4527,7 @@ export class RtArena {
         return new RtOptValue(true, fields[index]);
     }
 
-    fn replaceField(slot: Int, epoch: Int, fieldIdx: Int, value: RtValue): RtOptValue {
+    fn replaceFieldBody(slot: Int, epoch: Int, fieldIdx: Int, value: RtValue): RtOptValue {
         if !this.slotLive(slot, epoch) {
             return new RtOptValue(false, RtValues.nullOf());
         }
@@ -4360,7 +4540,7 @@ export class RtArena {
         return new RtOptValue(true, old);
     }
 
-    fn setField(slot: Int, epoch: Int, fieldIdx: Int, value: RtValue): Bool {
+    fn setFieldBody(slot: Int, epoch: Int, fieldIdx: Int, value: RtValue): Bool {
         if !this.slotLive(slot, epoch) {
             return false;
         }
@@ -4388,12 +4568,148 @@ export class RtArrayTable {
     let elemsArr: Array<Array<RtValue>>;
     let live: Array<Bool>;
     let freeList: Array<Int>;
+    let sharedState: RtShared;
+    let panicMsg: String;
 
     init() {
         this.counts = [];
         this.elemsArr = [];
         this.live = [];
         this.freeList = [];
+        this.sharedState = new RtShared();
+        this.panicMsg = "";
+    }
+
+    fn enterGuard(mutating: Bool, callback: Bool): RtHeapGuard {
+        return this.sharedState.enter(this.sharedState.strongCount(), mutating, callback);
+    }
+
+    fn guardOk(g: RtHeapGuard): Bool {
+        if g.kind == RT_GUARD_PANIC {
+            this.panicMsg = g.panicMsg;
+            return false;
+        }
+        if g.kind == RT_GUARD_BLOCKED_SPIN || g.kind == RT_GUARD_BLOCKED_LOCK {
+            this.panicMsg = "shared enter blocked";
+            return false;
+        }
+        return true;
+    }
+
+    fn share(): RtArrayTable {
+        let out = new RtArrayTable();
+        out.counts = this.counts;
+        out.elemsArr = this.elemsArr;
+        out.live = this.live;
+        out.freeList = this.freeList;
+        out.sharedState = this.sharedState;
+        this.sharedState.retainHandle();
+        return out;
+    }
+
+    fn dropHandle(): Void {
+        this.sharedState.dropHandle();
+    }
+
+    fn same(other: RtArrayTable): Bool {
+        return this.sharedState == other.sharedState;
+    }
+
+    fn fastHits(): Int {
+        return this.sharedState.fastHits();
+    }
+
+    fn slowLocks(): Int {
+        return this.sharedState.slowLocks();
+    }
+
+    fn alloc(cap: Int): Int {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return -1;
+        }
+        let r = this.allocBody(cap);
+        g.release();
+        return r;
+    }
+
+    fn allocWith(elems: Array<RtValue>): Int {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return -1;
+        }
+        let r = this.allocWithBody(elems);
+        g.release();
+        return r;
+    }
+
+    fn retain(id: Int): Void {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return;
+        }
+        this.retainBody(id);
+        g.release();
+    }
+
+    fn release(id: Int): RtArrayRelease {
+        let g = this.enterGuard(true, false);
+        if !this.guardOk(g) {
+            return new RtArrayRelease(false, []);
+        }
+        let r = this.releaseBody(id);
+        g.release();
+        return r;
+    }
+
+    fn count(id: Int): RtOptInt {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return new RtOptInt(false, 0);
+        }
+        let r = this.countBody(id);
+        g.release();
+        return r;
+    }
+
+    fn len(id: Int): RtOptInt {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return new RtOptInt(false, 0);
+        }
+        let r = this.lenBody(id);
+        g.release();
+        return r;
+    }
+
+    fn liveCount(): Int {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return 0;
+        }
+        let r = this.liveCountBody();
+        g.release();
+        return r;
+    }
+
+    fn elemsOf(id: Int): RtArrayRelease {
+        let g = this.enterGuard(false, false);
+        if !this.guardOk(g) {
+            return new RtArrayRelease(false, []);
+        }
+        let r = this.elemsOfBody(id);
+        g.release();
+        return r;
+    }
+
+    fn withLive(id: Int): RtArrayRelease {
+        let g = this.enterGuard(true, true);
+        if !this.guardOk(g) {
+            return new RtArrayRelease(false, []);
+        }
+        let r = this.elemsOfBody(id);
+        g.release();
+        return r;
     }
 
     fn entryLive(id: Int): Bool {
@@ -4418,21 +4734,21 @@ export class RtArrayTable {
         return id2;
     }
 
-    fn alloc(cap: Int): Int {
+    fn allocBody(cap: Int): Int {
         return this.allocSlot([]);
     }
 
-    fn allocWith(elems: Array<RtValue>): Int {
+    fn allocWithBody(elems: Array<RtValue>): Int {
         return this.allocSlot(rtCopyValues(elems));
     }
 
-    fn retain(id: Int): Void {
+    fn retainBody(id: Int): Void {
         if this.entryLive(id) {
             this.counts[id] = this.counts[id] + 1;
         }
     }
 
-    fn release(id: Int): RtArrayRelease {
+    fn releaseBody(id: Int): RtArrayRelease {
         if !this.entryLive(id) {
             return new RtArrayRelease(false, []);
         }
@@ -4452,7 +4768,7 @@ export class RtArrayTable {
         return new RtArrayRelease(true, elems);
     }
 
-    fn count(id: Int): RtOptInt {
+    fn countBody(id: Int): RtOptInt {
         if !this.entryLive(id) {
             return new RtOptInt(false, 0);
         }
@@ -4463,14 +4779,14 @@ export class RtArrayTable {
         return new RtOptInt(true, c);
     }
 
-    fn len(id: Int): RtOptInt {
+    fn lenBody(id: Int): RtOptInt {
         if !this.entryLive(id) {
             return new RtOptInt(false, 0);
         }
         return new RtOptInt(true, this.elemsArr[id].length());
     }
 
-    fn liveCount(): Int {
+    fn liveCountBody(): Int {
         let n = 0;
         let i = 0;
         while i < this.live.length() {
@@ -4482,7 +4798,7 @@ export class RtArrayTable {
         return n;
     }
 
-    fn elemsOf(id: Int): RtArrayRelease {
+    fn elemsOfBody(id: Int): RtArrayRelease {
         if !this.entryLive(id) {
             return new RtArrayRelease(false, []);
         }
@@ -7892,5 +8208,969 @@ export class RtNativeArray {
         }
         this.freeLog.push("f:" + this.headerSize().toString());
         this.released = true;
+    }
+
+    fn syncFromAny(events: Array<String>, srcWords: Array<Int>): Void {
+        rtSyncFromAny(this, srcWords, this.scratch, this.createdElem, events);
+    }
+}
+
+const RT_GUARD_FAST: Int = 0;
+const RT_GUARD_ACTIVE_NESTED: Int = 1;
+const RT_GUARD_ACTIVE_TOP: Int = 2;
+const RT_GUARD_SLOW: Int = 3;
+const RT_GUARD_PANIC: Int = 4;
+const RT_GUARD_BLOCKED_SPIN: Int = 5;
+const RT_GUARD_BLOCKED_LOCK: Int = 6;
+
+export class RtHeapTokenSlot {
+    let token: Int;
+
+    init(token: Int) {
+        this.token = token;
+    }
+}
+
+fn rtHeapTokenSlot(): RtHeapTokenSlot {
+    threadlocal let slot: RtHeapTokenSlot = new RtHeapTokenSlot(0);
+    return slot;
+}
+
+fn rtHeapThreadToken(): Int {
+    let slot = rtHeapTokenSlot();
+    if slot.token != 0 {
+        return slot.token;
+    }
+    let t = AtomicInt.byId(761030001).fetchAdd(1) + 1;
+    slot.token = t;
+    return t;
+}
+
+export class RtHeapGuard {
+    let shared: RtShared;
+    let kind: Int;
+    let released: Bool;
+    let panicMsg: String;
+
+    init(shared: RtShared, kind: Int, panicMsg: String) {
+        this.shared = shared;
+        this.kind = kind;
+        this.released = false;
+        this.panicMsg = panicMsg;
+    }
+
+    fn release(): Void {
+        if this.released {
+            return;
+        }
+        this.released = true;
+        this.shared.guardDropped(this.kind);
+    }
+}
+
+export class RtShared {
+    let ownerCell: AtomicInt;
+    let activeCell: AtomicInt;
+    let depthCell: AtomicInt;
+    let mutatingCell: AtomicInt;
+    let fastCell: AtomicInt;
+    let slowCell: AtomicInt;
+    let strongCell: AtomicInt;
+    let mutex: Mutex;
+    let driveRealMutex: Bool;
+    let lockLog: Array<String>;
+    let simInjectorHeld: Bool;
+    let slowHeldCount: Int;
+    let spinLimitReal: Int;
+    let panicMsg: String;
+
+    init() {
+        let base = AtomicInt.byId(761099900).fetchAdd(7);
+        this.ownerCell = AtomicInt.byId(761030100 + base);
+        this.activeCell = AtomicInt.byId(761030101 + base);
+        this.depthCell = AtomicInt.byId(761030102 + base);
+        this.mutatingCell = AtomicInt.byId(761030103 + base);
+        this.fastCell = AtomicInt.byId(761030104 + base);
+        this.slowCell = AtomicInt.byId(761030105 + base);
+        this.strongCell = AtomicInt.byId(761030106 + base);
+        this.strongCell.set(1);
+        let mid = AtomicInt.byId(761030050).fetchAdd(1);
+        this.mutex = Mutex.byId(761040000 + mid);
+        this.driveRealMutex = false;
+        this.lockLog = [];
+        this.simInjectorHeld = false;
+        this.slowHeldCount = 0;
+        this.spinLimitReal = 100000000;
+        this.panicMsg = "";
+    }
+
+    static fn withRealMutex(): RtShared {
+        let s = new RtShared();
+        s.driveRealMutex = true;
+        return s;
+    }
+
+    fn ownerToken(): Int {
+        return this.ownerCell.get();
+    }
+
+    fn activeToken(): Int {
+        return this.activeCell.get();
+    }
+
+    fn depthVal(): Int {
+        return this.depthCell.get();
+    }
+
+    fn mutatingFlag(): Bool {
+        return this.mutatingCell.get() != 0;
+    }
+
+    fn fastHits(): Int {
+        return this.fastCell.get();
+    }
+
+    fn slowLocks(): Int {
+        return this.slowCell.get();
+    }
+
+    fn strongCount(): Int {
+        return this.strongCell.get();
+    }
+
+    fn lockHeld(): Bool {
+        return this.simInjectorHeld || this.slowHeldCount > 0;
+    }
+
+    fn retainHandle(): Void {
+        this.strongCell.fetchAdd(1);
+    }
+
+    fn dropHandle(): Void {
+        if this.strongCell.get() > 0 {
+            this.strongCell.fetchAdd(-1);
+        }
+    }
+
+    fn depthInc(): Void {
+        this.depthCell.set((this.depthCell.get() + 1) & 4294967295);
+    }
+
+    fn depthDec(): Void {
+        this.depthCell.set((this.depthCell.get() - 1) & 4294967295);
+    }
+
+    fn claimOwner(me: Int): Bool {
+        let done = false;
+        let tries = 0;
+        while !done && tries < 1000000 {
+            let cur = this.ownerCell.get();
+            if cur == me {
+                done = true;
+            } else if this.ownerCell.cas(cur, me) {
+                done = true;
+            }
+            tries = tries + 1;
+        }
+        return done;
+    }
+
+    fn substrateLock(): Bool {
+        if this.driveRealMutex {
+            this.mutex.lock();
+            this.slowHeldCount = this.slowHeldCount + 1;
+            this.lockLog.push("lock");
+            return true;
+        }
+        if this.lockHeld() {
+            return false;
+        }
+        this.slowHeldCount = this.slowHeldCount + 1;
+        this.lockLog.push("lock");
+        return true;
+    }
+
+    fn substrateUnlock(): Void {
+        if this.driveRealMutex {
+            this.slowHeldCount = this.slowHeldCount - 1;
+            this.mutex.unlock();
+            this.lockLog.push("unlock");
+            return;
+        }
+        if this.slowHeldCount > 0 {
+            this.slowHeldCount = this.slowHeldCount - 1;
+            this.lockLog.push("unlock");
+        }
+    }
+
+    fn forceActive(v: Int): Void {
+        this.activeCell.set(v);
+    }
+
+    fn forceOwner(v: Int): Void {
+        this.ownerCell.set(v);
+    }
+
+    fn forceDepth(v: Int): Void {
+        this.depthCell.set(v & 4294967295);
+    }
+
+    fn forceMutating(b: Bool): Void {
+        let v = 0;
+        if b {
+            v = 1;
+        }
+        this.mutatingCell.set(v);
+    }
+
+    fn forceLockHeld(held: Bool): Void {
+        if held {
+            if !this.simInjectorHeld && this.slowHeldCount == 0 {
+                this.simInjectorHeld = true;
+                this.lockLog.push("ilock");
+            }
+            return;
+        }
+        if this.simInjectorHeld {
+            this.simInjectorHeld = false;
+            this.lockLog.push("iunlock");
+        }
+    }
+
+    fn enterSlowAs(me: Int, spinLimit: Int): RtHeapGuard {
+        let done = false;
+        let resultKind = RT_GUARD_BLOCKED_SPIN;
+        let spins = 0;
+        while !done {
+            let act = this.activeCell.get();
+            if act != 0 && act != me {
+                if spins >= spinLimit {
+                    resultKind = RT_GUARD_BLOCKED_SPIN;
+                    done = true;
+                } else {
+                    spins = spins + 1;
+                }
+            } else if !this.substrateLock() {
+                resultKind = RT_GUARD_BLOCKED_LOCK;
+                done = true;
+            } else {
+                let act2 = this.activeCell.get();
+                if act2 == 0 || act2 == me {
+                    this.slowCell.fetchAdd(1);
+                    resultKind = RT_GUARD_SLOW;
+                    done = true;
+                } else {
+                    this.substrateUnlock();
+                }
+            }
+        }
+        if resultKind == RT_GUARD_BLOCKED_SPIN {
+            this.lockLog.push("spin");
+        }
+        if resultKind == RT_GUARD_BLOCKED_LOCK {
+            this.lockLog.push("lockblocked");
+        }
+        return new RtHeapGuard(this, resultKind, "");
+    }
+
+    fn enterWithSpin(me: Int, strongCount: Int, mutating: Bool, callback: Bool, spinLimit: Int): RtHeapGuard {
+        if this.activeCell.get() == me {
+            if mutating || this.mutatingCell.get() != 0 {
+                this.panicMsg = "reentrant interpreter heap access";
+                return new RtHeapGuard(this, RT_GUARD_PANIC, this.panicMsg);
+            }
+            if callback {
+                this.depthInc();
+                return new RtHeapGuard(this, RT_GUARD_ACTIVE_NESTED, "");
+            }
+            this.fastCell.fetchAdd(1);
+            return new RtHeapGuard(this, RT_GUARD_FAST, "");
+        }
+        if callback {
+            if this.activeCell.cas(0, me) {
+                // rnx && is eager, so the Rust short-circuit chain is nested
+                // ifs; an eager claimOwner call would steal the owner token
+                // on paths Rust never reaches it.
+                if strongCount == 1 {
+                    if this.claimOwner(me) {
+                        if strongCount == 1 {
+                            this.depthCell.set(1);
+                            let mv = 0;
+                            if mutating {
+                                mv = 1;
+                            }
+                            this.mutatingCell.set(mv);
+                            this.fastCell.fetchAdd(1);
+                            return new RtHeapGuard(this, RT_GUARD_ACTIVE_TOP, "");
+                        }
+                    }
+                }
+                this.activeCell.set(0);
+            }
+            return this.enterSlowAs(me, spinLimit);
+        }
+        if strongCount == 1 {
+            if this.activeCell.get() == 0 {
+                if this.claimOwner(me) {
+                    this.fastCell.fetchAdd(1);
+                    return new RtHeapGuard(this, RT_GUARD_FAST, "");
+                }
+            }
+        }
+        return this.enterSlowAs(me, spinLimit);
+    }
+
+    fn enterAs(me: Int, strongCount: Int, mutating: Bool, callback: Bool): RtHeapGuard {
+        return this.enterWithSpin(me, strongCount, mutating, callback, 0);
+    }
+
+    fn enter(strongCount: Int, mutating: Bool, callback: Bool): RtHeapGuard {
+        return this.enterWithSpin(rtHeapThreadToken(), strongCount, mutating, callback, this.spinLimitReal);
+    }
+
+    static fn currentThreadToken(): Int {
+        return rtHeapThreadToken();
+    }
+
+    fn guardDropped(kind: Int): Void {
+        if kind == RT_GUARD_ACTIVE_NESTED {
+            this.depthDec();
+            return;
+        }
+        if kind == RT_GUARD_ACTIVE_TOP {
+            this.depthCell.set(0);
+            this.mutatingCell.set(0);
+            this.activeCell.set(0);
+            return;
+        }
+        if kind == RT_GUARD_SLOW {
+            this.substrateUnlock();
+            return;
+        }
+    }
+
+    static fn guardPathName(kind: Int): String {
+        if kind == RT_GUARD_FAST {
+            return "fast";
+        }
+        if kind == RT_GUARD_ACTIVE_NESTED {
+            return "active-nested";
+        }
+        if kind == RT_GUARD_ACTIVE_TOP {
+            return "active-top";
+        }
+        if kind == RT_GUARD_SLOW {
+            return "slow";
+        }
+        if kind == RT_GUARD_PANIC {
+            return "panic";
+        }
+        if kind == RT_GUARD_BLOCKED_SPIN {
+            return "blocked-spin";
+        }
+        return "blocked-lock";
+    }
+}
+
+const RT_STR_HEADER: Int = 32;
+
+fn rtStrIsAsciiBytes(bytes: Array<Int>): Bool {
+    let i = 0;
+    while i < bytes.length() {
+        if bytes[i] >= 128 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rtStrBytesEqual(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rtStrMemcmpPrefix(a: Array<Int>, b: Array<Int>, n: Int): Int {
+    let i = 0;
+    while i < n {
+        if a[i] != b[i] {
+            return a[i] - b[i];
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn rtStrFindBytes(hay: Array<Int>, needle: Array<Int>, fromByte: Int): Int {
+    if needle.length() == 0 {
+        return fromByte;
+    }
+    let i = fromByte;
+    while i + needle.length() <= hay.length() {
+        let ok = true;
+        let j = 0;
+        while j < needle.length() {
+            if hay[i + j] != needle[j] {
+                ok = false;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn rtStrCharByteOffset(bytes: Array<Int>, charIdx: Int): Int {
+    if charIdx <= 0 {
+        return 0;
+    }
+    let ci = 0;
+    let i = 0;
+    while i < bytes.length() {
+        if (bytes[i] & 192) != 128 {
+            if ci == charIdx {
+                return i;
+            }
+            ci = ci + 1;
+        }
+        i = i + 1;
+    }
+    return bytes.length();
+}
+
+fn rtStrCharIndexOfByte(bytes: Array<Int>, byteIdx: Int): Int {
+    let ci = 0;
+    let i = 0;
+    let upto = byteIdx;
+    if upto > bytes.length() {
+        upto = bytes.length();
+    }
+    while i < upto {
+        if (bytes[i] & 192) != 128 {
+            ci = ci + 1;
+        }
+        i = i + 1;
+    }
+    return ci;
+}
+
+export class RtNativeStr {
+    let refCount: Int;
+    let asciiFlag: Int;
+    let scratch: Int;
+    let lenBytes: Int;
+    let charCache: Int;
+    let strBytes: Array<Int>;
+    let isNull: Bool;
+    let terminated: Bool;
+    let released: Bool;
+    let panicMsg: String;
+    let freeLog: Array<Int>;
+
+    init() {
+        this.refCount = 1;
+        this.asciiFlag = 0;
+        this.scratch = 0;
+        this.lenBytes = 0;
+        this.charCache = 0;
+        this.strBytes = [];
+        this.isNull = false;
+        this.terminated = false;
+        this.released = false;
+        this.panicMsg = "";
+        this.freeLog = [];
+    }
+
+    static fn nullStr(): RtNativeStr {
+        let out = new RtNativeStr();
+        out.isNull = true;
+        out.refCount = 0;
+        return out;
+    }
+
+    static fn allocForLen(len: Int): RtNativeStr {
+        let out = new RtNativeStr();
+        if len < 0 || len > RT_MODELED_ALLOC_CAP - RT_STR_HEADER - 1 {
+            out.isNull = true;
+            out.refCount = 0;
+            out.lenBytes = len;
+            return out;
+        }
+        out.lenBytes = len;
+        out.strBytes = rtZeros(len);
+        return out;
+    }
+
+    static fn fromBytes(bytes: Array<Int>): RtNativeStr {
+        let out = RtNativeStr.allocForLen(bytes.length());
+        if out.isNull {
+            return out;
+        }
+        let copy = rtCopyBytes(bytes);
+        out.strBytes = copy;
+        out.terminated = true;
+        return out;
+    }
+
+    static fn fromText(text: String): RtNativeStr {
+        return RtNativeStr.fromBytes(rtBytesOfText(text));
+    }
+
+    static fn fromUtf8LossyBytes(bytes: Array<Int>): RtNativeStr {
+        return RtNativeStr.fromBytes(rtLossyUtf8(bytes));
+    }
+
+    static fn fromCStrBytes(bytes: Array<Int>): RtNativeStr {
+        let cut: Array<Int> = [];
+        let i = 0;
+        let stop = false;
+        while i < bytes.length() && !stop {
+            if bytes[i] == 0 {
+                stop = true;
+            } else {
+                cut.push(bytes[i]);
+            }
+            i = i + 1;
+        }
+        return RtNativeStr.fromBytes(cut);
+    }
+
+    fn bodySize(): Int {
+        return RT_STR_HEADER + this.lenBytes + 1;
+    }
+
+    fn lenOf(): Int {
+        if this.isNull {
+            return 0;
+        }
+        return this.lenBytes;
+    }
+
+    fn bytesOf(): Array<Int> {
+        if this.isNull {
+            return[];
+        }
+        let out: Array<Int> = [];
+        let n = this.lenBytes;
+        if n > this.strBytes.length() {
+            n = this.strBytes.length();
+        }
+        let i = 0;
+        while i < n {
+            out.push(this.strBytes[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn textLossy(): String {
+        return rtTextOfBytes(rtLossyUtf8(this.bytesOf()));
+    }
+
+    fn asciiOf(): Bool {
+        if this.isNull {
+            return true;
+        }
+        if this.asciiFlag == 1 {
+            return true;
+        }
+        if this.asciiFlag == 2 {
+            return false;
+        }
+        let a = rtStrIsAsciiBytes(this.bytesOf());
+        if this.refCount != RT_IMMORTAL {
+            let v = 2;
+            if a {
+                v = 1;
+            }
+            this.asciiFlag = v;
+        }
+        return a;
+    }
+
+    fn charCountOf(): Int {
+        if this.isNull {
+            return 0;
+        }
+        if this.asciiOf() {
+            return this.lenBytes;
+        }
+        if this.charCache != 0 {
+            return this.charCache - 1;
+        }
+        let count = this.textLossy().length();
+        this.charCache = count + 1;
+        return count;
+    }
+
+    fn retainStr(): Void {
+        if this.isNull || this.released {
+            return;
+        }
+        if this.refCount == RT_IMMORTAL {
+            return;
+        }
+        this.refCount = (this.refCount + 1) & 4294967295;
+    }
+
+    fn releaseStr(): Void {
+        if this.isNull || this.released {
+            return;
+        }
+        if this.refCount == RT_IMMORTAL {
+            return;
+        }
+        let prev = this.refCount;
+        this.refCount = (prev - 1) & 4294967295;
+        if prev == 0 {
+            if this.panicMsg == "" {
+                this.panicMsg = "rnx_release on zero count";
+            }
+            return;
+        }
+        if prev == 1 {
+            this.freeLog.push(this.bodySize());
+            this.released = true;
+        }
+    }
+
+    fn freeStr(): Void {
+        if this.isNull || this.released {
+            return;
+        }
+        this.freeLog.push(this.bodySize());
+        this.released = true;
+    }
+
+    fn forceRefCount(v: Int): Void {
+        this.refCount = v & 4294967295;
+    }
+
+    fn forceAsciiFlag(v: Int): Void {
+        this.asciiFlag = v & 4294967295;
+    }
+
+    fn forceCharCache(v: Int): Void {
+        this.charCache = v;
+    }
+
+    fn forceScratch(v: Int): Void {
+        this.scratch = v;
+    }
+
+    static fn concatStr(a: RtNativeStr, b: RtNativeStr): RtNativeStr {
+        let total = a.lenOf() + b.lenOf();
+        if total > RT_MODELED_ALLOC_CAP - RT_STR_HEADER - 1 {
+            return RtNativeStr.nullStr();
+        }
+        let bytes: Array<Int> = [];
+        let ab = a.bytesOf();
+        let i = 0;
+        while i < ab.length() {
+            bytes.push(ab[i]);
+            i = i + 1;
+        }
+        let bb = b.bytesOf();
+        let j = 0;
+        while j < bb.length() {
+            bytes.push(bb[j]);
+            j = j + 1;
+        }
+        return RtNativeStr.fromBytes(bytes);
+    }
+
+    static fn eqStr(a: RtNativeStr, b: RtNativeStr): Bool {
+        if a == b {
+            return true;
+        }
+        if a.isNull && b.isNull {
+            return true;
+        }
+        if a.isNull || b.isNull {
+            return false;
+        }
+        let la = a.lenOf();
+        let lb = b.lenOf();
+        if la != lb {
+            return false;
+        }
+        if la == 0 {
+            return true;
+        }
+        return rtStrBytesEqual(a.bytesOf(), b.bytesOf());
+    }
+
+    static fn cmpStr(a: RtNativeStr, b: RtNativeStr): Int {
+        if a == b {
+            return 0;
+        }
+        if a.isNull {
+            return -1;
+        }
+        if b.isNull {
+            return 1;
+        }
+        let la = a.lenOf();
+        let lb = b.lenOf();
+        let n = la;
+        if lb < n {
+            n = lb;
+        }
+        let prefix = 0;
+        if n > 0 {
+            prefix = rtStrMemcmpPrefix(a.bytesOf(), b.bytesOf(), n);
+        }
+        if prefix != 0 {
+            return prefix;
+        }
+        if la == lb {
+            return 0;
+        }
+        if la < lb {
+            return -1;
+        }
+        return 1;
+    }
+
+    fn sliceStr(start: Int, end: Int): RtNativeStr {
+        let bytes = this.bytesOf();
+        let ascii = this.asciiOf();
+        let total = 0;
+        if ascii {
+            total = bytes.length();
+        } else {
+            total = this.charCountOf();
+        }
+        let lo = start;
+        if lo < 0 {
+            lo = 0;
+        }
+        if lo > total {
+            lo = total;
+        }
+        let hi = end;
+        if hi < 0 {
+            hi = 0;
+        }
+        if hi > total {
+            hi = total;
+        }
+        if lo >= hi {
+            return RtNativeStr.fromBytes([]);
+        }
+        if ascii {
+            let part: Array<Int> = [];
+            let i = lo;
+            while i < hi {
+                part.push(bytes[i]);
+                i = i + 1;
+            }
+            return RtNativeStr.fromBytes(part);
+        }
+        let startB = rtStrCharByteOffset(bytes, lo);
+        let endB = rtStrCharByteOffset(bytes, hi);
+        if startB > endB {
+            startB = endB;
+        }
+        let part2: Array<Int> = [];
+        let k = startB;
+        while k < endB {
+            part2.push(bytes[k]);
+            k = k + 1;
+        }
+        return RtNativeStr.fromBytes(part2);
+    }
+
+    static fn indexOfStr(s: RtNativeStr, needle: RtNativeStr): Int {
+        let hay = s.bytesOf();
+        let nd = needle.bytesOf();
+        if nd.length() == 0 {
+            return 0;
+        }
+        if !rtStrBytesEqual(rtLossyUtf8(nd), nd) {
+            s.asciiOf();
+            return 0;
+        }
+        let byteIdx = rtStrFindBytes(hay, nd, 0);
+        if byteIdx < 0 {
+            return -1;
+        }
+        if s.asciiOf() {
+            return byteIdx;
+        }
+        return rtStrCharIndexOfByte(hay, byteIdx);
+    }
+
+    static fn indexOfFromStr(s: RtNativeStr, needle: RtNativeStr, fromIdx: Int): Int {
+        let hay = s.bytesOf();
+        let ascii = s.asciiOf();
+        let total = 0;
+        if ascii {
+            total = hay.length();
+        } else {
+            total = s.charCountOf();
+        }
+        let start = fromIdx;
+        if start < 0 {
+            start = 0;
+        }
+        if start > total {
+            start = total;
+        }
+        let nd = needle.bytesOf();
+        if !rtStrBytesEqual(rtLossyUtf8(nd), nd) {
+            nd = [];
+        }
+        if nd.length() == 0 {
+            return start;
+        }
+        if ascii {
+            let rel = rtStrFindBytes(hay, nd, start);
+            if rel < 0 {
+                return -1;
+            }
+            return rel;
+        }
+        let byteOff = rtStrCharByteOffset(hay, start);
+        let found = rtStrFindBytes(hay, nd, byteOff);
+        if found < 0 {
+            return -1;
+        }
+        return start + rtStrCharIndexOfByte(hay, found) - rtStrCharIndexOfByte(hay, byteOff);
+    }
+
+    fn trimStr(): RtNativeStr {
+        return RtNativeStr.fromText(this.textLossy().trim());
+    }
+
+    fn charCodeAtStr(index: Int): Int {
+        if index < 0 {
+            return -1;
+        }
+        let bytes = this.bytesOf();
+        if this.asciiOf() {
+            if index < bytes.length() {
+                return bytes[index];
+            }
+            return -1;
+        }
+        let text = this.textLossy();
+        if index >= text.length() {
+            return -1;
+        }
+        return text.charCodeAt(index);
+    }
+
+    static fn fromCharCodeStr(code: Int): RtNativeStr {
+        if code < 0 {
+            return RtNativeStr.fromBytes([]);
+        }
+        let buf: Array<Int> = [];
+        if !rtUtf8Encode(code, buf) {
+            return RtNativeStr.fromBytes([]);
+        }
+        return RtNativeStr.fromBytes(buf);
+    }
+
+    static fn intToStr(v: Int): RtNativeStr {
+        return RtNativeStr.fromText(v.toString());
+    }
+
+    static fn uintToStr(bits: Int): RtNativeStr {
+        return RtNativeStr.fromText(rtDecU64Bits(bits));
+    }
+
+    static fn boolToStr(v: Int): RtNativeStr {
+        if v != 0 {
+            return RtNativeStr.fromText("true");
+        }
+        return RtNativeStr.fromText("false");
+    }
+}
+
+fn rtStrReadString(buf: RtByteBuffer, off: Int, ln: Int): RtNativeStr {
+    let bytes = buf.readStringBytes(off, ln);
+    if buf.panicMsg != "" {
+        return RtNativeStr.nullStr();
+    }
+    return RtNativeStr.fromBytes(bytes);
+}
+
+fn rtStrWriteString(buf: RtByteBuffer, off: Int, s: RtNativeStr): Int {
+    return buf.writeStringBytes(off, s.bytesOf());
+}
+
+const RT_ANY_TAG_INT: Int = 0;
+const RT_ANY_TAG_BOOL: Int = 1;
+const RT_ANY_TAG_FLOAT: Int = 2;
+const RT_ANY_TAG_STR: Int = 3;
+
+fn rtSyncNarrow(raw: Int, tag: Int, elemSize: Int): Int {
+    if tag == RT_ANY_TAG_FLOAT && elemSize == 4 {
+        return RtValues.f32BitsOf(RtValues.f32OfFloat(Float.fromBits(raw)));
+    }
+    return raw;
+}
+
+fn rtSyncFromAny(dst: RtNativeArray, srcWords: Array<Int>, tag: Int, elemSize: Int, events: Array<String>): Void {
+    if dst.isNull || elemSize == 0 {
+        return;
+    }
+    let isStr = tag == RT_ANY_TAG_STR;
+    let slen = srcWords.length();
+    let dlen = dst.lenVal;
+    let shared = slen;
+    if dlen < shared {
+        shared = dlen;
+    }
+    let i = 0;
+    while i < shared {
+        let raw = srcWords[i];
+        if isStr && raw != 0 {
+            events.push("retain:" + raw.toString());
+        }
+        if isStr {
+            let old = dst.getUnchecked(i, elemSize);
+            dst.setUnchecked(i, rtSyncNarrow(raw, tag, elemSize), elemSize);
+            if old != 0 {
+                events.push("release:" + old.toString());
+            }
+        } else {
+            dst.setUnchecked(i, rtSyncNarrow(raw, tag, elemSize), elemSize);
+        }
+        i = i + 1;
+    }
+    if slen > dlen {
+        let j = dlen;
+        while j < slen {
+            let raw2 = srcWords[j];
+            if isStr && raw2 != 0 {
+                events.push("retain:" + raw2.toString());
+            }
+            dst.push(rtSyncNarrow(raw2, tag, elemSize), elemSize);
+            j = j + 1;
+        }
+    } else if dlen > slen {
+        let pops = dlen - slen;
+        let n = 0;
+        while n < pops {
+            let old2 = dst.pop(elemSize);
+            if isStr && old2 != 0 {
+                events.push("release:" + old2.toString());
+            }
+            n = n + 1;
+        }
     }
 }

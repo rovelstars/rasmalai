@@ -1,0 +1,252 @@
+//! Phase 10m real-thread tests for the Shared<T> port: the two
+//! Rust heap_fast_path thread scenarios (shared handle takes
+//! the mutex on both threads; moved sole handle claims the
+//! fast path on the new thread) plus a callback-claim blocking
+//! scenario. Synchronization is flag/barrier based with busy
+//! waits on AtomicInt cells, never sleeps. Pool threads keep
+//! their heap token across tasks (10e), so every assertion is a
+//! within-phase delta or a counter inequality, never a token
+//! value or a per-spawn freshness assumption.
+import {
+    RtArena,
+    RtArrayTable,
+    RtShared,
+    RtValues
+} from "../lib";
+import {
+    AtomicInt,
+    Barrier,
+    Thread
+} from "@std/sync";
+
+class ArenaBox {
+    let arena: RtArena;
+
+    init(arena: RtArena) {
+        this.arena = arena;
+    }
+}
+
+fn arenaBox(): ArenaBox {
+    static let box: ArenaBox = new ArenaBox(new RtArena());
+    return box;
+}
+
+class ArraysBox {
+    let table: RtArrayTable;
+
+    init(table: RtArrayTable) {
+        this.table = table;
+    }
+}
+
+fn arraysBox(): ArraysBox {
+    static let box: ArraysBox = new ArraysBox(new RtArrayTable());
+    return box;
+}
+
+fn spinUntil(cell: AtomicInt, want: Int): Void {
+    let spins = 0;
+    let done = false;
+    while !done {
+        if cell.get() == want {
+            done = true;
+        }
+        spins = spins + 1;
+        if spins > 200000000 {
+            done = true;
+        }
+    }
+}
+
+fn sharedArenaWorker(): Int {
+    let arena = arenaBox().arena;
+    let slot = AtomicInt.byId(761050001).get();
+    let epoch = AtomicInt.byId(761050002).get();
+    let f = arena.field(slot, epoch, 0);
+    let code = 0;
+    if f.ok && f.value.a == 1 {
+        code = code + 1;
+    }
+    arena.retain(slot);
+    code = code + 2;
+    AtomicInt.byId(761050003).set(arena.slowLocks());
+    return code;
+}
+
+fn movedArraysWorker(): Int {
+    let table = arraysBox().table;
+    let id = AtomicInt.byId(761050011).get();
+    let before = table.slowLocks();
+    let fastBefore = table.fastHits();
+    let len = table.len(id);
+    let code = 0;
+    if len.ok && len.value == 1 {
+        code = code + 1;
+    }
+    if table.slowLocks() == before {
+        code = code + 2;
+    }
+    if table.fastHits() > fastBefore {
+        code = code + 4;
+    }
+    AtomicInt.byId(761050012).set(code);
+    return code;
+}
+
+fn activeHolderWorker(): Int {
+    let arena = arenaBox().arena;
+    let g = arena.enterGuard(false, true);
+    let code = 0;
+    if RtShared.guardPathName(g.kind) == "active-top" {
+        code = code + 1;
+    }
+    AtomicInt.byId(761050021).set(1);
+    spinUntil(AtomicInt.byId(761050022), 1);
+    g.release();
+    AtomicInt.byId(761050023).set(1);
+    return code;
+}
+
+fn activeWaiterWorker(): Int {
+    let arena = arenaBox().arena;
+    let slowBefore = arena.slowLocks();
+    let myToken = RtShared.currentThreadToken();
+    let sawActive = 0;
+    let spins = 0;
+    let observing = true;
+    while observing {
+        let act = arena.sharedState.activeToken();
+        if act != 0 && act != myToken {
+            sawActive = 1;
+            observing = false;
+        }
+        spins = spins + 1;
+        if spins > 200000000 {
+            observing = false;
+        }
+    }
+    AtomicInt.byId(761050024).set(sawActive);
+    let g = arena.sharedState.enter(2, false, true);
+    let code = 0;
+    if sawActive == 1 {
+        code = code + 1;
+    }
+    if RtShared.guardPathName(g.kind) == "slow" {
+        code = code + 2;
+    }
+    if arena.slowLocks() == slowBefore + 1 {
+        code = code + 4;
+    }
+    if arena.sharedState.activeToken() == 0 {
+        code = code + 8;
+    }
+    g.release();
+    AtomicInt.byId(761050025).set(code);
+    return code;
+}
+
+fn tokenProbeWorker(): Int {
+    let marker = AtomicInt.byId(761050031).fetchAdd(1);
+    let t1 = RtShared.currentThreadToken();
+    let t2 = RtShared.currentThreadToken();
+    Barrier.byId(761050032, 2).wait();
+    let t3 = RtShared.currentThreadToken();
+    let code = 0;
+    if t1 == t2 && t2 == t3 && t1 != 0 {
+        code = code + 1;
+    }
+    AtomicInt.byId(761050040 + marker).set(t1);
+    AtomicInt.byId(761050050 + marker).set(code);
+    return marker;
+}
+
+test fn sharedHandleTakesMutexOnBothThreads() {
+    let arena = new RtArena();
+    arenaBox().arena = arena;
+    let slow0 = arena.slowLocks();
+    let fast0 = arena.fastHits();
+    let slot = arena.alloc(0, [RtValues.intOf(1)]);
+    assert(arena.fastHits() > fast0, "sole alloc fast before share");
+    assert(arena.slowLocks() == slow0, "sole alloc no slow before share");
+    let other = arena.share();
+    AtomicInt.byId(761050001).set(slot.slot);
+    AtomicInt.byId(761050002).set(slot.epoch);
+    let slowBefore = arena.slowLocks();
+    let cls = arena.getClass(slot.slot, slot.epoch);
+    assert(cls.ok, "main shared get works");
+    assert(arena.slowLocks() > slowBefore, "main shared get takes mutex");
+    let slowMid = arena.slowLocks();
+    AtomicInt.byId(761050003).set(-1);
+    let w = Thread.spawn(sharedArenaWorker);
+    let code: Int = w.join().unwrap();
+    assert(code == 3, "worker read and retained through shared handle");
+    assert(AtomicInt.byId(761050003).get() > slowMid, "worker took mutex too");
+    assert(arena.slowLocks() > slowMid, "slow locks increased across worker");
+    let c = arena.count(slot.slot);
+    assert(c.ok && c.value == 2, "worker retain visible to main");
+    other.dropHandle();
+    assert(arena.releaseIfLast(slot.slot) == false, "still retained by worker count");
+    arena.retain(slot.slot);
+    assert(arena.releaseIfLast(slot.slot) == false, "release above one keeps");
+    assert(arena.releaseIfLast(slot.slot), "balanced release frees");
+}
+
+test fn movedHandleClaimsFastPathOnNewThread() {
+    let table = new RtArrayTable();
+    let id = table.allocWith([RtValues.intOf(9)]);
+    let moved = table.share();
+    table.dropHandle();
+    arraysBox().table = moved;
+    AtomicInt.byId(761050011).set(id);
+    AtomicInt.byId(761050012).set(-1);
+    let slowBefore = moved.slowLocks();
+    let w = Thread.spawn(movedArraysWorker);
+    let code: Int = w.join().unwrap();
+    assert(code == 7, "moved worker len fast and slow unchanged");
+    assert(moved.slowLocks() == slowBefore, "moved handle slow unchanged overall");
+    assert(moved.release(id).ok, "cleanup release");
+}
+
+test fn activeClaimBlocksOtherThreadUntilRelease() {
+    let arena = new RtArena();
+    arenaBox().arena = arena;
+    let slot = arena.alloc(0, [RtValues.intOf(5)]);
+    AtomicInt.byId(761050021).set(0);
+    AtomicInt.byId(761050022).set(0);
+    AtomicInt.byId(761050023).set(0);
+    AtomicInt.byId(761050024).set(0);
+    AtomicInt.byId(761050025).set(-1);
+    let holder = Thread.spawn(activeHolderWorker);
+    spinUntil(AtomicInt.byId(761050021), 1);
+    let waiter = Thread.spawn(activeWaiterWorker);
+    spinUntil(AtomicInt.byId(761050024), 1);
+    AtomicInt.byId(761050022).set(1);
+    let hc: Int = holder.join().unwrap();
+    let wc: Int = waiter.join().unwrap();
+    assert(hc == 1, "holder took active-top");
+    assert(wc == 15, "waiter observed active then took slow path");
+    assert(AtomicInt.byId(761050025).get() == 15, "waiter code recorded");
+    assert(AtomicInt.byId(761050023).get() == 1, "holder released");
+    assert(arena.sharedState.activeToken() == 0, "active clear after both");
+    assert(arena.releaseIfLast(slot.slot), "cleanup");
+}
+
+test fn heapThreadTokenStablePerThreadDistinctAcross() {
+    AtomicInt.byId(761050031).set(0);
+    AtomicInt.byId(761050050).set(-1);
+    AtomicInt.byId(761050051).set(-1);
+    let w1 = Thread.spawn(tokenProbeWorker);
+    let w2 = Thread.spawn(tokenProbeWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    assert(r1 + r2 == 1, "markers distinct");
+    assert(AtomicInt.byId(761050050).get() == 1, "worker one token stable");
+    assert(AtomicInt.byId(761050051).get() == 1, "worker two token stable");
+    let ta = AtomicInt.byId(761050040).get();
+    let tb = AtomicInt.byId(761050041).get();
+    assert(ta != tb && ta != 0 && tb != 0, "concurrent workers distinct tokens");
+    let mainTok = RtShared.currentThreadToken();
+    assert(mainTok != 0 && mainTok != ta && mainTok != tb, "main token distinct from workers");
+    assert(RtShared.currentThreadToken() == mainTok, "main token stable");
+}

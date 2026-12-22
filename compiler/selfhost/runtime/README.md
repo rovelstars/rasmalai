@@ -2167,3 +2167,309 @@ substrate calls (the shape is recorded in 10k and nothing new
 blocks it), then the native string header logic
 (`STR_HEADER` layout, `str_alloc`/`str_bytes` arithmetic) that
 the byte API string variants and `sync_from_any` both wait on.
+
+## Slice 10m boundary (recorded before coding)
+
+Survey of `Shared<T>` in `compiler/runtime/src/value.rs`
+(lines 749-948 at HEAD 91fba0e0), the native string header in
+`native/common.rs` and `native/string.rs`, and the two callers
+the string header blocks (`rnx_array_sync_from_any` and the C
+string variants of the byte API in `native/collections.rs`).
+
+`Shared<T>` decision table. State: `lock: Mutex<()>`,
+`owner: AtomicU64`, `active: AtomicU64`, `depth: AtomicU32`,
+`mutating: AtomicBool`, plus `#[cfg(test)]` `fast_hits` and
+`slow_locks` counters. Thread identity is
+`heap_thread_token()`: a `thread_local!` cell starting at 0,
+filled lazily from the process counter
+`NEXT_HEAP_THREAD_TOKEN` (starts at 1, `fetch_add`), so tokens
+are 1, 2, 3... in first-use order and persist per OS thread;
+pool threads keep their token across tasks (the 10e rule).
+`enter(strong_count, mutating, callback)` decides in this
+order (battle order matters and is the parity target):
+
+1. `active == me` (this thread holds a callback claim):
+   - `mutating` requested, or the stored `mutating` flag set:
+     panic `reentrant interpreter heap access` (no guard, no
+     counter, state unchanged).
+   - `callback`: `depth += 1`, return `Active{nested:true}`.
+   - otherwise: `fast_hits += 1`, return `Fast`.
+2. `callback` and `active` CAS 0 to `me` succeeds:
+   - `strong_count == 1 && claim_owner(me) && strong_count == 1`
+     (the recount is the same parameter read twice):
+     `depth = 1`, `mutating = requested`, `fast_hits += 1`,
+     return `Active{nested:false}`.
+   - otherwise: `active = 0` again, fall through to slow.
+   CAS failure also falls through to slow.
+3. Non-callback, `strong_count == 1 && active == 0 &&
+   claim_owner(me)`: `fast_hits += 1`, return `Fast`.
+4. Slow path `enter_slow(me)`: spin while `active` is some
+   other token; take the mutex (poison recovered via
+   `into_inner`); re-read `active`: if 0 or `me`,
+   `slow_locks += 1` and return `Slow{lock}`; otherwise drop
+   the mutex and loop. `claim_owner` loops load/CAS until it
+   either sees `me` or wins the CAS, so it always terminates
+   with `owner == me` barring starvation and never fails.
+
+Guard drop: `Fast` does nothing; `Slow` unlocks;
+`Active{nested:true}` does `depth -= 1`;
+`Active{nested:false}` stores `depth = 0`,
+`mutating = false`, `active = 0` (release).
+
+Which tables sit behind it in Rust (value.rs only; nothing in
+`native/common.rs`, `collections.rs` or `sync.rs` uses
+`Shared`): `Arena` (`Shared<ObjState>`, line 951) and
+`ArrayTable` (`Shared<ArrayState>`, line 1187) only.
+`GenericMapTable` and `MapTable` are plain
+`Arc<Mutex<...>>` (lines 1460, 1472), and `NativeMapState`
+carries its own `RwLock` (the 10k two-lock boundary), so the
+10d gmap tables are NOT fronted by the decision table and
+stay plain-mutex explicit forms. Entry points and their
+`(mutating, callback)` flags: arena `alloc`/`retain`/
+`release`/`release_if_last`/`replace_field`/`set_field` are
+`(true, false)`; `count`/`live_count`/`get`/`inspect`/
+`fields`/`field` are `(false, false)`; `with_fields` is
+`(false, true)`. Array table `alloc`/`alloc_with`/`retain`/
+`release` are `(true, false)`; `count`/`len`/`live_count`
+are `(false, false)`; `with_live` is `(true, true)`. The
+sole-owner test also pins that a handle moved to a new
+thread (`share()` then dropping the original, strong count
+back to 1) claims the fast path there.
+
+Native string header (`STR_HEADER` = 32 bytes, common.rs
+lines 1516-1599, `native/string.rs`). There is no inline
+storage: every string is one heap block from `rnx_alloc`
+sized `str_body_size(len) = 32 + len + 1`. Header words:
+offset 0 refcount `u32` (init 1; `0xFFFFFFFF` is
+`IMMORTAL`), offset 4 ascii flag `u32` atomic (0 unknown,
+1 ascii, 2 non-ascii), offset 8 scratch `u64` (0 at alloc),
+offset 16 length in bytes `u64`, offset 24 char-count cache
+`u64` (0 unknown, else count+1; hosted only). Body at
+offset 32 is the bytes plus a NUL terminator.
+`str_len` reads offset 16 (null reads 0); `str_bytes` is
+body[0..len] (null is empty); `str_ascii` returns true for
+null, trusts a nonzero flag, otherwise scans and stores the
+flag unless the refcount is IMMORTAL; `str_chars` (hosted)
+returns byte length for ascii, else the cache or a lossy
+char count stored as count+1. `str_alloc` writes counts 1,
+0, 0, len, 0 and returns null only when `rnx_alloc` does.
+Release ladder (`release_count`): IMMORTAL no-ops,
+prev 0 panics `rnx_release on zero count` (the wrapped
+fetch_sub leaves IMMORTAL behind), prev 1 frees, above 1
+just decrements; `rnx_retain` no-ops on IMMORTAL.
+`rnx_release_str` releases at `str_body_size(str_len)`;
+`rnx_str_free` frees unconditionally at that size.
+
+Waiters: `rnx_bytes_read_string` (lossy-read bytes then
+`str_alloc` + copy + NUL) and `rnx_bytes_write_string`
+(`bytes_write_string_impl` over `str_bytes`) in
+collections.rs, and `rnx_array_sync_from_any`
+(collections.rs line 5354): null dst/src or elem_size 0
+no-ops; `narrow` shrinks f64 to f32 bits only for TAG_FLOAT
+at elem_size 4; over the shared prefix it unboxes each src
+word (`rnx_any_unbox_heap` for TAG_STR, `rnx_any_unbox`
+otherwise), writes dst, and for strings releases the old
+dst word after the write when nonzero; a longer src pushes
+the tail (no release), a longer dst pops and for strings
+releases each popped nonzero word.
+
+Port shape for this slice, top-down: (1) `RtShared` as an
+explicit-state decision core over atomic cells (owner,
+active, depth, mutating, strong-handle count, fast/slow
+counters) plus a named mutex substrate (`Mutex.byId` in
+real mode, a modeled held flag in simulation mode), with a
+threadlocal token source (`AtomicInt.byId(761030001)`
+fetch-add from 1) mirroring `HEAP_THREAD_TOKEN`;
+`enterAs(me, ...)` is the deterministic simulation form
+(spin budget 0: a would-spin entry returns a `blocked`
+guard with counters and lock state unchanged), `enter()` is
+the real-token form with a large spin budget. State
+injection (`forceActive` etc.) exists only to drive the
+decision matrix deterministically and is named as sim-only.
+(2) `RtNativeStr` mirroring the header words over a byte
+array, with the hosted `str_chars` cache, the
+eq/cmp/slice/indexOf/trim/char-code surface over the landed
+lossy substrate, the release ladder, and the byte-buffer C
+variants; `sync_from_any` lands over `RtNativeArray` with
+pre-unboxed src words (the Any unbox substrate stays named)
+and string releases recorded to a sink. (3) `RtArena` and
+`RtArrayTable` wired through the table: `share()`/
+`dropHandle()` move the modeled strong count,
+`same()`/`fastHits()`/`slowLocks()` expose it, every Rust
+entry point runs under the matching `(mutating, callback)`
+guard, and `withFields`/`withLive` take the callback forms.
+The `TapeHandleTable.shared()` mutex from 10f does not fall
+out of this shape (the tape registry is not behind
+`Shared` in Rust) and stays a named deferral. Real
+multi-threaded contention correctness beyond the
+deterministic outcomes and the two ported Rust thread
+scenarios stays out.
+
+## Slice 10m: Shared decision table, native string header, sync_from_any (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtShared` decision core in `lib.rnx`: owner/active/depth/
+   mutating/strong/fast/slow as `AtomicInt` cells (unique id
+   block per instance from a disjoint counter id), thread
+   token from a threadlocal slot fed by
+   `AtomicInt.byId(761030001)` fetch-add from 1 (the
+   `HEAP_THREAD_TOKEN` analogue; pool persistence follows the
+   10e rule), and a named mutex substrate: `Mutex.byId` in
+   real mode (`RtShared.withRealMutex()`), a modeled held
+   flag plus lock log in simulation mode. `enterAs(me, ...)`
+   is the deterministic form (spin budget 0: a would-spin
+   entry returns `blocked-spin`, a would-block lock returns
+   `blocked-lock`, counters and lock state unchanged);
+   `enter(...)` takes the real token with a large spin
+   budget. `RtHeapGuard.release()` transcribes the Rust
+   `Drop` arms. State injection (`forceActive`/`forceOwner`/
+   `forceDepth`/`forceMutating`/`forceLockHeld`) is sim-only
+   and exists to drive the decision matrix.
+2. `RtNativeStr` mirroring the 32-byte header word for word
+   (refcount, ascii flag, scratch, byte length, char cache)
+   over `RtByteBuffer` bytes, with the hosted `str_chars`
+   cache, concat/eq/cmp/slice/indexOf/indexOfFrom/trim/
+   char-code/from-char-code/int/uint/bool conversions, the
+   `release_count` ladder (including the zero-count panic
+   that leaves IMMORTAL behind), `rnx_str_free`, and the
+   byte-buffer string variants. `sync_from_any` lands as
+   `RtNativeArray.syncFromAny(events, srcWords)`: src words
+   arrive pre-unboxed (the Any box substrate stays named),
+   string retain/release steps are recorded to the events
+   sink in Rust order (retain on unbox, release of the old
+   word after the write, pop releases on shrink, tail push
+   releases nothing), float narrowing only at elem 4.
+3. Table wiring where Rust wiring does it: `RtArena` and
+   `RtArrayTable` now hold a `RtShared`, `share()`/
+   `dropHandle()` move the modeled strong count, `same()`,
+   `fastHits()` and `slowLocks()` expose it, and every Rust
+   entry point runs under its `(mutating, callback)` guard
+   (bodies renamed `*Body`, wrappers added; `withFields` and
+   `withLive` take the callback forms). The gmap tables stay
+   plain-mutex explicit forms, matching Rust. The
+   `TapeHandleTable.shared()` mutex does not fall out (the
+   tape registry is not behind `Shared` in Rust) and stays a
+   named deferral. No Rust sources were touched.
+
+Deviations and findings, all modeled or pinned:
+
+- Blocked entries: Rust spins in `enter_slow`; the sim form
+  returns a blocked guard instead of spinning (the 10h/10k
+  explicit-substrate precedent). The real-token form spins
+  with a 100M budget under the bounded harness.
+- rnx `&&` is eager: the Rust short-circuit chain
+  `strong == 1 && claim_owner(me) && strong == 1` (and the
+  non-callback twin) is transcribed as nested ifs, because
+  an eager `claimOwner` steals the owner token on paths
+  Rust never reaches it. Found by the blocked-spin directed
+  test (owner was 7 where Rust keeps 0), pinned there.
+- Cell-id allocation: the per-instance atomic block counter
+  must not alias the first block; the counter id
+  (761099900) is disjoint from the block range (761030100).
+  The aliased form made the first instance's owner read 7.
+- `sync_from_any` entry shape: the elem size comes from the
+  destination array's created elem size, and the tag rides
+  in the header scratch word (the Rust header's own scratch
+  slot). Real callers always pass the destination's element
+  size, so behavior is identical for reachable calls; the
+  explicit-elemSize form stays available only inside the
+  logic. The reason for the staging is a stage-0 walker
+  bug: a three-parameter method of the natural shape
+  (arrays plus tag) with this body present makes the walker
+  misread `scanTail`'s parameters (spurious E108 bitwise
+  errors at lib.rnx lines 79-98 in every test file). The
+  two-parameter staged form is clean; the full signature
+  should be restored when the walker bug is fixed. A
+  related misattribution: a precedence error in a test file
+  (`x == 70000 & 65535` without parentheses) was reported
+  at those same scanTail lines in every file, then vanished
+  when parenthesized.
+- String corpus restrictions, each forced by Rust UB:
+  slice/indexOf/trim on invalid UTF-8 bytes are skipped in
+  the corpus driver (`skip=badutf8`, both sides); char
+  count and char code use the lossy path exactly as Rust
+  does. `indexOf` with an invalid-UTF8 needle behaves as
+  the empty pattern but still runs the haystack ascii scan
+  (flag store observable), transcribed in that order. The
+  oracle's from-cstr pool entries are NUL-terminated copies
+  (an unterminated buffer reads out of bounds in Rust).
+- Oracle transforms for `Shared` (documented in
+  target/10m-out/extract.py): T1 token injection, T2
+  spin/try_lock blocked returns with two added guard
+  variants, T3 counters unconditional (the `#[cfg(test)]`
+  form compiled in), T4 field visibility, T5 pub(crate)
+  types for the driver, T6 a `Sync` impl the extraction
+  needs to share `&Shared` with driver threads. Decision
+  text is otherwise verbatim value.rs lines 772-948.
+
+Equivalence evidence:
+
+- The oracle (target/10m-out/, sources kept, binaries
+  removed) extracts verbatim `Shared`/`HeapGuard` (two
+  copies: real and sim), the common.rs/string.rs header
+  logic over malloc-backed blocks, and
+  `rnx_array_sync_from_any` over modeled array/Any stubs
+  (10l-proven mask/push/pop semantics, unbox_heap retain
+  side effect recorded as events). Regeneration of all
+  three corpora was rerun and is byte-identical.
+- Corpora: `tests/shared_fixtures/` (16 cases, seeds
+  `9000 + i * 104729`, 120 ops each over enter/drop/force/
+  check with all seven paths exercised: fast 98,
+  active-nested 46, active-top via force paths, slow 37,
+  blocked-spin 421, blocked-lock 73, panic 175),
+  `tests/string_fixtures/` (20 cases, seeds
+  `31000 + i * 7919`, 120 ops each over a 12-entry byte pool
+  and 6 text pool), `tests/sync_fixtures/` (12 cases,
+  seeds `77000 + i * 31337`, 60 ops each, pool strings
+  preset to refcount 1000 so no pool string frees
+  mid-case). Always-on oracle tests recompute every case;
+  gated dumps (RNX_10M_SHARED_DUMP_DIR,
+  RNX_10M_STR_DUMP_DIR, RNX_10M_SYNC_DUMP_DIR) diffed
+  identical against the fixtures.
+- Ported Rust tests 1:1: `sole_owner_access_skips_the_mutex`
+  (shared_table), `shared_handle_takes_the_mutex_on_both_threads`
+  and `moved_handle_claims_fast_path_on_the_new_thread`
+  (shared_threads, barrier/flag based, delta assertions;
+  each run three times clean, 12/12), plus the string_tests
+  subset (concat, slice clamps, multibyte slice/index,
+  indexOf offsets, trim/char-code, eq, immortal, int_to_str,
+  release_str) and a callback-claim blocking scenario
+  (waiter observes the holder's active token, then takes
+  Slow deterministically).
+- Oracle thread mode on the verbatim copy prints the same
+  counter outcomes (`t1 fast=5 slow=0`, slow increments on
+  both threads, moved handle slow unchanged).
+
+Perf: same op sequences on both sides with checksum
+equality asserted (200000 decision-path, 840000 string
+header). Oracle bench modes print under 1 ms (shared,
+50,000 ops) and 1-2 ms (string, 2,000 rounds x 12 pool
+strings); rnx JIT lands about 10-12 ms (shared decisions,
+at least roughly 10x, sub-millisecond oracle resolution)
+and about 67-75 ms (string header, roughly 40x). The
+string gap is per-byte copies and lossy conversions
+against in-place Rust slices; the decision gap is the
+atomic substrate calls per enter.
+
+Files: `lib.rnx` (+1,301/-21), `tests/shared_table.rnx`
+(205), `tests/native_string.rnx` (257),
+`tests/shared_threads.rnx` (252),
+`tests/shared_oracle.rnx` (195),
+`tests/string_oracle.rnx` (486),
+`tests/sync_oracle.rnx` (211),
+`tests/sync_directed.rnx` (75),
+`tests/bench_shared_str.rnx` (65),
+`tests/shared_fixtures/` (16), `tests/string_fixtures/`
+(20), `tests/sync_fixtures/` (12), this README section.
+Suite: bounded `rnx test --project runtime` passes 160
+tests (123 prior + 37 new), `rnx fmt --check` clean on
+touched files. No Rust tiers were needed (no Rust touched).
+
+Recommended 10n: the `native/io` pure-logic pocket
+(protected-path checks, arg handling) over the landed
+substrates, or the `TapeHandleTable.shared()` mutex now
+that the explicit-lock shapes are proven. The stage-0
+walker scanTail corruption (three-parameter method plus
+body) wants a compiler-side fix before the sync entry
+point can take its natural signature.

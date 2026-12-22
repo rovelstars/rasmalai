@@ -1,0 +1,486 @@
+//! Differential dump driver for the native string header port
+//! (10m). Recomputes seeded LCG op sequences (120 ops per case,
+//! draws identical to the Rust oracle under target/10m-out/,
+//! whose strs module is the verbatim common.rs/string.rs
+//! header logic over real malloc-backed blocks) over
+//! RtNativeStr and compares per-op dumps (header words around
+//! each affected slot) against tests/string_fixtures/ (20
+//! cases). With RNX_10M_STR_DUMP_DIR set it writes dumps there
+//! for a byte diff against a fresh oracle run.
+import {
+    RtNativeStr
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+
+class StrLcg {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "string_fixtures/str000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn hexBytes(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i] & 255;
+        out = out + digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1);
+        out = out + digits.slice(b & 15, (b & 15) + 1);
+        i = i + 1;
+    }
+    if out == "" {
+        return "-";
+    }
+    return out;
+}
+
+fn bit(b: Bool): Int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+fn bytePool(idx: Int): Array<Int> {
+    if idx == 0 {
+        return[];
+    }
+    if idx == 1 {
+        return[97];
+    }
+    if idx == 2 {
+        return ByteBuffer.fromString("hello").toArray();
+    }
+    if idx == 3 {
+        return ByteBuffer.fromString("h\u{e9}llo w\u{f6}rld").toArray();
+    }
+    if idx == 4 {
+        return ByteBuffer.fromString("\u{65e5}\u{672c}\u{8a9e}\u{30c6}\u{30ad}\u{30b9}\u{30c8}").toArray();
+    }
+    if idx == 5 {
+        return[255, 97, 128];
+    }
+    if idx == 6 {
+        return[97, 0, 98];
+    }
+    if idx == 7 {
+        return ByteBuffer.fromString("  pad  \t").toArray();
+    }
+    if idx == 8 {
+        return ByteBuffer.fromString("abcdefghijklmnopqrstuvwxyz0123456789ABCD").toArray();
+    }
+    if idx == 9 {
+        return[195, 169];
+    }
+    if idx == 10 {
+        return[192, 175, 97];
+    }
+    return ByteBuffer.fromString("a b  c").toArray();
+}
+
+fn textPool(idx: Int): String {
+    if idx == 0 {
+        return "";
+    }
+    if idx == 1 {
+        return "x";
+    }
+    if idx == 2 {
+        return "h\u{e9}llo";
+    }
+    if idx == 3 {
+        return "\u{65e5}\u{672c}";
+    }
+    if idx == 4 {
+        return "  trim me  ";
+    }
+    return "line\nfeed\ttab";
+}
+
+fn validUtf8(bytes: Array<Int>): Bool {
+    let lossy = RtNativeStr.fromUtf8LossyBytes(bytes).bytesOf();
+    if lossy.length() != bytes.length() {
+        return false;
+    }
+    let i = 0;
+    while i < bytes.length() {
+        if lossy[i] != bytes[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn slotDump(slots: Array<RtNativeStr>, freed: Array<Bool>, i: Int): String {
+    if freed[i] {
+        return "freed";
+    }
+    let s = slots[i];
+    if s.isNull {
+        return "null";
+    }
+    let nul = 0;
+    if s.terminated {
+        nul = 1;
+    }
+    return "rc=" + s.refCount.toString() + " af=" + s.asciiFlag.toString() + " scr=" + s.scratch.toString() + " len=" + s.lenBytes.toString() + " cache=" + s.charCache.toString() + " hex=" + hexBytes(s.bytesOf()) + " nul=" + nul.toString();
+}
+
+fn runCase(seed: Int): String {
+    let lcg = new StrLcg(seed);
+    let slots: Array<RtNativeStr> = [];
+    let freed: Array<Bool> = [];
+    let si = 0;
+    while si < 6 {
+        slots.push(RtNativeStr.nullStr());
+        freed.push(false);
+        si = si + 1;
+    }
+    let out = "";
+    let op = 0;
+    while op < 120 {
+        let kind = lcg.draw() % 100;
+        let line = "op=" + op.toString() + " ";
+        let touched: Array<Int> = [];
+        if kind < 10 {
+            let slot = lcg.draw() % 6;
+            let pi = lcg.draw() % 12;
+            slots[slot] = RtNativeStr.fromBytes(bytePool(pi));
+            freed[slot] = false;
+            line = line + "kind=from-bytes slot=" + slot.toString() + " pool=" + pi.toString() + " ";
+            touched.push(slot);
+        } else if kind < 18 {
+            let slot = lcg.draw() % 6;
+            let ti = lcg.draw() % 6;
+            slots[slot] = RtNativeStr.fromText(textPool(ti));
+            freed[slot] = false;
+            line = line + "kind=from-text slot=" + slot.toString() + " pool=" + ti.toString() + " ";
+            touched.push(slot);
+        } else if kind < 25 {
+            let slot = lcg.draw() % 6;
+            let pi = lcg.draw() % 12;
+            slots[slot] = RtNativeStr.fromUtf8LossyBytes(bytePool(pi));
+            freed[slot] = false;
+            line = line + "kind=from-utf8 slot=" + slot.toString() + " pool=" + pi.toString() + " ";
+            touched.push(slot);
+        } else if kind < 30 {
+            let slot = lcg.draw() % 6;
+            let pi = lcg.draw() % 12;
+            slots[slot] = RtNativeStr.fromCStrBytes(bytePool(pi));
+            freed[slot] = false;
+            line = line + "kind=from-cstr slot=" + slot.toString() + " pool=" + pi.toString() + " ";
+            touched.push(slot);
+        } else if kind < 37 {
+            let a = lcg.draw() % 6;
+            let b = lcg.draw() % 6;
+            let dst = lcg.draw() % 6;
+            line = line + "kind=concat a=" + a.toString() + " b=" + b.toString() + " dst=" + dst.toString() + " ";
+            if freed[a] || freed[b] {
+                line = line + "dead=1 ";
+            } else {
+                slots[dst] = RtNativeStr.concatStr(slots[a], slots[b]);
+                freed[dst] = false;
+                touched.push(dst);
+            }
+        } else if kind < 44 {
+            let slot = lcg.draw() % 6;
+            let start = lcg.draw() % 14 - 3;
+            let end = lcg.draw() % 14 - 3;
+            line = line + "kind=slice slot=" + slot.toString() + " start=" + start.toString() + " end=" + end.toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else if !validUtf8(slots[slot].bytesOf()) {
+                line = line + "skip=badutf8 ";
+            } else {
+                slots[slot] = slots[slot].sliceStr(start, end);
+                freed[slot] = false;
+                touched.push(slot);
+            }
+        } else if kind < 49 {
+            let a = lcg.draw() % 6;
+            let b = lcg.draw() % 6;
+            line = line + "kind=indexof a=" + a.toString() + " b=" + b.toString() + " ";
+            if freed[a] || freed[b] {
+                line = line + "dead=1 ";
+            } else if !validUtf8(slots[a].bytesOf()) {
+                line = line + "skip=badutf8 ";
+            } else {
+                let r = RtNativeStr.indexOfStr(slots[a], slots[b]);
+                line = line + "res=" + r.toString() + " ";
+                touched.push(a);
+            }
+        } else if kind < 54 {
+            let a = lcg.draw() % 6;
+            let b = lcg.draw() % 6;
+            let fromIdx = lcg.draw() % 14 - 3;
+            line = line + "kind=indexof-from a=" + a.toString() + " b=" + b.toString() + " from=" + fromIdx.toString() + " ";
+            if freed[a] || freed[b] {
+                line = line + "dead=1 ";
+            } else if !validUtf8(slots[a].bytesOf()) {
+                line = line + "skip=badutf8 ";
+            } else {
+                let r = RtNativeStr.indexOfFromStr(slots[a], slots[b], fromIdx);
+                line = line + "res=" + r.toString() + " ";
+                touched.push(a);
+            }
+        } else if kind < 58 {
+            let slot = lcg.draw() % 6;
+            line = line + "kind=trim slot=" + slot.toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else if !validUtf8(slots[slot].bytesOf()) {
+                line = line + "skip=badutf8 ";
+            } else {
+                slots[slot] = slots[slot].trimStr();
+                freed[slot] = false;
+                touched.push(slot);
+            }
+        } else if kind < 62 {
+            let slot = lcg.draw() % 6;
+            let idx = lcg.draw() % 10 - 2;
+            line = line + "kind=charcode slot=" + slot.toString() + " idx=" + idx.toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else {
+                let r = slots[slot].charCodeAtStr(idx);
+                line = line + "res=" + r.toString() + " ";
+                touched.push(slot);
+            }
+        } else if kind < 66 {
+            let slot = lcg.draw() % 6;
+            let codes: Array<Int> = [-1, 0, 1, 65, 233, 55296, 1114111, 1114112];
+            let ci = lcg.draw() % 8;
+            slots[slot] = RtNativeStr.fromCharCodeStr(codes[ci]);
+            freed[slot] = false;
+            line = line + "kind=from-char-code slot=" + slot.toString() + " code=" + codes[ci].toString() + " ";
+            touched.push(slot);
+        } else if kind < 70 {
+            let slot = lcg.draw() % 6;
+            let vals: Array<Int> = [0, 42, -7, 0 - 9223372036854775807 - 1, 9223372036854775807, 12345];
+            let vi = lcg.draw() % 6;
+            slots[slot] = RtNativeStr.intToStr(vals[vi]);
+            freed[slot] = false;
+            line = line + "kind=int-to-str slot=" + slot.toString() + " ";
+            touched.push(slot);
+        } else if kind < 73 {
+            let slot = lcg.draw() % 6;
+            let vals: Array<Int> = [0, -1, 42, 0 - 9223372036854775807 - 1, -6101065172474983726];
+            let vi = lcg.draw() % 5;
+            slots[slot] = RtNativeStr.uintToStr(vals[vi]);
+            freed[slot] = false;
+            line = line + "kind=uint-to-str slot=" + slot.toString() + " ";
+            touched.push(slot);
+        } else if kind < 76 {
+            let slot = lcg.draw() % 6;
+            let v = lcg.draw() % 2;
+            slots[slot] = RtNativeStr.boolToStr(v);
+            freed[slot] = false;
+            line = line + "kind=bool-to-str slot=" + slot.toString() + " val=" + v.toString() + " ";
+            touched.push(slot);
+        } else if kind < 80 {
+            let slot = lcg.draw() % 6;
+            line = line + "kind=retain slot=" + slot.toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else {
+                slots[slot].retainStr();
+                touched.push(slot);
+            }
+        } else if kind < 85 {
+            let slot = lcg.draw() % 6;
+            line = line + "kind=release-str slot=" + slot.toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else if !slots[slot].isNull {
+                let before = slots[slot].freeLog.length();
+                let panickedBefore = slots[slot].panicMsg != "";
+                slots[slot].releaseStr();
+                if !panickedBefore && slots[slot].panicMsg != "" {
+                    line = line + "panic=rnx_release-on-zero-count ";
+                }
+                let after = slots[slot].freeLog.length();
+                if after > before {
+                    freed[slot] = true;
+                    line = line + "freedelta=" + (after - before).toString() + " ";
+                }
+                touched.push(slot);
+            }
+        } else if kind < 88 {
+            let slot = lcg.draw() % 6;
+            line = line + "kind=str-free slot=" + slot.toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else if !slots[slot].isNull {
+                let before = slots[slot].freeLog.length();
+                slots[slot].freeStr();
+                let after = slots[slot].freeLog.length();
+                freed[slot] = true;
+                line = line + "freedelta=" + (after - before).toString() + " ";
+                touched.push(slot);
+            }
+        } else if kind < 92 {
+            let slot = lcg.draw() % 6;
+            let vals: Array<Int> = [0, 1, 2, 3, 4294967295];
+            let vi = lcg.draw() % 5;
+            line = line + "kind=force-rc slot=" + slot.toString() + " val=" + vals[vi].toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else if !slots[slot].isNull {
+                slots[slot].forceRefCount(vals[vi]);
+                touched.push(slot);
+            }
+        } else if kind < 95 {
+            let slot = lcg.draw() % 6;
+            let v = lcg.draw() % 3;
+            line = line + "kind=force-af slot=" + slot.toString() + " val=" + v.toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else if !slots[slot].isNull {
+                slots[slot].forceAsciiFlag(v);
+                touched.push(slot);
+            }
+        } else if kind < 97 {
+            let slot = lcg.draw() % 6;
+            line = line + "kind=ascii slot=" + slot.toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else {
+                let r = slots[slot].asciiOf();
+                line = line + "res=" + bit(r).toString() + " ";
+                touched.push(slot);
+            }
+        } else if kind < 99 {
+            let slot = lcg.draw() % 6;
+            let sub = lcg.draw() % 2;
+            if sub == 0 {
+                line = line + "kind=charcount slot=" + slot.toString() + " ";
+                if freed[slot] {
+                    line = line + "dead=1 ";
+                } else {
+                    let r = slots[slot].charCountOf();
+                    line = line + "res=" + r.toString() + " ";
+                    touched.push(slot);
+                }
+            } else {
+                let a = lcg.draw() % 6;
+                let b = lcg.draw() % 6;
+                line = line + "kind=eqcmp a=" + a.toString() + " b=" + b.toString() + " ";
+                if freed[a] || freed[b] {
+                    line = line + "dead=1 ";
+                } else {
+                    let r = RtNativeStr.eqStr(slots[a], slots[b]);
+                    line = line + "res=" + bit(r).toString() + " ";
+                    touched.push(a);
+                    if b != a {
+                        touched.push(b);
+                    }
+                }
+            }
+        } else {
+            let slot = lcg.draw() % 6;
+            let v = lcg.draw() % 5;
+            line = line + "kind=force-cache slot=" + slot.toString() + " val=" + v.toString() + " ";
+            if freed[slot] {
+                line = line + "dead=1 ";
+            } else if !slots[slot].isNull {
+                slots[slot].forceCharCache(v);
+                touched.push(slot);
+            }
+        }
+        // insertion sort (Array has no sort method)
+        let si2 = 1;
+        while si2 < touched.length() {
+            let key = touched[si2];
+            let sj = si2 - 1;
+            while sj >= 0 && touched[sj] > key {
+                touched[sj + 1] = touched[sj];
+                sj = sj - 1;
+            }
+            touched[sj + 1] = key;
+            si2 = si2 + 1;
+        }
+        // dedup after sort
+        let uniq: Array<Int> = [];
+        let ti = 0;
+        while ti < touched.length() {
+            if uniq.length() == 0 || uniq[uniq.length() - 1] != touched[ti] {
+                uniq.push(touched[ti]);
+            }
+            ti = ti + 1;
+        }
+        let n = 0;
+        while n < uniq.length() {
+            if n > 0 {
+                line = line + " ";
+            }
+            line = line + "s" + uniq[n].toString() + "=<" + slotDump(slots, freed, uniq[n]) + ">";
+            n = n + 1;
+        }
+        out = out + line + "\n";
+        op = op + 1;
+    }
+    return out;
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+test fn stringOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10M_STR_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let idx = 0;
+    while idx < 20 {
+        let seed = 31000 + idx * 7919;
+        let dump = runCase(seed);
+        let expect = readText(root + "string_fixtures/str" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        assert(dump == expect, "string corpus case " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/str" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        idx = idx + 1;
+    }
+}

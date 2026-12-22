@@ -1,0 +1,195 @@
+//! Differential dump driver for the Shared<T> decision-table
+//! port (10m). Recomputes seeded LCG op sequences (120 ops per
+//! case, draws identical to the Rust oracle under
+//! target/10m-out/, whose sim module is the verbatim value.rs
+//! Shared/HeapGuard with token injection, blocked-spin returns,
+//! try_lock, and unconditional test counters) over RtShared and
+//! compares per-op dumps (path taken, counters, owner/active/
+//! depth/mutating/held state, substrate lock log delta) against
+//! the committed fixtures in tests/shared_fixtures/ (16 cases).
+//! With RNX_10M_SHARED_DUMP_DIR set it writes the dumps there
+//! for a byte diff against a fresh oracle generation.
+import {
+    RtHeapGuard,
+    RtShared
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+class SharedLcg {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "shared_fixtures/shared000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn bit(b: Bool): Int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+fn dropAt(guards: Array<RtHeapGuard>, kinds: Array<Int>, idx: Int, logMark: Int, s: RtShared): Int {
+    let g = guards[idx];
+    let k = kinds[idx];
+    let i = idx;
+    while i < guards.length() - 1 {
+        guards[i] = guards[i + 1];
+        kinds[i] = kinds[i + 1];
+        i = i + 1;
+    }
+    guards.pop();
+    kinds.pop();
+    g.release();
+    return k;
+}
+
+fn runCase(seed: Int): String {
+    let s = new RtShared();
+    let lcg = new SharedLcg(seed);
+    let guards: Array<RtHeapGuard> = [];
+    let kinds: Array<Int> = [];
+    let out = "";
+    let op = 0;
+    while op < 120 {
+        let mark = s.lockLog.length();
+        let kind = lcg.draw() % 100;
+        let line = "op=" + op.toString() + " ";
+        if kind < 45 {
+            let me = 1 + lcg.draw() % 3;
+            let strong = 1 + lcg.draw() % 2;
+            let m = lcg.draw() % 2;
+            let cb = lcg.draw() % 2;
+            line = line + "kind=enter me=" + me.toString() + " strong=" + strong.toString() + " mut=" + m.toString() + " cb=" + cb.toString() + " ";
+            let g = s.enterAs(me, strong, m != 0, cb != 0);
+            line = line + "path=" + RtShared.guardPathName(g.kind) + " ";
+            if g.kind == 4 {
+                // oracle prints path=panic plus the message field
+                line = line + "panic=reentrant-interpreter-heap-access ";
+            } else {
+                if guards.length() == 8 {
+                    dropAt(guards, kinds, 0, mark, s);
+                }
+                guards.push(g);
+                kinds.push(g.kind);
+            }
+        } else if kind < 60 {
+            let d = lcg.draw();
+            if guards.length() == 0 {
+                line = line + "kind=drop idx=" + d.toString() + " path=drop-empty ";
+            } else {
+                let idx = d % guards.length();
+                let k = dropAt(guards, kinds, idx, mark, s);
+                line = line + "kind=drop idx=" + idx.toString() + " path=dropped-" + RtShared.guardPathName(k) + " ";
+            }
+        } else if kind < 70 {
+            let v = lcg.draw() % 4;
+            s.forceActive(v);
+            line = line + "kind=force-active arg=" + v.toString() + " path=- ";
+        } else if kind < 75 {
+            let v = lcg.draw() % 4;
+            s.forceOwner(v);
+            line = line + "kind=force-owner arg=" + v.toString() + " path=- ";
+        } else if kind < 80 {
+            let v = lcg.draw() % 4;
+            s.forceDepth(v);
+            line = line + "kind=force-depth arg=" + v.toString() + " path=- ";
+        } else if kind < 85 {
+            let v = lcg.draw() % 2;
+            s.forceMutating(v != 0);
+            line = line + "kind=force-mut arg=" + v.toString() + " path=- ";
+        } else if kind < 90 {
+            let v = lcg.draw() % 2;
+            s.forceLockHeld(v != 0);
+            line = line + "kind=force-lock arg=" + v.toString() + " path=- ";
+        } else {
+            line = line + "kind=check path=- ";
+        }
+        let delta = "-";
+        if s.lockLog.length() > mark {
+            delta = "";
+            let i = mark;
+            while i < s.lockLog.length() {
+                if i > mark {
+                    delta = delta + ",";
+                }
+                delta = delta + s.lockLog[i];
+                i = i + 1;
+            }
+        }
+        line = line + "fast=" + s.fastHits().toString();
+        line = line + " slow=" + s.slowLocks().toString();
+        line = line + " owner=" + s.ownerToken().toString();
+        line = line + " active=" + s.activeToken().toString();
+        line = line + " depth=" + s.depthVal().toString();
+        line = line + " mut=" + bit(s.mutatingFlag()).toString();
+        line = line + " held=" + bit(s.lockHeld()).toString();
+        line = line + " log=" + delta;
+        out = out + line + "\n";
+        op = op + 1;
+    }
+    return out;
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    if idx >= 100 {
+        return digits.slice(idx / 100, (idx / 100) + 1) + digits.slice((idx / 10) % 10, ((idx / 10) % 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+    }
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+test fn sharedOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10M_SHARED_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let idx = 0;
+    while idx < 16 {
+        let seed = 9000 + idx * 104729;
+        let dump = runCase(seed);
+        let expect = readText(root + "shared_fixtures/shared" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        assert(dump == expect, "shared corpus case " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/shared" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        idx = idx + 1;
+    }
+}

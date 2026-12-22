@@ -1,0 +1,205 @@
+//! Phase 10m directed tests: the Shared<T> decision table ported
+//! 1:1 from the Rust heap_fast_path_tests (sole-owner sequence)
+//! plus deterministic decision-matrix probes over RtShared and
+//! the RtArena/RtArrayTable wiring. Thread scenarios live in
+//! shared_threads.rnx.
+import {
+    RtArena,
+    RtArrayTable,
+    RtShared,
+    RtValues
+} from "../lib";
+
+test fn soleOwnerAccessSkipsMutex() {
+    let arena = new RtArena();
+    let slowBefore = arena.slowLocks();
+    let fastBefore = arena.fastHits();
+    let slot = arena.alloc(0, [RtValues.intOf(1)]);
+    assert(slot.slot >= 0, "arena alloc slot");
+    let cls = arena.getClass(slot.slot, slot.epoch);
+    assert(cls.ok && cls.value == 0, "arena get class");
+    let f0 = arena.field(slot.slot, slot.epoch, 0);
+    assert(f0.ok && f0.value.a == 1, "arena field one");
+    assert(arena.setField(slot.slot, slot.epoch, 0, RtValues.intOf(2)), "arena set field");
+    let f1 = arena.field(slot.slot, slot.epoch, 0);
+    assert(f1.ok && f1.value.a == 2, "arena field two");
+    assert(arena.fastHits() - fastBefore >= 4, "arena fast hits at least four");
+    assert(arena.slowLocks() == slowBefore, "arena slow unchanged");
+    assert(arena.releaseIfLast(slot.slot), "arena release last");
+
+    let arrays = new RtArrayTable();
+    let slowB = arrays.slowLocks();
+    let fastB = arrays.fastHits();
+    let id = arrays.allocWith([RtValues.intOf(3)]);
+    let l1 = arrays.len(id);
+    assert(l1.ok && l1.value == 1, "arrays len one");
+    // with_live callback form appends through the live reference.
+    let live = arrays.withLive(id);
+    assert(live.ok, "arrays with_live ok");
+    live.elems.push(RtValues.intOf(4));
+    let l2 = arrays.len(id);
+    assert(l2.ok && l2.value == 2, "arrays len two after with_live push");
+    assert(arrays.fastHits() - fastB >= 4, "arrays fast hits at least four");
+    assert(arrays.slowLocks() == slowB, "arrays slow unchanged");
+}
+
+test fn shareDropHandleAndSame() {
+    let arena = new RtArena();
+    assert(arena.sharedState.strongCount() == 1, "arena strong starts one");
+    let other = arena.share();
+    assert(arena.sharedState.strongCount() == 2, "arena strong two after share");
+    assert(arena.same(other), "arena same after share");
+    let fresh = new RtArena();
+    assert(!arena.same(fresh), "arena not same as fresh");
+    other.dropHandle();
+    assert(arena.sharedState.strongCount() == 1, "arena strong back to one");
+    let slot = arena.alloc(0, [RtValues.intOf(9)]);
+    let slow0 = arena.slowLocks();
+    let cls = arena.getClass(slot.slot, slot.epoch);
+    assert(cls.ok, "sole after drop reads");
+    assert(arena.slowLocks() == slow0, "sole after drop still fast");
+    assert(arena.releaseIfLast(slot.slot), "cleanup release");
+}
+
+test fn sharedHandleCountForcesSlowPath() {
+    let arena = new RtArena();
+    let slot = arena.alloc(0, [RtValues.intOf(1)]);
+    let other = arena.share();
+    let slow0 = arena.slowLocks();
+    let cls = arena.getClass(slot.slot, slot.epoch);
+    assert(cls.ok, "shared get works");
+    assert(arena.slowLocks() > slow0, "shared strong takes mutex");
+    let f = other.field(slot.slot, slot.epoch, 0);
+    assert(f.ok && f.value.a == 1, "shared handle reads same slot");
+    other.retain(slot.slot);
+    let c = arena.count(slot.slot);
+    assert(c.ok && c.value == 2, "shared retain visible");
+    assert(arena.releaseIfLast(slot.slot) == false, "release_if_last refuses at two");
+    other.dropHandle();
+    assert(arena.releaseIfLast(slot.slot), "sole again releases");
+}
+
+test fn decisionActiveTopNestedAndPanic() {
+    let s = new RtShared();
+    let top = s.enterAs(7, 1, false, true);
+    assert(RtShared.guardPathName(top.kind) == "active-top", "callback claim is active-top");
+    assert(s.activeToken() == 7 && s.depthVal() == 1, "active claimed depth one");
+    assert(s.fastHits() == 1, "active-top counts fast");
+    let nested = s.enterAs(7, 1, false, true);
+    assert(RtShared.guardPathName(nested.kind) == "active-nested", "same-thread callback nested");
+    assert(s.depthVal() == 2, "nested depth two");
+    let fast = s.enterAs(7, 2, false, false);
+    assert(RtShared.guardPathName(fast.kind) == "fast", "same-thread plain read is fast even shared");
+    assert(s.fastHits() == 2, "plain read inside active counts fast");
+    let panicMut = s.enterAs(7, 1, true, false);
+    assert(panicMut.kind == 4, "mutating inside active panics");
+    assert(panicMut.panicMsg == "reentrant interpreter heap access", "panic message exact");
+    assert(s.depthVal() == 2, "panic leaves depth");
+    fast.release();
+    nested.release();
+    assert(s.depthVal() == 1, "nested drop decrements");
+    top.release();
+    assert(s.activeToken() == 0 && s.depthVal() == 0 && !s.mutatingFlag(), "top drop clears claim");
+    top.release();
+    assert(s.depthVal() == 0, "double release is a no-op in the model");
+}
+
+test fn decisionMutatingClaimPanicsOnNestedRead() {
+    let s = new RtShared();
+    let top = s.enterAs(3, 1, true, true);
+    assert(RtShared.guardPathName(top.kind) == "active-top", "mutating callback claim");
+    assert(s.mutatingFlag(), "stored mutating flag set");
+    let read = s.enterAs(3, 1, false, false);
+    assert(read.kind == 4, "read inside mutating claim panics");
+    let nested = s.enterAs(3, 1, false, true);
+    assert(nested.kind == 4, "nested read inside mutating claim panics");
+    top.release();
+    let after = s.enterAs(3, 1, false, false);
+    assert(RtShared.guardPathName(after.kind) == "fast", "after release fast again");
+    after.release();
+}
+
+test fn decisionBlockedSpinAndLock() {
+    let s = new RtShared();
+    s.forceActive(9);
+    let blocked = s.enterAs(7, 1, false, false);
+    assert(RtShared.guardPathName(blocked.kind) == "blocked-spin", "other active blocks spin");
+    assert(s.slowLocks() == 0 && s.fastHits() == 0, "blocked counts nothing");
+    assert(s.lockLog.length() == 1 && s.lockLog[0] == "spin", "spin recorded once");
+    blocked.release();
+    assert(s.lockLog.length() == 1, "blocked release logs nothing");
+    s.forceActive(0);
+    s.forceLockHeld(true);
+    assert(s.lockHeld(), "injector holds modeled lock");
+    let blockedLock = s.enterAs(7, 2, false, false);
+    assert(RtShared.guardPathName(blockedLock.kind) == "blocked-lock", "held lock blocks");
+    assert(s.lockLog[s.lockLog.length() - 1] == "lockblocked", "lockblocked recorded");
+    s.forceLockHeld(false);
+    let slow = s.enterAs(7, 2, false, false);
+    assert(RtShared.guardPathName(slow.kind) == "slow", "free lock and shared strong is slow");
+    assert(s.slowLocks() == 1, "slow counted");
+    assert(s.ownerToken() == 0, "slow path never claims owner, owner=" + s.ownerToken().toString());
+    slow.release();
+    assert(!s.lockHeld(), "slow release unlocks");
+    assert(s.lockLog[s.lockLog.length() - 1] == "unlock", "unlock recorded last");
+}
+
+test fn decisionOwnerClaimSteals() {
+    let s = new RtShared();
+    let a = s.enterAs(5, 1, false, false);
+    assert(RtShared.guardPathName(a.kind) == "fast", "first claim fast");
+    assert(s.ownerToken() == 5, "owner five");
+    a.release();
+    let b = s.enterAs(6, 1, false, false);
+    assert(RtShared.guardPathName(b.kind) == "fast", "new sole thread fast");
+    assert(s.ownerToken() == 6, "owner stolen by new sole thread");
+    b.release();
+    s.forceOwner(6);
+    let c = s.enterAs(6, 1, false, true);
+    assert(RtShared.guardPathName(c.kind) == "active-top", "callback claim by recorded owner");
+    c.release();
+    let d = s.enterAs(8, 3, false, true);
+    assert(RtShared.guardPathName(d.kind) == "slow", "callback with strong over one is slow");
+    assert(s.activeToken() == 0, "failed callback claim restores active");
+    d.release();
+}
+
+test fn tableWithFieldsNestedCallback() {
+    let arena = new RtArena();
+    let slot = arena.alloc(0, [RtValues.intOf(11), RtValues.intOf(22)]);
+    let outer = arena.sharedState.enter(arena.sharedState.strongCount(), false, true);
+    assert(RtShared.guardPathName(outer.kind) == "active-top", "outer callback claim");
+    let inner = arena.withFields(slot.slot, slot.epoch);
+    assert(inner.ok && inner.fields.length() == 2, "nested with_fields reads");
+    assert(arena.sharedState.depthVal() == 1, "depth restored after nested guard");
+    outer.release();
+    let rel = arena.releaseIfLast(slot.slot);
+    assert(rel, "cleanup");
+}
+
+test fn tableWithLiveNestedMutatingPanics() {
+    let arrays = new RtArrayTable();
+    let id = arrays.allocWith([RtValues.intOf(1)]);
+    let outer = arrays.sharedState.enter(arrays.sharedState.strongCount(), false, true);
+    assert(RtShared.guardPathName(outer.kind) == "active-top", "outer read claim");
+    let live = arrays.withLive(id);
+    assert(!live.ok, "mutating callback inside read claim is refused");
+    assert(arrays.panicMsg == "reentrant interpreter heap access", "table records panic message");
+    outer.release();
+    let ok = arrays.withLive(id);
+    assert(ok.ok, "with_live works after release");
+    arrays.release(id);
+}
+
+test fn realMutexModeSlowRoundTrip() {
+    let s = RtShared.withRealMutex();
+    let g = s.enterAs(4, 2, false, false);
+    assert(RtShared.guardPathName(g.kind) == "slow", "real mode shared is slow");
+    assert(s.lockHeld(), "real mode lock held mirror set");
+    g.release();
+    assert(!s.lockHeld(), "real mode unlock mirror clear");
+    let f = s.enterAs(4, 1, false, false);
+    assert(RtShared.guardPathName(f.kind) == "fast", "real mode sole is fast");
+    f.release();
+    assert(s.fastHits() == 1 && s.slowLocks() == 1, "real mode counters");
+}

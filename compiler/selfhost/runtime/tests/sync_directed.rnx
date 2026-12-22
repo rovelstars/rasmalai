@@ -1,0 +1,75 @@
+//! Phase 10m directed tests for rtSyncFromAny (the
+//! rnx_array_sync_from_any port): null/elem0 no-ops, float
+//! narrowing only at elem 4, string retain-before-overwrite
+//! and release-old ordering, tail push without release, and
+//! shrink pop with release.
+import {
+    RtNativeArray,
+    RtNativeStr,
+} from "../lib";
+
+test fn syncNullAndZeroElemNoop() {
+    let dst = RtNativeArray.nullArray();
+    let events: Array<String> = [];
+    dst.scratch = 0;
+    dst.syncFromAny(events, [1, 2]);
+    assert(events.length() == 0 && dst.isNull, "null dst no-op");
+    let real = RtNativeArray.newArray(2, 0);
+    real.slots.push(7);
+    real.lenVal = 1;
+    real.scratch = 3;
+    real.syncFromAny(events, [9]);
+    assert(events.length() == 0 && real.slots[0] == 7 && real.lenVal == 1, "created elem zero no-op");
+}
+
+test fn syncFloatNarrowsOnlyAtElem4() {
+    let dst = RtNativeArray.newArray(2, 4);
+    dst.lenVal = 1;
+    let events: Array<String> = [];
+    // 1.5 f64 bits narrowed to f32 bits 0x3FF80000 = 1069547520
+    dst.scratch = 2;
+    dst.syncFromAny(events, [4609434218613702656]);
+    assert(dst.slots[0] == 1069547520, "float narrowed at elem4");
+    let dst8 = RtNativeArray.newArray(2, 8);
+    dst8.lenVal = 1;
+    dst8.scratch = 2;
+    dst8.syncFromAny(events, [4609434218613702656]);
+    assert(dst8.slots[0] == 4609434218613702656, "float full word at elem8");
+    assert(events.length() == 0, "non-string sync has no events");
+}
+
+test fn syncStrRetainReleaseOrderAndTail() {
+    let dst = RtNativeArray.newArray(4, 8);
+    dst.slots[0] = 41;
+    dst.slots[1] = 42;
+    dst.lenVal = 2;
+    let events: Array<String> = [];
+    dst.scratch = 3;
+    dst.syncFromAny(events, [7, 8, 9]);
+    assert(events.length() == 5, "two retains plus two releases, tail retain only");
+    assert(events[0] == "retain:7", "retain before overwrite one");
+    assert(events[1] == "release:41", "old released after write one");
+    assert(events[2] == "retain:8", "retain two");
+    assert(events[3] == "release:42", "old released two");
+    assert(events[4] == "retain:9", "tail retain without release");
+    assert(dst.lenVal == 3 && dst.slots[2] == 9, "tail pushed");
+    let events2: Array<String> = [];
+    dst.scratch = 3;
+    dst.syncFromAny(events2, [5]);
+    assert(events2.length() == 4, "shrink pops release two");
+    assert(events2[0] == "retain:5" && events2[1] == "release:7", "shared prefix order");
+    assert(events2[2] == "release:9", "first pop releases tail word");
+    assert(events2[3] == "release:8", "second pop releases next word");
+    assert(dst.lenVal == 1 && dst.slots[0] == 5, "shrunk to src len");
+}
+
+test fn syncIntMaskingByElem() {
+    let dst = RtNativeArray.newArray(2, 2);
+    dst.lenVal = 0;
+    let events: Array<String> = [];
+    dst.scratch = 0;
+    dst.syncFromAny(events, [70000, -1]);
+    assert(dst.lenVal == 2, "int tail pushed two");
+    assert(dst.slots[0] == (70000 & 65535), "elem2 mask on push");
+    assert(dst.slots[1] == 65535, "negative masked to elem bytes");
+}
