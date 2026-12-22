@@ -8900,3 +8900,315 @@ over the landed `RtInterpInvoke` code registry, or
 ranked item 4 (the interpreter GenRefOf/value_call
 arena decisions) if the exec-integration consumer
 prefers the machine-side pocket first.
+
+## Slice 10aj boundary (recorded before coding)
+
+Survey of `CLOSURE_CODE` in
+`compiler/runtime/src/native/collections.rs` (hosted lines
+4670 and 4918-4944; freestanding twin lines 7522 and
+7542-7551), its consumers in the hosted invoke family
+(lines 5025, 5043, 5066; freestanding twin 7652, 7670,
+7693), and its registration sites (`rnx_closure_register`
+called per compiled closure by the cranelift JIT
+(`compiler/cranelift/src/jit/compile.rs` line 2417) and
+the LLVM codegen (line 2090), both with epoch-tagged
+fids, plus `scheduler.rs` lines 964/983 and
+`native/futures.rs` line 346). Hosted policy, transcribed
+literally:
+
+1. The global registry is
+   `LazyLock<Mutex<BTreeMap<u64, usize>>>`, unbounded and
+   never evicted or removed from. `rnx_closure_register`
+   takes the lock poison-transparently
+   (`unwrap_or_else(|e| e.into_inner())`) and inserts,
+   overwriting any previous address. It never touches
+   the threadlocal cache.
+2. The threadlocal cache is a per-thread
+   `RefCell<BTreeMap<u64, usize>>`. `closure_code(fid)`
+   first probes the cache and returns a hit immediately
+   (the global lock is not taken, so poison is inert on
+   this path). On a cache miss it takes the global lock
+   (again poison-transparent) and reads the map. A
+   global hit fills the cache: if the cache already
+   holds 1024 entries it is cleared wholesale first,
+   then the new entry is inserted (so the cache holds
+   at most 1024 entries, and the insert that crosses
+   the bound starts from an empty cache). A global miss
+   is never cached (no negative entries), so unknown
+   fids consult the global map on every lookup.
+3. Consequences pinned as parity arms: fid 0 is an
+   ordinary key and address 0 an ordinary hit (presence
+   is map membership, as in the 10af registry); a
+   re-register does not invalidate a cached entry, so a
+   stale cached address keeps being served until a
+   later fill at 1024 entries clears it; the invoke
+   family's third step (`closure_code` between
+   `closure_args` and marshalling) answers
+   `unknown closure` exactly on a global miss that is
+   also a cache miss, and the cached path can answer a
+   hit the global map no longer holds (unreachable in
+   Rust today since entries are never removed).
+4. The freestanding twin registers identically into a
+   `SpinMutex<BTreeMap>` but `closure_code` is a direct
+   global read: no threadlocal cache, no fill, no
+   1024-clear, and no poison state (a spin mutex has
+   none). The observable difference is the re-register
+   arm: freestanding sees the new address immediately,
+   hosted can serve the stale cached one.
+5. Poison arms: the only lock sites are the hosted
+   register insert and the hosted global read, both
+   `into_inner` recoveries. Nothing fails closed. There
+   are no Rust `#[cfg(test)]` tests for the cache
+   surface (the one registration-adjacent test,
+   `union_contains_scheduler_registered_task_box`, drives
+   scheduler registration, not `closure_code`), so the
+   directed tests below are authored against the
+   transcribed semantics; concurrency arms (real threads
+   sharing the global map, per-thread cache isolation
+   across OS threads) stay Rust-side.
+
+Ranked item 4 from the 10ai queue (interpreter
+`GenRefOf` / `value_call` decay_this arena decisions)
+already landed in 10af as `RtInterpInvoke`
+(`valueCall`, `genRefOfValue`, `decaySnapshot`,
+`genRefGet` over `RtArena`); it is not re-landed here.
+Ranked item 5 (freestanding float spelling) is not
+adjacent to this pocket and stays deferred.
+
+Port shape, top-down:
+
+1. `RtClosureCodeCache` in `lib.rnx`: an explicit
+   instance model of the global map plus one thread's
+   threadlocal cache (insertion-ordered vectors with
+   presence separate from the address, counters for
+   global lookups, cache hits, cache fills and clears),
+   a `freestanding` mode flag selecting the twin policy,
+   and a modeled `poisoned` flag. The flag is consulted
+   at exactly the Rust lock sites (register insert,
+   global read) and the recovery is transparent in both
+   states, matching `into_inner`; the cache-hit path
+   never consults it, exactly as Rust never takes the
+   lock there. `lookup(fid)` returns a
+   `RtClosureCodeDecision` (hit, address, source
+   cache/global/none, whether this fill cleared, the
+   poison flag as modeled). `register(fid, addr)`
+   writes the global map only. Real threadlocal storage
+   and the real mutex stay substrate.
+2. Wiring into the 10af invoke chain without changing
+   its gated behavior: `RtClosureDescs` gains a
+   `codeCache` field built in its constructor,
+   `registerClosureCode` additionally writes the cache
+   pocket's global map (the cache is untouched by
+   registration, as in Rust), and the invoke preamble
+   is factored so the legacy path keeps its landed
+   answers byte for byte while new cached entries
+   (`invoke0Cached`, `invoke1Cached`,
+   `invokeManyCached`) run the identical decay, bad-box
+   and capture-resolution steps with the cache lookup
+   as step 3. The unknown outcome feeds the same
+   `unknown closure` decision, and a decay or bad
+   outcome never consults the cache (asserted through
+   the lookup counters).
+
+Out: real threadlocal/mutex substrate and OS-thread
+isolation, actual code execution behind a hit, the
+freestanding float spelling (item 5), any Rust edit
+(none expected).
+
+Equivalence: a Rust oracle under `target/10aj-out/`
+extracts the hosted `CLOSURE_CODE` /
+`rnx_closure_register` / `CLOSURE_CODE_CACHE` /
+`closure_code` block and the freestanding pair verbatim
+by anchor, with two named transforms: the freestanding
+`SpinMutex` becomes a std `Mutex` wrapper exposing the
+same `with`/`with_mut` surface (spinlock substrate), and
+poison is made real once at oracle startup (a thread
+panics holding the global lock, so every verbatim
+`into_inner` site runs against a genuinely poisoned
+mutex for the whole run) while the per-op modeled
+poison flag the drivers toggle is bookkeeping both
+sides record identically. Seeded corpora (register /
+lookup / poison-toggle / invoke-outcome / overwrite /
+burst-fill churn over a fid pool that includes 0 and
+unregistered fids, addresses that include 0) with
+in-test coverage counts, generation twice
+byte-identical, a throughput bench on both sides with
+equal checksums, and directed tests pinning the
+1024-entry clear boundary, the stale-cache arm, the
+no-negative-caching arm, and poison-transparent hit,
+miss and cache-hit outcomes.
+
+## Slice 10aj: CLOSURE_CODE threadlocal cache policy (landed)
+
+Landed disposition, top-down from the boundary above
+(ranked item 3; ranked item 4 was already landed in 10af
+as `RtInterpInvoke`, and ranked item 5, the freestanding
+float spelling, is not adjacent and stays deferred):
+
+1. `RtClosureCodeCache` and `RtClosureCodeDecision` in
+   `lib.rnx` (+204/-2 lines with item 2): the instance
+   model of the global map (insert-overwrite, unbounded,
+   never evicted) plus one thread's cache.
+   `lookup(fid)` transcribes `closure_code` branch for
+   branch (cache probe first with no global consult;
+   global read on miss; fill only on a global hit, with
+   the wholesale clear when the cache already holds
+   1024 entries; misses never cached) and returns the
+   hit flag, address, source (cache/global/none), the
+   cleared flag for this fill, and the modeled poison
+   flag. The freestanding mode drops the cache probe
+   and fill entirely, transcribing the `SpinMutex`
+   twin. The modeled `poisoned` flag is consulted only
+   where Rust takes the global lock (register insert,
+   global read) and the outcome is transparent in both
+   states, exactly the Rust `into_inner` recovery; the
+   cache-hit path never consults it. Presence is map
+   membership throughout, so fid 0 and registered
+   address 0 are ordinary hits. Counters (global
+   lookups, cache hits, fills, clears) make the policy
+   observable in dumps without changing any outcome.
+2. Invoke wiring. `RtClosureDescs` builds a
+   `codeCache` in its constructor and
+   `registerClosureCode` additionally writes the cache
+   pocket's global map (registration never touches the
+   cached side, as in Rust). The preamble is factored
+   into `invokePreambleShared(addr, useCache)` (and the
+   invoke1/invoke_many bodies likewise); the legacy
+   entries pass `false` and keep their landed answers
+   byte for byte, while `invoke0Cached` /
+   `invoke1Cached` / `invokeManyCached` pass `true` so
+   step 3 is the cache lookup feeding the same
+   `unknown closure` outcome. Decay and bad-box gates
+   precede the lookup in both modes, pinned by the
+   counters (neither consults the cache).
+
+Equivalence evidence:
+
+- The oracle (`target/10aj-out/oracle.rs`, generated by
+  `extract.py` from `driver_template.rs`; extraction
+  sources kept, binary and dumps removed) extracts the
+  hosted `CLOSURE_CODE`, `rnx_closure_register`,
+  `CLOSURE_CODE_CACHE` and `closure_code`, plus the
+  freestanding `SpinMutex` (verbatim, guard and impls
+  included) and `CLOSURE_CODE_FS` pair, verbatim by
+  anchor into hosted/freestanding modules. The hosted
+  mutex is genuinely poisoned at startup (a spawned
+  thread panics holding it), so every verbatim
+  `into_inner` site recovers from a real poisoned lock
+  for the whole run; the per-op modeled flag both
+  drivers toggle is bookkeeping recorded identically.
+  Per-case reset plus cache/global peeks over the
+  verbatim statics derive the modeled counters from
+  observable state. It generated
+  `tests/closurecode_fixtures/` (12 cases, seeds
+  `131000 + i * 104729`, 160 seeded ops each over 8
+  kinds: register, lookup, poison toggle,
+  invoke-outcome lookup, overwrite probe, 96-entry
+  burst fill, unknown probe, poison-set lookup; cases
+  0-5 hosted, 6-11 freestanding). Generation ran twice
+  byte-identical. `tests/closurecode_oracle.rnx`
+  recomputes all 12 cases byte for byte; the gated
+  direction (`RNX_10AJ_SIM_DUMP_DIR`) diffed identical
+  against the fixtures. Coverage counted from the
+  fixtures and asserted in-test: every kind fires at
+  least 80 times over 1,920 lines; cache hits 96,
+  global hits 569, misses 550, invoke dispatch 98 and
+  unknown 149, registered-zero-address hits 61,
+  poisoned-state lines 1,499, and the 1024-clear fired
+  (6 bursts crossed it mid-burst, 443 lines after the
+  first clear).
+- Directed tests in `tests/closure_code_cache.rnx` (8
+  tests): miss-then-fill-then-cache-hit with counter
+  pins, misses never cached, poison-transparent
+  outcomes on cache-hit, global-hit, miss and register
+  arms, the hosted stale-cache arm (re-register keeps
+  serving the cached address) against the freestanding
+  immediate-overwrite arm, fid-0/address-0 hits, the
+  exact 1024 boundary (1024 fills hold, the 1025th
+  clears wholesale to one entry, evicted fids refill
+  from the untouched global map), and the invoke-chain
+  wiring (cached dispatch and marshalling, stale cached
+  address against the legacy fresh read, unknown
+  outcome, decay/bad never consulting the cache). No
+  Rust `#[cfg(test)]` suite exists for this surface, so
+  there is nothing to port 1:1; the concurrent and
+  cross-thread arms stay Rust-side (named in the
+  boundary).
+- Regression: bounded `rnx test --project runtime`
+  passes 609 tests observed (598 prior + 8 directed +
+  2 oracle + 1 bench; first attempt produced no summary
+  inside its 120 s bound under load, the one allowed
+  rerun passed in about 35 s). Gated 10af dumps
+  regenerated and diffed identical, so the preamble
+  factoring and the registration side-write are
+  fixture-neutral (the legacy path never consults the
+  cache). No Rust sources were touched.
+
+Perf: same op sequence on both sides (3,000 registered
+fids, then 50,000 lookups rotating `(i*37) % 3000` with
+an overwrite every 1,000th round, poison flag set,
+checksums folded over fid/address/source/cleared/hit
+and the four counters). Rust oracle bench mode: loop
+about 6 ms, checksum `-5712930299128375118`. rnx bench
+(`tests/bench_closure_code_cache.rnx`, JIT): about
+1.1 s single-test time, checksum identical. The modeled
+vectors scan linearly where the Rust maps are trees, so
+the gap is the known model cost; the rounds are mostly
+cache fills after each clear.
+
+Deviations and findings:
+
+- The first corpus draft used 48-entry bursts and never
+  crossed the 1024 bound in any case (max cache length
+  1015), which would have left the clear arm to the
+  directed test alone. Bursts went to 96 entries on
+  both drivers; six bursts now cross the bound
+  mid-burst and the directed test pins the exact
+  boundary.
+- Hosted stale reads are the parity-relevant behavior
+  the 10af registry could not express: after a
+  re-register, the legacy invoke reads the new address
+  while the cached invoke keeps serving the old one
+  until a clear. Both answers are pinned in one
+  directed test so the divergence is deliberate, not
+  drift.
+- The modeled poison flag is per-op bookkeeping: real
+  Rust poison is irreversible, so the oracle poisons
+  the real mutex once and recovers through it for the
+  whole run, while each driver records its own toggled
+  flag in the dumps. The directed tests toggle the flag
+  both ways on every arm; the oracle proves the
+  recovery against a genuinely poisoned lock.
+- No Rust sources were touched and no minimal hook was
+  needed. The `benches/*.rnx` tweaks and the parallel
+  `rustdep/` work in the tree are untouched.
+
+Files: `lib.rnx` (+204/-2 lines: `RtClosureCodeCache`,
+`RtClosureCodeDecision`, the `RtClosureDescs` code
+cache field, registration side-write and cached invoke
+entries), `tests/closure_code_cache.rnx` (168),
+`tests/closurecode_oracle.rnx` (201), `tests/
+bench_closure_code_cache.rnx` (49), `tests/
+closurecode_fixtures/` (12 files), this README section
+(boundary plus landed).
+Verification: bounded full runtime suite (609 passed
+observed), gated 10af/10aj dumps identical, oracle
+generation twice byte-identical, `rnx fmt --check`
+clean on touched files. No Rust tiers were needed (no
+Rust touched).
+
+Deferred, named: ranked item 5 (freestanding float
+spelling), ranked items 6-7 (type-name registry
+decisions, box-identity unification in the 10x/10z
+sims), machine/exec pretty dispatch over real fds,
+interpreter body execution and native `closure_call`
+execution behind a cache hit, real threadlocal/mutex
+substrate and cross-thread cache isolation, and the
+substrate/decision items (ii)/(iii) in the 10ai
+boundary.
+
+Recommended 10ak: ranked item 5, the freestanding
+float spelling variant over the landed pretty float
+arms (a build-flag parameter on one formatting path),
+or ranked item 6 (type-name registry decisions) if a
+consumer needs the registry surface first.

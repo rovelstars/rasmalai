@@ -25602,6 +25602,170 @@ export class RtClosureDesc {
     }
 }
 
+export class RtClosureCodeDecision {
+    let hit: Bool;
+    let addr: Int;
+    let fromCache: Bool;
+    let cleared: Bool;
+    let poisoned: Bool;
+
+    init(hitIn: Bool, addrIn: Int, fromCacheIn: Bool, clearedIn: Bool, poisonedIn: Bool) {
+        this.hit = hitIn;
+        this.addr = addrIn;
+        this.fromCache = fromCacheIn;
+        this.cleared = clearedIn;
+        this.poisoned = poisonedIn;
+    }
+
+    fn text(): String {
+        let src = "none";
+        if this.hit {
+            if this.fromCache {
+                src = "cache";
+            } else {
+                src = "global";
+            }
+        }
+        let h = "0";
+        if this.hit {
+            h = "1";
+        }
+        let cl = "0";
+        if this.cleared {
+            cl = "1";
+        }
+        let po = "0";
+        if this.poisoned {
+            po = "1";
+        }
+        return "code:hit=" + h + ":addr=" + this.addr.toString() + ":src=" + src + ":clr=" + cl + ":pois=" + po;
+    }
+}
+
+export class RtClosureCodeCache {
+    let freestanding: Bool;
+    let poisoned: Bool;
+    let gFid: Array<Int>;
+    let gAddr: Array<Int>;
+    let cFid: Array<Int>;
+    let cAddr: Array<Int>;
+    let globalLookups: Int;
+    let cacheHits: Int;
+    let cacheFills: Int;
+    let clears: Int;
+
+    init(freestandingIn: Bool) {
+        this.freestanding = freestandingIn;
+        this.poisoned = false;
+        this.gFid = [];
+        this.gAddr = [];
+        this.cFid = [];
+        this.cAddr = [];
+        this.globalLookups = 0;
+        this.cacheHits = 0;
+        this.cacheFills = 0;
+        this.clears = 0;
+    }
+
+    fn setPoisoned(b: Bool): Void {
+        this.poisoned = b;
+    }
+
+    fn globalFind(fid: Int): Int {
+        let i = 0;
+        while i < this.gFid.length() {
+            if this.gFid[i] == fid {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn cacheFind(fid: Int): Int {
+        let i = 0;
+        while i < this.cFid.length() {
+            if this.cFid[i] == fid {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn register(fid: Int, addr: Int): Void {
+        let at = this.globalFind(fid);
+        if at >= 0 {
+            this.gAddr[at] = addr;
+            return;
+        }
+        this.gFid.push(fid);
+        this.gAddr.push(addr);
+    }
+
+    fn lookup(fid: Int): RtClosureCodeDecision {
+        if !this.freestanding {
+            let at = this.cacheFind(fid);
+            if at >= 0 {
+                this.cacheHits = this.cacheHits + 1;
+                return new RtClosureCodeDecision(true, this.cAddr[at], true, false, this.poisoned);
+            }
+        }
+        this.globalLookups = this.globalLookups + 1;
+        let g = this.globalFind(fid);
+        if g < 0 {
+            return new RtClosureCodeDecision(false, -1, false, false, this.poisoned);
+        }
+        let addr = this.gAddr[g];
+        if this.freestanding {
+            return new RtClosureCodeDecision(true, addr, false, false, this.poisoned);
+        }
+        this.cacheFills = this.cacheFills + 1;
+        let cleared = false;
+        if this.cFid.length() >= 1024 {
+            this.cFid = [];
+            this.cAddr = [];
+            this.clears = this.clears + 1;
+            cleared = true;
+        }
+        this.cFid.push(fid);
+        this.cAddr.push(addr);
+        return new RtClosureCodeDecision(true, addr, false, cleared, this.poisoned);
+    }
+
+    fn globalKnown(fid: Int): Bool {
+        return this.globalFind(fid) >= 0;
+    }
+
+    fn globalAddrOf(fid: Int): Int {
+        let at = this.globalFind(fid);
+        if at >= 0 {
+            return this.gAddr[at];
+        }
+        return -1;
+    }
+
+    fn cacheKnown(fid: Int): Bool {
+        return this.cacheFind(fid) >= 0;
+    }
+
+    fn cacheAddrOf(fid: Int): Int {
+        let at = this.cacheFind(fid);
+        if at >= 0 {
+            return this.cAddr[at];
+        }
+        return -1;
+    }
+
+    fn stateText(): String {
+        let po = "0";
+        if this.poisoned {
+            po = "1";
+        }
+        return "glen=" + this.gFid.length().toString() + " clen=" + this.cFid.length().toString() + " gl=" + this.globalLookups.toString() + " ch=" + this.cacheHits.toString() + " cf=" + this.cacheFills.toString() + " clrs=" + this.clears.toString() + " pois=" + po;
+    }
+}
+
 export class RtClosureDescs {
     let model: RtHeapModel;
     let freestanding: Bool;
@@ -25621,6 +25785,7 @@ export class RtClosureDescs {
     let events: Array<String>;
     let codeFid: Array<Int>;
     let codeAddr: Array<Int>;
+    let codeCache: RtClosureCodeCache;
     let capStrAddr: Array<Int>;
     let capStrBytes: Array<Array<Int>>;
     let boxAllocFail: Bool;
@@ -25644,6 +25809,7 @@ export class RtClosureDescs {
         this.events = [];
         this.codeFid = [];
         this.codeAddr = [];
+        this.codeCache = new RtClosureCodeCache(freestanding);
         this.capStrAddr = [];
         this.capStrBytes = [];
         this.boxAllocFail = false;
@@ -25930,6 +26096,7 @@ export class RtClosureDescs {
     }
 
     fn registerClosureCode(fid: Int, addr: Int): Void {
+        this.codeCache.register(fid, addr);
         let i = 0;
         while i < this.codeFid.length() {
             if this.codeFid[i] == fid {
@@ -25965,6 +26132,10 @@ export class RtClosureDescs {
     }
 
     fn invokePreamble(addr: Int): RtInvokeDecision {
+        return this.invokePreambleShared(addr, false);
+    }
+
+    fn invokePreambleShared(addr: Int, useCache: Bool): RtInvokeDecision {
         let dec = new RtInvokeDecision(RT_INV_DISPATCH, -1, -1, false, -1, [], "");
         let at = this.boxIndexOf(addr);
         if at >= 0 {
@@ -25995,6 +26166,17 @@ export class RtClosureDescs {
             i = i + 1;
         }
         dec.args = caps;
+        if useCache {
+            let look = this.codeCache.lookup(dec.fid);
+            if !look.hit {
+                dec.kind = RT_INV_UNKNOWN;
+                dec.msg = "unknown closure";
+                return dec;
+            }
+            dec.codeKnown = true;
+            dec.codeAddr = look.addr;
+            return dec;
+        }
         if !this.closureCodeKnown(dec.fid) {
             dec.kind = RT_INV_UNKNOWN;
             dec.msg = "unknown closure";
@@ -26009,8 +26191,20 @@ export class RtClosureDescs {
         return this.invokePreamble(addr);
     }
 
+    fn invoke0Cached(addr: Int): RtInvokeDecision {
+        return this.invokePreambleShared(addr, true);
+    }
+
     fn invoke1(addr: Int, arg: Int): RtInvokeDecision {
-        let dec = this.invokePreamble(addr);
+        return this.invoke1Shared(addr, arg, false);
+    }
+
+    fn invoke1Cached(addr: Int, arg: Int): RtInvokeDecision {
+        return this.invoke1Shared(addr, arg, true);
+    }
+
+    fn invoke1Shared(addr: Int, arg: Int, useCache: Bool): RtInvokeDecision {
+        let dec = this.invokePreambleShared(addr, useCache);
         if dec.kind != RT_INV_DISPATCH {
             return dec;
         }
@@ -26031,7 +26225,15 @@ export class RtClosureDescs {
     }
 
     fn invokeMany(addr: Int, argv: Array<Int>, argc: Int, argvNull: Bool): RtInvokeDecision {
-        let dec = this.invokePreamble(addr);
+        return this.invokeManyShared(addr, argv, argc, argvNull, false);
+    }
+
+    fn invokeManyCached(addr: Int, argv: Array<Int>, argc: Int, argvNull: Bool): RtInvokeDecision {
+        return this.invokeManyShared(addr, argv, argc, argvNull, true);
+    }
+
+    fn invokeManyShared(addr: Int, argv: Array<Int>, argc: Int, argvNull: Bool, useCache: Bool): RtInvokeDecision {
+        let dec = this.invokePreambleShared(addr, useCache);
         if dec.kind != RT_INV_DISPATCH {
             return dec;
         }

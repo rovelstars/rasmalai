@@ -1,0 +1,49 @@
+//! Phase 10aj perf smoke: closure code cache lookup
+//! throughput (50,000 lookups over 3,000 registered fids,
+//! cache fills/clears churn, periodic overwrites)
+//! against the Rust oracle bench mode under
+//! target/10aj-out/ (same op sequence, checksum asserted
+//! equal to the oracle value).
+import { RtClosureCodeCache } from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchClosureCodeCache(): Void {
+    let c = new RtClosureCodeCache(false);
+    let fid = 0;
+    while fid < 3000 {
+        c.register(fid, 5000 + fid * 3);
+        fid = fid + 1;
+    }
+    c.setPoisoned(true);
+    let chk: Int = 0;
+    let start = Clock.mono();
+    let i = 0;
+    while i < 50000 {
+        let f = (i * 37) % 3000;
+        let d = c.lookup(f);
+        let hit = 0;
+        if d.hit {
+            hit = 1;
+        }
+        let fc = 0;
+        if d.fromCache {
+            fc = 5;
+        }
+        let cl = 0;
+        if d.cleared {
+            cl = 9;
+        }
+        chk = (chk * 1099511628211) ^ ((f * 31) + (d.addr * 7) + fc + cl + hit);
+        if i % 1000 == 999 {
+            c.register(f, 900000 + i);
+        }
+        i = i + 1;
+    }
+    chk = (chk * 1099511628211) ^ c.globalLookups;
+    chk = (chk * 1099511628211) ^ c.cacheHits;
+    chk = (chk * 1099511628211) ^ c.cacheFills;
+    chk = (chk * 1099511628211) ^ c.clears;
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("closure code cache bench iters=50000 checksum=" + chk.toString() + " ms=" + elapsed.toString());
+    assert(chk == -5712930299128375118, "bench checksum matches the Rust oracle");
+}

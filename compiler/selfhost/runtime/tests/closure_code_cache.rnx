@@ -1,0 +1,168 @@
+//! Phase 10aj directed tests: the CLOSURE_CODE cache
+//! policy pocket (RtClosureCodeCache) over the global
+//! registry and one thread's cache. No Rust unit tests
+//! exist for this surface (the 10aj boundary names why),
+//! so these pin the transcribed collections.rs semantics
+//! directly: cache-first lookup, fills on global hits
+//! only, the 1024-entry wholesale clear, stale reads
+//! after re-register on the hosted path, immediate
+//! reads on the freestanding path, and
+//! poison-transparent outcomes on hit, miss and
+//! cache-hit arms (the modeled poison flag is consulted
+//! at the Rust lock sites and recovered either way).
+import {
+    RtClosureCodeCache,
+    RtClosureDescs,
+    RtGenRefs,
+    RtHeapModel
+} from "../lib";
+
+test fn missThenFillThenCacheHit(): Void {
+    let c = new RtClosureCodeCache(false);
+    let miss = c.lookup(7);
+    assert(!miss.hit && miss.addr == -1 && !miss.fromCache, "unknown fid misses globally");
+    assert(c.globalLookups == 1 && c.cacheHits == 0 && c.cFid.length() == 0, "miss consulted global and cached nothing");
+    c.register(7, 100);
+    let fill = c.lookup(7);
+    assert(fill.hit && fill.addr == 100 && !fill.fromCache && !fill.cleared, "first hit fills from global");
+    assert(c.globalLookups == 2 && c.cacheFills == 1 && c.cFid.length() == 1, "fill counted and stored");
+    let hit = c.lookup(7);
+    assert(hit.hit && hit.addr == 100 && hit.fromCache, "second hit serves the cache");
+    assert(c.globalLookups == 2 && c.cacheHits == 1 && c.cacheFills == 1, "cache hit skips the global map");
+}
+
+test fn missesAreNeverCached(): Void {
+    let c = new RtClosureCodeCache(false);
+    c.lookup(4242);
+    c.lookup(4242);
+    c.lookup(4242);
+    assert(c.globalLookups == 3 && c.cacheHits == 0 && c.cFid.length() == 0, "every miss reconsults the global map");
+    c.register(4242, 55);
+    let d = c.lookup(4242);
+    assert(d.hit && d.addr == 55 && !d.fromCache, "registered after misses fills from global");
+}
+
+test fn poisonTransparentOnEveryArm(): Void {
+    let c = new RtClosureCodeCache(false);
+    c.register(7, 100);
+    let pre = c.lookup(7);
+    assert(pre.hit && pre.addr == 100 && !pre.poisoned, "clean fill before poison");
+    c.setPoisoned(true);
+    let cached = c.lookup(7);
+    assert(cached.hit && cached.addr == 100 && cached.fromCache && cached.poisoned, "poisoned cache hit unchanged (lock never taken)");
+    c.register(8, 200);
+    assert(c.globalAddrOf(8) == 200, "poisoned register insert recovered");
+    let fill = c.lookup(8);
+    assert(fill.hit && fill.addr == 200 && !fill.fromCache && fill.poisoned, "poisoned global hit fills identically");
+    let miss = c.lookup(999);
+    assert(!miss.hit && miss.addr == -1 && miss.poisoned, "poisoned miss stays a miss");
+    assert(c.cFid.length() == 2, "poisoned fill still populated the cache");
+    c.setPoisoned(false);
+    let again = c.lookup(8);
+    assert(again.hit && again.addr == 200 && again.fromCache && !again.poisoned, "clean cache hit after poison clears");
+    let miss2 = c.lookup(999);
+    assert(!miss2.hit && !miss2.poisoned, "clean miss matches poisoned miss");
+}
+
+test fn staleCacheAfterReRegisterHosted(): Void {
+    let c = new RtClosureCodeCache(false);
+    c.register(5, 111);
+    let first = c.lookup(5);
+    assert(first.addr == 111 && !first.fromCache, "first lookup fills 111");
+    c.register(5, 222);
+    assert(c.globalAddrOf(5) == 222, "global map holds the overwrite");
+    let stale = c.lookup(5);
+    assert(stale.hit && stale.addr == 111 && stale.fromCache, "hosted lookup keeps serving the stale cached address");
+    assert(c.globalLookups == 1, "stale arm never reconsults global");
+}
+
+test fn freestandingSeesOverwriteImmediately(): Void {
+    let c = new RtClosureCodeCache(true);
+    c.register(5, 111);
+    let first = c.lookup(5);
+    assert(first.hit && first.addr == 111 && !first.fromCache, "freestanding first lookup is global");
+    c.register(5, 222);
+    let second = c.lookup(5);
+    assert(second.hit && second.addr == 222 && !second.fromCache, "freestanding lookup sees the overwrite at once");
+    assert(c.cFid.length() == 0 && c.cacheHits == 0 && c.cacheFills == 0, "freestanding never populates a cache");
+    assert(c.globalLookups == 2, "freestanding consults global every time");
+    let miss = c.lookup(77);
+    assert(!miss.hit && c.globalLookups == 3, "freestanding miss also global");
+}
+
+test fn registeredZeroAddressAndZeroFidHit(): Void {
+    let c = new RtClosureCodeCache(false);
+    c.register(0, 0);
+    let d = c.lookup(0);
+    assert(d.hit && d.addr == 0 && !d.fromCache, "fid zero with address zero is a global hit");
+    let d2 = c.lookup(0);
+    assert(d2.hit && d2.addr == 0 && d2.fromCache, "address zero cached hit stays a hit");
+    let miss = c.lookup(1);
+    assert(!miss.hit, "unregistered fid one still misses");
+}
+
+test fn clearAt1024Entries(): Void {
+    let c = new RtClosureCodeCache(false);
+    let i = 0;
+    while i < 1025 {
+        c.register(i, 10000 + i);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 1024 {
+        let d = c.lookup(j);
+        assert(d.hit && d.addr == 10000 + j && !d.fromCache && !d.cleared, "fills before the bound do not clear");
+        j = j + 1;
+    }
+    assert(c.cFid.length() == 1024 && c.clears == 0 && c.cacheFills == 1024, "cache holds exactly 1024 before the crossing fill");
+    let cross = c.lookup(1024);
+    assert(cross.hit && cross.addr == 11024 && !cross.fromCache && cross.cleared, "the 1025th fill clears first");
+    assert(c.cFid.length() == 1 && c.clears == 1, "clear empties then inserts the one entry");
+    assert(!c.cacheKnown(0) && c.cacheKnown(1024), "pre-clear entries evicted wholesale");
+    let refil = c.lookup(0);
+    assert(refil.hit && refil.addr == 10000 && !refil.fromCache && !refil.cleared, "evicted fid refills from global");
+    assert(c.cFid.length() == 2 && c.globalKnown(0), "global map untouched by the clear");
+    let hit = c.lookup(1024);
+    assert(hit.hit && hit.fromCache, "surviving entry hits cache after clear");
+}
+
+test fn invokeCachedWiringMirrorsLegacyChain(): Void {
+    let model = new RtHeapModel(false, true);
+    model.enableGenTable(false);
+    let cls = new RtClosureDescs(model, false);
+    let gen = new RtGenRefs(model);
+    cls.registerClosureCode(9, 555000111);
+    let box = cls.newBox(9, 2);
+    cls.closureSet(box, 0, 0, 42, 0, 0, 0, 0);
+    cls.closureSet(box, 1, 0, 43, 0, 0, 0, 0);
+    let dec = cls.invoke0Cached(box);
+    assert(dec.outcomeName() == "dispatch" && dec.codeKnown && dec.codeAddr == 555000111, "cached invoke dispatches with the global address");
+    assert(dec.args.length() == 2 && dec.args[0] == 42 && dec.args[1] == 43, "captures resolved before lookup as in legacy");
+    assert(cls.codeCache.globalLookups == 1 && cls.codeCache.cacheHits == 0, "first cached invoke fills from global");
+    let dec2 = cls.invoke1Cached(box, 7);
+    assert(dec2.outcomeName() == "dispatch" && dec2.args.length() == 3 && dec2.args[0] == 7, "invoke1 cached marshals identically");
+    assert(cls.codeCache.globalLookups == 1 && cls.codeCache.cacheHits == 1, "second cached invoke hits the cache");
+    let legacy = cls.invoke0(box);
+    assert(legacy.outcomeName() == "dispatch" && legacy.codeAddr == 555000111, "legacy path agrees while cache is fresh");
+    cls.registerClosureCode(9, 999);
+    let stale = cls.invoke0Cached(box);
+    assert(stale.codeAddr == 555000111, "cached invoke serves the stale address after re-register");
+    let fresh = cls.invoke0(box);
+    assert(fresh.codeAddr == 999, "legacy invoke reads the overwritten global registry");
+    let ghost = cls.newBox(777, 1);
+    cls.closureSet(ghost, 0, 0, 1, 0, 0, 0, 0);
+    let unk = cls.invoke0Cached(ghost);
+    assert(unk.outcomeName() == "unknown" && unk.msg == "unknown closure", "cache miss feeds the unknown outcome");
+    let target = cls.model.allocObj(1, 0);
+    let packed = gen.createGenRef(target, 0);
+    gen.invalidateGenRef(target);
+    let deadBox = cls.newBox(778, 1);
+    cls.closureSet(deadBox, 0, 9, packed, 0, 0, 0, 0);
+    let glBefore = cls.codeCache.globalLookups;
+    let chBefore = cls.codeCache.cacheHits;
+    let decay = cls.invoke0Cached(deadBox);
+    assert(decay.outcomeName() == "decay", "decay gate precedes the cache lookup");
+    let bad = cls.invoke0Cached(0);
+    assert(bad.outcomeName() == "bad" && bad.msg == "bad closure", "bad box precedes the cache lookup");
+    assert(cls.codeCache.globalLookups == glBefore && cls.codeCache.cacheHits == chBefore, "decay and bad never consult the cache");
+}
