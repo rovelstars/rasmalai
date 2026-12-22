@@ -93,3 +93,15 @@ export {
     writeDeterministicArchive,
     linkStaticBytes
 } from "./native";
+export {
+    MachArch,
+    MachObject,
+    MachSection,
+    MachSymbol,
+    MachReloc,
+    MachLinkResult,
+    Tbd,
+    parseMachObject,
+    parseTbd,
+    linkMachBytes
+} from "./macho";

@@ -1,0 +1,2673 @@
+//! Mach-O writer ported from `compiler/linker/src/macho.rs`.
+//!
+//! The 64-bit Mach-O pipeline runs merge, symbol collection, import
+//! classification, segment layout, import stub assignment, relocation
+//! application (Mach-O chained fixup inputs for rebase and bind tables),
+//! symbol/string table building, and output emission. Path-based inputs
+//! (`ObjectPath`, `LibraryPath`, the mmap reader) and the file write are
+//! deferred: the entry takes in-memory bytes and returns the image, the
+//! same shape as the ELF facade. Errors are plain `String` payloads.
+import { ByteBuffer } from "@std/bytes";
+import {
+    Map,
+    Set,
+    sortInPlaceBy
+} from "@std/collections";
+import { sha256 } from "@std/crypto";
+import {
+    Bytes,
+    alignUpU64,
+    cmpString,
+    cmpU64,
+    copyBytesInto,
+    decString,
+    divCeil,
+    getU32LE,
+    hexU,
+    indexOfName,
+    padU64,
+    putU16LE,
+    putU32LE,
+    putU64LE,
+    signExtend32,
+    trimEndChars,
+    trimEndNul
+} from "./bytesx";
+
+const MH_MAGIC_64: Int = 0xfeedfacf;
+const MH_OBJECT: Int = 1;
+const MH_EXECUTE: Int = 2;
+const CPU_TYPE_X86_64: Int = 0x01000007;
+const CPU_TYPE_ARM64: Int = 0x0100000c;
+const CPU_SUBTYPE_X86_64_ALL: Int = 0x80000003;
+const CPU_SUBTYPE_ARM64_ALL: Int = 0;
+
+const LC_SEGMENT_64: Int = 0x19;
+const LC_SYMTAB: Int = 0x2;
+const LC_DYSYMTAB: Int = 0xb;
+const LC_LOAD_DYLINKER: Int = 0xe;
+const LC_LOAD_DYLIB: Int = 0xc;
+const LC_MAIN: Int = 0x80000028;
+const LC_BUILD_VERSION: Int = 0x32;
+const LC_DYLD_INFO_ONLY: Int = 0x80000022;
+const LC_CODE_SIGNATURE: Int = 0x1d;
+
+const S_ZEROFILL: Int = 0x1;
+const S_THREAD_LOCAL_REGULAR: Int = 0x11;
+const S_THREAD_LOCAL_ZEROFILL: Int = 0x12;
+const S_THREAD_LOCAL_VARIABLES: Int = 0x13;
+const S_ATTR_PURE_INSTRUCTIONS: Int = 0x80000000;
+const S_ATTR_SOME_INSTRUCTIONS: Int = 0x00000400;
+
+const N_STAB: Int = 0xe0;
+const N_TYPE: Int = 0x0e;
+const N_EXT: Int = 0x01;
+const N_UNDF: Int = 0x0;
+const N_ABS: Int = 0x2;
+const N_SECT: Int = 0xe;
+const N_WEAK_REF: Int = 0x0040;
+const N_WEAK_DEF: Int = 0x0080;
+
+const BASE_ADDR: Int = 0x100000000;
+const PAGEZERO_SIZE: Int = 0x100000000;
+
+export enum MachArch {
+    Arm64,
+    X86_64
+}
+
+fn archCpuType(arch: MachArch): Int {
+    if arch == MachArch.Arm64 {
+        return CPU_TYPE_ARM64;
+    }
+    return CPU_TYPE_X86_64;
+}
+
+fn archCpuSubtype(arch: MachArch): Int {
+    if arch == MachArch.Arm64 {
+        return CPU_SUBTYPE_ARM64_ALL;
+    }
+    return CPU_SUBTYPE_X86_64_ALL;
+}
+
+fn archPageSize(arch: MachArch): Int {
+    if arch == MachArch.Arm64 {
+        return 0x4000;
+    }
+    return 0x1000;
+}
+
+fn archMinVersion(arch: MachArch): Int {
+    if arch == MachArch.Arm64 {
+        return 0x000b0000;
+    }
+    return 0x000a0f00;
+}
+
+fn archStubSize(arch: MachArch): Int {
+    if arch == MachArch.Arm64 {
+        return 12;
+    }
+    return 6;
+}
+
+fn sectionType(flags: Int): Int {
+    return flags & 0xff;
+}
+
+fn isThreadData(flags: Int): Bool {
+    let st = sectionType(flags);
+    return st == S_THREAD_LOCAL_REGULAR || st == S_THREAD_LOCAL_ZEROFILL;
+}
+
+fn isThreadVars(flags: Int): Bool {
+    return sectionType(flags) == S_THREAD_LOCAL_VARIABLES;
+}
+
+fn readU32At(data: ByteBuffer, at: Int): Int throws {
+    if at < 0 || at + 4 > data.length() {
+        throw "truncated Mach-O field";
+    }
+    let v = data.readUInt8(at) | (data.readUInt8(at + 1) << 8) | (data.readUInt8(at + 2) << 16) | (data.readUInt8(at + 3) << 24);
+    return v & 4294967295;
+}
+
+fn readU64At(data: ByteBuffer, at: Int): Int throws {
+    if at < 0 || at + 8 > data.length() {
+        throw "truncated Mach-O field";
+    }
+    let v = 0;
+    let i = 7;
+    while i >= 0 {
+        v = (v << 8) | data.readUInt8(at + i);
+        i = i - 1;
+    }
+    return v;
+}
+
+fn readI32At(data: ByteBuffer, at: Int): Int throws {
+    return signExtend32(readU32At(data, at));
+}
+
+fn readU32Bytes(data: Bytes, at: Int): Int throws {
+    if at < 0 || at + 4 > data.len() {
+        throw "truncated Mach-O field";
+    }
+    return getU32LE(data, at);
+}
+
+fn bytesTextRange(data: Bytes, at: Int, len: Int): String {
+    let all = data.asArray();
+    let sub: Array<Int> = [];
+    let i = 0;
+    while i < len {
+        sub.push(all[at + i]);
+        i = i + 1;
+    }
+    return ByteBuffer.fromArray(sub).readString(0, len);
+}
+
+fn cstrBytes(data: Bytes, at: Int): String throws {
+    let n = data.len();
+    if at > n {
+        throw "string out of range";
+    }
+    let end = at;
+    while end < n && data.get(end) != 0 {
+        end = end + 1;
+    }
+    return bytesTextRange(data, at, end - at);
+}
+
+fn trimEndZeroSpace(text: String): String {
+    let n = text.length();
+    while n > 0 {
+        let c = text.charCodeAt(n - 1);
+        if c != 0 && c != 32 {
+            break;
+        }
+        n = n - 1;
+    }
+    return text.slice(0, n);
+}
+
+fn name16At(data: ByteBuffer, at: Int): String throws {
+    let text = data.slice(at, at + 16).readString(0, 16);
+    return trimEndZeroSpace(text);
+}
+
+fn putU32BE(b: Bytes, at: Int, v: Int) {
+    b.set(at, v >>> 24);
+    b.set(at + 1, v >>> 16);
+    b.set(at + 2, v >>> 8);
+    b.set(at + 3, v);
+}
+
+fn emitU32(out: Bytes, v: Int) {
+    let at = out.len();
+    out.resizeZeros(at + 4);
+    putU32LE(out, at, v);
+}
+
+fn emitU64(out: Bytes, v: Int) {
+    let at = out.len();
+    out.resizeZeros(at + 8);
+    putU64LE(out, at, v);
+}
+
+fn emitName16(out: Bytes, name: String) {
+    let at = out.len();
+    out.resizeZeros(at + 16);
+    let i = 0;
+    while i < name.length() && i < 16 {
+        out.set(at + i, name.charCodeAt(i));
+        i = i + 1;
+    }
+}
+
+fn pushUleb(out: Bytes, value: Int) {
+    let v = value;
+    while true {
+        let byte = v & 127;
+        v = v >>> 7;
+        if v != 0 {
+            byte = byte | 128;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn adrpWord(place: Int, target: Int): Int {
+    let delta = ((target & -4096) - (place & -4096)) >> 12;
+    let imm = delta & 0x1fffff;
+    return 0x90000000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | 16;
+}
+
+fn ldr64Word(slot: Int): Int {
+    let imm = (slot & 0xfff) >> 3;
+    return 0xf9400210 | (imm << 10);
+}
+
+fn readWidth(data: Bytes, at: Int, width: Int): Int throws {
+    if at < 0 || at + width > data.len() {
+        throw "relocation field out of range";
+    }
+    let v = 0;
+    let i = 0;
+    while i < width {
+        v = v | (data.get(at + i) << (i * 8));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn writeWidth(data: Bytes, at: Int, width: Int, v: Int) throws {
+    if at < 0 || at + width > data.len() {
+        throw "relocation field out of range";
+    }
+    let i = 0;
+    while i < width {
+        data.set(at + i, v >>> (i * 8));
+        i = i + 1;
+    }
+}
+
+fn adhocSignature(file: Bytes, signatureOffset: Int): Bytes {
+    let codeLimit = signatureOffset;
+    let slots = divCeil(codeLimit, 4096);
+    let identOffset = 48;
+    let hashOffset = 48 + 3 + 1;
+    let cdSize = hashOffset + slots * 32;
+    let cd = new Bytes(cdSize);
+    putU32BE(cd, 0, 0xfade0c02);
+    putU32BE(cd, 4, cdSize);
+    putU32BE(cd, 8, 0x20100);
+    putU32BE(cd, 12, 2);
+    putU32BE(cd, 16, hashOffset);
+    putU32BE(cd, 20, identOffset);
+    putU32BE(cd, 24, 0);
+    putU32BE(cd, 28, slots);
+    putU32BE(cd, 32, codeLimit);
+    cd.set(36, 32);
+    cd.set(37, 2);
+    cd.set(38, 0);
+    cd.set(39, 12);
+    putU32BE(cd, 40, 0);
+    putU32BE(cd, 44, 0);
+    cd.set(identOffset, 114);
+    cd.set(identOffset + 1, 110);
+    cd.set(identOffset + 2, 120);
+    let fileBuf = file.buffer();
+    let slot = 0;
+    while slot < slots {
+        let start = slot * 4096;
+        let end = start + 4096;
+        if end > codeLimit {
+            end = codeLimit;
+        }
+        let digest = sha256(fileBuf.slice(start, end));
+        let at = hashOffset + slot * 32;
+        let j = 0;
+        while j < 32 {
+            cd.set(at + j, digest.readUInt8(j));
+            j = j + 1;
+        }
+        slot = slot + 1;
+    }
+    let blobLen = alignUpU64(20 + cdSize, 16);
+    let blob = new Bytes(blobLen);
+    putU32BE(blob, 0, 0xfade0cc0);
+    putU32BE(blob, 4, blobLen);
+    putU32BE(blob, 8, 1);
+    putU32BE(blob, 12, 0);
+    putU32BE(blob, 16, 20);
+    copyBytesInto(blob, 20, cd);
+    return blob;
+}
+
+export class MachReloc {
+    let address: Int;
+    let symbol: Int;
+    let length: Int;
+    let external: Bool;
+    let kind: Int;
+
+    init(address: Int, symbol: Int, length: Int, external: Bool, kind: Int) {
+        this.address = address;
+        this.symbol = symbol;
+        this.length = length;
+        this.external = external;
+        this.kind = kind;
+    }
+}
+
+export class MachSection {
+    let seg: String;
+    let name: String;
+    let addr: Int;
+    let size: Int;
+    let data: Bytes;
+    let align: Int;
+    let flags: Int;
+    let relocs: Array<MachReloc>;
+
+    init(seg: String, name: String, addr: Int, size: Int, data: Bytes, align: Int, flags: Int, relocs: Array<MachReloc>) {
+        this.seg = seg;
+        this.name = name;
+        this.addr = addr;
+        this.size = size;
+        this.data = data;
+        this.align = align;
+        this.flags = flags;
+        this.relocs = relocs;
+    }
+}
+
+export class MachSymbol {
+    let name: String;
+    let nType: Int;
+    let nSect: Int;
+    let nDesc: Int;
+    let nValue: Int;
+
+    init(name: String, nType: Int, nSect: Int, nDesc: Int, nValue: Int) {
+        this.name = name;
+        this.nType = nType;
+        this.nSect = nSect;
+        this.nDesc = nDesc;
+        this.nValue = nValue;
+    }
+}
+
+export class MachObject {
+    let label: String;
+    let arch: MachArch;
+    let sections: Array<MachSection>;
+    let symbols: Array<MachSymbol>;
+
+    init(label: String, arch: MachArch, sections: Array<MachSection>, symbols: Array<MachSymbol>) {
+        this.label = label;
+        this.arch = arch;
+        this.sections = sections;
+        this.symbols = symbols;
+    }
+}
+
+fn parseSizeField(text: String, label: String): Int throws {
+    if text.length() == 0 {
+        throw label + ": bad archive member size";
+    }
+    let maxU: UInt = (0 - 1) as UInt;
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            throw label + ": bad archive member size";
+        }
+        let d = UInt(c - 48);
+        if u > (maxU - d) / 10 {
+            throw label + ": bad archive member size";
+        }
+        u = u * 10 + d;
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn parseSizeFieldOpt(text: String): Int {
+    if text.length() == 0 {
+        return -1;
+    }
+    let maxU: UInt = (0 - 1) as UInt;
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        let d = UInt(c - 48);
+        if u > (maxU - d) / 10 {
+            return -1;
+        }
+        u = u * 10 + d;
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn parseMachObject(label: String, data: ByteBuffer): MachObject throws {
+    if data.length() < 32 {
+        throw label + ": truncated Mach-O header";
+    }
+    let magic = readU32At(data, 0);
+    if magic != MH_MAGIC_64 {
+        throw label + ": not a 64-bit Mach-O object";
+    }
+    let cputype = readU32At(data, 4);
+    let filetype = readU32At(data, 12);
+    let ncmds = readU32At(data, 16);
+    let sizeofcmds = readU32At(data, 20);
+    if filetype != MH_OBJECT {
+        throw label + ": not a Mach-O object file";
+    }
+    let arch = MachArch.Arm64;
+    if cputype == CPU_TYPE_ARM64 {
+        arch = MachArch.Arm64;
+    } else if cputype == CPU_TYPE_X86_64 {
+        arch = MachArch.X86_64;
+    } else {
+        throw label + ": unsupported Mach-O cputype " + hexU(cputype);
+    }
+    let commandsEnd = 32 + sizeofcmds;
+    if commandsEnd > data.length() {
+        throw label + ": load commands out of range";
+    }
+    let sections: Array<MachSection> = [];
+    let symbolOffset = 0;
+    let symbolCount = 0;
+    let stringOffset = 0;
+    let stringSize = 0;
+    let at = 32;
+    let ci = 0;
+    while ci < ncmds {
+        let cmd = readU32At(data, at);
+        let cmdsize = readU32At(data, at + 4);
+        if cmdsize < 8 || at + cmdsize > data.length() {
+            throw label + ": bad load command";
+        }
+        if cmd == LC_SEGMENT_64 {
+            let nsects = readU32At(data, at + 64);
+            let needed = 72 + nsects * 80;
+            if needed > cmdsize {
+                throw label + ": segment command is shorter than its section table";
+            }
+            let sectAt = at + 72;
+            let si = 0;
+            while si < nsects {
+                let sectname = name16At(data, sectAt);
+                let segname = name16At(data, sectAt + 16);
+                let addr = readU64At(data, sectAt + 32);
+                let size = readU64At(data, sectAt + 40);
+                let offset = readU32At(data, sectAt + 48);
+                let align = readU32At(data, sectAt + 52);
+                let reloff = readU32At(data, sectAt + 56);
+                let nreloc = readU32At(data, sectAt + 60);
+                let flags = readU32At(data, sectAt + 64);
+                let st = sectionType(flags);
+                let isZerofill = st == S_ZEROFILL || st == S_THREAD_LOCAL_ZEROFILL;
+                let sectionData = new Bytes(0);
+                if !isZerofill && size != 0 {
+                    let endU: UInt = (offset as UInt) + (size as UInt);
+                    if endU > data.length() as UInt {
+                        throw label + ": section data out of range";
+                    }
+                    sectionData = new Bytes(size);
+                    let di = 0;
+                    while di < size {
+                        sectionData.set(di, data.readUInt8(offset + di));
+                        di = di + 1;
+                    }
+                }
+                let relocs: Array<MachReloc> = [];
+                let ri = 0;
+                while ri < nreloc {
+                    let rAt = reloff + ri * 8;
+                    let address = readI32At(data, rAt);
+                    if address < 0 {
+                        throw label + ": scattered Mach-O relocations are not supported";
+                    }
+                    let info = readU32At(data, rAt + 4);
+                    let symbol = info & 0x00ffffff;
+                    let length = (info >>> 25) & 3;
+                    let external = ((info >>> 27) & 1) != 0;
+                    let kind = (info >>> 28) & 0xf;
+                    relocs.push(new MachReloc(address, symbol, length, external, kind));
+                    ri = ri + 1;
+                }
+                sections.push(new MachSection(segname, sectname, addr, size, sectionData, align, flags, relocs));
+                sectAt = sectAt + 80;
+                si = si + 1;
+            }
+        }
+        if cmd == LC_SYMTAB {
+            symbolOffset = readU32At(data, at + 8);
+            symbolCount = readU32At(data, at + 12);
+            stringOffset = readU32At(data, at + 16);
+            stringSize = readU32At(data, at + 20);
+        }
+        at = at + cmdsize;
+        ci = ci + 1;
+    }
+    let strings = new Bytes(0);
+    if stringOffset <= data.length() && stringOffset + stringSize <= data.length() {
+        strings = new Bytes(stringSize);
+        let i = 0;
+        while i < stringSize {
+            strings.set(i, data.readUInt8(stringOffset + i));
+            i = i + 1;
+        }
+    }
+    let symbols: Array<MachSymbol> = [];
+    let i = 0;
+    while i < symbolCount {
+        let base = symbolOffset + i * 16;
+        let nStrx = readU32At(data, base);
+        if base + 4 >= data.length() {
+            throw label + ": symbol out of range";
+        }
+        let nType = data.readUInt8(base + 4);
+        let nSect = base + 5 < data.length()? data.readUInt8(base + 5): 0;
+        let b0 = base + 6 < data.length()? data.readUInt8(base + 6): 0;
+        let b1 = base + 7 < data.length()? data.readUInt8(base + 7): 0;
+        let nDesc = (b0 | (b1 << 8)) & 65535;
+        let nValue = readU64At(data, base + 8);
+        let name = nStrx < strings.len()? cstrBytes(strings, nStrx): "";
+        symbols.push(new MachSymbol(name, nType, nSect, nDesc, nValue));
+        i = i + 1;
+    }
+    return new MachObject(label, arch, sections, symbols);
+}
+
+fn archiveMembers(data: ByteBuffer, label: String): Array < ByteBuffer > throws {
+    if data.length() < 8 {
+        throw label + ": not an archive";
+    }
+    let magicBytes: Array<Int> = [0x21, 0x3c, 0x61, 0x72, 0x63, 0x68, 0x3e, 0x0a];
+    let mi = 0;
+    while mi < 8 {
+        if data.readUInt8(mi) != magicBytes[mi] {
+            throw label + ": not an archive";
+        }
+        mi = mi + 1;
+    }
+    let out: Array<ByteBuffer> = [];
+    let at = 8;
+    while at + 60 <= data.length() {
+        let rawName = name16At(data, at);
+        let sizeText = trimEnd(trimStart(data.slice(at + 48, at + 58).readString(0, 10)));
+        let size = parseSizeField(sizeText, label);
+        let dataAt = at + 60;
+        let endU: UInt = (dataAt as UInt) + (size as UInt);
+        if endU > data.length() as UInt {
+            throw label + ": archive member out of range";
+        }
+        let memberData = data.slice(dataAt, dataAt + size);
+        let name = rawName;
+        let skip = 0;
+        if rawName.startsWith("#1/") {
+            let length = parseSizeFieldOpt(trimEnd(trimStart(rawName.slice(3, rawName.length()))));
+            if length >= 0 {
+                let end = length < memberData.length()? length: memberData.length();
+                name = trimEndNul(memberData.slice(0, end).readString(0, end));
+                skip = end;
+            }
+        }
+        if !name.startsWith("__.") && !name.startsWith("/") {
+            out.push(memberData.slice(skip, memberData.length()));
+        }
+        at = dataAt + size;
+        if (at & 1) == 1 {
+            at = at + 1;
+        }
+    }
+    return out;
+}
+
+fn trimStart(text: String): String {
+    let i = 0;
+    let n = text.length();
+    while i < n {
+        let c = text.charCodeAt(i);
+        if c != 9 && c != 10 && c != 11 && c != 12 && c != 13 && c != 32 {
+            break;
+        }
+        i = i + 1;
+    }
+    return text.slice(i, n);
+}
+
+fn trimEnd(text: String): String {
+    let n = text.length();
+    while n > 0 {
+        let c = text.charCodeAt(n - 1);
+        if c != 9 && c != 10 && c != 11 && c != 12 && c != 13 && c != 32 {
+            break;
+        }
+        n = n - 1;
+    }
+    return text.slice(0, n);
+}
+
+fn trimStartChars(text: String, cut: String): String {
+    let i = 0;
+    while i < text.length() && cut.contains(text.slice(i, i + 1)) {
+        i = i + 1;
+    }
+    return text.slice(i, text.length());
+}
+
+export class Tbd {
+    let installName: String;
+    let symbols: Set<String>;
+
+    init(installName: String, symbols: Set<String>) {
+        this.installName = installName;
+        this.symbols = symbols;
+    }
+}
+
+fn cleanTbdItem(item: String): String {
+    let t = trimEnd(trimStart(item));
+    t = trimEndChars(trimStartChars(t, "\""), "\"");
+    t = trimEndChars(trimStartChars(t, "'"), "'");
+    t = trimEndChars(t, ",");
+    return trimEnd(trimStart(t));
+}
+
+fn countChar(text: String, ch: String): Int {
+    let n = 0;
+    let i = 0;
+    while i < text.length() {
+        if text.slice(i, i + 1) == ch {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn parseSymbolBody(body: String, symbols: Set<String>) {
+    let open = body.indexOf("[");
+    if open < 0 {
+        return;
+    }
+    let rest = body.slice(open + 1, body.length());
+    let close = rest.indexOf("]");
+    let list = close >= 0? rest.slice(0, close): rest;
+    let items = list.split(",");
+    let i = 0;
+    while i < items.length() {
+        let cleaned = cleanTbdItem(items[i]);
+        if cleaned.length() > 0 {
+            symbols.add(cleaned);
+        }
+        i = i + 1;
+    }
+}
+
+fn stripCr(text: String): String {
+    if text.length() > 0 && text.charCodeAt(text.length() - 1) == 13 {
+        return text.slice(0, text.length() - 1);
+    }
+    return text;
+}
+
+fn parseTbd(label: String, text: String): Tbd throws {
+    let installName = "";
+    let hasInstall = false;
+    let symbols = new Set<String>();
+    let lines = text.split("\n");
+    let li = 0;
+    while li < lines.length() {
+        let line = trimEnd(trimStart(stripCr(lines[li])));
+        li = li + 1;
+        if line.length() == 0 || line.startsWith("#") || line == "..." || line.startsWith("---") {
+            continue;
+        }
+        if line.startsWith("install-name:") {
+            installName = cleanTbdItem(line.slice(13, line.length()));
+            hasInstall = true;
+            continue;
+        }
+        let body: String? = null;
+        if line.startsWith("symbols:") {
+            body = line.slice(8, line.length());
+        } else if line.startsWith("reexported-symbols:") {
+            body = line.slice(19, line.length());
+        }
+        if body != null {
+            let b = body as String;
+            if b.contains("[") {
+                while countChar(b, "[") > countChar(b, "]") {
+                    if li >= lines.length() {
+                        break;
+                    }
+                    b = b + " " + stripCr(lines[li]);
+                    li = li + 1;
+                }
+                parseSymbolBody(b, symbols);
+            } else {
+                while li < lines.length() {
+                    let next = trimEnd(trimStart(stripCr(lines[li])));
+                    if !next.startsWith("- ") {
+                        break;
+                    }
+                    let item = next.slice(2, next.length());
+                    if item.contains(":") || item.startsWith("[") {
+                        break;
+                    }
+                    li = li + 1;
+                    let cleaned = cleanTbdItem(item);
+                    if cleaned.length() > 0 {
+                        symbols.add(cleaned);
+                    }
+                }
+            }
+            continue;
+        }
+        if line.startsWith("targets:") || line.startsWith("tbd-version:") {
+            continue;
+        }
+    }
+    if !hasInstall || installName.length() == 0 {
+        throw label + ": .tbd stub has no install-name";
+    }
+    if symbols.len() == 0 {
+        throw label + ": .tbd stub exports no symbols";
+    }
+    return new Tbd(installName, symbols);
+}
+
+class OutSection {
+    let seg: String;
+    let name: String;
+    let align: Int;
+    let data: Bytes;
+    let memsz: Int;
+    let zerofill: Bool;
+    let flags: Int;
+    let addr: Int;
+    let fileOffset: Int;
+
+    init(seg: String, name: String, align: Int, data: Bytes, memsz: Int, zerofill: Bool, flags: Int, addr: Int, fileOffset: Int) {
+        this.seg = seg;
+        this.name = name;
+        this.align = align;
+        this.data = data;
+        this.memsz = memsz;
+        this.zerofill = zerofill;
+        this.flags = flags;
+        this.addr = addr;
+        this.fileOffset = fileOffset;
+    }
+}
+
+class OutSegment {
+    let name: String;
+    let vmaddr: Int;
+    let vmsize: Int;
+    let fileoff: Int;
+    let filesize: Int;
+    let maxprot: Int;
+    let initprot: Int;
+    let sections: Array<Int>;
+
+    init(name: String, vmaddr: Int, vmsize: Int, fileoff: Int, filesize: Int, maxprot: Int, initprot: Int, sections: Array<Int>) {
+        this.name = name;
+        this.vmaddr = vmaddr;
+        this.vmsize = vmsize;
+        this.fileoff = fileoff;
+        this.filesize = filesize;
+        this.maxprot = maxprot;
+        this.initprot = initprot;
+        this.sections = sections;
+    }
+}
+
+class Import {
+    let got: Int;
+    let stub: Int;
+    let code: Bool;
+    let dylib: Int;
+
+    init(got: Int, stub: Int, code: Bool, dylib: Int) {
+        this.got = got;
+        this.stub = stub;
+        this.code = code;
+        this.dylib = dylib;
+    }
+}
+
+class BindSite {
+    let name: String;
+    let dylib: Int;
+    let segment: Int;
+    let offset: Int;
+
+    init(name: String, dylib: Int, segment: Int, offset: Int) {
+        this.name = name;
+        this.dylib = dylib;
+        this.segment = segment;
+        this.offset = offset;
+    }
+}
+
+class SymOutEntry {
+    let name: String;
+    let nType: Int;
+    let nSect: Int;
+    let nDesc: Int;
+    let nValue: Int;
+
+    init(name: String, nType: Int, nSect: Int, nDesc: Int, nValue: Int) {
+        this.name = name;
+        this.nType = nType;
+        this.nSect = nSect;
+        this.nDesc = nDesc;
+        this.nValue = nValue;
+    }
+}
+
+class RelocTarget {
+    let addr: Int;
+    let sec: Int;
+
+    init(addr: Int, sec: Int) {
+        this.addr = addr;
+        this.sec = sec;
+    }
+}
+
+class SitePair {
+    let seg: Int;
+    let off: Int;
+
+    init(seg: Int, off: Int) {
+        this.seg = seg;
+        this.off = off;
+    }
+}
+
+class ExportHit {
+    let dylib: Int;
+    let tbd: Tbd;
+
+    init(dylib: Int, tbd: Tbd) {
+        this.dylib = dylib;
+        this.tbd = tbd;
+    }
+}
+
+fn filledArray(n: Int, v: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < n {
+        out.push(v);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn parsePairKey2(key: String): Array<Int> {
+    let cut = key.indexOf(":");
+    let first = key.slice(0, cut);
+    let rest = key.slice(cut + 1, key.length());
+    return[decFromPadded(first), decFromPadded(rest)];
+}
+
+fn decFromPadded(text: String): Int {
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        u = u * 10 + UInt(text.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+export class MachLinkResult {
+    let out: Bytes;
+    let imageSize: Int;
+    let sections: Int;
+    let imports: Int;
+    let symbols: Int;
+    let codeSignatureSize: Int;
+
+    init(out: Bytes, imageSize: Int, sections: Int, imports: Int, symbols: Int, codeSignatureSize: Int) {
+        this.out = out;
+        this.imageSize = imageSize;
+        this.sections = sections;
+        this.imports = imports;
+        this.symbols = symbols;
+        this.codeSignatureSize = codeSignatureSize;
+    }
+}
+
+class MachLinker {
+    let arch: MachArch;
+    let objects: Array<MachObject>;
+    let tbd: Array<Tbd>;
+    let placeOut: Array<Array<Int>>;
+    let placeOff: Array<Array<Int>>;
+    let out: Array<OutSection>;
+    let defs: Map<String, String>;
+    let commons: Map<String, String>;
+    let undefined: Set<String>;
+    let imports: Map<String, Import>;
+    let bindSites: Array<BindSite>;
+    let threadDataBase: Int;
+    let entry: String;
+    let segments: Array<OutSegment>;
+    let bindOffset: Int;
+    let bindSize: Int;
+    let rebaseOffset: Int;
+    let rebaseSize: Int;
+    let symbolOffset: Int;
+    let symbolCount: Int;
+    let stringOffset: Int;
+    let stringSize: Int;
+    let signatureOffset: Int;
+    let signatureSize: Int;
+    let localCount: Int;
+    let extdefCount: Int;
+    let undefCount: Int;
+    let symbolBytes: Bytes;
+    let stringBytes: Bytes;
+    let bindBytes: Bytes;
+    let rebaseBytes: Bytes;
+
+    init(objects: Array<MachObject>, tbd: Array<Tbd>, entry: String) {
+        if objects.length() == 0 {
+            throw "no Mach-O objects to link";
+        }
+        let first = objects[0];
+        let i = 0;
+        while i < objects.length() {
+            if objects[i].arch != first.arch {
+                throw "mixed Mach-O architectures";
+            }
+            i = i + 1;
+        }
+        this.arch = first.arch;
+        this.objects = objects;
+        this.tbd = tbd;
+        this.entry = entry;
+        this.placeOut = [];
+        this.placeOff = [];
+        let oi = 0;
+        while oi < objects.length() {
+            this.placeOut.push(filledArray(objects[oi].sections.length(), -1));
+            this.placeOff.push(filledArray(objects[oi].sections.length(), 0));
+            oi = oi + 1;
+        }
+        this.out = [];
+        this.defs = new Map<String, String>();
+        this.commons = new Map<String, String>();
+        this.undefined = new Set<String>();
+        this.imports = new Map<String, Import>();
+        this.bindSites = [];
+        this.threadDataBase = 0;
+        this.segments = [];
+        this.bindOffset = 0;
+        this.bindSize = 0;
+        this.rebaseOffset = 0;
+        this.rebaseSize = 0;
+        this.symbolOffset = 0;
+        this.symbolCount = 0;
+        this.stringOffset = 0;
+        this.stringSize = 0;
+        this.signatureOffset = 0;
+        this.signatureSize = 0;
+        this.localCount = 0;
+        this.extdefCount = 0;
+        this.undefCount = 0;
+        this.symbolBytes = new Bytes(0);
+        this.stringBytes = new Bytes(0);
+        this.bindBytes = new Bytes(0);
+        this.rebaseBytes = new Bytes(0);
+    }
+
+    fn ensureSection(seg: String, name: String, align: Int, flags: Int): Int {
+        let i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            if section.seg == seg && section.name == name {
+                return i;
+            }
+            i = i + 1;
+        }
+        let st = sectionType(flags);
+        let zf = st == S_ZEROFILL || st == S_THREAD_LOCAL_ZEROFILL;
+        this.out.push(new OutSection(seg, name, align, new Bytes(0), 0, zf, flags, 0, 0));
+        return this.out.length() - 1;
+    }
+
+    fn mergeSections() throws {
+        let placements: Array<Array<Int>> = [];
+        let placeOffs: Array<Array<Int>> = [];
+        let oi = 0;
+        while oi < this.objects.length() {
+            placements.push(filledArray(this.objects[oi].sections.length(), -1));
+            placeOffs.push(filledArray(this.objects[oi].sections.length(), 0));
+            oi = oi + 1;
+        }
+        oi = 0;
+        while oi < this.objects.length() {
+            let si = 0;
+            while si < this.objects[oi].sections.length() {
+                let section = this.objects[oi].sections[si];
+                let seg = section.seg;
+                if seg == "__LD" {
+                    seg = "__DATA";
+                }
+                let name = section.name;
+                let size = section.size;
+                if size == 0 {
+                    si = si + 1;
+                    continue;
+                }
+                let alignPow = section.align;
+                if name == "__thread_vars" {
+                    if alignPow < 3 {
+                        alignPow = 3;
+                    }
+                    if alignPow > 15 {
+                        alignPow = 15;
+                    }
+                } else if alignPow > 15 {
+                    alignPow = 15;
+                }
+                let align = 1 << alignPow;
+                let st = sectionType(section.flags);
+                let sectionZf = st == S_ZEROFILL || st == S_THREAD_LOCAL_ZEROFILL;
+                let index = this.ensureSection(seg, name, alignPow, section.flags);
+                let out = this.out[index];
+                if out.align < alignPow {
+                    out.align = alignPow;
+                }
+                let off = 0;
+                if out.zerofill || sectionZf {
+                    out.zerofill = true;
+                    off = alignUpU64(out.memsz, align);
+                    out.memsz = off + size;
+                } else {
+                    off = alignUpU64(out.data.len(), align);
+                    if off > out.data.len() {
+                        out.data.resizeZeros(off);
+                    }
+                    out.data.extend(section.data);
+                    out.memsz = out.data.len();
+                }
+                out.flags = out.flags | (section.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS | S_ZEROFILL));
+                placements[oi][si] = index;
+                placeOffs[oi][si] = off;
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        this.placeOut = placements;
+        this.placeOff = placeOffs;
+    }
+
+    fn collectSymbols() throws {
+        let oi = 0;
+        while oi < this.objects.length() {
+            let si = 0;
+            while si < this.objects[oi].symbols.length() {
+                let symbol = this.objects[oi].symbols[si];
+                if (symbol.nType & N_STAB) != 0 {
+                    si = si + 1;
+                    continue;
+                }
+                if symbol.name.length() == 0 {
+                    si = si + 1;
+                    continue;
+                }
+                let kind = symbol.nType & N_TYPE;
+                let external = (symbol.nType & N_EXT) != 0;
+                let weakRef = (symbol.nDesc & N_WEAK_REF) != 0;
+                let weakDef = (symbol.nDesc & N_WEAK_DEF) != 0;
+                let desc = symbol.nDesc;
+                let value = symbol.nValue;
+                let name = symbol.name;
+                if kind == N_UNDF {
+                    let vu: UInt = value as UInt;
+                    if vu > 0 {
+                        let size = value;
+                        let bssPow = ((desc >> 8) & 0x0f) & 15;
+                        let bss = this.ensureSection("__DATA", "__bss", 3, S_ZEROFILL);
+                        let bssSection = this.out[bss];
+                        if bssSection.align < bssPow {
+                            bssSection.align = bssPow;
+                        }
+                        let align = 1 << bssPow;
+                        let off = alignUpU64(bssSection.memsz, align);
+                        bssSection.memsz = off + size;
+                        this.commons.set(pairKeyOf(oi, si), pairKeyOf(bss, off));
+                    } else if external && !weakRef {
+                        this.undefined.add(name);
+                    }
+                    si = si + 1;
+                    continue;
+                }
+                if kind == N_SECT {
+                    if !external {
+                        si = si + 1;
+                        continue;
+                    }
+                    let existing = this.defs.get(name);
+                    if existing != null {
+                        let ex = parsePairKey2(existing as String);
+                        if ex[0] == oi && ex[1] == si {
+                            si = si + 1;
+                            continue;
+                        }
+                        if weakDef {
+                            si = si + 1;
+                            continue;
+                        }
+                        let previous = this.objects[ex[0]].symbols[ex[1]];
+                        if (previous.nDesc & N_WEAK_DEF) != 0 {
+                            this.defs.set(name, pairKeyOf(oi, si));
+                            si = si + 1;
+                            continue;
+                        }
+                        throw "duplicate symbol `" + name + "` in " + this.objects[ex[0]].label + " and " + this.objects[oi].label;
+                    }
+                    this.defs.set(name, pairKeyOf(oi, si));
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        let dropList: Array<String> = [];
+        for name in this.undefined.values() {
+            if this.defs.has(name) {
+                dropList.push(name);
+            }
+        }
+        let di = 0;
+        while di < dropList.length() {
+            this.undefined.delete(dropList[di]);
+            di = di + 1;
+        }
+    }
+
+    fn findExport(name: String): ExportHit? throws {
+        let i = 0;
+        while i < this.tbd.length() {
+            let candidate = this.tbd[i];
+            if candidate.symbols.has(name) {
+                return new ExportHit((i + 1) & 255, candidate);
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn classifyImports() throws {
+        let codeSymbols = new Set<String>();
+        let oi = 0;
+        while oi < this.objects.length() {
+            let si = 0;
+            while si < this.objects[oi].sections.length() {
+                if this.placeOut[oi][si] < 0 {
+                    si = si + 1;
+                    continue;
+                }
+                let relocs = this.objects[oi].sections[si].relocs;
+                let ri = 0;
+                while ri < relocs.length() {
+                    let reloc = relocs[ri];
+                    if reloc.external {
+                        if reloc.symbol >= this.objects[oi].symbols.length() {
+                            throw "relocation names a missing symbol";
+                        }
+                        let symbol = this.objects[oi].symbols[reloc.symbol];
+                        if this.undefined.has(symbol.name) {
+                            if reloc.kind == 2 {
+                                codeSymbols.add(symbol.name);
+                            }
+                        }
+                    }
+                    ri = ri + 1;
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        let names = sortedUndefinedNames(this.undefined);
+        let ni = 0;
+        while ni < names.length() {
+            let name = names[ni];
+            let hit = this.findExport(name);
+            if hit == null {
+                throw "undefined symbol `" + name + "` is not exported by any .tbd stub";
+            }
+            let code = codeSymbols.has(name);
+            this.imports.set(name, new Import(0, 0, code, (hit as ExportHit).dylib));
+            ni = ni + 1;
+        }
+        if this.imports.len() > 0 {
+            let stubs = this.ensureSection("__TEXT", "__stubs", 2, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
+            let stubSize = archStubSize(this.arch);
+            let stubSection = this.out[stubs];
+            stubSection.data = new Bytes(this.imports.len() * stubSize);
+            stubSection.memsz = stubSection.data.len();
+            let got = this.ensureSection("__DATA", "__got", 3, 0);
+            let gotSection = this.out[got];
+            gotSection.data = new Bytes(this.imports.len() * 8);
+            gotSection.memsz = gotSection.data.len();
+        }
+    }
+
+    fn orderSections(): Array<Array<Int>> {
+        let prefText: Array<String> = ["__text", "__eh_frame", "__stubs"];
+        let prefConst: Array<String> = ["__const", "__cstring", "__objc_*"];
+        let prefData: Array<String> = ["__compact_unwind", "__data", "__got", "__bss"];
+        let names: Array<String> = [];
+        let i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            if !containsName(names, section.seg) {
+                names.push(section.seg);
+            }
+            i = i + 1;
+        }
+        let nameOrder: Array<Int> = [];
+        i = 0;
+        while i < names.length() {
+            nameOrder.push(i);
+            i = i + 1;
+        }
+        sortInPlaceBy(nameOrder, (a: Int, b: Int) => {
+            let ra = segRank(names[a]);
+            let rb = segRank(names[b]);
+            if ra != rb {
+                return ra - rb;
+            }
+            return a - b;
+        });
+        let result: Array<Array<Int>> = [];
+        let no = 0;
+        while no < nameOrder.length() {
+            let name = names[nameOrder[no]];
+            let indexes: Array<Int> = [];
+            i = 0;
+            while i < this.out.length() {
+                if this.out[i].seg == name {
+                    indexes.push(i);
+                }
+                i = i + 1;
+            }
+            let preferred = prefText;
+            if name == "__DATA_CONST" {
+                preferred = prefConst;
+            } else if name == "__DATA" {
+                preferred = prefData;
+            }
+            let ordinals: Array<Int> = [];
+            i = 0;
+            while i < indexes.length() {
+                ordinals.push(i);
+                i = i + 1;
+            }
+            let ranks: Array<Int> = [];
+            let zerofills: Array<Int> = [];
+            i = 0;
+            while i < indexes.length() {
+                let idx = indexes[i];
+                let rank = indexOfName(preferred, this.out[idx].name);
+                if rank < 0 {
+                    rank = preferred.length();
+                }
+                ranks.push(rank);
+                let zf = 0;
+                if this.out[idx].zerofill {
+                    zf = 1;
+                }
+                zerofills.push(zf);
+                i = i + 1;
+            }
+            sortInPlaceBy(ordinals, (a: Int, b: Int) => {
+                let ka = zerofills[a] * 1000 + ranks[a];
+                let kb = zerofills[b] * 1000 + ranks[b];
+                if ka != kb {
+                    return ka - kb;
+                }
+                return a - b;
+            });
+            let ordered: Array<Int> = [];
+            i = 0;
+            while i < ordinals.length() {
+                ordered.push(indexes[ordinals[i]]);
+                i = i + 1;
+            }
+            result.push(ordered);
+            no = no + 1;
+        }
+        return result;
+    }
+
+    fn dylibNames(): Array<String> {
+        if this.tbd.length() == 0 {
+            return["/usr/lib/libSystem.B.dylib"];
+        }
+        let out: Array<String> = [];
+        let i = 0;
+        while i < this.tbd.length() {
+            out.push((this.tbd[i] as Tbd).installName);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn layout() throws {
+        let ordered = this.orderSections();
+        let dylibNames = this.dylibNames();
+        let hasConst = false;
+        let gi = 0;
+        while gi < ordered.length() && !hasConst {
+            let i = 0;
+            while i < ordered[gi].length() && !hasConst {
+                if this.out[ordered[gi][i]].seg == "__DATA_CONST" {
+                    hasConst = true;
+                }
+                i = i + 1;
+            }
+            gi = gi + 1;
+        }
+        let segmentNames: Array<String> = ["__PAGEZERO", "__TEXT"];
+        if hasConst {
+            segmentNames.push("__DATA_CONST");
+        }
+        segmentNames.push("__DATA");
+        segmentNames.push("__LINKEDIT");
+        let sizeofcmds = 0;
+        let sn = 0;
+        while sn < segmentNames.length() {
+            let name = segmentNames[sn];
+            let nsects = 0;
+            if name != "__PAGEZERO" && name != "__LINKEDIT" {
+                let i = 0;
+                while i < ordered.length() {
+                    let j = 0;
+                    while j < ordered[i].length() {
+                        if this.out[ordered[i][j]].seg == name {
+                            nsects = nsects + ordered[i].length();
+                            break;
+                        }
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+            }
+            sizeofcmds = sizeofcmds + 72 + 80 * nsects;
+            sn = sn + 1;
+        }
+        sizeofcmds = sizeofcmds + 24;
+        sizeofcmds = sizeofcmds + alignUpU64(12 + 13 + 1, 8);
+        let di = 0;
+        while di < dylibNames.length() {
+            sizeofcmds = sizeofcmds + alignUpU64(24 + dylibNames[di].length() + 1, 8);
+            di = di + 1;
+        }
+        sizeofcmds = sizeofcmds + 24;
+        sizeofcmds = sizeofcmds + 48;
+        sizeofcmds = sizeofcmds + 24;
+        sizeofcmds = sizeofcmds + 80;
+        sizeofcmds = sizeofcmds + 16;
+        let headerSize = alignUpU64(32 + sizeofcmds, 16);
+        if headerSize > archPageSize(this.arch) {
+            throw "Mach-O load commands exceed one page";
+        }
+        let cursor = headerSize;
+        let segments: Array<OutSegment> = [];
+        segments.push(new OutSegment("__PAGEZERO", 0, PAGEZERO_SIZE, 0, 0, 0, 0, []));
+        let fileCursor = 0;
+        let vmCursor = BASE_ADDR;
+        sn = 0;
+        while sn < segmentNames.length() {
+            let name = segmentNames[sn];
+            if name == "__PAGEZERO" {
+                sn = sn + 1;
+                continue;
+            }
+            let sections: Array<Int> = [];
+            let i = 0;
+            while i < ordered.length() {
+                let j = 0;
+                let any = false;
+                while j < ordered[i].length() {
+                    if this.out[ordered[i][j]].seg == name {
+                        any = true;
+                    }
+                    j = j + 1;
+                }
+                if any {
+                    let k = 0;
+                    while k < ordered[i].length() {
+                        sections.push(ordered[i][k]);
+                        k = k + 1;
+                    }
+                }
+                i = i + 1;
+            }
+            if name == "__LINKEDIT" {
+                segments.push(new OutSegment(name, alignUpU64(vmCursor, archPageSize(this.arch)), 0, alignUpU64(fileCursor, archPageSize(this.arch)), 0, 7, 1, []));
+                sn = sn + 1;
+                continue;
+            }
+            let startFile = 0;
+            let startVm = 0;
+            if name == "__TEXT" {
+                startVm = BASE_ADDR;
+            } else {
+                startFile = alignUpU64(fileCursor, archPageSize(this.arch));
+                startVm = alignUpU64(vmCursor, archPageSize(this.arch));
+            }
+            let localCursor = 0;
+            if name == "__TEXT" {
+                localCursor = cursor;
+            }
+            let fileEnd = localCursor;
+            let si = 0;
+            while si < sections.length() {
+                let sectionIndex = sections[si];
+                let section = this.out[sectionIndex];
+                let alignPow = section.align;
+                if alignPow > 15 {
+                    alignPow = 15;
+                }
+                let align = 1 << alignPow;
+                let off = alignUpU64(localCursor, align);
+                section.addr = startVm + off;
+                if section.zerofill {
+                    section.fileOffset = 0;
+                } else {
+                    section.fileOffset = startFile + off;
+                    fileEnd = off + section.data.len();
+                }
+                let dataLen = section.data.len();
+                let span = section.memsz;
+                if dataLen > span {
+                    span = dataLen;
+                }
+                localCursor = off + span;
+                si = si + 1;
+            }
+            let filesize = 0;
+            if name == "__TEXT" {
+                filesize = alignUpU64(fileEnd, 8);
+            } else {
+                filesize = alignUpU64(fileEnd, archPageSize(this.arch));
+            }
+            let vmsize = alignUpU64(localCursor, archPageSize(this.arch));
+            let maxprot = 7;
+            let initprot = 0;
+            if name == "__TEXT" {
+                initprot = 5;
+            } else if name == "__DATA_CONST" {
+                initprot = 1;
+            } else {
+                initprot = 3;
+            }
+            segments.push(new OutSegment(name, startVm, vmsize, startFile, filesize, maxprot, initprot, sections));
+            fileCursor = startFile + filesize;
+            vmCursor = startVm + vmsize;
+            sn = sn + 1;
+        }
+        let threadData = 0;
+        let found = false;
+        let i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            if isThreadData(section.flags) {
+                if !found || cmpU64(section.addr, threadData) < 0 {
+                    threadData = section.addr;
+                    found = true;
+                }
+            }
+            i = i + 1;
+        }
+        this.threadDataBase = threadData;
+        this.segments = segments;
+    }
+
+    fn assignImports() throws {
+        if this.imports.len() == 0 {
+            return;
+        }
+        let stubs = -1;
+        let got = -1;
+        let i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            if section.name == "__stubs" {
+                stubs = i;
+            }
+            if section.name == "__got" {
+                got = i;
+            }
+            i = i + 1;
+        }
+        if stubs < 0 {
+            throw "missing __stubs section";
+        }
+        if got < 0 {
+            throw "missing __got section";
+        }
+        let names: Array<String> = [];
+        for name in this.imports.sortedKeys() {
+            names.push(name);
+        }
+        let codeNames: Array<String> = [];
+        i = 0;
+        while i < names.length() {
+            let entry = this.imports.get(names[i]);
+            if entry != null && (entry as Import).code {
+                codeNames.push(names[i]);
+            }
+            i = i + 1;
+        }
+        let stubSize = archStubSize(this.arch);
+        i = 0;
+        while i < names.length() {
+            let name = names[i];
+            let gotAddr = this.out[got].addr + i * 8;
+            let stubIndex = indexOfName(codeNames, name);
+            if stubIndex < 0 {
+                stubIndex = 0;
+            }
+            let stubAddr = this.out[stubs].addr + stubIndex * stubSize;
+            let entry = this.imports.get(name);
+            if entry != null {
+                let imp = entry as Import;
+                imp.got = gotAddr;
+                imp.stub = stubAddr;
+            }
+            i = i + 1;
+        }
+        let data = this.out[stubs].data;
+        i = 0;
+        while i < names.length() {
+            let name = names[i];
+            let entry = this.imports.get(name);
+            if entry == null {
+                i = i + 1;
+                continue;
+            }
+            let imp = entry as Import;
+            if !imp.code {
+                i = i + 1;
+                continue;
+            }
+            let stubIndex = indexOfName(codeNames, name);
+            if stubIndex < 0 {
+                stubIndex = 0;
+            }
+            let field = stubIndex * stubSize;
+            if this.arch == MachArch.Arm64 {
+                let adrp = adrpWord(imp.stub, imp.got);
+                let ldr = ldr64Word(imp.got);
+                putU32LE(data, field, adrp);
+                putU32LE(data, field + 4, ldr);
+                putU32LE(data, field + 8, 0xd61f0200);
+            } else {
+                let disp = imp.got - (imp.stub + 6);
+                data.set(field, 0xff);
+                data.set(field + 1, 0x25);
+                putU32LE(data, field + 2, disp);
+            }
+            i = i + 1;
+        }
+        this.out[stubs].data = data;
+    }
+
+    fn symbolTarget(oi: Int, symbol: Int): RelocTarget throws {
+        let symbolIndex = symbol;
+        let common = this.commons.get(pairKeyOf(oi, symbolIndex));
+        if common != null {
+            let val = parsePairKey2(common as String);
+            return new RelocTarget(this.out[val[0]].addr + val[1], val[0]);
+        }
+        if symbolIndex < 0 || symbolIndex >= this.objects[oi].symbols.length() {
+            throw "relocation names a missing symbol";
+        }
+        let sym = this.objects[oi].symbols[symbolIndex];
+        let kind = sym.nType & N_TYPE;
+        if kind == N_SECT {
+            let si = sym.nSect - 1;
+            if si < 0 || si >= this.placeOut[oi].length() || this.placeOut[oi][si] < 0 {
+                throw "symbol `" + sym.name + "` has no placement";
+            }
+            if si >= this.objects[oi].sections.length() {
+                throw "symbol `" + sym.name + "` names a missing section";
+            }
+            let objectSection = this.objects[oi].sections[si];
+            let within = sym.nValue - objectSection.addr;
+            let outIndex = this.placeOut[oi][si];
+            return new RelocTarget(this.out[outIndex].addr + this.placeOff[oi][si] + within, outIndex);
+        }
+        if kind == N_ABS {
+            return new RelocTarget(sym.nValue, -1);
+        }
+        if kind == N_UNDF {
+            let existing = this.defs.get(sym.name);
+            if existing != null {
+                let ex = parsePairKey2(existing as String);
+                if ex[0] != oi || ex[1] != symbolIndex {
+                    return this.symbolTarget(ex[0], ex[1]);
+                }
+            }
+            let entry = this.imports.get(sym.name);
+            if entry != null {
+                return new RelocTarget((entry as Import).got, -1);
+            }
+            throw "undefined symbol `" + sym.name + "`";
+        }
+        throw "unsupported Mach-O symbol type";
+    }
+
+    fn resolveRelocTarget(oi: Int, reloc: MachReloc): RelocTarget throws {
+        if reloc.external {
+            if reloc.symbol >= this.objects[oi].symbols.length() {
+                throw "relocation names a missing symbol";
+            }
+            let symbol = this.objects[oi].symbols[reloc.symbol];
+            if this.undefined.has(symbol.name) {
+                let entry = this.imports.get(symbol.name);
+                if entry != null {
+                    let imp = entry as Import;
+                    if imp.code && reloc.kind == 2 {
+                        return new RelocTarget(imp.stub, -1);
+                    }
+                    return new RelocTarget(imp.got, -1);
+                }
+            }
+            return this.symbolTarget(oi, reloc.symbol);
+        }
+        let ordinal = reloc.symbol;
+        let targetIndex = ordinal - 1;
+        if targetIndex < 0 || targetIndex >= this.objects[oi].sections.length() {
+            throw this.objects[oi].label + ": local relocation names section " + decString(ordinal) + " (sections " + decString(this.objects[oi].sections.length()) + ", reloc at " + hexU(reloc.address) + " kind " + decString(reloc.kind) + " external false";
+        }
+        if this.placeOut[oi][targetIndex] < 0 {
+            throw "local relocation names an unplaced section";
+        }
+        let outIndex = this.placeOut[oi][targetIndex];
+        return new RelocTarget(this.out[outIndex].addr + this.placeOff[oi][targetIndex], outIndex);
+    }
+
+    fn rebaseSite(outSection: Int, at: Int): SitePair throws {
+        let i = 0;
+        while i < this.segments.length() {
+            let segment = this.segments[i];
+            if containsIndex(segment.sections, outSection) {
+                if segment.name == "__TEXT" || segment.name == "__LINKEDIT" {
+                    return new SitePair(-1, 0);
+                }
+                return new SitePair(i, this.out[outSection].addr - segment.vmaddr + at);
+            }
+            i = i + 1;
+        }
+        return new SitePair(-1, 0);
+    }
+
+    fn relocSymbolDefined(oi: Int, reloc: MachReloc): Bool throws {
+        if !reloc.external {
+            return true;
+        }
+        if reloc.symbol >= this.objects[oi].symbols.length() {
+            return false;
+        }
+        let symbol = this.objects[oi].symbols[reloc.symbol];
+        let kind = symbol.nType & N_TYPE;
+        return kind == N_SECT || kind == N_ABS || this.defs.has(symbol.name) || this.commons.has(pairKeyOf(oi, reloc.symbol));
+    }
+
+    fn applyRelocations() throws {
+        let rebases: Array<Array<Int>> = [];
+        let oi = 0;
+        while oi < this.objects.length() {
+            let si = 0;
+            while si < this.objects[oi].sections.length() {
+                if this.placeOut[oi][si] < 0 {
+                    si = si + 1;
+                    continue;
+                }
+                let place = this.placeOut[oi][si];
+                let off = this.placeOff[oi][si];
+                let relocs = this.objects[oi].sections[si].relocs;
+                let index = 0;
+                let pendingAddend = 0;
+                while index < relocs.length() {
+                    let reloc = relocs[index];
+                    if this.arch == MachArch.Arm64 && reloc.kind == 10 {
+                        let raw = reloc.symbol & 0x00ffffff;
+                        if (raw & 0x00800000) != 0 {
+                            pendingAddend = signExtend32(raw | 0xff000000);
+                        } else {
+                            pendingAddend = raw;
+                        }
+                        index = index + 1;
+                        continue;
+                    }
+                    let subtractorKind = false;
+                    if this.arch == MachArch.Arm64 {
+                        subtractorKind = reloc.kind == 1;
+                    } else {
+                        subtractorKind = reloc.kind == 5;
+                    }
+                    if subtractorKind {
+                        if index + 1 >= relocs.length() {
+                            throw "SUBTRACTOR relocation has no paired UNSIGNED relocation";
+                        }
+                        let next = relocs[index + 1];
+                        let subtractor = this.resolveRelocTarget(oi, reloc);
+                        let unsigned = this.resolveRelocTarget(oi, next);
+                        let at = off + next.address;
+                        let width = 1 << next.length;
+                        let data = this.out[place].data;
+                        let addend = readWidth(data, at, width);
+                        let value = unsigned.addr + addend - subtractor.addr - pendingAddend;
+                        pendingAddend = 0;
+                        writeWidth(data, at, width, value);
+                        index = index + 2;
+                        continue;
+                    }
+                    let at = off + reloc.address;
+                    let resolved = this.resolveRelocTarget(oi, reloc);
+                    let target = resolved.addr + pendingAddend;
+                    pendingAddend = 0;
+                    let defined = this.relocSymbolDefined(oi, reloc);
+                    let p = this.out[place].addr + off + reloc.address;
+                    let data = this.out[place].data;
+                    try {
+                        if this.arch == MachArch.Arm64 {
+                            applyArm64Reloc(reloc, data, at, p, target, defined);
+                        } else {
+                            applyX86Reloc(reloc, data, at, p, target, defined);
+                        }
+                    } catch (err) {
+                        throw this.objects[oi].label + ": section " + decString(si) + " relocation " + hexU(reloc.address) + " kind " + decString(reloc.kind) + ": " + (err as String);
+                    }
+                    let width = 1 << reloc.length;
+                    let threadOffset = width == 8 && reloc.kind == 0 && isThreadVars(this.out[place].flags) && resolved.sec >= 0 && isThreadData(this.out[resolved.sec].flags);
+                    if threadOffset {
+                        let value = target - this.threadDataBase;
+                        putU64LE(data, at, value);
+                        index = index + 1;
+                        continue;
+                    }
+                    let hasBind = false;
+                    let bindName = "";
+                    let bindDylib = 0;
+                    if width == 8 && reloc.kind == 0 && reloc.external && !defined {
+                        if reloc.symbol < this.objects[oi].symbols.length() {
+                            let symbol = this.objects[oi].symbols[reloc.symbol];
+                            if this.undefined.has(symbol.name) {
+                                let entry = this.imports.get(symbol.name);
+                                if entry != null {
+                                    hasBind = true;
+                                    bindName = symbol.name;
+                                    bindDylib = (entry as Import).dylib;
+                                }
+                            }
+                        }
+                    }
+                    if hasBind {
+                        let site = this.rebaseSite(place, off + reloc.address);
+                        if site.seg >= 0 {
+                            data.fill(at, at + 8, 0);
+                            this.bindSites.push(new BindSite(bindName, bindDylib, site.seg, site.off));
+                        }
+                    } else if width == 8 && (reloc.kind == 0 || reloc.kind == 4) {
+                        let site = this.rebaseSite(place, off + reloc.address);
+                        if site.seg >= 0 {
+                            rebases.push([site.seg, site.off]);
+                        }
+                    }
+                    index = index + 1;
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        sortInPlaceBy(rebases, (a: Array<Int>, b: Array<Int>) => {
+            let c = cmpU64(a[0], b[0]);
+            if c != 0 {
+                return c;
+            }
+            return cmpU64(a[1], b[1]);
+        });
+        let deduped: Array<Array<Int>> = [];
+        let di = 0;
+        while di < rebases.length() {
+            if deduped.length() == 0 {
+                deduped.push(rebases[di]);
+                di = di + 1;
+                continue;
+            }
+            let last = deduped[deduped.length() - 1];
+            let cur = rebases[di];
+            if last[0] != cur[0] || last[1] != cur[1] {
+                deduped.push(cur);
+            }
+            di = di + 1;
+        }
+        sortInPlaceBy(this.bindSites, (a: BindSite, b: BindSite) => {
+            if a.segment != b.segment {
+                return a.segment - b.segment;
+            }
+            return cmpU64(a.offset, b.offset);
+        });
+        let sites: Array<BindSite> = [];
+        di = 0;
+        while di < this.bindSites.length() {
+            if sites.length() == 0 {
+                sites.push(this.bindSites[di]);
+                di = di + 1;
+                continue;
+            }
+            let last = sites[sites.length() - 1];
+            let cur = this.bindSites[di];
+            if last.segment != cur.segment || last.offset != cur.offset {
+                sites.push(cur);
+            }
+            di = di + 1;
+        }
+        this.bindSites = sites;
+        return deduped;
+    }
+
+    fn entryAddress(): Int throws {
+        let candidates: Array<String> = [this.entry, "_start", "start", "_main", "main"];
+        let ci = 0;
+        while ci < candidates.length() {
+            let name = candidates[ci];
+            let existing = this.defs.get(name);
+            if existing != null {
+                let ex = parsePairKey2(existing as String);
+                let oi = ex[0];
+                let si = ex[1];
+                let symbol = this.objects[oi].symbols[si];
+                let sectionIndex = symbol.nSect - 1;
+                if sectionIndex < 0 || sectionIndex >= this.placeOut[oi].length() || this.placeOut[oi][sectionIndex] < 0 {
+                    throw "entry symbol has no placement";
+                }
+                if sectionIndex >= this.objects[oi].sections.length() {
+                    throw "entry symbol names a missing section";
+                }
+                let objectSection = this.objects[oi].sections[sectionIndex];
+                let within = symbol.nValue - objectSection.addr;
+                return this.out[this.placeOut[oi][sectionIndex]].addr + this.placeOff[oi][sectionIndex] + within;
+            }
+            ci = ci + 1;
+        }
+        throw "entry symbol `" + this.entry + "` is not defined";
+    }
+
+    fn buildTables(rebases: Array<Array<Int>>) throws {
+        let ordinals = filledArray(this.out.length(), 0);
+        let ordinal = 1;
+        let si = 0;
+        while si < this.segments.length() {
+            let segment = this.segments[si];
+            let ki = 0;
+            while ki < segment.sections.length() {
+                ordinals[segment.sections[ki]] = ordinal;
+                if ordinal < 255 {
+                    ordinal = ordinal + 1;
+                }
+                ki = ki + 1;
+            }
+            si = si + 1;
+        }
+        let locals: Array<SymOutEntry> = [];
+        let extdefs: Array<SymOutEntry> = [];
+        let oi = 0;
+        while oi < this.objects.length() {
+            let si2 = 0;
+            while si2 < this.objects[oi].symbols.length() {
+                let symbol = this.objects[oi].symbols[si2];
+                if (symbol.nType & N_STAB) != 0 || symbol.name.length() == 0 {
+                    si2 = si2 + 1;
+                    continue;
+                }
+                let kind = symbol.nType & N_TYPE;
+                let external = (symbol.nType & N_EXT) != 0;
+                if kind == N_SECT || kind == N_UNDF {
+                    let isCommon = this.commons.has(pairKeyOf(oi, si2));
+                    if kind == N_UNDF && !isCommon {
+                        si2 = si2 + 1;
+                        continue;
+                    }
+                    if !isCommon {
+                        let existing = this.defs.get(symbol.name);
+                        if existing != null {
+                            let ex = parsePairKey2(existing as String);
+                            if ex[0] != oi || ex[1] != si2 {
+                                si2 = si2 + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    let target = this.symbolTarget(oi, si2);
+                    if target.sec < 0 {
+                        throw "defined symbol has no section";
+                    }
+                    let nSect = ordinals[target.sec];
+                    if nSect == 0 {
+                        throw "defined symbol section missing";
+                    }
+                    let nType = external? N_SECT | N_EXT: N_SECT;
+                    let entry = new SymOutEntry(symbol.name, nType, nSect, symbol.nDesc, target.addr);
+                    if external {
+                        extdefs.push(entry);
+                    } else {
+                        locals.push(entry);
+                    }
+                } else if kind == N_ABS {
+                    let nType = external? N_ABS | N_EXT: N_ABS;
+                    let entry = new SymOutEntry(symbol.name, nType, 0, symbol.nDesc, symbol.nValue);
+                    if external {
+                        extdefs.push(entry);
+                    } else {
+                        locals.push(entry);
+                    }
+                }
+                si2 = si2 + 1;
+            }
+            oi = oi + 1;
+        }
+        let localKeys: Array<String> = [];
+        let li = 0;
+        while li < locals.length() {
+            localKeys.push((locals[li] as SymOutEntry).name + "\u{1}" + padU64(li));
+            li = li + 1;
+        }
+        let localOrder: Array<Int> = [];
+        li = 0;
+        while li < locals.length() {
+            localOrder.push(li);
+            li = li + 1;
+        }
+        sortInPlaceBy(localOrder, (a: Int, b: Int) => cmpString(localKeys[a], localKeys[b]));
+        let sortedLocals: Array<SymOutEntry> = [];
+        li = 0;
+        while li < localOrder.length() {
+            sortedLocals.push(locals[localOrder[li]]);
+            li = li + 1;
+        }
+        sortInPlaceBy(extdefs, (a: SymOutEntry, b: SymOutEntry) => cmpString(a.name, b.name));
+        let undefs: Array<String> = [];
+        for name in this.undefined.values() {
+            undefs.push(name);
+        }
+        sortInPlaceBy(undefs, (a: String, b: String) => cmpString(a, b));
+        let localCount = locals.length();
+        let extdefCount = extdefs.length();
+        let undefCount = undefs.length();
+        let symbols: Array<SymOutEntry> = sortedLocals;
+        let ei = 0;
+        while ei < extdefs.length() {
+            symbols.push(extdefs[ei]);
+            ei = ei + 1;
+        }
+        ei = 0;
+        while ei < undefs.length() {
+            symbols.push(new SymOutEntry(undefs[ei], N_UNDF | N_EXT, 0, 0, 0));
+            ei = ei + 1;
+        }
+        let strings = new Bytes(1);
+        strings.set(0, 0);
+        let stringIndex = new Map<String, Int>();
+        let symbolBytes = new Bytes(0);
+        ei = 0;
+        while ei < symbols.length() {
+            let entry = symbols[ei];
+            let existing = stringIndex.get(entry.name);
+            let nameOff = 0;
+            if existing != null {
+                nameOff = existing as Int;
+            } else {
+                nameOff = strings.len();
+                let ni = 0;
+                while ni < entry.name.length() {
+                    strings.push(entry.name.charCodeAt(ni));
+                    ni = ni + 1;
+                }
+                strings.push(0);
+                stringIndex.set(entry.name, nameOff);
+            }
+            let at = symbolBytes.len();
+            symbolBytes.resizeZeros(at + 16);
+            putU32LE(symbolBytes, at, nameOff);
+            symbolBytes.set(at + 4, entry.nType);
+            symbolBytes.set(at + 5, entry.nSect);
+            putU16LE(symbolBytes, at + 6, entry.nDesc);
+            putU64LE(symbolBytes, at + 8, entry.nValue);
+            ei = ei + 1;
+        }
+        let bind = new Bytes(0);
+        if this.imports.len() > 0 || this.bindSites.length() > 0 {
+            let dataSegment = -1;
+            si = 0;
+            while si < this.segments.length() {
+                if (this.segments[si] as OutSegment).name == "__DATA" {
+                    dataSegment = si;
+                }
+                si = si + 1;
+            }
+            if dataSegment < 0 {
+                throw "missing __DATA segment";
+            }
+            bind.push(0x51);
+            for name in this.imports.sortedKeys() {
+                let entry = this.imports.get(name);
+                if entry == null {
+                    continue;
+                }
+                let imp = entry as Import;
+                bind.push(0x10 | (imp.dylib & 0x0f));
+                bind.push(0x40);
+                let ni = 0;
+                while ni < name.length() {
+                    bind.push(name.charCodeAt(ni));
+                    ni = ni + 1;
+                }
+                bind.push(0);
+                bind.push(0x70 | (dataSegment & 0x0f));
+                pushUleb(bind, imp.got - (this.segments[dataSegment] as OutSegment).vmaddr);
+                bind.push(0x90);
+            }
+            let bi = 0;
+            while bi < this.bindSites.length() {
+                let site = this.bindSites[bi];
+                bind.push(0x10 | (site.dylib & 0x0f));
+                bind.push(0x40);
+                let ni = 0;
+                while ni < site.name.length() {
+                    bind.push(site.name.charCodeAt(ni));
+                    ni = ni + 1;
+                }
+                bind.push(0);
+                bind.push(0x70 | (site.segment & 0x0f));
+                pushUleb(bind, site.offset);
+                bind.push(0x90);
+                bi = bi + 1;
+            }
+            bind.push(0x00);
+        }
+        let rebase = new Bytes(0);
+        if rebases.length() > 0 {
+            rebase.push(0x11);
+            let ri = 0;
+            while ri < rebases.length() {
+                let site = rebases[ri];
+                rebase.push(0x20 | (site[0] & 0x0f));
+                pushUleb(rebase, site[1]);
+                rebase.push(0x51);
+                ri = ri + 1;
+            }
+            rebase.push(0x00);
+        }
+        let linkedit = -1;
+        si = 0;
+        while si < this.segments.length() {
+            if (this.segments[si] as OutSegment).name == "__LINKEDIT" {
+                linkedit = si;
+            }
+            si = si + 1;
+        }
+        if linkedit < 0 {
+            throw "missing __LINKEDIT segment";
+        }
+        let linkeditSegment = this.segments[linkedit];
+        let symoff = linkeditSegment.fileoff;
+        let stroff = symoff + symbolBytes.len();
+        let bindoff = alignUpU64(stroff + strings.len(), 8);
+        let rebaseoff = alignUpU64(bindoff + bind.len(), 8);
+        let sigoff = alignUpU64(rebaseoff + rebase.len(), 16);
+        let hashSlots = divCeil(sigoff, 4096);
+        let signatureSize = alignUpU64(20 + 48 + 3 + 1 + hashSlots * 32, 16);
+        let linkeditSize = sigoff - linkeditSegment.fileoff + signatureSize;
+        linkeditSegment.filesize = linkeditSize;
+        linkeditSegment.vmsize = alignUpU64(linkeditSize, archPageSize(this.arch));
+        this.symbolOffset = symoff;
+        this.symbolCount = symbols.length();
+        this.stringOffset = stroff;
+        this.stringSize = strings.len();
+        this.bindOffset = bindoff;
+        this.bindSize = bind.len();
+        this.rebaseOffset = rebaseoff;
+        this.rebaseSize = rebase.len();
+        this.signatureOffset = sigoff;
+        this.signatureSize = signatureSize;
+        this.localCount = localCount;
+        this.extdefCount = extdefCount;
+        this.undefCount = undefCount;
+        this.symbolBytes = symbolBytes;
+        this.stringBytes = strings;
+        this.bindBytes = bind;
+        this.rebaseBytes = rebase;
+    }
+
+    fn run(): MachLinkResult throws {
+        this.mergeSections();
+        this.collectSymbols();
+        this.classifyImports();
+        this.layout();
+        this.assignImports();
+        let rebases = this.applyRelocations();
+        this.buildTables(rebases);
+        return this.write();
+    }
+
+    fn write(): MachLinkResult throws {
+        let linkedit = -1;
+        let si = 0;
+        while si < this.segments.length() {
+            if (this.segments[si] as OutSegment).name == "__LINKEDIT" {
+                linkedit = si;
+            }
+            si = si + 1;
+        }
+        if linkedit < 0 {
+            throw "missing __LINKEDIT segment";
+        }
+        let linkeditSegment = this.segments[linkedit];
+        let fileSize = linkeditSegment.fileoff + linkeditSegment.filesize;
+        let file = new Bytes(fileSize);
+        let entry = this.entryAddress();
+        let dylibNames = this.dylibNames();
+        let ncmds = 0;
+        let commands = new Bytes(0);
+        si = 0;
+        while si < this.segments.length() {
+            let segment = this.segments[si];
+            let cmdSize = 72 + 80 * segment.sections.length();
+            emitU32(commands, LC_SEGMENT_64);
+            emitU32(commands, cmdSize);
+            emitName16(commands, segment.name);
+            emitU64(commands, segment.vmaddr);
+            emitU64(commands, segment.vmsize);
+            emitU64(commands, segment.fileoff);
+            emitU64(commands, segment.filesize);
+            emitU32(commands, segment.maxprot);
+            emitU32(commands, segment.initprot);
+            emitU32(commands, segment.sections.length());
+            emitU32(commands, 0);
+            let ki = 0;
+            while ki < segment.sections.length() {
+                let section = this.out[segment.sections[ki]];
+                emitName16(commands, section.name);
+                emitName16(commands, section.seg);
+                emitU64(commands, section.addr);
+                let dataLen = section.data.len();
+                let size = section.memsz;
+                if dataLen > size {
+                    size = dataLen;
+                }
+                emitU64(commands, size);
+                emitU32(commands, section.fileOffset);
+                emitU32(commands, section.align);
+                emitU32(commands, 0);
+                emitU32(commands, 0);
+                emitU32(commands, section.flags);
+                emitU32(commands, 0);
+                emitU32(commands, 0);
+                emitU32(commands, 0);
+                ki = ki + 1;
+            }
+            ncmds = ncmds + 1;
+            si = si + 1;
+        }
+        let textVmaddr = (this.segments[1] as OutSegment).vmaddr;
+        emitU32(commands, LC_MAIN);
+        emitU32(commands, 24);
+        emitU64(commands, entry - textVmaddr);
+        emitU64(commands, 0);
+        ncmds = ncmds + 1;
+        let dylinker = "/usr/lib/dyld";
+        let dylinkerStart = commands.len();
+        emitU32(commands, LC_LOAD_DYLINKER);
+        let dylinkerSize = alignUpU64(12 + 13 + 1, 8);
+        emitU32(commands, dylinkerSize);
+        emitU32(commands, 12);
+        let di = 0;
+        while di < dylinker.length() {
+            commands.push(dylinker.charCodeAt(di));
+            di = di + 1;
+        }
+        commands.push(0);
+        commands.resizeZeros(dylinkerStart + dylinkerSize);
+        ncmds = ncmds + 1;
+        di = 0;
+        while di < dylibNames.length() {
+            let dylibName = dylibNames[di];
+            let dylibStart = commands.len();
+            emitU32(commands, LC_LOAD_DYLIB);
+            let dylibSize = alignUpU64(24 + dylibName.length() + 1, 8);
+            emitU32(commands, dylibSize);
+            emitU32(commands, 24);
+            emitU32(commands, 0);
+            emitU32(commands, 0);
+            emitU32(commands, 0);
+            let ni = 0;
+            while ni < dylibName.length() {
+                commands.push(dylibName.charCodeAt(ni));
+                ni = ni + 1;
+            }
+            commands.push(0);
+            commands.resizeZeros(dylibStart + dylibSize);
+            ncmds = ncmds + 1;
+            di = di + 1;
+        }
+        emitU32(commands, LC_BUILD_VERSION);
+        emitU32(commands, 24);
+        emitU32(commands, 1);
+        emitU32(commands, archMinVersion(this.arch));
+        emitU32(commands, archMinVersion(this.arch));
+        emitU32(commands, 0);
+        ncmds = ncmds + 1;
+        emitU32(commands, LC_DYLD_INFO_ONLY);
+        emitU32(commands, 48);
+        emitU32(commands, this.rebaseOffset);
+        emitU32(commands, this.rebaseSize);
+        emitU32(commands, this.bindOffset);
+        emitU32(commands, this.bindSize);
+        let zi = 0;
+        while zi < 6 {
+            emitU32(commands, 0);
+            zi = zi + 1;
+        }
+        ncmds = ncmds + 1;
+        emitU32(commands, LC_SYMTAB);
+        emitU32(commands, 24);
+        emitU32(commands, this.symbolOffset);
+        emitU32(commands, this.symbolCount);
+        emitU32(commands, this.stringOffset);
+        emitU32(commands, this.stringSize);
+        ncmds = ncmds + 1;
+        emitU32(commands, LC_DYSYMTAB);
+        emitU32(commands, 80);
+        emitU32(commands, 0);
+        emitU32(commands, this.localCount);
+        emitU32(commands, this.localCount);
+        emitU32(commands, this.extdefCount);
+        emitU32(commands, this.localCount + this.extdefCount);
+        emitU32(commands, this.undefCount);
+        zi = 0;
+        while zi < 12 {
+            emitU32(commands, 0);
+            zi = zi + 1;
+        }
+        ncmds = ncmds + 1;
+        emitU32(commands, LC_CODE_SIGNATURE);
+        emitU32(commands, 16);
+        emitU32(commands, this.signatureOffset);
+        emitU32(commands, this.signatureSize);
+        ncmds = ncmds + 1;
+        let firstText = -1;
+        let foundText = false;
+        si = 0;
+        while si < this.segments.length() && !foundText {
+            let segment = this.segments[si];
+            if segment.name == "__TEXT" && segment.sections.length() > 0 {
+                firstText = (this.out[segment.sections[0]] as OutSection).fileOffset;
+                foundText = true;
+            }
+            si = si + 1;
+        }
+        if foundText && 32 + commands.len() > firstText {
+            throw "load commands overlap the first section";
+        }
+        putU32LE(file, 0, MH_MAGIC_64);
+        putU32LE(file, 4, archCpuType(this.arch));
+        putU32LE(file, 8, archCpuSubtype(this.arch));
+        putU32LE(file, 12, MH_EXECUTE);
+        putU32LE(file, 16, ncmds);
+        putU32LE(file, 20, commands.len());
+        putU32LE(file, 24, 0x00200085);
+        putU32LE(file, 28, 0);
+        copyBytesInto(file, 32, commands);
+        si = 0;
+        while si < this.out.length() {
+            let section = this.out[si];
+            if section.data.len() == 0 {
+                si = si + 1;
+                continue;
+            }
+            copyBytesInto(file, section.fileOffset, section.data);
+            si = si + 1;
+        }
+        copyBytesInto(file, this.symbolOffset, this.symbolBytes);
+        copyBytesInto(file, this.stringOffset, this.stringBytes);
+        copyBytesInto(file, this.bindOffset, this.bindBytes);
+        copyBytesInto(file, this.rebaseOffset, this.rebaseBytes);
+        let signature = adhocSignature(file, this.signatureOffset);
+        let sigAt = this.signatureOffset;
+        let room = file.len() - sigAt;
+        let copy = signature.len() < room? signature.len(): room;
+        let ci = 0;
+        while ci < copy {
+            file.set(sigAt + ci, signature.get(ci));
+            ci = ci + 1;
+        }
+        return new MachLinkResult(file, file.len(), this.out.length(), this.imports.len(), this.symbolCount, signature.len());
+    }
+}
+
+fn applyArm64Reloc(reloc: MachReloc, data: Bytes, at: Int, p: Int, target: Int, defined: Bool) throws {
+    let kind = reloc.kind;
+    if kind == 0 {
+        let width = 1 << reloc.length;
+        let addend = readWidth(data, at, width);
+        writeWidth(data, at, width, target + addend);
+        return;
+    }
+    if kind == 2 {
+        let word = readWidth(data, at, 4);
+        let delta = target - p;
+        if (delta & 3) != 0 || delta < -(1 << 27) || delta >= (1 << 27) {
+            throw "arm64 branch target out of range";
+        }
+        let imm = (delta >> 2) & 0x03ffffff;
+        writeWidth(data, at, 4, (word & 0xfc000000) | imm);
+        return;
+    }
+    if kind == 3 || kind == 5 || kind == 8 {
+        let word = readWidth(data, at, 4);
+        let delta = ((target & -4096) - (p & -4096)) >> 12;
+        if delta < -(1 << 20) || delta >= (1 << 20) {
+            throw "arm64 adrp target out of range";
+        }
+        let imm = delta & 0x1fffff;
+        let encoded = (word & 0x9f00001f) | ((imm & 3) << 29) | ((imm >> 2) << 5);
+        writeWidth(data, at, 4, encoded);
+        return;
+    }
+    if kind == 4 || kind == 6 || kind == 9 {
+        let word = readWidth(data, at, 4);
+        let offset = target & 0xfff;
+        if kind == 6 && defined {
+            let rd = word & 0x1f;
+            let rn = (word >> 5) & 0x1f;
+            let add = 0x91000000 | (rn << 5) | rd | (offset << 10);
+            writeWidth(data, at, 4, add);
+        } else if (word & 0x9f000000) == 0x91000000 || (word & 0x1f000000) == 0x11000000 {
+            writeWidth(data, at, 4, (word & 0xffc003ff) | (offset << 10));
+        } else {
+            let size = (word >> 30) & 3;
+            if (offset & ((1 << size) - 1)) != 0 {
+                throw "arm64 page offset alignment mismatch";
+            }
+            let scaled = (offset >> size) & 0xfff;
+            writeWidth(data, at, 4, (word & 0xffc003ff) | (scaled << 10));
+        }
+        return;
+    }
+    if kind == 7 {
+        let delta = target - p;
+        if delta != signExtend32(delta) {
+            throw "arm64 POINTER_TO_GOT out of range";
+        }
+        writeWidth(data, at, 4, delta);
+        return;
+    }
+    if kind == 10 {
+        return;
+    }
+    throw "unsupported arm64 Mach-O relocation " + decString(kind);
+}
+
+fn applyX86Reloc(reloc: MachReloc, data: Bytes, at: Int, p: Int, target: Int, defined: Bool) throws {
+    let kind = reloc.kind;
+    if kind == 0 {
+        let width = 1 << reloc.length;
+        let addend = readWidth(data, at, width);
+        writeWidth(data, at, width, target + addend);
+        return;
+    }
+    if kind == 1 || kind == 2 || kind == 6 || kind == 7 || kind == 8 || kind == 9 {
+        let extra = 0;
+        if kind == 6 {
+            extra = 1;
+        } else if kind == 7 {
+            extra = 2;
+        } else if kind == 8 {
+            extra = 4;
+        }
+        let addend = signExtend32(readU32Bytes(data, at));
+        let value = target + addend - (p + 4 + extra);
+        if value != signExtend32(value) {
+            throw "x86_64 pcrel relocation out of range";
+        }
+        writeWidth(data, at, 4, value);
+        return;
+    }
+    if kind == 3 {
+        let addend = signExtend32(readU32Bytes(data, at));
+        if defined && at >= 2 && data.get(at - 2) == 0x8b {
+            data.set(at - 2, 0x8d);
+        }
+        let value = target + addend - (p + 4);
+        if value != signExtend32(value) {
+            throw "x86_64 GOT_LOAD out of range";
+        }
+        writeWidth(data, at, 4, value);
+        return;
+    }
+    if kind == 4 {
+        writeWidth(data, at, 8, target);
+        return;
+    }
+    throw "unsupported x86_64 Mach-O relocation " + decString(kind);
+}
+
+fn objectExports(object: MachObject): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < object.symbols.length() {
+        let symbol = object.symbols[i];
+        let kind = symbol.nType & N_TYPE;
+        if (symbol.nType & N_STAB) == 0 && (symbol.nType & N_EXT) != 0 && symbol.name.length() > 0 {
+            if kind == N_SECT {
+                out.push(symbol.name);
+            } else if kind == N_UNDF {
+                let vu: UInt = symbol.nValue as UInt;
+                if vu > 0 {
+                    out.push(symbol.name);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn objectUndefined(object: MachObject): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < object.symbols.length() {
+        let symbol = object.symbols[i];
+        if (symbol.nType & N_STAB) == 0 && (symbol.nType & N_TYPE) == N_UNDF && (symbol.nType & N_EXT) != 0 && symbol.nValue == 0 && (symbol.nDesc & N_WEAK_REF) == 0 && symbol.name.length() > 0 {
+            out.push(symbol.name);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+class ArchiveInput {
+    let members: Array<MachObject>;
+    let taken: Array<Bool>;
+
+    init(members: Array<MachObject>, taken: Array<Bool>) {
+        this.members = members;
+        this.taken = taken;
+    }
+}
+
+fn selectArchiveMembers(objects: Array<MachObject>, archives: Array<ArchiveInput>): Array < MachObject > throws {
+    let defined = new Set<String>();
+    let needed = new Set<String>();
+    let oi = 0;
+    while oi < objects.length() {
+        let exports = objectExports(objects[oi]);
+        let ei = 0;
+        while ei < exports.length() {
+            defined.add(exports[ei]);
+            ei = ei + 1;
+        }
+        let und = objectUndefined(objects[oi]);
+        ei = 0;
+        while ei < und.length() {
+            needed.add(und[ei]);
+            ei = ei + 1;
+        }
+        oi = oi + 1;
+    }
+    let dropList: Array<String> = [];
+    for name in needed.values() {
+        if defined.has(name) {
+            dropList.push(name);
+        }
+    }
+    let di = 0;
+    while di < dropList.length() {
+        needed.delete(dropList[di]);
+        di = di + 1;
+    }
+    let selected: Array<MachObject> = [];
+    while true {
+        let added = false;
+        let ai = 0;
+        while ai < archives.length() {
+            let archive = archives[ai];
+            let mi = 0;
+            while mi < archive.members.length() {
+                if !archive.taken[mi] {
+                    let object = archive.members[mi];
+                    let exports = objectExports(object);
+                    let want = false;
+                    let ei = 0;
+                    while ei < exports.length() {
+                        if needed.has(exports[ei]) {
+                            want = true;
+                        }
+                        ei = ei + 1;
+                    }
+                    if want {
+                        archive.taken[mi] = true;
+                        ei = 0;
+                        while ei < exports.length() {
+                            needed.delete(exports[ei]);
+                            ei = ei + 1;
+                        }
+                        ei = 0;
+                        while ei < exports.length() {
+                            defined.add(exports[ei]);
+                            ei = ei + 1;
+                        }
+                        let und = objectUndefined(object);
+                        ei = 0;
+                        while ei < und.length() {
+                            if !defined.has(und[ei]) {
+                                needed.add(und[ei]);
+                            }
+                            ei = ei + 1;
+                        }
+                        selected.push(object);
+                        added = true;
+                    }
+                }
+                mi = mi + 1;
+            }
+            ai = ai + 1;
+        }
+        if !added {
+            break;
+        }
+    }
+    return selected;
+}
+
+fn pairKeyOf(a: Int, b: Int): String {
+    return padU64(a) + ":" + padU64(b);
+}
+
+fn containsName(names: Array<String>, name: String): Bool {
+    return indexOfName(names, name) >= 0;
+}
+
+fn containsIndex(items: Array<Int>, value: Int): Bool {
+    let i = 0;
+    while i < items.length() {
+        if items[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn segRank(name: String): Int {
+    if name == "__TEXT" {
+        return 0;
+    }
+    if name == "__DATA_CONST" {
+        return 1;
+    }
+    if name == "__DATA" {
+        return 2;
+    }
+    return 3;
+}
+
+fn sortedUndefinedNames(set: Set<String>): Array<String> {
+    let out: Array<String> = [];
+    for name in set.values() {
+        out.push(name);
+    }
+    sortInPlaceBy(out, (a: String, b: String) => cmpString(a, b));
+    return out;
+}
+
+fn linkMachBytes(objectBytes: Array<ByteBuffer>, objectLabels: Array<String>, libraryBytes: Array<ByteBuffer>, tbdTexts: Array<String>, tbdLabels: Array<String>, entry: String): MachLinkResult throws {
+    let objects: Array<MachObject> = [];
+    let archives: Array<ArchiveInput> = [];
+    let tbds: Array<Tbd> = [];
+    let i = 0;
+    while i < objectBytes.length() {
+        objects.push(parseMachObject(objectLabels[i], objectBytes[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < libraryBytes.length() {
+        let members = archiveMembers(libraryBytes[i], "<library>");
+        let parsed: Array<MachObject> = [];
+        let taken: Array<Bool> = [];
+        let mi = 0;
+        while mi < members.length() {
+            let member = members[mi];
+            if member.length() >= 4 && readU32At(member, 0) == MH_MAGIC_64 {
+                parsed.push(parseMachObject("<library>(member " + decString(mi) + ")", member));
+                taken.push(false);
+            }
+            mi = mi + 1;
+        }
+        archives.push(new ArchiveInput(parsed, taken));
+        i = i + 1;
+    }
+    i = 0;
+    while i < tbdTexts.length() {
+        tbds.push(parseTbd(tbdLabels[i], tbdTexts[i]));
+        i = i + 1;
+    }
+    let selected = selectArchiveMembers(objects, archives);
+    let si = 0;
+    while si < selected.length() {
+        objects.push(selected[si]);
+        si = si + 1;
+    }
+    let linker = new MachLinker(objects, tbds, entry);
+    return linker.run();
+}

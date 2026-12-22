@@ -1,0 +1,281 @@
+//! Byte-equivalence tests for the ported Mach-O writer.
+//!
+//! Each pipeline test assembles fixture objects with llvm-mc (both
+//! `x86_64-apple-darwin` and `arm64-apple-darwin` triples are available
+//! here), links them through `linkMachBytes`, and compares the image
+//! byte-for-byte against the Rust oracle replaying `macho.rs::link`.
+//! The oracle project lives in `target/macho-out` (gitignored, on disk):
+//! build it once with `cargo build` inside that directory, then run the
+//! suite. Point `MACHO_ORACLE` elsewhere to override the path.
+//!
+//! The two `Tbd` tests are 1:1 ports of the `#[cfg(test)]` cases in
+//! `macho.rs`. `crossObjectCommonReferenceRejectedLikeOracle` pins the
+//! Rust linker's known behavior: a common symbol referenced across
+//! objects stays in the undefined set, so linking fails unless a .tbd
+//! stub exports the name.
+import {
+    linkMachBytes,
+    parseTbd
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { ByteBuffer } from "@std/bytes";
+import { Bytes } from "../lib";
+
+fn decOf(v: Int): String {
+    if v == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    let out = "";
+    while v > 0 {
+        let d = v % 10;
+        out = digits.slice(d, d + 1) + out;
+        v = v / 10;
+    }
+    return out;
+}
+
+const START_X86: String = ".text\n.globl _start\n_start:\n    call foo\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+const FOO_X86: String = ".text\n.globl foo\nfoo:\n    ret\n";
+const DATA_X86: String = ".data\n.globl payload\npayload:\n    .quad 0x1122334455667788\n.globl scratch\nscratch:\n    .zero 64\n.text\n.globl run_init\nrun_init:\n    ret\n";
+const START2_X86: String = ".text\n.globl _start\n_start:\n    movq payload@GOTPCREL(%rip), %rax\n    call run_init\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+const EXT_X86: String = ".text\n.globl _start\n_start:\n    call _exit\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+const COMM_X86: String = ".comm scratch, 64, 8\n.text\n.globl use_scratch\nuse_scratch:\n    ret\n";
+const STARTX_X86: String = ".text\n.globl _start\n_start:\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+const STARTC2_X86: String = ".text\n.globl _start\n_start:\n    movq scratch(%rip), %rax\n    call use_scratch\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+const PTR_X86: String = ".data\n.globl payload\npayload:\n    .quad 0x1122334455667788\n.globl ptrs\nptrs:\n    .quad payload\n    .quad _malloc\n.text\n.globl _start\n_start:\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+const START_ARM: String = ".text\n.globl _start\n_start:\n    bl foo\n    mov w8, #93\n    mov x0, #0\n    svc #0\n";
+const FOO_ARM: String = ".text\n.globl foo\nfoo:\n    ret\n";
+const ARMSELF: String = ".text\n.globl _start\n_start:\n    adrp x0, payload@PAGE\n    add x0, x0, payload@PAGEOFF\n    bl foo\n    mov w8, #93\n    mov x0, #0\n    svc #0\nfoo:\n    ret\n.data\n.globl payload\npayload:\n    .quad 0x1122334455667788\n.globl scratch\nscratch:\n    .zero 64\n";
+const ARMGOT: String = ".text\n.globl _start\n_start:\n    adrp x0, payload@GOTPAGE\n    ldr x0, [x0, payload@GOTPAGEOFF]\n    bl _malloc\n    mov w8, #93\n    mov x0, #0\n    svc #0\n";
+
+const LIBSYS_TBD: String = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ x86_64-macos ]\n    symbols: [ _exit ]\n...\n";
+const MALLOC_TBD: String = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ x86_64-macos ]\n    symbols: [ _malloc ]\n...\n";
+const ARM_TBD: String = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ _malloc, payload ]\n...\n";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn assemble(work: String, name: String, triple: String, asm: String) throws {
+    let srcPath = work + "/" + name + ".s";
+    let objPath = work + "/" + name + ".o";
+    let w = fs.writeText(srcPath, asm, .Overwrite);
+    assert(w.isOk(), "write asm " + name);
+    let mc = Process.run("llvm-mc", ["-triple", triple, "-filetype=obj", "-o", objPath, srcPath]);
+    assert(mc.exitCode == 0, "llvm-mc " + name + ": " + mc.stderrText());
+    let r = fs.readBytes(objPath);
+    assert(r.isOk(), "read obj " + name);
+    return r.unwrap();
+}
+
+fn machoOraclePath(): String {
+    let p = Env.get("MACHO_ORACLE");
+    if p == "" {
+        p = Env.cwd() + "/../../../target/macho-out/target/debug/macholink";
+    }
+    return p;
+}
+
+fn runOracle(entry: String, work: String, objNames: Array<String>, libraryNames: Array<String>, tbdTexts: Array<String>) throws {
+    let oracle = machoOraclePath();
+    assert(fs.isFile(oracle), "macho oracle binary missing: cargo build in target/macho-out, or set MACHO_ORACLE");
+    let goldenPath = work + "/golden.bin";
+    let args: Array<String> = [entry, goldenPath];
+    let i = 0;
+    while i < objNames.length() {
+        args.push(work + "/" + objNames[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < libraryNames.length() {
+        args.push(work + "/" + libraryNames[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < tbdTexts.length() {
+        let tbdPath = work + "/tbd" + decOf(i) + ".tbd";
+        let w = fs.writeText(tbdPath, tbdTexts[i], .Overwrite);
+        assert(w.isOk(), "write tbd");
+        args.push(tbdPath);
+        i = i + 1;
+    }
+    let run = Process.run(oracle, args);
+    assert(run.exitCode == 0, "oracle run: " + run.stderrText());
+    let golden = fs.readBytes(goldenPath);
+    assert(golden.isOk(), "read golden");
+    return golden.unwrap();
+}
+
+fn firstDiff(a: ByteBuffer, b: Bytes): Int {
+    if a.length() != b.len() {
+        return -1;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a.readUInt8(i) != b.get(i) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn prepareWork(dir: String) throws {
+    let root = sandboxRoot();
+    let work = root + "/" + dir;
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+}
+
+fn checkAgainstGolden(res: ByteBuffer, golden: ByteBuffer) throws {
+    assert(res.length() == golden.length(), "output length " + decOf(res.length()) + " vs " + decOf(golden.length()));
+    let d = firstDiff(golden, res);
+    assert(d < 0, "byte mismatch at " + decOf(d));
+}
+
+test fn tbdReadsInlineAndBlockSymbols() throws {
+    let text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ _exit, _write,\n               _close ]\n    objc-classes: [ NotASymbol ]\n  - targets: [ arm64-macos ]\n    symbols:\n      - _malloc\n      - _free\nreexported-symbols: [ _dummy ]\n...\n";
+    let tbd = parseTbd("test.tbd", text);
+    assert(tbd.installName == "/usr/lib/libSystem.B.dylib", "install name");
+    let want: Array<String> = ["_exit", "_write", "_close", "_malloc", "_free", "_dummy"];
+    let i = 0;
+    while i < want.length() {
+        assert(tbd.symbols.has(want[i]), "missing " + want[i]);
+        i = i + 1;
+    }
+    assert(!tbd.symbols.has("NotASymbol"), "objc-classes entry leaked in as a symbol");
+}
+
+test fn tbdWithoutInstallNameIsRejected() throws {
+    let threw = false;
+    try {
+        parseTbd("test.tbd", "symbols: [ _exit ]\n");
+    } catch (err) {
+        threw = true;
+    }
+    assert(threw, "stub without install-name must be rejected");
+}
+
+test fn x86StaticPipelineMatchesOracle() throws {
+    prepareWork("linker-macho-x86");
+    let work = sandboxRoot() + "/linker-macho-x86";
+    let start = assemble(work, "start", "x86_64-apple-darwin", START_X86);
+    let foo = assemble(work, "foo", "x86_64-apple-darwin", FOO_X86);
+    let res = linkMachBytes([start, foo], ["start.o", "foo.o"], [], [], [], "_start");
+    let golden = runOracle("_start", work, ["start.o", "foo.o"], [], []);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn x86StaticPipelineWithDataMatchesOracle() throws {
+    prepareWork("linker-macho-x86-data");
+    let work = sandboxRoot() + "/linker-macho-x86-data";
+    let data = assemble(work, "data", "x86_64-apple-darwin", DATA_X86);
+    let start = assemble(work, "start2", "x86_64-apple-darwin", START2_X86);
+    let res = linkMachBytes([data, start], ["data.o", "start2.o"], [], [], [], "_start");
+    let golden = runOracle("_start", work, ["data.o", "start2.o"], [], []);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn x86ImportPipelineMatchesOracle() throws {
+    prepareWork("linker-macho-x86-import");
+    let work = sandboxRoot() + "/linker-macho-x86-import";
+    let ext = assemble(work, "ext", "x86_64-apple-darwin", EXT_X86);
+    let res = linkMachBytes([ext], ["ext.o"], [], [LIBSYS_TBD], ["libsys.tbd"], "_start");
+    let golden = runOracle("_start", work, ["ext.o"], [], [LIBSYS_TBD]);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn x86CommonPipelineMatchesOracle() throws {
+    prepareWork("linker-macho-x86-common");
+    let work = sandboxRoot() + "/linker-macho-x86-common";
+    let comm = assemble(work, "comm", "x86_64-apple-darwin", COMM_X86);
+    let start = assemble(work, "startx", "x86_64-apple-darwin", STARTX_X86);
+    let res = linkMachBytes([comm, start], ["comm.o", "startx.o"], [], [], [], "_start");
+    let golden = runOracle("_start", work, ["comm.o", "startx.o"], [], []);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn x86PointerPipelineMatchesOracle() throws {
+    prepareWork("linker-macho-x86-ptr");
+    let work = sandboxRoot() + "/linker-macho-x86-ptr";
+    let ptr = assemble(work, "ptrdata", "x86_64-apple-darwin", PTR_X86);
+    let res = linkMachBytes([ptr], ["ptrdata.o"], [], [MALLOC_TBD], ["malloc.tbd"], "_start");
+    let golden = runOracle("_start", work, ["ptrdata.o"], [], [MALLOC_TBD]);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn x86ArchivePipelineMatchesOracle() throws {
+    prepareWork("linker-macho-x86-arch");
+    let work = sandboxRoot() + "/linker-macho-x86-arch";
+    let start = assemble(work, "start", "x86_64-apple-darwin", START_X86);
+    let foo = assemble(work, "foo", "x86_64-apple-darwin", FOO_X86);
+    let ar = Process.run("llvm-ar", ["rcs", work + "/libfoo.a", work + "/foo.o"]);
+    assert(ar.exitCode == 0, "llvm-ar: " + ar.stderrText());
+    let lib = fs.readBytes(work + "/libfoo.a");
+    assert(lib.isOk(), "read archive");
+    let res = linkMachBytes([start], ["start.o"], [lib.unwrap()], [], [], "_start");
+    let golden = runOracle("_start", work, ["start.o"], ["libfoo.a"], []);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn arm64StaticPipelineMatchesOracle() throws {
+    prepareWork("linker-macho-arm");
+    let work = sandboxRoot() + "/linker-macho-arm";
+    let start = assemble(work, "start", "arm64-apple-darwin", START_ARM);
+    let foo = assemble(work, "foo", "arm64-apple-darwin", FOO_ARM);
+    let res = linkMachBytes([start, foo], ["start.o", "foo.o"], [], [], [], "_start");
+    let golden = runOracle("_start", work, ["start.o", "foo.o"], [], []);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn arm64PagePipelineMatchesOracle() throws {
+    prepareWork("linker-macho-arm-page");
+    let work = sandboxRoot() + "/linker-macho-arm-page";
+    let self = assemble(work, "armself", "arm64-apple-darwin", ARMSELF);
+    let res = linkMachBytes([self], ["armself.o"], [], [], [], "_start");
+    let golden = runOracle("_start", work, ["armself.o"], [], []);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn arm64ImportPipelineMatchesOracle() throws {
+    prepareWork("linker-macho-arm-import");
+    let work = sandboxRoot() + "/linker-macho-arm-import";
+    let got = assemble(work, "armgot", "arm64-apple-darwin", ARMGOT);
+    let res = linkMachBytes([got], ["armgot.o"], [], [ARM_TBD], ["arm.tbd"], "_start");
+    let golden = runOracle("_start", work, ["armgot.o"], [], [ARM_TBD]);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn crossObjectCommonReferenceRejectedLikeOracle() throws {
+    prepareWork("linker-macho-common-err");
+    let work = sandboxRoot() + "/linker-macho-common-err";
+    let comm = assemble(work, "comm", "x86_64-apple-darwin", COMM_X86);
+    let start = assemble(work, "startc2", "x86_64-apple-darwin", STARTC2_X86);
+    let want = "undefined symbol `scratch` is not exported by any .tbd stub";
+    let threw = false;
+    let msg = "";
+    try {
+        linkMachBytes([comm, start], ["comm.o", "startc2.o"], [], [], [], "_start");
+    } catch (err) {
+        threw = true;
+        msg = err as String;
+    }
+    assert(threw, "cross-object common reference must fail like the Rust linker");
+    assert(msg == want, "error text mismatch: " + msg);
+    let oracle = machoOraclePath();
+    assert(fs.isFile(oracle), "macho oracle binary missing: cargo build in target/macho-out, or set MACHO_ORACLE");
+    let args: Array<String> = ["_start", work + "/never.bin", work + "/comm.o", work + "/startc2.o"];
+    let run = Process.run(oracle, args);
+    assert(run.exitCode != 0, "oracle must fail too");
+    assert(run.stderrText().contains(want), "oracle error text: " + run.stderrText());
+}
