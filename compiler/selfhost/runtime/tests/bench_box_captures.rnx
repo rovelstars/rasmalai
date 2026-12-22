@@ -1,0 +1,80 @@
+//! Phase 10ag perf smoke: box_captures conversion
+//! throughput (a str/int/float captured box per round,
+//! converted and folded) against the Rust oracle bench
+//! mode under target/10ag-out/ (same op sequence,
+//! checksum asserted equal to the oracle value).
+import {
+    RtBoxCapturesDecision,
+    RtClosureDescs,
+    RtHeapModel,
+    RtValue,
+    RtValues
+} from "../lib";
+import { Clock } from "@std/time";
+
+fn foldCap(chk: Int, v: RtValue): Int {
+    let code = 9;
+    let word = 0;
+    if v.tag == 0 {
+        code = 0;
+        word = v.a;
+    } else if v.tag == 3 {
+        code = 1;
+        word = v.a;
+    } else if v.tag == 2 {
+        code = 2;
+        word = v.a;
+    } else if v.tag == 4 {
+        code = 3;
+        let sum = 0;
+        let i = 0;
+        while i < v.bytes.length() {
+            sum = sum + v.bytes[i];
+            i = i + 1;
+        }
+        word = sum;
+    } else if v.tag == 14 {
+        code = 5;
+        word = v.a;
+    }
+    let scaled = chk * 1099511628211;
+    return scaled ^ (code * 1000003 + word);
+}
+
+test fn benchBoxCapturesConversion(): Void {
+    let model = new RtHeapModel(false, true);
+    let cls = new RtClosureDescs(model, false);
+    let floatpool: Array<Int> = [];
+    floatpool.push(4607182418800017408);
+    floatpool.push(0 - 1);
+    floatpool.push(9218868437227405312);
+    let chk: Int = 0;
+    let start = Clock.mono();
+    let round = 0;
+    while round < 2000 {
+        let saddr = cls.allocStrBytes(RtValues.strOf("benchcap").bytes);
+        let fw = floatpool[round % 3];
+        let box = cls.newBox(9, 3);
+        cls.closureSet(box, 0, 3, saddr, 0, 0, 0, 0);
+        cls.closureSet(box, 1, 0, round, 0, 0, 0, 0);
+        cls.closureSet(box, 2, 2, fw, 0, 0, 0, 0);
+        let dec = cls.boxCaptures(box);
+        if dec.ok {
+            chk = chk * 1099511628211;
+            chk = chk ^ (dec.fid * 97);
+            chk = chk ^ 1;
+            let i = 0;
+            while i < dec.caps.length() {
+                chk = foldCap(chk, dec.caps[i]);
+                i = i + 1;
+            }
+        } else {
+            chk = chk * 1099511628211;
+            chk = chk ^ 9;
+        }
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("box captures bench iters=2000 checksum=" + chk.toString() + " ms=" + elapsed.toString());
+    assert(chk == 6457098624513181883, "bench checksum matches the Rust oracle");
+}

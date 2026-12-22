@@ -25378,6 +25378,9 @@ export class RtClosureDescs {
     let events: Array<String>;
     let codeFid: Array<Int>;
     let codeAddr: Array<Int>;
+    let capStrAddr: Array<Int>;
+    let capStrBytes: Array<Array<Int>>;
+    let boxAllocFail: Bool;
 
     init(model: RtHeapModel, freestanding: Bool) {
         this.model = model;
@@ -25398,6 +25401,9 @@ export class RtClosureDescs {
         this.events = [];
         this.codeFid = [];
         this.codeAddr = [];
+        this.capStrAddr = [];
+        this.capStrBytes = [];
+        this.boxAllocFail = false;
     }
 
     static fn emptyRow(n: Int): Array<Int> {
@@ -25838,6 +25844,144 @@ export class RtClosureDescs {
         }
         let panicked = this.invokePanicked(inv.kind);
         return new RtPoolStepDecision(inv, hasResult && !panicked, !panicked);
+    }
+
+    fn capStrIndexOf(addr: Int): Int {
+        let i = 0;
+        while i < this.capStrAddr.length() {
+            if this.capStrAddr[i] == addr {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn registerStrBytes(addr: Int, bytes: Array<Int>): Void {
+        let at = this.capStrIndexOf(addr);
+        if at >= 0 {
+            this.capStrBytes[at] = rtCopyBytes(bytes);
+        } else {
+            this.capStrAddr.push(addr);
+            this.capStrBytes.push(rtCopyBytes(bytes));
+        }
+    }
+
+    fn allocStrBytes(bytes: Array<Int>): Int {
+        let addr = this.model.allocStr();
+        this.registerStrBytes(addr, bytes);
+        return addr;
+    }
+
+    fn nativeStrBytesOf(payload: Int): Array<Int> {
+        if payload == 0 {
+            return RtAnyDecode.emptyBytes();
+        }
+        let at = this.capStrIndexOf(payload);
+        if at >= 0 {
+            return rtCopyBytes(this.capStrBytes[at]);
+        }
+        return RtAnyDecode.emptyBytes();
+    }
+
+    fn boxCaptures(addr: Int): RtBoxCapturesDecision {
+        return this.boxCapturesDepth(addr, 0);
+    }
+
+    fn boxCapturesDepth(addr: Int, depth: Int): RtBoxCapturesDecision {
+        let noneDec = new RtBoxCapturesDecision(false, -1, []);
+        if addr == 0 {
+            return noneDec;
+        }
+        let at = this.boxIndexOf(addr);
+        if at < 0 {
+            return noneDec;
+        }
+        if depth > 64 {
+            return noneDec;
+        }
+        if this.boxNcps[at] > 64 {
+            return noneDec;
+        }
+        let caps: Array<RtValue> = [];
+        let i = 0;
+        while i < this.boxNcps[at] {
+            let tag = this.capTag[at][i];
+            let val = this.capVal[at][i];
+            if tag == RT_NTAG_BOOL {
+                caps.push(RtValues.boolOf(val != 0));
+            } else if tag == RT_NTAG_FLOAT {
+                caps.push(RtValues.floatBitsOf(val, RT_FLOAT_STRICT));
+            } else if tag == RT_NTAG_STR {
+                caps.push(RtValues.strBytesOf(rtLossyUtf8(this.nativeStrBytesOf(val))));
+            } else if tag == RT_NTAG_CLOSURE {
+                let inner = this.boxCapturesDepth(val, depth + 1);
+                if !inner.ok {
+                    return noneDec;
+                }
+                caps.push(RtValues.closureOf(inner.fid, inner.caps, false, false));
+            } else {
+                caps.push(RtValues.intOf(val));
+            }
+            i = i + 1;
+        }
+        return new RtBoxCapturesDecision(true, this.boxFid[at], caps);
+    }
+
+    fn boxActualName(v: RtValue): String {
+        if v.tag == RT_TAG_INT {
+            return "Int";
+        }
+        if v.tag == RT_TAG_BOOL {
+            return "Bool";
+        }
+        if v.tag == RT_TAG_FLOAT {
+            return "Float";
+        }
+        if v.tag == RT_TAG_STR {
+            return "String";
+        }
+        if v.tag == RT_TAG_NULL {
+            return "Null";
+        }
+        return "a heap value";
+    }
+
+    fn closureBoxOfValue(v: RtValue): RtBoxBuildDecision {
+        if v.tag != RT_TAG_CLOSURE {
+            return new RtBoxBuildDecision(false, -1, "expected a closure");
+        }
+        if this.boxAllocFail {
+            return new RtBoxBuildDecision(false, -1, "out of memory");
+        }
+        let addr = this.newBox(v.a, v.items.length());
+        let i = 0;
+        while i < v.items.length() {
+            let cap = v.items[i];
+            if cap.tag == RT_TAG_INT {
+                this.closureSet(addr, i, RT_NTAG_INT, cap.a, 0, 0, 0, 0);
+            } else if cap.tag == RT_TAG_BOOL {
+                this.closureSet(addr, i, RT_NTAG_BOOL, cap.a, 0, 0, 0, 0);
+            } else if cap.tag == RT_TAG_FLOAT {
+                this.closureSet(addr, i, RT_NTAG_FLOAT, cap.a, 0, 0, 0, 0);
+            } else if cap.tag == RT_TAG_STR {
+                let saddr = this.allocStrBytes(cap.bytes);
+                this.closureSet(addr, i, RT_NTAG_STR, saddr, 0, 0, 0, 0);
+            } else if cap.tag == RT_TAG_NULL {
+                this.closureSet(addr, i, RT_NTAG_INT, 0, 0, 0, 0, 0);
+            } else if cap.tag == RT_TAG_CLOSURE {
+                let inner = this.closureBoxOfValue(cap);
+                if !inner.ok {
+                    return new RtBoxBuildDecision(false, addr, inner.err);
+                }
+                this.closureSet(addr, i, RT_NTAG_CLOSURE, inner.addr, 0, 0, 0, 0);
+            } else {
+                this.closureRelease(addr);
+                return new RtBoxBuildDecision(false, addr, "closures cannot capture " + this.boxActualName(cap));
+            }
+            i = i + 1;
+        }
+        return new RtBoxBuildDecision(true, addr, "");
     }
 
     fn descText(at: Int, idx: Int): String {
@@ -26281,5 +26425,90 @@ export class RtInterpInvoke {
             return RtValues.objOf(v.b, v.c);
         }
         return RtValues.nullOf();
+    }
+}
+
+export class RtBoxCapturesDecision {
+    let ok: Bool;
+    let fid: Int;
+    let caps: Array<RtValue>;
+
+    init(okIn: Bool, fidIn: Int, capsIn: Array<RtValue>) {
+        this.ok = okIn;
+        this.fid = fidIn;
+        this.caps = capsIn;
+    }
+
+    fn outcomeName(): String {
+        if this.ok {
+            return "some";
+        }
+        return "none";
+    }
+
+    fn text(): String {
+        if !this.ok {
+            return "none";
+        }
+        let joined = "";
+        let i = 0;
+        while i < this.caps.length() {
+            if i > 0 {
+                joined = joined + ";";
+            }
+            joined = joined + rtBoxCapValueText(this.caps[i]);
+            i = i + 1;
+        }
+        return "some:" + rtDecU64Bits(this.fid) + ":[" + joined + "]";
+    }
+}
+
+fn rtBoxCapValueText(v: RtValue): String {
+    if v.tag == RT_TAG_INT {
+        return "I" + v.a.toString();
+    }
+    if v.tag == RT_TAG_BOOL {
+        if v.a != 0 {
+            return "B1";
+        }
+        return "B0";
+    }
+    if v.tag == RT_TAG_FLOAT {
+        return "F" + v.a.toString();
+    }
+    if v.tag == RT_TAG_STR {
+        return "S" + rtTextOfBytes(v.bytes);
+    }
+    if v.tag == RT_TAG_CLOSURE {
+        let joined = "";
+        let i = 0;
+        while i < v.items.length() {
+            if i > 0 {
+                joined = joined + ";";
+            }
+            joined = joined + rtBoxCapValueText(v.items[i]);
+            i = i + 1;
+        }
+        return "C" + rtDecU64Bits(v.a) + "[" + joined + "]";
+    }
+    return "V" + v.tag.toString() + "." + v.a.toString() + "." + v.b.toString() + "." + v.c.toString() + "." + v.d.toString();
+}
+
+export class RtBoxBuildDecision {
+    let ok: Bool;
+    let addr: Int;
+    let err: String;
+
+    init(okIn: Bool, addrIn: Int, errIn: String) {
+        this.ok = okIn;
+        this.addr = addrIn;
+        this.err = errIn;
+    }
+
+    fn text(): String {
+        if this.ok {
+            return "ok:" + this.addr.toString();
+        }
+        return "err:" + this.err;
     }
 }

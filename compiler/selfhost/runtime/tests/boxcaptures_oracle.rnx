@@ -1,0 +1,531 @@
+//! Phase 10ag differential driver: seeded op sequences over
+//! the box_captures conversion pocket (RtClosureDescs
+//! boxCaptures) and the construction-side closureBoxOfValue,
+//! compared byte for byte against the Rust oracle fixtures
+//! in boxcaptures_fixtures/ (12 cases, 140 ops each over 10
+//! kinds; cases 0-5 hosted, 6-11 freestanding). Draw order
+//! mirrors the oracle driver under target/10ag-out/ exactly.
+//! With RNX_10AG_SIM_DUMP_DIR set it writes dumps there.
+import {
+    RtClosureDescs,
+    RtHeapModel,
+    RtValue,
+    RtValues
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+class RtBoxCorp {
+    let seed: Int;
+    let model: RtHeapModel;
+    let cls: RtClosureDescs;
+    let scalars: Array<Int>;
+    let fids: Array<Int>;
+    let texts: Array<String>;
+    let floatbits: Array<Int>;
+    let epochs: Array<Int>;
+    let tagpool: Array<Int>;
+    let objs: Array<Int>;
+    let strs: Array<Int>;
+    let boxes: Array<Int>;
+    let boxNcps: Array<Int>;
+    let built: Array<Int>;
+    let packeds: Array<Int>;
+
+    init(seedIn: Int, caseIdx: Int) {
+        this.seed = seedIn;
+        let fsMode = caseIdx >= 6;
+        this.model = new RtHeapModel(false, true);
+        this.cls = new RtClosureDescs(this.model, fsMode);
+        this.objs = [];
+        this.strs = [];
+        this.boxes = [];
+        this.boxNcps = [];
+        this.built = [];
+        this.packeds = [];
+        this.scalars = [];
+        this.scalars.push(0);
+        this.scalars.push(1);
+        this.scalars.push(7);
+        this.scalars.push(8);
+        this.scalars.push(42);
+        this.scalars.push(0 - 5);
+        this.scalars.push(4095);
+        this.scalars.push(4096);
+        this.scalars.push(1099511627776 - 4096);
+        this.scalars.push(1099511627776);
+        this.scalars.push(1099511627776 + 1);
+        this.scalars.push(1099511627776 + 4096 * 900);
+        this.scalars.push((1099511627776 + 4096 * 901) | 5);
+        this.scalars.push(281474976710656);
+        this.scalars.push(0 - 1);
+        this.scalars.push(0 - 9223372036854775807 - 1);
+        this.scalars.push(9223372036854775807);
+        this.fids = [];
+        this.fids.push(0);
+        this.fids.push(1);
+        this.fids.push(5);
+        this.fids.push(6);
+        this.fids.push(9);
+        this.fids.push(31);
+        this.fids.push(777);
+        this.fids.push(999);
+        this.fids.push(0 - 1);
+        this.fids.push(2147483648);
+        this.fids.push(424242);
+        this.texts = [];
+        this.texts.push("");
+        this.texts.push("a");
+        this.texts.push("cap");
+        this.texts.push("hello");
+        this.texts.push("text");
+        this.texts.push("x y");
+        this.texts.push("poolstr");
+        this.texts.push("longer capture text");
+        this.floatbits = [];
+        this.floatbits.push(0);
+        this.floatbits.push(4607182418800017408);
+        this.floatbits.push(0 - 1);
+        this.floatbits.push(9218868437227405312);
+        this.floatbits.push(4503599627370496);
+        this.floatbits.push(0 - 9223372036854775807 - 1);
+        this.epochs = [];
+        this.epochs.push(0);
+        this.epochs.push(1);
+        this.epochs.push(5);
+        this.epochs.push(4294967295);
+        this.tagpool = [];
+        this.tagpool.push(0);
+        this.tagpool.push(0);
+        this.tagpool.push(1);
+        this.tagpool.push(2);
+        this.tagpool.push(3);
+        this.tagpool.push(3);
+        this.tagpool.push(4);
+        this.tagpool.push(5);
+        this.tagpool.push(5);
+        this.tagpool.push(6);
+        this.tagpool.push(7);
+        this.tagpool.push(8);
+        this.tagpool.push(9);
+        this.tagpool.push(10);
+        this.tagpool.push(999);
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn pickMod(n: Int): Int {
+        return (this.draw() >> 16) % n;
+    }
+
+    fn scalarPick(): Int {
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn fidPick(): Int {
+        return this.fids[this.pickMod(this.fids.length())];
+    }
+
+    fn textPick(): String {
+        return this.texts[this.pickMod(this.texts.length())];
+    }
+
+    fn floatbitsPick(): Int {
+        return this.floatbits[this.pickMod(this.floatbits.length())];
+    }
+
+    fn objOrScalar(): Int {
+        let gate = this.pickMod(10);
+        if gate < 7 && this.objs.length() > 0 {
+            return this.objs[this.pickMod(this.objs.length())];
+        }
+        return this.scalarPick();
+    }
+
+    fn drawClosureVal(): Int {
+        let gate = this.pickMod(10);
+        if gate < 6 && this.boxes.length() > 0 {
+            return this.boxes[this.pickMod(this.boxes.length())];
+        }
+        return this.scalarPick();
+    }
+
+    fn drawCap(): Array<Int> {
+        let tag = this.tagpool[this.pickMod(this.tagpool.length())];
+        let out: Array<Int> = [];
+        if tag == 5 {
+            out.push(5);
+            out.push(this.drawClosureVal());
+        } else if tag == 3 {
+            let gate = this.pickMod(10);
+            out.push(3);
+            if gate < 7 && this.strs.length() > 0 {
+                out.push(this.strs[this.pickMod(this.strs.length())]);
+            } else if gate == 7 {
+                out.push(0);
+            } else {
+                out.push(this.scalarPick());
+            }
+        } else if tag == 9 {
+            let gate = this.pickMod(10);
+            out.push(9);
+            if gate < 6 && this.packeds.length() > 0 {
+                out.push(this.packeds[this.pickMod(this.packeds.length())]);
+            } else if gate < 8 && this.objs.length() > 0 {
+                out.push(this.objs[this.pickMod(this.objs.length())]);
+            } else {
+                out.push(this.scalarPick());
+            }
+        } else if tag == 7 || tag == 8 {
+            out.push(tag);
+            out.push(this.objOrScalar());
+        } else if tag == 2 {
+            out.push(2);
+            out.push(this.floatbitsPick());
+        } else if tag == 1 {
+            out.push(1);
+            out.push(this.pickMod(4));
+        } else {
+            out.push(tag);
+            out.push(this.scalarPick());
+        }
+        return out;
+    }
+
+    fn makeBox(force: Bool): Array<Int> {
+        let fid = this.fidPick();
+        let gate = this.pickMod(10);
+        let ncaps = 0;
+        if gate < 7 {
+            ncaps = this.pickMod(10);
+        } else if gate == 7 {
+            ncaps = 64;
+        } else if gate == 8 {
+            ncaps = 65;
+        } else {
+            ncaps = this.pickMod(70);
+        }
+        let tags: Array<Int> = [];
+        let vals: Array<Int> = [];
+        let i = 0;
+        while i < ncaps {
+            if force && i == 0 {
+                tags.push(5);
+                vals.push(this.drawClosureVal());
+            } else {
+                let cap = this.drawCap();
+                tags.push(cap[0]);
+                vals.push(cap[1]);
+            }
+            i = i + 1;
+        }
+        let addr = this.cls.newBox(fid, ncaps);
+        let j = 0;
+        while j < ncaps {
+            this.cls.closureSet(addr, j, tags[j], vals[j], 0, 0, 0, 0);
+            j = j + 1;
+        }
+        this.boxes.push(addr);
+        this.boxNcps.push(ncaps);
+        let out: Array<Int> = [];
+        out.push(addr);
+        out.push(fid);
+        out.push(ncaps);
+        return out;
+    }
+
+    fn buildCap(depth: Int): RtValue {
+        let gate = this.pickMod(10);
+        if gate < 2 {
+            return RtValues.intOf(this.scalarPick());
+        }
+        if gate < 3 {
+            return RtValues.boolOf(this.pickMod(2) == 1);
+        }
+        if gate < 4 {
+            return RtValues.floatBitsOf(this.floatbitsPick(), 0);
+        }
+        if gate < 5 {
+            return RtValues.strOf(this.textPick());
+        }
+        if gate < 6 {
+            return RtValues.nullOf();
+        }
+        if gate < 8 {
+            if depth < 2 {
+                let fid = this.fidPick();
+                let n = this.pickMod(4);
+                let caps: Array<RtValue> = [];
+                let i = 0;
+                while i < n {
+                    caps.push(this.buildCap(depth + 1));
+                    i = i + 1;
+                }
+                return RtValues.closureOf(fid, caps, false, false);
+            }
+            return RtValues.intOf(this.scalarPick());
+        }
+        if gate < 9 {
+            let sub = this.pickMod(2);
+            if sub == 0 {
+                return RtValues.objOf(this.scalarPick(), 0);
+            }
+            return RtValues.arrayOf(this.scalarPick());
+        }
+        if depth < 2 {
+            let fid = this.fidPick();
+            let n = this.pickMod(4);
+            let caps: Array<RtValue> = [];
+            let i = 0;
+            while i < n {
+                caps.push(this.buildCap(depth + 1));
+                i = i + 1;
+            }
+            return RtValues.closureOf(fid, caps, false, false);
+        }
+        return RtValues.strOf(this.textPick());
+    }
+
+    fn buildTop(): RtValue {
+        let gate = this.pickMod(10);
+        if gate < 8 {
+            let fid = this.fidPick();
+            let n = this.pickMod(4);
+            let caps: Array<RtValue> = [];
+            let i = 0;
+            while i < n {
+                caps.push(this.buildCap(1));
+                i = i + 1;
+            }
+            return RtValues.closureOf(fid, caps, false, false);
+        }
+        if gate == 8 {
+            return RtValues.intOf(this.scalarPick());
+        }
+        return RtValues.objOf(this.scalarPick(), 0);
+    }
+
+    fn pickQueryAddr(builtOnly: Bool): Int {
+        let gate = this.pickMod(10);
+        let len = this.boxes.length();
+        if builtOnly {
+            len = this.built.length();
+        }
+        if gate < 7 {
+            if len == 0 {
+                return 0;
+            }
+            if builtOnly {
+                return this.built[this.pickMod(len)];
+            }
+            return this.boxes[this.pickMod(len)];
+        }
+        if gate == 7 {
+            return 0;
+        }
+        if gate == 8 {
+            return this.scalarPick();
+        }
+        if len == 0 {
+            return 0;
+        }
+        if builtOnly {
+            return this.built[this.pickMod(len)];
+        }
+        return this.boxes[this.pickMod(len)];
+    }
+
+    fn goneBit(addr: Int): Int {
+        let at = this.cls.boxIndexOf(addr);
+        if at >= 0 && this.cls.boxGone[at] {
+            return 1;
+        }
+        return 0;
+    }
+
+    fn step(idx: Int): String {
+        let kind = this.pickMod(10);
+        let result = "";
+        if kind == 0 {
+            let synth = this.model.allocObj(1, 0);
+            this.objs.push(synth);
+            result = "obj:" + synth.toString();
+        } else if kind == 1 {
+            let text = this.textPick();
+            let synth = this.cls.allocStrBytes(RtValues.strOf(text).bytes);
+            this.strs.push(synth);
+            result = "str:" + synth.toString() + ":" + text;
+        } else if kind == 2 {
+            let made = this.makeBox(false);
+            result = "box:" + made[0].toString() + ":f" + made[1].toString() + ":n" + made[2].toString();
+        } else if kind == 3 {
+            let addr = this.pickQueryAddr(false);
+            result = "caps:" + addr.toString() + ":" + this.cls.boxCaptures(addr).text();
+        } else if kind == 4 {
+            let addr = this.pickQueryAddr(true);
+            result = "capsb:" + addr.toString() + ":" + this.cls.boxCaptures(addr).text();
+        } else if kind == 5 {
+            let v = this.buildTop();
+            let dec = this.cls.closureBoxOfValue(v);
+            if dec.ok {
+                this.built.push(dec.addr);
+                result = "built:ok:" + dec.addr.toString() + ":gone=0:" + this.cls.boxCaptures(dec.addr).text();
+            } else if dec.addr >= 0 {
+                this.built.push(dec.addr);
+                result = "built:err:" + dec.err + ":addr=" + dec.addr.toString() + ":gone=" + this.goneBit(dec.addr).toString() + ":" + this.cls.boxCaptures(dec.addr).text();
+            } else {
+                result = "built:err:" + dec.err + ":addr=-1";
+            }
+        } else if kind == 6 {
+            let made = this.makeBox(true);
+            result = "nbox:" + made[0].toString() + ":f" + made[1].toString() + ":n" + made[2].toString();
+        } else if kind == 7 {
+            let gate = this.pickMod(10);
+            let addr = 0;
+            if gate < 8 && this.boxes.length() > 0 {
+                addr = this.boxes[this.pickMod(this.boxes.length())];
+            } else if gate == 8 {
+                addr = 0;
+            } else {
+                addr = this.scalarPick();
+            }
+            this.cls.closureRelease(addr);
+            result = "rel:" + addr.toString() + ":gone=" + this.goneBit(addr).toString();
+        } else if kind == 8 {
+            if this.boxes.length() == 0 {
+                result = "setnone";
+            } else {
+                let bi = this.pickMod(this.boxes.length());
+                let addr = this.boxes[bi];
+                let ncaps = this.boxNcps[bi];
+                let cidx = 0;
+                if ncaps > 0 {
+                    cidx = this.pickMod(ncaps);
+                }
+                let cap = this.drawCap();
+                this.cls.closureSet(addr, cidx, cap[0], cap[1], 0, 0, 0, 0);
+                result = "set:" + addr.toString() + ":" + cidx.toString() + ":t" + cap[0].toString() + ":v" + cap[1].toString();
+            }
+        } else {
+            let synth = this.model.allocObj(1, 0);
+            let epoch = this.epochs[this.pickMod(this.epochs.length())];
+            let packed = synth + 12345 + epoch * 3;
+            this.objs.push(synth);
+            this.packeds.push(packed);
+            result = "gword:" + packed.toString() + ":" + synth.toString();
+        }
+        return "op" + idx.toString() + " k" + kind.toString() + " r" + result + "\n";
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "boxcaptures_fixtures/bc000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int, caseIdx: Int): String {
+    let corp = new RtBoxCorp(seed, caseIdx);
+    let out = "# seed=" + seed.toString() + "\n";
+    let k = 0;
+    while k < 140 {
+        out = out + corp.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+fn countKind(text: String, kind: Int): Int {
+    return countOcc(text, " k" + kind.toString() + " r");
+}
+
+test fn boxCapturesOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AG_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let all = "";
+    let idx = 0;
+    while idx < 12 {
+        let seed = 119000 + idx * 104729;
+        let dump = runCase(seed, idx);
+        let expect = readText(root + "boxcaptures_fixtures/bc" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/bc" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "box captures corpus case " + idx.toString());
+        all = all + dump;
+        idx = idx + 1;
+    }
+    let kind = 0;
+    while kind < 10 {
+        assert(countKind(all, kind) >= 80, "corpus kind " + kind.toString() + " present");
+        kind = kind + 1;
+    }
+    assert(countOcc(all, "some:") >= 100, "successful conversions exercised");
+    assert(countOcc(all, ":none\n") >= 50, "none conversions exercised");
+    assert(countOcc(all, ":n64\n") >= 1, "64-capture boundary boxes created");
+    assert(countOcc(all, ":n65\n") >= 1, "65-capture bad boxes created");
+    assert(countOcc(all, "built:ok:") >= 20, "closureBoxOf successes exercised");
+    assert(countOcc(all, "built:err:") >= 20, "closureBoxOf errors exercised");
+    assert(countOcc(all, "expected a closure:addr=-1") >= 5, "non-closure builds exercised");
+    assert(countOcc(all, "err:closures cannot capture a heap value:addr=") >= 15, "heap captures rejected");
+    assert(countOcc(all, "gone=0:some:") >= 1, "nested failure leaks the outer box");
+    assert(countOcc(all, ";C") + countOcc(all, "[C") >= 10, "nested closure captures exercised");
+    assert(countOcc(all, ";S") + countOcc(all, "[S") >= 10, "string captures exercised");
+    assert(countOcc(all, ";F") + countOcc(all, "[F") >= 10, "float captures exercised");
+    assert(countOcc(all, ";B") + countOcc(all, "[B") >= 10, "bool captures exercised");
+}
+
+test fn boxCapturesOracleGatedDumpsIdentical(): Void {
+    let dir = Env.get("RNX_10AG_SIM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

@@ -1,0 +1,281 @@
+//! Phase 10ag directed tests: the threads.rs box_captures
+//! conversion pocket over RtClosureDescs boxes (capture
+//! order, kind classification, the 64-capture cap at every
+//! nesting level, nested-failure discarding, no decay gate
+//! for genref captures) and the construction-side
+//! closureBoxOfValue decisions (including the nested
+//! failure arm that leaks the outer box, as in Rust).
+import {
+    RtClosureDescs,
+    RtGenRefs,
+    RtHeapModel,
+    RtValues
+} from "../lib";
+
+fn freshBox(fsMode: Bool): RtClosureDescs {
+    let model = new RtHeapModel(false, true);
+    return new RtClosureDescs(model, fsMode);
+}
+
+fn goneBit(cls: RtClosureDescs, addr: Int): Int {
+    let at = cls.boxIndexOf(addr);
+    if at >= 0 && cls.boxGone[at] {
+        return 1;
+    }
+    return 0;
+}
+
+test fn nullAndUnknownBoxesAreNone(): Void {
+    let cls = freshBox(false);
+    let nullDec = cls.boxCaptures(0);
+    assert(!nullDec.ok && nullDec.outcomeName() == "none", "null box is none");
+    assert(nullDec.fid == 0 - 1 && nullDec.caps.length() == 0, "none carries no fid or caps");
+    assert(nullDec.text() == "none", "none text");
+    let unk = cls.boxCaptures(987654321);
+    assert(!unk.ok && unk.text() == "none", "unknown modeled box is none");
+}
+
+test fn zeroCapturesIsSomeEmpty(): Void {
+    let cls = freshBox(false);
+    let box = cls.newBox(77, 0);
+    let dec = cls.boxCaptures(box);
+    assert(dec.ok && dec.fid == 77 && dec.caps.length() == 0, "zero captures converts");
+    assert(dec.text() == "some:77:[]", "zero capture text");
+}
+
+test fn captureOrderAndKindMatrix(): Void {
+    let cls = freshBox(false);
+    let saddr = cls.allocStrBytes(RtValues.strOf("cap").bytes);
+    let box = cls.newBox(77, 12);
+    cls.closureSet(box, 0, 0, 0 - 5, 0, 0, 0, 0);
+    cls.closureSet(box, 1, 1, 0, 0, 0, 0, 0);
+    cls.closureSet(box, 2, 1, 2, 0, 0, 0, 0);
+    cls.closureSet(box, 3, 2, 4607182418800017408, 0, 0, 0, 0);
+    cls.closureSet(box, 4, 3, saddr, 0, 0, 0, 0);
+    cls.closureSet(box, 5, 6, 99, 0, 0, 0, 0);
+    cls.closureSet(box, 6, 7, 12345, 0, 0, 0, 0);
+    cls.closureSet(box, 7, 8, 23456, 0, 0, 0, 0);
+    cls.closureSet(box, 8, 9, 34567, 0, 0, 0, 0);
+    cls.closureSet(box, 9, 4, 45678, 0, 0, 0, 0);
+    cls.closureSet(box, 10, 10, 56789, 0, 0, 0, 0);
+    cls.closureSet(box, 11, 999, 67890, 0, 0, 0, 0);
+    let dec = cls.boxCaptures(box);
+    assert(dec.ok && dec.fid == 77 && dec.caps.length() == 12, "all twelve captures convert in order");
+    assert(dec.text() == "some:77:[I-5;B0;B1;F4607182418800017408;Scap;I99;I12345;I23456;I34567;I45678;I56789;I67890]", "kind classification and fallthrough text");
+    assert(dec.caps[1].tag == 3 && dec.caps[1].a == 0, "bool zero word");
+    assert(dec.caps[2].tag == 3 && dec.caps[2].a == 1, "bool word 2 is true via val != 0");
+    assert(dec.caps[3].tag == 2 && dec.caps[3].a == 4607182418800017408 && dec.caps[3].b == 0, "float bits with strict kind");
+    assert(dec.caps[4].tag == 4, "str capture is a string value");
+    assert(dec.caps[5].tag == 0 && dec.caps[5].a == 99, "null tag falls through to int");
+    assert(dec.caps[8].tag == 0 && dec.caps[8].a == 34567, "genref tag falls through to int word");
+    assert(dec.caps[11].tag == 0 && dec.caps[11].a == 67890, "unknown tag falls through to int");
+}
+
+test fn sixtyFourBoundary(): Void {
+    let cls = freshBox(false);
+    let okBox = cls.newBox(5, 64);
+    let i = 0;
+    while i < 64 {
+        cls.closureSet(okBox, i, 0, i, 0, 0, 0, 0);
+        i = i + 1;
+    }
+    let okDec = cls.boxCaptures(okBox);
+    assert(okDec.ok && okDec.caps.length() == 64 && okDec.caps[63].a == 63, "64 captures convert");
+    let bigBox = cls.newBox(5, 65);
+    let j = 0;
+    while j < 65 {
+        cls.closureSet(bigBox, j, 0, j, 0, 0, 0, 0);
+        j = j + 1;
+    }
+    assert(cls.boxCaptures(bigBox).text() == "none", "65 captures is bad");
+}
+
+test fn nestedClosureDecodesWithDecayFalse(): Void {
+    let cls = freshBox(false);
+    let inner = cls.newBox(5, 1);
+    cls.closureSet(inner, 0, 0, 3, 0, 0, 0, 0);
+    let outer = cls.newBox(9, 2);
+    cls.closureSet(outer, 0, 5, inner, 0, 0, 0, 0);
+    cls.closureSet(outer, 1, 1, 0, 0, 0, 0, 0);
+    let dec = cls.boxCaptures(outer);
+    assert(dec.ok && dec.text() == "some:9:[C5[I3];B0]", "nested closure text");
+    let cap = dec.caps[0];
+    assert(cap.tag == 14 && cap.a == 5, "nested closure carries inner fid");
+    assert(cap.b == 0 && cap.c == 0, "rebuilt closure has decay and decay_this false");
+    assert(cap.items.length() == 1 && cap.items[0].a == 3, "inner captures carried over");
+}
+
+test fn nestedBadDiscardsWholeBox(): Void {
+    let cls = freshBox(false);
+    let outer = cls.newBox(9, 2);
+    cls.closureSet(outer, 0, 0, 1, 0, 0, 0, 0);
+    cls.closureSet(outer, 1, 5, 42424242, 0, 0, 0, 0);
+    assert(cls.boxCaptures(outer).text() == "none", "unknown inner box discards the outer result");
+    let bigInner = cls.newBox(6, 65);
+    let i = 0;
+    while i < 65 {
+        cls.closureSet(bigInner, i, 0, i, 0, 0, 0, 0);
+        i = i + 1;
+    }
+    let outer2 = cls.newBox(9, 1);
+    cls.closureSet(outer2, 0, 5, bigInner, 0, 0, 0, 0);
+    assert(cls.boxCaptures(outer2).text() == "none", "over-64 inner box discards the outer result");
+    let nullInner = cls.newBox(9, 1);
+    cls.closureSet(nullInner, 0, 5, 0, 0, 0, 0, 0);
+    assert(cls.boxCaptures(nullInner).text() == "none", "null inner box discards the outer result");
+}
+
+test fn strNullAndUnknownReadEmpty(): Void {
+    let cls = freshBox(false);
+    let box = cls.newBox(3, 2);
+    cls.closureSet(box, 0, 3, 0, 0, 0, 0, 0);
+    cls.closureSet(box, 1, 3, 55500111, 0, 0, 0, 0);
+    let dec = cls.boxCaptures(box);
+    assert(dec.ok && dec.text() == "some:3:[S;S]", "null and unknown string words read empty");
+    let named = cls.allocStrBytes(RtValues.strOf("named").bytes);
+    let box2 = cls.newBox(3, 1);
+    cls.closureSet(box2, 0, 3, named, 0, 0, 0, 0);
+    assert(cls.boxCaptures(box2).text() == "some:3:[Snamed]", "registered string bytes convert");
+}
+
+test fn genrefLiveAndDeadBothBecomeInt(): Void {
+    let model = new RtHeapModel(false, true);
+    model.enableGenTable(false);
+    let gen = new RtGenRefs(model);
+    let cls = new RtClosureDescs(model, false);
+    let target = model.allocObj(1, 0);
+    let packed = gen.createGenRef(target, 0);
+    let box = cls.newBox(9, 2);
+    cls.closureSet(box, 0, 0, 1, 0, 0, 0, 0);
+    cls.closureSet(box, 1, 9, packed, 0, 0, 0, 0);
+    let want = "some:9:[I1;I" + packed.toString() + "]";
+    assert(!cls.decayDead(box), "live genref last capture is not dead");
+    assert(cls.boxCaptures(box).text() == want, "live genref converts to its packed word");
+    gen.invalidateGenRef(target);
+    assert(cls.decayDead(box), "dead genref last capture is decay-dead for invoke");
+    let dec = cls.boxCaptures(box);
+    assert(dec.ok && dec.text() == want, "box_captures has no decay gate: dead genref still converts");
+    assert(dec.caps[1].tag == 0 && dec.caps[1].a == packed, "dead genref passes through unresolved");
+}
+
+test fn conversionIsPure(): Void {
+    let cls = freshBox(false);
+    let saddr = cls.allocStrBytes(RtValues.strOf("pure").bytes);
+    let box = cls.newBox(9, 2);
+    cls.closureSet(box, 0, 3, saddr, 0, 0, 0, 0);
+    cls.closureSet(box, 1, 0, 5, 0, 0, 0, 0);
+    let eventsBefore = cls.events.length();
+    cls.boxCaptures(box);
+    cls.boxCaptures(0);
+    assert(cls.events.length() == eventsBefore, "conversion records no events");
+    assert(cls.model.countOf(box) == 1, "conversion does not release the box");
+    assert(cls.model.countOf(saddr) == 1, "conversion does not release captures");
+}
+
+test fn depthCapAnswersNone(): Void {
+    let cls = freshBox(false);
+    let prev = cls.newBox(1, 0);
+    let i = 0;
+    while i < 60 {
+        let b = cls.newBox(2, 1);
+        cls.closureSet(b, 0, 5, prev, 0, 0, 0, 0);
+        prev = b;
+        i = i + 1;
+    }
+    assert(cls.boxCaptures(prev).ok, "sixty-deep nesting still converts");
+    let deep = cls.newBox(1, 0);
+    let j = 0;
+    while j < 70 {
+        let b2 = cls.newBox(2, 1);
+        cls.closureSet(b2, 0, 5, deep, 0, 0, 0, 0);
+        deep = b2;
+        j = j + 1;
+    }
+    assert(cls.boxCaptures(deep).text() == "none", "nesting past depth 64 answers none in the model");
+}
+
+test fn closureBoxOfValueRoundtrip(): Void {
+    let cls = freshBox(false);
+    let inner = RtValues.closureOf(3, [RtValues.intOf(1)], false, false);
+    let v = RtValues.closureOf(42, [
+        RtValues.intOf(7),
+        RtValues.boolOf(true),
+        RtValues.floatBitsOf(4607182418800017408, 0),
+        RtValues.strOf("hi"),
+        RtValues.nullOf(),
+        inner], true, true);
+        let dec = cls.closureBoxOfValue(v);
+        assert(dec.ok && dec.addr > 0 && dec.err == "", "closure builds a box");
+        let back = cls.boxCaptures(dec.addr);
+        assert(back.text() == "some:42:[I7;B1;F4607182418800017408;Shi;I0;C3[I1]]", "roundtrip text with null as int zero");
+        assert(back.caps[5].b == 0 && back.caps[5].c == 0, "roundtrip nested decay flags cleared");
+        assert(back.caps[3].tag == 4, "string capture copies into modeled string memory");
+}
+
+test fn closureBoxOfValueRejectsNonClosure(): Void {
+    let cls = freshBox(false);
+    let dec = cls.closureBoxOfValue(RtValues.intOf(3));
+    assert(!dec.ok && dec.addr == 0 - 1 && dec.err == "expected a closure", "non-closure rejected");
+    assert(dec.text() == "err:expected a closure", "build error text");
+    let dec2 = cls.closureBoxOfValue(RtValues.objOf(1, 0));
+    assert(!dec2.ok && dec2.err == "expected a closure", "heap value rejected as non-closure");
+}
+
+test fn closureBoxOfValueDirectHeapReleasesBox(): Void {
+    let cls = freshBox(false);
+    let v = RtValues.closureOf(8, [RtValues.intOf(5), RtValues.objOf(2, 0)], false, false);
+    let dec = cls.closureBoxOfValue(v);
+    assert(!dec.ok && dec.err == "closures cannot capture a heap value", "direct heap capture rejected");
+    assert(dec.addr > 0 && goneBit(cls, dec.addr) == 1, "direct heap arm releases the outer box");
+    let back = cls.boxCaptures(dec.addr);
+    assert(back.text() == "some:8:[I5;I0]", "captures written before the failure stay in the retained record");
+}
+
+test fn closureBoxOfValueNestedFailureLeaksOuter(): Void {
+    let cls = freshBox(false);
+    let inner = RtValues.closureOf(4, [RtValues.arrayOf(9)], false, false);
+    let v = RtValues.closureOf(8, [inner, RtValues.intOf(5)], false, false);
+    let dec = cls.closureBoxOfValue(v);
+    assert(!dec.ok && dec.err == "closures cannot capture a heap value", "nested heap capture propagates");
+    assert(dec.addr > 0, "outer box address reported on nested failure");
+    assert(goneBit(cls, dec.addr) == 0, "nested arm does not release the outer box (Rust ? propagation)");
+    let innerAddr = cls.boxAddr[cls.boxAddr.length() - 1];
+    assert(innerAddr != dec.addr && goneBit(cls, innerAddr) == 1, "inner box released by its own direct arm");
+    let back = cls.boxCaptures(dec.addr);
+    assert(back.text() == "some:8:[I0;I0]", "outer captures never written read as zero int pairs");
+}
+
+test fn closureBoxOfValueOutOfMemoryScripted(): Void {
+    let cls = freshBox(false);
+    let v = RtValues.closureOf(8, [RtValues.intOf(1)], false, false);
+    let okDec = cls.closureBoxOfValue(v);
+    assert(okDec.ok, "build succeeds before the script");
+    let boxesBefore = cls.boxAddr.length();
+    cls.boxAllocFail = true;
+    let dec = cls.closureBoxOfValue(v);
+    assert(!dec.ok && dec.addr == 0 - 1 && dec.err == "out of memory", "scripted allocation failure");
+    assert(cls.boxAddr.length() == boxesBefore, "no box allocated on the failure arm");
+}
+
+test fn releasedBoxStillConverts(): Void {
+    let cls = freshBox(false);
+    let v = RtValues.closureOf(6, [RtValues.intOf(11)], false, false);
+    let dec = cls.closureBoxOfValue(v);
+    assert(dec.ok, "box built");
+    cls.closureRelease(dec.addr);
+    assert(goneBit(cls, dec.addr) == 1, "box released");
+    assert(cls.boxCaptures(dec.addr).text() == "some:6:[I11]", "released modeled box still converts from retained captures");
+}
+
+test fn bothModesConvertIdentically(): Void {
+    let clsH = freshBox(false);
+    let clsF = freshBox(true);
+    let h = clsH.newBox(9, 2);
+    clsH.closureSet(h, 0, 0, 4, 0, 0, 0, 0);
+    clsH.closureSet(h, 1, 9, 777, 0, 0, 0, 0);
+    let f = clsF.newBox(9, 2);
+    clsF.closureSet(f, 0, 0, 4, 0, 0, 0, 0);
+    clsF.closureSet(f, 1, 9, 777, 0, 0, 0, 0);
+    assert(clsH.boxCaptures(h).text() == "some:9:[I4;I777]", "hosted conversion");
+    assert(clsF.boxCaptures(f).text() == "some:9:[I4;I777]", "freestanding conversion matches");
+}

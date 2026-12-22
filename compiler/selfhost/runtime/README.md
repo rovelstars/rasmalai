@@ -7956,3 +7956,322 @@ Recommended 10ag: the `box_captures` pool-interpreter
 decision table over `RtClosureDescs` boxes (the last
 unmodeled closure-shape conversion), or pretty color
 paths if a consumer needs `rnx_io_pretty` parity first.
+
+## Slice 10ag boundary (recorded before coding)
+
+Survey of `box_captures` and `closure_box_of` in
+`compiler/runtime/src/threads.rs` (lines 374-497 at HEAD
+31dac089), the 10z `RtThreadJobSim` sim, and the
+10ad/10af `RtClosureDescs` substrates. `box_captures`
+decision map, transcribed in Rust order:
+
+1. Null box pointer is `None`. Otherwise the box is read
+   at fixed offsets: fid at +8, ncaps at +16, then
+   `ncaps` capture pairs of 16 bytes at +24 (tag word,
+   value word). `ncaps > 64` is `None`, checked before
+   any capture is read; the cap binds nested boxes too,
+   because the closure arm recurses through the same
+   function.
+2. Capture conversion in index order: tag bool (1) is
+   `Bool(val != 0)`; tag float (2) is
+   `Float(from_bits(val), Strict)`; tag str (3) is
+   `Str(native_str(val))` (a null string pointer reads
+   as the empty string through `str_bytes`); tag
+   closure (5) recurses and rebuilds a closure value
+   with `decay` and `decay_this` both false, and a
+   `None` inner result makes the whole box `None`.
+   Every other tag (int 0, ptr 4, null 6, obj 7, array
+   8, genref 9, uint 10, and any other word) falls
+   through to `Int(val as i64)`. There is no decay
+   gate, no genref resolution, no code registry lookup,
+   and no 8-capture limit on this path: a dead genref
+   last capture converts to the packed word as a plain
+   int, unlike `closure_args` (10af).
+3. Failure is all-or-nothing: null, over-64, or a bad
+   nested closure anywhere discards the whole result.
+   Reading a non-box address or a truncated capture
+   run is undefined in Rust (raw reads); over-64 is
+   the only malformed shape Rust itself checks.
+
+`closure_box_of` (the construction side, survey only
+because item 3 below takes it only if it falls out):
+non-closure input is `expected a closure`; a null
+allocation is `out of memory`; captures convert in
+index order (int/bool/float/str words, Null becomes
+`(TAG_INT, 0)`, nested closures recurse), and a direct
+heap capture releases the partially built box and
+errors with `closures cannot capture <actual_name>`.
+One asymmetry the 10z sim does not transcribe: a
+*nested* failure propagates with `?` and does not
+release the outer box (the outer box leaks, captures
+written so far stay in it); only the direct heap arm
+releases. The 10z sim releases the outer box on both
+arms.
+
+Where the 10z sim diverges from Rust, by necessity or
+by choice:
+
+- Box identity: the sim's boxes are its own modeled
+  table (`boxAddr`/`capBox`), not `RtClosureDescs`
+  boxes. Unifying identity inside `RtThreadJobSim`
+  would re-key its scripted dump (addresses, events)
+  and perturb the gated 10z fixtures, for no decision
+  gain: both tables answer the same conversion
+  questions. This slice therefore lands the conversion
+  over `RtClosureDescs` boxes as a composition and
+  defers identity unification inside the 10z sim,
+  named with its exact divergence (separate modeled
+  address spaces; the sim's nested-failure release
+  above; the sim's depth cap below).
+- Depth: Rust recurses without a bound (a cyclic box
+  recurses until the stack gives out). The sim caps
+  nesting at depth 16 (`none` beyond). The conversion
+  here caps at the `RtClosureDescs` release-walk
+  precedent (depth past 64 answers `none`); both caps
+  are modeled bounds, named, and the corpus nests far
+  shallower than either.
+- Strings: real string memory stays Rust substrate.
+  The sim carries capture text beside the word; the
+  conversion here carries modeled native-str bytes on
+  `RtClosureDescs` (registered per address, null and
+  unknown addresses read empty, the `RtAnyDecode`
+  precedent). Rust would read the header at an unknown
+  pointer; that read is the named transform.
+- Unknown and released boxes: Rust reads whatever
+  memory the pointer names. The sim answers `none`
+  for an unknown address and still answers for a
+  released one (its table retains the record); the
+  conversion here does the same over modeled boxes
+  (the 10ad/10af unknown-box precedent).
+
+Port shape, top-down:
+
+1. `boxCaptures` over `RtClosureDescs`: a modeled
+   native-str byte table on the facade
+   (`allocStrBytes`/`registerStrBytes`, mirroring
+   `RtAnyDecode`), and a pure conversion returning an
+   explicit `RtBoxCapturesDecision` (ok flag, fid,
+   converted `RtValue` captures; `none` carries no
+   fid). Capture order, the 64 cap at every nesting
+   level, kind classification per word (bool/float/
+   str/closure arms, Int fallthrough for every other
+   tag including genref live or dead), and nested
+   failure discarding the whole result transcribe the
+   Rust text. No events, no counts, no decay gate.
+2. Box-identity unification inside the 10z sim only
+   where Rust shares identity without perturbing
+   gated fixtures. It does not: the sim's dumps pin
+   its own addresses and events. Deferred named,
+   with the divergences above.
+3. `closureBoxOfValue` construction-side decisions
+   over `RtClosureDescs`, because they fall out of
+   item 1 trivially (the same str table allocates
+   string captures): non-closure, scripted
+   out-of-memory (the 10z `boxFail` precedent as a
+   facade flag), Null to `(TAG_INT, 0)`, direct heap
+   capture releases the box and errors, nested
+   failure propagates without releasing the outer
+   box (the Rust `?` arm the 10z sim diverges on).
+   Returns an explicit decision (ok, outer box
+   address or -1, error text) so the leak is
+   observable.
+
+Out: interpreter body execution (`run_closure_task`
+machine runs stay scripted substrate, as in 10z),
+pretty color paths, real pointer substrate, the
+`run_fn_public` argument prepend for range/once pool
+shapes (already scripted in the 10z sim), box-identity
+unification inside the 10x/10z sims, and any Rust edit
+(none is expected).
+
+Equivalence: a Rust oracle under `target/10ag-out/`
+extracts `box_captures` and `closure_box_of` from
+`threads.rs` by anchor with the 10z named transforms
+(modeled box table reads in place of raw memory,
+modeled native-str table, modeled closure
+alloc/set/release over synthetic addresses from the
+same `RtHeapModel` counter). Seeded corpora (capture
+counts 0..65 including the 64/65 boundary, every tag
+kind, genref words live and dead as words, malformed
+and null boxes, nested closures good and bad, and
+construction-side roundtrips including the
+nested-failure leak) with coverage counts asserted
+in-test, byte-identical dumps, and a conversion
+throughput bench on both sides with equal checksums.
+
+## Slice 10ag: box_captures conversion pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `boxCaptures` over `RtClosureDescs` (+229 lines in
+   `lib.rnx` with items 2 and 3): a modeled native-str
+   byte table on the facade (`allocStrBytes` /
+   `registerStrBytes` / `nativeStrBytesOf`, mirroring
+   `RtAnyDecode`: null and unknown addresses read
+   empty), and a pure conversion returning
+   `RtBoxCapturesDecision` (ok flag, fid, converted
+   `RtValue` captures). The Rust order is transcribed
+   literally: null and unknown modeled boxes are
+   `none`; `ncaps > 64` is `none` before any capture
+   reads, at every nesting level; captures convert in
+   index order with bool via `val != 0`, float bits at
+   strict kind, str through the modeled lossy bytes,
+   closure arms recursing and rebuilding with decay
+   flags false (a bad inner box discards the whole
+   result), and every other tag, genref included,
+   falling through to a plain int. No decay gate, no
+   genref resolution, no code lookup, no events. The
+   fid prints as an unsigned word (the Rust `usize`
+   read), matching the oracle for fid words at -1.
+2. Box-identity unification inside the 10z sim does
+   not land: the sim's boxes keep their own modeled
+   address space and event stream, so its gated
+   fixtures stay byte-identical (verified below).
+   The conversion lands as a composition over
+   `RtClosureDescs` boxes instead, and unification
+   stays deferred named with the divergences in the
+   boundary (separate address spaces, the sim's
+   depth-16 cap against the depth-64 cap here, and
+   the sim's outer-release on nested build failure).
+3. `closureBoxOfValue` construction-side decisions
+   over the same facade, returning
+   `RtBoxBuildDecision`: non-closure is
+   `expected a closure`, the scripted allocation
+   failure (the 10z `boxFail` precedent as a facade
+   flag) is `out of memory`, Null captures become
+   `(TAG_INT, 0)`, a direct heap capture releases the
+   box and errors, and a nested failure propagates
+   without releasing the outer box, exactly the Rust
+   `?` arm. Roundtrips convert back through
+   `boxCaptures` with decay flags cleared.
+
+Equivalence evidence:
+
+- The oracle (`target/10ag-out/oracle.rs`, sources
+  kept, binary and generated dumps removed) extracts
+  `actual_name`, `closure_box_of`, and `box_captures`
+  verbatim from `threads.rs` by anchor (`extract.py`)
+  over modeled box/str tables behind stub natives
+  (transforms T1-T3 in the driver header; the
+  box-read transform needed one guard found in
+  bring-up, below). It generated
+  `tests/boxcaptures_fixtures/` (12 cases, seeds
+  `119000 + i * 104729`, 140 seeded ops each over 10
+  kinds: object/str allocation, box creation over
+  0..69 captures with every tag kind in the pool,
+  conversion queries over made and built boxes,
+  construction-side builds, nested-first boxes,
+  releases, capture overwrites, and genref-word
+  captures; cases 0-5 hosted, 6-11 freestanding).
+  Coverage counted from the fixtures and asserted
+  in-test: every kind fires 145-183 times; 318
+  successful conversions, 161 `none` answers, 30
+  boxes at the 64-capture boundary and 26 at 65 bad;
+  119 build successes, 52 build errors (21 heap
+  captures rejected, 31 non-closures), and 8 nested
+  failures leaking the outer box at `gone=0`.
+  `tests/boxcaptures_oracle.rnx` recomputes all 12
+  cases byte for byte; the gated direction
+  (`RNX_10AG_SIM_DUMP_DIR`) diffed identical against
+  the fixtures and a fresh oracle generation, and
+  generation ran twice byte-identical.
+- Directed tests in `tests/box_captures.rnx` (17
+  tests): null/unknown/zero shapes, the capture
+  order and kind matrix (every NTAG word class plus
+  an unknown tag, bool word 2, null/obj/array/genref/
+  ptr/uint fallthrough), the 64/65 boundary at top
+  level and nested, nested decode with decay flags
+  false, nested-bad discarding, null/unknown string
+  words, genref live and dead through the real 10ae
+  table (dead still converts, no decay gate, where
+  `decayDead` answers true), conversion purity, the
+  depth-64 modeled cap (60 converts, 70 answers
+  none), build roundtrip, direct-heap release,
+  nested-failure leak with the inner box released,
+  scripted out-of-memory, released-box conversion,
+  and hosted/freestanding agreement. There are no
+  Rust `#[cfg(test)]` suites for `box_captures` or
+  `closure_box_of` to port (threads.rs carries only
+  the two join negative tests, landed in 10z), so
+  the directed set pins the decision text directly.
+- Regression: bounded `rnx test --project runtime`
+  passes 570 tests (550 prior + 17 directed + oracle
+  corpus and gated + bench). One full-suite attempt
+  under heavy parallel load produced no summary
+  inside its 120 s bound; the rerun with no other
+  change passed in 31 s of test time. Gated 10z
+  (`threadsjob_fixtures`), 10ad
+  (`closuredesc_fixtures`), and 10af
+  (`closureinvoke_fixtures`) dumps regenerated and
+  diffed identical; no Rust sources were touched.
+
+Perf: same op sequence on both sides (2,000 rounds:
+a str/int/float captured box built and converted,
+checksum folded over fid and converted captures).
+Rust oracle bench mode: about 0 ms internal elapsed
+for the whole process run, checksum
+`6457098624513181883`. rnx bench (`tests/
+bench_box_captures.rnx`, JIT): about 314 ms
+single-test time, checksum identical. The gap is
+the modeled linear box/str scans and per-capture
+`RtValue` allocation against the Rust raw reads.
+
+Deviations and findings:
+
+- The 10z sim diverges from Rust on the nested
+  build-failure arm: it releases the outer box,
+  Rust leaks it (`?` propagation skips the release
+  in the direct arm at lines 390-396 of
+  `threads.rs`). The conversion here transcribes
+  Rust; the sim keeps its behavior so its gated
+  fixtures stay byte-identical. Worth a Rust-side
+  decision independent of this port: the leak
+  strands a partially built box (captures written
+  so far, including allocated strings, never
+  released).
+- Bring-up found the verbatim raw reads cannot be
+  driven with garbage closure words (the first
+  oracle generation segfaulted reading a scalar
+  word as a box pointer). The oracle transform
+  resolves an unknown modeled word to a null
+  pointer and a word naming a known box to its real
+  buffer, which is exactly the modeled table lookup
+  the rnx side performs; outcomes are otherwise the
+  verbatim text.
+- Depth past 64 answers `none` in the model where
+  Rust would recurse until the stack gives out;
+  the 10z sim caps at 16. Both are named modeled
+  bounds (boundary section).
+- No `compiler/runtime`, `rustdep/`, `linker/`, or
+  `cli/` sources were touched, and no minimal Rust
+  hook was needed. The `benches/*.rnx` tweaks in
+  the working tree are pre-existing and untouched.
+
+Files: `lib.rnx` (+229 lines: str table,
+`boxCaptures`, `closureBoxOfValue`, the two
+decision classes), `tests/box_captures.rnx` (281),
+`tests/boxcaptures_oracle.rnx` (531), `tests/
+bench_box_captures.rnx` (80),
+`tests/boxcaptures_fixtures/` (12 files), this
+README section (boundary plus landed).
+Verification: bounded `rnx test --project runtime`
+(570 passed), gated 10z/10ad/10af/10ag dumps
+identical, `rnx fmt --check` clean on touched
+files. No Rust tiers were needed (no Rust touched).
+
+Deferred, named: box-identity unification inside
+the 10z thread-job sim and the 10x drain sim (their
+scripted boxes are not `RtClosureDescs` boxes; the
+exact divergences are in the boundary), interpreter
+body execution in `run_closure_task` (scripted
+outcomes in the 10z sim; the argument prepend for
+range/once pool shapes stays with that sim), the
+Rust-side nested-build leak decision above, pretty
+color paths, and real pointer substrate.
+
+Recommended 10ah: the pretty color profile
+substrate (`pretty_any_colored`, `rnx_io_pretty`)
+over the landed descriptor and decode tables, since
+the closure-shape conversion pocket is now complete
+on both the invoke (10af) and pool-interpreter
+(10ag) paths.
