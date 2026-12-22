@@ -2428,3 +2428,88 @@ test fn externalNonOpaqueDropIsReported() {
     assert(found, "non-opaque drop: " + unsupportedTexts(collect.unsupported));
     assert(!collect.opaques.has("HostType"), "HostType not registered");
 }
+
+test fn ambiguousSameLeafRegistrationUsesQualifiedKeys() {
+    let wa = item("Widget", "", "", RustItemKind.Struct);
+    wa.path = ["alpha", "Widget"];
+    wa.rustDefPath = ["alpha", "Widget"];
+    wa.itemId = "0:60";
+    wa.shape = TypeShape.Struct([], [], false);
+    let wb = item("Widget", "", "", RustItemKind.Struct);
+    wb.path = ["beta", "Widget"];
+    wb.rustDefPath = ["beta", "Widget"];
+    wb.itemId = "0:61";
+    wb.shape = TypeShape.Struct([], [], false);
+    let collect = collectOpaques("probe", [wa, wb], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "ambiguous unsupported: " + unsupportedTexts(collect.unsupported));
+    let alpha = collect.opaques.get("probe::alpha::Widget");
+    assert(alpha != null, "alpha qualified key registered");
+    let beta = collect.opaques.get("probe::beta::Widget");
+    assert(beta != null, "beta qualified key registered");
+    assert(!collect.opaques.has("Widget"), "bare leaf key not registered");
+    let alphaInfo = alpha as OpaqueInfo;
+    assert(alphaInfo.rnxName == "WidgetProbeAlpha", "alpha rnx name: " + alphaInfo.rnxName);
+    assert(alphaInfo.rustPath == "crate::probe::alpha::Widget", "alpha rust path: " + alphaInfo.rustPath);
+    assert(alphaInfo.destroyAlias == "rustWidgetProbeAlphaDestroy", "alpha destroy alias: " + alphaInfo.destroyAlias);
+    assert(alphaInfo.facadeName == "WidgetProbeAlpha", "alpha facade: " + alphaInfo.facadeName);
+    assert(collect.opaqueById.get(tupleKey2("0:60", "")) == "probe::alpha::Widget", "alpha by-id key");
+    let betaInfo = beta as OpaqueInfo;
+    assert(betaInfo.rnxName == "WidgetProbeBeta", "beta rnx name: " + betaInfo.rnxName);
+    assert(betaInfo.rustPath == "crate::probe::beta::Widget", "beta rust path: " + betaInfo.rustPath);
+    assert(collect.opaqueById.get(tupleKey2("0:61", "")) == "probe::beta::Widget", "beta by-id key");
+}
+
+test fn aliasReexportRefResolvesToDefiningPath() {
+    let renamed = item("ProbeWidget", "", "", RustItemKind.Struct);
+    renamed.path = ["sub", "ProbeWidget"];
+    renamed.rustDefPath = ["alpha", "Widget"];
+    renamed.itemId = "0:50";
+    renamed.shape = TypeShape.Struct([], [], false);
+    let f = item("use_w", "", "", RustItemKind.Function);
+    f.typedSignature = sig([], named("Widget"));
+    let collect = collectOpaques("probe", [renamed, f], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "alias unsupported: " + unsupportedTexts(collect.unsupported));
+    let alias = collect.opaques.get("Widget");
+    assert(alias != null, "alias-leaf key registered");
+    let aliasInfo = alias as OpaqueInfo;
+    assert(aliasInfo.rnxName == "ProbeWidget", "alias rnx name: " + aliasInfo.rnxName);
+    assert(aliasInfo.rustPath == "crate::probe::sub::ProbeWidget", "alias rust path: " + aliasInfo.rustPath);
+    assert(aliasInfo.facadeName == "Widget", "alias facade keeps the ref name: " + aliasInfo.facadeName);
+    assert(aliasInfo.destroyAlias == "rustProbeWidgetDestroy", "alias destroy alias: " + aliasInfo.destroyAlias);
+    let shaped = collect.opaques.get("ProbeWidget");
+    assert(shaped != null, "shaped key registered");
+    let shapedInfo = shaped as OpaqueInfo;
+    assert(shapedInfo.rustPath == "crate::probe::alpha::Widget", "shaped rust path: " + shapedInfo.rustPath);
+    assert(collect.opaqueById.get(tupleKey2("0:50", "")) == "ProbeWidget", "by-id keeps the first registration");
+}
+
+test fn localCanonicalRefSkipsNoShapeGate() {
+    let helper = item("Helper", "", "", RustItemKind.Function);
+    helper.path = ["alpha", "Helper"];
+    helper.rustDefPath = ["alpha", "Helper"];
+    let g = item("get_helper", "", "", RustItemKind.Function);
+    g.typedSignature = sig([], named("Helper"));
+    let collect = collectOpaques("probe", [helper, g], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "canonical unsupported: " + unsupportedTexts(collect.unsupported));
+    let registered = collect.opaques.get("Helper");
+    assert(registered != null, "canonical ref registered");
+    let info = registered as OpaqueInfo;
+    assert(info.rustPath == "crate::probe::alpha::Helper", "canonical rust path: " + info.rustPath);
+    assert(info.rnxName == "Helper", "canonical rnx name: " + info.rnxName);
+    assert(info.facadeName == "Helper", "canonical facade: " + info.facadeName);
+}
+
+test fn ownerOnlyRegistrationKeepsModuleRootedPath() {
+    let method = item("get", "", "", RustItemKind.Method);
+    method.owner = "Host";
+    method.typedSignature = sig([], RnxTy.I32);
+    let collect = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "owner-only unsupported: " + unsupportedTexts(collect.unsupported));
+    let registered = collect.opaques.get("Host");
+    assert(registered != null, "owner key registered");
+    let info = registered as OpaqueInfo;
+    assert(info.rustPath == "probe::Host", "owner rust path: " + info.rustPath);
+    assert(info.rnxName == "Host", "owner rnx name: " + info.rnxName);
+    assert(info.destroyAlias == "rustHostDestroy", "owner destroy alias: " + info.destroyAlias);
+    assert(info.facadeName == "Host", "owner facade: " + info.facadeName);
+}

@@ -168,7 +168,27 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   deep-path, shallow-path, and no-shape-definition reasons, plus the
   `platform_impl`, media-state, and seeded-bitflag rejects,
   generic-def delegation to the specialization pass, and the plain
-  registration branch. See Deviations for the narrowed edges. The
+  registration branch. The resolution slice lands the identity
+  machinery of registration: the `defined_by_id`, `alias_reexports`,
+  `distinct_ids` (with the owner-id inserts), and `ambiguous_names`
+  construction over the reachable local-or-external-candidate items,
+  the resolved-id propagation into harvested references through the
+  alias map, the `defined_by_id` lookups at the shaped, owner, and
+  ref registration sites feeding the path and shape-definition arms
+  (`alias_paths` and `defined_paths` for the non-ambiguous rewrite,
+  `item_shape_def_paths` for the by-id definition path), the
+  `canonical_by_name` map with the `local_canonical` rewrite that
+  replaces the no-shape gate's name-keyed approximation, the
+  identity and ambiguous `matches_struct_or_enum` arms, the
+  `std_predefined_name` skip, the item-id-keyed `external_type_ids`
+  arm of the non-opaque reject, and the ambiguous registration arms
+  (qualified `clean_parts`-joined key, module-qualified rnx name,
+  facade, and destroy alias) with the `(item_id, suffix)` by-id key
+  values. The payload layout opaque branch resolves its wrapper
+  class name through the specialized-or-resolved class name chain,
+  so an alias reexport entry whose key differs from its rnx name
+  lowers under the twin class name as the oracle does.
+  See Deviations for the narrowed edges. The
   `facadeSpecializationUnsupported` stays deferred with the
   rustdoc pipeline. See Deviations for the boundary.
 - `wrapper.rnx` - the legacy C export lowering from
@@ -692,6 +712,33 @@ asserts these reason strings; the Rust suite asserts
 port-side additions in the Rust test shape). Perf bytes are unchanged
 at 1186513 and 220521.
 
+The resolution slice extends the probe with `resambig`, `resalias`,
+and `rescanon` (48 mirrored fixtures, all byte-identical), a copy of
+the oracle probe crate in `target/abi14-out/oracle-probe/`, with dumps
+in `target/abi14-out/evidence-oracle/` and
+`target/abi14-out/evidence-rnx/`; the 45 prior fixture dumps regenerate
+byte-identical on both sides against the untouched `target/abi13-out/`
+baseline. The three cases pin the resolution end to end: `resambig`
+registers two same-leaf non-public structs from different defining
+modules under the qualified keys `probe::alpha::Widget` and
+`probe::beta::Widget` with the module-qualified rnx names
+(`WidgetProbeAlpha`, `WidgetProbeBeta`), their qualified destroy
+aliases, and the by-id key values; `resalias` resolves a harvested
+reference to the defining leaf of a renamed re-export through the
+alias map to the defining item's id, registers the reference under
+the bare leaf key with the defining item's path and rnx name while
+the shaped entry keeps the defining-path naming; `rescanon` rewrites a
+canonical local name to its def path through the canonical map, which
+skips the no-shape gate the earlier slice approximated with a
+name-keyed check and registers the reference under the module-rooted
+canonical path. Ported `#[cfg(test)]` cases added to `tests/abi.rnx`:
+the ambiguous same-leaf qualified-key registration, the alias reexport
+reference resolution, the local-canonical no-shape gate skip, and the
+owner-only module-rooted registration. The Rust suite has no direct
+test for the ambiguous or alias registration arms, so these four are
+port-side additions in the Rust test shape (the gate-slice precedent).
+Perf bytes are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -973,16 +1020,28 @@ Deferred to later Phase 7 slices, with their tests:
   the workspace slice), generic-def delegation to the
   specialization pass, and the plain registration branch. What
   stays unported around it: the harvest loop's owner push for
-  non-method owners, the `alias_reexports` resolved id and the by-id
-  definition lookups it feeds, the canonical/ambiguous/alias
-  resolution inside registration, the borrower-path and
+  non-method owners (the owner pass still filters `kind == Method`),
+  the routed clean-parts arm and the routed-twin machinery (routing
+  stays with the workspace slice), the borrower-path and
   defining-external rust_path arms (the plain branch uses the
   clean-path join and the crate-rooted single-segment form), the
-  local-canonical path rewrite (the no-shape gate approximates it
-  with a name-keyed canonical check), the trait and type-alias
-  reason gates, the `std_predefined_name` skip, and the item-id-keyed
-  `external_type_ids` arm of the non-opaque reject (unreachable
-  while harvest names carry no resolved id).
+  externals-lookup rust_path arm and the `externals_match_is_twin`
+  exemption (a struct or enum match skips without the twin
+  exemption), the owner-only external key branch (owner entries keep
+  the bare owner key; the `{name}{arg_suffix}` form differs only when
+  external args feed the owner's generics), the trait and type-alias
+  reason gates in the variant loop, and the local-canonical rewrite
+  inside the specialization body (it stays module-plus-clean-path
+  there). The canonical/ambiguous/alias resolution, the
+  `defined_by_id` and `alias_reexports` plumbing, the `local_canonical`
+  rewrite (replacing the no-shape gate's name-keyed approximation),
+  the `std_predefined_name` skip, and the item-id-keyed
+  `external_type_ids` arm are ported; for harvested references the
+  resolved id always names a local defined item, so the external-id
+  branch stays effectively unreachable there as in the oracle. The
+  oracle's final `public_rust_path` sweep over the whole map stays a
+  per-entry application at the ref and owner registrations; the
+  shaped and config entries keep the unwrapped path form as before.
   The shallow-path loud-drop push is dead in the oracle: its
   `!entry_names` condition contradicts the loud_drop owner/by-value
   gate, because `owner_names` and `by_value_names` are subsets of
@@ -1267,9 +1326,9 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 401 listed across the eighteen test files, run with a
+Test count: 405 listed across the eighteen test files, run with a
 hard timeout on every invocation. The largest files are docs (56),
-abi (118), build_layout (53), infer (30), bridge (29), and
+abi (122), build_layout (53), infer (30), bridge (29), and
 lowering (26); the gated
 harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,
 `lowering_dump_evidence`, and `validator_dump_evidence` and are

@@ -3389,7 +3389,9 @@ fn payloadLayout(ty: RnxTy, indexes: TypeIndexes, depth: Int): PayloadLayout? {
         }
         if opaqueInfo != null && !preferStruct {
             let oinfo = opaqueInfo as OpaqueInfo;
-            return new PayloadLayout(PayloadKind.POpaque(oinfo.rustPath, oinfo.rnxName), oinfo.rnxName);
+            let specialized = specializedClassnameOf(indexes.opaques, oinfo.rnxName);
+            let typeName = specialized != null? specialized as String: resolvedOpaqueClassNameOf(indexes.opaques, oinfo.rnxName);
+            return new PayloadLayout(PayloadKind.POpaque(oinfo.rustPath, oinfo.rnxName), typeName);
         }
         if enumInfo != null {
             let info = taggedInfo(ty, indexes, depth + 1);
@@ -5200,6 +5202,109 @@ fn shapeDefPathFor(name: String, strict: Map<String, Array<String>>, anyMap: Map
     return[];
 }
 
+class AbiDefinedRec {
+    let path: Array<String>;
+    let rustDefPath: Array<String>;
+
+    init(path: Array<String>, rustDefPath: Array<String>) {
+        this.path = path;
+        this.rustDefPath = rustDefPath;
+    }
+}
+
+fn lastOfList(xs: Array<String>): String {
+    if xs.length() == 0 {
+        return "";
+    }
+    return xs[xs.length() - 1];
+}
+
+fn qualifierOf(parts: Array<String>): String {
+    if parts.length() < 2 {
+        return "";
+    }
+    let start = parts.length() - 3;
+    if start < 0 {
+        start = 0;
+    }
+    let out = "";
+    let i = start;
+    while i < parts.length() - 1 {
+        out = out + rnxTypeName(parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn isStdPredefinedName(name: String): Bool {
+    if name == "Instant" || name == "Duration" || name == "SystemTime" || name == "NonNullCVoid" || name == "PathBuf" || name == "Path" || name == "OsString" || name == "OsStr" || name == "Wrapping" || name == "Cow" || name == "RangeInclusive" {
+        return true;
+    }
+    return name.startsWith("NonZero");
+}
+
+fn anyStructPathStrictMatch(structs: Map<String, StructInfo>, identity: String): Bool {
+    let keys = structs.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let info = structs.get(keys[i]) as StructInfo;
+        i = i + 1;
+        if sameRustTypePathStrictOf(info.rustPath, identity) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn anyEnumPathStrictMatch(enums: Map<String, EnumInfo>, identity: String): Bool {
+    let keys = enums.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let info = enums.get(keys[i]) as EnumInfo;
+        i = i + 1;
+        if sameRustTypePathStrictOf(info.rustPath, identity) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn ambiguousPathMatches(rustPath: String, modulePath: Array<String>, cleanJoined: String, path: Array<String>, name: String): Bool {
+    if cleanJoined.length() != 0 {
+        if rustPath.endsWith("::" + cleanJoined) {
+            return true;
+        }
+        return listEndsWith(modulePath, path);
+    }
+    return lastOfList(modulePath) == name;
+}
+
+fn anyStructAmbiguousMatch(structs: Map<String, StructInfo>, cleanJoined: String, path: Array<String>, name: String): Bool {
+    let keys = structs.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let info = structs.get(keys[i]) as StructInfo;
+        i = i + 1;
+        if ambiguousPathMatches(info.rustPath, info.modulePath, cleanJoined, path, name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn anyEnumAmbiguousMatch(enums: Map<String, EnumInfo>, cleanJoined: String, path: Array<String>, name: String): Bool {
+    let keys = enums.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let info = enums.get(keys[i]) as EnumInfo;
+        i = i + 1;
+        if ambiguousPathMatches(info.rustPath, info.modulePath, cleanJoined, path, name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn registerOpaqueSpecialization(module: String, name: String, itemId: String, itemPath: Array<String>, doc: String, def: AbiGenericDef, genericParams: Set<String>, traitBoundNames: Set<String>, monomorphs: Array<Array<String>>, externalArgs: Map<String, Array<Array<String>>>, ownerNames: Set<String>, byValueNames: Set<String>, valueShapeNames: Set<String>, exemptNames: Set<String>, indexes: TypeIndexes, definedRustPaths: Map<String, String>, out: Map<String, OpaqueInfo>, opaqueById: Map<String, String>, unsupported: Array<AbiUnsupportedItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, hints: AbiState?) {
     let typeCount = def.typeCount;
     let lifetimes = def.lifetimes;
@@ -5753,6 +5858,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
     }
     let mergedExtOpaques = new Set<String>();
     let extUnidentified = new Set<String>();
+    let externalTypeIds = new Set<String>();
     let mei = 0;
     while mei < items.length() {
         let item = items[mei];
@@ -5761,6 +5867,8 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             mergedExtOpaques.add(item.name);
         } else if itemExternalCrate(item) != null && item.itemId.length() == 0 {
             extUnidentified.add(item.name);
+        } else if itemExternalCrate(item) != null {
+            externalTypeIds.add(item.itemId);
         }
     }
     let routedNames = new Set<String>();
@@ -5770,6 +5878,121 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         rn = rn + 1;
         if item.routedPath.length() != 0 {
             routedNames.add(item.owner != null? item.owner as String: item.name);
+        }
+    }
+    let definedById = new Map<String, AbiDefinedRec>();
+    let aliasReexports = new Map<String, String>();
+    let distinctIds = new Map<String, Array<String>>();
+    let itemShapeDefPaths = new Map<String, Array<String>>();
+    let itemPublicRustPaths = new Map<String, String>();
+    let aliasPaths = new Map<String, Array<String>>();
+    let definedPaths = new Map<String, Array<String>>();
+    let rsi = 0;
+    while rsi < items.length() {
+        let item = items[rsi];
+        rsi = rsi + 1;
+        if item.itemId.length() != 0 {
+            if item.shape != null {
+                itemShapeDefPaths.set(item.itemId, copyList(item.rustDefPath));
+            }
+            let pubPaths = itemPubPaths(module, item);
+            itemPublicRustPaths.set(item.itemId, pubPaths.rustPath);
+        }
+        if item.aliasTarget != null {
+            aliasPaths.set(item.name, (item.aliasTarget as String).split("::"));
+        }
+        if item.reachable && item.shape != null && itemExternalCrate(item) == null {
+            definedPaths.set(item.name, copyList(item.path));
+        }
+        if !item.reachable {
+            continue;
+        }
+        let itemExternal = itemExternalCrate(item);
+        if itemExternal != null && !isExtOpaqueCandidateItem(item, ownerCtorNames, structs, enums) {
+            continue;
+        }
+        if item.owner == null && item.shape != null {
+            let idKey = item.itemId.length() != 0? item.itemId: item.rustDefPath.join("::");
+            if idKey.length() != 0 {
+                let existing = distinctIds.get(item.name);
+                let list: Array<String> = existing != null? existing as Array<String>: [];
+                if !containsText(list, idKey) {
+                    list.push(idKey);
+                    distinctIds.set(item.name, list);
+                }
+            }
+            if itemExternal == null && item.itemId.length() != 0 {
+                definedById.set(item.itemId, new AbiDefinedRec(copyList(item.path), copyList(item.rustDefPath)));
+                let defLen = item.rustDefPath.length();
+                if defLen != 0 {
+                    let defLast = item.rustDefPath[defLen - 1];
+                    if defLast != item.name {
+                        aliasReexports.set(defLast, item.itemId);
+                        let existing = distinctIds.get(defLast);
+                        let list: Array<String> = existing != null? existing as Array<String>: [];
+                        if !containsText(list, item.itemId) {
+                            list.push(item.itemId);
+                            distinctIds.set(defLast, list);
+                        }
+                    }
+                }
+            }
+        }
+        if item.owner != null && item.ownerId != null && (item.ownerId as String).length() != 0 {
+            let owner = item.owner as String;
+            let oid = item.ownerId as String;
+            let existing = distinctIds.get(owner);
+            let list: Array<String> = existing != null? existing as Array<String>: [];
+            if !containsText(list, oid) {
+                list.push(oid);
+                distinctIds.set(owner, list);
+            }
+        }
+    }
+    let ambiguousNames = new Set<String>();
+    let dkeys = distinctIds.sortedKeys();
+    let dki = 0;
+    while dki < dkeys.length() {
+        let list = distinctIds.get(dkeys[dki]) as Array<String>;
+        if list.length() > 1 {
+            ambiguousNames.add(dkeys[dki]);
+        }
+        dki = dki + 1;
+    }
+    let definedNames = new Set<String>();
+    let reachableOwners = new Set<String>();
+    let canonicalByName = new Map<String, Array<String>>();
+    let shapedAny = new Set<String>();
+    let shapeDefStrict = new Map<String, Array<String>>();
+    let shapeDefAny = new Map<String, Array<String>>();
+    let di = 0;
+    while di < items.length() {
+        let item = items[di];
+        di = di + 1;
+        if item.shape != null {
+            shapedAny.add(item.name);
+        }
+        if !item.reachable {
+            continue;
+        }
+        if item.shape != null {
+            if itemExternalCrate(item) == null {
+                definedNames.add(item.name);
+            }
+            if item.rustDefPath.length() != 0 {
+                if !shapeDefAny.has(item.name) {
+                    shapeDefAny.set(item.name, copyList(item.rustDefPath));
+                }
+                if itemExternalCrate(item) == null && !hasPlatformImpl(item) && !shapeDefStrict.has(item.name) {
+                    shapeDefStrict.set(item.name, copyList(item.rustDefPath));
+                }
+            }
+        }
+        if item.owner == null && item.rustDefPath.length() != 0 && itemExternalCrate(item) == null {
+            canonicalByName.set(item.name, copyList(item.rustDefPath));
+        }
+        if item.owner != null {
+            reachableOwners.add(item.owner as String);
         }
     }
     let exemptUnion = new Set<String>();
@@ -5830,11 +6053,8 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                 registerOpaqueSpecialization(module, item.name, item.itemId, item.path, item.doc, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
                 continue;
             }
+            let ambiguousShape = ambiguousNames.has(item.name);
             if item.itemId.length() != 0 {
-                let byIdKey = tupleKey2(item.itemId, "");
-                if !opaqueById.has(byIdKey) {
-                    opaqueById.set(byIdKey, item.name);
-                }
                 let defLast = item.rustDefPath.length() != 0? item.rustDefPath[item.rustDefPath.length() - 1]: "";
                 if defLast != item.name && item.rustDefPath.length() != 0 {
                     let cleanParts: Array<String> = [module];
@@ -5846,20 +6066,58 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                     }
                     let publicLast = cleanParts[cleanParts.length() - 1];
                     let stem = symbolStemOf(cleanParts);
-                    let rnxName = safeRnxName(rnxTypeName(publicLast));
-                    let info = new OpaqueInfo(rnxName, "crate::" + cleanParts.join("::"), copyList(cleanParts), "rnx_" + stem + "_destroy", "rust" + rnxTypeName(publicLast) + "Destroy", item.doc, itemHasDefault(item), safeRnxName(item.name), null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
-                    if !out.has(item.name) {
-                        out.set(item.name, info);
+                    let rnxName: String;
+                    let destroyAlias: String;
+                    let facade: String;
+                    let key: String;
+                    if ambiguousShape {
+                        rnxName = safeRnxName(rnxTypeName(publicLast)) + qualifierOf(cleanParts);
+                        destroyAlias = "rust" + rnxName + "Destroy";
+                        facade = rnxName;
+                        key = cleanParts.join("::");
+                    } else {
+                        rnxName = safeRnxName(rnxTypeName(publicLast));
+                        destroyAlias = "rust" + rnxTypeName(publicLast) + "Destroy";
+                        facade = safeRnxName(item.name);
+                        key = item.name;
+                    }
+                    let byIdKey = tupleKey2(item.itemId, "");
+                    if !opaqueById.has(byIdKey) {
+                        opaqueById.set(byIdKey, key);
+                    }
+                    if !out.has(key) {
+                        let info = new OpaqueInfo(rnxName, "crate::" + cleanParts.join("::"), copyList(cleanParts), "rnx_" + stem + "_destroy", destroyAlias, item.doc, itemHasDefault(item), facade, null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
+                        out.set(key, info);
                     }
                     continue;
                 }
             }
             let paths = itemPubPaths(module, item);
-            let rnxName = safeRnxName(item.name);
             let stem = symbolStemOf(paths.parts);
-            let info = new OpaqueInfo(rnxName, paths.rustPath, copyList(paths.parts), "rnx_" + stem + "_destroy", destroyAliasOf(rnxName), item.doc, itemHasDefault(item), rnxName, null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
-            if !out.has(item.name) {
-                out.set(item.name, info);
+            let rnxName: String;
+            let destroyAlias: String;
+            let facade: String;
+            let key: String;
+            if ambiguousShape {
+                rnxName = safeRnxName(rnxTypeName(item.name)) + qualifierOf(paths.parts);
+                destroyAlias = "rust" + rnxName + "Destroy";
+                facade = rnxName;
+                key = paths.parts.join("::");
+            } else {
+                rnxName = safeRnxName(item.name);
+                destroyAlias = destroyAliasOf(rnxName);
+                facade = rnxName;
+                key = item.name;
+            }
+            if item.itemId.length() != 0 {
+                let byIdKey = tupleKey2(item.itemId, "");
+                if !opaqueById.has(byIdKey) {
+                    opaqueById.set(byIdKey, key);
+                }
+            }
+            if !out.has(key) {
+                let info = new OpaqueInfo(rnxName, paths.rustPath, copyList(paths.parts), "rnx_" + stem + "_destroy", destroyAlias, item.doc, itemHasDefault(item), facade, null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
+                out.set(key, info);
             }
         }
     }
@@ -5889,68 +6147,158 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             registerOpaqueSpecialization(module, owner, oid, item.path, "", def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
             continue;
         }
-        if item.ownerId != null && (item.ownerId as String).length() != 0 {
-            let byIdKey = tupleKey2(item.ownerId as String, "");
+        let ownerId = item.ownerId != null? item.ownerId as String: "";
+        let byIdRec: AbiDefinedRec? = null;
+        if ownerId.length() != 0 {
+            byIdRec = definedById.get(ownerId);
+        }
+        let ownerAmbiguous = ambiguousNames.has(owner);
+        let ownerPath: Array<String> = item.path;
+        if byIdRec != null {
+            ownerPath = (byIdRec as AbiDefinedRec).path.length() != 0? (byIdRec as AbiDefinedRec).path: item.path;
+        } else if !ownerAmbiguous {
+            let aliasHit = aliasPaths.get(owner);
+            let defHit = definedPaths.get(owner);
+            ownerPath = aliasHit != null? aliasHit as Array<String>: (defHit != null? defHit as Array<String>: item.path);
+        }
+        let ownerExternal = byIdRec == null && !definedNames.has(owner);
+        let ownerShapeDef: Array<String>;
+        if byIdRec != null {
+            ownerShapeDef = (byIdRec as AbiDefinedRec).rustDefPath;
+        } else {
+            let idHit = ownerId.length() != 0? itemShapeDefPaths.get(ownerId): null;
+            ownerShapeDef = idHit != null? idHit as Array<String>: shapeDefPathFor(owner, shapeDefStrict, shapeDefAny);
+        }
+        let ownerPublicStd = ownerPath.length() != 0 && (ownerPath[0] == "std" || ownerPath[0] == "core" || ownerPath[0] == "alloc" || ownerPath[0] == "crate");
+        let ownerLocalCanonical = false;
+        if !ownerAmbiguous && ownerPath.length() <= 2 && !ownerPublicStd {
+            let canonical = canonicalByName.get(owner);
+            if canonical != null && (canonical as Array<String>).length() != 0 {
+                ownerLocalCanonical = true;
+                ownerPath = canonical as Array<String>;
+            }
+        }
+        let ownerShapeLast = lastOfList(ownerShapeDef);
+        let ownerPathLast = lastOfList(ownerPath);
+        let ownerPathEndsAlias = !ownerExternal && ownerPathLast.length() != 0 && ownerPathLast != owner && ownerPathLast.charCodeAt(0) >= 65 && ownerPathLast.charCodeAt(0) <= 90;
+        let aliasedOwner = !ownerExternal && byIdRec != null && ownerShapeLast != owner;
+        let useShapeOwner = ownerPathEndsAlias && byIdRec == null && ownerShapeLast == owner;
+        if ownerPathEndsAlias && byIdRec == null && ownerShapeLast != owner {
+            continue;
+        }
+        let cleanParts: Array<String>;
+        if aliasedOwner || useShapeOwner {
+            cleanParts = [module];
+            let cpi = 0;
+            let cleaned = cleanPathList(ownerShapeDef);
+            while cpi < cleaned.length() {
+                cleanParts.push(cleaned[cpi]);
+                cpi = cpi + 1;
+            }
+        } else if ownerExternal && ownerLocalCanonical {
+            cleanParts = [module];
+            let cpi = 0;
+            let cleaned = cleanPathList(ownerPath);
+            while cpi < cleaned.length() {
+                cleanParts.push(cleaned[cpi]);
+                cpi = cpi + 1;
+            }
+        } else if ownerExternal {
+            cleanParts = cleanPathList(ownerPath);
+        } else if ownerPath.length() != 0 {
+            cleanParts = [module];
+            let cpi = 0;
+            let cleaned = cleanPathList(ownerPath);
+            while cpi < cleaned.length() {
+                cleanParts.push(cleaned[cpi]);
+                cpi = cpi + 1;
+            }
+        } else if ownerShapeDef.length() != 0 {
+            let root = module.split("::")[0];
+            cleanParts = [root];
+            let cpi = 0;
+            while cpi < ownerShapeDef.length() {
+                cleanParts.push(ownerShapeDef[cpi]);
+                cpi = cpi + 1;
+            }
+        } else {
+            cleanParts = [module];
+        }
+        let publicLastOwner: String;
+        if aliasedOwner || useShapeOwner || ownerPathEndsAlias {
+            publicLastOwner = cleanParts[cleanParts.length() - 1];
+        } else {
+            if cleanParts.length() != 0 && cleanParts[cleanParts.length() - 1] == owner {
+                let trimmedParts: Array<String> = [];
+                let tpi = 0;
+                while tpi < cleanParts.length() - 1 {
+                    trimmedParts.push(cleanParts[tpi]);
+                    tpi = tpi + 1;
+                }
+                cleanParts = trimmedParts;
+            }
+            cleanParts.push(owner);
+            publicLastOwner = owner;
+        }
+        let stem = symbolStemOf(cleanParts);
+        let rustParts: Array<String> = [];
+        let rpi = 0;
+        while rpi < cleanParts.length() - 1 {
+            rustParts.push(cleanParts[rpi]);
+            rpi = rpi + 1;
+        }
+        rustParts.push(publicLastOwner);
+        let keyOwner: String;
+        if ownerAmbiguous {
+            keyOwner = cleanParts.join("::");
+        } else {
+            keyOwner = owner;
+        }
+        if ownerId.length() != 0 {
+            let byIdKey = tupleKey2(ownerId, "");
             if !opaqueById.has(byIdKey) {
-                opaqueById.set(byIdKey, owner);
+                opaqueById.set(byIdKey, keyOwner);
             }
         }
-        if out.has(owner) {
+        if out.has(keyOwner) {
             continue;
         }
-        let modulePath: Array<String> = [];
-        let pi = 0;
-        while pi < item.path.length() {
-            modulePath.push(item.path[pi]);
-            pi = pi + 1;
+        let rnxNameOwner: String;
+        let destroyAliasOwner: String;
+        let facadeOwner: String;
+        if ownerAmbiguous {
+            rnxNameOwner = safeRnxName(rnxTypeName(publicLastOwner)) + qualifierOf(cleanParts);
+            destroyAliasOwner = "rust" + rnxNameOwner + "Destroy";
+            facadeOwner = rnxNameOwner;
+        } else {
+            rnxNameOwner = safeRnxName(rnxTypeName(publicLastOwner));
+            destroyAliasOwner = "rust" + rnxTypeName(publicLastOwner) + "Destroy";
+            facadeOwner = safeRnxName(rnxTypeName(owner));
         }
-        modulePath.push(owner);
-        let rustPath = modulePath.join("::");
-        if item.path.length() == 0 && module.length() != 0 {
-            rustPath = module + "::" + owner;
-        }
-        let rnxName = safeRnxName(owner);
-        let stem = symbolStemOf(modulePath);
-        let info = new OpaqueInfo(rnxName, rustPath, copyList(modulePath), "rnx_" + stem + "_destroy", destroyAliasOf(rnxName), "", false, rnxName, null, 0, [], [], false);
-        out.set(owner, info);
-    }
-    let definedNames = new Set<String>();
-    let reachableOwners = new Set<String>();
-    let shapeDefNames = new Set<String>();
-    let canonicalNames = new Set<String>();
-    let shapedAny = new Set<String>();
-    let shapeDefStrict = new Map<String, Array<String>>();
-    let shapeDefAny = new Map<String, Array<String>>();
-    let di = 0;
-    while di < items.length() {
-        let item = items[di];
-        di = di + 1;
-        if item.shape != null {
-            shapedAny.add(item.name);
-        }
-        if !item.reachable {
-            continue;
-        }
-        if item.shape != null {
-            if itemExternalCrate(item) == null {
-                definedNames.add(item.name);
-            }
-            if item.rustDefPath.length() != 0 {
-                shapeDefNames.add(item.name);
-                if !shapeDefAny.has(item.name) {
-                    shapeDefAny.set(item.name, copyList(item.rustDefPath));
-                }
-                if itemExternalCrate(item) == null && !hasPlatformImpl(item) && !shapeDefStrict.has(item.name) {
-                    shapeDefStrict.set(item.name, copyList(item.rustDefPath));
+        let rustPathOwner: String;
+        if ownerExternal && ownerLocalCanonical {
+            rustPathOwner = "crate::" + rustParts.join("::");
+        } else if ownerExternal && rustParts.length() == 1 {
+            let defining = module;
+            let sri = 0;
+            while sri < items.length() {
+                let cand = items[sri];
+                sri = sri + 1;
+                if cand.name == owner && cand.shape != null {
+                    let crateHit = itemExternalCrate(cand);
+                    defining = crateHit != null? crateHit: module;
+                    break;
                 }
             }
-            if item.owner == null && item.rustDefPath.length() != 0 && itemExternalCrate(item) == null {
-                canonicalNames.add(item.name);
-            }
+            rustPathOwner = defining + "::" + rustParts.join("::");
+        } else if ownerExternal {
+            rustPathOwner = rustParts.join("::");
+        } else {
+            rustPathOwner = "crate::" + rustParts.join("::");
         }
-        if item.owner != null {
-            reachableOwners.add(item.owner as String);
-        }
+        rustPathOwner = publicRustPath(rustPathOwner);
+        let info = new OpaqueInfo(rnxNameOwner, rustPathOwner, cleanParts, "rnx_" + stem + "_destroy", destroyAliasOwner, "", false, facadeOwner, null, 0, [], [], false);
+        out.set(keyOwner, info);
     }
     let mediaModel: MediaStateModel? = null;
     if hints != null && (hints as AbiState).mediaModules.has(module) {
@@ -6005,9 +6353,9 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
     while ai < refNames.length() {
         let entry = refNames[ai];
         ai = ai + 1;
-        let path = entry.path;
-        if path.length() >= 2 {
-            let parent = path[path.length() - 2];
+        let rawPath = entry.path;
+        if rawPath.length() >= 2 {
+            let parent = rawPath[rawPath.length() - 2];
             if parent.length() != 0 && parent.charCodeAt(0) >= 65 && parent.charCodeAt(0) <= 90 {
                 continue;
             }
@@ -6020,18 +6368,53 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             unsupported.push(new AbiUnsupportedItem([module], name, "stateful Rust type needs an explicit handle model"));
             continue;
         }
-        let external = !definedNames.has(name);
-        if extUnidentified.has(name) {
+        let resolvedId = "";
+        let aliasHit = aliasReexports.get(name);
+        if aliasHit != null {
+            resolvedId = aliasHit as String;
+        }
+        let externalNonOpaque: Bool;
+        if resolvedId.length() != 0 {
+            externalNonOpaque = externalTypeIds.has(resolvedId);
+        } else {
+            externalNonOpaque = extUnidentified.has(name);
+        }
+        if externalNonOpaque {
             abiLoudDropPush(module, name, abiExemptHit(name, exemptUnion, hints), shapedAny.has(name), anyRnxNamePrefixHitStruct(structs, name) || anyRnxNamePrefixHitEnum(enums, name), ownerNames, byValueNames, unsupported, "external type is not an opaque candidate and has no generated class");
             continue;
         }
-        if !external && containsText(shapeDefPathFor(name, shapeDefStrict, shapeDefAny), "platform_impl") {
+        let byIdRec: AbiDefinedRec? = null;
+        if resolvedId.length() != 0 {
+            byIdRec = definedById.get(resolvedId);
+        }
+        let path: Array<String>;
+        if byIdRec != null {
+            path = (byIdRec as AbiDefinedRec).path.length() != 0? (byIdRec as AbiDefinedRec).path: rawPath;
+        } else if !ambiguousNames.has(name) {
+            let aliasPathHit = aliasPaths.get(name);
+            let defPathHit = definedPaths.get(name);
+            path = aliasPathHit != null? aliasPathHit as Array<String>: (defPathHit != null? defPathHit as Array<String>: rawPath);
+        } else {
+            path = rawPath;
+        }
+        let external = byIdRec == null && !definedNames.has(name);
+        let shapeDefPath: Array<String>;
+        if byIdRec != null {
+            shapeDefPath = (byIdRec as AbiDefinedRec).rustDefPath;
+        } else {
+            let idHit = resolvedId.length() != 0? itemShapeDefPaths.get(resolvedId): null;
+            shapeDefPath = idHit != null? idHit as Array<String>: shapeDefPathFor(name, shapeDefStrict, shapeDefAny);
+        }
+        if !external && containsText(shapeDefPath, "platform_impl") {
             continue;
         }
         let firstSeg: String = path.length() != 0? path[0]: "";
         let publicStdPath = external && (firstSeg == "core" || firstSeg == "std" || firstSeg == "alloc");
         let bitflagsIter = external && (name == "Iter" || name == "IterNames") && path.length() >= 2 && path[0] == "bitflags" && path[1] == "iter";
         if external && containsText(path, "platform_impl") {
+            continue;
+        }
+        if publicStdPath && (name == "Arc" || name == "Weak" || name == "Rc" || name == "Box" || name == "Cell" || name == "RefCell" || name == "Mutex" || name == "RwLock" || name == "Vec" || name == "Option" || name == "Result") {
             continue;
         }
         let exemptHit = abiExemptHit(name, exemptUnion, hints);
@@ -6058,58 +6441,156 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         if name == "String" || name == "Result" || name == "Option" || name == "Self" || traitBoundNames.has(name) || isPrimitiveName(name) {
             continue;
         }
+        let identity: String? = null;
+        if resolvedId.length() != 0 {
+            identity = itemPublicRustPaths.get(resolvedId);
+        }
+        let matchesStructOrEnum: Bool;
+        if identity != null {
+            matchesStructOrEnum = anyStructPathStrictMatch(structs, identity as String) || anyEnumPathStrictMatch(enums, identity as String);
+        } else if !ambiguousNames.has(name) {
+            matchesStructOrEnum = structs.has(name) || enums.has(name);
+        } else {
+            let cleanJoined = cleanPathList(path).join("::");
+            matchesStructOrEnum = anyStructAmbiguousMatch(structs, cleanJoined, path, name) || anyEnumAmbiguousMatch(enums, cleanJoined, path, name);
+        }
+        if matchesStructOrEnum {
+            continue;
+        }
         if !publicStdPath && (firstSeg == "core" || firstSeg == "std" || firstSeg == "alloc" || firstSeg == "crate") {
             continue;
         }
-        if publicStdPath && (name == "Arc" || name == "Weak" || name == "Rc" || name == "Box" || name == "Cell" || name == "RefCell" || name == "Mutex" || name == "RwLock" || name == "Vec" || name == "Option" || name == "Result") {
+        if publicStdPath && isStdPredefinedName(name) {
             continue;
         }
-        if findStructByRnx(structs, name) != null || findEnumByName(enums, name) != null {
-            continue;
-        }
-        let def = genericDefs.get(name);
+        let def = genericDefFor(genericDefsById, genericDefs, resolvedId, name);
         let hasDef = def != null && ((def as AbiGenericDef).typeCount != 0 || (def as AbiGenericDef).lifetimes != 0);
         let regPath: Array<String> = hasDef && (def as AbiGenericDef).entryPath.length() != 0? (def as AbiGenericDef).entryPath: path;
-        if external && !mergedHit && !routedHit && !canonicalNames.has(name) && !publicStdPath && !bitflagsIter && regPath.length() < 2 && !shapeDefNames.has(name) && !reachableOwners.has(name) {
+        let regPublicStd = regPath.length() != 0 && (regPath[0] == "std" || regPath[0] == "core" || regPath[0] == "alloc" || regPath[0] == "crate");
+        let localCanonical = false;
+        let regPath2: Array<String>;
+        if !ambiguousNames.has(name) && regPath.length() <= 2 && !regPublicStd {
+            let canonical = canonicalByName.get(name);
+            if canonical != null && (canonical as Array<String>).length() != 0 {
+                localCanonical = true;
+                regPath2 = canonical as Array<String>;
+            } else {
+                regPath2 = regPath;
+            }
+        } else {
+            regPath2 = regPath;
+        }
+        if external && !mergedHit && !routedHit && !localCanonical && !publicStdPath && !bitflagsIter && regPath2.length() < 2 && shapeDefPath.length() == 0 && !reachableOwners.has(name) {
             abiLoudDropPush(module, name, exemptHit, shapeHit, sharedHit, ownerNames, byValueNames, unsupported, "external type has no shape definition or owner items and cannot be named as an opaque class");
             continue;
         }
         if hasDef {
-            registerOpaqueSpecialization(module, name, "", path, "", def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
+            registerOpaqueSpecialization(module, name, resolvedId, regPath2, "", def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
+            continue;
+        }
+        let pathLast = lastOfList(regPath2);
+        let pathEndsWithAlias = !external && pathLast.length() != 0 && pathLast != name && pathLast.charCodeAt(0) >= 65 && pathLast.charCodeAt(0) <= 90;
+        let shapeLast = lastOfList(shapeDefPath);
+        let aliasedReexport = !external && byIdRec != null && shapeLast != name;
+        let useShapeForMisattributed = pathEndsWithAlias && byIdRec == null && shapeLast == name;
+        if pathEndsWithAlias && byIdRec == null && shapeLast != name {
             continue;
         }
         let cleanParts: Array<String>;
-        if external {
-            cleanParts = cleanPathList(path);
-        } else if path.length() != 0 {
+        if aliasedReexport || useShapeForMisattributed {
             cleanParts = [module];
             let cpi = 0;
-            while cpi < path.length() {
-                cleanParts.push(path[cpi]);
+            let cleaned = cleanPathList(shapeDefPath);
+            while cpi < cleaned.length() {
+                cleanParts.push(cleaned[cpi]);
+                cpi = cpi + 1;
+            }
+        } else if external && localCanonical {
+            cleanParts = [module];
+            let cpi = 0;
+            let cleaned = cleanPathList(regPath2);
+            while cpi < cleaned.length() {
+                cleanParts.push(cleaned[cpi]);
+                cpi = cpi + 1;
+            }
+        } else if external {
+            cleanParts = cleanPathList(regPath2);
+        } else if regPath2.length() != 0 {
+            cleanParts = [module];
+            let cpi = 0;
+            let cleaned = cleanPathList(regPath2);
+            while cpi < cleaned.length() {
+                cleanParts.push(cleaned[cpi]);
+                cpi = cpi + 1;
+            }
+        } else if shapeDefPath.length() != 0 {
+            let root = module.split("::")[0];
+            cleanParts = [root];
+            let cpi = 0;
+            while cpi < shapeDefPath.length() {
+                cleanParts.push(shapeDefPath[cpi]);
                 cpi = cpi + 1;
             }
         } else {
             cleanParts = [module];
         }
-        if cleanParts.length() != 0 && cleanParts[cleanParts.length() - 1] != name {
+        let publicLast: String;
+        if aliasedReexport || useShapeForMisattributed || pathEndsWithAlias {
+            publicLast = cleanParts[cleanParts.length() - 1];
+        } else {
+            if cleanParts.length() != 0 && cleanParts[cleanParts.length() - 1] == name {
+                let trimmedParts: Array<String> = [];
+                let tpi = 0;
+                while tpi < cleanParts.length() - 1 {
+                    trimmedParts.push(cleanParts[tpi]);
+                    tpi = tpi + 1;
+                }
+                cleanParts = trimmedParts;
+            }
             cleanParts.push(name);
+            publicLast = name;
         }
         let stem = symbolStemOf(cleanParts);
         let rustParts: Array<String> = [];
-        if cleanParts.length() != 0 {
-            let rpi = 0;
-            while rpi < cleanParts.length() - 1 {
-                rustParts.push(cleanParts[rpi]);
-                rpi = rpi + 1;
-            }
-            rustParts.push(name);
+        let rpi = 0;
+        while rpi < cleanParts.length() - 1 {
+            rustParts.push(cleanParts[rpi]);
+            rpi = rpi + 1;
         }
-        let key = name;
+        rustParts.push(publicLast);
+        let ambiguousRef = ambiguousNames.has(name);
+        let key: String;
+        if ambiguousRef {
+            key = cleanParts.join("::");
+        } else {
+            key = name;
+        }
+        if resolvedId.length() != 0 {
+            let byIdKey = tupleKey2(resolvedId, "");
+            if !opaqueById.has(byIdKey) {
+                opaqueById.set(byIdKey, key);
+            }
+        }
         if out.has(key) {
             continue;
         }
+        let baseRnxName = safeRnxName(rnxTypeName(publicLast));
+        let rnxName: String;
+        let destroyAlias: String;
+        let facade: String;
+        if ambiguousRef {
+            rnxName = baseRnxName + qualifierOf(cleanParts);
+            destroyAlias = "rust" + rnxName + "Destroy";
+            facade = rnxName;
+        } else {
+            rnxName = baseRnxName;
+            destroyAlias = "rust" + rnxTypeName(publicLast) + "Destroy";
+            facade = safeRnxName(rnxTypeName(name));
+        }
         let rustPath: String;
-        if external && rustParts.length() == 1 {
+        if external && localCanonical {
+            rustPath = "crate::" + rustParts.join("::");
+        } else if external && rustParts.length() == 1 {
             let defining = module;
             let sri = 0;
             while sri < items.length() {
@@ -6128,8 +6609,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             rustPath = "crate::" + rustParts.join("::");
         }
         rustPath = publicRustPath(rustPath);
-        let rnxName = safeRnxName(rnxTypeName(name));
-        out.set(key, new OpaqueInfo(rnxName, rustPath, cleanParts, "rnx_" + stem + "_destroy", "rust" + rnxTypeName(name) + "Destroy", "", false, rnxName, null, 0, [], [], false));
+        out.set(key, new OpaqueInfo(rnxName, rustPath, cleanParts, "rnx_" + stem + "_destroy", destroyAlias, "", false, facade, null, 0, [], [], false));
     }
     if unsupported.length() != 0 {
         return new OpaqueCollect(out, sortedAbiUnsupported(unsupported), opaqueById);
