@@ -2647,14 +2647,23 @@ export class JsonTape {
     }
 }
 
+fn makeSharedTapeTable(): TapeHandleTable {
+    let t = new TapeHandleTable();
+    t.useLock = true;
+    return t;
+}
+
 export class TapeHandleTable {
     let entryIds: Array<Int>;
-    let entryRefs: Array<Int>;
+    let entryRefs: Array<AtomicInt>;
     let entrySerials: Array<Int>;
     let entryDocs: Array<JsonDoc>;
     let nextId: Int;
     let nextSerial: Int;
     let serial: Int;
+    let docsMutex: Mutex;
+    let useLock: Bool;
+    let lockLog: Array<String>;
 
     init() {
         this.entryIds = [];
@@ -2664,11 +2673,53 @@ export class TapeHandleTable {
         this.nextId = 1;
         this.nextSerial = 1;
         this.serial = nextTapeTableSerial();
+        let mid = AtomicInt.byId(761070050).fetchAdd(1);
+        this.docsMutex = Mutex.byId(761070000 + mid);
+        this.useLock = false;
+        this.lockLog = [];
     }
 
     static fn shared(): TapeHandleTable {
-        static let sharedTable: TapeHandleTable = new TapeHandleTable();
+        static let sharedTable: TapeHandleTable = makeSharedTapeTable();
         return sharedTable;
+    }
+
+    fn enableRealLock(): Void {
+        this.useLock = true;
+    }
+
+    fn lockLogText(): String {
+        return this.lockLog.join(" ");
+    }
+
+    fn clearLockLog(): Void {
+        while this.lockLog.length() > 0 {
+            this.lockLog.pop();
+        }
+    }
+
+    fn lockDocs(): Bool {
+        if !this.useLock {
+            return false;
+        }
+        this.docsMutex.lock();
+        this.lockLog.push("lock");
+        return true;
+    }
+
+    fn unlockDocs(held: Bool): Void {
+        if !held {
+            return;
+        }
+        this.lockLog.push("unlock");
+        this.docsMutex.unlock();
+    }
+
+    fn newRefsCell(): AtomicInt {
+        let n = AtomicInt.byId(761060001).fetchAdd(1);
+        let cell = AtomicInt.byId(761060100 + n);
+        cell.set(1);
+        return cell;
     }
 
     static fn idOf(handle: Int): Int {
@@ -2732,25 +2783,31 @@ export class TapeHandleTable {
     }
 
     fn materialize(doc: JsonDoc, root: Int): Int {
+        let held = this.lockDocs();
         if doc.serial == 0 {
             doc.serial = this.nextSerial;
             this.nextSerial = this.nextSerial + 1;
         }
         let at = this.findBySerial(doc.serial);
         if at >= 0 {
-            this.entryRefs[at] = this.entryRefs[at] + 1;
-            this.rememberDoc(this.entryIds[at], doc.serial);
-            return this.pack(this.entryIds[at], root);
+            this.entryRefs[at].fetchAdd(1);
+            let hitId = this.entryIds[at];
+            let hitSerial = doc.serial;
+            this.unlockDocs(held);
+            this.rememberDoc(hitId, hitSerial);
+            return this.pack(hitId, root);
         }
         let id = this.nextId;
         this.nextId = this.nextId + 1;
         if !this.idOk(id) {
+            this.unlockDocs(held);
             assert(false, "json doc id exhausted");
         }
         this.entryIds.push(id);
-        this.entryRefs.push(1);
+        this.entryRefs.push(this.newRefsCell());
         this.entrySerials.push(doc.serial);
         this.entryDocs.push(doc);
+        this.unlockDocs(held);
         this.rememberDoc(id, doc.serial);
         return this.pack(id, root);
     }
@@ -2773,7 +2830,7 @@ export class TapeHandleTable {
         if this.entryIds[at] != slot.entryId {
             return -1;
         }
-        this.entryRefs[at] = this.entryRefs[at] + 1;
+        this.entryRefs[at].fetchAdd(1);
         return this.pack(this.entryIds[at], root);
     }
 
@@ -2783,13 +2840,18 @@ export class TapeHandleTable {
             return false;
         }
         let at = this.slotHit(id);
-        if at < 0 {
-            at = this.findById(id);
+        if at >= 0 {
+            this.entryRefs[at].fetchAdd(1);
+            return true;
         }
-        if at < 0 {
+        let held = this.lockDocs();
+        let at2 = this.findById(id);
+        if at2 < 0 {
+            this.unlockDocs(held);
             return false;
         }
-        this.entryRefs[at] = this.entryRefs[at] + 1;
+        this.entryRefs[at2].fetchAdd(1);
+        this.unlockDocs(held);
         return true;
     }
 
@@ -2798,19 +2860,31 @@ export class TapeHandleTable {
         if !this.idOk(id) {
             return false;
         }
+        let heldA = this.lockDocs();
         let at = this.findById(id);
         if at < 0 {
+            this.unlockDocs(heldA);
             return false;
         }
-        if this.entryRefs[at] > 1 {
-            this.entryRefs[at] = this.entryRefs[at] - 1;
+        let cell = this.entryRefs[at];
+        this.unlockDocs(heldA);
+        if cell.get() < 1 {
             return false;
         }
-        if this.entryRefs[at] < 1 {
+        let prev = cell.fetchAdd(0 - 1);
+        if prev > 1 {
             return false;
         }
-        this.entryRefs[at] = 0;
-        this.removeAt(at);
+        let heldB = this.lockDocs();
+        if cell.get() != 0 {
+            this.unlockDocs(heldB);
+            return false;
+        }
+        let at2 = this.findById(id);
+        if at2 >= 0 {
+            this.removeAt(at2);
+        }
+        this.unlockDocs(heldB);
         return true;
     }
 
@@ -2837,11 +2911,21 @@ export class TapeHandleTable {
         if at < 0 {
             return false;
         }
-        if this.entryRefs[at] <= 1 {
-            return false;
+        let cell = this.entryRefs[at];
+        let done = false;
+        let result = false;
+        let tries = 0;
+        while !done && tries < 1000000 {
+            let cur = cell.get();
+            if cur <= 1 {
+                done = true;
+            } else if cell.cas(cur, cur - 1) {
+                result = true;
+                done = true;
+            }
+            tries = tries + 1;
         }
-        this.entryRefs[at] = this.entryRefs[at] - 1;
-        return true;
+        return result;
     }
 
     fn isHandle(handle: Int): Bool {
@@ -2849,7 +2933,10 @@ export class TapeHandleTable {
         if !this.idOk(id) {
             return false;
         }
-        return this.findById(id) >= 0;
+        let held = this.lockDocs();
+        let found = this.findById(id) >= 0;
+        this.unlockDocs(held);
+        return found;
     }
 
     fn resolveRoot(handle: Int): Int {
@@ -2857,13 +2944,18 @@ export class TapeHandleTable {
         if !this.idOk(id) {
             return -1;
         }
+        let held = this.lockDocs();
         let at = this.findById(id);
         if at < 0 {
+            this.unlockDocs(held);
             return -1;
         }
-        this.rememberDoc(id, this.entrySerials[at]);
+        let serial = this.entrySerials[at];
+        let wordsLen = this.entryDocs[at].words.length();
+        this.unlockDocs(held);
+        this.rememberDoc(id, serial);
         let root = TapeHandleTable.rootOf(handle);
-        if root >= this.entryDocs[at].words.length() {
+        if root >= wordsLen {
             return -1;
         }
         return root;
@@ -2891,7 +2983,7 @@ export class TapeHandleTable {
         if at < 0 {
             return -1;
         }
-        return this.entryRefs[at];
+        return this.entryRefs[at].get();
     }
 }
 
@@ -9223,6 +9315,97 @@ export class RtIoLogic {
     static fn prefixedLine(bytes: Array<Int>): String {
         return "L" + rtTextOfBytes(rtLossyUtf8(bytes));
     }
+
+    static fn readLineWith(state: RtStdinState, feeder: RtScriptedChunks): String {
+        state.serialMutex.lock();
+        state.lockLog.push("serial-lock");
+        let result = "";
+        let done = false;
+        let iters = 0;
+        while !done {
+            iters = iters + 1;
+            if iters > 10000000 {
+                result = "R";
+                done = true;
+            } else {
+                state.leftoverMutex.lock();
+                state.lockLog.push("left-lock");
+                let at = -1;
+                let i = 0;
+                while i < state.leftover.length() {
+                    if at < 0 && state.leftover[i] == 10 {
+                        at = i;
+                    }
+                    i = i + 1;
+                }
+                if at >= 0 {
+                    let line: Array<Int> = [];
+                    let j = 0;
+                    while j < at {
+                        line.push(state.leftover[j]);
+                        j = j + 1;
+                    }
+                    let rest: Array<Int> = [];
+                    let k = at + 1;
+                    while k < state.leftover.length() {
+                        rest.push(state.leftover[k]);
+                        k = k + 1;
+                    }
+                    state.leftover = rest;
+                    state.lockLog.push("left-unlock");
+                    state.leftoverMutex.unlock();
+                    result = RtIoLogic.prefixedLine(line);
+                    done = true;
+                } else {
+                    state.lockLog.push("left-unlock");
+                    state.leftoverMutex.unlock();
+                    let buf: Array<Int> = [];
+                    let z = 0;
+                    while z < 4096 {
+                        buf.push(0);
+                        z = z + 1;
+                    }
+                    let n = feeder.nextChunkInto(buf);
+                    if n == 0 {
+                        state.leftoverMutex.lock();
+                        state.lockLog.push("left-lock");
+                        if state.leftover.length() == 0 {
+                            state.lockLog.push("left-unlock");
+                            state.leftoverMutex.unlock();
+                            result = "E";
+                            done = true;
+                        } else {
+                            let all = state.leftover;
+                            state.leftover = [];
+                            state.lockLog.push("left-unlock");
+                            state.leftoverMutex.unlock();
+                            result = RtIoLogic.prefixedLine(all);
+                            done = true;
+                        }
+                    } else if n == 0 - 1 {
+                        result = "R";
+                        done = true;
+                    } else if n == 0 - 2 {} else if n > 0 {
+                        state.leftoverMutex.lock();
+                        state.lockLog.push("left-lock");
+                        let m = 0;
+                        while m < n {
+                            state.leftover.push(buf[m]);
+                            m = m + 1;
+                        }
+                        state.lockLog.push("left-unlock");
+                        state.leftoverMutex.unlock();
+                    } else {
+                        result = "R";
+                        done = true;
+                    }
+                }
+            }
+        }
+        state.lockLog.push("serial-unlock");
+        state.serialMutex.unlock();
+        return result;
+    }
 }
 
 fn rtPathSegments(path: String): Array<String> {
@@ -9411,5 +9594,401 @@ export class RtProtectedPath {
 
     static fn checkProtectedWrite(path: String, cwd: String, canonical: String, manifestDirs: Array<String>): Bool {
         return RtProtectedPath.isProtectedPath(path, cwd, canonical, manifestDirs);
+    }
+}
+
+// Phase 10o: the read_line_with loop and its lock pair, plus the stdio
+// cache logic, ported loBound compiler/runtime/src/native/io.rs
+// (STDIN_LEFTOVER / STDIN_READ_SERIAL at lines 648-653, read_line_with
+// at 676-712, the leftover helpers at 742-752, StdioCache at 470-553).
+// Lock order is serial before leftover, never the reverse; the serial
+// lock is held across chunk reads and the leftover lock guards only
+// buffer operations, released before every chunk read. The chunk
+// source is the explicit RtScriptedChunks feeder (the Rust test
+// ScriptedChunks), so the loop is exercised over modeled chunks; the
+// real fd read (read_stdin_chunk) stays deferred substrate. Results
+// keep the Rust wire shape: "L" + lossy line bytes (LF stripped, CR
+// kept), "E" at EOF with empty leftover, "R" on a read error with the
+// leftover preserved. Deviation: the loop carries a guard counter
+// (10M iterations, then "R") where Rust loops forever on a perpetual
+// retry source; finite scripts always terminate first.
+
+export class RtChunkStep {
+    let kind: Int;
+    let data: Array<Int>;
+
+    init(kind: Int, data: Array<Int>) {
+        this.kind = kind;
+        this.data = data;
+    }
+
+    static fn ofBytes(data: Array<Int>): RtChunkStep {
+        return new RtChunkStep(0, data);
+    }
+
+    static fn retryStep(): RtChunkStep {
+        return new RtChunkStep(1, []);
+    }
+
+    static fn errorStep(): RtChunkStep {
+        return new RtChunkStep(2, []);
+    }
+}
+
+export class RtScriptedChunks {
+    let steps: Array<RtChunkStep>;
+    let stepPos: Int;
+    let rest: Array<Int>;
+    let restPos: Int;
+    let maxStep: Int;
+    let chunkMutex: Mutex;
+
+    init(steps: Array<RtChunkStep>, maxStep: Int) {
+        this.steps = steps;
+        this.stepPos = 0;
+        this.rest = [];
+        this.restPos = 0;
+        this.maxStep = maxStep;
+        let n = AtomicInt.byId(761091001).fetchAdd(1);
+        this.chunkMutex = Mutex.byId(761091000 + n);
+    }
+
+    fn pendingSteps(): Int {
+        let n = this.steps.length() - this.stepPos;
+        if this.restPos < this.rest.length() {
+            n = n + 1;
+        }
+        return n;
+    }
+
+    fn nextChunkInto(buf: Array<Int>): Int {
+        this.chunkMutex.lock();
+        let code = this.nextChunkLocked(buf);
+        this.chunkMutex.unlock();
+        return code;
+    }
+
+    fn nextChunkLocked(buf: Array<Int>): Int {
+        if this.restPos >= this.rest.length() {
+            if this.stepPos >= this.steps.length() {
+                return 0;
+            }
+            let step = this.steps[this.stepPos];
+            this.stepPos = this.stepPos + 1;
+            if step.kind == 1 {
+                return 0 - 2;
+            }
+            if step.kind == 2 {
+                return 0 - 1;
+            }
+            this.rest = step.data;
+            this.restPos = 0;
+        }
+        let stepLimit = this.maxStep;
+        if stepLimit < 1 {
+            stepLimit = 1;
+        }
+        let n = this.rest.length() - this.restPos;
+        if buf.length() < n {
+            n = buf.length();
+        }
+        if stepLimit < n {
+            n = stepLimit;
+        }
+        let i = 0;
+        while i < n {
+            buf[i] = this.rest[this.restPos + i];
+            i = i + 1;
+        }
+        this.restPos = this.restPos + n;
+        return n;
+    }
+}
+
+export class RtStdinState {
+    let leftover: Array<Int>;
+    let serialMutex: Mutex;
+    let leftoverMutex: Mutex;
+    let lockLog: Array<String>;
+
+    init() {
+        this.leftover = [];
+        let n = AtomicInt.byId(761090001).fetchAdd(2);
+        this.serialMutex = Mutex.byId(761090000 + n);
+        this.leftoverMutex = Mutex.byId(761090001 + n);
+        this.lockLog = [];
+    }
+
+    fn lockLogText(): String {
+        return this.lockLog.join(" ");
+    }
+
+    fn clearLockLog(): Void {
+        while this.lockLog.length() > 0 {
+            this.lockLog.pop();
+        }
+    }
+
+    fn takeLeftover(): Array<Int> {
+        this.leftoverMutex.lock();
+        this.lockLog.push("left-lock");
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.leftover.length() {
+            out.push(this.leftover[i]);
+            i = i + 1;
+        }
+        this.leftover = [];
+        this.lockLog.push("left-unlock");
+        this.leftoverMutex.unlock();
+        return out;
+    }
+
+    fn leftoverLen(): Int {
+        this.leftoverMutex.lock();
+        this.lockLog.push("left-lock");
+        let n = this.leftover.length();
+        this.lockLog.push("left-unlock");
+        this.leftoverMutex.unlock();
+        return n;
+    }
+
+    fn spliceLeftoverFront(rest: Array<Int>): Void {
+        this.leftoverMutex.lock();
+        this.lockLog.push("left-lock");
+        let joined: Array<Int> = [];
+        let i = 0;
+        while i < rest.length() {
+            joined.push(rest[i]);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < this.leftover.length() {
+            joined.push(this.leftover[j]);
+            j = j + 1;
+        }
+        this.leftover = joined;
+        this.lockLog.push("left-unlock");
+        this.leftoverMutex.unlock();
+    }
+}
+
+const RT_STDIO_NOT_CACHED: Int = 0;
+const RT_STDIO_DECREMENTED: Int = 1;
+const RT_STDIO_FINAL: Int = 2;
+
+export class RtStdioCache {
+    let keyFd: Array<Int>;
+    let keyReadable: Array<Int>;
+    let keyHandle: Array<Int>;
+    let keyCount: Array<Int>;
+    let revHandle: Array<Int>;
+    let revFd: Array<Int>;
+    let revReadable: Array<Int>;
+    let cacheMutex: Mutex;
+    let useLock: Bool;
+    let lockLog: Array<String>;
+
+    init() {
+        this.keyFd = [];
+        this.keyReadable = [];
+        this.keyHandle = [];
+        this.keyCount = [];
+        this.revHandle = [];
+        this.revFd = [];
+        this.revReadable = [];
+        let n = AtomicInt.byId(761092001).fetchAdd(1);
+        this.cacheMutex = Mutex.byId(761092000 + n);
+        this.useLock = false;
+        this.lockLog = [];
+    }
+
+    fn enableLock(): Void {
+        this.useLock = true;
+    }
+
+    fn lockLogText(): String {
+        return this.lockLog.join(" ");
+    }
+
+    fn lockCache(): Bool {
+        if !this.useLock {
+            return false;
+        }
+        this.cacheMutex.lock();
+        this.lockLog.push("lock");
+        return true;
+    }
+
+    fn unlockCache(held: Bool): Void {
+        if !held {
+            return;
+        }
+        this.lockLog.push("unlock");
+        this.cacheMutex.unlock();
+    }
+
+    fn keyIndex(fd: Int, readable: Bool): Int {
+        let bit = 0;
+        if readable {
+            bit = 1;
+        }
+        let i = 0;
+        while i < this.keyFd.length() {
+            if this.keyFd[i] == fd && this.keyReadable[i] == bit {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn revIndex(handle: Int): Int {
+        let i = 0;
+        while i < this.revHandle.length() {
+            if this.revHandle[i] == handle {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn withoutLast(xs: Array<Int>): Array<Int> {
+        // Truncate by rebuild, not Array.pop(): popping a handle-valued
+        // element faults (the popped word is released as if managed).
+        let out: Array<Int> = [];
+        let i = 0;
+        while i + 1 < xs.length() {
+            out.push(xs[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn removeKeyAt(at: Int): Void {
+        let last = this.keyFd.length() - 1;
+        if at != last {
+            this.keyFd[at] = this.keyFd[last];
+            this.keyReadable[at] = this.keyReadable[last];
+            this.keyHandle[at] = this.keyHandle[last];
+            this.keyCount[at] = this.keyCount[last];
+        }
+        this.keyFd = this.withoutLast(this.keyFd);
+        this.keyReadable = this.withoutLast(this.keyReadable);
+        this.keyHandle = this.withoutLast(this.keyHandle);
+        this.keyCount = this.withoutLast(this.keyCount);
+    }
+
+    fn removeRevAt(at: Int): Void {
+        let last = this.revHandle.length() - 1;
+        if at != last {
+            this.revHandle[at] = this.revHandle[last];
+            this.revFd[at] = this.revFd[last];
+            this.revReadable[at] = this.revReadable[last];
+        }
+        this.revHandle = this.withoutLast(this.revHandle);
+        this.revFd = this.withoutLast(this.revFd);
+        this.revReadable = this.withoutLast(this.revReadable);
+    }
+
+    fn dupExisting(fd: Int, readable: Bool): Int {
+        let held = this.lockCache();
+        let r = this.dupExistingBody(fd, readable);
+        this.unlockCache(held);
+        return r;
+    }
+
+    fn dupExistingBody(fd: Int, readable: Bool): Int {
+        let at = this.keyIndex(fd, readable);
+        if at < 0 {
+            return -1;
+        }
+        this.keyCount[at] = this.keyCount[at] + 1;
+        return this.keyHandle[at];
+    }
+
+    fn insertHandle(fd: Int, readable: Bool, handle: Int): Void {
+        let held = this.lockCache();
+        this.insertHandleBody(fd, readable, handle);
+        this.unlockCache(held);
+    }
+
+    fn insertHandleBody(fd: Int, readable: Bool, handle: Int): Void {
+        let bit = 0;
+        if readable {
+            bit = 1;
+        }
+        let keyAt = this.keyIndex(fd, readable);
+        if keyAt >= 0 {
+            let oldHandle = this.keyHandle[keyAt];
+            if oldHandle != handle {
+                let revAt = this.revIndex(oldHandle);
+                if revAt >= 0 && this.revFd[revAt] == fd && this.revReadable[revAt] == bit {
+                    this.removeRevAt(revAt);
+                }
+            }
+        }
+        let revAt2 = this.revIndex(handle);
+        if revAt2 >= 0 {
+            let oldFd = this.revFd[revAt2];
+            let oldBit = this.revReadable[revAt2];
+            if oldFd != fd || oldBit != bit {
+                let k2 = this.keyIndex(oldFd, oldBit == 1);
+                if k2 >= 0 && this.keyHandle[k2] == handle {
+                    this.removeKeyAt(k2);
+                }
+            }
+        }
+        let k3 = this.keyIndex(fd, readable);
+        if k3 >= 0 {
+            this.keyHandle[k3] = handle;
+            this.keyCount[k3] = 1;
+        } else {
+            this.keyFd.push(fd);
+            this.keyReadable.push(bit);
+            this.keyHandle.push(handle);
+            this.keyCount.push(1);
+        }
+        let r2 = this.revIndex(handle);
+        if r2 >= 0 {
+            this.revFd[r2] = fd;
+            this.revReadable[r2] = bit;
+        } else {
+            this.revHandle.push(handle);
+            this.revFd.push(fd);
+            this.revReadable.push(bit);
+        }
+    }
+
+    fn closeHandle(handle: Int): Int {
+        let held = this.lockCache();
+        let r = this.closeHandleBody(handle);
+        this.unlockCache(held);
+        return r;
+    }
+
+    fn closeHandleBody(handle: Int): Int {
+        let revAt = this.revIndex(handle);
+        if revAt < 0 {
+            return RT_STDIO_NOT_CACHED;
+        }
+        let fd = this.revFd[revAt];
+        let bit = this.revReadable[revAt];
+        let k = this.keyIndex(fd, bit == 1);
+        if k >= 0 && this.keyHandle[k] == handle {
+            if this.keyCount[k] > 1 {
+                this.keyCount[k] = this.keyCount[k] - 1;
+                return RT_STDIO_DECREMENTED;
+            }
+            this.removeKeyAt(k);
+            let revAt2 = this.revIndex(handle);
+            if revAt2 >= 0 {
+                this.removeRevAt(revAt2);
+            }
+            return RT_STDIO_FINAL;
+        }
+        this.removeRevAt(revAt);
+        return RT_STDIO_NOT_CACHED;
     }
 }

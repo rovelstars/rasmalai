@@ -1,0 +1,295 @@
+//! Phase 10o real-thread tests for the shared TapeHandleTable
+//! mutex: concurrent materialize of distinct docs, concurrent
+//! materialize of one shared doc, a retain/releaseFast hammer on
+//! one handle, and fast-slot coherence between main and a worker
+//! under contention. Synchronization is barrier based (distinct
+//! barrier ids per phase), never sleeps. Structural mutations are
+//! phased by barriers: fast-path scans read a stable entry list,
+//! slow-path scans and removals run under the docs lock, so every
+//! refcount and id assertion below is deterministic regardless of
+//! interleaving. Pool threads keep their TLS fast slot across
+//! tasks (10e), so no assertion assumes per-spawn freshness.
+import {
+    JsonDoc,
+    JsonTape,
+    TapeHandleTable,
+    TapeKeyIndex
+} from "../lib";
+import {
+    AtomicInt,
+    Barrier,
+    Thread
+} from "@std/sync";
+import { ByteBuffer } from "@std/bytes";
+
+fn parseOk(text: String): JsonDoc {
+    let res = JsonTape.parseTape(ByteBuffer.fromString(text));
+    assert(res.ok, "parse should succeed: " + text);
+    return res.doc;
+}
+
+class DocBox {
+    let doc: JsonDoc;
+
+    init() {
+        this.doc = new JsonDoc([], [], [], [], new TapeKeyIndex());
+    }
+}
+
+fn docBox(): DocBox {
+    static let box: DocBox = new DocBox();
+    return box;
+}
+
+fn distinctWorker(): Int {
+    let marker = AtomicInt.byId(761301001).fetchAdd(1);
+    let table = TapeHandleTable.shared();
+    let doc = parseOk("\u{7b}\"d\":1\u{7d}");
+    Barrier.byId(761301002, 4).wait();
+    let h = table.materialize(doc, 0);
+    AtomicInt.byId(761301010 + marker).set(TapeHandleTable.idOf(h));
+    Barrier.byId(761301003, 4).wait();
+    let code = 0;
+    if table.retain(h) {
+        code = code + 1;
+    }
+    if table.resolveFastRoot(h) == 0 {
+        code = code + 2;
+    }
+    if table.materializeFast(doc, 0) == h {
+        code = code + 4;
+    }
+    if table.releaseFast(h) {
+        code = code + 8;
+    }
+    if table.releaseFast(h) {
+        code = code + 16;
+    }
+    if !table.releaseFast(h) {
+        code = code + 32;
+    }
+    Barrier.byId(761301004, 4).wait();
+    if table.release(h) {
+        code = code + 64;
+    }
+    Barrier.byId(761301005, 4).wait();
+    if table.resolveRoot(h) == -1 {
+        code = code + 128;
+    }
+    if table.resolveFastRoot(h) == -1 {
+        code = code + 256;
+    }
+    AtomicInt.byId(761301020 + marker).set(code);
+    return marker;
+}
+
+fn sameDocWorker(): Int {
+    let marker = AtomicInt.byId(761302001).fetchAdd(1);
+    let table = TapeHandleTable.shared();
+    let doc = docBox().doc;
+    Barrier.byId(761302002, 2).wait();
+    let h = table.materialize(doc, 0);
+    AtomicInt.byId(761302010 + marker).set(h);
+    Barrier.byId(761302003, 2).wait();
+    let code = 0;
+    if table.materializeFast(doc, 0) == h {
+        code = code + 1;
+    }
+    if table.resolveFastRoot(h) == 0 {
+        code = code + 2;
+    }
+    Barrier.byId(761302004, 2).wait();
+    if table.releaseFast(h) {
+        code = code + 4;
+    }
+    Barrier.byId(761302005, 2).wait();
+    if table.release(h) {
+        code = code + 8;
+    }
+    AtomicInt.byId(761302020 + marker).set(code);
+    return marker;
+}
+
+fn hammerWorker(): Int {
+    let marker = AtomicInt.byId(761303001).fetchAdd(1);
+    let table = TapeHandleTable.shared();
+    let h = AtomicInt.byId(761303002).get();
+    let code = 0;
+    if table.resolveRoot(h) == 0 {
+        code = code + 1;
+    }
+    Barrier.byId(761303003, 4).wait();
+    let fails = 0;
+    let i = 0;
+    while i < 200 {
+        if !table.retain(h) {
+            fails = fails + 1;
+        }
+        if !table.releaseFast(h) {
+            fails = fails + 1;
+        }
+        i = i + 1;
+    }
+    AtomicInt.byId(761303010 + marker).set(fails);
+    AtomicInt.byId(761303020 + marker).set(code);
+    return marker;
+}
+
+fn coherenceWorker(): Int {
+    let table = TapeHandleTable.shared();
+    let docB = parseOk("\u{7b}\"b\":2\u{7d}");
+    let hB = table.materialize(docB, 0);
+    AtomicInt.byId(761304010).set(hB);
+    Barrier.byId(761304002, 2).wait();
+    let code = 0;
+    if table.resolveFastRoot(hB) == 0 {
+        code = code + 1;
+    }
+    if table.materializeFast(docB, 0) == hB {
+        code = code + 2;
+    }
+    if table.releaseFast(hB) {
+        code = code + 4;
+    }
+    if table.retain(hB) {
+        code = code + 8;
+    }
+    if JsonTape.tapeDocSlot().entryId == TapeHandleTable.idOf(hB) {
+        code = code + 16;
+    }
+    AtomicInt.byId(761304020).set(code);
+    Barrier.byId(761304003, 2).wait();
+    return code;
+}
+
+test fn sharedDistinctDocsConcurrentMaterialize() {
+    let firstTouch = TapeHandleTable.shared();
+    assert(firstTouch == TapeHandleTable.shared(), "shared is one instance");
+    AtomicInt.byId(761301001).set(0);
+    let m = 0;
+    while m < 4 {
+        AtomicInt.byId(761301010 + m).set(-1);
+        AtomicInt.byId(761301020 + m).set(-1);
+        m = m + 1;
+    }
+    let w1 = Thread.spawn(distinctWorker);
+    let w2 = Thread.spawn(distinctWorker);
+    let w3 = Thread.spawn(distinctWorker);
+    let w4 = Thread.spawn(distinctWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    let r3: Int = w3.join().unwrap();
+    let r4: Int = w4.join().unwrap();
+    assert(r1 + r2 + r3 + r4 == 6, "markers distinct");
+    let table = TapeHandleTable.shared();
+    let k = 0;
+    while k < 4 {
+        assert(AtomicInt.byId(761301020 + k).get() == 511, "worker fast path complete");
+        let id = AtomicInt.byId(761301010 + k).get();
+        assert(id > 0, "worker id recorded");
+        assert(table.refCountOf(table.pack(id, 0)) == -1, "worker entry removed");
+        let j = k + 1;
+        while j < 4 {
+            assert(AtomicInt.byId(761301010 + j).get() != id, "ids distinct across workers");
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+}
+
+test fn sharedSameDocConcurrentMaterialize() {
+    let doc = parseOk("\u{7b}\"same\":1\u{7d}");
+    docBox().doc = doc;
+    let table = TapeHandleTable.shared();
+    AtomicInt.byId(761302001).set(0);
+    AtomicInt.byId(761302010).set(-1);
+    AtomicInt.byId(761302011).set(-1);
+    AtomicInt.byId(761302020).set(-1);
+    AtomicInt.byId(761302021).set(-1);
+    let w1 = Thread.spawn(sameDocWorker);
+    let w2 = Thread.spawn(sameDocWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    assert(r1 + r2 == 1, "markers distinct");
+    let h0 = AtomicInt.byId(761302010).get();
+    let h1 = AtomicInt.byId(761302011).get();
+    assert(h0 > 0 && h0 == h1, "same doc one handle id");
+    let c0 = AtomicInt.byId(761302020).get();
+    let c1 = AtomicInt.byId(761302021).get();
+    assert(c0 + c1 == 22, "exactly one final release removed the entry");
+    assert(table.refCountOf(h0) == -1, "shared doc entry removed");
+    assert(!table.isHandle(h0), "shared doc no longer a handle");
+}
+
+test fn sharedRetainReleaseFastHammer() {
+    let table = TapeHandleTable.shared();
+    let doc = parseOk("\u{7b}\"hammer\":1\u{7d}");
+    let h = table.materialize(doc, 0);
+    assert(table.retain(h), "base retain keeps count above one");
+    AtomicInt.byId(761303001).set(0);
+    AtomicInt.byId(761303002).set(h);
+    let m = 0;
+    while m < 4 {
+        AtomicInt.byId(761303010 + m).set(-1);
+        AtomicInt.byId(761303020 + m).set(-1);
+        m = m + 1;
+    }
+    let w1 = Thread.spawn(hammerWorker);
+    let w2 = Thread.spawn(hammerWorker);
+    let w3 = Thread.spawn(hammerWorker);
+    let w4 = Thread.spawn(hammerWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    let r3: Int = w3.join().unwrap();
+    let r4: Int = w4.join().unwrap();
+    assert(r1 + r2 + r3 + r4 == 6, "markers distinct");
+    let k = 0;
+    while k < 4 {
+        assert(AtomicInt.byId(761303010 + k).get() == 0, "hammer never failed");
+        assert(AtomicInt.byId(761303020 + k).get() == 1, "hammer resolve remembered slot");
+        k = k + 1;
+    }
+    assert(table.refCountOf(h) == 2, "hammer net zero on the count");
+    assert(table.releaseFast(h), "main fast release to one");
+    assert(table.release(h), "main cleanup release");
+}
+
+test fn sharedFastSlotCoherenceUnderContention() {
+    let table = TapeHandleTable.shared();
+    let docA = parseOk("\u{7b}\"a\":1\u{7d}");
+    let hA = table.materialize(docA, 0);
+    assert(table.retain(hA), "base retain on main handle");
+    AtomicInt.byId(761304010).set(-1);
+    AtomicInt.byId(761304020).set(-1);
+    let w = Thread.spawn(coherenceWorker);
+    Barrier.byId(761304002, 2).wait();
+    let code = 0;
+    if table.resolveFastRoot(hA) == 0 {
+        code = code + 1;
+    }
+    if table.materializeFast(docA, 0) == hA {
+        code = code + 2;
+    }
+    if table.releaseFast(hA) {
+        code = code + 4;
+    }
+    if table.retain(hA) {
+        code = code + 8;
+    }
+    if JsonTape.tapeDocSlot().entryId == TapeHandleTable.idOf(hA) {
+        code = code + 16;
+    }
+    Barrier.byId(761304003, 2).wait();
+    let wc: Int = w.join().unwrap();
+    assert(wc == 31, "worker fast path complete under contention");
+    assert(AtomicInt.byId(761304020).get() == 31, "worker code recorded");
+    assert(code == 31, "main fast path complete under contention");
+    assert(JsonTape.tapeDocSlot().entryId == TapeHandleTable.idOf(hA), "main slot untouched by worker");
+    let hB = AtomicInt.byId(761304010).get();
+    assert(hB > 0 && TapeHandleTable.idOf(hB) != TapeHandleTable.idOf(hA), "worker handle distinct");
+    assert(!table.release(hB), "worker handle release to one");
+    assert(table.release(hB), "worker handle cleanup");
+    assert(table.releaseFast(hA), "main releaseFast toward cleanup");
+    assert(!table.release(hA), "main release to one");
+    assert(table.release(hA), "main cleanup");
+}

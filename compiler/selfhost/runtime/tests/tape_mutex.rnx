@@ -1,0 +1,109 @@
+//! Phase 10o single-thread decision-level tests for the
+//! TapeHandleTable lock discipline, mirroring the Rust lock map in
+//! json_tape.rs: materialize and resolve take the docs lock once,
+//! retain takes it only on the slow (slot-miss) path, release takes
+//! it once when the count stays above zero and twice on the final
+//! release (clone under lock, decrement outside, recheck-and-remove
+//! under lock), is_handle takes it once, the fast paths never take
+//! it, and id_ok rejection happens before any lock. The lock log is
+//! the port's decision dump; the expected sequences are read off the
+//! Rust source, not generated.
+import {
+    JsonDoc,
+    JsonTape,
+    TapeHandleTable
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn parseOk(text: String): JsonDoc {
+    let res = JsonTape.parseTape(ByteBuffer.fromString(text));
+    assert(res.ok, "parse should succeed: " + text);
+    return res.doc;
+}
+
+test fn tapeLockDecisionOrder() {
+    let table = new TapeHandleTable();
+    table.enableRealLock();
+    let docA = parseOk("\u{7b}\"a\":1\u{7d}");
+    let docB = parseOk("\u{7b}\"b\":2\u{7d}");
+    let hA = table.materialize(docA, 0);
+    assert(table.lockLogText() == "lock unlock", "materialize miss locks once");
+    assert(table.refCountOf(hA) == 1, "refs one after materialize");
+    table.clearLockLog();
+    assert(table.materializeFast(docA, 0) == hA, "fast materialize hit");
+    assert(table.lockLogText() == "", "materializeFast never locks");
+    assert(table.retain(hA), "retain fast");
+    assert(table.lockLogText() == "", "retain slot hit never locks");
+    assert(table.releaseFast(hA), "releaseFast above one");
+    assert(table.lockLogText() == "", "releaseFast never locks");
+    assert(table.refCountOf(hA) == 2, "refs two before slow release");
+    assert(!table.release(hA), "release above one keeps entry");
+    assert(table.lockLogText() == "lock unlock", "release above one locks once");
+    assert(table.refCountOf(hA) == 1, "refs one after slow release");
+    table.clearLockLog();
+    let hB = table.materialize(docB, 0);
+    assert(table.lockLogText() == "lock unlock", "second materialize locks once");
+    table.clearLockLog();
+    assert(table.retain(hA), "retain slow path");
+    assert(table.lockLogText() == "lock unlock", "retain slot miss locks once");
+    assert(table.refCountOf(hA) == 2, "slow retain counted");
+    assert(table.resolveFastRoot(hA) == -1, "slot still names other doc after slow retain");
+    assert(table.lockLogText() == "lock unlock", "resolveFast never locks");
+    assert(table.resolveRoot(hA) == 0, "slow resolve");
+    assert(table.lockLogText() == "lock unlock lock unlock", "resolveRoot locks once");
+    table.clearLockLog();
+    let badRoot = table.pack(TapeHandleTable.idOf(hA), 99);
+    assert(table.resolveRoot(badRoot) == -1, "resolve out of bounds");
+    assert(table.lockLogText() == "lock unlock", "failed resolve still locks once");
+    assert(table.resolveFastRoot(hA) == 0, "failed resolve remembered the slot");
+    table.clearLockLog();
+    assert(table.isHandle(hA), "isHandle hit");
+    assert(table.lockLogText() == "lock unlock", "isHandle locks once");
+    table.clearLockLog();
+    assert(!table.isHandle(table.pack(999, 0)), "isHandle miss");
+    assert(table.lockLogText() == "lock unlock", "isHandle miss locks once");
+    table.clearLockLog();
+    assert(!table.release(hA), "release to one keeps entry");
+    assert(table.lockLogText() == "lock unlock", "release to one locks once");
+    assert(table.refCountOf(hA) == 1, "refs one before final release");
+    table.clearLockLog();
+    assert(!table.releaseFast(hA), "releaseFast refuses at one");
+    assert(table.lockLogText() == "", "refused releaseFast never locks");
+    assert(!table.releaseFast(badRoot), "releaseFast refuses at one by id");
+    assert(table.release(hA), "final release removes");
+    assert(table.lockLogText() == "lock unlock lock unlock", "final release locks twice");
+    assert(table.refCountOf(hA) == -1, "entry gone after final release");
+    assert(!table.isHandle(hA), "no handle after removal");
+    assert(table.materializeFast(docA, 0) == -1, "stale slot misses after removal");
+    assert(table.release(hB), "cleanup second doc");
+    let hA2 = table.materialize(docA, 0);
+    assert(TapeHandleTable.idOf(hA2) != TapeHandleTable.idOf(hA), "rematerialize draws new id");
+    assert(table.release(hA2), "cleanup rematerialized");
+}
+
+test fn tapeLockIdOkGatePrecedesLock() {
+    let table = new TapeHandleTable();
+    table.enableRealLock();
+    let bogus = table.pack(0, 0);
+    assert(!table.retain(bogus), "retain id zero refused");
+    assert(!table.release(bogus), "release id zero refused");
+    assert(!table.releaseFast(bogus), "releaseFast id zero refused");
+    assert(!table.isHandle(bogus), "isHandle id zero refused");
+    assert(table.resolveRoot(bogus) == -1, "resolve id zero refused");
+    assert(table.resolveFastRoot(bogus) == -1, "resolveFast id zero refused");
+    assert(table.lockLogText() == "", "id gate precedes every lock");
+    let overBound = table.pack(16777216, 0);
+    assert(!table.retain(overBound), "retain over bound refused");
+    assert(table.lockLogText() == "", "over-bound gate precedes lock");
+}
+
+test fn tapeSharedTableLocksInRealMode() {
+    let table = TapeHandleTable.shared();
+    table.clearLockLog();
+    let doc = parseOk("\u{7b}\"s\":3\u{7d}");
+    let h = table.materialize(doc, 0);
+    assert(table.lockLogText() == "lock unlock", "shared materialize locks");
+    table.clearLockLog();
+    assert(table.release(h), "shared final release");
+    assert(table.lockLogText() == "lock unlock lock unlock", "shared final release locks twice");
+}

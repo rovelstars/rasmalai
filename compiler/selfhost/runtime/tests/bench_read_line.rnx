@@ -1,0 +1,72 @@
+//! Phase 10o perf smoke for readLineWith: same op sequence as the
+//! Rust oracle bench mode under target/10o-out/ (2000 lines,
+//! maxStep 37, 20 passes, checksum over result bytes and lengths).
+//! Oracle (rustc -O): 22 ms, checksum 134337920. This test prints
+//! the rnx elapsed time and checksum and asserts the checksum.
+import {
+    RtChunkStep,
+    RtIoLogic,
+    RtScriptedChunks,
+    RtStdinState
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+import { Clock } from "@std/time";
+
+fn benchStream(): Array<Int> {
+    let stream: Array<Int> = [];
+    let i = 0;
+    while i < 2000 {
+        let base = "value-" + i.toString() + "-";
+        let line = base;
+        let reps = i % 7 + 1;
+        let r = 1;
+        while r < reps {
+            line = line + base;
+            r = r + 1;
+        }
+        let part = ByteBuffer.fromString(line).toArray();
+        let j = 0;
+        while j < part.length() {
+            stream.push(part[j]);
+            j = j + 1;
+        }
+        stream.push(10);
+        i = i + 1;
+    }
+    return stream;
+}
+
+test fn benchReadLineThroughput() {
+    let stream = benchStream();
+    let checksum = 0;
+    let start = Clock.mono();
+    let round = 0;
+    while round < 20 {
+        let state = new RtStdinState();
+        let feeder = new RtScriptedChunks([RtChunkStep.ofBytes(stream)], 37);
+        let lines = 0;
+        let done = false;
+        while !done {
+            let r = RtIoLogic.readLineWith(state, feeder);
+            if r == "E" {
+                done = true;
+            } else {
+                let bytes = ByteBuffer.fromString(r).toArray();
+                let k = 0;
+                while k < bytes.length() {
+                    checksum = checksum + bytes[k];
+                    k = k + 1;
+                }
+                checksum = checksum + bytes.length();
+                lines = lines + 1;
+                if lines > 100000 {
+                    done = true;
+                }
+            }
+        }
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_read_line ms=" + elapsed.toString() + " checksum=" + checksum.toString());
+    assert(checksum == 134337920, "bench checksum matches oracle");
+}

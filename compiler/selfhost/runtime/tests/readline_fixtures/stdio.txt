@@ -1,0 +1,19 @@
+dup1 None
+close handle NotCached
+dup1 Some(130841883705345)
+close1 Decremented
+dup1 Some(130841883705345)
+close2 Decremented
+close3 Final
+dup1 None
+dup2 Some(130841883705346)
+close other1 Decremented
+close other2 Final
+ow close first NotCached
+ow dup1 Some(130841883705362)
+ow close second1 Decremented
+ow close second2 Final
+ow2 dup1 None
+ow2 dup2 Some(130841883705361)
+ow2 close first Decremented
+ow2 close first2 Final

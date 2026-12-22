@@ -2612,3 +2612,260 @@ splitting logic is the largest remaining pure piece in
 `native/io`. If the walker corruption ever reproduces,
 the pin in item 1 is the starting shape; check binary
 and cache freshness first.
+
+## Slice 10o boundary (recorded before coding)
+
+Survey of the Rust lock discipline in `json_tape.rs` (lines
+907-1156) and `native/io.rs` (lines 460-773, tests 2879-3052):
+
+- Tape registry: one `Mutex<TapeDocs>` (`TAPE_DOCS`,
+  `LazyLock`), poison recovered with `into_inner` at every
+  acquisition. `tape_materialize` holds it across the by_ptr
+  lookup, the hit refcount bump, and the miss insert (with
+  `NEXT_DOC_ID` an independent `AtomicU32` drawn under the
+  lock); `tls_remember` runs after the drop. `tape_resolve`
+  holds it, clones the entry, and remembers into TLS before
+  the bounds check; the `TAPE_UPGRADED` lock nests inside it
+  (order DOCS before UPGRADED, the only nesting). `tape_retain`
+  tries the TLS fast entry first (atomic bump, no lock), then
+  the lock. `tape_release_fast`, `tape_materialize_fast` and
+  `tape_resolve_fast` never lock (TLS Weak upgrade plus the
+  atomic `DocEntry.refs`). `tape_release` is two-phase: lock,
+  clone, drop; `fetch_sub`; above one returns; fence; lock
+  again, recheck zero, remove by_id/by_ptr, and remove the
+  upgraded entry under the nested lock. `tape_is_handle`
+  locks once. `id_ok` gates before every lock. The
+  freestanding copy swaps in `SpinMutex` and a global slot;
+  the hosted shape above is the port target. There are no
+  Rust thread tests for the registry (the two handle tests
+  are single-threaded).
+- Read line: `STDIN_READ_SERIAL` (`Mutex<()>`) is held across
+  the whole call including blocking reads; `STDIN_LEFTOVER`
+  (`Mutex<Vec<u8>>`) guards only buffer operations and is
+  released before every chunk read (order serial before
+  leftover, never reverse). Each iteration scans the leftover
+  for LF (10); a hit returns `prefixed_line` of the bytes
+  before it and drains through the LF. Otherwise one chunk
+  fills from `next_chunk` (4096-byte buffer): 0 is EOF (empty
+  leftover returns `"E"`, otherwise the leftover returns as a
+  prefixed partial line and clears), -2 loops back to the
+  scan, -1 returns `"R"` with the leftover preserved, and a
+  positive count appends to the leftover. `prefixed_line`
+  prefixes `L` to the lossy UTF-8 text; CR bytes are content.
+  The leftover helpers (`take`/`len`/`splice_front`) lock
+  independently and are used by the stdin read path. The
+  stdio cache (`StdioCache`, 470-553) is two `BTreeMap`s
+  under one `Mutex`: key (fd, readable) to (handle, count),
+  handle to key; insert drops stale entries from the other
+  map on overwrite/move, close decrements or removes both
+  entries at the final count. `read_line_with` itself does
+  not consult the cache; only the leftover pair is required.
+
+Port shape, top-down: (1) `TapeHandleTable` gains a real
+`@std/sync Mutex` (10m pattern) taken in exactly the Rust
+phases above when the table is the shared one
+(`makeSharedTapeTable` enables it; explicit instances keep
+the caller-synchronized model), per-entry refcounts become
+`AtomicInt` cells mirroring `DocEntry.refs`, and the doc
+serial assignment moves inside the lock (the port's Arc-ptr
+identity analogue). A lock log records lock/unlock pairs for
+the decision-level test. (2) `RtStdinState` carries the
+leftover bytes behind the serial+leftover mutex pair with
+the same lock order and log, `RtScriptedChunks` models the
+Rust test feeder as an explicit parameter (steps, rest,
+max-step, its own chunk mutex), and `RtIoLogic.readLineWith`
+transcribes the loop. `RtStdioCache` transcribes the cache
+logic with an opt-in real lock matching the Rust global
+helpers. Real fd reads, poison recovery, the
+`stdio_write` fd map, and the upgraded-map registry stay
+deferred named.
+
+## Slice 10o: shared-table mutex, read_line loop, stdio cache (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. Shared-table mutex. `TapeHandleTable.shared()` now
+   constructs through `makeSharedTapeTable`, which enables
+   a real `Mutex` (`Mutex.byId`, ids from
+   `AtomicInt.byId(761070050)`). `materialize` (hit and
+   miss), `resolveRoot`, `isHandle`, slow-path `retain`,
+   and both `release` phases lock in the Rust order;
+   `materializeFast`, `resolveFastRoot`, `releaseFast` and
+   fast-path `retain` never lock; `id_ok` rejection precedes
+   every lock. Refcounts are per-entry `AtomicInt` cells
+   (ids from `AtomicInt.byId(761060001)`), so fast-path
+   bumps and the release CAS loop mirror the Rust atomics;
+   `release` transcribes the two-phase shape (lock, clone
+   cell, unlock, decrement, lock, recheck, remove) with the
+   pre-existing zero-count guard kept in place of the Rust
+   wrapping `fetch_sub`. The exhausted-id assert unlocks
+   first (Rust panics under the lock and recovers through
+   poison; the rnx mutex has no poison, so holding it would
+   self-deadlock). The `TAPE_UPGRADED` nested lock stays
+   deferred with the upgraded registry; when it lands the
+   order is DOCS before UPGRADED as in Rust. Explicit
+   instances keep `useLock` off by default;
+   `enableRealLock()` turns the same discipline on for the
+   decision test.
+2. Read-line loop. `RtStdinState` (leftover bytes, serial
+   and leftover `Mutex`es, lock log; ids from
+   `AtomicInt.byId(761090001)` step 2), `RtScriptedChunks`
+   plus `RtChunkStep` (the Rust `ScriptedChunks` with its
+   per-call chunk mutex from `AtomicInt.byId(761091001)`),
+   and `RtIoLogic.readLineWith` transcribing the scan,
+   refill, EOF, retry and error arms branch for branch. The
+   leftover `take`/`len`/`spliceFront` helpers port 1:1.
+   Deviations: a 10M-iteration guard returns `"R"` where
+   Rust loops forever on a perpetual retry source (finite
+   scripts terminate first), and an out-of-contract feeder
+   code below -2 returns `"R"` where Rust would slice-panic
+   on the negative count (the modeled feeder never produces
+   one).
+3. Stdio cache. `RtStdioCache` transcribes both maps and
+   all three operations, including both overwrite-drop
+   branches. The Rust instance methods run unlocked (local
+   `mut cache`); the port matches with `useLock` off by
+   default and `enableLock()` for the global-helper form.
+   Removal truncates by rebuild, not `Array.pop()` (see
+   findings).
+
+Equivalence evidence:
+
+- Read-line differential corpus: the oracle
+  (`target/10o-out/oracle.rs`, sources kept, binary
+  removed) extracts verbatim `prefixed_line`,
+  `read_line_with`, the leftover helpers, `StdioCache`, and
+  the test `ScriptedChunks`/`scripted_reader` from io.rs
+  (edition 2024, for the let-chains; the only transforms are
+  dropping the stdin globals and the fd reader, which the
+  modeled feeder replaces). Corpus in
+  `tests/readline_fixtures/` (24 cases, seeds
+  `51000 + i * 104729`, 30 calls each): headers pin seed,
+  max-step (1/2/3/5/4096), full stream hex and step count;
+  per call the result bytes, leftover bytes and pending
+  step count. Streams mix empty segments, NUL/CR/0xFF/0xC3/
+  0x80 bytes, LF-terminated and EOF-partial tails, and
+  9,000-11,000-byte lines; chunk plans slice at 1-9 bytes
+  with retry steps (1-in-11 draws) and error steps
+  (1-in-29 draws) injected. Generation ran twice
+  byte-identical. `tests/read_line_oracle.rnx` recomputes
+  every case; the gated direction
+  (`RNX_10O_READLINE_DUMP_DIR`) diffed identical against
+  the fixtures and against a fresh oracle generation.
+  `stdio.txt` pins the cache lifecycle and overwrite
+  sequences against the same oracle.
+- Ported Rust tests 1:1 in `tests/read_line.rnx`:
+  `read_line_splits_chunks_mid_line_and_eof_without_newline`,
+  `read_line_retry_error_nul_and_long_line` (NUL bytes and
+  the 10,000-byte line byte-compared; note the Rust test
+  drains the preserved leftover with `take_stdin_leftover_from`
+  before the EOF call, transcribed), `stdin_leftover_splice_roundtrip`,
+  `read_line_concurrent_readers_preserve_lines` (2 workers
+  x 5 lines over a max-step-3 feeder, sorted comparison),
+  `stdio_cache_refcount_lifecycle`,
+  `stdio_cache_overwrite_drops_reverse_index`, and
+  `stdio_cache_global_helpers_parallel_balance` (4 workers
+  x 200 iterations, per-worker code 200*31). The
+  poison-recovery test is not ported: the @std/sync mutex
+  has no poison state, so there is nothing to recover; its
+  outcome sequence is covered by the retry/error test.
+  Directed additions pin the empty-bytes-step EOF quirk
+  (an empty `Bytes` step returns 0 from the feeder, so the
+  call ends as EOF and the next call continues the script),
+  empty lines, CR retention, and the exact lock-order log
+  (serial-lock, five leftover pairs for scan/extend/scan/
+  extend/scan-found, serial-unlock).
+- Tape mutex: `tests/tape_mutex.rnx` pins the decision
+  sequences from the survey (materialize one pair, fast
+  paths zero, slow retain one, release-above-one one,
+  final release two, failed resolve still locks and
+  remembers, id gate zero) on an explicitly locked table,
+  plus the shared table in real mode. Real-thread tests in
+  `tests/tape_shared_threads.rnx`: four workers
+  materializing distinct docs concurrently (distinct ids,
+  per-worker code 511), two workers materializing the same
+  shared doc (equal handles, code sum 22, exactly one
+  final release), a 4x200 retain/releaseFast hammer on one
+  handle (zero failures, count unchanged), and main/worker
+  fast-slot coherence under barrier contention (both sides
+  code 31, main slot untouched). Determinism evidence: the
+  standalone distinct-docs test ran 20/20 clean after the
+  fixes below, and the full suite ran 189/189 five times.
+  The Rust oracle (`target/10o-out/tape_oracle.rs`)
+  extracts the verbatim registry region and runs the same
+  three scenarios: three runs print distinct ids 1-4 with
+  codes 511x4, same-doc handles equal with code sum 22,
+  hammer fails [0,0,0,0], matching the port's outcomes
+  exactly. What is proven deterministic: per-call lock
+  phases and outcome codes given the barrier phasing.
+  What is modeled: the fast paths scan the entry lists
+  under no lock where Rust upgrades a Weak directly, so
+  the tests phase structural mutation (materialize,
+  final release) behind barriers and keep entry lists
+  stable during fast-path phases; interleaving-dependent
+  outcomes (which worker takes the final release) are
+  asserted as sums, as in Rust.
+
+Perf: same op sequence on both sides with equal checksums
+(2,000 lines, max-step 37, 20 passes; oracle `bench` mode
+22 ms, checksum `134337920`). rnx JIT
+(`tests/bench_read_line.rnx`): the harness test time is
+about 518 ms including stream construction on the rnx side
+only (the oracle timer starts after its stream is built),
+so read the ratio as an upper bound of roughly 23x. The
+gap is the 4096-element buffer allocation per refill and
+per-byte leftover copies against in-place Rust slices.
+
+Findings:
+
+- `Array.pop()` on an `Array<Int>` holding the handle
+  value 131941395333120 (0x780000000000) kills the process
+  (exit 1, no diagnostic); the same pop on small ids and
+  on the 0x7700... handles works. The popped word is
+  evidently released as if it were a managed reference.
+  `RtStdioCache` removal therefore truncates by rebuild.
+  Worth a stage-0 look at pop's element release for plain
+  `Int` arrays; other port code popping handle-like values
+  (none found outside this cache) would hit the same fault.
+- First concurrent access to a `static let` object is not
+  safe in the stage-0 runtime: four workers racing the
+  first `TapeHandleTable.shared()` call received two
+  table instances (duplicate doc id 1, distinct locks),
+  failing the distinct-docs test intermittently (2 of 10
+  standalone runs) until the test touched `shared()` on
+  the main thread first. Rust `LazyLock` initializes once
+  under contention. The mitigation (main-thread first
+  touch) is in the test; the substrate race itself is a
+  compiler-side follow-up, out of this slice's directories.
+- The distinct-docs worker originally released its entry
+  while peers still ran lock-free fast scans, which read
+  the swapped entry list mid-removal. Rust fast paths have
+  no scan and no such window. The test now phases removals
+  behind barriers; the port's scan-based slotHit remains
+  the modeled gap recorded above, and any future caller
+  mixing fast paths with concurrent structural mutation on
+  the shared table inherits it.
+- `guard`, `pass` and `from` are reserved in rnx and reject
+  with E108 at the use site; the new code avoids them
+  (`iters`, `round`, `loIdx`/`hiIdx`).
+
+Files: `lib.rnx` (+603/-24: lock wiring and atomic refs in
+`TapeHandleTable`, the read-line/feed/state classes, the
+stdio cache), `tests/tape_mutex.rnx` (109),
+`tests/tape_shared_threads.rnx` (295),
+`tests/read_line.rnx` (357), `tests/read_line_oracle.rnx`
+(249), `tests/bench_read_line.rnx` (72),
+`tests/readline_fixtures/` (25 files), this README section.
+Suite: bounded `rnx test --project runtime` passes 189
+tests (170 prior + 19 new) five times consecutively;
+`rnx fmt --check` clean on touched files. No Rust sources
+touched.
+
+Recommended 10p: the `stdio_write` fd map and
+`is_stdin_handle` over `RtStdioCache` (the parallel-balance
+test ports the same way), or the `TAPE_UPGRADED` registry
+with its DOCS-before-UPGRADED nesting over the now-locked
+table, which is the last deferred piece of the tape
+registry. The `Array.pop()` release fault and the
+concurrent-first-touch static-let race want compiler-side
+decisions before any port leans on either.

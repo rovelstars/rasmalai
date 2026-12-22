@@ -1,0 +1,357 @@
+//! Phase 10o directed tests for the read_line_with port: the four
+//! Rust #[test] cases in native/io.rs ported 1:1 (chunk splitting,
+//! retry/error/NUL/long line, leftover splice roundtrip, concurrent
+//! readers), plus the stdio cache lifecycle tests, the empty-bytes
+//! step EOF quirk, CR retention, and the serial-before-leftover lock
+//! order log. The poison-recovery Rust test has no rnx analogue (the
+//! @std/sync Mutex has no poison state to recover from); its outcome
+//! sequence (preloaded leftover drains as a partial line, then "E")
+//! is pinned by readLineRetryErrorNulAndLongLine instead.
+import {
+    RtChunkStep,
+    RtIoLogic,
+    RtScriptedChunks,
+    RtStdinState,
+    RtStdioCache
+} from "../lib";
+import {
+    AtomicInt,
+    Thread
+} from "@std/sync";
+import { ByteBuffer } from "@std/bytes";
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+
+fn bytesEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+class LineBox {
+    let state: RtStdinState;
+    let feeder: RtScriptedChunks;
+    let lines0: Array<String>;
+    let lines1: Array<String>;
+
+    init() {
+        this.state = new RtStdinState();
+        this.feeder = new RtScriptedChunks([], 4096);
+        this.lines0 = [];
+        this.lines1 = [];
+    }
+}
+
+fn lineBox(): LineBox {
+    static let box: LineBox = new LineBox();
+    return box;
+}
+
+fn readerWorker(): Int {
+    let marker = AtomicInt.byId(761203001).fetchAdd(1);
+    let box = lineBox();
+    let lines: Array<String> = [];
+    let i = 0;
+    while i < 5 {
+        lines.push(RtIoLogic.readLineWith(box.state, box.feeder));
+        i = i + 1;
+    }
+    if marker == 0 {
+        box.lines0 = lines;
+    } else {
+        box.lines1 = lines;
+    }
+    return marker;
+}
+
+class CacheBox {
+    let cache: RtStdioCache;
+
+    init() {
+        this.cache = new RtStdioCache();
+    }
+}
+
+fn cacheBox(): CacheBox {
+    static let box: CacheBox = new CacheBox();
+    return box;
+}
+
+fn cacheWorker(): Int {
+    let marker = AtomicInt.byId(761204001).fetchAdd(1);
+    let cache = cacheBox().cache;
+    let fd = 100 + marker;
+    let code = 0;
+    let i = 0;
+    while i < 200 {
+        let handle = 131941395333120 + marker * 1048576 + i * 16;
+        cache.insertHandle(fd, false, handle);
+        if cache.dupExisting(fd, false) == handle {
+            code = code + 1;
+        }
+        if cache.closeHandle(handle) == 1 {
+            code = code + 2;
+        }
+        if cache.closeHandle(handle) == 2 {
+            code = code + 4;
+        }
+        if cache.closeHandle(handle) == 0 {
+            code = code + 8;
+        }
+        if cache.dupExisting(fd, false) == -1 {
+            code = code + 16;
+        }
+        i = i + 1;
+    }
+    AtomicInt.byId(761204010 + marker).set(code);
+    return marker;
+}
+
+test fn readLineSplitsChunksMidLineAndEofWithoutNewline() {
+    let state = new RtStdinState();
+    let feeder = new RtScriptedChunks([
+        RtChunkStep.ofBytes(bytesOf("hel")),
+        RtChunkStep.ofBytes(bytesOf("lo\nwor")),
+        RtChunkStep.ofBytes(bytesOf("ld\npartial"))], 4096);
+        assert(RtIoLogic.readLineWith(state, feeder) == "Lhello", "first line across chunks");
+        assert(state.leftoverLen() == 3, "leftover holds wor");
+        assert(RtIoLogic.readLineWith(state, feeder) == "Lworld", "second line");
+        assert(RtIoLogic.readLineWith(state, feeder) == "Lpartial", "eof partial line");
+        assert(state.leftoverLen() == 0, "leftover drained at eof");
+        assert(RtIoLogic.readLineWith(state, feeder) == "E", "eof empty");
+}
+
+test fn readLineRetryErrorNulAndLongLine() {
+    let state = new RtStdinState();
+    let longLine: Array<Int> = [];
+    let i = 0;
+    while i < 10000 {
+        longLine.push(97);
+        i = i + 1;
+    }
+    let first: Array<Int> = [97, 0, 98, 10];
+    let j = 0;
+    while j < longLine.length() {
+        first.push(longLine[j]);
+        j = j + 1;
+    }
+    first.push(10);
+    let feeder = new RtScriptedChunks([
+        RtChunkStep.retryStep(),
+        RtChunkStep.ofBytes(first)], 4096);
+        let nul = RtIoLogic.readLineWith(state, feeder);
+        assert(bytesEq(bytesOf(nul), [76, 97, 0, 98]), "nul line bytes");
+        let gotLong = RtIoLogic.readLineWith(state, feeder);
+        let longBytes = bytesOf(gotLong);
+        assert(longBytes.length() == 10001, "long line length");
+        assert(longBytes[0] == 76, "long line prefix");
+        let allA = true;
+        let k = 1;
+        while k < longBytes.length() {
+            if longBytes[k] != 97 {
+                allA = false;
+            }
+            k = k + 1;
+        }
+    assert(allA, "long line content");
+    let errFeeder = new RtScriptedChunks([
+        RtChunkStep.ofBytes(bytesOf("abc")),
+        RtChunkStep.errorStep()], 4096);
+        assert(RtIoLogic.readLineWith(state, errFeeder) == "R", "error sentinel");
+        assert(bytesEq(state.takeLeftover(), [97, 98, 99]), "leftover preserved on error");
+        let eofFeeder = new RtScriptedChunks([], 4096);
+        assert(RtIoLogic.readLineWith(state, eofFeeder) == "E", "eof after take");
+}
+
+test fn stdinLeftoverSpliceRoundtrip() {
+    let state = new RtStdinState();
+    state.leftover = bytesOf("leftover");
+    let taken = state.takeLeftover();
+    assert(bytesEq(taken, bytesOf("leftover")), "taken bytes");
+    assert(state.leftoverLen() == 0, "drained");
+    let rest: Array<Int> = [];
+    let i = 2;
+    while i < taken.length() {
+        rest.push(taken[i]);
+        i = i + 1;
+    }
+    state.spliceLeftoverFront(rest);
+    assert(state.leftoverLen() == 6, "spliced length");
+    assert(bytesEq(state.takeLeftover(), bytesOf("ftover")), "spliced bytes");
+}
+
+test fn readLineEmptyBytesStepActsAsEof() {
+    let state = new RtStdinState();
+    let feeder = new RtScriptedChunks([
+        RtChunkStep.ofBytes(bytesOf("ab")),
+        RtChunkStep.ofBytes([]),
+        RtChunkStep.ofBytes(bytesOf("cd\n"))], 4096);
+        assert(RtIoLogic.readLineWith(state, feeder) == "Lab", "empty step ends call as eof");
+        assert(RtIoLogic.readLineWith(state, feeder) == "Lcd", "next call continues script");
+}
+
+test fn readLineEmptyLinesAndCrKept() {
+    let state = new RtStdinState();
+    let feeder = new RtScriptedChunks([
+        RtChunkStep.ofBytes([10, 10, 97, 13, 10, 98])], 4096);
+        assert(RtIoLogic.readLineWith(state, feeder) == "L", "empty line");
+        assert(RtIoLogic.readLineWith(state, feeder) == "L", "second empty line");
+        let crLine = RtIoLogic.readLineWith(state, feeder);
+        assert(bytesEq(bytesOf(crLine), [76, 97, 13]), "cr kept, lf stripped");
+        assert(RtIoLogic.readLineWith(state, feeder) == "Lb", "partial after cr line");
+        assert(RtIoLogic.readLineWith(state, feeder) == "E", "eof");
+}
+
+test fn readLineLockOrderLog() {
+    let state = new RtStdinState();
+    let feeder = new RtScriptedChunks([
+        RtChunkStep.ofBytes(bytesOf("hel")),
+        RtChunkStep.ofBytes(bytesOf("lo\nwor"))], 4096);
+        let line = RtIoLogic.readLineWith(state, feeder);
+        assert(line == "Lhello", "log scenario line");
+        assert(state.lockLogText() == "serial-lock left-lock left-unlock left-lock left-unlock left-lock left-unlock left-lock left-unlock left-lock left-unlock serial-unlock", "serial before leftover, leftover released before reads");
+        let eofLine = RtIoLogic.readLineWith(state, new RtScriptedChunks([], 4096));
+        assert(eofLine == "Lwor", "leftover partial at eof");
+}
+
+test fn readLineConcurrentReadersPreserveLines() {
+    let box = lineBox();
+    box.state = new RtStdinState();
+    let stream: Array<Int> = [];
+    let i = 0;
+    while i < 10 {
+        let part = bytesOf("l" + i.toString() + "\n");
+        let j = 0;
+        while j < part.length() {
+            stream.push(part[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    box.feeder = new RtScriptedChunks([RtChunkStep.ofBytes(stream)], 3);
+    box.lines0 = [];
+    box.lines1 = [];
+    AtomicInt.byId(761203001).set(0);
+    let w1 = Thread.spawn(readerWorker);
+    let w2 = Thread.spawn(readerWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    assert(r1 + r2 == 1, "workers claimed distinct markers");
+    let got: Array<String> = [];
+    let a = 0;
+    while a < box.lines0.length() {
+        got.push(box.lines0[a]);
+        a = a + 1;
+    }
+    let b = 0;
+    while b < box.lines1.length() {
+        got.push(box.lines1[b]);
+        b = b + 1;
+    }
+    assert(got.length() == 10, "ten lines collected");
+    let x = 0;
+    while x < got.length() {
+        let y = x + 1;
+        while y < got.length() {
+            if got[y].charCodeAt(2) < got[x].charCodeAt(2) {
+                let tmp = got[x];
+                got[x] = got[y];
+                got[y] = tmp;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    let want: Array<String> = [];
+    let k = 0;
+    while k < 10 {
+        want.push("Ll" + k.toString());
+        k = k + 1;
+    }
+    let eq = true;
+    let m = 0;
+    while m < 10 {
+        if got[m] != want[m] {
+            eq = false;
+        }
+        m = m + 1;
+    }
+    assert(eq, "concurrent lines preserved exactly");
+}
+
+test fn stdioCacheRefcountLifecycle() {
+    let cache = new RtStdioCache();
+    let handle = 130841883705345;
+    let other = 130841883705346;
+    assert(cache.dupExisting(1, false) == -1, "dup miss");
+    assert(cache.closeHandle(handle) == 0, "close not cached");
+    cache.insertHandle(1, false, handle);
+    cache.insertHandle(2, false, other);
+    assert(cache.dupExisting(1, false) == handle, "dup hit");
+    assert(cache.closeHandle(handle) == 1, "decremented one");
+    assert(cache.dupExisting(1, false) == handle, "dup hit again");
+    assert(cache.closeHandle(handle) == 1, "decremented two");
+    assert(cache.closeHandle(handle) == 2, "final close");
+    assert(cache.closeHandle(handle) == 0, "close after final");
+    assert(cache.dupExisting(1, false) == -1, "dup miss after final");
+    assert(cache.dupExisting(2, false) == other, "other fd survives");
+    assert(cache.closeHandle(other) == 1, "other decremented");
+    assert(cache.closeHandle(other) == 2, "other final");
+}
+
+test fn stdioCacheOverwriteDropsReverseIndex() {
+    let cache = new RtStdioCache();
+    let first = 130841883705361;
+    let second = 130841883705362;
+    cache.insertHandle(1, false, first);
+    cache.insertHandle(1, false, second);
+    assert(cache.closeHandle(first) == 0, "overwritten handle not cached");
+    assert(cache.dupExisting(1, false) == second, "second survives overwrite");
+    assert(cache.closeHandle(second) == 1, "second decremented");
+    assert(cache.closeHandle(second) == 2, "second final");
+    cache.insertHandle(1, false, first);
+    cache.insertHandle(2, false, first);
+    assert(cache.dupExisting(1, false) == -1, "moved handle drops old key");
+    assert(cache.dupExisting(2, false) == first, "moved handle under new key");
+    assert(cache.closeHandle(first) == 1, "moved decremented");
+    assert(cache.closeHandle(first) == 2, "moved final");
+}
+
+test fn stdioCacheParallelBalance() {
+    let cache = new RtStdioCache();
+    cache.enableLock();
+    cacheBox().cache = cache;
+    AtomicInt.byId(761204001).set(0);
+    let m = 0;
+    while m < 4 {
+        AtomicInt.byId(761204010 + m).set(-1);
+        m = m + 1;
+    }
+    let w1 = Thread.spawn(cacheWorker);
+    let w2 = Thread.spawn(cacheWorker);
+    let w3 = Thread.spawn(cacheWorker);
+    let w4 = Thread.spawn(cacheWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    let r3: Int = w3.join().unwrap();
+    let r4: Int = w4.join().unwrap();
+    assert(r1 + r2 + r3 + r4 == 6, "markers distinct");
+    let k = 0;
+    while k < 4 {
+        assert(AtomicInt.byId(761204010 + k).get() == 200 * 31, "worker balance code");
+        k = k + 1;
+    }
+    assert(cache.dupExisting(100, false) == -1, "fd 100 drained");
+    assert(cache.dupExisting(103, false) == -1, "fd 103 drained");
+}
