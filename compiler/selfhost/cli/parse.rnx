@@ -1,0 +1,1341 @@
+import {
+    OptSpec,
+    PosSpec,
+    CmdSpec,
+    globalOptions,
+    rootCommands
+} from "./spec";
+import {
+    envOf,
+    hasEnv,
+    optUsageForm,
+    posDisplay,
+    usageLine,
+    rootUsageLine,
+    findCommand,
+    findSub,
+    renderHelp,
+    renderHelpCommandHelp
+} from "./help";
+
+/** Parsed command line: chosen command chain plus recorded options and positionals. */
+export class ParsedArgs {
+    let chain: Array<CmdSpec>;
+    let optNames: Array<String>;
+    let optVals: Array<String>;
+    let orderNames: Array<String>;
+    let optLevels: Array<String>;
+    let posNames: Array<String>;
+    let posVals: Array<String>;
+
+    init() {
+        this.chain = [];
+        this.optNames = [];
+        this.optVals = [];
+        this.orderNames = [];
+        this.optLevels = [];
+        this.posNames = [];
+        this.posVals = [];
+    }
+}
+
+/** Parser outcome: ok, help, version, or a rendered clap-style error. */
+export class ParseResult {
+    let status: String;
+    let code: Int;
+    let stdout: String;
+    let stderr: String;
+    let parsed: ParsedArgs;
+    let leaf: CmdSpec?;
+    let helpText: String;
+
+    init(status: String, code: Int, stdout: String, stderr: String, parsed: ParsedArgs, leaf: CmdSpec?, helpText: String) {
+        this.status = status;
+        this.code = code;
+        this.stdout = stdout;
+        this.stderr = stderr;
+        this.parsed = parsed;
+        this.leaf = leaf;
+        this.helpText = helpText;
+    }
+}
+
+fn hasOpt(p: ParsedArgs, name: String): Bool {
+    let i = 0;
+    while i < p.optNames.length() {
+        if p.optNames[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn optVal(p: ParsedArgs, name: String): String {
+    let i = 0;
+    while i < p.optNames.length() {
+        if p.optNames[i] == name {
+            return p.optVals[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn optAll(p: ParsedArgs, name: String): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < p.optNames.length() {
+        if p.optNames[i] == name {
+            out.push(p.optVals[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn posAll(p: ParsedArgs, name: String): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < p.posNames.length() {
+        if p.posNames[i] == name {
+            out.push(p.posVals[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn posFirst(p: ParsedArgs, name: String): String {
+    let all = posAll(p, name);
+    if all.length() > 0 {
+        return all[0];
+    }
+    return "";
+}
+
+fn rootSpec(): CmdSpec {
+    return new CmdSpec("", "", "Rasmalai systems language compiler and developer toolchain", [], [], rootCommands(), 2);
+}
+
+fn errOutcome(parsed: ParsedArgs, leaf: CmdSpec?, text: String): ParseResult {
+    return new ParseResult("error", 2, "", text, parsed, leaf, "");
+}
+
+fn footer(): String {
+    return "\nFor more information, try '--help'.\n";
+}
+
+fn optErrorDisp(o: OptSpec): String {
+    if o.longName.length() > 0 {
+        return optUsageForm(o);
+    }
+    return "-" + o.shortName + " <" + o.vname + ">";
+}
+
+fn trimAscii(s: String): String {
+    let start = 0;
+    let end = s.length();
+    while start < end {
+        let c = s.charCodeAt(start);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    while end > start {
+        let c = s.charCodeAt(end - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(start, end);
+}
+
+fn isAlphaAscii(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn isDigitAscii(c: Int): Bool {
+    return c >= 48 && c <= 57;
+}
+
+fn parseMemoryCapError(s: String): String {
+    let text = trimAscii(s);
+    if text.length() == 0 {
+        return "memory cap must not be empty";
+    }
+    let suffixLen = 0;
+    let i = text.length() - 1;
+    while i >= 0 && isAlphaAscii(text.charCodeAt(i)) {
+        suffixLen = suffixLen + 1;
+        i = i - 1;
+    }
+    let digits = text.length() - suffixLen;
+    let numText = trimAscii(text.slice(0, digits));
+    let unit = text.slice(digits, text.length());
+    if parseU64Error(numText).length() > 0 {
+        return "bad memory cap `" + s + "`";
+    }
+    let unitTrim = trimAscii(unit).toUpperCase();
+    let mult = "1";
+    if unitTrim == "" || unitTrim == "B" {
+        mult = "1";
+    } else if unitTrim == "K" || unitTrim == "KB" {
+        mult = "1024";
+    } else if unitTrim == "M" || unitTrim == "MB" {
+        mult = "1048576";
+    } else if unitTrim == "G" || unitTrim == "GB" {
+        mult = "1073741824";
+    } else {
+        return "bad memory cap suffix `" + unit + "`; use KB, MB, or GB";
+    }
+    if mult != "1" && multiplyOverflowsU64(numText, mult) {
+        return "memory cap `" + s + "` overflows u64";
+    }
+    return "";
+}
+
+fn stripLeadingZeros(s: String): String {
+    let i = 0;
+    while i < s.length() - 1 && s.charCodeAt(i) == 48 {
+        i = i + 1;
+    }
+    if s.length() == 0 {
+        return s;
+    }
+    return s.slice(i, s.length());
+}
+
+fn multiplyOverflowsU64(numText: String, mult: String): Bool {
+    let n = stripLeadingZeros(numText);
+    if mult == "1024" {
+        return n.length() > 6 || (n.length() == 6 && n > "18014398509481983");
+    }
+    if mult == "1048576" {
+        return n.length() > 4 || (n.length() == 4 && n > "17592186044415");
+    }
+    return n.length() > 2 || (n.length() == 2 && n > "17");
+}
+
+fn parseU64Error(s: String): String {
+    if s.length() == 0 {
+        return "cannot parse integer from empty string";
+    }
+    let start = 0;
+    if s.charCodeAt(0) == 43 {
+        start = 1;
+        if s.length() == 1 {
+            return "invalid digit found in string";
+        }
+    }
+    let i = start;
+    while i < s.length() {
+        if !isDigitAscii(s.charCodeAt(i)) {
+            return "invalid digit found in string";
+        }
+        i = i + 1;
+    }
+    let digits = stripLeadingZeros(s.slice(start, s.length()));
+    if digits.length() > 20 {
+        return "number too large to fit in target type";
+    }
+    if digits.length() == 20 && digits > "18446744073709551615" {
+        return "number too large to fit in target type";
+    }
+    return "";
+}
+
+fn parseU32Error(s: String): String {
+    if s.length() == 0 {
+        return "cannot parse integer from empty string";
+    }
+    let start = 0;
+    let neg = false;
+    if s.charCodeAt(0) == 43 || s.charCodeAt(0) == 45 {
+        neg = s.charCodeAt(0) == 45;
+        start = 1;
+        if s.length() == 1 {
+            return "invalid digit found in string";
+        }
+    }
+    let i = start;
+    while i < s.length() {
+        if !isDigitAscii(s.charCodeAt(i)) {
+            return "invalid digit found in string";
+        }
+        i = i + 1;
+    }
+    if neg {
+        return s + " is not in 0..=4294967295";
+    }
+    let digits = stripLeadingZeros(s.slice(start, s.length()));
+    if digits.length() > 10 || (digits.length() == 10 && digits > "4294967295") {
+        return s + " is not in 0..=4294967295";
+    }
+    return "";
+}
+
+fn parseFloatError(s: String): String {
+    if s.length() == 0 {
+        return "cannot parse float from empty string";
+    }
+    let t = s;
+    if t == "inf" || t == "-inf" || t == "+inf" || t == "infinity" || t == "-infinity" || t == "+infinity" || t == "NaN" || t == "nan" || t == "NAN" {
+        return "";
+    }
+    let i = 0;
+    if t.charCodeAt(0) == 43 || t.charCodeAt(0) == 45 {
+        i = 1;
+    }
+    let digits = 0;
+    while i < t.length() && isDigitAscii(t.charCodeAt(i)) {
+        i = i + 1;
+        digits = digits + 1;
+    }
+    if i < t.length() && t.charCodeAt(i) == 46 {
+        i = i + 1;
+        while i < t.length() && isDigitAscii(t.charCodeAt(i)) {
+            i = i + 1;
+            digits = digits + 1;
+        }
+    }
+    if digits == 0 {
+        return "invalid float literal";
+    }
+    if i < t.length() && (t.charCodeAt(i) == 101 || t.charCodeAt(i) == 69) {
+        i = i + 1;
+        if i < t.length() && (t.charCodeAt(i) == 43 || t.charCodeAt(i) == 45) {
+            i = i + 1;
+        }
+        let edigits = 0;
+        while i < t.length() && isDigitAscii(t.charCodeAt(i)) {
+            i = i + 1;
+            edigits = edigits + 1;
+        }
+        if edigits == 0 {
+            return "invalid float literal";
+        }
+    }
+    if i != t.length() {
+        return "invalid float literal";
+    }
+    return "";
+}
+
+fn jaroWinkler(a: String, b: String): Float {
+    if a == b {
+        return 1.0;
+    }
+    let la = a.length();
+    let lb = b.length();
+    if la == 0 || lb == 0 {
+        return 0.0;
+    }
+    let matchDist = la;
+    if lb > matchDist {
+        matchDist = lb;
+    }
+    matchDist = matchDist / 2 - 1;
+    if matchDist < 0 {
+        matchDist = 0;
+    }
+    let aMatch: Array<Bool> = [];
+    let bMatch: Array<Bool> = [];
+    let i = 0;
+    while i < la {
+        aMatch.push(false);
+        i = i + 1;
+    }
+    i = 0;
+    while i < lb {
+        bMatch.push(false);
+        i = i + 1;
+    }
+    let matches = 0;
+    let ai = 0;
+    while ai < la {
+        let lo = ai - matchDist;
+        if lo < 0 {
+            lo = 0;
+        }
+        let hi = ai + matchDist + 1;
+        if hi > lb {
+            hi = lb;
+        }
+        let bi = lo;
+        while bi < hi {
+            if !bMatch[bi] && a.charCodeAt(ai) == b.charCodeAt(bi) {
+                aMatch[ai] = true;
+                bMatch[bi] = true;
+                matches = matches + 1;
+                break;
+            }
+            bi = bi + 1;
+        }
+        ai = ai + 1;
+    }
+    if matches == 0 {
+        return 0.0;
+    }
+    let transpositions = 0;
+    let bi = 0;
+    ai = 0;
+    while ai < la {
+        if aMatch[ai] {
+            while !bMatch[bi] {
+                bi = bi + 1;
+            }
+            if a.charCodeAt(ai) != b.charCodeAt(bi) {
+                transpositions = transpositions + 1;
+            }
+            bi = bi + 1;
+        }
+        ai = ai + 1;
+    }
+    let m = Float(matches);
+    let jaro = (m / Float(la) + m / Float(lb) + (m - Float(transpositions) / 2.0) / m) / 3.0;
+    if jaro <= 0.7 {
+        return jaro;
+    }
+    let prefix = 0;
+    let pi = 0;
+    while pi < la && pi < lb && pi < 4 && a.charCodeAt(pi) == b.charCodeAt(pi) {
+        prefix = prefix + 1;
+        pi = pi + 1;
+    }
+    return jaro + Float(prefix) * 0.1 * (1.0 - jaro);
+}
+
+fn similarNames(word: String, candidates: Array<String>, threshold: Float): Array<String> {
+    let scored: Array<String> = [];
+    let i = 0;
+    while i < candidates.length() {
+        if jaroWinkler(word, candidates[i]) > threshold {
+            scored.push(candidates[i]);
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < scored.length() {
+        let k = j + 1;
+        while k < scored.length() {
+            if scored[k] < scored[j] {
+                let tmp = scored[j];
+                scored[j] = scored[k];
+                scored[k] = tmp;
+            }
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return scored;
+}
+
+fn fullUsage(cmd: CmdSpec, isRoot: Bool): String {
+    if isRoot {
+        return rootUsageLine();
+    }
+    return usageLine(cmd);
+}
+
+fn smartPosUsage(cmd: CmdSpec, parsed: ParsedArgs): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < cmd.poss.length() {
+        let p = cmd.poss[i];
+        if p.lastFlag {
+            out.push("[-- <" + p.vname + ">...]");
+        } else if posAll(parsed, p.name).length() > 0 && !p.variadic {
+            out.push("<" + p.vname + ">");
+        } else {
+            out.push(posDisplay(p));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn optCountsForUsage(o: OptSpec, includeFlags: Bool): Bool {
+    if includeFlags {
+        return true;
+    }
+    return o.kind != 0;
+}
+
+fn smartUsage(cmd: CmdSpec, isRoot: Bool, parsed: ParsedArgs, extraOpt: OptSpec?, includeFlags: Bool): String {
+    let parts: Array<String> = ["rnx"];
+    if !isRoot && cmd.path.length() > 0 {
+        parts.push(cmd.path);
+    }
+    let ctx = contextOptions(cmd, isRoot);
+    let i = 0;
+    let anyUsed = extraOpt != null;
+    let optParts: Array<String> = [];
+    let foundExtra = false;
+    while i < ctx.length() {
+        let o = ctx[i];
+        let isExtra = extraOpt != null && (extraOpt as OptSpec).name == o.name;
+        if isExtra {
+            foundExtra = true;
+        }
+        if (hasOpt(parsed, o.name) && optCountsForUsage(o, includeFlags)) || isExtra {
+            anyUsed = true;
+            optParts.push(optUsageForm(o));
+        }
+        i = i + 1;
+    }
+    if extraOpt != null && !foundExtra {
+        optParts.push(optUsageForm(extraOpt as OptSpec));
+    }
+    let poss = smartPosUsage(cmd, parsed);
+    let k = 0;
+    while k < cmd.poss.length() {
+        if posAll(parsed, cmd.poss[k].name).length() > 0 {
+            anyUsed = true;
+        }
+        k = k + 1;
+    }
+    if !anyUsed {
+        return fullUsage(cmd, isRoot);
+    }
+    let j = 0;
+    while j < optParts.length() {
+        parts.push(optParts[j]);
+        j = j + 1;
+    }
+    let m = 0;
+    while m < poss.length() {
+        parts.push(poss[m]);
+        m = m + 1;
+    }
+    return parts.join(" ");
+}
+
+fn contextOptions(cmd: CmdSpec, _isRoot: Bool): Array<OptSpec> {
+    let out: Array<OptSpec> = [];
+    let i = 0;
+    while i < cmd.opts.length() {
+        out.push(cmd.opts[i]);
+        i = i + 1;
+    }
+    let globals = globalOptions();
+    let j = 0;
+    while j < globals.length() {
+        let exists = false;
+        let k = 0;
+        while k < out.length() {
+            if out[k].name == globals[j].name {
+                exists = true;
+            }
+            k = k + 1;
+        }
+        if !exists {
+            out.push(globals[j]);
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+fn findByLong(ctx: Array<OptSpec>, longName: String): OptSpec? {
+    if longName.length() == 0 {
+        return null;
+    }
+    let i = 0;
+    while i < ctx.length() {
+        if (ctx[i].longName.length() > 0 && ctx[i].longName == longName) || (ctx[i].aliasName.length() > 0 && ctx[i].aliasName == longName) {
+            return ctx[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn findByShort(ctx: Array<OptSpec>, shortName: String): OptSpec? {
+    let i = 0;
+    while i < ctx.length() {
+        if ctx[i].shortName.length() > 0 && ctx[i].shortName == shortName {
+            return ctx[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn validateValue(o: OptSpec, value: String): String {
+    if o.validator == "enum" && o.possible.length() > 0 {
+        let i = 0;
+        while i < o.possible.length() {
+            if o.possible[i] == value {
+                return "";
+            }
+            i = i + 1;
+        }
+        let sims = similarNames(value, o.possible, 0.7);
+        let tip = "";
+        if sims.length() > 0 {
+            tip = "\n  tip: a similar value exists: '" + sims[0] + "'\n";
+        }
+        return "error: invalid value '" + value + "' for '" + optErrorDisp(o) + "'\n  [possible values: " + o.possible.join(", ") + "]\n" + tip + footer();
+    }
+    if o.validator == "uint64" {
+        let e = parseU64Error(value);
+        if e.length() > 0 {
+            return "error: invalid value '" + value + "' for '" + optErrorDisp(o) + "': " + e + "\n" + footer();
+        }
+        return "";
+    }
+    if o.validator == "uint32" {
+        let e = parseU32Error(value);
+        if e.length() > 0 {
+            return "error: invalid value '" + value + "' for '" + optErrorDisp(o) + "': " + e + "\n" + footer();
+        }
+        return "";
+    }
+    if o.validator == "float" {
+        let e = parseFloatError(value);
+        if e.length() > 0 {
+            return "error: invalid value '" + value + "' for '" + optErrorDisp(o) + "': " + e + "\n" + footer();
+        }
+        return "";
+    }
+    if o.validator == "memory" {
+        let e = parseMemoryCapError(value);
+        if e.length() > 0 {
+            return "error: invalid value '" + value + "' for '" + optErrorDisp(o) + "': " + e + "\n" + footer();
+        }
+        return "";
+    }
+    if o.validator == "tier" {
+        if value != "1" && value != "2" && value != "3" {
+            return "error: invalid value '" + value + "' for '" + optErrorDisp(o) + "': tier must be 1, 2, or 3\n" + footer();
+        }
+        return "";
+    }
+    return "";
+}
+
+fn missingValueError(o: OptSpec): String {
+    let disp = optErrorDisp(o);
+    let extra = "";
+    if o.possible.length() > 0 {
+        extra = "\n  [possible values: " + o.possible.join(", ") + "]";
+    }
+    return "error: a value is required for '" + disp + "' but none was supplied" + extra + "\n" + footer();
+}
+
+fn recordOpt(parsed: ParsedArgs, o: OptSpec, value: String, levelPath: String): Void {
+    parsed.optNames.push(o.name);
+    parsed.optVals.push(value);
+    parsed.orderNames.push(o.name);
+    parsed.optLevels.push(levelPath);
+}
+
+fn multipleError(parsed: ParsedArgs, cmd: CmdSpec, isRoot: Bool, o: OptSpec): ParseResult {
+    return errOutcome(parsed, cmd, "error: the argument '" + optErrorDisp(o) + "' cannot be used multiple times\n\nUsage: " + fullUsage(cmd, isRoot) + "\n" + footer());
+}
+
+fn unrecognizedSubError(parsed: ParsedArgs, cmd: CmdSpec, isRoot: Bool, tok: String): ParseResult {
+    let candidates: Array<String> = [];
+    let i = 0;
+    while i < cmd.subs.length() {
+        candidates.push(cmd.subs[i].name);
+        i = i + 1;
+    }
+    candidates.push("help");
+    let sims = similarNames(tok, candidates, 0.7);
+    let tip = "";
+    if sims.length() == 1 {
+        tip = "\n  tip: a similar subcommand exists: '" + sims[0] + "'\n";
+    } else if sims.length() > 1 {
+        let quoted: Array<String> = [];
+        let j = 0;
+        while j < sims.length() {
+            quoted.push("'" + sims[j] + "'");
+            j = j + 1;
+        }
+        tip = "\n  tip: some similar subcommands exist: " + quoted.join(", ") + "\n";
+    }
+    return errOutcome(parsed, cmd, "error: unrecognized subcommand '" + tok + "'\n" + tip + "\nUsage: " + fullUsage(cmd, isRoot) + "\n" + footer());
+}
+
+fn unexpectedArgError(parsed: ParsedArgs, cmd: CmdSpec, isRoot: Bool, disp: String, ctx: Array<OptSpec>): ParseResult {
+    let candidates: Array<String> = [];
+    let i = 0;
+    while i < ctx.length() {
+        if ctx[i].longName.length() > 0 {
+            candidates.push(ctx[i].longName);
+        }
+        i = i + 1;
+    }
+    candidates.push("help");
+    if isRoot {
+        candidates.push("version");
+    }
+    let dispName = disp;
+    if dispName.startsWith("--") {
+        dispName = dispName.slice(2, dispName.length());
+    }
+    let allSims = similarNames(dispName, candidates, 0.7);
+    let sims: Array<String> = [];
+    if dispName.startsWith("-") || isRoot || true {
+        let bestScore = -1.0;
+        let bestName = "";
+        let si = 0;
+        while si < allSims.length() {
+            let sc = jaroWinkler(dispName, allSims[si]);
+            if sc >= bestScore {
+                bestScore = sc;
+                bestName = allSims[si];
+            }
+            si = si + 1;
+        }
+        if bestName.length() > 0 {
+            sims.push(bestName);
+        }
+    } else {
+        sims = allSims;
+    }
+    let tipLines: Array<String> = [];
+    let usage = "";
+    if sims.length() > 0 {
+        let quoted: Array<String> = [];
+        let j = 0;
+        while j < sims.length() {
+            quoted.push("'--" + sims[j] + "'");
+            j = j + 1;
+        }
+        if sims.length() == 1 {
+            tipLines.push("  tip: a similar argument exists: " + quoted[0]);
+        } else {
+            tipLines.push("  tip: some similar arguments exist: " + quoted.join(", "));
+        }
+        let sname = sims[0];
+        let sopt = findByLong(ctx, sname);
+        let pseudo: OptSpec? = null;
+        if sname == "help" {
+            pseudo = new OptSpec("help", "help", "h", "", 0, "Print help", false, false, false, "", "", "", "", "", "", "", [], "", false);
+        } else if sname == "version" && isRoot {
+            pseudo = new OptSpec("version", "version", "V", "", 0, "Print version", false, false, false, "", "", "", "", "", "", "", [], "", false);
+        }
+        let useOpt: OptSpec? = sopt;
+        if pseudo != null {
+            useOpt = pseudo;
+        }
+        if useOpt != null && !(useOpt as OptSpec).hidden {
+            usage = smartUsage(cmd, isRoot, parsed, useOpt, true);
+        } else {
+            usage = fullUsage(cmd, isRoot);
+        }
+    } else {
+        if cmd.poss.length() > 0 && !isRoot {
+            tipLines.push("  tip: to pass '" + disp + "' as a value, use '-- " + disp + "'");
+        }
+        usage = smartUsage(cmd, isRoot, parsed, null, false);
+    }
+    let tip = "";
+    if tipLines.length() > 0 {
+        tip = "\n" + tipLines[0] + "\n";
+    }
+    return errOutcome(parsed, cmd, "error: unexpected argument '" + disp + "' found\n" + tip + "\nUsage: " + usage + "\n" + footer());
+}
+
+fn isFlagLike(tok: String): Bool {
+    return tok.length() > 1 && tok.charCodeAt(0) == 45;
+}
+
+fn knownFlagToken(tok: String, ctx: Array<OptSpec>, isRoot: Bool): Bool {
+    if tok.startsWith("--") {
+        let namePart = tok.slice(2, tok.length());
+        let eq = namePart.indexOf("=");
+        if eq >= 0 {
+            namePart = namePart.slice(0, eq);
+        }
+        if namePart == "help" {
+            return true;
+        }
+        if namePart == "version" && isRoot {
+            return true;
+        }
+        return findByLong(ctx, namePart) != null;
+    }
+    if tok.length() > 1 && tok.charCodeAt(0) == 45 {
+        let c = tok.slice(1, 2);
+        if c == "h" {
+            return true;
+        }
+        if c == "V" && isRoot {
+            return true;
+        }
+        return findByShort(ctx, c) != null;
+    }
+    return false;
+}
+
+fn helpPseudo(): OptSpec {
+    return new OptSpec("help", "help", "h", "", 0, "Print help", false, false, false, "", "", "", "", "", "", "", [], "", false);
+}
+
+fn versionPseudo(): OptSpec {
+    return new OptSpec("version", "version", "V", "", 0, "Print version", false, false, false, "", "", "", "", "", "", "", [], "", false);
+}
+
+fn parseArgv(argv: Array<String>, envNames: Array<String>, envVals: Array<String>): ParseResult {
+    let parsed = new ParsedArgs();
+    let root = rootSpec();
+    let current: CmdSpec = root;
+    let isRootLevel = true;
+    let levelChosen = false;
+    parsed.chain.push(root);
+    let afterDash = false;
+    let i = 1;
+    while i < argv.length() {
+        let tok = argv[i];
+        if !afterDash && tok == "--" {
+            afterDash = true;
+            i = i + 1;
+            continue;
+        }
+        if afterDash && isRootLevel {
+            let subExists = findSub(root, tok) != null;
+            if subExists {
+                return errOutcome(parsed, current, "error: unexpected argument '" + tok + "' found\n\n  tip: subcommand '" + tok + "' exists; to use it, remove the '--' before it\n\nUsage: " + rootUsageLine() + "\n" + footer());
+            }
+            return errOutcome(parsed, current, "error: unexpected argument '" + tok + "' found\n\nUsage: " + rootUsageLine() + "\n" + footer());
+        }
+        let ctx = contextOptions(current, isRootLevel);
+        if !afterDash && current.subs.length() > 0 && !levelChosen {
+            if tok == "help" {
+                let rest: Array<String> = [];
+                let k = i + 1;
+                while k < argv.length() {
+                    rest.push(argv[k]);
+                    k = k + 1;
+                }
+                return resolveHelpPath(parsed, current, isRootLevel, rest, envNames, envVals);
+            }
+            if !isFlagLike(tok) || tok == "-" {
+                if isRootLevel {
+                    let sub = findSub(root, tok);
+                    if sub == null {
+                        return unrecognizedSubError(parsed, current, true, tok);
+                    }
+                    current = sub as CmdSpec;
+                } else {
+                    let sub = findSub(current, tok);
+                    if sub == null {
+                        return unrecognizedSubError(parsed, current, false, tok);
+                    }
+                    current = sub as CmdSpec;
+                }
+                isRootLevel = false;
+                levelChosen = false;
+                parsed.chain.push(current);
+                i = i + 1;
+                continue;
+            }
+        }
+        if !afterDash && tok.startsWith("--") && tok.length() > 2 {
+            let eq = tok.indexOf("=");
+            let namePart = tok.slice(2, tok.length());
+            let eqVal = "";
+            if eq >= 0 {
+                namePart = tok.slice(2, eq);
+                eqVal = tok.slice(eq + 1, tok.length());
+            }
+            if namePart == "help" {
+                if eq >= 0 {
+                    return errOutcome(parsed, current, "error: unexpected value '" + eqVal + "' for '--help' found; no more were expected\n\nUsage: " + smartUsage(current, isRootLevel, parsed, helpPseudo(), true) + "\n" + footer());
+                }
+                let text = renderHelp(current, isRootLevel, true, envNames, envVals);
+                return new ParseResult("help", 0, text, "", parsed, current, text);
+            }
+            if namePart == "version" && isRootLevel {
+                if eq >= 0 {
+                    return errOutcome(parsed, current, "error: unexpected value '" + eqVal + "' for '--version' found; no more were expected\n\nUsage: " + smartUsage(current, isRootLevel, parsed, versionPseudo(), true) + "\n" + footer());
+                }
+                return new ParseResult("version-long", 0, "", "", parsed, current, "");
+            }
+            let oNullable = findByLong(ctx, namePart);
+            if oNullable == null {
+                return unexpectedArgError(parsed, current, isRootLevel, "--" + namePart, ctx);
+            }
+            let o = oNullable as OptSpec;
+            if !o.repeatable && hasOpt(parsed, o.name) {
+                return multipleError(parsed, current, isRootLevel, o);
+            }
+            if o.kind == 0 {
+                if eq >= 0 {
+                    return errOutcome(parsed, current, "error: unexpected value '" + eqVal + "' for '--" + o.longName + "' found; no more were expected\n\nUsage: " + smartUsage(current, isRootLevel, parsed, o, true) + "\n" + footer());
+                }
+                recordOpt(parsed, o, "true", current.path);
+                i = i + 1;
+                continue;
+            }
+            if o.kind == 2 {
+                let value = o.missingVal;
+                if eq >= 0 {
+                    value = eqVal;
+                } else if !o.requireEquals && i + 1 < argv.length() && !isFlagLike(argv[i + 1]) {
+                    value = argv[i + 1];
+                    i = i + 1;
+                }
+                let verr = validateValue(o, value);
+                if verr.length() > 0 {
+                    return errOutcome(parsed, current, verr);
+                }
+                recordOpt(parsed, o, value, current.path);
+                i = i + 1;
+                continue;
+            }
+            if o.kind == 3 {
+                let values: Array<String> = [];
+                if eq >= 0 {
+                    values.push(eqVal);
+                } else {
+                    if i + 1 >= argv.length() {
+                        return errOutcome(parsed, current, missingValueError(o));
+                    }
+                    let nxt = argv[i + 1];
+                    if isFlagLike(nxt) {
+                        if knownFlagToken(nxt, ctx, isRootLevel) {
+                            return errOutcome(parsed, current, missingValueError(o));
+                        }
+                        return unexpectedPendingValue(parsed, current, isRootLevel, nxt, ctx);
+                    }
+                    values.push(nxt);
+                    i = i + 1;
+                }
+                while i + 1 < argv.length() && !isFlagLike(argv[i + 1]) {
+                    values.push(argv[i + 1]);
+                    i = i + 1;
+                }
+                let vi = 0;
+                while vi < values.length() {
+                    let verr2 = validateValue(o, values[vi]);
+                    if verr2.length() > 0 {
+                        return errOutcome(parsed, current, verr2);
+                    }
+                    recordOpt(parsed, o, values[vi], current.path);
+                    vi = vi + 1;
+                }
+                i = i + 1;
+                continue;
+            }
+            let value1 = "";
+            if eq >= 0 {
+                value1 = eqVal;
+            } else {
+                if i + 1 >= argv.length() {
+                    return errOutcome(parsed, current, missingValueError(o));
+                }
+                let nxt1 = argv[i + 1];
+                if isFlagLike(nxt1) {
+                    if knownFlagToken(nxt1, ctx, isRootLevel) {
+                        return errOutcome(parsed, current, missingValueError(o));
+                    }
+                    return unexpectedPendingValue(parsed, current, isRootLevel, nxt1, ctx);
+                }
+                value1 = nxt1;
+                i = i + 1;
+            }
+            let verr1 = validateValue(o, value1);
+            if verr1.length() > 0 {
+                return errOutcome(parsed, current, verr1);
+            }
+            recordOpt(parsed, o, value1, current.path);
+            i = i + 1;
+            continue;
+        }
+        if !afterDash && isFlagLike(tok) && tok.length() > 1 {
+            let terminal: ParseResult? = null;
+            let consumedNext = false;
+            let j = 1;
+            while j < tok.length() {
+                let ch = tok.slice(j, j + 1);
+                if ch == "h" {
+                    let text = renderHelp(current, isRootLevel, false, envNames, envVals);
+                    terminal = new ParseResult("help", 0, text, "", parsed, current, text);
+                    break;
+                }
+                if ch == "V" && isRootLevel {
+                    terminal = new ParseResult("version-short", 0, "", "", parsed, current, "");
+                    break;
+                }
+                let soNullable = findByShort(ctx, ch);
+                if soNullable == null {
+                    terminal = unexpectedArgError(parsed, current, isRootLevel, "-" + ch, ctx);
+                    break;
+                }
+                let so = soNullable as OptSpec;
+                if !so.repeatable && hasOpt(parsed, so.name) {
+                    terminal = multipleError(parsed, current, isRootLevel, so);
+                    break;
+                }
+                if so.kind == 0 {
+                    recordOpt(parsed, so, "true", current.path);
+                    j = j + 1;
+                    continue;
+                }
+                let rest = tok.slice(j + 1, tok.length());
+                let sval = "";
+                if rest.startsWith("=") {
+                    sval = rest.slice(1, rest.length());
+                } else if rest.length() > 0 {
+                    sval = rest;
+                } else {
+                    if i + 1 >= argv.length() {
+                        terminal = errOutcome(parsed, current, missingValueError(so));
+                        break;
+                    }
+                    let nxt2 = argv[i + 1];
+                    if isFlagLike(nxt2) {
+                        if knownFlagToken(nxt2, ctx, isRootLevel) {
+                            terminal = errOutcome(parsed, current, missingValueError(so));
+                        } else {
+                            terminal = unexpectedPendingValue(parsed, current, isRootLevel, nxt2, ctx);
+                        }
+                        break;
+                    }
+                    sval = nxt2;
+                    consumedNext = true;
+                }
+                let sverr = validateValue(so, sval);
+                if sverr.length() > 0 {
+                    terminal = errOutcome(parsed, current, sverr);
+                    break;
+                }
+                recordOpt(parsed, so, sval, current.path);
+                break;
+            }
+            if terminal != null {
+                return terminal as ParseResult;
+            }
+            if consumedNext {
+                i = i + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+        let posResult = assignPositional(parsed, current, isRootLevel, tok, afterDash);
+        if posResult.length() > 0 {
+            return errOutcome(parsed, current, posResult);
+        }
+        i = i + 1;
+    }
+    return finishParse(parsed, current, isRootLevel, levelChosen, envNames, envVals);
+}
+
+fn unexpectedPendingValue(parsed: ParsedArgs, cmd: CmdSpec, isRoot: Bool, tok: String, ctx: Array<OptSpec>): ParseResult {
+    if tok.startsWith("--") {
+        let eq = tok.indexOf("=");
+        let namePart = tok.slice(2, tok.length());
+        if eq >= 0 {
+            namePart = tok.slice(2, eq);
+        }
+        return unexpectedArgError(parsed, cmd, isRoot, "--" + namePart, ctx);
+    }
+    return unexpectedArgError(parsed, cmd, isRoot, tok.slice(0, 2), ctx);
+}
+
+fn assignPositional(parsed: ParsedArgs, cmd: CmdSpec, isRoot: Bool, tok: String, afterDash: Bool): String {
+    let target: PosSpec? = null;
+    if afterDash {
+        let k = 0;
+        while k < cmd.poss.length() {
+            if cmd.poss[k].lastFlag {
+                target = cmd.poss[k];
+            }
+            k = k + 1;
+        }
+    }
+    if target == null {
+        let i = 0;
+        while i < cmd.poss.length() {
+            let p = cmd.poss[i];
+            if p.lastFlag {
+                i = i + 1;
+                continue;
+            }
+            let count = posAll(parsed, p.name).length();
+            if p.variadic || count == 0 {
+                target = p;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    if target == null {
+        return "error: unexpected argument '" + tok + "' found\n\nUsage: " + fullUsage(cmd, isRoot) + "\n" + footer();
+    }
+    let p = target as PosSpec;
+    if p.possible.length() > 0 {
+        let found = false;
+        let i = 0;
+        while i < p.possible.length() {
+            if p.possible[i] == tok {
+                found = true;
+            }
+            i = i + 1;
+        }
+        if !found {
+            let sims = similarNames(tok, p.possible, 0.7);
+            let tip = "";
+            if sims.length() > 0 {
+                tip = "\n  tip: a similar value exists: '" + sims[0] + "'\n";
+            }
+            return "error: invalid value '" + tok + "' for '" + posDisplay(p) + "'\n  [possible values: " + p.possible.join(", ") + "]\n" + tip + footer();
+        }
+    }
+    parsed.posNames.push(p.name);
+    parsed.posVals.push(tok);
+    return "";
+}
+
+fn resolveHelpPath(parsed: ParsedArgs, cmd: CmdSpec, isRoot: Bool, rest: Array<String>, envNames: Array<String>, envVals: Array<String>): ParseResult {
+    if rest.length() == 0 {
+        let text = renderHelp(cmd, isRoot, true, envNames, envVals);
+        return new ParseResult("help", 0, text, "", parsed, cmd, text);
+    }
+    let current = cmd;
+    let curIsRoot = isRoot;
+    let i = 0;
+    while i < rest.length() {
+        let seg = rest[i];
+        if seg == "help" && i == rest.length() - 1 {
+            let text = renderHelpCommandHelp(current.path);
+            return new ParseResult("help", 0, text, "", parsed, current, text);
+        }
+        let sub = findSub(current, seg);
+        if sub == null {
+            return unrecognizedSubError(parsed, current, curIsRoot, seg);
+        }
+        current = sub as CmdSpec;
+        curIsRoot = false;
+        i = i + 1;
+    }
+    let text = renderHelp(current, false, true, envNames, envVals);
+    return new ParseResult("help", 0, text, "", parsed, current, text);
+}
+
+fn allChainOptions(parsed: ParsedArgs): Array<OptSpec> {
+    let out: Array<OptSpec> = [];
+    let i = 0;
+    while i < parsed.chain.length() {
+        let c = parsed.chain[i];
+        let j = 0;
+        while j < c.opts.length() {
+            out.push(c.opts[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let globals = globalOptions();
+    let k = 0;
+    while k < globals.length() {
+        out.push(globals[k]);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn specByName(specs: Array<OptSpec>, name: String): OptSpec? {
+    let i = 0;
+    while i < specs.length() {
+        if specs[i].name == name {
+            return specs[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn finishParse(parsed: ParsedArgs, current: CmdSpec, isRootLevel: Bool, levelChosen: Bool, envNames: Array<String>, envVals: Array<String>): ParseResult {
+    if current.subs.length() > 0 && current.subKind == 1 && !levelChosen && !isRootLevel {
+        let text = renderHelp(current, false, true, envNames, envVals);
+        return new ParseResult("missing-sub", 2, "", text, parsed, current, text);
+    }
+    let leafCtx = contextOptions(current, isRootLevel);
+    let ei = 0;
+    while ei < leafCtx.length() {
+        let o = leafCtx[ei];
+        if o.envName.length() > 0 && !hasOpt(parsed, o.name) && hasEnv(envNames, o.envName) {
+            let ev = envOf(envNames, envVals, o.envName);
+            let verr = validateValue(o, ev);
+            if verr.length() > 0 {
+                return errOutcome(parsed, current, verr);
+            }
+            parsed.optNames.push(o.name);
+            parsed.optVals.push(ev);
+            parsed.optLevels.push(current.path);
+        }
+        ei = ei + 1;
+    }
+    let specs = allChainOptions(parsed);
+    let oi = 0;
+    while oi < parsed.orderNames.length() {
+        let oname = parsed.orderNames[oi];
+        let dupSeen = false;
+        let oj = 0;
+        while oj < oi {
+            if parsed.orderNames[oj] == oname {
+                dupSeen = true;
+            }
+            oj = oj + 1;
+        }
+        if !dupSeen {
+            let o1 = specByName(specs, oname);
+            if o1 != null {
+                let spec1 = o1 as OptSpec;
+                let otherName = "";
+                if spec1.conflictsName.length() > 0 && hasOpt(parsed, spec1.conflictsName) {
+                    otherName = spec1.conflictsName;
+                } else {
+                    let k = 0;
+                    while k < specs.length() {
+                        if specs[k].conflictsName == oname && hasOpt(parsed, specs[k].name) {
+                            otherName = specs[k].name;
+                        }
+                        k = k + 1;
+                    }
+                }
+                if otherName.length() > 0 {
+                    let o2 = specByName(specs, otherName) as OptSpec;
+                    let levelPath = "";
+                    if oi < parsed.optLevels.length() {
+                        levelPath = parsed.optLevels[oi];
+                    }
+                    let prefix = "rnx";
+                    if levelPath.length() > 0 {
+                        prefix = prefix + " " + levelPath;
+                    }
+                    return errOutcome(parsed, current, "error: the argument '--" + spec1.longName + "' cannot be used with '--" + o2.longName + "'\n\nUsage: " + prefix + " " + optUsageForm(spec1) + "\n" + footer());
+                }
+            }
+        }
+        oi = oi + 1;
+    }
+    let missing: Array<String> = [];
+    let ri = 0;
+    while ri < current.opts.length() {
+        let o = current.opts[ri];
+        if o.required && !hasOpt(parsed, o.name) {
+            missing.push(optErrorDisp(o));
+        }
+        ri = ri + 1;
+    }
+    let qi = 0;
+    while qi < current.opts.length() {
+        let o = current.opts[qi];
+        if o.requiresName.length() > 0 && hasOpt(parsed, o.name) && !hasOpt(parsed, o.requiresName) {
+            let req = specByName(current.opts, o.requiresName);
+            if req != null {
+                let disp = optErrorDisp(req as OptSpec);
+                let already = false;
+                let m = 0;
+                while m < missing.length() {
+                    if missing[m] == disp {
+                        already = true;
+                    }
+                    m = m + 1;
+                }
+                if !already {
+                    missing.push(disp);
+                }
+            }
+        }
+        qi = qi + 1;
+    }
+    let pi = 0;
+    while pi < current.poss.length() {
+        let p = current.poss[pi];
+        if p.required && posAll(parsed, p.name).length() == 0 {
+            missing.push(posDisplay(p));
+        }
+        pi = pi + 1;
+    }
+    if missing.length() > 0 {
+        let parts: Array<String> = ["rnx"];
+        if current.path.length() > 0 {
+            parts.push(current.path);
+        }
+        let i = 0;
+        while i < current.opts.length() {
+            let o = current.opts[i];
+            let isRequired = o.required;
+            if !isRequired {
+                let qi2 = 0;
+                while qi2 < current.opts.length() {
+                    if current.opts[qi2].requiresName == o.name && hasOpt(parsed, current.opts[qi2].name) {
+                        isRequired = true;
+                    }
+                    qi2 = qi2 + 1;
+                }
+            }
+            if isRequired {
+                parts.push(optUsageForm(o));
+            }
+            i = i + 1;
+        }
+        let oi2 = 0;
+        while oi2 < parsed.orderNames.length() {
+            let oname = parsed.orderNames[oi2];
+            let seenBefore = false;
+            let oj2 = 0;
+            while oj2 < oi2 {
+                if parsed.orderNames[oj2] == oname {
+                    seenBefore = true;
+                }
+                oj2 = oj2 + 1;
+            }
+            if !seenBefore {
+                let ospec = specByName(current.opts, oname);
+                if ospec != null {
+                    let oo = ospec as OptSpec;
+                    let alreadyPart = false;
+                    let op2 = 0;
+                    while op2 < parts.length() {
+                        if parts[op2] == optUsageForm(oo) {
+                            alreadyPart = true;
+                        }
+                        op2 = op2 + 1;
+                    }
+                    let isReq = oo.required;
+                    let rq = 0;
+                    while rq < current.opts.length() {
+                        if current.opts[rq].requiresName == oo.name && hasOpt(parsed, current.opts[rq].name) {
+                            isReq = true;
+                        }
+                        rq = rq + 1;
+                    }
+                    if !alreadyPart && !isReq {
+                        parts.push(optUsageForm(oo));
+                    }
+                }
+            }
+            oi2 = oi2 + 1;
+        }
+        let j = 0;
+        while j < current.poss.length() {
+            let p = current.poss[j];
+            if p.lastFlag {
+                parts.push("[-- <" + p.vname + ">...]");
+            } else {
+                parts.push(posDisplay(p));
+            }
+            j = j + 1;
+        }
+        let lines: Array<String> = [];
+        let k = 0;
+        while k < missing.length() {
+            lines.push("  " + missing[k]);
+            k = k + 1;
+        }
+        return errOutcome(parsed, current, "error: the following required arguments were not provided:\n" + lines.join("\n") + "\n\nUsage: " + parts.join(" ") + "\n" + footer());
+    }
+    return new ParseResult("ok", 0, "", "", parsed, current, "");
+}

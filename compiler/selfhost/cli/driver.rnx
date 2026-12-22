@@ -1,0 +1,421 @@
+import {
+    ParsedArgs,
+    parseArgv,
+    hasOpt,
+    optVal,
+    optAll,
+    posAll,
+    posFirst
+} from "./parse";
+import {
+    CmdSpec,
+    OptSpec
+} from "./spec";
+import fs from "@std/fs";
+import { findProjectRoot } from "../modules/lib";
+import {
+    CliOutcome,
+    HostRequest,
+    unsupportedOutcome,
+    renderRequest,
+    modeOf
+} from "./seam";
+import {
+    BuildRecord,
+    shortLine,
+    longVersionText,
+    installKindLabel,
+    shortVersion
+} from "./version";
+import {
+    runFmt,
+    runLint,
+    runExplain,
+    runTargetList,
+    optWithDefault,
+    denyPerfError,
+    denyPerfDenies,
+    noProjectOutcome,
+    resolveNoProject
+} from "./commands";
+import {
+    runCheck,
+    runDoc
+} from "./checkdoc";
+
+/** Driver invocation input: argv, cwd, environment snapshot, and host version facts. */
+export class CliInput {
+    let argv: Array<String>;
+    let cwd: String;
+    let stdinTty: Bool;
+    let envNames: Array<String>;
+    let envVals: Array<String>;
+    let binaryPath: String;
+    let stdlibKind: String;
+    let stdlibPath: String;
+    let commitText: String;
+    let builtText: String;
+    let installReason: String;
+    let targetTriple: String;
+    let llvmVersion: String;
+    let hostSysroot: String;
+
+    init(argv: Array<String>, cwd: String, stdinTty: Bool, envNames: Array<String>, envVals: Array<String>, binaryPath: String, stdlibKind: String, stdlibPath: String, commitText: String, builtText: String, installReason: String, targetTriple: String, llvmVersion: String, hostSysroot: String) {
+        this.argv = argv;
+        this.cwd = cwd;
+        this.stdinTty = stdinTty;
+        this.envNames = envNames;
+        this.envVals = envVals;
+        this.binaryPath = binaryPath;
+        this.stdlibKind = stdlibKind;
+        this.stdlibPath = stdlibPath;
+        this.commitText = commitText;
+        this.builtText = builtText;
+        this.installReason = installReason;
+        this.targetTriple = targetTriple;
+        this.llvmVersion = llvmVersion;
+        this.hostSysroot = hostSysroot;
+    }
+}
+
+fn makeInput(argv: Array<String>, cwd: String): CliInput {
+    return new CliInput(argv, cwd, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+}
+
+fn recordOf(input: CliInput): BuildRecord {
+    return new BuildRecord(shortVersion(), input.commitText, input.builtText, installKindLabel(input.installReason.length() == 0, input.installReason), input.binaryPath, input.stdlibKind, input.stdlibPath, input.targetTriple, input.llvmVersion);
+}
+
+fn envOfInput(input: CliInput, key: String): String {
+    let i = 0;
+    while i < input.envNames.length() {
+        if input.envNames[i] == key {
+            return input.envVals[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn hasEnvInput(input: CliInput, key: String): Bool {
+    let i = 0;
+    while i < input.envNames.length() {
+        if input.envNames[i] == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn withPrefix(outcome: CliOutcome, prefix: String): CliOutcome {
+    if prefix.length() == 0 {
+        return outcome;
+    }
+    return new CliOutcome(outcome.code, outcome.stdout, prefix + outcome.stderr);
+}
+
+fn seamKindFor(path: String): String {
+    if path == "repl" || path == "dev" || path == "lsp" || path == "mcp" || path == "node" || path == "watch" {
+        return "transport";
+    }
+    if path == "publish" || path == "unpublish" || path == "download" || path == "fetch" || path == "install" || path == "lock" || path == "update" || path == "add" || path == "vendor" || path == "outdated" || path == "doctor" || path.startsWith("publish ") || path.startsWith("sysroot ") {
+        return "transport";
+    }
+    if path == "x" || path == "task" || path == "bindgen" || path.startsWith("bridge ") || path == "setup" {
+        return "spawn";
+    }
+    if path == "cpu-features" {
+        return "cpu-features";
+    }
+    if path == "test" || path == "bench" {
+        return "schedule";
+    }
+    return "deferred";
+}
+
+fn planLines(parsed: ParsedArgs, leaf: CmdSpec): Array<String> {
+    let lines: Array<String> = [];
+    let i = 0;
+    while i < leaf.opts.length() {
+        let o = leaf.opts[i];
+        if hasOpt(parsed, o.name) {
+            if o.repeatable {
+                lines.push(o.name + "=" + optAll(parsed, o.name).join(","));
+            } else {
+                lines.push(o.name + "=" + optVal(parsed, o.name));
+            }
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < leaf.poss.length() {
+        let p = leaf.poss[j];
+        let vals = posAll(parsed, p.name);
+        let k = 0;
+        while k < vals.length() {
+            lines.push(p.name + "=" + vals[k]);
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return lines;
+}
+
+fn contextError(parsed: ParsedArgs): String {
+    if !hasOpt(parsed, "context") {
+        return "";
+    }
+    let dir = optVal(parsed, "context");
+    if findProjectRoot(dir) == null {
+        return "error: --context " + dir + " has no Project.config\n";
+    }
+    return "";
+}
+
+fn resolveNoProjectForTest(parsed: ParsedArgs, input: CliInput): Bool {
+    if posAll(parsed, "filter").length() > 0 {
+        return false;
+    }
+    return resolveNoProject(parsed, input.cwd, "filter");
+}
+
+fn planBuild(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
+    if hasOpt(parsed, "release") && hasOpt(parsed, "debug") {
+        return new CliOutcome(2, "", "error: `--debug` and `--release` select opposite builds; `--release` is the default, so drop it\n");
+    }
+    let denyErr = denyPerfError(parsed, input.envNames, input.envVals);
+    if denyErr.length() > 0 {
+        return new CliOutcome(2, "", denyErr);
+    }
+    let denyAny = optAll(parsed, "deny_perf_lints").length() > 0;
+    if denyAny && (hasOpt(parsed, "lib") || hasOpt(parsed, "emit_obj")) {
+        return new CliOutcome(2, "", "error: --deny-perf-lints is only supported for executable builds\n");
+    }
+    if hasOpt(parsed, "lib_prefix") && !hasOpt(parsed, "lib") {
+        return new CliOutcome(2, "", "error: --lib-prefix needs --lib\n");
+    }
+    if hasOpt(parsed, "fix") && (hasOpt(parsed, "lib") || hasOpt(parsed, "emit_obj")) {
+        return new CliOutcome(2, "", "error: --fix is only supported for executable builds\n");
+    }
+    if hasOpt(parsed, "fix") && denyPerfDenies(parsed, input.envNames, input.envVals, "P201") {
+        return new CliOutcome(2, "", "error: --fix cannot be combined with --deny-perf-lints for P201 (run `build --fix` first, then `build --deny-perf-lints`)\n");
+    }
+    if hasOpt(parsed, "fix") && denyPerfDenies(parsed, input.envNames, input.envVals, "P203") {
+        return new CliOutcome(2, "", "error: --fix cannot be combined with --deny-perf-lints for P203 (run `build --fix` first, then `build --deny-perf-lints`)\n");
+    }
+    let ctxErr = contextError(parsed);
+    if ctxErr.length() > 0 {
+        return new CliOutcome(1, "", ctxErr);
+    }
+    if resolveNoProject(parsed, input.cwd, "path") {
+        return noProjectOutcome();
+    }
+    let mode = modeOf("build", hasOpt(parsed, "debug"));
+    let lines = ["mode=" + mode, "profile=" + mode, "entry=" + optWithDefault(parsed, "entry", "Main")];
+    let rest = planLines(parsed, leaf);
+    let i = 0;
+    while i < rest.length() {
+        lines.push(rest[i]);
+        i = i + 1;
+    }
+    return unsupportedOutcome(new HostRequest("codegen", "build", lines));
+}
+
+fn planRun(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
+    let optLevel = optWithDefault(parsed, "opt_level", "1");
+    if optLevel != "0" && optLevel != "1" {
+        return new CliOutcome(2, "", "opt level must be 0 or 1\n");
+    }
+    let backend = optWithDefault(parsed, "backend", "cranelift");
+    if backend != "interpreter" && backend != "cranelift" && backend != "llvm" {
+        return new CliOutcome(2, "", "unknown backend `" + backend + "`\n");
+    }
+    let ctxErr = contextError(parsed);
+    if ctxErr.length() > 0 {
+        return new CliOutcome(1, "", ctxErr);
+    }
+    if resolveNoProject(parsed, input.cwd, "path") {
+        return noProjectOutcome();
+    }
+    let lines = ["mode=run", "profile=run", "backend=" + backend, "opt-level=" + optLevel];
+    let rest = planLines(parsed, leaf);
+    let i = 0;
+    while i < rest.length() {
+        lines.push(rest[i]);
+        i = i + 1;
+    }
+    return unsupportedOutcome(new HostRequest("codegen", "run", lines));
+}
+
+fn planTest(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
+    let optLevel = optWithDefault(parsed, "opt_level", "1");
+    if optLevel != "0" && optLevel != "1" {
+        return new CliOutcome(2, "", "opt level must be 0 or 1\n");
+    }
+    let backend = optWithDefault(parsed, "backend", "cranelift");
+    if backend != "interpreter" && backend != "cranelift" && backend != "llvm" {
+        return new CliOutcome(2, "", "unknown backend `" + backend + "`\n");
+    }
+    let prefixText = "";
+    if hasOpt(parsed, "coverage") {
+        prefixText = "coverage: interpreter counters only; the JIT backends have no coverage counters\n";
+    }
+    if hasOpt(parsed, "json") && !hasOpt(parsed, "list") {
+        return new CliOutcome(2, "", prefixText + "--json requires --list\n");
+    }
+    if resolveNoProjectForTest(parsed, input) {
+        return noProjectOutcome();
+    }
+    let lines = ["mode=test", "profile=test", "backend=" + backend, "opt-level=" + optLevel];
+    let rest = planLines(parsed, leaf);
+    let i = 0;
+    while i < rest.length() {
+        lines.push(rest[i]);
+        i = i + 1;
+    }
+    let req = new HostRequest("schedule", "test", lines);
+    let out = unsupportedOutcome(req);
+    return new CliOutcome(out.code, out.stdout, prefixText + out.stderr);
+}
+
+fn sysrootValidateError(root: String): String {
+    if !fs.exists(root + "/sysroot.json") {
+        return "sysroot `" + root + "` has no sysroot.json: No such file or directory (os error 2)";
+    }
+    return "";
+}
+
+fn runCli(input: CliInput): CliOutcome {
+    let argv = input.argv;
+    if argv.length == 2 && argv[1] == "--version" {
+        return new CliOutcome(0, longVersionText(recordOf(input)), "");
+    }
+    if argv.length == 2 && argv[1] == "-V" {
+        return new CliOutcome(0, shortLine() + "\n", "");
+    }
+    let result = parseArgv(argv, input.envNames, input.envVals);
+    if result.status == "help" {
+        return new CliOutcome(0, result.stdout, "");
+    }
+    if result.status == "version-long" {
+        return new CliOutcome(0, longVersionText(recordOf(input)), "");
+    }
+    if result.status == "version-short" {
+        return new CliOutcome(0, shortLine() + "\n", "");
+    }
+    if result.status == "error" {
+        return new CliOutcome(2, "", result.stderr);
+    }
+    if result.status == "missing-sub" {
+        return new CliOutcome(2, "", result.stderr);
+    }
+    let parsed = result.parsed;
+    let leaf = result.leaf as CmdSpec;
+    let verbose = hasOpt(parsed, "verbose");
+    let quiet = hasOpt(parsed, "quiet");
+    let prefix = verbose? "rnx: verbose logging enabled\n": "";
+    if hasOpt(parsed, "print") {
+        let what = optVal(parsed, "print");
+        if what != "sysroot" {
+            return new CliOutcome(2, "", prefix + "error: unsupported --print " + what + "; expected `sysroot`\n");
+        }
+        let root = "";
+        if hasOpt(parsed, "sysroot") {
+            root = optVal(parsed, "sysroot");
+        }
+        if root.length() > 0 {
+            let e = sysrootValidateError(root);
+            if e.length() > 0 {
+                return new CliOutcome(1, "", prefix + "error: invalid sysroot: " + e + "\n");
+            }
+            return new CliOutcome(0, root + "\n", prefix);
+        }
+        return new CliOutcome(0, input.hostSysroot + "\n", prefix);
+    }
+    let workerEnv = envOfInput(input, "RNX_WORKER");
+    let worker = workerEnv.length() > 0 && workerEnv != "0";
+    if !worker && hasOpt(parsed, "sysroot") {
+        let root2 = optVal(parsed, "sysroot");
+        if root2.length() > 0 {
+            let e2 = sysrootValidateError(root2);
+            if e2.length() > 0 {
+                return new CliOutcome(1, "", prefix + "error: invalid sysroot: " + e2 + "\n");
+            }
+        }
+    }
+    if hasOpt(parsed, "backtrace") {
+        let bt = optVal(parsed, "backtrace");
+        if bt != "off" && bt != "auto" && bt != "on" && bt != "full" {
+            return new CliOutcome(2, "", prefix + "error: invalid --backtrace '" + bt + "'; expected off, auto, on, or full\n");
+        }
+    }
+    if parsed.chain.length() == 1 {
+        if input.stdinTty {
+            return withPrefix(unsupportedOutcome(new HostRequest("transport", "repl", [])), prefix);
+        }
+        return new CliOutcome(2, "", prefix + "No subcommand given. Run `rnx --help` for the command list, or `rnx repl` for a shell.\n");
+    }
+    let path = leaf.path;
+    let outcome: CliOutcome? = null;
+    if path == "fmt" {
+        outcome = runFmt(parsed, input.cwd);
+    } else if path == "lint" {
+        outcome = runLint(parsed, input.cwd, hasEnvInput(input, "NO_COLOR"));
+    } else if path == "check" {
+        outcome = runCheck(parsed, input.cwd, verbose, quiet);
+    } else if path == "doc" {
+        let docOut = runDoc(parsed, input.cwd);
+        if quiet {
+            outcome = new CliOutcome(docOut.code, "", docOut.stderr);
+        } else {
+            outcome = docOut;
+        }
+    } else if path == "explain" {
+        outcome = runExplain(posFirst(parsed, "code"));
+    } else if path == "cpu-features" {
+        outcome = unsupportedOutcome(new HostRequest("cpu-features", "cpu-features", []));
+    } else if path == "target list" {
+        outcome = runTargetList(parsed);
+    } else if path == "build" {
+        outcome = planBuild(parsed, input, leaf);
+    } else if path == "run" {
+        outcome = planRun(parsed, input, leaf);
+    } else if path == "test" {
+        outcome = planTest(parsed, input, leaf);
+    } else if path == "bench" || path == "timings" {
+        if resolveNoProject(parsed, input.cwd, "path") {
+            outcome = noProjectOutcome();
+        } else {
+            outcome = unsupportedOutcome(new HostRequest(seamKindFor(path) == "deferred"? "schedule": seamKindFor(path), path, planLines(parsed, leaf)));
+        }
+    } else {
+        outcome = unsupportedOutcome(new HostRequest(seamKindFor(path), path, planLines(parsed, leaf)));
+    }
+    return withPrefix(outcome as CliOutcome, prefix);
+}
+
+fn renderPlanForTest(input: CliInput): String {
+    let result = parseArgv(input.argv, input.envNames, input.envVals);
+    if result.status != "ok" {
+        return "";
+    }
+    let parsed = result.parsed;
+    let leaf = result.leaf as CmdSpec;
+    let mode = modeOf(leaf.path, hasOpt(parsed, "debug"));
+    let lines = ["mode=" + mode, "profile=" + mode];
+    let rest = planLines(parsed, leaf);
+    let i = 0;
+    while i < rest.length() {
+        lines.push(rest[i]);
+        i = i + 1;
+    }
+    let kind = seamKindFor(leaf.path);
+    if leaf.path == "build" || leaf.path == "run" {
+        kind = "codegen";
+    }
+    if leaf.path == "test" {
+        kind = "schedule";
+    }
+    return renderRequest(new HostRequest(kind, leaf.path, lines));
+}

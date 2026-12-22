@@ -1,0 +1,142 @@
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import {
+    CliInput,
+    makeInput,
+    runCli,
+    renderPlanForTest
+} from "../lib";
+
+fn inputEnv(argv: Array<String>, envNames: Array<String>, envVals: Array<String>): CliInput {
+    return new CliInput(argv, Env.cwd(), false, envNames, envVals, "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+}
+
+fn writeProtected(path: String, content: String): Void {
+    let script = "cat > '" + path + "' <<'RNXCLIFIX'\n" + content + "RNXCLIFIX\n";
+    let run = Process.run("sh", ["-c", script]);
+    assert(run.exitCode == 0, "protected fixture write failed: " + path);
+}
+
+fn writeText(path: String, text: String): Void {
+    let r = fs.writeText(path, text, .Overwrite);
+    assert(r.isOk(), "write failed for " + path);
+}
+
+fn scratchDir(tag: String): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root.length() == 0 {
+        root = "/tmp";
+    }
+    let dir = root + "/rnx-cli-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir + "/src");
+    return dir;
+}
+
+fn demoConfig(): String {
+    return "export default \{\n    project: \{\n        name: \"demo\",\n        version: \"0.1.0\"\n    },\n    entries: \{\n        main: \"src/main.rnx\"\n    }\n}\n";
+}
+
+test fn explainKnownAndUnknown() {
+    let ok = runCli(makeInput(["rnx", "explain", "E108"], "."));
+    assert(ok.code == 0 && ok.stdout == "E108  general compile error\n\nfix: change the construct the message names; E108 reports a shape or type mismatch\n", "explain E108: " + ok.stdout);
+    let w = runCli(makeInput(["rnx", "explain", "W104"], "."));
+    assert(w.code == 0 && w.stdout == "W104  self-capturing closure\n\nfix: capture with `fn decay(this)`\n", "explain W104");
+    let none = runCli(makeInput(["rnx", "explain"], "."));
+    assert(none.code == 1 && none.stderr == "Unknown diagnostic code ``.\nRun `rnx explain E108` to see the shape of a registered code.\n", "explain empty");
+    let bogus = runCli(makeInput(["rnx", "explain", "bogus"], "."));
+    assert(bogus.code == 1 && bogus.stderr.startsWith("Unknown diagnostic code `bogus`.\n"), "explain bogus");
+}
+
+test fn targetListShape() {
+    let out = runCli(makeInput(["rnx", "target", "list", "--tier", "2"], "."));
+    assert(out.code == 0, "target list exit");
+    assert(out.stdout.startsWith("TRIPLE                      TIER  OBJECT  FACILITIES  PACK\n"), "target header: " + out.stdout.slice(0, 80));
+    assert(out.stdout.indexOf("x86_64-unknown-linux-musl") >= 0, "tier2 triple listed");
+    assert(out.stdout.indexOf("aarch64-unknown-none") < 0, "tier 3 filtered out");
+    let json = runCli(makeInput(["rnx", "target", "list", "--tier", "3", "--json"], "."));
+    assert(json.code == 0 && json.stdout.startsWith("[\n  \{\n    \"triple\": \"aarch64-unknown-none\""), "json shape: " + json.stdout.slice(0, 120));
+}
+
+test fn fmtCheckDiffAndWrite() {
+    writeText("ugly.rnx", "fn Main( ):Int\{return 0;}\n");
+    writeText("clean.rnx", "fn Main(): Int \{\n    return 0;\n}\n");
+    let cwd = Env.cwd();
+    let check = runCli(new CliInput(["rnx", "fmt", "--check", "."], ".", false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(check.code == 1, "fmt check must fail on ugly file, stderr: " + check.stderr);
+    let diff = runCli(new CliInput(["rnx", "fmt", "--diff", "ugly.rnx"], cwd, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(diff.code == 0, "fmt diff exit");
+    assert(diff.stdout.startsWith("--- ugly.rnx\n+++ ugly.rnx\n@@ -1,1 +1,3 @@\n-fn Main( ):Int\{return 0;}\n+fn Main(): Int \{\n+    return 0;\n+}\n"), "diff body: " + diff.stdout);
+    let write = runCli(new CliInput(["rnx", "fmt", "ugly.rnx"], cwd, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(write.code == 0 && write.stdout == "Formatted 1 files\n", "fmt write: " + write.stdout);
+    let after = fs.readText("ugly.rnx").unwrap();
+    assert(after == "fn Main(): Int \{\n    return 0;\n}\n", "file rewritten");
+    let missing = runCli(makeInput(["rnx", "fmt", "nope.rnx"], cwd));
+    assert(missing.code == 1 && missing.stderr == "path not found: nope.rnx\n", "fmt missing");
+}
+
+test fn lintPlainColoredJsonAndFix() {
+    writeText("linty.rnx", "fn Main(): Int \{\n    let x = 1;\n    return 0;\n}\n");
+    let cwd = Env.cwd();
+    let plain = runCli(inputEnv(["rnx", "lint", "linty.rnx"], ["NO_COLOR"], ["1"]));
+    assert(plain.code == 0, "lint exit");
+    assert(plain.stderr == "linty.rnx:2:5: warning[L001]: unused variable `x`\n   |\n 2 |     let x = 1;\n   |     ^^^^^^^^^^\nhint: prefix `x` with `_` to silence\nFound 1 warnings (1 auto-fixable)\n", "lint plain: " + plain.stderr);
+    let colored = runCli(makeInput(["rnx", "lint", "linty.rnx"], cwd));
+    assert(colored.stderr.indexOf("\u{1b}[1;33mwarning\u{1b}[0m") >= 0, "lint colored label when NO_COLOR absent");
+    let json = runCli(makeInput(["rnx", "lint", "--json", "linty.rnx"], cwd));
+    assert(json.stdout == "[\{\"file\":\"linty.rnx\",\"line\":2,\"col\":5,\"code\":\"L001\",\"severity\":\"warning\",\"message\":\"unused variable `x`\"}]\n", "lint json: " + json.stdout);
+    let deny = runCli(inputEnv(["rnx", "lint", "--deny-warnings", "linty.rnx"], ["NO_COLOR"], ["1"]));
+    assert(deny.code == 1, "deny warnings exit");
+    let fix = runCli(inputEnv(["rnx", "lint", "--fix", "linty.rnx"], ["NO_COLOR"], ["1"]));
+    assert(fix.code == 0 && fix.stderr == "Fixed 1 finding.\nNo lint issues found.\n", "lint fix: " + fix.stderr);
+}
+
+test fn checkCleanBadAndTypeError() {
+    let dir = scratchDir("check");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    return 0;\n}\n");
+    let ok = runCli(new CliInput(["rnx", "check"], dir, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(ok.code == 0 && ok.stderr == "Checked demo (ok)\n" && ok.stdout == "", "check clean: code=" + ok.code.toString() + " err=" + ok.stderr);
+    let okJson = runCli(new CliInput(["rnx", "check", "--json"], dir, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(okJson.code == 0 && okJson.stdout == "[]\n", "check json clean");
+    writeText(dir + "/src/main.rnx", "fn broken( : Int => 1;\n");
+    let bad = runCli(new CliInput(["rnx", "check"], dir, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(bad.code == 1 && bad.stderr.indexOf("error[E108]: expected identifier, found Colon") >= 0, "check parse error: " + bad.stderr);
+    let badJson = runCli(new CliInput(["rnx", "check", "--json"], dir, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(badJson.code == 1 && badJson.stdout == "[\{\"file\":\"src/main.rnx\",\"line\":1,\"col\":12,\"code\":\"E108\",\"severity\":\"error\",\"message\":\"expected identifier, found Colon\"}]\n", "check parse json: " + badJson.stdout);
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    let x: String = 1;\n    return 0;\n}\n");
+    let ty = runCli(new CliInput(["rnx", "check", "--json"], dir, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(ty.code == 1 && ty.stdout.indexOf("\"code\":\"E205\"") >= 0, "check type json: " + ty.stdout);
+    writeText(dir + "/src/main.rnx", "pub fn f(): Int \{\n    return 1;\n}\n\nfn Main(): Int \{\n    return f();\n}\n");
+    let warn = runCli(new CliInput(["rnx", "check"], dir, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(warn.code == 0 && warn.stderr.indexOf("warning[W204]") >= 0 && warn.stderr.endsWith("Checked demo (ok)\n"), "check warning: " + warn.stderr);
+}
+
+test fn docHtmlAndJson() {
+    let dir = scratchDir("doc");
+    let missing = runCli(new CliInput(["rnx", "doc"], dir, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(missing.code == 1 && missing.stderr == "error[E108]: no project found; run `rnx doc` inside a project or workspace\n", "doc no project: " + missing.stderr);
+    let serve = runCli(makeInput(["rnx", "doc", "--serve"], "."));
+    assert(serve.code == 1 && serve.stderr.indexOf("'transport'") >= 0, "doc serve seam: " + serve.stderr);
+    let open = runCli(makeInput(["rnx", "doc", "--open"], "."));
+    assert(open.code == 1 && open.stderr.indexOf("'spawn'") >= 0, "doc open seam: " + open.stderr);
+}
+
+test fn seamPlanningAndFailLoud() {
+    let plan = renderPlanForTest(makeInput(["rnx", "build", "--jobs", "3", "--debug"], "."));
+    assert(plan.startsWith("host-request kind=codegen\ncommand=build\nmode=debug\nprofile=debug\n"), "build plan: " + plan);
+    assert(plan.indexOf("jobs=3") >= 0, "plan carries jobs");
+    let out = runCli(makeInput(["rnx", "build", "--release", "--debug"], "."));
+    assert(out.code == 2 && out.stderr == "error: `--debug` and `--release` select opposite builds; `--release` is the default, so drop it\n", "release debug conflict");
+    let deny = runCli(makeInput(["rnx", "build", "--deny-perf-lints=BOGUS"], "."));
+    assert(deny.code == 2 && deny.stderr == "error: unknown --deny-perf-lints code `BOGUS`; expected P201, P202, P203 (or bare --deny-perf-lints for all)\n", "deny bogus: " + deny.stderr);
+    let run = runCli(makeInput(["rnx", "run", "--opt-level=2"], "."));
+    assert(run.code == 2 && run.stderr == "opt level must be 0 or 1\n", "run opt level");
+    let testBackend = runCli(makeInput(["rnx", "test", "--backend=bogus"], "."));
+    assert(testBackend.code == 2 && testBackend.stderr == "unknown backend `bogus`\n", "test backend");
+    let mesh = runCli(makeInput(["rnx", "cpu-features"], "."));
+    assert(mesh.code == 1 && mesh.stderr == "error[E108]: host seam request 'cpu-features' for 'cpu-features' is not supported in this build\n", "cpu-features seam: " + mesh.stderr);
+    let deferred = runCli(makeInput(["rnx", "publish"], "."));
+    assert(deferred.code == 1 && deferred.stderr.indexOf("'transport'") >= 0, "publish seam: " + deferred.stderr);
+}

@@ -1,0 +1,144 @@
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import {
+    CliInput,
+    runCli
+} from "../lib";
+import { Process } from "@std/process";
+
+fn envFor(names: Array<String>): Array<String> {
+    let vals: Array<String> = [];
+    let i = 0;
+    while i < names.length() {
+        vals.push(Env.get(names[i]));
+        i = i + 1;
+    }
+    return vals;
+}
+
+fn Main(): Int {
+    let names: Array<String> = [
+        "RNX_SYSROOT",
+        "RNX_JOBS",
+        "RNX_MEMORY_CAP",
+        "RNX_CPU_VERSIONS",
+        "RNX_REGISTRY",
+        "RNX_TOKEN",
+        "RNX_DENY_PERF_LINTS",
+        "RNX_SHOW_PERF_NOTES",
+        "RNX_VENDOR_DIR",
+        "RNX_BACKTRACE",
+        "RNX_PREFER_NATIVE",
+        "RNX_RUST_LTO",
+        "RNX_RUST_LTO_MODE",
+        "RNX_MESH_TOKEN",
+        "RNX_OCI_PUSH_TOKEN",
+        "RNX_OCI_PUSH_USERNAME",
+        "RNX_RUST_BRIDGE_OCI",
+        "RNX_OCI_PUSH_URL",
+        "RNX_SYSROOT_OCI",
+        "RNX_WORKER",
+        "RNX_MESH",
+        "NO_COLOR",
+        "TERM",
+        "CLICOLOR"];
+        let presentNames: Array<String> = [];
+        let presentVals: Array<String> = [];
+        let i = 0;
+        while i < names.length() {
+            if Env.has(names[i]) {
+                presentNames.push(names[i]);
+                presentVals.push(Env.get(names[i]));
+            }
+            i = i + 1;
+        }
+    let argv = Env.args();
+    let cwd = Env.cwd();
+    let binaryPath = argv.length() > 0? argv[0]: "rnx";
+    let vendor = Env.get("RNX_VENDOR_DIR");
+    let stdlibKind = "registry cache";
+    let stdlibPath = "";
+    if vendor.trim().length() > 0 && !(argv.length() > 1 && argv[1] == "__matrix") {
+        stdlibKind = "vendor directory";
+        stdlibPath = vendor;
+    } else {
+        let scriptPath = binaryPath;
+        if !scriptPath.startsWith("/") {
+            scriptPath = cwd + "/" + scriptPath;
+        }
+        let dir = scriptPath;
+        let depth = 0;
+        while depth < 8 {
+            let slash = -1;
+            let ci = 0;
+            while ci < dir.length() {
+                if dir.charCodeAt(ci) == 47 {
+                    slash = ci;
+                }
+                ci = ci + 1;
+            }
+            if slash <= 0 {
+                break;
+            }
+            dir = dir.slice(0, slash);
+            let candidate = dir + "/compiler/stdlib/src";
+            if fs.exists(candidate + "/app/Project.config") {
+                stdlibKind = "source checkout";
+                stdlibPath = candidate;
+                break;
+            }
+            depth = depth + 1;
+        }
+    }
+    let ccDriver = Env.get("RNX_CC");
+    if ccDriver.length() == 0 {
+        ccDriver = Env.get("CC");
+    }
+    if ccDriver.length() == 0 {
+        ccDriver = "cc";
+    }
+    let probe = Process.run(ccDriver, ["-print-sysroot"]);
+    let hostRoot = "/";
+    if probe.exitCode == 0 {
+        let text = probe.stdoutText().trim();
+        if text.length() > 0 {
+            hostRoot = text;
+        }
+    }
+    if argv.length() >= 4 && argv[1] == "__matrix" {
+        let outDir = argv[2];
+        let casesText = fs.readText(argv[3]).unwrap();
+        let lines = casesText.split("\n");
+        let results: Array<String> = [];
+        let li = 0;
+        while li < lines.length() {
+            let line = lines[li];
+            if line.length() > 0 {
+                let fields = line.split("\t");
+                let caseArgs: Array<String> = ["rnx"];
+                let fj = 1;
+                while fj < fields.length() {
+                    caseArgs.push(fields[fj]);
+                    fj = fj + 1;
+                }
+                let caseInput = new CliInput(caseArgs, fields[0], false, presentNames, presentVals, "rnx", stdlibKind, stdlibPath, "", "", "", "x86_64-unknown-linux-gnu", "llvm23", hostRoot);
+                let caseOutcome = runCli(caseInput);
+                fs.writeText(outDir + "/" + li.toString() + ".stdout", caseOutcome.stdout, .Overwrite);
+                fs.writeText(outDir + "/" + li.toString() + ".stderr", caseOutcome.stderr, .Overwrite);
+                results.push(li.toString() + "\t" + caseOutcome.code.toString());
+            }
+            li = li + 1;
+        }
+        fs.writeText(outDir + "/results.txt", results.join("\n") + "\n", .Overwrite);
+        return 0;
+    }
+    let input = new CliInput(argv, cwd, false, presentNames, presentVals, binaryPath, stdlibKind, stdlibPath, "", "", "", "x86_64-unknown-linux-gnu", "llvm23", hostRoot);
+    let outcome = runCli(input);
+    if outcome.stdout.length() > 0 {
+        print!("{}", outcome.stdout);
+    }
+    if outcome.stderr.length() > 0 {
+        eprint!("{}", outcome.stderr);
+    }
+    return outcome.code;
+}

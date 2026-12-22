@@ -1,0 +1,472 @@
+import fs from "@std/fs";
+import { parseModule } from "../parser/lib";
+import { Module } from "../lexer/lib";
+import {
+    expandAll,
+    desugarModule
+} from "../desugar/lib";
+import { check } from "../semantic/lib";
+import {
+    Span,
+    Code,
+    Diagnostic,
+    JsonDiagnostic,
+    diagnosticsToJson,
+    lineCol,
+    AuraTheme,
+    TreeHook,
+    ContextLine,
+    render
+} from "../diagnostics/lib";
+import {
+    loadProjectConfig,
+    findProjectRoot,
+    ProjectConfig,
+    ModuleGraph
+} from "../modules/lib";
+import {
+    buildGraph
+} from "../modules/lib";
+import {
+    DocModuleDoc,
+    DocProject,
+    DocInput,
+    generatePackageDocs,
+    collectModule,
+    modulesToJson
+} from "../doc/lib";
+import {
+    ParsedArgs,
+    hasOpt,
+    optVal,
+    posAll,
+    posFirst
+} from "./parse";
+import {
+    CliOutcome,
+    HostRequest,
+    unsupportedOutcome
+} from "./seam";
+import {
+    displayPath,
+    explainCode
+} from "./commands";
+
+fn parentDirOf(p: String): String {
+    let idx = -1;
+    let i = 0;
+    while i < p.length() {
+        if p.charCodeAt(i) == 47 {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if idx > 0 {
+        return p.slice(0, idx);
+    }
+    return ".";
+}
+
+fn fileStemOf(p: String): String {
+    let base = p;
+    let idx = -1;
+    let i = 0;
+    while i < p.length() {
+        if p.charCodeAt(i) == 47 {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if idx >= 0 {
+        base = p.slice(idx + 1, p.length());
+    }
+    let dot = -1;
+    let j = 0;
+    while j < base.length() {
+        if base.charCodeAt(j) == 46 {
+            dot = j;
+        }
+        j = j + 1;
+    }
+    if dot > 0 {
+        return base.slice(0, dot);
+    }
+    return base;
+}
+
+fn splitLinesLocal(s: String): Array<String> {
+    if s.length() == 0 {
+        return[];
+    }
+    let parts = s.split("\n");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < parts.length {
+        let line = parts[i];
+        if line.length() > 0 && line.charCodeAt(line.length() - 1) == 13 {
+            line = line.slice(0, line.length() - 1);
+        }
+        out.push(line);
+        i = i + 1;
+    }
+    if s.endsWith("\n") && out.length() > 0 {
+        let trimmed: Array<String> = [];
+        let ti = 0;
+        while ti < out.length() - 1 {
+            trimmed.push(out[ti]);
+            ti = ti + 1;
+        }
+        out = trimmed;
+    }
+    return out;
+}
+
+fn diagSortCmp(a: Diagnostic, b: Diagnostic): Int {
+    let ca = a.code.asStr();
+    let cb = b.code.asStr();
+    if ca != cb {
+        if ca < cb {
+            return -1;
+        }
+        return 1;
+    }
+    if a.message == b.message {
+        return 0;
+    }
+    if a.message < b.message {
+        return -1;
+    }
+    return 1;
+}
+
+fn sortDiagsByCodeMsg(diags: Array<Diagnostic>): Void {
+    let i = 1;
+    while i < diags.length() {
+        let cur = diags[i];
+        let j = i - 1;
+        while j >= 0 && diagSortCmp(diags[j], cur) > 0 {
+            diags[j + 1] = diags[j];
+            j = j - 1;
+        }
+        diags[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn isWarningCode(c: Code): Bool {
+    return c.isWarning();
+}
+
+fn renderDiagText(d: Diagnostic, display: String, src: String): String {
+    let line = 1;
+    let col = 1;
+    let start = 0;
+    if d.span != null {
+        start = (d.span as Span).start;
+    }
+    let lc = lineCol(src, start);
+    line = lc.line;
+    col = lc.col;
+    let label = "error";
+    if d.code.isPerfNote() {
+        label = "note";
+    } else if d.code.isWarning() {
+        label = "warning";
+    }
+    let lines = splitLinesLocal(src);
+    let idx = line - 1;
+    let context: Array<ContextLine> = [];
+    if idx > 0 && idx - 1 < lines.length() {
+        context.push(ContextLine(line - 1, lines[idx - 1]));
+    }
+    if idx >= 0 && idx < lines.length() {
+        context.push(ContextLine(line, lines[idx]));
+    }
+    if idx + 1 < lines.length() {
+        context.push(ContextLine(line + 1, lines[idx + 1]));
+    }
+    let pointerCol = col - 1;
+    if idx >= 0 && idx < lines.length() && pointerCol > lines[idx].length() {
+        pointerCol = lines[idx].length();
+    }
+    if pointerCol < 0 {
+        pointerCol = 0;
+    }
+    let footer: String? = null;
+    let footer2: String? = null;
+    if d.hint != null {
+        footer = "note: " + (d.hint as String);
+    } else {
+        let ex = explainCode(d.code.asStr());
+        if ex.length() > 0 {
+            footer2 = "fix: " + ex[1].replaceAll("`", "");
+        }
+    }
+    let hook = new TreeHook(label + "[" + d.code.asStr() + "]: " + d.message, display + ":" + line.toString() + ":" + col.toString(), context, line, pointerCol, null, null, footer, footer2, [], 0);
+    return render(AuraTheme.plain(), hook);
+}
+
+fn projectEntryFor(cwd: String): Array<String> {
+    let rootNullable = findProjectRoot(cwd);
+    if rootNullable == null {
+        return[];
+    }
+    let root = rootNullable as String;
+    let cfgRes = loadProjectConfig(root);
+    if cfgRes.isErr() {
+        return[];
+    }
+    let cfgNullable = cfgRes.unwrap();
+    if cfgNullable == null {
+        return[];
+    }
+    let cfg = cfgNullable as ProjectConfig;
+    return[cfg.mainPath(root), cfg.name];
+}
+
+fn runCheck(parsed: ParsedArgs, cwd: String, verbose: Bool, quiet: Bool): CliOutcome {
+    let json = hasOpt(parsed, "json");
+    if hasOpt(parsed, "expand_macros") {
+        return unsupportedOutcome(new HostRequest("spawn", "check --expand-macros", ["expand-macros=true"]));
+    }
+    let stderrParts: Array<String> = [];
+    if verbose {
+        stderrParts.push("rnx: checking " + posAll(parsed, "paths").length().toString() + " path(s)\n");
+    }
+    let pathArgs = posAll(parsed, "paths");
+    let entries: Array<String> = [];
+    let names: Array<String> = [];
+    if pathArgs.length() == 0 {
+        if hasOpt(parsed, "package") {
+            return unsupportedOutcome(new HostRequest("spawn", "check --package", ["package=" + optVal(parsed, "package")]));
+        }
+        let pe = projectEntryFor(cwd);
+        if pe.length() == 0 {
+            return new CliOutcome(1, "", "error: error[E108]: No file specified and no Project.config found\n");
+        }
+        entries.push(pe[0]);
+        names.push(pe[1]);
+    } else {
+        let i = 0;
+        while i < pathArgs.length() {
+            let p = pathArgs[i];
+            if !fs.exists(p) {
+                return new CliOutcome(1, "", "path not found: " + p + "\n");
+            }
+            if fs.isDir(p) {
+                let pe = projectEntryFor(p);
+                if pe.length() == 0 {
+                    return new CliOutcome(1, "", "error: error[E108]: No file specified and no Project.config found\n");
+                }
+                entries.push(pe[0]);
+                names.push(pe[1]);
+            } else {
+                entries.push(p);
+                let rootNullable = findProjectRoot(parentDirOf(p));
+                let nm = fileStemOf(p);
+                if rootNullable != null {
+                    let cfgRes = loadProjectConfig(rootNullable as String);
+                    if cfgRes.isOk() && cfgRes.unwrap() != null {
+                        nm = (cfgRes.unwrap() as ProjectConfig).name;
+                    }
+                }
+                names.push(nm);
+            }
+            i = i + 1;
+        }
+    }
+    let items: Array<JsonDiagnostic> = [];
+    let mutFailed = false;
+    let pendingOk: Array<String> = [];
+    let ei = 0;
+    while ei < entries.length() {
+        let entry = entries[ei];
+        let display = displayPath(entry, cwd);
+        let readRes = fs.readText(entry);
+        if readRes.isErr() {
+            return new CliOutcome(1, "", "error[E108]: cannot read `" + entry + "`: " + "No such file or directory (os error 2)\n");
+        }
+        let src = readRes.unwrap();
+        let diags: Array<Diagnostic> = [];
+        let parsedRes = parseModule(src);
+        if parsedRes.isErr() {
+            switch parsedRes {
+                case.Err(e): diags.push(e);
+                case.Ok(m): pass;
+            }
+        } else {
+            let modCore: Module = parsedRes.unwrap();
+            let wi0 = 0;
+            while wi0 < modCore.warnings.length() {
+                diags.push(modCore.warnings[wi0]);
+                wi0 = wi0 + 1;
+            }
+            let expandDiags = expandAll(modCore, parentDirOf(entry));
+            let hasErr = false;
+            let wi = 0;
+            while wi < expandDiags.length() {
+                diags.push(expandDiags[wi]);
+                if !expandDiags[wi].code.isWarning() {
+                    hasErr = true;
+                }
+                wi = wi + 1;
+            }
+            if !hasErr {
+                let d2 = desugarModule(modCore);
+                let di = 0;
+                while di < d2.length() {
+                    diags.push(d2[di]);
+                    di = di + 1;
+                }
+                let d3 = check(modCore);
+                let dj = 0;
+                while dj < d3.length() {
+                    diags.push(d3[dj]);
+                    dj = dj + 1;
+                }
+            }
+        }
+        let warnings: Array<Diagnostic> = [];
+        let errors: Array<Diagnostic> = [];
+        let di = 0;
+        while di < diags.length() {
+            if diags[di].code.isWarning() {
+                warnings.push(diags[di]);
+            } else {
+                errors.push(diags[di]);
+            }
+            di = di + 1;
+        }
+        sortDiagsByCodeMsg(warnings);
+        sortDiagsByCodeMsg(errors);
+        let shown = errors.length() > 0? errors: warnings;
+        let shownIsErr = errors.length() > 0;
+        let si = 0;
+        while si < shown.length() {
+            let d = shown[si];
+            let start = 0;
+            if d.span != null {
+                start = (d.span as Span).start;
+            }
+            let lc = lineCol(src, start);
+            if json {
+                items.push(new JsonDiagnostic(display, lc.line, lc.col, d.code.asStr(), d.code.isWarning()? "warning": "error", d.message));
+            } else {
+                stderrParts.push(renderDiagText(d, display, src));
+            }
+            si = si + 1;
+        }
+        if shownIsErr {
+            mutFailed = true;
+        } else {
+            pendingOk.push(names[ei]);
+        }
+        ei = ei + 1;
+    }
+    if !json && !quiet && !mutFailed {
+        let i = 0;
+        while i < pendingOk.length() {
+            stderrParts.push("Checked " + pendingOk[i] + " (ok)\n");
+            i = i + 1;
+        }
+    }
+    let stdout = json? diagnosticsToJson(items) + "\n": "";
+    return new CliOutcome(mutFailed? 1: 0, stdout, stderrParts.join(""));
+}
+
+fn runDoc(parsed: ParsedArgs, cwd: String): CliOutcome {
+    if hasOpt(parsed, "serve") {
+        return unsupportedOutcome(new HostRequest("transport", "doc --serve", ["serve=true"]));
+    }
+    if hasOpt(parsed, "open") {
+        return unsupportedOutcome(new HostRequest("spawn", "doc --open", ["open=true"]));
+    }
+    if hasOpt(parsed, "stdlib") {
+        return unsupportedOutcome(new HostRequest("spawn", "doc --stdlib", ["stdlib=true"]));
+    }
+    if hasOpt(parsed, "package") {
+        return unsupportedOutcome(new HostRequest("spawn", "doc --package", ["package=" + optVal(parsed, "package")]));
+    }
+    let pe = projectEntryFor(cwd);
+    if pe.length() == 0 {
+        return new CliOutcome(1, "", "error[E108]: no project found; run `rnx doc` inside a project or workspace\n");
+    }
+    let rootNullable = findProjectRoot(cwd);
+    let root = rootNullable as String;
+    let cfgRes = loadProjectConfig(root);
+    if cfgRes.isErr() || cfgRes.unwrap() == null {
+        return new CliOutcome(1, "", "error[E108]: No file specified and no Project.config found\n");
+    }
+    let cfg = cfgRes.unwrap() as ProjectConfig;
+    let entry = cfg.mainPath(root);
+    let includePrivate = hasOpt(parsed, "all");
+    let outRoot = root + "/target/doc";
+    let outcome = tryDocGenerate(cfg, entry, root, outRoot, includePrivate, hasOpt(parsed, "json"), hasOpt(parsed, "no_deps"));
+    return outcome;
+}
+
+fn tryDocGenerate(cfg: ProjectConfig, entry: String, root: String, outRoot: String, includePrivate: Bool, json: Bool, _noDeps: Bool): CliOutcome {
+    let graphOutcome = buildGraph(entry);
+    if graphOutcome.errors.length() > 0 {
+        let d = graphOutcome.errors[0];
+        return new CliOutcome(1, "", d.toString() + "\n");
+    }
+    let graphNullable = graphOutcome.graph;
+    if graphNullable == null {
+        return new CliOutcome(1, "", "error[E108]: cannot read `" + entry + "`: No such file or directory (os error 2)\n");
+    }
+    let graph = graphNullable as ModuleGraph;
+    let project = new DocProject(cfg.name, cfg.version, cfg.description);
+    let inputs: Array<DocInput> = [];
+    let files = graph.files;
+    let i = 0;
+    while i < files.length() {
+        let f = files[i];
+        if f.path.endsWith(".rnx") && (f.path.startsWith(root + "/") || f.path == root) {
+            let modName = f.key.length() == 0? cfg.name: f.key;
+            inputs.push(new DocInput(modName, f.module));
+        }
+        i = i + 1;
+    }
+    if json {
+        let mk = fs.mkdirAll(outRoot);
+        if mk.isErr() {
+            return new CliOutcome(1, "", "error[E108]: cannot write " + outRoot + "\n");
+        }
+        let docs: Array<DocModuleDoc> = [];
+        let j = 0;
+        while j < inputs.length() {
+            docs.push(collectModule(inputs[j].name, inputs[j].module, includePrivate));
+            j = j + 1;
+        }
+        sortDocsByName(docs);
+        let outPath = outRoot + "/api.json";
+        let w = fs.writeText(outPath, modulesToJson(docs), .Overwrite);
+        if w.isErr() {
+            return new CliOutcome(1, "", "error[E108]: cannot write " + outPath + "\n");
+        }
+        return new CliOutcome(0, "Docs written to " + outPath + ".\n", "");
+    }
+    try {
+        generatePackageDocs(project, inputs, outRoot, includePrivate);
+    } catch (err) {
+        return new CliOutcome(1, "", "error[E108]: " + (err as String) + "\n");
+    }
+    return new CliOutcome(0, "Docs written to " + outRoot + "/index.html.\n", "");
+}
+
+fn sortDocsByName(docs: Array<DocModuleDoc>): Void {
+    let i = 0;
+    while i < docs.length() {
+        let j = i + 1;
+        while j < docs.length() {
+            if docs[j].name < docs[i].name {
+                let tmp = docs[i];
+                docs[i] = docs[j];
+                docs[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}

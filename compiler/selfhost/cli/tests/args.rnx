@@ -1,0 +1,212 @@
+import {
+    makeInput,
+    runCli,
+    parseArgv,
+    hasOpt,
+    optVal,
+    optAll,
+    posAll,
+    posFirst,
+    parseMemoryCapError,
+    parseU64Error
+} from "../lib";
+
+fn okParse(argv: Array<String>): Bool {
+    let r = parseArgv(argv, [], []);
+    return r.status == "ok";
+}
+
+test fn cpuVersionsFlagParsesOnBuildRunTest() {
+    let get = (argv: Array<String>): String => {
+        let r = parseArgv(argv, [], []);
+        assert(r.status == "ok", "expected ok parse");
+        return optVal(r.parsed, "cpu_versions");
+    };
+    assert(get(["rnx", "build"]) == "", "build default must be empty");
+    assert(get(["rnx", "build", "--cpu-versions", "fat"]) == "fat", "build fat");
+    assert(get(["rnx", "build", "--cpu-versions", "baseline"]) == "baseline", "build baseline");
+    assert(get(["rnx", "run", "--cpu-versions", "baseline"]) == "baseline", "run baseline");
+    assert(get(["rnx", "test", "--cpu-versions", "fat"]) == "fat", "test fat");
+    let bad = parseArgv(["rnx", "build", "--cpu-versions", "bogus"], [], []);
+    assert(bad.status == "error" && bad.code == 2, "bogus cpu-versions must error");
+    let envR = parseArgv(["rnx", "build"], ["RNX_CPU_VERSIONS"], ["baseline"]);
+    assert(envR.status == "ok" && optVal(envR.parsed, "cpu_versions") == "baseline", "env cpu-versions must apply");
+}
+
+test fn cachePruneCargoFlagsParseAndDefaultOff() {
+    let r = parseArgv(["rnx", "cache", "prune"], [], []);
+    assert(r.status == "ok", "prune must parse");
+    assert(!hasOpt(r.parsed, "cargo"), "cargo defaults off");
+    assert(!hasOpt(r.parsed, "cargo_target_dir"), "cargo-target-dir defaults off");
+    let r2 = parseArgv(["rnx", "cache", "prune", "--cargo", "--dry-run", "--cargo-target-dir", "/tmp/example-target"], [], []);
+    assert(r2.status == "ok", "prune with cargo must parse");
+    assert(hasOpt(r2.parsed, "cargo"), "cargo on");
+    assert(hasOpt(r2.parsed, "dry_run"), "dry-run on");
+    assert(optVal(r2.parsed, "cargo_target_dir") == "/tmp/example-target", "cargo target dir value");
+    let r3 = parseArgv(["rnx", "cache", "prune", "--cargo-target-dir", "/tmp/x"], [], []);
+    assert(r3.status == "error" && r3.code == 2, "cargo-target-dir requires cargo");
+    assert(r3.stderr == "error: the following required arguments were not provided:\n  --cargo\n\nUsage: rnx cache prune --cargo --cargo-target-dir <DIR>\n\nFor more information, try '--help'.\n", "requires message: " + r3.stderr);
+}
+
+test fn cacheGcAndVerifyFlagsParse() {
+    let r = parseArgv(["rnx", "cache", "gc"], [], []);
+    assert(r.status == "ok" && !hasOpt(r.parsed, "max_size_mb") && !hasOpt(r.parsed, "max_age_days") && !hasOpt(r.parsed, "dry_run"), "gc defaults");
+    let r2 = parseArgv(["rnx", "cache", "gc", "--max-size", "512", "--max-age-days", "30", "--dry-run"], [], []);
+    assert(r2.status == "ok", "gc parses");
+    assert(optVal(r2.parsed, "max_size_mb") == "512", "max-size value");
+    assert(optVal(r2.parsed, "max_age_days") == "30", "max-age-days value");
+    assert(hasOpt(r2.parsed, "dry_run"), "gc dry-run");
+    let r3 = parseArgv(["rnx", "cache", "verify"], [], []);
+    assert(r3.status == "ok" && !hasOpt(r3.parsed, "dry_run"), "verify default");
+    let r4 = parseArgv(["rnx", "cache", "verify", "--dry-run"], [], []);
+    assert(r4.status == "ok" && hasOpt(r4.parsed, "dry_run"), "verify dry-run");
+}
+
+test fn versionFastPathExactOnly() {
+    let v = runCli(makeInput(["rnx", "-V"], "."));
+    assert(v.code == 0 && v.stdout == "rnx 0.5.1\n", "short version fast path");
+    let extra = runCli(makeInput(["rnx", "--version", "extra"], "."));
+    assert(extra.code == 0 && extra.stdout.startsWith("rnx 0.5.1\n"), "clap long version with extra token");
+    let vv = runCli(makeInput(["rnx", "-V", "-V"], "."));
+    assert(vv.code == 0 && vv.stdout == "rnx 0.5.1\n", "double -V");
+    let buildV = runCli(makeInput(["rnx", "build", "-V"], "."));
+    assert(buildV.code == 2, "build -V must error");
+    let combined = runCli(makeInput(["rnx", "-vV"], "."));
+    assert(combined.code == 0 && combined.stdout == "rnx 0.5.1\n", "combined -vV");
+}
+
+test fn helpAndVersionPrecedence() {
+    let h = runCli(makeInput(["rnx", "build", "--help", "--bogus"], "."));
+    assert(h.code == 0 && h.stdout.startsWith("Compile package or file into a native binary\n"), "help wins over later bogus");
+    let e = runCli(makeInput(["rnx", "build", "--bogus", "--help"], "."));
+    assert(e.code == 2, "bogus before help errors");
+    let dup = runCli(makeInput(["rnx", "-vvv", "--help"], "."));
+    assert(dup.code == 2 && dup.stderr.startsWith("error: the argument '--verbose' cannot be used multiple times\n"), "duplicate before help");
+    let conflictHelp = runCli(makeInput(["rnx", "--prefer-system", "--prefer-bundled", "--help"], "."));
+    assert(conflictHelp.code == 0, "help wins over conflict");
+}
+
+test fn equalsAndCombinedShorts() {
+    assert(okParse(["rnx", "build", "--jobs=3"]), "equals jobs");
+    assert(okParse(["rnx", "build", "-pfoo"]), "attached short value");
+    assert(okParse(["rnx", "build", "-O2"]), "attached -O value");
+    assert(okParse(["rnx", "build", "--memory-cap", "10KB"]), "memory cap suffix");
+    let r = parseArgv(["rnx", "build", "--jobs=abc"], [], []);
+    assert(r.status == "error" && r.stderr == "error: invalid value 'abc' for '--jobs <JOBS>': invalid digit found in string\n\nFor more information, try '--help'.\n", "jobs invalid message: " + r.stderr);
+    let r2 = parseArgv(["rnx", "build", "--memory-cap="], [], []);
+    assert(r2.status == "error" && r2.stderr == "error: invalid value '' for '--memory-cap <MEMORY_CAP>': memory cap must not be empty\n\nFor more information, try '--help'.\n", "memory cap empty: " + r2.stderr);
+    let r3 = parseArgv(["rnx", "build", "--memory-cap", "10XB"], [], []);
+    assert(r3.status == "error" && r3.stderr.indexOf("bad memory cap suffix `XB`") >= 0, "memory cap suffix: " + r3.stderr);
+}
+
+test fn memoryCapParser() {
+    assert(parseMemoryCapError("") == "memory cap must not be empty", "empty");
+    assert(parseMemoryCapError("1024") == "", "plain");
+    assert(parseMemoryCapError("10KB") == "", "KB");
+    assert(parseMemoryCapError("10XB").startsWith("bad memory cap suffix `XB`"), "bad suffix");
+    assert(parseMemoryCapError("xyz") == "bad memory cap `xyz`", "bad number");
+    assert(parseMemoryCapError("99999999999999999999999GB").indexOf("memory cap `") >= 0, "overflow or bad");
+}
+
+test fn u64ParserMessages() {
+    assert(parseU64Error("") == "cannot parse integer from empty string", "empty u64");
+    assert(parseU64Error("abc") == "invalid digit found in string", "invalid u64");
+    assert(parseU64Error("18446744073709551616") == "number too large to fit in target type", "overflow u64");
+    assert(parseU64Error("+5") == "", "plus u64");
+}
+
+test fn unknownSubcommandTips() {
+    let r = runCli(makeInput(["rnx", "buil"], "."));
+    assert(r.code == 2 && r.stderr == "error: unrecognized subcommand 'buil'\n\n  tip: a similar subcommand exists: 'build'\n\nUsage: rnx [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n", "buil tip: " + r.stderr);
+    let r2 = runCli(makeInput(["rnx", "boguscmd"], "."));
+    assert(r2.code == 2 && r2.stderr == "error: unrecognized subcommand 'boguscmd'\n\nUsage: rnx [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n", "boguscmd: " + r2.stderr);
+}
+
+test fn conflictMessages() {
+    let r = runCli(makeInput(["rnx", "--prefer-system", "--prefer-bundled", "fmt"], "."));
+    assert(r.code == 2 && r.stderr == "error: the argument '--prefer-system' cannot be used with '--prefer-bundled'\n\nUsage: rnx --prefer-system\n\nFor more information, try '--help'.\n", "prefer conflict: " + r.stderr);
+    let r2 = runCli(makeInput(["rnx", "doc", "--json", "--serve"], "."));
+    assert(r2.code == 2 && r2.stderr == "error: the argument '--json' cannot be used with '--serve'\n\nUsage: rnx doc --json\n\nFor more information, try '--help'.\n", "doc conflict: " + r2.stderr);
+}
+
+test fn missingRequiredMessages() {
+    let r = runCli(makeInput(["rnx", "completions"], "."));
+    assert(r.code == 2 && r.stderr == "error: the following required arguments were not provided:\n  <SHELL>\n\nUsage: rnx completions <SHELL>\n\nFor more information, try '--help'.\n", "completions missing: " + r.stderr);
+    let r2 = runCli(makeInput(["rnx", "x"], "."));
+    assert(r2.code == 2 && r2.stderr == "error: the following required arguments were not provided:\n  <PACKAGE>\n\nUsage: rnx x <PACKAGE> [BIN] [-- <ARGS>...]\n\nFor more information, try '--help'.\n", "x missing: " + r2.stderr);
+    let r3 = runCli(makeInput(["rnx", "bindgen"], "."));
+    assert(r3.code == 2 && r3.stderr.indexOf("--native-lib <NATIVE_LIB>") >= 0, "bindgen missing lists native-lib");
+}
+
+test fn dashDashHandling() {
+    let r = runCli(makeInput(["rnx", "--", "build"], "."));
+    assert(r.code == 2 && r.stderr == "error: unexpected argument 'build' found\n\n  tip: subcommand 'build' exists; to use it, remove the '--' before it\n\nUsage: rnx [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n", "dashdash subcommand: " + r.stderr);
+    let r2 = parseArgv(["rnx", "run", "file.rnx", "--", "--help", "x"], [], []);
+    assert(r2.status == "ok", "run trailing args parse");
+    assert(posAll(r2.parsed, "args").length() == 2 && posAll(r2.parsed, "args")[0] == "--help", "trailing args captured");
+    assert(posFirst(r2.parsed, "path") == "file.rnx", "run path positional");
+}
+
+test fn optValueAndMultiForms() {
+    let r = parseArgv(["rnx", "build", "--deny-perf-lints"], [], []);
+    assert(r.status == "ok" && optVal(r.parsed, "deny_perf_lints") == "ALL", "bare deny means ALL");
+    let r2 = parseArgv(["rnx", "build", "--deny-perf-lints", "P201"], [], []);
+    assert(r2.status == "ok" && optVal(r2.parsed, "deny_perf_lints") == "ALL" && posFirst(r2.parsed, "path") == "P201", "deny does not consume next");
+    let r3 = parseArgv(["rnx", "test", "--related", "a", "b", "--list"], [], []);
+    assert(r3.status == "ok" && optAll(r3.parsed, "related").length() == 2, "related multi");
+    let r4 = parseArgv(["rnx", "test", "--related"], [], []);
+    assert(r4.status == "error" && r4.stderr == "error: a value is required for '--related <FILE>...' but none was supplied\n\nFor more information, try '--help'.\n", "related missing: " + r4.stderr);
+}
+
+test fn unexpectedValueForFlag() {
+    let r = runCli(makeInput(["rnx", "fmt", "--check=true"], "."));
+    assert(r.code == 2 && r.stderr == "error: unexpected value 'true' for '--check' found; no more were expected\n\nUsage: rnx fmt --check [PATHS]...\n\nFor more information, try '--help'.\n", "unexpected value: " + r.stderr);
+}
+
+test fn helpSubcommandForms() {
+    let r = runCli(makeInput(["rnx", "help", "build"], "."));
+    assert(r.code == 0 && r.stdout.startsWith("Compile package or file into a native binary\n"), "help build");
+    let r2 = runCli(makeInput(["rnx", "help", "help"], "."));
+    assert(r2.code == 0 && r2.stdout == "Print this message or the help of the given subcommand(s)\n\nUsage: rnx help [COMMAND]...\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n", "help help: " + r2.stdout);
+    let r3 = runCli(makeInput(["rnx", "cache", "help", "prune"], "."));
+    assert(r3.code == 0 && r3.stdout.startsWith("Prune least-recently-used"), "cache help prune");
+    let r4 = runCli(makeInput(["rnx", "help", "bogus"], "."));
+    assert(r4.code == 2, "help bogus errors");
+}
+
+test fn parentWithoutSubcommandPrintsHelpToStderr() {
+    let r = runCli(makeInput(["rnx", "cache"], "."));
+    assert(r.code == 2 && r.stderr.startsWith("Inspect and prune the build cache"), "cache bare prints help to stderr");
+    assert(r.stdout == "", "cache bare stdout empty");
+}
+
+test fn globalFlagsAfterSubcommand() {
+    let r = parseArgv(["rnx", "fmt", "--verbose", "--quiet"], [], []);
+    assert(r.status == "ok" && hasOpt(r.parsed, "verbose") && hasOpt(r.parsed, "quiet"), "globals after subcommand");
+    let r2 = parseArgv(["rnx", "--color", "never", "fmt", "--color=never"], [], []);
+    assert(r2.status == "error" && r2.stderr.indexOf("cannot be used multiple times") >= 0, "global before and after subcommand duplicates");
+}
+
+test fn backtraceValidation() {
+    let r = runCli(makeInput(["rnx", "--backtrace", "bogus", "check"], "."));
+    assert(r.code == 2 && r.stderr == "error: invalid --backtrace 'bogus'; expected off, auto, on, or full\n", "backtrace: " + r.stderr);
+}
+
+test fn printFlag() {
+    let r = runCli(makeInput(["rnx", "--print", "bogus"], "."));
+    assert(r.code == 2 && r.stderr == "error: unsupported --print bogus; expected `sysroot`\n", "print bogus: " + r.stderr);
+    let r2 = runCli(makeInput(["rnx", "--print", "sysroot"], "."));
+    assert(r2.code == 0 && r2.stdout == "/\n", "print sysroot host: " + r2.stdout);
+}
+
+test fn enumInvalidValueTips() {
+    let r = runCli(makeInput(["rnx", "--color", "bogus"], "."));
+    assert(r.code == 2 && r.stderr == "error: invalid value 'bogus' for '--color <WHEN>'\n  [possible values: auto, always, never]\n\nFor more information, try '--help'.\n", "color bogus: " + r.stderr);
+    let r2 = runCli(makeInput(["rnx", "run", "--cpu-versions=Fat"], "."));
+    assert(r2.code == 2 && r2.stderr.indexOf("a similar value exists: 'fat'") >= 0, "Fat tip: " + r2.stderr);
+}
+
+test fn tierValidator() {
+    let r = runCli(makeInput(["rnx", "target", "list", "--tier", "9"], "."));
+    assert(r.code == 2 && r.stderr == "error: invalid value '9' for '--tier <TIER>': tier must be 1, 2, or 3\n\nFor more information, try '--help'.\n", "tier: " + r.stderr);
+}

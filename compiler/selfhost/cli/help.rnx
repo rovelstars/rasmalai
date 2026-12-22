@@ -1,0 +1,391 @@
+import {
+    OptSpec,
+    PosSpec,
+    CmdSpec,
+    globalOptions,
+    rootCommands
+} from "./spec";
+
+fn envOf(names: Array<String>, vals: Array<String>, key: String): String {
+    let i = 0;
+    while i < names.length() {
+        if names[i] == key {
+            return vals[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn hasEnv(names: Array<String>, key: String): Bool {
+    let i = 0;
+    while i < names.length() {
+        if names[i] == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn padRight(s: String, n: Int): String {
+    let out = s;
+    while out.length() < n {
+        out = out + " ";
+    }
+    return out;
+}
+
+fn optInvocation(o: OptSpec): String {
+    let s = "";
+    if o.longName.length() > 0 {
+        s = "--" + o.longName;
+        if o.shortName.length() > 0 {
+            s = "-" + o.shortName + ", " + s;
+        }
+    } else {
+        s = "-" + o.shortName;
+    }
+    if o.kind == 1 {
+        s = s + " <" + o.vname + ">";
+    } else if o.kind == 2 {
+        s = s + "[=<" + o.vname + ">]";
+    } else if o.kind == 3 {
+        s = s + " <" + o.vname + ">...";
+    }
+    return s;
+}
+
+fn optUsageForm(o: OptSpec): String {
+    let s = "";
+    if o.longName.length() > 0 {
+        s = "--" + o.longName;
+    } else {
+        s = "-" + o.shortName;
+    }
+    if o.kind == 1 {
+        s = s + " <" + o.vname + ">";
+    } else if o.kind == 2 {
+        s = s + "[=<" + o.vname + ">]";
+    } else if o.kind == 3 {
+        s = s + " <" + o.vname + ">...";
+    }
+    return s;
+}
+
+fn posDisplay(p: PosSpec): String {
+    let core = "";
+    if p.required {
+        core = "<" + p.vname + ">";
+    } else {
+        core = "[" + p.vname + "]";
+    }
+    if p.variadic {
+        core = core + "...";
+    }
+    return core;
+}
+
+fn usageLine(cmd: CmdSpec): String {
+    let parts: Array<String> = ["rnx"];
+    if cmd.path.length() > 0 {
+        parts.push(cmd.path);
+    }
+    parts.push("[OPTIONS]");
+    let i = 0;
+    while i < cmd.opts.length() {
+        let o = cmd.opts[i];
+        if o.required && !o.hidden {
+            parts.push(optUsageForm(o));
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < cmd.poss.length() {
+        let p = cmd.poss[j];
+        if p.lastFlag {
+            parts.push("[-- <" + p.vname + ">...]");
+        } else {
+            parts.push(posDisplay(p));
+        }
+        j = j + 1;
+    }
+    if cmd.subs.length() > 0 {
+        if cmd.subKind == 1 {
+            parts.push("<COMMAND>");
+        } else if cmd.subKind == 2 {
+            parts.push("[COMMAND]");
+        }
+    }
+    return parts.join(" ");
+}
+
+fn rootUsageLine(): String {
+    return "rnx [OPTIONS] [COMMAND]";
+}
+
+fn annotations(o: OptSpec, envNames: Array<String>, envVals: Array<String>): Array<String> {
+    let parts: Array<String> = [];
+    if o.defVal.length() > 0 {
+        parts.push("[default: " + o.defVal + "]");
+    }
+    if o.envName.length() > 0 {
+        parts.push("[env: " + o.envName + "=" + envOf(envNames, envVals, o.envName) + "]");
+    }
+    if o.visibleAlias.length() > 0 {
+        parts.push("[alias: --" + o.visibleAlias + "]");
+    }
+    if o.possible.length() > 0 {
+        parts.push("[possible values: " + o.possible.join(", ") + "]");
+    }
+    return parts;
+}
+
+fn helpText(o: OptSpec, envNames: Array<String>, envVals: Array<String>): String {
+    let anns = annotations(o, envNames, envVals);
+    if anns.length() == 0 {
+        return o.help;
+    }
+    if o.help.length() == 0 {
+        return anns.join(" ");
+    }
+    return o.help + " " + anns.join(" ");
+}
+
+fn optionPrefix(o: OptSpec): String {
+    if o.shortName.length() > 0 && o.longName.length() > 0 {
+        return "  -" + o.shortName + ", ";
+    }
+    if o.longName.length() > 0 {
+        return "      ";
+    }
+    return "  -" + o.shortName + " ";
+}
+
+fn visibleOptions(cmd: CmdSpec, isRoot: Bool): Array<OptSpec> {
+    let out: Array<OptSpec> = [];
+    let i = 0;
+    while i < cmd.opts.length() {
+        if !cmd.opts[i].hidden {
+            out.push(cmd.opts[i]);
+        }
+        i = i + 1;
+    }
+    let globals = globalOptions();
+    let j = 0;
+    while j < globals.length() {
+        out.push(globals[j]);
+        j = j + 1;
+    }
+    out.push(new OptSpec("help", "help", "h", "", 0, "Print help", false, false, false, "", "", "", "", "", "", "", [], "", false));
+    if isRoot {
+        out.push(new OptSpec("version", "version", "V", "", 0, "Print version", false, false, false, "", "", "", "", "", "", "", [], "", false));
+    }
+    return out;
+}
+
+fn renderOption(o: OptSpec, col: Int, nextLine: Bool, envNames: Array<String>, envVals: Array<String>): String {
+    if nextLine {
+        return optionPrefix(o) + optInvocationBody(o) + "\n          " + helpText(o, envNames, envVals) + "\n";
+    }
+    let inv = optionPrefix(o) + optInvocationBody(o);
+    return padRight(inv, col) + helpText(o, envNames, envVals) + "\n";
+}
+
+fn optInvocationBody(o: OptSpec): String {
+    let s = "";
+    if o.longName.length() > 0 {
+        s = "--" + o.longName;
+    }
+    if o.kind == 1 {
+        if s.length() > 0 {
+            s = s + " ";
+        }
+        s = s + "<" + o.vname + ">";
+    } else if o.kind == 2 {
+        s = s + "[=<" + o.vname + ">]";
+    } else if o.kind == 3 {
+        s = s + " <" + o.vname + ">...";
+    }
+    if o.longName.length() == 0 {
+        s = "<" + o.vname + ">";
+        if o.kind == 0 {
+            s = "";
+        }
+    }
+    return s;
+}
+
+fn longestOption(cmd: CmdSpec, isRoot: Bool): Int {
+    let opts = visibleOptions(cmd, isRoot);
+    let mx = 0;
+    let i = 0;
+    while i < opts.length() {
+        let o = opts[i];
+        let len = (optionPrefix(o) + optInvocationBody(o)).length();
+        if len > mx {
+            mx = len;
+        }
+        i = i + 1;
+    }
+    return mx;
+}
+
+fn rootLongOptions(envNames: Array<String>, envVals: Array<String>): String {
+    let opts = visibleOptions(new CmdSpec("", "", "", [], [], [], 0), true);
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < opts.length() {
+        let o = opts[i];
+        let helpLine = o.help;
+        if o.name == "help" {
+            helpLine = "Print help (see a summary with '-h')";
+        }
+        let block = optionPrefix(o) + optInvocationBody(o) + "\n          " + helpLine + "\n";
+        let anns = annotations(o, envNames, envVals);
+        let j = 0;
+        if anns.length() > 0 {
+            block = block + "          \n";
+            while j < anns.length() {
+                block = block + "          " + anns[j] + "\n";
+                j = j + 1;
+            }
+        }
+        parts.push(block);
+        i = i + 1;
+    }
+    let joined = parts.join("\n");
+    if joined.endsWith("\n") {
+        joined = joined.slice(0, joined.length() - 1);
+    }
+    return joined;
+}
+
+fn renderHelp(cmd: CmdSpec, isRoot: Bool, longForm: Bool, envNames: Array<String>, envVals: Array<String>): String {
+    let parts: Array<String> = [];
+    if isRoot {
+        if longForm {
+            parts.push("Rasmalai systems language compiler and developer toolchain.\n\n`rnx --version` prints the full build record: version, commit hash, build timestamp, install kind, executable path, standard library source, target triple, and backend versions.");
+        } else {
+            parts.push("Rasmalai systems language compiler and developer toolchain");
+        }
+        parts.push("Usage: " + rootUsageLine());
+        let roots = rootCommands();
+        let mx = 4;
+        let i = 0;
+        while i < roots.length() {
+            if roots[i].name.length() > mx {
+                mx = roots[i].name.length();
+            }
+            i = i + 1;
+        }
+        let cmdLines: Array<String> = [];
+        let k = 0;
+        while k < roots.length() {
+            cmdLines.push("  " + padRight(roots[k].name, mx) + "  " + roots[k].about);
+            k = k + 1;
+        }
+        cmdLines.push("  " + padRight("help", mx) + "  Print this message or the help of the given subcommand(s)");
+        parts.push("Commands:\n" + cmdLines.join("\n"));
+        parts.push("Options:\n" + (longForm? rootLongOptions(envNames, envVals): renderOptions(cmd, true, envNames, envVals)));
+        parts.push("Examples:\n  rnx init hello && cd hello && rnx run\n  rnx test --filter parser\n  rnx bench --filter map\n  rnx doc --open");
+        return parts.join("\n\n") + "\n";
+    }
+    parts.push(cmd.about);
+    parts.push("Usage: " + usageLine(cmd));
+    if cmd.subs.length() > 0 {
+        let mx = 4;
+        let i = 0;
+        while i < cmd.subs.length() {
+            if cmd.subs[i].name.length() > mx {
+                mx = cmd.subs[i].name.length();
+            }
+            i = i + 1;
+        }
+        let cmdLines: Array<String> = [];
+        let k = 0;
+        while k < cmd.subs.length() {
+            cmdLines.push("  " + padRight(cmd.subs[k].name, mx) + "  " + cmd.subs[k].about);
+            k = k + 1;
+        }
+        cmdLines.push("  " + padRight("help", mx) + "  Print this message or the help of the given subcommand(s)");
+        parts.push("Commands:\n" + cmdLines.join("\n"));
+    }
+    if cmd.poss.length() > 0 {
+        let mx = 0;
+        let i = 0;
+        while i < cmd.poss.length() {
+            let dlen = posDisplay(cmd.poss[i]).length();
+            if dlen > mx {
+                mx = dlen;
+            }
+            i = i + 1;
+        }
+        let argLines: Array<String> = [];
+        let k = 0;
+        while k < cmd.poss.length() {
+            let possText = "";
+            if cmd.poss[k].possible.length() > 0 {
+                possText = " [possible values: " + cmd.poss[k].possible.join(", ") + "]";
+            }
+            argLines.push("  " + padRight(posDisplay(cmd.poss[k]), mx) + "  " + cmd.poss[k].help + possText);
+            k = k + 1;
+        }
+        parts.push("Arguments:\n" + argLines.join("\n"));
+    }
+    parts.push("Options:\n" + renderOptions(cmd, false, envNames, envVals));
+    return parts.join("\n\n") + "\n";
+}
+
+fn renderOptions(cmd: CmdSpec, isRoot: Bool, envNames: Array<String>, envVals: Array<String>): String {
+    let opts = visibleOptions(cmd, isRoot);
+    let mx = longestOption(cmd, isRoot);
+    let nextLine = mx >= 39;
+    let col = mx + 2;
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < opts.length() {
+        let o = opts[i];
+        let helpLineSpec = o;
+        if isRoot && o.name == "help" {
+            helpLineSpec = new OptSpec("help", "help", "h", "", 0, "Print help (see more with '--help')", false, false, false, "", "", "", "", "", "", "", [], "", false);
+        }
+        parts.push(renderOption(helpLineSpec, col, nextLine, envNames, envVals));
+        i = i + 1;
+    }
+    let joined = parts.join("");
+    if joined.endsWith("\n") {
+        joined = joined.slice(0, joined.length() - 1);
+    }
+    return joined;
+}
+
+fn renderHelpCommandHelp(prefixPath: String): String {
+    let usagePath = "rnx";
+    if prefixPath.length() > 0 {
+        usagePath = usagePath + " " + prefixPath;
+    }
+    return "Print this message or the help of the given subcommand(s)\n\nUsage: " + usagePath + " help [COMMAND]...\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n";
+}
+
+fn findCommand(roots: Array<CmdSpec>, name: String): CmdSpec? {
+    let i = 0;
+    while i < roots.length() {
+        if roots[i].name == name {
+            return roots[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn findSub(cmd: CmdSpec, name: String): CmdSpec? {
+    let i = 0;
+    while i < cmd.subs.length() {
+        if cmd.subs[i].name == name {
+            return cmd.subs[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}

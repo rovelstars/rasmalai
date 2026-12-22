@@ -1,0 +1,73 @@
+/** Driver result: exit code plus captured stdout and stderr. */
+export class CliOutcome {
+    let code: Int;
+    let stdout: String;
+    let stderr: String;
+
+    init(code: Int, stdout: String, stderr: String) {
+        this.code = code;
+        this.stdout = stdout;
+        this.stderr = stderr;
+    }
+}
+
+/** One deterministic request to the Rust host seam. */
+export class HostRequest {
+    let kind: String;
+    let commandPath: String;
+    let lines: Array<String>;
+
+    init(kind: String, commandPath: String, lines: Array<String>) {
+        this.kind = kind;
+        this.commandPath = commandPath;
+        this.lines = lines;
+    }
+}
+
+fn renderRequest(req: HostRequest): String {
+    let parts: Array<String> = [];
+    parts.push("host-request kind=" + req.kind);
+    parts.push("command=" + req.commandPath);
+    let i = 0;
+    while i < req.lines.length() {
+        parts.push(req.lines[i]);
+        i = i + 1;
+    }
+    return parts.join("\n") + "\n";
+}
+
+fn unsupportedOutcome(req: HostRequest): CliOutcome {
+    return new CliOutcome(1, "", "error[E108]: host seam request '" + req.kind + "' for '" + req.commandPath + "' is not supported in this build\n");
+}
+
+fn modeOf(path: String, flagPresent: Bool): String {
+    if path == "dev" {
+        return "dev";
+    }
+    if path == "build" {
+        if flagPresent {
+            return "debug";
+        }
+        return "release";
+    }
+    if path == "bench" {
+        return "bench";
+    }
+    if path == "test" {
+        return "test";
+    }
+    if path == "run" {
+        return "run";
+    }
+    if path == "check" {
+        return "check";
+    }
+    if path == "repl" {
+        return "repl";
+    }
+    return "run";
+}
+
+fn profileOf(mode: String): String {
+    return mode;
+}

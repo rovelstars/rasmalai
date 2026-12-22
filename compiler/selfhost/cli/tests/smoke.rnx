@@ -1,0 +1,16 @@
+import {
+    makeInput,
+    runCli
+} from "../lib";
+
+test fn versionShort() {
+    let out = runCli(makeInput(["rnx", "-V"], "."));
+    assert(out.code == 0, "expected exit 0");
+    assert(out.stdout == "rnx 0.5.1\n", "wrong short version: " + out.stdout);
+}
+
+test fn noArgs() {
+    let out = runCli(makeInput(["rnx"], "."));
+    assert(out.code == 2, "expected exit 2");
+    assert(out.stderr == "No subcommand given. Run `rnx --help` for the command list, or `rnx repl` for a shell.\n", "wrong no-args stderr");
+}

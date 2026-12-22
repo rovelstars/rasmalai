@@ -1,0 +1,115 @@
+/** Long-version build record fields, rendered by `renderLong`. */
+export class BuildRecord {
+    let versionText: String;
+    let commit: String;
+    let built: String;
+    let install: String;
+    let binary: String;
+    let stdlib: String;
+    let stdlibPath: String;
+    let target: String;
+    let llvm: String;
+
+    init(versionText: String, commit: String, built: String, install: String, binary: String, stdlib: String, stdlibPath: String, target: String, llvm: String) {
+        this.versionText = versionText;
+        this.commit = commit;
+        this.built = built;
+        this.install = install;
+        this.binary = binary;
+        this.stdlib = stdlib;
+        this.stdlibPath = stdlibPath;
+        this.target = target;
+        this.llvm = llvm;
+    }
+}
+
+fn shortVersion(): String {
+    return "0.5.1";
+}
+
+fn shortLine(): String {
+    return "rnx " + shortVersion();
+}
+
+fn installKindLabel(reasonEmpty: Bool, reason: String): String {
+    if reasonEmpty {
+        return "standalone";
+    }
+    return "managed:" + reason;
+}
+
+fn displayOrUnknown(s: String): String {
+    if s.length() == 0 {
+        return "unknown";
+    }
+    return s;
+}
+
+fn versionField(name: String, value: String): String {
+    let padded = name;
+    while padded.length() < 7 {
+        padded = padded + " ";
+    }
+    return "  " + padded + " " + value + "\n";
+}
+
+fn renderLong(rec: BuildRecord): String {
+    let parts: Array<String> = [];
+    parts.push(rec.versionText + "\n\n");
+    parts.push(versionField("commit", displayOrUnknown(rec.commit)));
+    parts.push(versionField("built", displayOrUnknown(rec.built)));
+    parts.push(versionField("install", rec.install));
+    parts.push(versionField("binary", rec.binary));
+    let padded = "stdlib";
+    while padded.length() < 7 {
+        padded = padded + " ";
+    }
+    parts.push("  " + padded + " " + rec.stdlib + "\n");
+    if rec.stdlibPath.length() > 0 {
+        parts.push("          " + rec.stdlibPath + "\n");
+    }
+    parts.push(versionField("target", rec.target));
+    parts.push(versionField("llvm", rec.llvm));
+    let out = parts.join("");
+    if out.endsWith("\n") {
+        out = out.slice(0, out.length() - 1);
+    }
+    return out;
+}
+
+fn longVersionText(rec: BuildRecord): String {
+    return "rnx " + renderLong(rec) + "\n";
+}
+
+fn trimAscii(s: String): String {
+    let start = 0;
+    let end = s.length();
+    while start < end {
+        let c = s.charCodeAt(start);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    while end > start {
+        let c = s.charCodeAt(end - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(start, end);
+}
+
+fn stdlibLabel(vendor: String, checkoutPath: String): Array<String> {
+    let trimmed = trimAscii(vendor);
+    if trimmed.length() > 0 {
+        return["vendor directory", trimmed];
+    }
+    if checkoutPath.length() > 0 {
+        return["source checkout", checkoutPath];
+    }
+    return["registry cache", ""];
+}

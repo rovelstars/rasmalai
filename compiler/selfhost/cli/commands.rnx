@@ -1,0 +1,1153 @@
+import fs from "@std/fs";
+import { Fmt } from "../fmt/lib";
+import {
+    lintPackage,
+    LintDiagnostic
+} from "../semantic/lib";
+import {
+    SarifResult,
+    sarifReport
+} from "../sarif/lib";
+import {
+    parseConfig,
+    writeConfig,
+    loadProjectConfig,
+    findProjectRoot
+} from "../modules/lib";
+import {
+    parseDepLock,
+    renderDepLock,
+    ProjectDepLock
+} from "../cache/lib";
+import {
+    Code,
+    codeFromStr,
+    Diagnostic,
+    JsonDiagnostic,
+    diagnosticsToJson,
+    lineCol
+} from "../diagnostics/lib";
+import { Env } from "@std/env";
+import {
+    ParsedArgs,
+    hasOpt,
+    optVal,
+    optAll,
+    posAll,
+    posFirst
+} from "./parse";
+import {
+    CliOutcome,
+    HostRequest,
+    renderRequest,
+    unsupportedOutcome
+} from "./seam";
+
+fn displayPath(p: String, cwd: String): String {
+    if p.length() > cwd.length() && p.startsWith(cwd) {
+        let rest = p.slice(cwd.length(), p.length());
+        if rest.startsWith("/") {
+            return rest.slice(1, rest.length());
+        }
+    }
+    if p == cwd {
+        return p;
+    }
+    return p;
+}
+
+fn joinPathLocal(dir: String, name: String): String {
+    if dir.endsWith("/") {
+        return dir + name;
+    }
+    return dir + "/" + name;
+}
+
+fn baseNameOf(p: String): String {
+    let idx = -1;
+    let i = 0;
+    while i < p.length() {
+        if p.charCodeAt(i) == 47 {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if idx >= 0 {
+        return p.slice(idx + 1, p.length());
+    }
+    return p;
+}
+
+fn hasRnxExt(p: String): Bool {
+    return p.endsWith(".rnx");
+}
+
+fn sortStringsInPlace(xs: Array<String>): Void {
+    let i = 0;
+    while i < xs.length() {
+        let j = i + 1;
+        while j < xs.length() {
+            if xs[j] < xs[i] {
+                let tmp = xs[i];
+                xs[i] = xs[j];
+                xs[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn skipDirName(name: String): Bool {
+    return name == "target" || name == ".git" || name == ".rnx" || name.startsWith(".");
+}
+
+fn walkFmt(dir: String, out: Array<String>): Void {
+    let res = fs.readDir(dir);
+    if res.isErr() {
+        return;
+    }
+    let names = res.unwrap();
+    sortStringsInPlace(names);
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        let path = joinPathLocal(dir, name);
+        if fs.isDir(path) {
+            if !skipDirName(name) {
+                walkFmt(path, out);
+            }
+        } else if hasRnxExt(name) || name == "Project.config" || name == "Project.deplock" {
+            out.push(path);
+        }
+        i = i + 1;
+    }
+}
+
+fn discoverFmt(root: String): Array<String> {
+    let out: Array<String> = [];
+    if fs.isFile(root) {
+        let name = baseNameOf(root);
+        if hasRnxExt(name) || name == "Project.config" || name == "Project.deplock" {
+            out.push(root);
+        }
+        return out;
+    }
+    walkFmt(root, out);
+    sortStringsInPlace(out);
+    return out;
+}
+
+fn formatOneFile(path: String, src: String): Result<String, String> {
+    let name = baseNameOf(path);
+    if name == "Project.config" {
+        return Fmt.formatSource(src);
+    }
+    if name == "Project.deplock" {
+        let lock = parseDepLock(src);
+        if lock.isErr() {
+            return Result.Err<String, String>(errOf<ProjectDepLock>(lock));
+        }
+        return Result.Ok<String, String>(renderDepLock(lock.unwrap()));
+    }
+    return Fmt.formatSource(src);
+}
+
+fn errOf<T>(r: Result<T, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn hexDigitOf(n: Int): String {
+    if n == 15 {
+        return "f";
+    }
+    if n == 14 {
+        return "e";
+    }
+    if n == 13 {
+        return "d";
+    }
+    if n == 12 {
+        return "c";
+    }
+    if n == 11 {
+        return "b";
+    }
+    if n == 10 {
+        return "a";
+    }
+    return n.toString();
+}
+
+fn splitLinesRust(s: String): Array<String> {
+    if s.length() == 0 {
+        return[];
+    }
+    let parts = s.split("\n");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < parts.length {
+        let line = parts[i];
+        if line.length() > 0 && line.charCodeAt(line.length() - 1) == 13 {
+            line = line.slice(0, line.length() - 1);
+        }
+        out.push(line);
+        i = i + 1;
+    }
+    if s.endsWith("\n") && out.length() > 0 {
+        let trimmed: Array<String> = [];
+        let ti = 0;
+        while ti < out.length() - 1 {
+            trimmed.push(out[ti]);
+            ti = ti + 1;
+        }
+        out = trimmed;
+    }
+    return out;
+}
+
+class DiffOp {
+    let kind: String;
+    let line: String;
+    init(kind: String, line: String) {
+        this.kind = kind;
+        this.line = line;
+    }
+}
+
+fn myersOps(a: Array<String>, b: Array<String>): Array<DiffOp> {
+    let n = a.length();
+    let m = b.length();
+    let max = n + m;
+    let ops: Array<DiffOp> = [];
+    if max == 0 {
+        return ops;
+    }
+    let width = 2 * max + 1;
+    let off = max;
+    let vInit: Array<Int> = [];
+    let vi = 0;
+    while vi < width {
+        vInit.push(0);
+        vi = vi + 1;
+    }
+    let trace: Array<Array<Int>> = [];
+    let v = vInit;
+    let foundD = -1;
+    let d = 0;
+    let done = false;
+    while d <= max && !done {
+        let snapshot: Array<Int> = [];
+        let si = 0;
+        while si < width {
+            snapshot.push(v[si]);
+            si = si + 1;
+        }
+        trace.push(snapshot);
+        let k = -d;
+        while k <= d {
+            let idx = k + off;
+            let x = 0;
+            if k == -d || (k != d && v[idx - 1] < v[idx + 1]) {
+                x = v[idx + 1];
+            } else {
+                x = v[idx - 1] + 1;
+            }
+            let y = x - k;
+            while x < n && y < m && a[x] == b[y] {
+                x = x + 1;
+                y = y + 1;
+            }
+            v[idx] = x;
+            if x >= n && y >= m {
+                foundD = d;
+                done = true;
+                break;
+            }
+            k = k + 2;
+        }
+        d = d + 1;
+    }
+    let x = n;
+    let y = m;
+    let dd = trace.length() - 1;
+    while dd >= 0 {
+        let vv = trace[dd];
+        let k = x - y;
+        let idx = k + off;
+        let prevK = 0;
+        if k == -dd || (k != dd && vv[idx - 1] < vv[idx + 1]) {
+            prevK = k + 1;
+        } else {
+            prevK = k - 1;
+        }
+        let prevX = vv[prevK + off];
+        let prevY = prevX - prevK;
+        while x > prevX && y > prevY {
+            ops.push(new DiffOp(" ", a[x - 1]));
+            x = x - 1;
+            y = y - 1;
+        }
+        if dd > 0 {
+            if x == prevX {
+                ops.push(new DiffOp("+", b[y - 1]));
+                y = y - 1;
+            } else {
+                ops.push(new DiffOp("-", a[x - 1]));
+                x = x - 1;
+            }
+        }
+        dd = dd - 1;
+    }
+    let rev: Array<DiffOp> = [];
+    let i = ops.length() - 1;
+    while i >= 0 {
+        rev.push(ops[i]);
+        i = i - 1;
+    }
+    return rev;
+}
+
+fn unifiedDiff(name: String, oldSrc: String, newSrc: String): String {
+    let a = splitLinesRust(oldSrc);
+    let b = splitLinesRust(newSrc);
+    if a.length() <= 1 && b.length() <= 1 {
+        let out = "--- " + name + "\n+++ " + name + "\n";
+        let i = 0;
+        while i < a.length() {
+            out = out + "-" + a[i] + "\n";
+            i = i + 1;
+        }
+        let j = 0;
+        while j < b.length() {
+            out = out + "+" + b[j] + "\n";
+            j = j + 1;
+        }
+        return out;
+    }
+    let ops = myersOps(a, b);
+    let first = ops.length();
+    let last = -1;
+    let fi = 0;
+    while fi < ops.length() {
+        if ops[fi].kind != " " && first == ops.length() {
+            first = fi;
+        }
+        if ops[fi].kind != " " {
+            last = fi;
+        }
+        fi = fi + 1;
+    }
+    if last < 0 {
+        return "--- " + name + "\n+++ " + name + "\n";
+    }
+    let lo = first - 3;
+    if lo < 0 {
+        lo = 0;
+    }
+    let hi = last + 4;
+    if hi > ops.length() {
+        hi = ops.length();
+    }
+    let oldStart = 0;
+    let newStart = 0;
+    let i = 0;
+    while i < lo {
+        if ops[i].kind == " " {
+            oldStart = oldStart + 1;
+            newStart = newStart + 1;
+        } else if ops[i].kind == "-" {
+            oldStart = oldStart + 1;
+        } else {
+            newStart = newStart + 1;
+        }
+        i = i + 1;
+    }
+    let oldN = 0;
+    let newN = 0;
+    let j = lo;
+    while j < hi {
+        if ops[j].kind == " " {
+            oldN = oldN + 1;
+            newN = newN + 1;
+        } else if ops[j].kind == "-" {
+            oldN = oldN + 1;
+        } else {
+            newN = newN + 1;
+        }
+        j = j + 1;
+    }
+    let out = "--- " + name + "\n+++ " + name + "\n@@ -" + (oldStart + 1).toString() + "," + oldN.toString() + " +" + (newStart + 1).toString() + "," + newN.toString() + " @@\n";
+    let parts: Array<String> = [out];
+    let k = lo;
+    while k < hi {
+        parts.push(ops[k].kind + ops[k].line + "\n");
+        k = k + 1;
+    }
+    return parts.join("");
+}
+
+fn runFmt(parsed: ParsedArgs, cwd: String): CliOutcome {
+    let paths = posAll(parsed, "paths");
+    if paths.length() == 0 {
+        paths = [cwd];
+    }
+    let check = hasOpt(parsed, "check");
+    let diff = hasOpt(parsed, "diff");
+    let files: Array<String> = [];
+    let i = 0;
+    while i < paths.length() {
+        let p = paths[i];
+        if !fs.exists(p) {
+            return new CliOutcome(1, "", "path not found: " + p + "\n");
+        }
+        let found = discoverFmt(p);
+        let j = 0;
+        while j < found.length() {
+            files.push(found[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let stdoutParts: Array<String> = [];
+    let stderrParts: Array<String> = [];
+    let changed = 0;
+    let failed = false;
+    let fi = 0;
+    while fi < files.length() {
+        let path = files[fi];
+        let readRes = fs.readText(path);
+        if readRes.isErr() {
+            stderrParts.push("cannot read " + path + ": " + errOf<String>(readRes) + "\n");
+            failed = true;
+            fi = fi + 1;
+            continue;
+        }
+        let src = readRes.unwrap();
+        let formattedRes = formatOneFile(path, src);
+        if formattedRes.isErr() {
+            stderrParts.push("cannot format " + path + ": " + errOf<String>(formattedRes) + "\n");
+            failed = true;
+            fi = fi + 1;
+            continue;
+        }
+        let formatted = formattedRes.unwrap();
+        if formatted != src {
+            changed = changed + 1;
+            if check {
+                stderrParts.push("unformatted: " + path + "\n");
+            }
+            if diff {
+                stdoutParts.push(unifiedDiff(path, src, formatted));
+            }
+            if !check && !diff {
+                let w = fs.writeText(path, formatted, .Overwrite);
+                if w.isErr() {
+                    stderrParts.push("cannot write " + path + ": " + errOf<Int>(w) + "\n");
+                    failed = true;
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    let stdout = stdoutParts.join("");
+    let stderr = stderrParts.join("");
+    if failed {
+        return new CliOutcome(1, stdout, stderr);
+    }
+    if check {
+        if changed > 0 {
+            return new CliOutcome(1, stdout, stderr);
+        }
+        return new CliOutcome(0, stdout, stderr);
+    }
+    if diff {
+        return new CliOutcome(0, stdout, stderr);
+    }
+    if changed == 0 {
+        return new CliOutcome(0, stdout + "All files already formatted\n", stderr);
+    }
+    return new CliOutcome(0, stdout + "Formatted " + changed.toString() + " files\n", stderr);
+}
+
+fn renameTargetOf(hint: String): String {
+    let parts = hint.split("`");
+    if parts.length() < 2 {
+        return "";
+    }
+    return parts[1];
+}
+
+fn isIdentCharCode(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+}
+
+fn countWordOccur(text: String, name: String): Int {
+    let count = 0;
+    let i = 0;
+    while i + name.length() <= text.length() {
+        if text.slice(i, i + name.length()) == name {
+            let beforeOk = i == 0 || !isIdentCharCode(text.charCodeAt(i - 1));
+            let afterIdx = i + name.length();
+            let afterOk = afterIdx >= text.length() || !isIdentCharCode(text.charCodeAt(afterIdx));
+            if beforeOk && afterOk {
+                count = count + 1;
+                i = afterIdx;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn replaceWordOnceFrom(text: String, fromOffset: Int, name: String): Result<String, String> {
+    let i0 = fromOffset;
+    if i0 < 0 {
+        return Result.Err<String, String>("no room");
+    }
+    let i = i0;
+    if i > text.length() {
+        i = text.length();
+    }
+    while i + name.length() <= text.length() {
+        if text.slice(i, i + name.length()) == name {
+            let beforeOk = i == 0 || !isIdentCharCode(text.charCodeAt(i - 1));
+            let afterIdx = i + name.length();
+            let afterOk = afterIdx >= text.length() || !isIdentCharCode(text.charCodeAt(afterIdx));
+            if beforeOk && afterOk {
+                let out = text.slice(0, i) + "_" + name + text.slice(afterIdx, text.length());
+                return Result.Ok<String, String>(out);
+            }
+        }
+        i = i + 1;
+    }
+    return Result.Err<String, String>("not found");
+}
+
+fn applyLintRenames(diags: Array<LintDiagnostic>): Int {
+    let order: Array<String> = [];
+    let offs: Array<Array<Int>> = [];
+    let names: Array<Array<String>> = [];
+    let i = 0;
+    while i < diags.length() {
+        let d = diags[i];
+        if d.file != null && d.fixHint != null {
+            let fname = d.file as String;
+            let target = renameTargetOf(d.fixHint as String);
+            if target.length() > 0 {
+                let idx = -1;
+                let j = 0;
+                while j < order.length() {
+                    if order[j] == fname {
+                        idx = j;
+                    }
+                    j = j + 1;
+                }
+                if idx < 0 {
+                    order.push(fname);
+                    offs.push([d.span.start]);
+                    names.push([target]);
+                } else {
+                    offs[idx].push(d.span.start);
+                    names[idx].push(target);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let fixed = 0;
+    let fi = 0;
+    while fi < order.length() {
+        let path = order[fi];
+        let readRes = fs.readText(path);
+        if readRes.isErr() {
+            fi = fi + 1;
+            continue;
+        }
+        let text = readRes.unwrap();
+        let editsOff = offs[fi];
+        let editsName = names[fi];
+        let orderIdx: Array<Int> = [];
+        let k = 0;
+        while k < editsOff.length() {
+            orderIdx.push(k);
+            k = k + 1;
+        }
+        let a = 0;
+        while a < orderIdx.length() {
+            let b = a + 1;
+            while b < orderIdx.length() {
+                if editsOff[orderIdx[b]] > editsOff[orderIdx[a]] {
+                    let tmp = orderIdx[a];
+                    orderIdx[a] = orderIdx[b];
+                    orderIdx[b] = tmp;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        let fileFixed = 0;
+        let e = 0;
+        while e < orderIdx.length() {
+            let ei = orderIdx[e];
+            let nm = editsName[ei];
+            if countWordOccur(text, nm) == 1 {
+                let replaced = replaceWordOnceFrom(text, editsOff[ei], nm);
+                if replaced.isOk() {
+                    text = replaced.unwrap();
+                    fileFixed = fileFixed + 1;
+                }
+            }
+            e = e + 1;
+        }
+        if fileFixed > 0 {
+            let w = fs.writeText(path, text, .Overwrite);
+            if w.isOk() {
+                fixed = fixed + fileFixed;
+            }
+        }
+        fi = fi + 1;
+    }
+    return fixed;
+}
+
+fn rightAlignNum(n: Int, width: Int): String {
+    let s = n.toString();
+    let out = s;
+    while out.length() < width {
+        out = " " + out;
+    }
+    return out;
+}
+
+fn spacesOf(n: Int): String {
+    let out = "";
+    let i = 0;
+    while i < n {
+        out = out + " ";
+        i = i + 1;
+    }
+    return out;
+}
+
+fn renderLintFinding(d: LintDiagnostic, display: String, line: Int, col: Int, src: String, noColorPresent: Bool): String {
+    let label = "warning";
+    let rule = d.code;
+    if !noColorPresent {
+        label = "\u{1b}[1;33mwarning\u{1b}[0m";
+        rule = "\u{1b}[1m" + d.code + "\u{1b}[0m";
+    }
+    let parts: Array<String> = [];
+    parts.push(display + ":" + line.toString() + ":" + col.toString() + ": " + label + "[" + rule + "]: " + d.message + "\n");
+    let lines = splitLinesRust(src);
+    if line >= 1 && line <= lines.length() {
+        let lineText = lines[line - 1];
+        let width = line.toString().length();
+        if width < 2 {
+            width = 2;
+        }
+        parts.push(spacesOf(width) + " |\n");
+        parts.push(rightAlignNum(line, width) + " | " + lineText + "\n");
+        let startCol = col - 1;
+        if startCol < 0 {
+            startCol = 0;
+        }
+        let len = d.span.end - d.span.start;
+        if len < 1 {
+            len = 1;
+        }
+        let maxLen = lineText.length() - startCol;
+        if len > maxLen {
+            len = maxLen;
+        }
+        if len < 1 {
+            len = 1;
+        }
+        parts.push(spacesOf(width) + " | " + spacesOf(startCol) + "^".repeat(len) + "\n");
+    }
+    if d.fixHint != null {
+        parts.push("hint: " + (d.fixHint as String) + "\n");
+    }
+    return parts.join("");
+}
+
+fn runLint(parsed: ParsedArgs, cwd: String, noColorPresent: Bool): CliOutcome {
+    let roots = posAll(parsed, "paths");
+    if hasOpt(parsed, "package") {
+        return unsupportedOutcome(new HostRequest("spawn", "lint --package", ["package=" + optVal(parsed, "package")]));
+    }
+    if roots.length() == 0 {
+        roots = [cwd];
+    }
+    let ri = 0;
+    while ri < roots.length() {
+        if !fs.exists(roots[ri]) {
+            return new CliOutcome(1, "", "Path not found: " + roots[ri] + "\n");
+        }
+        ri = ri + 1;
+    }
+    let diags: Array<LintDiagnostic> = [];
+    let collect = (list: Array<LintDiagnostic>): Void => {
+        let i = 0;
+        while i < list.length() {
+            diags.push(list[i]);
+            i = i + 1;
+        }
+    };
+    let r0 = 0;
+    while r0 < roots.length() {
+        collect(lintPackage(roots[r0]));
+        r0 = r0 + 1;
+    }
+    let stderrParts: Array<String> = [];
+    if hasOpt(parsed, "fix") {
+        let fixed = applyLintRenames(diags);
+        if fixed > 0 {
+            stderrParts.push("Fixed " + fixed.toString() + " finding" + (fixed == 1? "": "s") + ".\n");
+            let fresh: Array<LintDiagnostic> = [];
+            let r1 = 0;
+            while r1 < roots.length() {
+                let got = lintPackage(roots[r1]);
+                let gi = 0;
+                while gi < got.length() {
+                    fresh.push(got[gi]);
+                    gi = gi + 1;
+                }
+                r1 = r1 + 1;
+            }
+            diags = fresh;
+        }
+    }
+    let stdoutParts: Array<String> = [];
+    if hasOpt(parsed, "sarif") {
+        let results: Array<SarifResult> = [];
+        let i = 0;
+        while i < diags.length() {
+            let d = diags[i];
+            let path = d.file != null? (d.file as String): "<input>";
+            let srcRes = fs.readText(path);
+            let src = srcRes.isOk()? srcRes.unwrap(): "";
+            let lc = lineCol(src, d.span.start);
+            results.push(new SarifResult(displayPath(path, cwd), lc.line, lc.col, d.code, d.message));
+            i = i + 1;
+        }
+        stdoutParts.push(sarifReport(results) + "\n");
+    } else if hasOpt(parsed, "json") {
+        let items: Array<JsonDiagnostic> = [];
+        let i = 0;
+        while i < diags.length() {
+            let d = diags[i];
+            let path = d.file != null? (d.file as String): "<input>";
+            let srcRes = fs.readText(path);
+            let src = srcRes.isOk()? srcRes.unwrap(): "";
+            let lc = lineCol(src, d.span.start);
+            items.push(new JsonDiagnostic(displayPath(path, cwd), lc.line, lc.col, d.code, "warning", d.message));
+            i = i + 1;
+        }
+        stdoutParts.push(diagnosticsToJson(items) + "\n");
+    } else if diags.length() == 0 {
+        stderrParts.push("No lint issues found.\n");
+    } else {
+        let fixable = 0;
+        let i = 0;
+        while i < diags.length() {
+            let d = diags[i];
+            if d.fixHint != null {
+                fixable = fixable + 1;
+            }
+            let path = d.file != null? (d.file as String): "<input>";
+            let srcRes = fs.readText(path);
+            let src = srcRes.isOk()? srcRes.unwrap(): "";
+            let lc = lineCol(src, d.span.start);
+            stderrParts.push(renderLintFinding(d, displayPath(path, cwd), lc.line, lc.col, src, noColorPresent));
+            i = i + 1;
+        }
+        stderrParts.push("Found " + diags.length().toString() + " warnings (" + fixable.toString() + " auto-fixable)\n");
+    }
+    let code = hasOpt(parsed, "deny_warnings") && diags.length() > 0? 1: 0;
+    return new CliOutcome(code, stdoutParts.join(""), stderrParts.join(""));
+}
+
+fn explainCode(code: String): Array<String> {
+    let c = codeFromStr(code);
+    if c == null {
+        return[];
+    }
+    let cd = c as Code;
+    let fix = "";
+    if cd == Code.E005 {
+        fix = "use `.` for namespacing and member access; write explicit type arguments as `f<T>(x)`";
+    } else if cd == Code.E105 {
+        fix = "arrow expressions do not use `fn`. Use `(x) => x * 2` or declare a named function `fn mul(x) \{ ... }`";
+    } else if cd == Code.E107 {
+        fix = "break the import cycle; move shared items to a leaf module";
+    } else if cd == Code.E108 {
+        fix = "change the construct the message names; E108 reports a shape or type mismatch";
+    } else if cd == Code.E109 {
+        fix = "move the `await` into an `async fn` or remove it";
+    } else if cd == Code.E110 {
+        fix = "use `for x in range` or `while`/`do-while`; strided loops use `(a..b).stride(n)`";
+    } else if cd == Code.E111 {
+        fix = "use `await` or `promise.wait()` instead of calling `poll()` directly";
+    } else if cd == Code.E112 {
+        fix = "move execution logic into a function or class method in the imported file";
+    } else if cd == Code.E113 {
+        fix = "run `rnx download` to seed the cache, or check the network";
+    } else if cd == Code.E114 {
+        fix = "run `rnx update` to move to a compatible version, or `rnx download` to re-seed the cache";
+    } else if cd == Code.E115 {
+        fix = "run `rnx lock` to pin every registry dependency, then build again";
+    } else if cd == Code.E116 {
+        fix = "run `rnx update` to move past this version or ask the maintainer to split the package";
+    } else if cd == Code.E201 {
+        fix = "wrap the call in `unsafe \{ ... }` or mark the caller `unsafe fn`";
+    } else if cd == Code.E202 {
+        fix = "wrap address-of and pointer arithmetic in `unsafe \{ ... }`";
+    } else if cd == Code.E203 {
+        fix = "access the member from inside its own class";
+    } else if cd == Code.E204 {
+        fix = "instantiate the class with `new Class(...)`";
+    } else if cd == Code.E205 {
+        fix = "change the value to match the declared type, or declare the variable as `Any`";
+    } else if cd == Code.E206 {
+        fix = "add an initializer with `= <expr>`";
+    } else if cd == Code.E302 {
+        fix = "break the cycle with `GenRef` on a back edge";
+    } else if cd == Code.E303 {
+        fix = "declare the variable with `let` or check the spelling";
+    } else if cd == Code.E304 {
+        fix = "return a value matching the declared return type";
+    } else if cd == Code.E305 {
+        fix = "convert explicitly with `.asFast()` or `.asStrict()`";
+    } else if cd == Code.E306 {
+        fix = "use a literal in range, convert with `UInt(x)` or `Int(x)`, or cast explicitly to truncate";
+    } else if cd == Code.E117 {
+        fix = "simplify the comptime fn; it ran past the step budget";
+    } else if cd == Code.E118 {
+        fix = "flatten the comptime recursion below the depth cap";
+    } else if cd == Code.E119 {
+        fix = "split the expansion across smaller macros";
+    } else if cd == Code.E120 {
+        fix = "stop the macro from emitting macros that expand forever";
+    } else if cd == Code.E121 {
+        fix = "rename the existing member or drop the derive";
+    } else if cd == Code.E122 {
+        fix = "keep comptime pure: literals, TypeInfo, and file bytes via EmbedBytes! only";
+    } else if cd == Code.E123 {
+        fix = "fix the asserted expression or drop the StaticAssert!";
+    } else if cd == Code.E124 {
+        fix = "run `rnx sysroot add <triple>` to install the target pack, or `rnx sysroot verify <triple>` to rehash an installed one";
+    } else if cd == Code.E125 {
+        fix = "fix the pattern text, or build it at run time and check the Err from `Pattern.tryCompile`";
+    } else if cd == Code.E402 {
+        fix = "align the file schema with the declared record type";
+    } else if cd == Code.E501 {
+        fix = "pass --token <token> or set RNX_TOKEN in your environment";
+    } else if cd == Code.S101 {
+        fix = "approve the capability and re-lock, or remove the offending use";
+    } else if cd == Code.S102 {
+        fix = "narrow the package code or deliberately widen the `[permissions]` ceiling";
+    } else if cd == Code.S201 {
+        fix = "pass the delegated value through untouched or request the ambient grant";
+    } else if cd == Code.S301 {
+        fix = "never target `Project.config`, `Project.deplock`, `.git`, or cache dirs from dependency code";
+    } else if cd == Code.S401 {
+        fix = "add a covering `process:spawn:<name>` grant with explicit approval";
+    } else if cd == Code.S501 {
+        fix = "split the package into smaller modules; never skip the scan";
+    } else if cd == Code.W104 {
+        fix = "capture with `fn decay(this)`";
+    } else if cd == Code.P101 {
+        fix = "no action needed; the compiler already restructured this nest";
+    } else if cd == Code.P102 {
+        fix = "no action needed; bounds checks were versioned with a hoisted guard";
+    } else if cd == Code.P201 {
+        fix = "restructure the nest so the failed proof holds (see the diagnostic hint)";
+    } else if cd == Code.P202 {
+        fix = "hoist the scan out of the loop or build a lookup table once before the loop";
+    } else if cd == Code.P203 {
+        fix = "collect pieces with push and join once after the loop, or move the array creation before the loop";
+    } else if cd == Code.W201 {
+        fix = "correct the spelling or remove the entry";
+    } else if cd == Code.W202 {
+        fix = "remove the `unsafe` block or move a foreign call into it";
+    } else if cd == Code.W204 {
+        fix = "replace `pub`/`public` with `export`";
+    } else if cd == Code.W205 {
+        fix = "declare entries.cabi and move the surface there";
+    } else if cd == Code.W206 {
+        fix = "declare entries.cabi to pin the C surface";
+    } else if cd == Code.W207 {
+        fix = "follow the deprecation message and migrate to the replacement";
+    } else if cd == Code.W208 {
+        fix = "assign, return, or otherwise use the result";
+    } else if cd == Code.W108 {
+        fix = "make one side `GenRef` or add `#[Allow(CyclicReference)]`";
+    } else if cd == Code.W109 {
+        fix = "set the field to `null` in `deinit` or a `clear*`/`close*`/`reset*` method";
+    } else if cd == Code.W110 {
+        fix = "open the `.unsupported.md` files named in the warning and adjust or remove the listed Rust items";
+    }
+    return[cd.title(), fix];
+}
+
+fn runExplain(codeText: String): CliOutcome {
+    let parts = explainCode(codeText);
+    if parts.length() == 0 {
+        return new CliOutcome(1, "", "Unknown diagnostic code `" + codeText + "`.\nRun `rnx explain E108` to see the shape of a registered code.\n");
+    }
+    return new CliOutcome(0, codeText + "  " + parts[0] + "\n\nfix: " + parts[1] + "\n", "");
+}
+
+fn jsonEscape(s: String): String {
+    let out = "";
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 34 {
+            out = out + "\\\"";
+        } else if c == 92 {
+            out = out + "\\\\";
+        } else if c == 10 {
+            out = out + "\\n";
+        } else if c == 13 {
+            out = out + "\\r";
+        } else if c == 9 {
+            out = out + "\\t";
+        } else if c < 32 {
+            out = out + "\\u" + hexDigitOf(0) + hexDigitOf(0) + hexDigitOf(c / 16) + hexDigitOf(c % 16);
+        } else {
+            out = out + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+class TargetRow {
+    let triple: String;
+    let tierText: String;
+    let objectText: String;
+    let facList: Array<String>;
+    init(triple: String, tierText: String, objectText: String, facList: Array<String>) {
+        this.triple = triple;
+        this.tierText = tierText;
+        this.objectText = objectText;
+        this.facList = facList;
+    }
+}
+
+fn targetDescriptors(): Array<TargetRow> {
+    return[
+        new TargetRow("aarch64-apple-darwin", "2", "macho", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
+        new TargetRow("aarch64-unknown-linux-gnu", "2", "elf", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
+        new TargetRow("aarch64-unknown-linux-musl", "2", "elf", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
+        new TargetRow("aarch64-unknown-none", "3", "elf", ["alloc", "hardware"]),
+        new TargetRow("wasm32-unknown-wasi", "3", "wasm", ["alloc", "console", "clock", "random", "fs"]),
+        new TargetRow("x86_64-apple-darwin", "2", "macho", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
+        new TargetRow("x86_64-pc-windows-gnu", "2", "coff", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
+        new TargetRow("x86_64-unknown-linux-gnu", "1", "elf", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
+        new TargetRow("x86_64-unknown-linux-musl", "2", "elf", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
+        new TargetRow("x86_64-unknown-none", "3", "elf", ["alloc", "hardware"]),
+        new TargetRow("x86_64-unknown-uefi", "3", "coff", ["alloc", "console", "clock", "random", "firmware"]),];
+}
+
+fn packStatusFor(triple: String): String {
+    let cacheHome = Env.get("RNX_CACHE_HOME");
+    let root = "";
+    if cacheHome.length() > 0 {
+        root = cacheHome;
+    } else if Env.get("XDG_CACHE_HOME").length() > 0 {
+        root = Env.get("XDG_CACHE_HOME") + "/rnx";
+    } else {
+        root = Env.get("HOME") + "/.cache/rnx";
+    }
+    let tripleDir = root + "/sysroots/" + triple;
+    let currentRes = fs.readText(tripleDir + "/current");
+    if currentRes.isErr() {
+        return "missing";
+    }
+    let digest = currentRes.unwrap().trim();
+    if digest.length() != 71 || !digest.startsWith("sha256:") {
+        return "missing";
+    }
+    if !fs.isDir(tripleDir + "/" + digest) {
+        return "missing";
+    }
+    return "installed " + digest.slice(0, 15);
+}
+
+fn runTargetList(parsed: ParsedArgs): CliOutcome {
+    let tierFilter = "";
+    if hasOpt(parsed, "tier") {
+        tierFilter = optVal(parsed, "tier");
+    }
+    let all = targetDescriptors();
+    let triples: Array<String> = [];
+    let tiers: Array<String> = [];
+    let objects: Array<String> = [];
+    let facs: Array<String> = [];
+    let packs: Array<String> = [];
+    let facLists: Array<Array<String>> = [];
+    let i = 0;
+    while i < all.length() {
+        let t = all[i];
+        if tierFilter.length() == 0 || t.tierText == tierFilter {
+            triples.push(t.triple);
+            tiers.push(t.tierText);
+            objects.push(t.objectText);
+            facs.push(t.facList.join(","));
+            facLists.push(t.facList);
+            packs.push(packStatusFor(t.triple));
+        }
+        i = i + 1;
+    }
+    if hasOpt(parsed, "json") {
+        let parts: Array<String> = [];
+        parts.push("[\n");
+        let k = 0;
+        while k < triples.length() {
+            if k > 0 {
+                parts.push(",\n");
+            }
+            let facList = facLists[k];
+            parts.push("  \{\n");
+            parts.push("    \"triple\": \"" + jsonEscape(triples[k]) + "\",\n");
+            parts.push("    \"tier\": \"" + tiers[k] + "\",\n");
+            parts.push("    \"object\": \"" + objects[k] + "\",\n");
+            parts.push("    \"facilities\": [\n");
+            let fj = 0;
+            while fj < facList.length() {
+                if fj > 0 {
+                    parts.push(",\n");
+                }
+                parts.push("      \"" + jsonEscape(facList[fj]) + "\"");
+                fj = fj + 1;
+            }
+            parts.push("\n    ],\n");
+            parts.push("    \"pack\": \"" + jsonEscape(packs[k]) + "\"\n");
+            parts.push("  }");
+            k = k + 1;
+        }
+        parts.push("\n]\n");
+        return new CliOutcome(0, parts.join(""), "");
+    }
+    let tripleWidth = 6;
+    let objectWidth = 6;
+    let wi = 0;
+    while wi < all.length() {
+        if all[wi].triple.length() > tripleWidth {
+            tripleWidth = all[wi].triple.length();
+        }
+        if all[wi].objectText.length() > objectWidth {
+            objectWidth = all[wi].objectText.length();
+        }
+        wi = wi + 1;
+    }
+    let parts2: Array<String> = [];
+    parts2.push(padRightLocal("TRIPLE", tripleWidth) + "  " + padRightLocal("TIER", 4) + "  " + padRightLocal("OBJECT", objectWidth) + "  FACILITIES  PACK\n");
+    let ri = 0;
+    while ri < triples.length() {
+        parts2.push(padRightLocal(triples[ri], tripleWidth) + "  " + padRightLocal(tiers[ri], 4) + "  " + padRightLocal(objects[ri], objectWidth) + "  " + facs[ri] + "  " + packs[ri] + "\n");
+        ri = ri + 1;
+    }
+    return new CliOutcome(0, parts2.join(""), "");
+}
+
+fn padRightLocal(s: String, n: Int): String {
+    let out = s;
+    while out.length() < n {
+        out = out + " ";
+    }
+    return out;
+}
+
+fn optWithDefault(parsed: ParsedArgs, name: String, defVal: String): String {
+    if hasOpt(parsed, name) {
+        return optVal(parsed, name);
+    }
+    return defVal;
+}
+
+fn denyPerfError(parsed: ParsedArgs, envNames: Array<String>, envVals: Array<String>): String {
+    let raw = optAll(parsed, "deny_perf_lints");
+    if raw.length() == 0 {
+        let ev = "";
+        let i = 0;
+        while i < envNames.length() {
+            if envNames[i] == "RNX_DENY_PERF_LINTS" {
+                ev = envVals[i];
+            }
+            i = i + 1;
+        }
+        if ev.length() > 0 {
+            raw = [ev];
+        }
+    }
+    let i = 0;
+    while i < raw.length() {
+        let parts = raw[i].split(",");
+        let j = 0;
+        while j < parts.length() {
+            let part = parts[j];
+            let codeUp = part.trim().toUpperCase();
+            if codeUp.length() > 0 && codeUp != "ALL" && codeUp != "P201" && codeUp != "P202" && codeUp != "P203" {
+                return "error: unknown --deny-perf-lints code `" + part + "`; expected P201, P202, P203 (or bare --deny-perf-lints for all)\n";
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn denyPerfDenies(parsed: ParsedArgs, envNames: Array<String>, envVals: Array<String>, codeText: String): Bool {
+    let raw = optAll(parsed, "deny_perf_lints");
+    if raw.length() == 0 {
+        let ev = "";
+        let i = 0;
+        while i < envNames.length() {
+            if envNames[i] == "RNX_DENY_PERF_LINTS" {
+                ev = envVals[i];
+            }
+            i = i + 1;
+        }
+        if ev.length() > 0 {
+            raw = [ev];
+        }
+    }
+    let i = 0;
+    while i < raw.length() {
+        let parts = raw[i].split(",");
+        let j = 0;
+        while j < parts.length() {
+            let codeUp = parts[j].trim().toUpperCase();
+            if codeUp == "ALL" || codeUp == codeText {
+                return true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn noProjectOutcome(): CliOutcome {
+    return new CliOutcome(1, "", "error[E108]: No file specified and no Project.config found\n");
+}
+
+fn resolveNoProject(parsed: ParsedArgs, cwd: String, posName: String): Bool {
+    if posAll(parsed, posName).length() > 0 {
+        return false;
+    }
+    let root = findProjectRoot(cwd);
+    if root == null {
+        return true;
+    }
+    let cfg = loadProjectConfig(root as String);
+    return cfg.isErr() || cfg.unwrap() == null;
+}

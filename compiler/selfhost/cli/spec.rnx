@@ -1,0 +1,592 @@
+/** One clap option definition. */
+export class OptSpec {
+    let name: String;
+    let longName: String;
+    let shortName: String;
+    let vname: String;
+    let kind: Int;
+    let help: String;
+    let hidden: Bool;
+    let repeatable: Bool;
+    let required: Bool;
+    let defVal: String;
+    let envName: String;
+    let aliasName: String;
+    let visibleAlias: String;
+    let conflictsName: String;
+    let requiresName: String;
+    let validator: String;
+    let possible: Array<String>;
+    let missingVal: String;
+    let requireEquals: Bool;
+    init(name: String, longName: String, shortName: String, vname: String, kind: Int, help: String, hidden: Bool, repeatable: Bool, required: Bool, defVal: String, envName: String, aliasName: String, visibleAlias: String, conflictsName: String, requiresName: String, validator: String, possible: Array<String>, missingVal: String, requireEquals: Bool) {
+        this.name = name;
+        this.longName = longName;
+        this.shortName = shortName;
+        this.vname = vname;
+        this.kind = kind;
+        this.help = help;
+        this.hidden = hidden;
+        this.repeatable = repeatable;
+        this.required = required;
+        this.defVal = defVal;
+        this.envName = envName;
+        this.aliasName = aliasName;
+        this.visibleAlias = visibleAlias;
+        this.conflictsName = conflictsName;
+        this.requiresName = requiresName;
+        this.validator = validator;
+        this.possible = possible;
+        this.missingVal = missingVal;
+        this.requireEquals = requireEquals;
+    }
+}
+/** One clap positional definition. */
+export class PosSpec {
+    let name: String;
+    let vname: String;
+    let help: String;
+    let required: Bool;
+    let variadic: Bool;
+    let lastFlag: Bool;
+    let possible: Array<String>;
+    init(name: String, vname: String, help: String, required: Bool, variadic: Bool, lastFlag: Bool, possible: Array<String>) {
+        this.name = name;
+        this.vname = vname;
+        this.help = help;
+        this.required = required;
+        this.variadic = variadic;
+        this.lastFlag = lastFlag;
+        this.possible = possible;
+    }
+}
+/** One clap command definition with options, positionals, and subcommands. */
+export class CmdSpec {
+    let name: String;
+    let path: String;
+    let about: String;
+    let opts: Array<OptSpec>;
+    let poss: Array<PosSpec>;
+    let subs: Array<CmdSpec>;
+    let subKind: Int;
+    init(name: String, path: String, about: String, opts: Array<OptSpec>, poss: Array<PosSpec>, subs: Array<CmdSpec>, subKind: Int) {
+        this.name = name;
+        this.path = path;
+        this.about = about;
+        this.opts = opts;
+        this.poss = poss;
+        this.subs = subs;
+        this.subKind = subKind;
+    }
+}
+
+fn globalOptions(): Array<OptSpec> {
+    return[
+        new OptSpec("no_color", "no-color", "", "", 0, "Strip all ANSI color escapes from terminal output (same as `--color=never`)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("color", "color", "", "WHEN", 1, "When to use color: `auto`, `always` (keep escapes in a pipe), or `never`", false, false, false, "auto", "", "", "", "", "", "enum", ["auto", "always", "never"], "", false),
+        new OptSpec("verbose", "verbose", "v", "", 0, "Enable verbose diagnostic and pipeline logging", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("quiet", "quiet", "q", "", 0, "Suppress progress banners and non-error telemetry", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("backtrace", "backtrace", "", "MODE", 1, "Backtrace rendering: off, auto, on, or full. Overrides Project.config and RNX_BACKTRACE", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("prefer_system", "prefer-system", "", "", 0, "Resolve every native dependency from the host system (`pkg-config` verified, fail-closed)", false, false, false, "", "", "", "", "prefer_bundled", "", "", [], "", false),
+        new OptSpec("prefer_bundled", "prefer-bundled", "", "", 0, "Resolve every native dependency from bundled OCI blobs (role-plus-platform match)", false, false, false, "", "", "", "", "prefer_system", "", "", [], "", false),
+        new OptSpec("sysroot", "sysroot", "", "SYSROOT", 1, "Use a custom sysroot directory instead of probing the host (`lib/rustlib/<triple>/lib` for link inputs). Reads RNX_SYSROOT when the flag is absent", false, false, false, "", "RNX_SYSROOT", "", "", "", "", "", [], "", false),
+        new OptSpec("print", "print", "", "PRINT", 1, "Print a toolchain value and exit (`sysroot` prints the effective root)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("offline", "offline", "", "", 0, "Disable network access for this command (target packs and registry seeding use local caches only)", false, false, false, "", "", "", "", "", "", "", [], "", false),];
+}
+
+fn spec_repl(): CmdSpec {
+    return new CmdSpec("repl", "repl", "Start an interactive JIT shell", [], [], [], 0);
+}
+
+fn spec_dev(): CmdSpec {
+    return new CmdSpec("dev", "dev", "Run with hot reload: watch sources, swap function bodies without restart", [
+        new OptSpec("entry", "entry", "", "ENTRY", 1, "Entry function name", false, false, false, "Main", "", "", "", "", "", "", [], "", false),
+        new OptSpec("no_rerun", "no-rerun", "", "", 0, "Never re-invoke the entry after a swap (for background services)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("mcp", "mcp", "", "", 0, "Serve MCP over stdio alongside the watcher (eval_code, hot_reload, get_diagnostics)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("screenshot", "screenshot", "", "PATH", 1, "Write a PNG of the window after the first frame and after each hot update", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("path", "PATH", "Target entry file (defaults to current directory)", false, false, false, []),], [], 0);
+}
+
+fn spec_build(): CmdSpec {
+    return new CmdSpec("build", "build", "Compile package or file into a native binary", [
+        new OptSpec("entry", "entry", "", "ENTRY", 1, "Entry function name", false, false, false, "Main", "", "", "", "", "", "", [], "", false),
+        new OptSpec("release", "release", "", "", 0, "Deprecated: builds are optimized by default", true, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("lib", "lib", "", "", 0, "Build a static library instead of an executable", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("lib_prefix", "lib-prefix", "", "LIB_PREFIX", 1, "Prefix every C export symbol with `<prefix>_` (only with --lib)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("emit_obj", "emit-obj", "", "", 0, "Emit an unlinked object file and skip linking", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("target", "target", "", "TARGET", 1, "Target triple override (e.g. x86_64-unknown-linux-gnu)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("cpu_versions", "cpu-versions", "", "MODE", 1, "CPU feature-set clones for native builds: `fat` (default) builds every feature bundle with runtime dispatch; `baseline` builds the baseline only. Ignored by JIT/interpreter execution. Reads RNX_CPU_VERSIONS when the flag is absent; the flag wins", false, false, false, "", "RNX_CPU_VERSIONS", "", "", "", "", "enum", ["fat", "baseline"], "", false),
+        new OptSpec("locked", "locked", "", "", 0, "Verify Project.deplock checksums (floating ranges always resolve from the lock; accepted for compatibility)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("opt_level", "opt-level", "O", "OPT_LEVEL", 1, "Optimization level (0 or 1)", true, false, false, "1", "", "", "", "", "", "", [], "", false),
+        new OptSpec("time_passes", "time-passes", "", "", 0, "Print per-pass compile timings to stderr", true, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("expand_macros", "expand-macros", "", "", 0, "Dump macro expansions before/after to `.rnx-cache/expansions/`", true, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("trace", "trace", "", "TRACE", 1, "Write a Chrome trace event file", true, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("debug", "debug", "", "", 0, "Build an unoptimized artifact with native debug info", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection for workspace builds", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("context", "context", "", "DIR", 1, "Read the manifest, lock, and capability ceiling from this project", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("jobs", "jobs", "", "JOBS", 1, "Parallel worker count (or RNX_JOBS). Default: available parallelism", false, false, false, "", "RNX_JOBS", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("memory_cap", "memory-cap", "", "MEMORY_CAP", 1, "Build memory cap in bytes; KB/MB/GB suffixes allowed (or RNX_MEMORY_CAP). Default: min(50% RAM, 8GB); 4GB when RAM size is unreadable", false, false, false, "", "RNX_MEMORY_CAP", "", "", "", "", "memory", [], "", false),
+        new OptSpec("deny_perf_lints", "deny-perf-lints", "", "DENY_PERF_LINTS", 2, "Promote performance warnings to hard errors: bare flag denies all (P201-P203); or comma list, repeatable, e.g. --deny-perf-lints=P201,P203 (or RNX_DENY_PERF_LINTS when the flag is absent; the flag overrides the env)", false, true, false, "", "", "", "", "", "", "", [], "ALL", true),
+        new OptSpec("show_perf_notes", "show-perf-notes", "", "", 0, "Run the performance scan and show Tier-1 performance notes (P101/P102); the scan and its P202/P203 warnings are off by default (or RNX_SHOW_PERF_NOTES=1 when the flag is absent; the flag overrides the env)", false, false, false, "", "", "perf-notes", "", "", "", "", [], "", false),
+        new OptSpec("fix", "fix", "", "", 0, "Apply the P201 ZeroInit autofix: preview a unified diff, rewrite sources in place with .bak backups, then verify (re-parse, rebuild, receipt, checksum)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("fix_force", "fix-force", "", "", 0, "Overwrite existing .bak backups when fixing", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("fix_keep_backup", "fix-keep-backup", "", "", 0, "Keep .bak backups after a successful fix", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("bench_harness", "bench-harness", "", "FILTER", 2, "Build the generated benchmark harness instead of the package entry", true, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("mesh", "mesh", "", "", 0, "Distribute missing @std product builds to mesh nodes (or RNX_MESH=1); falls back to a local build on any mesh failure", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("mesh_peers", "mesh-peer", "", "ADDR", 1, "Directed mesh discovery target `ip:port`, repeatable; the shared token comes from RNX_MESH_TOKEN only", false, true, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("path", "PATH", "Target entry path or directory (defaults to current directory)", false, false, false, []),], [], 0);
+}
+
+fn spec_check(): CmdSpec {
+    return new CmdSpec("check", "check", "Fast type-check and semantic validation", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection for workspace checks", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("json", "json", "", "", 0, "Emit machine-readable JSON diagnostics", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("expand_macros", "expand-macros", "", "", 0, "Dump macro expansions before/after to `.rnx-cache/expansions/`", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("paths", "PATHS", "Files or directories to check", false, true, false, []),], [], 0);
+}
+
+fn spec_run(): CmdSpec {
+    return new CmdSpec("run", "run", "Compile and execute the immediate entry module", [
+        new OptSpec("entry", "entry", "", "ENTRY", 1, "Entry function name", false, false, false, "Main", "", "", "", "", "", "", [], "", false),
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("context", "context", "", "DIR", 1, "Read the manifest, lock, and capability ceiling from this project", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("locked", "locked", "", "", 0, "Verify Project.deplock checksums (floating ranges always resolve from the lock; accepted for compatibility)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("opt_level", "opt-level", "O", "OPT_LEVEL", 1, "Optimization level (0 or 1)", true, false, false, "1", "", "", "", "", "", "", [], "", false),
+        new OptSpec("backend", "backend", "", "BACKEND", 1, "Differential oracle; not part of the authored workflow", true, false, false, "cranelift", "", "", "", "", "", "", [], "", false),
+        new OptSpec("time_passes", "time-passes", "", "", 0, "Print per-pass compile timings to stderr", true, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("expand_macros", "expand-macros", "", "", 0, "Dump macro expansions before/after to `.rnx-cache/expansions/`", true, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("trace", "trace", "", "TRACE", 1, "Write a Chrome trace event file", true, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("perf_map", "perf-map", "", "", 0, "Append JIT symbol entries for perf tooling", true, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("cpu_versions", "cpu-versions", "", "MODE", 1, "CPU feature-set mode (accepted for symmetry with `build`; JIT/interpreter runs execute host-native code, so it has no effect there). Reads RNX_CPU_VERSIONS when the flag is absent; the flag wins", false, false, false, "", "RNX_CPU_VERSIONS", "", "", "", "", "enum", ["fat", "baseline"], "", false),
+        new OptSpec("jobs", "jobs", "", "JOBS", 1, "Parallel worker count (or RNX_JOBS). Default: available parallelism", false, false, false, "", "RNX_JOBS", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("memory_cap", "memory-cap", "", "MEMORY_CAP", 1, "Build memory cap in bytes; KB/MB/GB suffixes allowed (or RNX_MEMORY_CAP). Default: min(50% RAM, 8GB); 4GB when RAM size is unreadable", false, false, false, "", "RNX_MEMORY_CAP", "", "", "", "", "memory", [], "", false),], [
+            new PosSpec("path", "PATH", "Target entry path or directory (defaults to current directory)", false, false, false, []),
+            new PosSpec("args", "ARGS", "Arguments passed directly to the compiled executable", false, true, true, []),], [], 0);
+}
+
+fn spec_explain(): CmdSpec {
+    return new CmdSpec("explain", "explain", "Print the meaning and fix hint for a diagnostic code", [], [
+        new PosSpec("code", "CODE", "Diagnostic code to explain", false, false, false, []),], [], 0);
+}
+
+fn spec_cpu_features(): CmdSpec {
+    return new CmdSpec("cpu-features", "cpu-features", "Print the CPU feature mask (hex) this machine reports", [], [], [], 0);
+}
+
+fn spec_init(): CmdSpec {
+    return new CmdSpec("init", "init", "Scaffold a new Rasmalai project", [], [
+        new PosSpec("name", "NAME", "Project name", false, false, false, []),], [], 0);
+}
+
+fn spec_setup(): CmdSpec {
+    return new CmdSpec("setup", "setup", "Configure editor integration (LSP and highlighting)", [], [
+        new PosSpec("editor", "EDITOR", "Editor to configure: vscode, zed, helix, neovim", false, false, false, []),], [], 0);
+}
+
+fn spec_lsp(): CmdSpec {
+    return new CmdSpec("lsp", "lsp", "Spawn the language server over standard I/O", [], [], [], 0);
+}
+
+fn spec_lint(): CmdSpec {
+    return new CmdSpec("lint", "lint", "Analyze source code for diagnostics and anti-patterns", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("sarif", "sarif", "", "", 0, "Emit SARIF report", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("json", "json", "", "", 0, "Emit machine-readable JSON diagnostics", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("deny_warnings", "deny-warnings", "", "", 0, "Fail when any warning is present", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("fix", "fix", "", "", 0, "Apply safe mechanical fixes (underscore renames)", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("paths", "PATHS", "Files or directories to lint", false, true, false, []),], [], 0);
+}
+
+fn spec_fmt(): CmdSpec {
+    return new CmdSpec("fmt", "fmt", "Format source files according to the style specification", [
+        new OptSpec("check", "check", "", "", 0, "Report unformatted files without writing", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("diff", "diff", "", "", 0, "Print unified diffs without writing", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("paths", "PATHS", "Files or directories to format (defaults to current directory)", false, true, false, []),], [], 0);
+}
+
+fn spec_lock(): CmdSpec {
+    return new CmdSpec("lock", "lock", "Resolve dependencies and write Project.deplock", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("target", "target", "", "TARGET", 1, "Record the installed target pack for this triple in `sysroots`", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("pin_bridge", "pin-bridge", "", "DIGEST", 1, "Record a published bridge index digest (`sha256:<64 hex>`) as `rust.artifactDigest` in Project.deplock instead of resolving", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_update(): CmdSpec {
+    return new CmdSpec("update", "update", "Re-resolve registry ranges and rewrite Project.deplock with new digests", [
+        new OptSpec("major", "major", "", "", 0, "Allow crossing major versions (explicit `name@range` selectors always may)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection for workspace builds", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("packages", "PACKAGES", "Only update these dependencies (`name` or `name@range`; `latest` resolves then pins)", false, true, false, []),], [], 0);
+}
+
+fn spec_fetch(): CmdSpec {
+    return new CmdSpec("fetch", "fetch", "Fetch dependencies into the cache and precompile dep products", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_install(): CmdSpec {
+    return new CmdSpec("install", "install", "Resolve, download, and precompile every dependency (lock + fetch)", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_x(): CmdSpec {
+    return new CmdSpec("x", "x", "Download and run a CLI tool from a package (npx-style)", [
+        new OptSpec("yes", "yes", "", "", 0, "Approve the package's declared capabilities without prompting", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("package", "PACKAGE", "Package name, optionally versioned (`@scope/tool@1.2.3`)", true, false, false, []),
+            new PosSpec("bin", "BIN", "Bin name from entries.bins (optional when the package declares exactly one)", false, false, false, []),
+            new PosSpec("args", "ARGS", "Arguments passed to the tool", false, true, true, []),], [], 0);
+}
+
+fn spec_download(): CmdSpec {
+    return new CmdSpec("download", "download", "Download libraries from the registry into the cache", [
+        new OptSpec("local", "local", "", "", 0, "Seed the project-local cache instead of the global cache", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("registry", "registry", "", "REGISTRY", 1, "Registry endpoint URL (or RNX_REGISTRY)", false, false, false, "", "RNX_REGISTRY", "", "", "", "", "", [], "", false),], [
+            new PosSpec("packages", "PACKAGES", "Packages to download (`name` or `name@range`; seeds every `@std/*` when empty)", false, true, false, []),], [], 0);
+}
+
+fn spec_watch(): CmdSpec {
+    return new CmdSpec("watch", "watch", "Watch paths and rerun shell commands on change (default command: `rnx build`)", [
+        new OptSpec("execute", "", "x", "CMD", 1, "Shell command to run on startup and after each change; repeatable, runs in order and stops at the first failure", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("watch_paths", "", "w", "PATH", 1, "Path to watch recursively; repeatable (defaults to the project root, or the current directory)", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("debounce_ms", "debounce-ms", "", "N", 1, "Quiet period in milliseconds after the last event before rerunning (default: the watcher's 15 ms debounce)", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("clear", "clear", "", "", 0, "Clear the terminal before each run", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("once", "once", "", "", 0, "Run the command chain once and exit with its status (CI-friendly)", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_timings(): CmdSpec {
+    return new CmdSpec("timings", "timings", "Build the current project and report per-pass timings plus per-dependency cache hits", [
+        new OptSpec("json", "json", "", "", 0, "Emit schema-1 JSON: \{schema, total_ms, phases[\{name, ms}], deps[\{name, hit, ms}], trace}", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection for workspace builds", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("trace_out", "trace-out", "", "PATH", 1, "Write the Chrome trace JSON to this path instead of `.rnx-cache/timings.trace.json`", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("path", "PATH", "Target entry path or directory (defaults to current directory)", false, false, false, []),], [], 0);
+}
+
+fn spec_outdated(): CmdSpec {
+    return new CmdSpec("outdated", "outdated", "Report locked registry versions that have a newer compatible release (report only; never rewrites Project.deplock)", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection for workspace builds", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("json", "json", "", "", 0, "Emit schema-1 JSON: \{schema, outdated[\{name, locked, available, major}]}", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_doctor(): CmdSpec {
+    return new CmdSpec("doctor", "doctor", "Check toolchain health and optionally repair the stdlib cache", [
+        new OptSpec("repair_std", "repair-std", "", "", 0, "Re-download missing standard library packages into the global cache", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("registry", "registry", "", "REGISTRY", 1, "Registry endpoint URL (or RNX_REGISTRY)", false, false, false, "", "RNX_REGISTRY", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_doc(): CmdSpec {
+    return new CmdSpec("doc", "doc", "Generate static documentation site", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("open", "open", "", "", 0, "Open the rendered site in a browser", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("no_deps", "no-deps", "", "", 0, "Skip path-dependency packages", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("all", "all", "", "", 0, "Include default and private items, not just `pub`", false, false, false, "", "", "", "private", "", "", "", [], "", false),
+        new OptSpec("json", "json", "", "", 0, "Emit machine-readable JSON instead of the HTML site", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("serve", "serve", "", "", 0, "Serve the generated site over HTTP on 127.0.0.1 (ephemeral port) until killed", false, false, false, "", "", "", "", "json", "", "", [], "", false),
+        new OptSpec("out_dir", "out-dir", "", "OUT_DIR", 1, "Write output under this directory instead of `target/doc`", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("stdlib", "stdlib", "", "", 0, "Document the standard library (from the seeded global cache) instead of a project", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_pack(): CmdSpec {
+    return new CmdSpec("pack", "pack", "Pack the project into a distributable archive", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("out_dir", "out-dir", "", "OUT_DIR", 1, "Output directory for archives", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("gzip", "gzip", "z", "", 0, "Compress archives with gzip", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_unpack(): CmdSpec {
+    return new CmdSpec("unpack", "unpack", "Unpack a distributable archive", [
+        new OptSpec("out_dir", "out-dir", "", "OUT_DIR", 1, "Destination directory", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("archive", "ARCHIVE", "Archive file to unpack", false, false, false, []),], [], 0);
+}
+
+fn spec_publish(): CmdSpec {
+    return new CmdSpec("publish", "publish", "Publish the current project to the Rasmalai registry", [
+        new OptSpec("registry", "registry", "", "REGISTRY", 1, "Registry base URL", false, false, false, "https://rasmalai.rovelstars.com", "", "", "", "", "", "", [], "", false),
+        new OptSpec("token", "token", "", "TOKEN", 1, "Publisher authentication token (or RNX_TOKEN)", false, false, false, "", "RNX_TOKEN", "", "", "", "", "", [], "", false),
+        new OptSpec("artifact", "artifact", "", "ARTIFACT", 1, "Author-asserted OCI index digest for the `artifacts` image (one digest for the one image)", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [spec_publish_bridge()], 2);
+}
+
+fn spec_publish_bridge(): CmdSpec {
+    return new CmdSpec("bridge", "publish bridge", "Stage, verify, and publish prebuilt Rust bridge artifacts as one digest-pinned OCI index", [
+        new OptSpec("target", "target", "", "TARGET", 1, "Target triple to stage and publish (defaults to the host triple for --stage-only, or every v1 target otherwise)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("stage_only", "stage-only", "", "", 0, "Stage the bridge for this target without publishing (for parallel build jobs)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("verify_only", "verify-only", "", "DIR", 1, "Verify a built rust-bridge index directory offline and exit", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("pin", "pin", "", "", 0, "Record the published index digest in this project's Project.deplock", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("repo", "repo", "", "REPO", 1, "Bare OCI repo ref (defaults to `rustBridgeArtifacts` in Project.config)", false, false, false, "", "RNX_RUST_BRIDGE_OCI", "", "", "", "", "", [], "", false),
+        new OptSpec("push_url", "push-url", "", "PUSH_URL", 1, "OCI registry base URL (defaults to RNX_OCI_PUSH_URL or the repo host)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("token", "token", "", "TOKEN", 1, "Registry token (defaults to RNX_OCI_PUSH_TOKEN)", false, false, false, "", "RNX_OCI_PUSH_TOKEN", "", "", "", "", "", [], "", false),
+        new OptSpec("username", "username", "", "USERNAME", 1, "Registry username (defaults to RNX_OCI_PUSH_USERNAME)", false, false, false, "", "RNX_OCI_PUSH_USERNAME", "", "", "", "", "", [], "", false),
+        new OptSpec("allow_partial", "allow-partial", "", "", 0, "Publish only the targets that are staged locally", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("dry_run", "dry-run", "", "", 0, "Assemble and verify locally without pushing", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_unpublish(): CmdSpec {
+    return new CmdSpec("unpublish", "unpublish", "Remove a version published in the last 72 hours (`name@version`)", [
+        new OptSpec("registry", "registry", "", "REGISTRY", 1, "Registry base URL", false, false, false, "https://rasmalai.rovelstars.com", "", "", "", "", "", "", [], "", false),
+        new OptSpec("token", "token", "", "TOKEN", 1, "Publisher authentication token (or RNX_TOKEN)", false, false, false, "", "RNX_TOKEN", "", "", "", "", "", [], "", false),], [
+            new PosSpec("target", "TARGET", "Version coordinate to remove", true, false, false, []),], [], 0);
+}
+
+fn spec_vendor(): CmdSpec {
+    return new CmdSpec("vendor", "vendor", "Copy local package sources into .vendor/ (downloads from the registry first when missing)", [
+        new OptSpec("dir", "dir", "", "DIR", 1, "Destination directory (defaults to .vendor/ under the scope root)", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("packages", "PACKAGES", "Packages to vendor (defaults to the scope's git dependencies)", false, true, false, []),], [], 0);
+}
+
+fn spec_audit(): CmdSpec {
+    return new CmdSpec("audit", "audit", "Audit a package directory for security capabilities", [
+        new OptSpec("path", "path", "", "PATH", 1, "Package directory to audit (defaults to current directory)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("json", "json", "", "", 0, "Emit the full capability report as JSON", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("export_manifest", "export-manifest", "", "", 0, "Emit the minimal publishing manifest as JSON", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("licenses", "licenses", "", "", 0, "Report the resolved license graph (per-package SPDX, linkage, obligations, conflicts)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("deny_license", "deny-license", "", "DENY_LICENSE", 1, "Fail when a locked dependency carries one of these SPDX ids (comma-separated, repeatable)", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("registry", "registry", "", "REGISTRY", 1, "Registry base URL for the advisory feed (or RNX_REGISTRY)", false, false, false, "", "RNX_REGISTRY", "", "", "", "", "", [], "", false),
+        new OptSpec("sbom", "sbom", "", "FORMAT", 1, "Emit a software bill of materials for the locked dependencies instead of the audit report (`cyclonedx` or `spdx`)", false, false, false, "", "", "", "", "", "", "enum", ["cyclonedx", "spdx"], "", false),
+        new OptSpec("sbom_out", "sbom-out", "", "PATH", 1, "Write the SBOM to this file instead of stdout (requires --sbom)", false, false, false, "", "", "", "", "", "sbom", "", [], "", false),], [], [], 0);
+}
+
+fn spec_add(): CmdSpec {
+    return new CmdSpec("add", "add", "Add a package dependency with capability approval (`name[@range]` from the registry or `--path <dir>` local)", [
+        new OptSpec("path", "path", "", "PATH", 1, "Local directory containing the package (omit to resolve `package` from the registry)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("accept_caps", "accept-caps", "", "ACCEPT_CAPS", 1, "Approve exactly these comma-separated capabilities non-interactively", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("accept_all_caps", "accept-all-caps", "", "", 0, "Approve all deduced capabilities non-interactively", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("package", "PACKAGE", "Dependency name (must match its `Project.config` name; append `@range` for registry versions)", true, false, false, []),], [], 0);
+}
+
+fn spec_bench(): CmdSpec {
+    return new CmdSpec("bench", "bench", "Time bench blocks in an optimized native build", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("filter", "filter", "", "FILTER", 1, "Run only benchmarks matching this substring", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("jobs", "jobs", "", "JOBS", 1, "Parallel worker count (or RNX_JOBS). Default: available parallelism", false, false, false, "", "RNX_JOBS", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("memory_cap", "memory-cap", "", "MEMORY_CAP", 1, "Build memory cap in bytes; KB/MB/GB suffixes allowed (or RNX_MEMORY_CAP). Default: min(50% RAM, 8GB); 4GB when RAM size is unreadable", false, false, false, "", "RNX_MEMORY_CAP", "", "", "", "", "memory", [], "", false),
+        new OptSpec("write_result", "write-result", "", "FILE", 1, "Write the results as a schema-1 JSON baseline after the run: `\{\"schema\":1,\"benches\":[\{\"name\":...,\"mean_ns\":...,\"sd_ns\":...,\"iters\":...}]}`", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("compare", "compare", "", "FILE", 1, "Compare against a schema-1 JSON baseline from `--write-result`; fail when a bench regresses beyond `--compare-tolerance-pct`", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("compare_tolerance_pct", "compare-tolerance-pct", "", "PCT", 1, "Regression tolerance for `--compare`, in percent (default 10)", false, false, false, "", "", "", "", "", "", "float", [], "", false),], [], [], 0);
+}
+
+fn spec_test(): CmdSpec {
+    return new CmdSpec("test", "test", "Run package unit tests and integration suites", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection; repeatable. Accepts member names and `@<scope>/<name>` spellings", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("project", "project", "", "PROJECT", 1, "Workspace project selection; repeatable. Supports `*` wildcards and `!` negation (for example `--project '@std/*' --project '!@std/app'`)", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("list", "list", "", "", 0, "List the selected tests without running them", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("json", "json", "", "", 0, "With `--list`, print the list as schema-1 JSON", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("skip", "skip", "", "SKIP", 1, "Exclude tests whose qualified name contains this substring; repeatable", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("workspace", "workspace", "", "", 0, "Run every package in the workspace at the current root", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("reporter", "reporter", "", "NAME", 1, "Reporter to use; repeatable. One of `spec` (default), `dot`, `json`, `tap`, `junit`, `github-actions`. Pair with `--output-file` (same position) to write that report to a file instead of stdout", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("output_file", "output-file", "", "PATH", 1, "Output file for the reporter at the same position; repeatable", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("timeout", "timeout", "", "MS", 1, "Per-file timeout in milliseconds; 0 means unlimited", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("retries", "retries", "", "N", 1, "Rerun a failing test file this many extra times", false, false, false, "0", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("rerun_failed", "rerun-failed", "", "", 0, "Run only the tests that failed in the stored results (`.rnx-cache/test-results.json`)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("bail", "bail", "", "N", 1, "Stop after this many failing tests", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("max_failures", "max-failures", "", "N", 1, "Alias for `--bail`", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("shuffle", "shuffle", "", "", 0, "Shuffle test files and tests within them", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("shuffle_files", "shuffle-files", "", "", 0, "Shuffle the order of test files", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("shuffle_tests", "shuffle-tests", "", "", 0, "Shuffle the order of tests within each file", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("seed", "seed", "", "N", 1, "Seed for `--shuffle` ordering (printed when shuffling)", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("update_snapshots", "update-snapshots", "u", "", 0, "Write or update snapshot goldens instead of comparing them; plain runs never write", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("bench", "bench", "", "", 0, "After the tests, smoke-run each bench block via `rnx bench` and fail the run when a bench fails to build or run", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("watch", "watch", "", "", 0, "Watch for file changes and rerun only the related tests. Keyboard loop while watching: `h` help, `f` failed only, `p` file filter, `t` name filter, `w` project filter, `u` update snapshots, `a`/Enter all, `r` rerun current pattern, `q` quit. On a non-interactive terminal (pipe, CI) a plain `rnx test` never watches; `--watch` there runs once unless `RNX_TEST_WATCH=1` forces the loop for scripted drives", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("related", "related", "", "FILE", 3, "Run only the tests related to these changed files (the files themselves plus every test file whose import graph reaches them); repeatable, takes one or more files per use", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("changed_since", "changed-since", "", "REF", 1, "Run only the tests related to the files changed since this git ref (`git diff --name-only <ref>`; untracked files are not reported by git diff and are ignored)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("coverage", "coverage", "", "", 0, "Measure interpreter line and function coverage and print a summary table; also writes `.rnx-cache/coverage/lcov.info` and `coverage.json` per target package. Coverage implies the interpreter backend: the JIT backends have no counters", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("coverage_threshold", "coverage-threshold", "", "PCT", 1, "Fail the run when line coverage is below this percent (for example `--coverage-threshold 80`)", false, false, false, "", "", "", "", "", "", "float", [], "", false),
+        new OptSpec("coverage_threshold_per_file", "coverage-threshold-per-file", "", "PCT", 1, "Fail the run when any single file's line coverage is below this percent", false, false, false, "", "", "", "", "", "", "float", [], "", false),
+        new OptSpec("opt_level", "opt-level", "O", "OPT_LEVEL", 1, "Optimization level (0 or 1)", true, false, false, "1", "", "", "", "", "", "", [], "", false),
+        new OptSpec("backend", "backend", "", "BACKEND", 1, "Differential oracle; not part of the authored workflow", true, false, false, "cranelift", "", "", "", "", "", "", [], "", false),
+        new OptSpec("exact", "exact", "", "", 0, "Match the filter against the full test name instead of by substring", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("nocapture", "nocapture", "", "", 0, "Do not capture stdout/stderr; print test output immediately", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("cpu_versions", "cpu-versions", "", "MODE", 1, "CPU feature-set mode (accepted for symmetry with `build`; JIT/interpreter test runs execute host-native code, so it has no effect there). Reads RNX_CPU_VERSIONS when the flag is absent; the flag wins", false, false, false, "", "RNX_CPU_VERSIONS", "", "", "", "", "enum", ["fat", "baseline"], "", false),
+        new OptSpec("jobs", "jobs", "", "JOBS", 1, "Parallel worker count (or RNX_JOBS). Default: available parallelism", false, false, false, "", "RNX_JOBS", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("memory_cap", "memory-cap", "", "MEMORY_CAP", 1, "Build memory cap in bytes; KB/MB/GB suffixes allowed (or RNX_MEMORY_CAP). Default: min(50% RAM, 8GB); 4GB when RAM size is unreadable", false, false, false, "", "RNX_MEMORY_CAP", "", "", "", "", "memory", [], "", false),], [
+            new PosSpec("filter", "FILTER", "Filter test names containing this substring; a token starting with `@` selects a workspace project instead (for example `@std/fs`)", false, true, false, []),], [], 0);
+}
+
+fn spec_target(): CmdSpec {
+    return new CmdSpec("target", "target", "Inspect the built-in target descriptors", [], [], [spec_target_list()], 1);
+}
+
+fn spec_target_list(): CmdSpec {
+    return new CmdSpec("list", "target list", "List built-in target descriptors, sorted by triple", [
+        new OptSpec("json", "json", "", "", 0, "Emit a JSON array instead of a table", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("tier", "tier", "", "TIER", 1, "Restrict output to one tier", false, false, false, "", "", "", "", "", "", "tier", [], "", false),], [], [], 0);
+}
+
+fn spec_sysroot(): CmdSpec {
+    return new CmdSpec("sysroot", "sysroot", "Install, inspect, verify, and prune target packs (sysroots)", [], [], [spec_sysroot_build(), spec_sysroot_publish(), spec_sysroot_add(), spec_sysroot_list(), spec_sysroot_path(), spec_sysroot_verify(), spec_sysroot_remove(), spec_sysroot_prune()], 1);
+}
+
+fn spec_sysroot_build(): CmdSpec {
+    return new CmdSpec("build", "sysroot build", "Build a sealed target pack from a source sysroot and a runtime archive", [
+        new OptSpec("from", "from", "", "FROM", 1, "Source sysroot root (repeatable)", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("runtime", "runtime", "", "RUNTIME", 1, "Runtime archive (defaults to a file in the source sysroot)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("builtins", "builtins", "", "BUILTINS", 1, "compiler-rt builtins archive", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("out", "out", "", "OUT", 1, "Output pack directory", false, false, true, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("abi", "abi", "", "ABI", 1, "Runtime ABI recorded in the manifest (default 1)", false, false, false, "", "", "", "", "", "", "uint32", [], "", false),
+        new OptSpec("loader", "loader", "", "LOADER", 1, "Dynamic loader path recorded in the manifest", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("kernel_min", "kernel-min", "", "KERNEL_MIN", 1, "Minimum kernel version recorded in the manifest", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("glibc_baseline", "glibc-baseline", "", "GLIBC_BASELINE", 1, "glibc baseline recorded in the manifest", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("prelude", "prelude", "", "PRELUDE", 1, "Prelude package recorded in the manifest", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("force", "force", "", "", 0, "Replace an existing output directory", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("triple", "TRIPLE", "Target triple", true, false, false, []),], [], 0);
+}
+
+fn spec_sysroot_publish(): CmdSpec {
+    return new CmdSpec("publish", "sysroot publish", "Push a sealed target pack to an OCI registry", [
+        new OptSpec("repo", "repo", "", "REPO", 1, "OCI repository (defaults to RNX_SYSROOT_OCI)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("version", "version", "", "VERSION", 1, "Toolchain version used in the default tag", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("tag", "tag", "", "TAG", 1, "Exact tag, overriding --version", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("push_url", "push-url", "", "PUSH_URL", 1, "Registry push base URL (defaults to the repository's scheme and host)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("token", "token", "", "TOKEN", 1, "Bearer token (defaults to RNX_OCI_PUSH_TOKEN)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("username", "username", "", "USERNAME", 1, "Registry username for the token exchange (defaults to RNX_OCI_PUSH_USERNAME)", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("dir", "DIR", "Pack directory (defaults to the current directory)", false, false, false, []),], [], 0);
+}
+
+fn spec_sysroot_add(): CmdSpec {
+    return new CmdSpec("add", "sysroot add", "Install a target pack from OCI, or from a local directory with --local", [
+        new OptSpec("local", "local", "", "LOCAL", 1, "Install this hand-built pack directory", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("digest", "digest", "", "DIGEST", 1, "Assert the expected pack integrity digest (`sha256:<hex>`)", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("spec", "SPEC", "Target triple, optionally versioned (`<triple>@<version>`)", false, false, false, []),], [], 0);
+}
+
+fn spec_sysroot_list(): CmdSpec {
+    return new CmdSpec("list", "sysroot list", "List installed target packs, sorted by triple", [
+        new OptSpec("json", "json", "", "", 0, "Emit a JSON array instead of a table", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_sysroot_path(): CmdSpec {
+    return new CmdSpec("path", "sysroot path", "Print the current pack directory for a triple", [], [
+        new PosSpec("triple", "TRIPLE", "Target triple", true, false, false, []),], [], 0);
+}
+
+fn spec_sysroot_verify(): CmdSpec {
+    return new CmdSpec("verify", "sysroot verify", "Rehash an installed pack and validate its manifest", [], [
+        new PosSpec("triple", "TRIPLE", "Target triple", true, false, false, []),], [], 0);
+}
+
+fn spec_sysroot_remove(): CmdSpec {
+    return new CmdSpec("remove", "sysroot remove", "Remove every installed pack for a triple", [], [
+        new PosSpec("triple", "TRIPLE", "Target triple", true, false, false, []),], [], 0);
+}
+
+fn spec_sysroot_prune(): CmdSpec {
+    return new CmdSpec("prune", "sysroot prune", "Drop digests other than the current one", [
+        new OptSpec("keep", "keep", "", "KEEP", 1, "Keep at most this many digests per triple (default 1)", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),], [], [], 0);
+}
+
+fn spec_cache(): CmdSpec {
+    return new CmdSpec("cache", "cache", "Inspect and prune the build cache (global content-addressed store plus project pools)", [], [], [spec_cache_prune(), spec_cache_gc(), spec_cache_verify(), spec_cache_status()], 1);
+}
+
+fn spec_cache_prune(): CmdSpec {
+    return new CmdSpec("prune", "cache prune", "Prune least-recently-used entries to the shared cache budget (also removes the old registry/ tree left by previous versions; use `cache gc` for the content-addressed store/)", [
+        new OptSpec("max_bytes", "max-bytes", "", "MAX_BYTES", 1, "Total budget in bytes across the global cache pools (default RNX_CACHE_MAX_BYTES or 16 GiB)", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("dry_run", "dry-run", "", "", 0, "Report what would be pruned without deleting anything", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("projects", "projects", "", "", 0, "Also sweep registered project caches unseen past the orphan grace period", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("cargo", "cargo", "", "", 0, "Also GC Cargo target directories whole-hash-dir at a time under the Cargo target lock (bridge target plan in dry-runs, workspace target for real)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("cargo_target_dir", "cargo-target-dir", "", "DIR", 1, "Cargo target directory for `--cargo` (defaults to CARGO_TARGET_DIR or the Cargo workspace `target/` directory)", false, false, false, "", "", "", "", "", "cargo", "", [], "", false),], [], [], 0);
+}
+
+fn spec_cache_gc(): CmdSpec {
+    return new CmdSpec("gc", "cache gc", "GC the content-addressed store (cas/ chunks and pkgs/ trees) by age and size, least-recently-used first", [
+        new OptSpec("max_size_mb", "max-size", "", "MB", 1, "Evict least-recently-used store entries until the store fits this size in MiB", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("max_age_days", "max-age-days", "", "DAYS", 1, "Evict store entries not used within this many days", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("dry_run", "dry-run", "", "", 0, "Report victims and bytes without deleting anything", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_cache_verify(): CmdSpec {
+    return new CmdSpec("verify", "cache verify", "Re-hash store chunks and package sidecars, check object magic, and quarantine corrupt entries", [
+        new OptSpec("dry_run", "dry-run", "", "", 0, "Report corrupt entries without moving them to quarantine", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_cache_status(): CmdSpec {
+    return new CmdSpec("status", "cache status", "Show global and project cache usage from the cached snapshot unless --reconcile is given", [
+        new OptSpec("json", "json", "", "", 0, "Print machine-readable JSON instead of the human table", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("reconcile", "reconcile", "", "", 0, "Rescan the cache tree, rewrite the snapshot, and drop stale activity entries", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_clean(): CmdSpec {
+    return new CmdSpec("clean", "clean", "Remove project build outputs and the project cache", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_bindgen(): CmdSpec {
+    return new CmdSpec("bindgen", "bindgen", "Generate Rasmalai bindings from C headers", [
+        new OptSpec("header", "header", "", "HEADER", 1, "Primary C headers to emit bindings from (repeatable)", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("native_lib", "native-lib", "", "NATIVE_LIB", 1, "Native library name for the generated `from native` import", false, false, true, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("pkg_name", "pkg-name", "", "PKG_NAME", 1, "Package name (defaults the upstream annotation name)", false, false, true, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("out", "out", "", "OUT", 1, "Output directory for `bindgen.rnx` and `bindgen.oci.json`", false, false, true, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("target", "target", "", "TARGET", 1, "Target triple for preprocessing (default x86_64-unknown-linux-gnu)", false, false, false, "x86_64-unknown-linux-gnu", "", "", "", "", "", "", [], "", false),
+        new OptSpec("prefix", "prefix", "", "PREFIX", 1, "Only emit symbols with one of these prefixes (empty means all)", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("skip", "skip", "", "SKIP", 1, "Skip these exact symbol names", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("include", "include", "", "INCLUDE", 1, "Extra include directories for quoted headers", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("case", "case", "", "CASE", 1, "Case conversion for emitted wrapper and parameter names (keep, camel, pascal)", false, false, false, "keep", "", "", "", "", "", "", [], "", false),
+        new OptSpec("rename", "rename", "", "RENAME", 1, "Explicit rename of one C symbol (old=new, repeatable; old is the C name)", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("upstream_name", "upstream-name", "", "UPSTREAM_NAME", 1, "Upstream name for the annotation set (defaults to the package name)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("check", "check", "", "", 0, "Verify the output files are up to date without writing them", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn spec_task(): CmdSpec {
+    return new CmdSpec("task", "task", "Run a task from Project.config (local name, or `<package>#<task>` for an exported task in a direct dependency or workspace member)", [
+        new OptSpec("package", "package", "p", "PACKAGE", 1, "Package selection for workspace members", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("all", "all", "", "", 0, "List local and imported exported tasks with provenance", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("explain", "explain", "", "", 0, "Print the resolved graph and leaf bodies without running", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("allow", "allow", "", "PKG#TASK", 1, "Approve an imported task for this invocation (`<package>#<task>`; repeatable)", false, true, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("force", "force", "", "", 0, "Ignore the incremental input/output check", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("watch", "watch", "", "", 0, "Rerun the task when the selected package's files change (Ctrl-C to stop)", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("name", "NAME", "Task reference: `<name>` for a local task or `<package>#<task>`; lists local tasks when omitted", false, false, false, []),], [], 0);
+}
+
+fn spec_bridge(): CmdSpec {
+    return new CmdSpec("bridge", "bridge", "Generate and check Rust bridge shims (generation only; publishing lives under `publish bridge`)", [], [], [spec_bridge_shim()], 1);
+}
+
+fn spec_bridge_shim(): CmdSpec {
+    return new CmdSpec("shim", "bridge shim", "Work with the project's shim file (`shims` in Project.config)", [], [], [spec_bridge_shim_check(), spec_bridge_shim_draft(), spec_bridge_shim_suggest()], 1);
+}
+
+fn spec_bridge_shim_check(): CmdSpec {
+    return new CmdSpec("check", "bridge shim check", "Validate every `from rust` import in the shim file against rustdoc", [], [], [], 0);
+}
+
+fn spec_bridge_shim_draft(): CmdSpec {
+    return new CmdSpec("draft", "bridge shim draft", "Append candidate imports for unsupported bridge items (matching the given crate paths, or all) to the shim file", [], [
+        new PosSpec("items", "ITEMS", "Crate paths or item names to match (empty means all)", false, true, false, []),], [], 0);
+}
+
+fn spec_bridge_shim_suggest(): CmdSpec {
+    return new CmdSpec("suggest", "bridge shim suggest", "Print candidate imports for unsupported bridge items without writing files", [], [], [], 0);
+}
+
+fn spec_permissions(): CmdSpec {
+    return new CmdSpec("permissions", "permissions", "Print derived permission requirements, grants, and coverage for a project (runs the analyzer per package; report only, always exits 0 unless the project cannot be read)", [
+        new OptSpec("json", "json", "", "", 0, "Emit machine-readable JSON instead of text", false, false, false, "", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("path", "PROJECT_DIR", "Project directory (defaults to the current directory)", false, false, false, []),], [], 0);
+}
+
+fn spec_completions(): CmdSpec {
+    return new CmdSpec("completions", "completions", "Generate shell completion scripts", [], [
+        new PosSpec("shell", "SHELL", "Target shell", true, false, false, ["bash", "elvish", "fish", "powershell", "zsh"]),], [], 0);
+}
+
+fn spec_mcp(): CmdSpec {
+    return new CmdSpec("mcp", "mcp", "Serve a Model Context Protocol (stdio) server exposing the toolchain", [], [], [], 0);
+}
+
+fn spec_node(): CmdSpec {
+    return new CmdSpec("node", "node", "Run a mesh build node daemon, or probe for nodes on the LAN with `--probe`", [
+        new OptSpec("probe", "probe", "", "", 0, "Probe for mesh nodes, print the table (or JSON with `--json`), and exit", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("timeout_ms", "timeout-ms", "", "MS", 1, "Probe collection window in milliseconds", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("json", "json", "", "", 0, "With `--probe`, print schema-1 JSON to stdout instead of the table", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("listen", "listen", "", "ADDR", 1, "TCP bind address for the daemon (default `0.0.0.0:0`; the OS picks the port and the startup line prints it)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("discovery_addr", "discovery-addr", "", "ADDR", 1, "UDP discovery endpoint `host:port` instead of broadcast on port 49711 (directed mode for loopback and container nets)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("storage", "storage", "", "STORAGE", 1, "Chunk storage for the daemon: `ram` (default) discards cached chunks on exit; `disk` persists them in `--storage-dir` across restarts", false, false, false, "ram", "", "", "", "", "", "enum", ["ram", "disk"], "", false),
+        new OptSpec("storage_dir", "storage-dir", "", "PATH", 1, "Disk chunk store directory (default `~/.cache/rnx/mesh-cas`)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("ram_limit_mb", "ram-limit-mb", "", "MB", 1, "RAM cache budget in MiB (default 25% of free RAM at startup, min 64, max 4096)", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("idle_ttl", "idle-ttl", "", "SECS", 1, "Idle seconds before cached chunks are swept (default 600). Disk mode sweeps by file age; ram mode only evicts to its byte budget", false, false, false, "", "", "", "", "", "", "uint64", [], "", false),
+        new OptSpec("slots", "slots", "", "SLOTS", 1, "Concurrent build action slots (default half the CPUs, min 1, max 8)", false, false, false, "", "", "", "", "", "", "uint32", [], "", false),
+        new OptSpec("name", "name", "", "NAME", 1, "Node display name (default: hostname)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("token", "token", "", "TOKEN", 1, "Shared token clients must present in `Hello` (or RNX_MESH_TOKEN)", false, false, false, "", "RNX_MESH_TOKEN", "", "", "", "", "", [], "", false),
+        new OptSpec("insecure", "insecure", "", "", 0, "Serve plaintext TCP instead of TLS. Explicit opt-out: the connection carries build inputs and outputs with no encryption", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
+}
+
+fn rootCommands(): Array<CmdSpec> {
+    return[spec_repl(), spec_dev(), spec_build(), spec_check(), spec_run(), spec_explain(), spec_cpu_features(), spec_init(), spec_setup(), spec_lsp(), spec_lint(), spec_fmt(), spec_lock(), spec_update(), spec_fetch(), spec_install(), spec_x(), spec_download(), spec_watch(), spec_timings(), spec_outdated(), spec_doctor(), spec_doc(), spec_pack(), spec_unpack(), spec_publish(), spec_unpublish(), spec_vendor(), spec_audit(), spec_add(), spec_bench(), spec_test(), spec_target(), spec_sysroot(), spec_cache(), spec_clean(), spec_bindgen(), spec_task(), spec_bridge(), spec_permissions(), spec_completions(), spec_mcp(), spec_node()];
+}

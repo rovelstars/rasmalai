@@ -1,0 +1,70 @@
+//! The `rnx` command-line driver over a data-only host seam,
+//! ported from `compiler/cli/src`. Argument parsing, help and
+//! error rendering, and the version record are byte-identical to
+//! the Rust binary for the fixture matrix in `tests/`. The fmt,
+//! lint, check, doc, explain, and target-list commands run on the
+//! landed sibling packages. Build, run, and test plan at the seam
+//! in `seam.rnx` and fail loud where execution needs the host.
+//! See README.md for the survey and the seam boundary per command.
+export {
+    CliInput,
+    makeInput,
+    runCli,
+    renderPlanForTest
+} from "./driver";
+export {
+    CliOutcome,
+    HostRequest,
+    renderRequest,
+    unsupportedOutcome,
+    modeOf,
+    profileOf
+} from "./seam";
+export {
+    ParsedArgs,
+    ParseResult,
+    parseArgv,
+    hasOpt,
+    optVal,
+    optAll,
+    posAll,
+    posFirst,
+    parseMemoryCapError,
+    parseU64Error
+} from "./parse";
+export {
+    OptSpec,
+    PosSpec,
+    CmdSpec,
+    globalOptions,
+    rootCommands
+} from "./spec";
+export {
+    renderHelp,
+    renderHelpCommandHelp,
+    usageLine,
+    envOf,
+    hasEnv
+} from "./help";
+export {
+    BuildRecord,
+    shortVersion,
+    shortLine,
+    longVersionText,
+    renderLong,
+    installKindLabel,
+    displayOrUnknown,
+    stdlibLabel
+} from "./version";
+export {
+    runFmt,
+    runLint,
+    runExplain,
+    runTargetList,
+    explainCode,
+    displayPath
+} from "./commands";
+export {
+    runCheck,
+    runDoc
+} from "./checkdoc";

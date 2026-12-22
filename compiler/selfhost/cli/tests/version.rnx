@@ -1,0 +1,84 @@
+import {
+    BuildRecord,
+    renderLong,
+    shortLine,
+    installKindLabel,
+    displayOrUnknown,
+    stdlibLabel
+} from "../lib";
+
+fn recFixture(commit: String, install: String): BuildRecord {
+    return new BuildRecord("0.2.0", commit, "2026-10-26T00:00:00Z", install, "/home/dev/.cargo/bin/rnx", "registry cache", "", "x86_64-unknown-linux-gnu", "llvm23");
+}
+
+test fn installKindStandaloneInputs() {
+    assert(installKindLabel(true, "") == "standalone", "empty reason");
+    assert(installKindLabel(true, "ignored") == "standalone", "empty flag");
+}
+
+test fn installKindManagedInput() {
+    assert(installKindLabel(false, "managed by apt: apt upgrade rnx") == "managed:managed by apt: apt upgrade rnx", "managed label");
+}
+
+test fn commitFallsBackToUnknown() {
+    assert(displayOrUnknown("") == "unknown", "empty commit");
+    assert(displayOrUnknown("94399f4") == "94399f4", "commit passthrough");
+}
+
+test fn builtFallsBackToUnknown() {
+    assert(displayOrUnknown("") == "unknown", "empty built");
+    assert(displayOrUnknown("2026-10-26T00:00:00Z") == "2026-10-26T00:00:00Z", "built passthrough");
+}
+
+test fn longShapeStandalone() {
+    let text = renderLong(recFixture("94399f4", "standalone"));
+    let lines = text.split("\n");
+    assert(lines.length() == 9, "expected 9 lines, got " + lines.length().toString() + ": " + text);
+    assert(lines[0] == "0.2.0", "line0");
+    assert(lines[1] == "", "line1 blank");
+    assert(lines[2] == "  commit  94399f4", "commit line: " + lines[2]);
+    assert(lines[3] == "  built   2026-10-26T00:00:00Z", "built line");
+    assert(lines[4] == "  install standalone", "install line");
+    assert(lines[5] == "  binary  /home/dev/.cargo/bin/rnx", "binary line");
+    assert(lines[6] == "  stdlib  registry cache", "stdlib line");
+    assert(lines[7] == "  target  x86_64-unknown-linux-gnu", "target line");
+    assert(lines[8] == "  llvm    llvm23", "llvm line");
+    assert(("rnx " + text).split("\n")[0] == "rnx 0.2.0", "rnx prefix line");
+}
+
+test fn longShapeStdlibPathBelowKind() {
+    let rec = new BuildRecord("0.2.0", "94399f4", "2026-10-26T00:00:00Z", "standalone", "/home/dev/.cargo/bin/rnx", "source checkout", "/repo/compiler/stdlib/src", "x86_64-unknown-linux-gnu", "llvm23");
+    let text = renderLong(rec);
+    let lines = text.split("\n");
+    assert(lines.length() == 10, "expected 10 lines with stdlib path");
+    assert(lines[6] == "  stdlib  source checkout", "stdlib kind line");
+    assert(lines[7] == "          /repo/compiler/stdlib/src", "stdlib path line");
+    assert(lines[8] == "  target  x86_64-unknown-linux-gnu", "target after path");
+    assert(lines[9] == "  llvm    llvm23", "llvm last");
+}
+
+test fn longShapeManagedAndUnknownCommit() {
+    let text = renderLong(recFixture("", "managed:managed by apt: apt upgrade rnx"));
+    let lines = text.split("\n");
+    assert(lines[2] == "  commit  unknown", "unknown commit line");
+    assert(lines[4] == "  install managed:managed by apt: apt upgrade rnx", "managed install line");
+}
+
+test fn longShapeUnknownBuilt() {
+    let rec = new BuildRecord("0.2.0", "94399f4", "", "standalone", "/home/dev/.cargo/bin/rnx", "registry cache", "", "x86_64-unknown-linux-gnu", "llvm23");
+    let text = renderLong(rec);
+    assert(text.split("\n")[3] == "  built   unknown", "unknown built line");
+}
+
+test fn shortLineShape() {
+    assert(shortLine() == "rnx 0.5.1", "short line");
+}
+
+test fn stdlibLabelsNameTheSource() {
+    assert(stdlibLabel("", "")[0] == "registry cache" && stdlibLabel("", "")[1] == "", "registry label");
+    assert(stdlibLabel("/src/stdlib", "")[0] == "vendor directory", "vendor kind");
+    assert(stdlibLabel("/src/stdlib", "")[1] == "/src/stdlib", "vendor path");
+    assert(stdlibLabel("  ", "")[0] == "registry cache", "blank vendor falls through");
+    assert(stdlibLabel("", "/repo/compiler/stdlib/src")[0] == "source checkout", "checkout kind");
+    assert(stdlibLabel("", "/repo/compiler/stdlib/src")[1] == "/repo/compiler/stdlib/src", "checkout path");
+}
