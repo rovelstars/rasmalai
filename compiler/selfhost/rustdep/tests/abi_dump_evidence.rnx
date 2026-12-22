@@ -23,13 +23,28 @@ import { Env } from "@std/env";
 import fs from "@std/fs";
 import { Clock } from "@std/time";
 import {
+    AbiSnapshot,
+    AbiState,
+    AbiUnsupportedItem,
+    BitFlagsInfo,
+    BridgeFn,
     EnumInfo,
     StructInfo,
+    TypeIdentity,
     slotIsFloat,
     fieldKindDebugText,
     lowerItems,
+    lowerItemsWithHints,
+    lowerItemsWithPromise,
     collectEnums,
-    collectStructs
+    collectStructs,
+    setCallSiteHints,
+    callSiteHintsSnapshot,
+    setSeededBitflags,
+    seededBitflagsSnapshot,
+    setTypeIdentitys,
+    typeIdentitiesSnapshot,
+    installAbiSnapshot
 } from "../abi";
 import {
     AbiType,
@@ -173,22 +188,7 @@ fn dumpText(label: String, items: Array<RustItem>): String {
     while fi < pair.fns.length() {
         let f = pair.fns[fi];
         fi = fi + 1;
-        let facadeParts: Array<String> = [];
-        let fpi = 0;
-        while fpi < f.facadeParams.length() {
-            let fp = f.facadeParams[fpi];
-            fpi = fpi + 1;
-            facadeParts.push("(" + q(fp.name) + ", " + q(fp.rnxType) + ", " + q(fp.slotName) + ")");
-        }
-        let tparams = "{}";
-        let resultTp = "None";
-        if f.hasFacadeResultTypeParam {
-            resultTp = "Some(" + f.facadeResultTypeParam.toString() + ")";
-        }
-        parts.push("FN symbol=" + f.symbol + " rnx_name=" + f.rnxName + " module_path=" + listDebug(f.modulePath) + " owner=" + optDebug(f.owner) + " doc=" + q(f.doc) + " keep=" + listDebug(f.keepSymbols) + " buffer=" + listDebug(f.bufferTypes) + " plain=" + boolText(f.needsPlainFn) + " async_shim=" + boolText(f.needsAsyncShim) + " static=" + boolText(f.isStatic) + " facade_params=[" + facadeParts.join(", ") + "] facade_tparams=" + tparams + " facade_result_tp=" + resultTp + " facade_result_type=" + f.facadeResultType + " native_alias=" + f.nativeAlias + " native_args=" + listDebug(f.nativeArgs) + " prelude=" + listDebug(f.preludeLines) + " tuple_result=None async_promise=" + boolText(f.isAsyncPromise) + "\n");
-        parts.push("---import---\n" + f.importLine + "\n");
-        parts.push("---bridge_code---\n" + f.bridgeCode + "\n");
-        parts.push("---wrapper_body---\n" + f.wrapperBody + "\n");
+        parts.push(fnDumpText(f));
     }
     let enums = collectEnums("probe", items);
     parts.push("--enums " + enums.len().toString() + "--" + "\n");
@@ -275,6 +275,389 @@ fn optKindDebug(kind: ParamKind?): String {
         return "None";
     }
     return "Some(" + paramKindDebug(kind as ParamKind) + ")";
+}
+
+fn fnDumpText(f: BridgeFn): String {
+    let facadeParts: Array<String> = [];
+    let fpi = 0;
+    while fpi < f.facadeParams.length() {
+        let fp = f.facadeParams[fpi];
+        fpi = fpi + 1;
+        facadeParts.push("(" + q(fp.name) + ", " + q(fp.rnxType) + ", " + q(fp.slotName) + ")");
+    }
+    let tparamsParts: Array<String> = [];
+    let tkeys = f.facadeTypeParams.sortedKeys();
+    let ti = 0;
+    while ti < tkeys.length() {
+        tparamsParts.push(q(tkeys[ti]) + ": " + (f.facadeTypeParams.get(tkeys[ti]) as Int).toString());
+        ti = ti + 1;
+    }
+    let tparams = "\{" + tparamsParts.join(", ") + "}";
+    let resultTp = "None";
+    if f.hasFacadeResultTypeParam {
+        resultTp = "Some(" + f.facadeResultTypeParam.toString() + ")";
+    }
+    let parts: Array<String> = [];
+    parts.push("FN symbol=" + f.symbol + " rnx_name=" + f.rnxName + " module_path=" + listDebug(f.modulePath) + " owner=" + optDebug(f.owner) + " doc=" + q(f.doc) + " keep=" + listDebug(f.keepSymbols) + " buffer=" + listDebug(f.bufferTypes) + " plain=" + boolText(f.needsPlainFn) + " async_shim=" + boolText(f.needsAsyncShim) + " static=" + boolText(f.isStatic) + " facade_params=[" + facadeParts.join(", ") + "] facade_tparams=" + tparams + " facade_result_tp=" + resultTp + " facade_result_type=" + f.facadeResultType + " native_alias=" + f.nativeAlias + " native_args=" + listDebug(f.nativeArgs) + " prelude=" + listDebug(f.preludeLines) + " tuple_result=None async_promise=" + boolText(f.isAsyncPromise) + "\n");
+    parts.push("---import---\n" + f.importLine + "\n");
+    parts.push("---bridge_code---\n" + f.bridgeCode + "\n");
+    parts.push("---wrapper_body---\n" + f.wrapperBody + "\n");
+    return parts.join("");
+}
+
+fn unsupportedLines(uns: Array<AbiUnsupportedItem>): Array<String> {
+    let parts: Array<String> = [];
+    let ui = 0;
+    while ui < uns.length() {
+        let u = uns[ui];
+        ui = ui + 1;
+        parts.push("U " + listDebug(u.modulePath) + " " + u.name + " " + u.reason + "\n");
+    }
+    return parts;
+}
+
+fn tupleSetDebug(tuples: Array<Array<String>>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < tuples.length() {
+        let inner: Array<String> = [];
+        let j = 0;
+        while j < tuples[i].length() {
+            inner.push(q(tuples[i][j]));
+            j = j + 1;
+        }
+        parts.push("[" + inner.join(", ") + "]");
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn bitsDebug(ty: RnxTy): String {
+    switch ty {
+        case.I8: return "I8";
+        case.I16: return "I16";
+        case.I32: return "I32";
+        case.I64: return "I64";
+        case.Isize: return "Isize";
+        case.U8: return "U8";
+        case.U16: return "U16";
+        case.U32: return "U32";
+        case.U64: return "U64";
+        case.Usize: return "Usize";
+        case.Bool: return "Bool";
+        case.F32: return "F32";
+        case.F64: return "F64";
+        case.Char: return "Char";
+        case.Str: return "Str";
+        default: return tyText(ty);
+    }
+}
+
+fn asyncItem(name: String, params: Array<NamedTy>, result: RnxTy?): RustItem {
+    let it = item(name, "", "", RustItemKind.Function, null, sig(params, result));
+    it.isAsync = true;
+    return it;
+}
+
+fn asyncMethod(name: String, owner: String, params: Array<NamedTy>, result: RnxTy?): RustItem {
+    let it = item(name, "", "", RustItemKind.Method, owner, sig(params, result));
+    it.isAsync = true;
+    return it;
+}
+
+fn scaleItem(): RustItem {
+    let g = item("scale", "fn scale(value: T, by: i32) -> T", "", RustItemKind.Function, null, sig([new NamedTy("value", named("T")), new NamedTy("by", RnxTy.I32)], named("T")));
+    g.isGeneric = true;
+    g.typeParams = ["T"];
+    return g;
+}
+
+fn dumpAsyncText(label: String, items: Array<RustItem>): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + label + " ===\n");
+    let pair = lowerItems("probe", items, []);
+    parts.push("--unsupported " + pair.unsupported.length().toString() + "--\n");
+    let ul = unsupportedLines(pair.unsupported);
+    let ui2 = 0;
+    while ui2 < ul.length() {
+        parts.push(ul[ui2]);
+        ui2 = ui2 + 1;
+    }
+    parts.push("--fns " + pair.fns.length().toString() + "--\n");
+    let fi = 0;
+    while fi < pair.fns.length() {
+        parts.push(fnDumpText(pair.fns[fi]));
+        fi = fi + 1;
+    }
+    return parts.join("");
+}
+
+fn dumpPromiseText(label: String, items: Array<RustItem>): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + label + " ===\n");
+    let pair = lowerItemsWithPromise("probe", items, [], null, true);
+    parts.push("--unsupported " + pair.unsupported.length().toString() + "--\n");
+    let ul = unsupportedLines(pair.unsupported);
+    let ui2 = 0;
+    while ui2 < ul.length() {
+        parts.push(ul[ui2]);
+        ui2 = ui2 + 1;
+    }
+    parts.push("--fns " + pair.fns.length().toString() + "--\n");
+    let fi = 0;
+    while fi < pair.fns.length() {
+        parts.push(fnDumpText(pair.fns[fi]));
+        fi = fi + 1;
+    }
+    parts.push("async_shim=" + boolText(pair.asyncShim) + "\n");
+    return parts.join("");
+}
+
+fn hintsDumpText(label: String, items: Array<RustItem>, monos: Array<Array<String>>, hints: Map<String, Array<Array<String>>>): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + label + " ===\n");
+    let state = new AbiState();
+    setCallSiteHints(state, hints);
+    let pair = lowerItemsWithHints("probe", items, monos, state);
+    parts.push("--unsupported " + pair.unsupported.length().toString() + "--\n");
+    let ul = unsupportedLines(pair.unsupported);
+    let ui2 = 0;
+    while ui2 < ul.length() {
+        parts.push(ul[ui2]);
+        ui2 = ui2 + 1;
+    }
+    parts.push("--fns " + pair.fns.length().toString() + "--\n");
+    let fi = 0;
+    while fi < pair.fns.length() {
+        parts.push(fnDumpText(pair.fns[fi]));
+        fi = fi + 1;
+    }
+    parts.push("--snapshot--\n");
+    let snap = callSiteHintsSnapshot(state);
+    let skeys = snap.sortedKeys();
+    let si = 0;
+    while si < skeys.length() {
+        let key = skeys[si];
+        si = si + 1;
+        parts.push("H " + q(key) + " -> " + tupleSetDebug(snap.get(key) as Array<Array<String>>) + "\n");
+    }
+    return parts.join("");
+}
+
+fn hintsSequenceText(): String {
+    let parts: Array<String> = [];
+    parts.push("=== hintssequence ===\n");
+    let g = scaleItem();
+    let monos: Array<Array<String>> = [["i32"], ["f64"]];
+    let state = new AbiState();
+    let a = new Map<String, Array<Array<String>>>();
+    a.set("scale", [["f64"]]);
+    setCallSiteHints(state, a);
+    let p1 = lowerItemsWithHints("probe", [g], monos, state);
+    parts.push("pass1 uns=" + p1.unsupported.length().toString() + " fns=" + p1.fns.length().toString() + "\n");
+    let fi = 0;
+    while fi < p1.fns.length() {
+        parts.push("P1 " + p1.fns[fi].symbol + "\n");
+        fi = fi + 1;
+    }
+    let snap1 = callSiteHintsSnapshot(state);
+    let s1 = snap1.sortedKeys();
+    let si = 0;
+    while si < s1.length() {
+        parts.push("S1 " + q(s1[si]) + " -> " + tupleSetDebug(snap1.get(s1[si]) as Array<Array<String>>) + "\n");
+        si = si + 1;
+    }
+    let b = new Map<String, Array<Array<String>>>();
+    b.set("scale", [["i32"], ["f64"]]);
+    b.set("other", [["u8"]]);
+    setCallSiteHints(state, b);
+    let p2 = lowerItemsWithHints("probe", [g], monos, state);
+    parts.push("pass2 uns=" + p2.unsupported.length().toString() + " fns=" + p2.fns.length().toString() + "\n");
+    let fi2 = 0;
+    while fi2 < p2.fns.length() {
+        parts.push("P2 " + p2.fns[fi2].symbol + "\n");
+        fi2 = fi2 + 1;
+    }
+    let snap2 = callSiteHintsSnapshot(state);
+    let s2 = snap2.sortedKeys();
+    let si2 = 0;
+    while si2 < s2.length() {
+        parts.push("S2 " + q(s2[si2]) + " -> " + tupleSetDebug(snap2.get(s2[si2]) as Array<Array<String>>) + "\n");
+        si2 = si2 + 1;
+    }
+    setCallSiteHints(state, new Map<String, Array<Array<String>>>());
+    let snap3 = callSiteHintsSnapshot(state);
+    let s3 = snap3.sortedKeys();
+    let si3 = 0;
+    while si3 < s3.length() {
+        parts.push("S3 " + q(s3[si3]) + " -> " + tupleSetDebug(snap3.get(s3[si3]) as Array<Array<String>>) + "\n");
+        si3 = si3 + 1;
+    }
+    return parts.join("");
+}
+
+fn identitiesDumpLines(map: Map<String, TypeIdentity>): Array<String> {
+    let parts: Array<String> = [];
+    let keys = map.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let v = map.get(keys[i]) as TypeIdentity;
+        parts.push("I " + q(keys[i]) + " -> " + q(v.canonical) + " " + q(v.rustPath) + "\n");
+        i = i + 1;
+    }
+    return parts;
+}
+
+fn flagsDumpLines(map: Map<String, BitFlagsInfo>): Array<String> {
+    let parts: Array<String> = [];
+    let keys = map.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let v = map.get(keys[i]) as BitFlagsInfo;
+        parts.push("F " + q(keys[i]) + " rust_path=" + q(v.rustPath) + " bits=" + bitsDebug(v.bits) + " accessors=" + v.accessors.length().toString() + "\n");
+        let ai = 0;
+        while ai < v.accessors.length() {
+            parts.push("FA " + q(v.accessors[ai]) + "\n");
+            ai = ai + 1;
+        }
+        i = i + 1;
+    }
+    return parts;
+}
+
+fn stateIdentitiesText(): String {
+    let parts: Array<String> = [];
+    parts.push("=== stateidentities ===\n");
+    let state = new AbiState();
+    let first = new Map<String, TypeIdentity>();
+    first.set("ProbeHandle", new TypeIdentity("ProbeProbeHandle", "crate::probe::ProbeHandle"));
+    setTypeIdentitys(state, first);
+    let l1 = identitiesDumpLines(typeIdentitiesSnapshot(state));
+    let li = 0;
+    while li < l1.length() {
+        parts.push(l1[li]);
+        li = li + 1;
+    }
+    let second = new Map<String, TypeIdentity>();
+    second.set("OtherHandle", new TypeIdentity("OtherOtherHandle", "crate::probe::OtherHandle"));
+    second.set("ProbeHandle", new TypeIdentity("ProbeProbeHandle", "crate::probe::ProbeHandle"));
+    setTypeIdentitys(state, second);
+    let l2 = identitiesDumpLines(typeIdentitiesSnapshot(state));
+    let li2 = 0;
+    while li2 < l2.length() {
+        parts.push(l2[li2]);
+        li2 = li2 + 1;
+    }
+    setTypeIdentitys(state, new Map<String, TypeIdentity>());
+    let l3 = identitiesDumpLines(typeIdentitiesSnapshot(state));
+    let li3 = 0;
+    while li3 < l3.length() {
+        parts.push(l3[li3]);
+        li3 = li3 + 1;
+    }
+    return parts.join("");
+}
+
+fn stateFlagsText(): String {
+    let parts: Array<String> = [];
+    parts.push("=== stateflags ===\n");
+    let state = new AbiState();
+    let map = new Map<String, BitFlagsInfo>();
+    let accessors: Array<String> = ["read"];
+    map.set("crate::probe::Flags", new BitFlagsInfo("crate::probe::Flags", RnxTy.U32, accessors));
+    setSeededBitflags(state, map);
+    let l1 = flagsDumpLines(seededBitflagsSnapshot(state));
+    let li = 0;
+    while li < l1.length() {
+        parts.push(l1[li]);
+        li = li + 1;
+    }
+    setSeededBitflags(state, new Map<String, BitFlagsInfo>());
+    let l2 = flagsDumpLines(seededBitflagsSnapshot(state));
+    let li2 = 0;
+    while li2 < l2.length() {
+        parts.push(l2[li2]);
+        li2 = li2 + 1;
+    }
+    return parts.join("");
+}
+
+fn snapshotInstallText(): String {
+    let parts: Array<String> = [];
+    parts.push("=== snapshotinstall ===\n");
+    let state = new AbiState();
+    let hints = new Map<String, Array<Array<String>>>();
+    hints.set("scale", [["f64"], ["i32"]]);
+    let ids = new Map<String, TypeIdentity>();
+    ids.set("ProbeHandle", new TypeIdentity("ProbeProbeHandle", "crate::probe::ProbeHandle"));
+    let flags = new Map<String, BitFlagsInfo>();
+    flags.set("crate::probe::Flags", new BitFlagsInfo("crate::probe::Flags", RnxTy.U32, []));
+    let snapshot1 = new AbiSnapshot(["media"], hints, ids, ["gen"], flags);
+    installAbiSnapshot(state, snapshot1);
+    let h1 = callSiteHintsSnapshot(state);
+    let hk = h1.sortedKeys();
+    let hi = 0;
+    while hi < hk.length() {
+        parts.push("H1 " + q(hk[hi]) + " -> " + tupleSetDebug(h1.get(hk[hi]) as Array<Array<String>>) + "\n");
+        hi = hi + 1;
+    }
+    let l1 = identitiesDumpLines(typeIdentitiesSnapshot(state));
+    let li = 0;
+    while li < l1.length() {
+        parts.push(l1[li]);
+        li = li + 1;
+    }
+    let f1 = flagsDumpLines(seededBitflagsSnapshot(state));
+    let fi = 0;
+    while fi < f1.length() {
+        parts.push(f1[fi]);
+        fi = fi + 1;
+    }
+    let emptyHints = new Map<String, Array<Array<String>>>();
+    let emptyIds = new Map<String, TypeIdentity>();
+    let emptyFlags = new Map<String, BitFlagsInfo>();
+    let snapshot2 = new AbiSnapshot([], emptyHints, emptyIds, ["other"], emptyFlags);
+    installAbiSnapshot(state, snapshot2);
+    let h2 = callSiteHintsSnapshot(state);
+    let hk2 = h2.sortedKeys();
+    let hi2 = 0;
+    while hi2 < hk2.length() {
+        parts.push("H2 " + q(hk2[hi2]) + " -> " + tupleSetDebug(h2.get(hk2[hi2]) as Array<Array<String>>) + "\n");
+        hi2 = hi2 + 1;
+    }
+    let l2 = identitiesDumpLines(typeIdentitiesSnapshot(state));
+    let li2 = 0;
+    while li2 < l2.length() {
+        parts.push(l2[li2]);
+        li2 = li2 + 1;
+    }
+    let f2 = flagsDumpLines(seededBitflagsSnapshot(state));
+    let fi2 = 0;
+    while fi2 < f2.length() {
+        parts.push(f2[fi2]);
+        fi2 = fi2 + 1;
+    }
+    installAbiSnapshot(state, snapshot1);
+    let h3 = callSiteHintsSnapshot(state);
+    let hk3 = h3.sortedKeys();
+    let hi3 = 0;
+    while hi3 < hk3.length() {
+        parts.push("H3 " + q(hk3[hi3]) + " -> " + tupleSetDebug(h3.get(hk3[hi3]) as Array<Array<String>>) + "\n");
+        hi3 = hi3 + 1;
+    }
+    let l3 = identitiesDumpLines(typeIdentitiesSnapshot(state));
+    let li3 = 0;
+    while li3 < l3.length() {
+        parts.push(l3[li3]);
+        li3 = li3 + 1;
+    }
+    let f3 = flagsDumpLines(seededBitflagsSnapshot(state));
+    let fi3 = 0;
+    while fi3 < f3.length() {
+        parts.push(f3[fi3]);
+        fi3 = fi3 + 1;
+    }
+    return parts.join("");
 }
 
 fn casesFor(which: String): Array<RustItem> {
@@ -653,6 +1036,90 @@ fn casesFor(which: String): Array<RustItem> {
                 item("borrow_mut3", "fn borrow_mut3(p: &mut Point2) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("p", RnxTy.Ref(true, named("Point2")))], RnxTy.I32)),
                 item("use_ptr3", "fn use_ptr3(d: *Device2) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("d", RnxTy.Ptr(false, named("Device2")))], RnxTy.I32))];
     }
+    if which == "asyncscalar" {
+        return[asyncItem("scale_it", [new NamedTy("a", RnxTy.I32), new NamedTy("b", RnxTy.I32)], RnxTy.I32)];
+    }
+    if which == "asyncfloat" {
+        return[asyncItem("weight", [new NamedTy("x", RnxTy.F64)], RnxTy.F64)];
+    }
+    if which == "asyncboolchar" {
+        return[asyncItem("mix", [new NamedTy("flag", RnxTy.Bool), new NamedTy("ch", RnxTy.Char)], RnxTy.Bool)];
+    }
+    if which == "asyncstring" {
+        return[asyncItem("shout", [new NamedTy("text", RnxTy.Ref(false, RnxTy.Str))], named("String"))];
+    }
+    if which == "asyncresult" {
+        return[asyncItem("parse_it", [new NamedTy("text", RnxTy.Ref(false, RnxTy.Str))], RnxTy.Result(RnxTy.I32, named("String")))];
+    }
+    if which == "asyncunit" {
+        return[asyncItem("reset", [], RnxTy.Unit)];
+    }
+    if which == "asyncvoid" {
+        return[asyncItem("poke", [], null)];
+    }
+    if which == "asyncenumret" {
+        return[colorItem(), asyncItem("fav", [], named("Color"))];
+    }
+    if which == "asyncparams" {
+        return[asyncItem("greet", [new NamedTy("name", named("String")), new NamedTy("n", RnxTy.I32)], named("String"))];
+    }
+    if which == "asyncmethod" {
+        return[asyncMethod("drain", "StagingBelt", [new NamedTy("self", RnxTy.Ref(true, named("Self"))), new NamedTy("data", RnxTy.Ref(false, RnxTy.Slice(RnxTy.U8)))], RnxTy.I32)];
+    }
+    if which == "asyncopaque" {
+        return[deviceItem(), asyncItem("make_dev", [], named("Device"))];
+    }
+    if which == "asyncbad" {
+        return[asyncItem("on_event", [new NamedTy("cb", RnxTy.Callback(CallbackKind.Fn, [RnxTy.I32], RnxTy.I32))], null)];
+    }
+    if which == "pscale" {
+        return[asyncItem("scale_it", [new NamedTy("a", RnxTy.I32), new NamedTy("b", RnxTy.I32)], RnxTy.I32)];
+    }
+    if which == "pfloat" {
+        return[asyncItem("weight", [new NamedTy("x", RnxTy.F64)], RnxTy.F64)];
+    }
+    if which == "pbool" {
+        return[asyncItem("flag", [new NamedTy("v", RnxTy.Bool)], RnxTy.Bool)];
+    }
+    if which == "pstring" {
+        return[asyncItem("shout", [new NamedTy("text", RnxTy.Ref(false, RnxTy.Str))], named("String"))];
+    }
+    if which == "presulterr" {
+        return[asyncItem("parse_it", [new NamedTy("text", RnxTy.Ref(false, RnxTy.Str))], RnxTy.Result(RnxTy.I32, named("String")))];
+    }
+    if which == "presulterrstr" {
+        return[asyncItem("echo", [new NamedTy("t", named("String"))], RnxTy.Result(named("String"), named("String")))];
+    }
+    if which == "penum" {
+        return[colorItem(), asyncItem("fav", [], named("Color"))];
+    }
+    if which == "pstruct" {
+        return[pointItem(), asyncItem("origin", [], named("Point"))];
+    }
+    if which == "poption" {
+        return[asyncItem("maybe", [new NamedTy("v", RnxTy.I32)], RnxTy.Option(RnxTy.I32))];
+    }
+    if which == "ptuple" {
+        return[asyncItem("pair", [], RnxTy.Tuple([RnxTy.I32, named("String")]))];
+    }
+    if which == "pvec" {
+        return[asyncItem("values", [], RnxTy.Vec(RnxTy.F64))];
+    }
+    if which == "pparams" {
+        return[asyncItem("greet", [new NamedTy("name", named("String")), new NamedTy("n", RnxTy.I32)], RnxTy.I32)];
+    }
+    if which == "pmethod" {
+        return[asyncMethod("drain", "StagingBelt", [new NamedTy("self", RnxTy.Ref(true, named("Self"))), new NamedTy("data", RnxTy.Ref(false, RnxTy.Slice(RnxTy.U8)))], RnxTy.I32)];
+    }
+    if which == "popaque" {
+        return[deviceItem(), asyncItem("make_dev", [], named("Device"))];
+    }
+    if which == "punit" {
+        return[asyncItem("reset", [], RnxTy.Unit)];
+    }
+    if which == "pborrows" {
+        return[pointItem(), asyncItem("borrow", [], RnxTy.Ref(false, named("Point")))];
+    }
     return[];
 }
 
@@ -854,4 +1321,126 @@ test fn cat3PerfEvidence() {
     let text = "cat3perf fns=" + fnCount.toString() + " uns=" + unsCount.toString() + " bytes=" + outLen.toString() + " median_ms=" + median.toString() + "\n";
     fs.writeText(dir + "/rnx-cat3perf.txt", text, .Overwrite);
     assert(true, "cat3 perf written");
+}
+
+test fn cat4AsyncDumpEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    const asyncCases: Array<String> = ["asyncscalar", "asyncfloat", "asyncboolchar", "asyncstring", "asyncresult", "asyncunit", "asyncvoid", "asyncenumret", "asyncparams", "asyncmethod", "asyncopaque", "asyncbad"];
+    let ci = 0;
+    while ci < asyncCases.length() {
+        let caseName = asyncCases[ci];
+        ci = ci + 1;
+        let text = dumpAsyncText(caseName, casesFor(caseName));
+        fs.writeText(dir + "/rnx-" + caseName + ".txt", text, .Overwrite);
+    }
+    assert(true, "async evidence written");
+}
+
+test fn cat4PromiseDumpEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    const promiseCases: Array<String> = ["pscale", "pfloat", "pbool", "pstring", "presulterr", "presulterrstr", "penum", "pstruct", "poption", "ptuple", "pvec", "pparams", "pmethod", "popaque", "punit", "pborrows"];
+    let ci = 0;
+    while ci < promiseCases.length() {
+        let caseName = promiseCases[ci];
+        ci = ci + 1;
+        let text = dumpPromiseText(caseName, casesFor(caseName));
+        fs.writeText(dir + "/rnx-" + caseName + ".txt", text, .Overwrite);
+    }
+    assert(true, "promise evidence written");
+}
+
+test fn cat4HintsDumpEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    let monoHints = new Map<String, Array<Array<String>>>();
+    monoHints.set("scale", [["f64"]]);
+    fs.writeText(dir + "/rnx-hintsmono.txt", hintsDumpText("hintsmono", [scaleItem()], [["i32"], ["f64"]], monoHints), .Overwrite);
+    let ambHints = new Map<String, Array<Array<String>>>();
+    ambHints.set("scale", [["i32"], ["f64"]]);
+    fs.writeText(dir + "/rnx-hintsambiguous.txt", hintsDumpText("hintsambiguous", [scaleItem()], [["i32"], ["f64"]], ambHints), .Overwrite);
+    fs.writeText(dir + "/rnx-hintssequence.txt", hintsSequenceText(), .Overwrite);
+    assert(true, "hints evidence written");
+}
+
+test fn cat4StateDumpEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    fs.writeText(dir + "/rnx-stateidentities.txt", stateIdentitiesText(), .Overwrite);
+    fs.writeText(dir + "/rnx-stateflags.txt", stateFlagsText(), .Overwrite);
+    fs.writeText(dir + "/rnx-snapshotinstall.txt", snapshotInstallText(), .Overwrite);
+    assert(true, "state evidence written");
+}
+
+test fn cat4AsyncPerfEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    let items: Array<RustItem> = [];
+    let i = 0;
+    while i < 500 {
+        items.push(asyncItem("async_fn_" + i.toString(), [new NamedTy("a", RnxTy.I32), new NamedTy("b", RnxTy.F64)], RnxTy.I32));
+        i = i + 1;
+    }
+    let blockTimes: Array<Int> = [];
+    let promiseTimes: Array<Int> = [];
+    let blockBytes = 0;
+    let promiseBytes = 0;
+    let fnCount = 0;
+    let run = 0;
+    while run < 3 {
+        let t0 = Clock.mono().nanos;
+        let blockPair = lowerItems("probe", items, []);
+        blockTimes.push((Clock.mono().nanos - t0) / 1000000);
+        blockBytes = 0;
+        fnCount = blockPair.fns.length();
+        let fi = 0;
+        while fi < blockPair.fns.length() {
+            blockBytes = blockBytes + blockPair.fns[fi].bridgeCode.length() + blockPair.fns[fi].wrapperBody.length();
+            fi = fi + 1;
+        }
+        let t1 = Clock.mono().nanos;
+        let promisePair = lowerItemsWithPromise("probe", items, [], null, true);
+        promiseTimes.push((Clock.mono().nanos - t1) / 1000000);
+        promiseBytes = 0;
+        let pi = 0;
+        while pi < promisePair.fns.length() {
+            promiseBytes = promiseBytes + promisePair.fns[pi].bridgeCode.length() + promisePair.fns[pi].wrapperBody.length();
+            pi = pi + 1;
+        }
+        run = run + 1;
+    }
+    let blockMedian = medianOf3(blockTimes);
+    let promiseMedian = medianOf3(promiseTimes);
+    let text = "cat4perf n=500 fns=" + fnCount.toString() + " bytes_block=" + blockBytes.toString() + " bytes_promise=" + promiseBytes.toString() + " block_median_ms=" + blockMedian.toString() + " promise_median_ms=" + promiseMedian.toString() + "\n";
+    fs.writeText(dir + "/rnx-cat4perf.txt", text, .Overwrite);
+    assert(true, "cat4 perf written");
+}
+
+fn medianOf3(times: Array<Int>): Int {
+    let lo = times[0];
+    if times[1] < lo {
+        lo = times[1];
+    }
+    if times[2] < lo {
+        lo = times[2];
+    }
+    let hi = times[0];
+    if times[1] > hi {
+        hi = times[1];
+    }
+    if times[2] > hi {
+        hi = times[2];
+    }
+    return times[0] + times[1] + times[2] - lo - hi;
 }

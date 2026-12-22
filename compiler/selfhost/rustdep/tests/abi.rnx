@@ -17,8 +17,12 @@ import {
     makeRustItem
 } from "../lib";
 import {
+    AbiSnapshot,
     AbiSlot,
+    AbiState,
+    BitFlagsInfo,
     BridgeFn,
+    TypeIdentity,
     EnumInfo,
     EnumSlicePlan,
     enumSlicePlanOf,
@@ -39,6 +43,16 @@ import {
     ScalarInfo,
     TypeIndexes as AbiTypeIndexes,
     lowerItems,
+    lowerItemsWithHints,
+    lowerItemsWithPromise,
+    setCallSiteHints,
+    callSiteHintsSnapshot,
+    setSeededBitflags,
+    seededBitflagsSnapshot,
+    seededBitflagsFor,
+    setTypeIdentitys,
+    typeIdentitiesSnapshot,
+    installAbiSnapshot,
     payloadFromBits,
     payloadLayout,
     payloadSlotCount,
@@ -47,7 +61,8 @@ import {
     tySuffix
 } from "../abi";
 import {
-    Map
+    Map,
+    Set
 } from "@std/collections";
 
 fn item(name: String, signature: String, doc: String, kind: RustItemKind): RustItem {
@@ -708,4 +723,167 @@ test fn payloadSliceFromBitsDecodesTheBuffer() {
         assert(decoded.contains("rnx_bytes_data"), "raw pointer read");
         assert(decoded.contains("collect"), "vec collect");
         assert(decoded != "*__out_slots.add(1)", "decoded differs from raw bits");
+}
+
+fn titem(name: String, kind: RustItemKind, params: Array<NamedTy>, result: RnxTy?): RustItem {
+    let it = makeRustItem(name, kind);
+    it.doc = "";
+    it.signature = "";
+    it.typedSignature = sig(params, result);
+    return it;
+}
+
+fn asyncFn(name: String, params: Array<NamedTy>, result: RnxTy?): RustItem {
+    let it = titem(name, RustItemKind.Function, params, result);
+    it.isAsync = true;
+    return it;
+}
+
+fn scaleGen(): RustItem {
+    let g = titem("scale", RustItemKind.Function, [new NamedTy("value", named("T")), new NamedTy("by", RnxTy.I32)], named("T"));
+    g.isGeneric = true;
+    g.typeParams = ["T"];
+    return g;
+}
+
+fn symbolSet(fns: Array<BridgeFn>): Set<String> {
+    let out = new Set<String>();
+    let i = 0;
+    while i < fns.length() {
+        out.add(fns[i].symbol);
+        i = i + 1;
+    }
+    return out;
+}
+
+test fn ambiguousCallSiteHintsKeepEveryMonomorph() {
+    let g = scaleGen();
+    let monos: Array<Array<String>> = [["i32"], ["f64"]];
+    let state = new AbiState();
+    let none = lowerItemsWithHints("probe", [g], monos, state);
+    assert(none.fns.length() == 2, "no hints: " + none.fns.length().toString());
+    let ambiguous = new Map<String, Array<Array<String>>>();
+    ambiguous.set("scale", [["i32"], ["f64"]]);
+    setCallSiteHints(state, ambiguous);
+    let amb = lowerItemsWithHints("probe", [g], monos, state);
+    assert(amb.fns.length() == 2, "ambiguous: " + amb.fns.length().toString());
+    let syms = symbolSet(amb.fns);
+    assert(syms.has("rnx_probe_scaleF64") && syms.has("rnx_probe_scaleI32"), "ambiguous symbols");
+    let unique = new Map<String, Array<Array<String>>>();
+    unique.set("scale", [["f64"]]);
+    setCallSiteHints(state, unique);
+    let uniq = lowerItemsWithHints("probe", [g], monos, state);
+    assert(uniq.fns.length() == 1, "unique: " + uniq.fns.length().toString());
+    assert(uniq.fns[0].symbol == "rnx_probe_scale", "unique symbol: " + uniq.fns[0].symbol);
+    setCallSiteHints(state, new Map<String, Array<Array<String>>>());
+    let snap = callSiteHintsSnapshot(state);
+    assert(snap.sortedKeys().length() == 0, "hints cleared");
+}
+
+test fn callSiteHintsSnapshotSequence() {
+    let state = new AbiState();
+    let a = new Map<String, Array<Array<String>>>();
+    a.set("scale", [["f64"]]);
+    setCallSiteHints(state, a);
+    let k1 = callSiteHintsSnapshot(state).sortedKeys();
+    assert(k1.length() == 1 && k1[0] == "scale", "seq1: " + k1.join(","));
+    let b = new Map<String, Array<Array<String>>>();
+    b.set("scale", [["i32"], ["f64"]]);
+    b.set("other", [["u8"]]);
+    setCallSiteHints(state, b);
+    let k2 = callSiteHintsSnapshot(state).sortedKeys();
+    assert(k2.length() == 2 && k2[0] == "other" && k2[1] == "scale", "seq2: " + k2.join(","));
+    setCallSiteHints(state, new Map<String, Array<Array<String>>>());
+    assert(callSiteHintsSnapshot(state).sortedKeys().length() == 0, "seq3");
+}
+
+test fn seededBitflagsForLookupPaths() {
+    let state = new AbiState();
+    let map = new Map<String, BitFlagsInfo>();
+    map.set("crate::probe::Flags", new BitFlagsInfo("crate::probe::Flags", RnxTy.U32, ["read"]));
+    map.set("Short", new BitFlagsInfo("crate::short::Short", RnxTy.U8, []));
+    map.set("vendor::Long", new BitFlagsInfo("vendor::Long", RnxTy.U16, []));
+    setSeededBitflags(state, map);
+    let joined = seededBitflagsFor(state, ["crate", "probe", "Flags"]);
+    assert(joined != null && (joined as BitFlagsInfo).rustPath == "crate::probe::Flags", "joined lookup");
+    let last = seededBitflagsFor(state, ["Short"]);
+    assert(last != null && (last as BitFlagsInfo).rustPath == "crate::short::Short", "last lookup");
+    let suffix = seededBitflagsFor(state, ["vendor", "Long"]);
+    assert(suffix != null && (suffix as BitFlagsInfo).rustPath == "vendor::Long", "suffix lookup");
+    assert(seededBitflagsFor(state, ["Nope"]) == null, "missing lookup");
+    let ambiguous = new Map<String, BitFlagsInfo>();
+    ambiguous.set("a::Ambig", new BitFlagsInfo("a::Ambig", RnxTy.U8, []));
+    ambiguous.set("b::Ambig", new BitFlagsInfo("b::Ambig", RnxTy.U16, []));
+    setSeededBitflags(state, ambiguous);
+    assert(seededBitflagsFor(state, ["x", "Ambig"]) == null, "ambiguous suffix lookup");
+}
+
+test fn typeIdentityInstallSequence() {
+    let state = new AbiState();
+    let first = new Map<String, TypeIdentity>();
+    first.set("ProbeHandle", new TypeIdentity("ProbeProbeHandle", "crate::probe::ProbeHandle"));
+    setTypeIdentitys(state, first);
+    let k1 = typeIdentitiesSnapshot(state).sortedKeys();
+    assert(k1.length() == 1 && k1[0] == "ProbeHandle", "identities 1: " + k1.join(","));
+    let second = new Map<String, TypeIdentity>();
+    second.set("OtherHandle", new TypeIdentity("OtherOtherHandle", "crate::probe::OtherHandle"));
+    second.set("ProbeHandle", new TypeIdentity("ProbeProbeHandle", "crate::probe::ProbeHandle"));
+    setTypeIdentitys(state, second);
+    let k2 = typeIdentitiesSnapshot(state).sortedKeys();
+    assert(k2.length() == 2 && k2[0] == "OtherHandle" && k2[1] == "ProbeHandle", "identities 2: " + k2.join(","));
+    setTypeIdentitys(state, new Map<String, TypeIdentity>());
+    assert(typeIdentitiesSnapshot(state).sortedKeys().length() == 0, "identities cleared");
+}
+
+test fn snapshotInstallReplacesAllState() {
+    let state = new AbiState();
+    let hints = new Map<String, Array<Array<String>>>();
+    hints.set("scale", [["f64"], ["i32"]]);
+    let ids = new Map<String, TypeIdentity>();
+    ids.set("ProbeHandle", new TypeIdentity("ProbeProbeHandle", "crate::probe::ProbeHandle"));
+    let flags = new Map<String, BitFlagsInfo>();
+    flags.set("crate::probe::Flags", new BitFlagsInfo("crate::probe::Flags", RnxTy.U32, []));
+    installAbiSnapshot(state, new AbiSnapshot(["media"], hints, ids, ["gen"], flags));
+    assert(callSiteHintsSnapshot(state).sortedKeys().length() == 1, "snapshot hints");
+    assert(typeIdentitiesSnapshot(state).sortedKeys().length() == 1, "snapshot identities");
+    assert(seededBitflagsSnapshot(state).sortedKeys().length() == 1, "snapshot flags");
+    installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), ["other"], new Map<String, BitFlagsInfo>()));
+    assert(callSiteHintsSnapshot(state).sortedKeys().length() == 0, "snapshot clear hints");
+    assert(typeIdentitiesSnapshot(state).sortedKeys().length() == 0, "snapshot clear identities");
+    assert(seededBitflagsSnapshot(state).sortedKeys().length() == 0, "snapshot clear flags");
+}
+
+test fn asyncBlockOnWrapsCallOnce() {
+    let pair = lowerItems("probe", [asyncFn("scale_it", [new NamedTy("a", RnxTy.I32), new NamedTy("b", RnxTy.I32)], RnxTy.I32)], []);
+    assert(pair.fns.length() == 1 && pair.unsupported.length() == 0, "blockon counts");
+    let f = pair.fns[0];
+    assert(f.needsAsyncShim, "blockon shim flag");
+    assert(f.bridgeCode.contains("rnx_block_on(crate::probe::scale_it("), "blockon wrap: " + f.bridgeCode);
+}
+
+test fn asyncPromiseShape() {
+    let pair = lowerItemsWithPromise("probe", [asyncFn("scale_it", [new NamedTy("a", RnxTy.I32)], RnxTy.I32)], [], null, true);
+    assert(pair.fns.length() == 1 && pair.unsupported.length() == 1, "promise counts: fns=" + pair.fns.length().toString() + " uns=" + pair.unsupported.length().toString());
+    assert(pair.unsupported[0].reason == "reachable item produced no generated fn (signature did not lower)", "promise trailing: " + pair.unsupported[0].reason);
+    let f = pair.fns[0];
+    assert(f.symbol == "rnx_future_probe_scale_it", "promise symbol: " + f.symbol);
+    assert(f.isAsyncPromise, "promise flag");
+    assert(!pair.asyncShim, "promise shim false");
+    assert(f.wrapperBody.contains("Promise<Int>"), "promise wrapper type: " + f.wrapperBody);
+    assert(f.importLine.contains("__done: Any"), "promise import: " + f.importLine);
+    assert(f.bridgeCode.contains("Box::new(crate::probe::scale_it("), "promise invocation: " + f.bridgeCode);
+}
+
+test fn asyncPromiseUnitRejects() {
+    let pair = lowerItemsWithPromise("probe", [asyncFn("reset", [], RnxTy.Unit)], [], null, true);
+    assert(pair.fns.length() == 0, "promise unit fns");
+    assert(pair.unsupported.length() == 1, "promise unit unsupported");
+    assert(pair.unsupported[0].reason == "async Rust fn needs a supported return type for promise mode", "promise unit reason: " + pair.unsupported[0].reason);
+}
+
+test fn borrowAsyncResultRejectsWithMarshallingRule() {
+    let pair = lowerItemsWithPromise("probe", [pointItem(), asyncFn("borrow", [], RnxTy.Ref(false, named("Point")))], [], null, true);
+    assert(pair.fns.length() == 0, "borrow fns");
+    assert(pair.unsupported.length() == 1, "borrow unsupported");
+    assert(pair.unsupported[0].reason == "signature needs an explicit marshalling rule: \"fn() -> &Point\"", "borrow reason: " + pair.unsupported[0].reason);
 }

@@ -39,6 +39,7 @@ import {
 import {
     CallbackKind,
     EnumVariant,
+    EXTERNAL_PREFIX,
     FnSig,
     NamedTy,
     RustItem,
@@ -2622,6 +2623,12 @@ fn tupleVecResultOf(ty: RnxTy, indexes: TypeIndexes): PayloadKind? {
 }
 
 fn resultLayoutOf(ty: RnxTy, indexes: TypeIndexes, enums: Map<String, EnumInfo>): PayloadLayout? {
+    switch ty {
+        case.Ref(_, _):
+        return null;
+        default:
+        pass;
+    }
     if tyTag(ty) == 20 {
         let plan = enumSlicePlanOf(ty, enums);
         if plan != null {
@@ -3373,6 +3380,9 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
         modulePath.push(owner);
         let rustPath = modulePath.join("::");
+        if item.path.length() == 0 && module.length() != 0 {
+            rustPath = module + "::" + owner;
+        }
         let rnxName = safeRnxName(owner);
         let stem = symbolStemOf(modulePath);
         let info = new OpaqueInfo(rnxName, rustPath, copyList(modulePath), "rnx_" + stem + "_destroy", destroyAliasOf(rnxName), "", false, rnxName, null, 0, [], [], false);
@@ -6898,7 +6908,7 @@ fn buildDestroyFn(info: OpaqueInfo): BridgeFn {
     return new BridgeFn(info.destroySymbol, info.destroyAlias, copyList(info.modulePath), null, "", bridgeCode, importLine, "", [], [], false, false, false, [], new Map<String, Int>(), -1, false, "Void", info.destroyAlias, [], [], null, false);
 }
 
-fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String, rnxSuffixedName: String, callSuffix: String, indexes: TypeIndexes, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>): BridgeFn? {
+fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String, rnxSuffixedName: String, callSuffix: String, indexes: TypeIndexes, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, asyncPromise: Bool, reasons: Array<String>): BridgeFn? {
     let state = new ParamState();
     let isMethod = item.kind == RustItemKind.Method;
     let ownerName: String? = null;
@@ -6971,8 +6981,40 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             return null;
         }
     }
+    let promiseAsync = asyncPromise && item.isAsync;
+    let promiseWithError = false;
+    let promiseResultTy: RnxTy? = null;
+    if promiseAsync {
+        if sig.result != null {
+            switch sig.result {
+                case.Result(ok, err):
+                let errRnx = payloadRnxType(err as RnxTy, null);
+                if errRnx == "String" {
+                    promiseWithError = true;
+                    promiseResultTy = ok as RnxTy;
+                } else {
+                    promiseResultTy = sig.result;
+                }
+                pass;
+                default:
+                promiseResultTy = sig.result;
+            }
+        }
+    }
     let resultLayout: PayloadLayout? = null;
-    if sig.result != null {
+    if promiseAsync {
+        let rtTag = -1;
+        if promiseResultTy != null {
+            rtTag = tyTag(promiseResultTy as RnxTy);
+        }
+        if rtTag != -1 && rtTag != 16 && rtTag != 17 {
+            let layout = resultLayoutOf(promiseResultTy as RnxTy, indexes, enums);
+            if layout == null {
+                return null;
+            }
+            resultLayout = layout;
+        }
+    } else if sig.result != null {
         let layout = resultLayoutOf(sig.result as RnxTy, indexes, enums);
         if layout == null {
             return null;
@@ -7002,6 +7044,9 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         callPathParts.push(ownerName as String);
     }
     let callText = callPathParts.join("::") + "::" + item.name + callSuffix + "(" + state.lifts.join(", ") + ")";
+    if item.isAsync && !promiseAsync {
+        callText = "rnx_block_on(" + callText + ")";
+    }
     let bufferSet = new Set<String>();
     let bi2 = 0;
     while bi2 < state.bufferTypes.sortedValues().length() {
@@ -7579,11 +7624,1511 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         }
         wrapperBody = rebuilt.join("");
     }
-    return new BridgeFn(symbol, rnxName, segments, ownerName, item.doc, bridgeCode, importLine, wrapperBody, [item.name], bufferSnapshotList, needsPlain, false, false, state.facadeParams, new Map<String, Int>(), -1, false, facadeResultType, alias, nativeArgsAll, state.prelude, null, false);
+    let planSymbol = symbol;
+    let planBridgeCode = bridgeCode;
+    let planImportLine = importLine;
+    let planWrapperBody = wrapperBody;
+    let isAsyncPromise = false;
+    if promiseAsync {
+        if resultLayout == null {
+            reasons.push("async Rust fn needs a supported return type for promise mode");
+            return null;
+        }
+        let plan = asyncPromisePlan(module, item, symbol, callText, promiseResultTy, resultLayout, promiseWithError, false, null, slotResult, importSlots, state.lifts, state.prelude, state.bridgePrelude, slotParams, facadeParamsText, copyList(state.nativeArgs), alias, enums, structs, opaques, indexes);
+        if plan == null {
+            reasons.push("async Rust fn return type has no promise lowering");
+            return null;
+        }
+        planSymbol = "rnx_future_" + (symbol.startsWith("rnx_")? symbol.slice(4, symbol.length()): symbol);
+        let planObj = plan as AsyncPromisePlan;
+        planBridgeCode = planObj.bridgeCode;
+        planImportLine = planObj.importLine;
+        planWrapperBody = planObj.wrapperBody;
+        needsPlain = true;
+        isAsyncPromise = true;
+    }
+    let facadeTypeParams = new Map<String, Int>();
+    let facadeResultTp = -1;
+    if item.typeParams.length() != 0 {
+        let origSig = item.typedSignature as FnSig;
+        let selfOffset = 0;
+        if isMethod {
+            selfOffset = 1;
+        }
+        let fi6 = 0;
+        while fi6 < state.facadeParams.length() {
+            let idx = typeParamIndex(origSig.params[fi6 + selfOffset].ty, item.typeParams);
+            if idx >= 0 {
+                facadeTypeParams.set(state.facadeParams[fi6].name, idx);
+            }
+            fi6 = fi6 + 1;
+        }
+        if origSig.result != null {
+            facadeResultTp = typeParamIndex(origSig.result as RnxTy, item.typeParams);
+        }
+    }
+    return new BridgeFn(planSymbol, rnxName, segments, ownerName, item.doc, planBridgeCode, planImportLine, planWrapperBody, [item.name], bufferSnapshotList, needsPlain, item.isAsync && !promiseAsync, false, state.facadeParams, facadeTypeParams, facadeResultTp, facadeResultTp >= 0, facadeResultType, alias, nativeArgsAll, state.prelude, null, isAsyncPromise);
+}
+
+export class TypeIdentity {
+    let canonical: String;
+    let rustPath: String;
+
+    init(canonical: String, rustPath: String) {
+        this.canonical = canonical;
+        this.rustPath = rustPath;
+    }
+}
+
+export class AbiSnapshot {
+    let mediaModules: Array<String>;
+    let callSiteHints: Map<String, Array<Array<String>>>;
+    let typeIdentities: Map<String, TypeIdentity>;
+    let generatedRoots: Array<String>;
+    let seededBitflags: Map<String, BitFlagsInfo>;
+
+    init(mediaModules: Array<String>, callSiteHints: Map<String, Array<Array<String>>>, typeIdentities: Map<String, TypeIdentity>, generatedRoots: Array<String>, seededBitflags: Map<String, BitFlagsInfo>) {
+        this.mediaModules = mediaModules;
+        this.callSiteHints = callSiteHints;
+        this.typeIdentities = typeIdentities;
+        this.generatedRoots = generatedRoots;
+        this.seededBitflags = seededBitflags;
+    }
+}
+
+export class AbiState {
+    let mediaModules: Set<String>;
+    let callSiteHints: Map<String, Array<Array<String>>>;
+    let generatedRoots: Set<String>;
+    let typeIdentities: Map<String, TypeIdentity>;
+    let seededBitflags: Map<String, BitFlagsInfo>;
+
+    init() {
+        this.mediaModules = new Set<String>();
+        this.callSiteHints = new Map<String, Array<Array<String>>>();
+        this.generatedRoots = new Set<String>();
+        this.typeIdentities = new Map<String, TypeIdentity>();
+        this.seededBitflags = new Map<String, BitFlagsInfo>();
+    }
+}
+
+fn compareStringArrays(a: Array<String>, b: Array<String>): Int {
+    let n = a.length();
+    if b.length() < n {
+        n = b.length();
+    }
+    let i = 0;
+    while i < n {
+        let c = compareStrings(a[i], b[i]);
+        if c != 0 {
+            return c;
+        }
+        i = i + 1;
+    }
+    return a.length() - b.length();
+}
+
+fn sortStringArrays(xs: Array<Array<String>>) {
+    let a = 1;
+    while a < xs.length() {
+        let cur = xs[a];
+        let b = a - 1;
+        let moved = false;
+        while b >= 0 {
+            if compareStringArrays(xs[b], cur) > 0 {
+                xs[b + 1] = xs[b];
+                b = b - 1;
+                moved = true;
+            } else {
+                break;
+            }
+        }
+        if moved {
+            xs[b + 1] = cur;
+        }
+        a = a + 1;
+    }
+}
+
+fn hintSetNormalize(tuples: Array<Array<String>>): Array<Array<String>> {
+    let out: Array<Array<String>> = [];
+    let i = 0;
+    while i < tuples.length() {
+        let t = tuples[i];
+        i = i + 1;
+        let dup = false;
+        let j = 0;
+        while j < out.length() {
+            if compareStringArrays(out[j], t) == 0 {
+                dup = true;
+            }
+            j = j + 1;
+        }
+        if !dup {
+            out.push(t);
+        }
+    }
+    sortStringArrays(out);
+    return out;
+}
+
+fn copyTupleList(tuples: Array<Array<String>>): Array<Array<String>> {
+    let out: Array<Array<String>> = [];
+    let i = 0;
+    while i < tuples.length() {
+        let inner: Array<String> = [];
+        let j = 0;
+        while j < tuples[i].length() {
+            inner.push(tuples[i][j]);
+            j = j + 1;
+        }
+        out.push(inner);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn copyFlagMap(map: Map<String, BitFlagsInfo>): Map<String, BitFlagsInfo> {
+    let out = new Map<String, BitFlagsInfo>();
+    let keys = map.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let k = keys[i];
+        i = i + 1;
+        out.set(k, map.get(k) as BitFlagsInfo);
+    }
+    return out;
+}
+
+fn copyIdentityMap(map: Map<String, TypeIdentity>): Map<String, TypeIdentity> {
+    let out = new Map<String, TypeIdentity>();
+    let keys = map.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let k = keys[i];
+        i = i + 1;
+        out.set(k, map.get(k) as TypeIdentity);
+    }
+    return out;
+}
+
+fn setCallSiteHints(state: AbiState, hints: Map<String, Array<Array<String>>>) {
+    let next = new Map<String, Array<Array<String>>>();
+    let keys = hints.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let k = keys[i];
+        i = i + 1;
+        next.set(k, hintSetNormalize(hints.get(k) as Array<Array<String>>));
+    }
+    state.callSiteHints = next;
+}
+
+fn callSiteHintsSnapshot(state: AbiState): Map<String, Array<Array<String>>> {
+    let out = new Map<String, Array<Array<String>>>();
+    let keys = state.callSiteHints.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let k = keys[i];
+        i = i + 1;
+        out.set(k, copyTupleList(state.callSiteHints.get(k) as Array<Array<String>>));
+    }
+    return out;
+}
+
+fn setSeededBitflags(state: AbiState, map: Map<String, BitFlagsInfo>) {
+    state.seededBitflags = copyFlagMap(map);
+}
+
+fn seededBitflagsSnapshot(state: AbiState): Map<String, BitFlagsInfo> {
+    return copyFlagMap(state.seededBitflags);
+}
+
+fn canonicalTag(name: String): String {
+    let parts: Array<String> = [];
+    let cur = "";
+    let i = 0;
+    while i < name.length() {
+        let c = name.slice(i, i + 1);
+        if c == "_" || c == "-" || c == "/" {
+            if cur.length() != 0 {
+                parts.push(cur);
+            }
+            cur = "";
+        } else {
+            cur = cur + c;
+        }
+        i = i + 1;
+    }
+    if cur.length() != 0 {
+        parts.push(cur);
+    }
+    let out: Array<String> = [];
+    let pi = 0;
+    while pi < parts.length() {
+        out.push(capitalizeWord(parts[pi]));
+        pi = pi + 1;
+    }
+    return out.join("");
+}
+
+fn canonicalTypeNameFromRustPath(rustPath: String): String? {
+    let stripped = rustPath;
+    if stripped.startsWith("crate::") {
+        stripped = stripped.slice(7, stripped.length());
+    }
+    let extPrefix = EXTERNAL_PREFIX + "::";
+    if stripped.startsWith(extPrefix) {
+        stripped = stripped.slice(extPrefix.length(), stripped.length());
+    }
+    let sep = stripped.indexOf("::");
+    let crateSegment = sep >= 0? stripped.slice(0, sep): stripped;
+    if crateSegment.length() == 0 {
+        return null;
+    }
+    if crateSegment.endsWith("_types") {
+        crateSegment = crateSegment.slice(0, crateSegment.length() - 6);
+    }
+    if crateSegment == "std" || crateSegment == "core" || crateSegment == "alloc" || crateSegment == "self" {
+        return null;
+    }
+    let last = lastSegOfText(rustPath);
+    let lt = last.indexOf("<");
+    if lt >= 0 {
+        last = last.slice(0, lt);
+    }
+    if last.length() == 0 {
+        return null;
+    }
+    return canonicalTag(crateSegment) + rnxTypeName(last);
+}
+
+fn seededBitflagsFor(state: AbiState, path: Array<String>): BitFlagsInfo? {
+    if path.length() == 0 {
+        return null;
+    }
+    let last = path[path.length() - 1];
+    let joined = path.join("::");
+    let direct = state.seededBitflags.get(joined);
+    if direct != null {
+        return direct;
+    }
+    let byLast = state.seededBitflags.get(last);
+    if byLast != null {
+        return byLast;
+    }
+    let suffix = "::" + last;
+    let hits: Array<BitFlagsInfo> = [];
+    let keys = state.seededBitflags.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let k = keys[i];
+        i = i + 1;
+        if k.endsWith(suffix) {
+            hits.push(state.seededBitflags.get(k) as BitFlagsInfo);
+        }
+    }
+    sortBitFlagHits(hits);
+    let deduped: Array<BitFlagsInfo> = [];
+    let hi = 0;
+    while hi < hits.length() {
+        let prevDup = false;
+        if deduped.length() != 0 {
+            let prev = deduped[deduped.length() - 1];
+            let cur = hits[hi];
+            if prev.rustPath == cur.rustPath && tyText(prev.bits) == tyText(cur.bits) {
+                prevDup = true;
+            }
+        }
+        if !prevDup {
+            deduped.push(hits[hi]);
+        }
+        hi = hi + 1;
+    }
+    if deduped.length() == 1 {
+        return deduped[0];
+    }
+    let canonical = canonicalTypeNameFromRustPath(joined);
+    if canonical != null {
+        let info = state.seededBitflags.get(canonical as String);
+        if info != null {
+            return info;
+        }
+    }
+    return null;
+}
+
+fn sortBitFlagHits(hits: Array<BitFlagsInfo>) {
+    let a = 1;
+    while a < hits.length() {
+        let cur = hits[a];
+        let b = a - 1;
+        let moved = false;
+        while b >= 0 {
+            if compareStrings(hits[b].rustPath, cur.rustPath) > 0 {
+                hits[b + 1] = hits[b];
+                b = b - 1;
+                moved = true;
+            } else {
+                break;
+            }
+        }
+        if moved {
+            hits[b + 1] = cur;
+        }
+        a = a + 1;
+    }
+}
+
+fn setTypeIdentitys(state: AbiState, map: Map<String, TypeIdentity>) {
+    state.typeIdentities = copyIdentityMap(map);
+}
+
+fn typeIdentitiesSnapshot(state: AbiState): Map<String, TypeIdentity> {
+    return copyIdentityMap(state.typeIdentities);
+}
+
+fn typeIdentity(state: AbiState, name: String): TypeIdentity? {
+    let found = state.typeIdentities.get(name);
+    if found == null {
+        return null;
+    }
+    return found;
+}
+
+fn installAbiSnapshot(state: AbiState, snapshot: AbiSnapshot) {
+    let media = new Set<String>();
+    let mi = 0;
+    while mi < snapshot.mediaModules.length() {
+        media.add(snapshot.mediaModules[mi]);
+        mi = mi + 1;
+    }
+    state.mediaModules = media;
+    setCallSiteHints(state, snapshot.callSiteHints);
+    let roots = new Set<String>();
+    let ri = 0;
+    while ri < snapshot.generatedRoots.length() {
+        roots.add(snapshot.generatedRoots[ri]);
+        ri = ri + 1;
+    }
+    state.generatedRoots = roots;
+    state.typeIdentities = copyIdentityMap(snapshot.typeIdentities);
+    state.seededBitflags = copyFlagMap(snapshot.seededBitflags);
+}
+
+fn hintKeyFor(name: String): String {
+    let out = "";
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        if c != 95 {
+            if c >= 65 && c <= 90 {
+                out = out + name.slice(i, i + 1).toLowerCase();
+            } else {
+                out = out + name.slice(i, i + 1);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hintTupleFor(item: RustItem, hints: AbiState?): Array<String>? {
+    if hints == null {
+        return null;
+    }
+    if item.owner != null {
+        return null;
+    }
+    let key = hintKeyFor(item.name);
+    let tuplesOpt = hints.callSiteHints.get(key);
+    if tuplesOpt == null {
+        return null;
+    }
+    let tuples = tuplesOpt as Array<Array<String>>;
+    let params = item.typeParams.length() + item.fnTypeParams.length();
+    if params == 0 {
+        return null;
+    }
+    let matching: Array<Array<String>> = [];
+    let i = 0;
+    while i < tuples.length() {
+        if tuples[i].length() == params {
+            matching.push(tuples[i]);
+        }
+        i = i + 1;
+    }
+    if matching.length() != 1 {
+        return null;
+    }
+    return matching[0];
+}
+
+fn typeParamIndex(ty: RnxTy, typeParams: Array<String>): Int {
+    if tyTag(ty) != 29 {
+        return -1;
+    }
+    switch ty {
+        case.Named(path, args):
+        if path.length() != 1 || args.length() != 0 {
+            return -1;
+        }
+        let i = 0;
+        while i < typeParams.length() {
+            if typeParams[i] == path[0] {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+        default:
+        return -1;
+    }
+}
+
+fn symbolFor(module: String, item: RustItem): String {
+    let segments = moduleSegmentsFor(module, item);
+    if item.owner != null {
+        let owner = item.owner as String;
+        let lastSame = segments.length() != 0 && segments[segments.length() - 1] == owner;
+        if !lastSame {
+            segments.push(owner);
+        }
+    }
+    let stemParts: Array<String> = [];
+    let si = 0;
+    while si < segments.length() {
+        let part = plainSegment(segments[si]);
+        if part.length() != 0 {
+            stemParts.push(part);
+        }
+        si = si + 1;
+    }
+    return "rnx_" + stemParts.join("_") + "_" + item.name;
+}
+
+export class AsyncPromisePlan {
+    let bridgeCode: String;
+    let importLine: String;
+    let wrapperBody: String;
+    let declaredRet: String;
+
+    init(bridgeCode: String, importLine: String, wrapperBody: String, declaredRet: String) {
+        this.bridgeCode = bridgeCode;
+        this.importLine = importLine;
+        this.wrapperBody = wrapperBody;
+        this.declaredRet = declaredRet;
+    }
+}
+
+fn collectNamedLeaves(ty: RnxTy, out: Array<String>) {
+    switch ty {
+        case.Named(path, args):
+        if path.length() != 0 {
+            out.push(path[path.length() - 1]);
+        }
+        let i = 0;
+        while i < args.length() {
+            collectNamedLeaves(args[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.Option(inner):
+        collectNamedLeaves(inner, out);
+        pass;
+        case.Vec(inner):
+        collectNamedLeaves(inner, out);
+        pass;
+        case.Slice(inner):
+        collectNamedLeaves(inner, out);
+        pass;
+        case.Future(inner):
+        collectNamedLeaves(inner, out);
+        pass;
+        case.Iterator(inner):
+        collectNamedLeaves(inner, out);
+        pass;
+        case.Ref(_, inner):
+        collectNamedLeaves(inner, out);
+        pass;
+        case.Ptr(_, inner):
+        collectNamedLeaves(inner, out);
+        pass;
+        case.Result(ok, err):
+        collectNamedLeaves(ok, out);
+        collectNamedLeaves(err, out);
+        pass;
+        case.Tuple(items):
+        let i2 = 0;
+        while i2 < items.length() {
+            collectNamedLeaves(items[i2], out);
+            i2 = i2 + 1;
+        }
+        pass;
+        case.Array(inner, _):
+        collectNamedLeaves(inner, out);
+        pass;
+        default:
+        pass;
+    }
+}
+
+fn normalizedPathSegments(rustPath: String): Array<String> {
+    let stripped = rustPath;
+    if stripped.startsWith("crate::") {
+        stripped = stripped.slice(7, stripped.length());
+    }
+    let extPrefix = EXTERNAL_PREFIX + "::";
+    if stripped.startsWith(extPrefix) {
+        stripped = stripped.slice(extPrefix.length(), stripped.length());
+    }
+    let lt = stripped.indexOf("<");
+    let base = lt >= 0? stripped.slice(0, lt): stripped;
+    let segments: Array<String> = [];
+    let parts = base.split("::");
+    let i = 0;
+    while i < parts.length() {
+        let pt = parts[i];
+        i = i + 1;
+        let plt = pt.indexOf("<");
+        let cleaned = plt >= 0? pt.slice(0, plt): pt;
+        if cleaned.length() != 0 {
+            segments.push(cleaned);
+        }
+    }
+    if segments.length() != 0 {
+        let first = segments[0];
+        if first.endsWith("_types") && first.length() != 6 {
+            segments[0] = first.slice(0, first.length() - 6);
+        }
+    }
+    return segments;
+}
+
+fn plainLastSegment(rustPath: String): String {
+    let stripped = rustPath;
+    if stripped.startsWith("crate::") {
+        stripped = stripped.slice(7, stripped.length());
+    }
+    let last = lastSegOfText(stripped);
+    let lt = last.indexOf("<");
+    if lt >= 0 {
+        last = last.slice(0, lt);
+    }
+    return last;
+}
+
+fn qualifiedRustTy(ty: RnxTy, indexes: TypeIndexes): String? {
+    let tag = tyTag(ty);
+    if tag == 24 {
+        let inner = qualifiedRustTy(innerOf(ty), indexes);
+        if inner == null {
+            return null;
+        }
+        let head = "&";
+        if refMutableOf(ty) {
+            head = "&mut ";
+        }
+        return head + (inner as String);
+    }
+    if tag == 25 {
+        let inner = qualifiedRustTy(innerOf(ty), indexes);
+        if inner == null {
+            return null;
+        }
+        let head = "*const ";
+        if refMutableOf(ty) {
+            head = "*mut ";
+        }
+        return head + (inner as String);
+    }
+    if tag == 18 {
+        let inner = qualifiedRustTy(innerOf(ty), indexes);
+        if inner == null {
+            return null;
+        }
+        return "[" + (inner as String) + "]";
+    }
+    if tag == 19 {
+        let inner = qualifiedRustTy(innerOf(ty), indexes);
+        if inner == null {
+            return null;
+        }
+        let len = arrayLenOf(ty);
+        return "[" + (inner as String) + "; " + len.toString() + "]";
+    }
+    if tag == 22 {
+        switch ty {
+            case.Result(ok, err):
+            let okTy = qualifiedRustTy(ok, indexes);
+            if okTy == null {
+                return null;
+            }
+            let errTy = qualifiedRustTy(err, indexes);
+            if errTy == null {
+                return null;
+            }
+            return "std::result::Result<" + (okTy as String) + ", " + (errTy as String) + ">";
+            default:
+            return null;
+        }
+    }
+    if tag == 23 {
+        switch ty {
+            case.Tuple(items):
+            let rendered: Array<String> = [];
+            let i = 0;
+            while i < items.length() {
+                let t = qualifiedRustTy(items[i], indexes);
+                if t == null {
+                    return null;
+                }
+                rendered.push(t as String);
+                i = i + 1;
+            }
+            let suffix = rendered.length() == 1? ",": "";
+            return "(" + rendered.join(", ") + suffix + ")";
+            default:
+            return null;
+        }
+    }
+    if tag == 20 || tag == 21 || tag == 26 || tag == 27 {
+        let inner = qualifiedRustTy(innerOf(ty), indexes);
+        if inner == null {
+            return null;
+        }
+        let name = "";
+        if tag == 20 {
+            name = "Vec";
+        } else if tag == 21 {
+            name = "Option";
+        } else if tag == 26 {
+            name = "Iterator";
+        } else {
+            name = "Future";
+        }
+        return name + "<" + (inner as String) + ">";
+    }
+    let text = rustTyTextOf(ty, indexes);
+    if tag == 29 {
+        switch ty {
+            case.Named(path, args):
+            let knownPath: String? = null;
+            let opq = indexes.opaqueFor(ty);
+            if opq != null {
+                knownPath = (opq as OpaqueInfo).rustPath;
+            }
+            if knownPath == null {
+                let enm = indexes.enumFor(ty);
+                if enm != null {
+                    knownPath = (enm as EnumInfo).rustPath;
+                }
+            }
+            if knownPath == null {
+                let str = indexes.structFor(ty);
+                if str != null {
+                    knownPath = (str as StructInfo).rustPath;
+                }
+            }
+            if knownPath != null {
+                let pubPath = publicRustPath(knownPath as String);
+                if args.length() == 0 || pubPath.contains("<") {
+                    return pubPath;
+                }
+                let rendered: Array<String> = [];
+                let i = 0;
+                while i < args.length() {
+                    let t = qualifiedRustTy(args[i], indexes);
+                    if t == null {
+                        return null;
+                    }
+                    rendered.push(t as String);
+                    i = i + 1;
+                }
+                return pubPath + "<" + rendered.join(", ") + ">";
+            }
+            pass;
+            default:
+            pass;
+        }
+    }
+    if text == null {
+        return null;
+    }
+    return publicRustPath(text as String);
+}
+
+fn rustVariantPattern(info: TaggedInfo, variant: String): String {
+    return turbofishPath(info.rustPath) + "::" + variant + " \{ .. }";
+}
+
+fn namedPayloadsOf(fields: Array<PayloadLayout>): Array<NamedLayout> {
+    let out: Array<NamedLayout> = [];
+    let i = 0;
+    while i < fields.length() {
+        out.push(new NamedLayout("field" + i.toString(), fields[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn taggedWrapperResultInto(info: TaggedInfo, buffer: String, tag: String, baseSlot: Int, indexes: TypeIndexes, isReturn: Bool, tupleResult: TupleResultInfo?): Array<String> {
+    let finishIsReturn = isReturn;
+    let allFields: Array<PayloadLayout> = [];
+    let vi = 0;
+    while vi < info.variants.length() {
+        let fields = info.variants[vi].fields;
+        let fi = 0;
+        while fi < fields.length() {
+            allFields.push(fields[fi]);
+            fi = fi + 1;
+        }
+        vi = vi + 1;
+    }
+    let nested = false;
+    let ni = 0;
+    while ni < allFields.length() {
+        if payloadSlotCount(allFields[ni].kind) > 1 {
+            nested = true;
+        }
+        ni = ni + 1;
+    }
+    let payloadVariants = 0;
+    let pv = 0;
+    while pv < info.variants.length() {
+        if info.variants[pv].fields.length() != 0 {
+            payloadVariants = payloadVariants + 1;
+        }
+        pv = pv + 1;
+    }
+    if !nested && payloadVariants <= 1 {
+        let lines: Array<String> = [];
+        let decodes = new Map<String, String>();
+        let p = 0;
+        while p < allFields.length() {
+            let slot = buffer + ".readInt64LE(" + ((p + baseSlot) * 8).toString() + ")";
+            let tmp = "__slot" + p.toString();
+            let value = payloadFromRnxSlotOpt(allFields[p].kind, slot, lines, tmp, indexes);
+            decodes.set(p.toString(), value);
+            p = p + 1;
+        }
+        let first = info.variants[0];
+        lines.push("let result = " + taggedSimpleConstruct(info, first.name, first.fields.length(), decodes));
+        let index = 1;
+        while index < info.variants.length() {
+            let v = info.variants[index];
+            lines.push("if " + tag + " == " + index.toString() + " \{ result = " + taggedSimpleConstruct(info, v.name, v.fields.length(), decodes) + " }");
+            index = index + 1;
+        }
+        if finishIsReturn {
+            lines.push("return result");
+        } else {
+            lines.push("settle.fulfill(result)");
+        }
+        return lines;
+    }
+    let lines2: Array<String> = [];
+    let multi = info.variants.length() > 1;
+    let vi2 = 0;
+    while vi2 < info.variants.length() {
+        let variant = info.variants[vi2];
+        let decodes: Array<String> = [];
+        let args = fieldDecodesOpt(namedPayloadsOf(variant.fields), buffer, baseSlot, "__v" + vi2.toString(), decodes, null, indexes);
+        if tupleResult != null && args.length() == 1 && args[0].startsWith("(") && args[0].endsWith(")") {
+            let inner = args[0].slice(1, args[0].length() - 1);
+            args = [(tupleResult as TupleResultInfo).name + "(" + inner + ")"];
+        }
+        let construct = "";
+        if args.length() == 0 {
+            construct = info.rnxName + "." + variant.name;
+        } else {
+            construct = info.rnxName + "." + variant.name + "(" + args.join(", ") + ")";
+        }
+        let last = vi2 + 1 == info.variants.length();
+        if multi {
+            if vi2 == 0 {
+                lines2.push("if " + tag + " == " + vi2.toString() + " \{");
+            } else if !last {
+                lines2.push("else if " + tag + " == " + vi2.toString() + " \{");
+            } else {
+                lines2.push("else \{");
+            }
+        }
+        let indent = multi? "    ": "";
+        let di = 0;
+        while di < decodes.length() {
+            lines2.push(indent + decodes[di]);
+            di = di + 1;
+        }
+        if finishIsReturn {
+            lines2.push(indent + "return " + construct);
+        } else {
+            lines2.push(indent + "settle.fulfill(" + construct + ")");
+        }
+        if multi {
+            lines2.push("}");
+        }
+        vi2 = vi2 + 1;
+    }
+    return lines2;
+}
+
+fn definingCrateTyCorrection(module: String, item: RustItem, resultTy: RnxTy, tyText: String, enums: Map<String, EnumInfo>, structs: Map<String, StructInfo>): String {
+    if item.rustDefPath.length() == 0 {
+        return tyText;
+    }
+    let defSegments = normalizedPathSegments(item.rustDefPath.join("::"));
+    let leaves: Array<String> = [];
+    collectNamedLeaves(resultTy, leaves);
+    let out = tyText;
+    let li = 0;
+    while li < leaves.length() {
+        let leaf = leaves[li];
+        li = li + 1;
+        let leafTy = RnxTy.Named([leaf], []);
+        let wrongByLeaf = findEnumByName(enums, leaf);
+        let wrongByStruct = findStructByRnx(structs, leaf);
+        let wrongByEnumKey = enums.get(leaf);
+        let wrongByStructKey = structs.get(leaf);
+        let wrong: String? = null;
+        if wrongByLeaf != null {
+            wrong = (wrongByLeaf as EnumInfo).rustPath;
+        } else if wrongByStruct != null {
+            wrong = (wrongByStruct as StructInfo).rustPath;
+        } else if wrongByEnumKey != null {
+            wrong = (wrongByEnumKey as EnumInfo).rustPath;
+        } else if wrongByStructKey != null {
+            wrong = (wrongByStructKey as StructInfo).rustPath;
+        } else {
+            let moduleRoot = firstSegment(normalizedPathSegments(module));
+            let enumKeys = enums.sortedKeys();
+            let ei = 0;
+            while ei < enumKeys.length() {
+                let info = enums.get(enumKeys[ei]) as EnumInfo;
+                if plainLastSegment(info.rustPath) == leaf && firstSegment(normalizedPathSegments(info.rustPath)) == moduleRoot {
+                    wrong = info.rustPath;
+                    break;
+                }
+                ei = ei + 1;
+            }
+            if wrong == null {
+                let ei2 = 0;
+                while ei2 < enumKeys.length() && wrong == null {
+                    let info = enums.get(enumKeys[ei2]) as EnumInfo;
+                    if plainLastSegment(info.rustPath) == leaf {
+                        wrong = info.rustPath;
+                    }
+                    ei2 = ei2 + 1;
+                }
+            }
+            if wrong == null {
+                let structKeys = structs.sortedKeys();
+                let si = 0;
+                while si < structKeys.length() && wrong == null {
+                    let info = structs.get(structKeys[si]) as StructInfo;
+                    if plainLastSegment(info.rustPath) == leaf && firstSegment(normalizedPathSegments(info.rustPath)) == moduleRoot {
+                        wrong = info.rustPath;
+                    }
+                    si = si + 1;
+                }
+            }
+        }
+        if wrong == null {
+            continue;
+        }
+        let correct: String? = null;
+        let enumKeys2 = enums.sortedKeys();
+        let ei3 = 0;
+        let bestPos = -1;
+        while ei3 < enumKeys2.length() {
+            let info = enums.get(enumKeys2[ei3]) as EnumInfo;
+            if plainLastSegment(info.rustPath) == leaf {
+                let pos = bestDefPosition(defSegments, info.rustPath);
+                if pos >= 0 && pos > bestPos {
+                    bestPos = pos;
+                    correct = info.rustPath;
+                }
+            }
+            ei3 = ei3 + 1;
+        }
+        if correct == null {
+            let structKeys2 = structs.sortedKeys();
+            let si2 = 0;
+            while si2 < structKeys2.length() {
+                let info = structs.get(structKeys2[si2]) as StructInfo;
+                if plainLastSegment(info.rustPath) == leaf {
+                    let pos = bestDefPosition(defSegments, info.rustPath);
+                    if pos >= 0 && pos > bestPos {
+                        bestPos = pos;
+                        correct = info.rustPath;
+                    }
+                }
+                si2 = si2 + 1;
+            }
+        }
+        if correct == null {
+            let externalRoot = "";
+            let ext = itemExternalCrate(item);
+            if ext != null {
+                externalRoot = firstSegment(normalizedPathSegments(ext as String));
+            }
+            let moduleRoot2 = firstSegment(normalizedPathSegments(module));
+            let wrongRoot = firstSegment(normalizedPathSegments(wrong as String));
+            if externalRoot.length() != 0 && moduleRoot2.length() != 0 && wrongRoot.length() != 0 && externalRoot != wrongRoot && wrongRoot == moduleRoot2 {
+                correct = "crate::" + externalRoot + "::" + leaf;
+            }
+        }
+        if correct == null {
+            continue;
+        }
+        if correct as String == (wrong as String) {
+            continue;
+        }
+        let wrongPub = publicRustPath(wrong as String);
+        let correctPub = publicRustPath(correct as String);
+        out = out.replaceAll(wrongPub, correctPub);
+        let wrongBare = wrongPub.startsWith("crate::")? wrongPub.slice(7, wrongPub.length()): wrongPub;
+        let correctBare = correctPub.startsWith("crate::")? correctPub.slice(7, correctPub.length()): correctPub;
+        if wrongBare != wrongPub {
+            out = out.replaceAll(wrongBare, correctBare);
+        }
+    }
+    return out;
+}
+
+fn taggedSimpleConstruct(info: TaggedInfo, variant: String, fields: Int, decodes: Map<String, String>): String {
+    if fields == 0 {
+        return info.rnxName + "." + variant;
+    }
+    let args: Array<String> = [];
+    let fi = 0;
+    while fi < fields {
+        let d = decodes.get(fi.toString());
+        args.push(d == null? "0": d as String);
+        fi = fi + 1;
+    }
+    return info.rnxName + "." + variant + "(" + args.join(", ") + ")";
+}
+
+fn bestDefPosition(defSegments: Array<String>, path: String): Int {
+    let root = firstSegment(normalizedPathSegments(path));
+    let pos = -1;
+    let di = defSegments.length() - 1;
+    while di >= 0 {
+        if defSegments[di] == root {
+            pos = di;
+            break;
+        }
+        di = di - 1;
+    }
+    return pos;
+}
+
+fn firstSegment(xs: Array<String>): String {
+    if xs.length() == 0 {
+        return "";
+    }
+    return xs[0];
+}
+
+fn arrayLenOf(ty: RnxTy): Int {
+    switch ty {
+        case.Array(_, len): return len;
+        default: return 0;
+    }
+}
+
+fn asyncPromisePlan(module: String, item: RustItem, symbol: String, invocation: String, resultTy: RnxTy?, layout: PayloadLayout?, withError: Bool, consumeSelf: Bool, tupleResult: TupleResultInfo?, outSlots: Bool, slots: Array<SlotEntry>, lifts: Array<String>, prelude: Array<String>, bridgePrelude: Array<String>, nativeParams: Array<String>, rnxParams: Array<String>, rnxArgs: Array<String>, alias: String, enums: Map<String, EnumInfo>, structs: Map<String, StructInfo>, opaques: Map<String, OpaqueInfo>, indexes: TypeIndexes): AsyncPromisePlan? {
+    if resultTy == null {
+        return null;
+    }
+    let qual = qualifiedRustTy(resultTy as RnxTy, indexes);
+    if qual == null {
+        return null;
+    }
+    let rustOutputTy = definingCrateTyCorrection(module, item, resultTy as RnxTy, qual as String, enums, structs);
+    let lay = layout as PayloadLayout;
+    let rnxType = "";
+    if tupleResult != null {
+        let info = tupleResult as TupleResultInfo;
+        let parts: Array<String> = [];
+        let fi = 0;
+        while fi < info.fields.length() {
+            parts.push(tyText(info.fields[fi].ty));
+            fi = fi + 1;
+        }
+        let raw = "(" + parts.join(", ") + ")";
+        rnxType = lay.rnxType.replaceAll(raw, info.name);
+    } else {
+        rnxType = lay.rnxType;
+    }
+    let futureSymbol = "rnx_future_" + (symbol.startsWith("rnx_")? symbol.slice(4, symbol.length()): symbol);
+    let pollName = "poll_" + symbol;
+    let dropName = "drop_" + symbol;
+    let kindTag = payloadKindTag(lay.kind);
+    if kindTag == 8 {
+        let infoN: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
+        switch lay.kind {
+            case.PTagged(t): infoN = t;
+            pass;
+            default: pass;
+        }
+        if infoN.rustPath == "std::option::Option" && infoN.variants.length() == 2 {
+            let someFields = infoN.variants[1].fields;
+            if someFields.length() == 1 {
+                lay = new PayloadLayout(PayloadKind.POptional(someFields[0]), lay.rnxType);
+                kindTag = 9;
+            }
+        }
+    }
+    let outputTy = "";
+    let okValue = "";
+    let fulfillLines: Array<String> = [];
+    if kindTag == 1 {
+        let scTy = rustTyTextOf(resultTy as RnxTy, indexes);
+        let ty = scTy == null? scalarRustTyOf(lay.kind): scTy as String;
+        let isFloat = false;
+        switch lay.kind {
+            case.PScalar(_, f): isFloat = f;
+            pass;
+            default: isFloat = isFloat;
+            pass;
+        }
+        outputTy = ty;
+        if isFloat {
+            okValue = "rnx_any_box(2, (value as f64).to_bits())";
+            fulfillLines.push("settle.fulfill(payload as Float)");
+        } else if lay.rnxType == "Bool" {
+            okValue = "rnx_any_box(1, value as u64)";
+            fulfillLines.push("settle.fulfill(payload as Bool)");
+        } else {
+            okValue = "rnx_any_box(0, value as u64)";
+            fulfillLines.push("settle.fulfill(payload as Int)");
+        }
+    } else if kindTag == 5 {
+        let rnxName5 = "";
+        switch lay.kind {
+            case.POpaque(_, n): rnxName5 = n;
+            pass;
+            default: rnxName5 = "";
+            pass;
+        }
+        outputTy = opaqueRustPathOf(lay.kind);
+        okValue = "\{\n        let handle = Box::into_raw(Box::new(value)) as i64;\n        rnx_any_box(0, handle as u64)\n    }";
+        fulfillLines.push("settle.fulfill(" + rnxName5 + ".wrap(payload as Int))");
+    } else if kindTag == 6 {
+        let rnxName6 = "";
+        let copyExpr = "";
+        switch lay.kind {
+            case.PBorrowedOpaque(_, n, c): rnxName6 = n;
+            copyExpr = c;
+            pass;
+            default: rnxName6 = "";
+            copyExpr = "";
+            pass;
+        }
+        outputTy = opaqueRustPathOf(lay.kind);
+        okValue = "\{\n        let handle = Box::into_raw(Box::new(" + copyExpr.replaceAll("\{value}", "value") + ")) as i64;\n        rnx_any_box(0, handle as u64)\n    }";
+        fulfillLines.push("settle.fulfill(" + rnxName6 + ".wrap(payload as Int))");
+    } else if kindTag == 2 {
+        outputTy = "String";
+        okValue = "\{\n        let text = rnx_string_from_utf8(value.as_ptr(), value.len());\n        let boxed = rnx_any_box(3, text as u64);\n        rnx_release_str(text);\n        boxed\n    }";
+        fulfillLines.push("settle.fulfill(payload as String)");
+    } else if kindTag == 13 {
+        let resBits = pConvertResBits(lay.kind);
+        let converted = resBits.replaceAll("\{value}", "value");
+        let convRust = scalarRustTyOf(pConvertInner(lay.kind));
+        if lay.rnxType == "String" {
+            outputTy = rustOutputTy;
+            okValue = "\{\n        let __text_val = " + converted + ";\n        let text = rnx_string_from_utf8(__text_val.as_ptr(), __text_val.len());\n        let boxed = rnx_any_box(3, text as u64);\n        rnx_release_str(text);\n        boxed\n    }";
+            fulfillLines.push("settle.fulfill(payload as String)");
+        } else if convRust == "f64" {
+            outputTy = rustOutputTy;
+            okValue = "rnx_any_box(2, ((" + converted + ") as f64).to_bits())";
+            fulfillLines.push("settle.fulfill(payload as Float)");
+        } else {
+            let expr = "";
+            if lay.rnxType.endsWith("View") {
+                expr = lay.rnxType + ".fromHandle(payload as Int)";
+            } else {
+                expr = "payload as Int";
+            }
+            outputTy = rustOutputTy;
+            okValue = "rnx_any_box(0, ((" + converted + ") as i64) as u64)";
+            fulfillLines.push("settle.fulfill(" + expr + ")");
+        }
+    } else if kindTag == 4 {
+        let rustTy4 = "";
+        let view4 = "";
+        switch lay.kind {
+            case.PBuffer(r, v, _): rustTy4 = r;
+            view4 = v;
+            pass;
+            default: rustTy4 = "";
+            view4 = "";
+            pass;
+        }
+        outputTy = rustOutputTy;
+        okValue = "\{\n        let byte_len = value.len() * std::mem::size_of::<" + rustTy4 + ">();\n        let handle = rnx_bytes_alloc(byte_len as i64);\n        if handle.is_null() \{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) }\n        std::ptr::copy_nonoverlapping(value.as_ptr() as *const u8, rnx_bytes_data(handle), byte_len);\n        rnx_any_box(0, handle as i64 as u64)\n    }";
+        fulfillLines.push("settle.fulfill(" + view4 + ".fromHandle(payload as Int))");
+    } else if kindTag == 14 {
+        let view14 = pTupleVecView(lay.kind);
+        outputTy = rustOutputTy;
+        okValue = "rnx_any_box(0, (" + payloadToBits(lay.kind, "value") + ") as u64)";
+        fulfillLines.push("settle.fulfill(" + view14 + ".fromHandle(payload as Int))");
+    } else if kindTag == 15 {
+        let sliceLines: Array<String> = [];
+        let expr15 = payloadFromRnxSlotOpt(lay.kind, "(payload as Int)", sliceLines, "__pv", indexes);
+        sliceLines.push("settle.fulfill(" + expr15 + ")");
+        outputTy = rustOutputTy;
+        okValue = "rnx_any_box(0, (" + payloadToBits(lay.kind, "value") + ") as u64)";
+        let fi2 = 0;
+        while fi2 < sliceLines.length() {
+            fulfillLines.push(sliceLines[fi2]);
+            fi2 = fi2 + 1;
+        }
+    } else if kindTag == 10 {
+        let rnxName10 = "";
+        let named10: Array<NamedLayout> = [];
+        let conv10: StructConversion? = null;
+        switch lay.kind {
+            case.PStruct(_, rn, f, c): rnxName10 = rn;
+            named10 = f;
+            conv10 = c;
+            pass;
+            default: pass;
+        }
+        let width10 = sumFieldSlots(named10);
+        if width10 < 1 {
+            width10 = 1;
+        }
+        width10 = width10 * 8;
+        let binds10: Array<String> = [];
+        if conv10 != null {
+            let fromRust = (conv10 as StructConversion).fromRust;
+            let ci = 0;
+            while ci < fromRust.length() {
+                binds10.push(fromRust[ci].replaceAll("\{value}", "value"));
+                ci = ci + 1;
+            }
+        } else {
+            let fi3 = 0;
+            while fi3 < named10.length() {
+                binds10.push("value." + named10[fi3].name);
+                fi3 = fi3 + 1;
+            }
+        }
+        let wlines10: Array<String> = [];
+        if !fieldWrites(named10, binds10, 0, linesOf(wlines10)) {
+            return null;
+        }
+        fulfillLines.push("let __out_slots = new ByteBuffer(payload as Int)");
+        let values10 = fieldDecodesOpt(named10, "__out_slots", 0, "__s", fulfillLines, null, indexes);
+        fulfillLines.push("settle.fulfill(" + rnxName10 + "(" + values10.join(", ") + "))");
+        let fill10 = "let slots = rnx_bytes_data(__out) as *mut i64;\n        " + stripTrailSemi(wlines10).join(";\n        ") + ";";
+        outputTy = rustOutputTy;
+        okValue = allocBuf(width10.toString(), fill10);
+    } else if kindTag == 12 {
+        let named12: Array<NamedLayout> = [];
+        switch lay.kind {
+            case.PTuple(f):
+            let fi4 = 0;
+            while fi4 < f.length() {
+                named12.push(new NamedLayout("field" + fi4.toString(), f[fi4].layout));
+                fi4 = fi4 + 1;
+            }
+            pass;
+            default: pass;
+        }
+        let width12 = sumFieldSlots(named12);
+        if width12 < 1 {
+            width12 = 1;
+        }
+        width12 = width12 * 8;
+        let binds12: Array<String> = [];
+        let tni = 0;
+        while tni < named12.length() {
+            binds12.push("__t" + tni.toString());
+            tni = tni + 1;
+        }
+        let wlines12: Array<String> = [];
+        if !fieldWrites(named12, binds12, 0, linesOf(wlines12)) {
+            return null;
+        }
+        fulfillLines.push("let __out_slots = new ByteBuffer(payload as Int)");
+        let values12 = fieldDecodesOpt(named12, "__out_slots", 0, "__t", fulfillLines, null, indexes);
+        let expr12 = "";
+        if tupleResult != null {
+            expr12 = (tupleResult as TupleResultInfo).name + "(" + values12.join(", ") + ")";
+        } else {
+            expr12 = "(" + values12.join(", ") + ")";
+        }
+        fulfillLines.push("settle.fulfill(" + expr12 + ")");
+        let fill12 = "let (" + binds12.join(", ") + ") = value;\n        let slots = rnx_bytes_data(__out) as *mut i64;\n        " + stripTrailSemi(wlines12).join(";\n        ") + ";";
+        outputTy = rustOutputTy;
+        okValue = allocBuf(width12.toString(), fill12);
+    } else if kindTag == 9 {
+        let innerPl: PayloadLayout? = null;
+        switch lay.kind {
+            case.POptional(p): innerPl = p;
+            pass;
+            default: pass;
+        }
+        let width9 = payloadSlotCount((innerPl as PayloadLayout).kind);
+        if width9 < 1 {
+            width9 = 1;
+        }
+        width9 = width9 * 8;
+        let named9 = [new NamedLayout("field0", innerPl as PayloadLayout)];
+        let wlines9: Array<String> = [];
+        if !fieldWrites(named9, ["__v0"], 0, linesOf(wlines9)) {
+            return null;
+        }
+        let someBody = allocBuf(width9.toString(), "let slots = rnx_bytes_data(__out) as *mut i64;\n            " + stripTrailSemi(wlines9).join(";\n            ") + ";");
+        fulfillLines.push("let __opt_raw = payload as Int");
+        fulfillLines.push("if __opt_raw == 0 \{");
+        fulfillLines.push("    settle.fulfill(null)");
+        fulfillLines.push("} else \{");
+        fulfillLines.push("    let __opt_slots = new ByteBuffer(__opt_raw)");
+        let decodeLines: Array<String> = [];
+        let values9 = fieldDecodesOpt(named9, "__opt_slots", 0, "__v", decodeLines, null, indexes);
+        let dli = 0;
+        while dli < decodeLines.length() {
+            fulfillLines.push("    " + decodeLines[dli]);
+            dli = dli + 1;
+        }
+        let firstVal = "null";
+        if values9.length() != 0 {
+            firstVal = values9[0];
+        }
+        fulfillLines.push("    settle.fulfill(" + firstVal + ")");
+        fulfillLines.push("}");
+        outputTy = rustOutputTy;
+        okValue = "match value \{\n        None => rnx_any_box(0, 0),\n        Some(__v0) => " + someBody + ",\n    }";
+    } else if kindTag == 8 {
+        let info8: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
+        switch lay.kind {
+            case.PTagged(t): info8 = t;
+            pass;
+            default: pass;
+        }
+        let width8 = (1 + taggedSlotWidth(info8)) * 8;
+        let arms: Array<String> = [];
+        let vi8 = 0;
+        while vi8 < info8.variants.length() {
+            let variant = info8.variants[vi8];
+            let binds: Array<String> = [];
+            let bi = 0;
+            while bi < variant.fields.length() {
+                binds.push("__v" + bi.toString());
+                bi = bi + 1;
+            }
+            let named8 = namedPayloadsOf(variant.fields);
+            let wlines8: Array<String> = [];
+            if !fieldWrites(named8, binds, 0, linesOf(wlines8)) {
+                return null;
+            }
+            let pattern = "";
+            if binds.length() == 0 {
+                pattern = rustVariantPattern(info8, variant.name);
+            } else {
+                pattern = rustVariantExpr(info8, variant.name, binds);
+            }
+            let writeText = "";
+            if wlines8.length() != 0 {
+                writeText = stripTrailSemi(wlines8).join("; ") + "; ";
+            }
+            arms.push(pattern + " => \{ " + writeText + " " + vi8.toString() + " }");
+            vi8 = vi8 + 1;
+        }
+        arms.push("_ => 0");
+        fulfillLines.push("let __tag_slots = new ByteBuffer(payload as Int)");
+        fulfillLines.push("let __tag = __tag_slots.readInt64LE(0)");
+        let tagLines = taggedWrapperResultInto(info8, "__tag_slots", "__tag", 1, indexes, false, tupleResult);
+        let tli = 0;
+        while tli < tagLines.length() {
+            fulfillLines.push(tagLines[tli]);
+            tli = tli + 1;
+        }
+        outputTy = rustOutputTy;
+        okValue = allocBuf(width8.toString(), "let __base = rnx_bytes_data(__out) as *mut i64;\n        let slots = __base.add(1);\n        let __tag: i64 = match value \{\n            " + arms.join(",\n            ") + "\n        };\n        *__base = __tag;");
+    } else {
+        return null;
+    }
+    let readyArms = "";
+    if withError {
+        readyArms = "Ok(core::task::Poll::Ready(Ok(value))) => \{\n        (*out).flag = 1;\n        (*out).value = " + okValue + ";\n    }\n    Ok(core::task::Poll::Ready(Err(__err))) => \{\n        " + reasonBox("__err", "rnx_ingest_rust_error(&__err)") + "\n    }";
+    } else {
+        readyArms = "Ok(core::task::Poll::Ready(value)) => \{\n        (*out).flag = 1;\n        (*out).value = " + okValue + ";\n    }";
+    }
+    let futureOutputTy = "";
+    if withError {
+        futureOutputTy = "std::result::Result<" + outputTy + ", String>";
+    } else {
+        futureOutputTy = outputTy;
+    }
+    let pollCode = "unsafe extern \"C\" fn " + pollName + "(ptr: *mut u8, ctx: *const (), out: *mut RnxFutureOutcome) \{\n    RNX_FUTURE_POLL.with(|cell| cell.set(true));\n    let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| \{\n        let fut = &mut *(ptr as *mut Box<\n            dyn core::future::Future<Output = " + futureOutputTy + ">>);\n        let fut = std::pin::Pin::new_unchecked(&mut **fut);\n        fut.poll(&mut *(ctx as *mut core::task::Context<'_>))\n    }));\n    RNX_FUTURE_POLL.with(|cell| cell.set(false));\n    match polled \{\n        " + readyArms + "\n        Ok(core::task::Poll::Pending) => \{ (*out).flag = 0; }\n        Err(payload) => \{\n            let reason = if let Some(text) = payload.downcast_ref::<&'static str>() \{\n                (*text).to_string()\n            } else if let Some(text) = payload.downcast_ref::<String>() \{\n                text.clone()\n            } else \{\n                \"Rust future panicked\".to_string()\n            };\n            " + reasonBox("reason", "rnx_ingest_panic(&reason)") + "\n        }\n    }\n}\n\n";
+    let startParams: Array<String> = [];
+    let si2 = 0;
+    while si2 < slots.length() {
+        startParams.push(slots[si2].name + ": " + slots[si2].bridgeType);
+        si2 = si2 + 1;
+    }
+    startParams.push("__done: i64");
+    let preludeLines = "";
+    let bpi2 = 0;
+    while bpi2 < bridgePrelude.length() {
+        preludeLines = preludeLines + "    " + bridgePrelude[bpi2] + "\n";
+        bpi2 = bpi2 + 1;
+    }
+    let startCode = "#[no_mangle]\npub unsafe extern \"C\" fn " + futureSymbol + "(" + startParams.join(", ") + ") -> i64 \{\n" + preludeLines + "    let fut: Box<dyn core::future::Future<Output = " + futureOutputTy + ">> =\n        Box::new(" + invocation + ");\n    let ptr = Box::into_raw(Box::new(fut)) as *mut u8;\n    let done_task = __rnx_sched_register3(__done as u64);\n    let poll_task = rnx_future_poll_task();\n    if done_task <= 0 || poll_task <= 0 \{\n        drop(Box::from_raw(ptr as *mut Box<\n            dyn core::future::Future<Output = " + futureOutputTy + ">>));\n        return -1\n    }\n    let id = __rnx_future_start(poll_task, done_task, ptr as i64, " + pollName + " as i64, " + dropName + " as i64);\n    if id <= 0 \{\n        drop(Box::from_raw(ptr as *mut Box<\n            dyn core::future::Future<Output = " + futureOutputTy + ">>));\n    }\n    id\n}\n\n";
+    let dropCode = "unsafe extern \"C\" fn " + dropName + "(ptr: *mut u8) \{\n    drop(Box::from_raw(ptr as *mut Box<\n        dyn core::future::Future<Output = " + futureOutputTy + ">>));\n}\n\n";
+    let importParams = copyList(nativeParams);
+    importParams.push("__done: Any");
+    let planImport = "    fn " + futureSymbol + "(" + importParams.join(", ") + "): Int as " + alias;
+    let callArgs = copyList(rnxArgs);
+    let hasOutWidth = false;
+    let outWidth = 0;
+    if outSlots {
+        let count = 1;
+        if kindTag == 8 {
+            let info8b: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
+            switch lay.kind {
+                case.PTagged(t): info8b = t;
+                pass;
+                default: pass;
+            }
+            count = taggedSlotWidth(info8b);
+        } else if kindTag == 9 {
+            let innerPl2: PayloadLayout? = null;
+            switch lay.kind {
+                case.POptional(p): innerPl2 = p;
+                pass;
+                default: pass;
+            }
+            count = payloadSlotCount((innerPl2 as PayloadLayout).kind);
+        } else if kindTag == 12 {
+            let fields12: Array<NamedLayout> = [];
+            switch lay.kind {
+                case.PTuple(f):
+                let fi5 = 0;
+                while fi5 < f.length() {
+                    fields12.push(new NamedLayout("field" + fi5.toString(), f[fi5].layout));
+                    fi5 = fi5 + 1;
+                }
+                pass;
+                default: pass;
+            }
+            count = sumFieldSlots(fields12);
+        } else if kindTag == 10 {
+            let named10b: Array<NamedLayout> = [];
+            switch lay.kind {
+                case.PStruct(_, _, f, _): named10b = f;
+                pass;
+                default: pass;
+            }
+            count = sumFieldSlots(named10b);
+        } else if kindTag == 11 {
+            let named11: Array<NamedLayout> = [];
+            switch lay.kind {
+                case.PBorrowedStruct(_, _, f): named11 = f;
+                pass;
+                default: pass;
+            }
+            count = sumFieldSlots(named11);
+        }
+        if count < 1 {
+            count = 1;
+        }
+        callArgs.push("out_slots.handle");
+        hasOutWidth = true;
+        outWidth = count * 8;
+    }
+    callArgs.push("done");
+    let planRnxName = rnxFunctionName(item.name);
+    let qualified = "";
+    if module.length() == 0 {
+        qualified = item.name;
+    } else {
+        qualified = module + "::" + item.name;
+    }
+    let wrapper = "";
+    if item.doc.length() != 0 {
+        wrapper = docsToRnx(item.doc);
+    }
+    wrapper = wrapper + "fn " + planRnxName + "(" + rnxParams.join(", ") + "): Promise<" + rnxType + "> \{\n";
+    let pli2 = 0;
+    while pli2 < prelude.length() {
+        wrapper = wrapper + "    " + prelude[pli2] + "\n";
+        pli2 = pli2 + 1;
+    }
+    if hasOutWidth {
+        wrapper = wrapper + "    let out_slots = ByteBuffer.allocate(" + outWidth.toString() + ")\n";
+    }
+    let fulfillBlock = "";
+    let fbi = 0;
+    while fbi < fulfillLines.length() {
+        fulfillBlock = fulfillBlock + "            " + fulfillLines[fbi] + "\n";
+        fbi = fbi + 1;
+    }
+    let clearSelf = "";
+    if consumeSelf {
+        clearSelf = "    this.handle = 0\n";
+    }
+    wrapper = wrapper + "    let wr = Promise.withResolvers<" + rnxType + ">()\n    let settle = wr.promise\n    let done = (payload: Any, flag: Int, error: Int): Void => \{\n        if flag == 0 \{\n" + fulfillBlock + "        } else \{\n            settle.rejectForeign(payload as String, error)\n        }\n    }\n    let id: Int = 0\n    unsafe \{ id = " + alias + "(" + callArgs.join(", ") + ") }\n" + clearSelf + "    if id > 0 \{\n        wr.promise.bindFuture(id)\n    } else \{\n        wr.reject(\"Rust future `" + qualified + "` could not start\")\n    }\n    return wr.promise\n}\n\n";
+    return new AsyncPromisePlan(startCode + pollCode + dropCode, planImport, wrapper, ": Promise<" + rnxType + ">");
+}
+
+fn reasonBox(receiver: String, ingest: String): String {
+    return "let text = rnx_string_from_utf8(" + receiver + ".as_ptr(), " + receiver + ".len());\n        if text.is_null() \{\n            (*out).flag = 0;\n        } else \{\n            (*out).flag = 2;\n            (*out).value = rnx_any_box(3, text as u64);\n            (*out).error = " + ingest + ";\n            rnx_release_str(text);\n        }";
+}
+
+fn allocBuf(bytes: String, fill: String): String {
+    return "\{\n        let __out = rnx_bytes_alloc(" + bytes + ");\n        if __out.is_null() \{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) }\n        " + fill + "\n        rnx_any_box(0, __out as i64 as u64)\n    }";
+}
+
+fn scalarRustTyOf(kind: PayloadKind): String {
+    switch kind {
+        case.PScalar(r, _): return r;
+        default: return "";
+    }
+}
+
+fn opaqueRustPathOf(kind: PayloadKind): String {
+    switch kind {
+        case.POpaque(r, _): return r;
+        case.PBorrowedOpaque(r, _, _): return r;
+        default: return "";
+    }
+}
+
+fn sumFieldSlots(named: Array<NamedLayout>): Int {
+    let total = 0;
+    let i = 0;
+    while i < named.length() {
+        total = total + payloadSlotCount(named[i].layout.kind);
+        i = i + 1;
+    }
+    return total;
 }
 
 fn linesOf(xs: Array<String>): Array<String> {
     return xs;
+}
+
+fn stripTrailSemi(lines: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < lines.length() {
+        let l = lines[i];
+        if l.endsWith(";") {
+            out.push(l.slice(0, l.length() - 1));
+        } else {
+            out.push(l);
+        }
+        i = i + 1;
+    }
+    return out;
 }
 
 fn sigTyText(params: Array<NamedTy>, result: RnxTy?): String {
@@ -7622,13 +9167,26 @@ fn debugQuoteText(s: String): String {
     return out + "\"";
 }
 
-fn lowerItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>): AbiLowerPair {
+export class AbiPromisePair {
+    let fns: Array<BridgeFn>;
+    let unsupported: Array<AbiUnsupportedItem>;
+    let asyncShim: Bool;
+
+    init(fns: Array<BridgeFn>, unsupported: Array<AbiUnsupportedItem>, asyncShim: Bool) {
+        this.fns = fns;
+        this.unsupported = unsupported;
+        this.asyncShim = asyncShim;
+    }
+}
+
+fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?, asyncPromise: Bool, emitTrailing: Bool): AbiPromisePair {
     let enums = collectEnums(module, items);
     let structsPair = collectStructs(module, items, monomorphs, enums);
     let opaques = collectOpaques(module, items, structsPair.structs, enums);
     let indexes = new TypeIndexes(structsPair.structs, enums, opaques);
     let fns: Array<BridgeFn> = [];
     let unsupported: Array<AbiUnsupportedItem> = [];
+    let asyncShim = false;
     let opaqueKeys = opaques.sortedKeys();
     let oi = 0;
     while oi < opaqueKeys.length() {
@@ -7648,38 +9206,43 @@ fn lowerItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<St
         if item.typedSignature == null {
             continue;
         }
-        if item.isAsync {
-            unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, "async functions need an explicit block_on policy"));
-            continue;
-        }
         let baseSig = item.typedSignature as FnSig;
         let variants: Array<Array<String>> = [];
         if item.isGeneric {
-            let mi = 0;
-            while mi < monomorphs.length() {
-                if monomorphs[mi].length() == item.typeParams.length() {
-                    variants.push(monomorphs[mi]);
+            let hintTuple = hintTupleFor(item, hints);
+            if hintTuple != null {
+                variants.push(hintTuple as Array<String>);
+            } else {
+                let paramCount = item.typeParams.length() + item.fnTypeParams.length();
+                let mi = 0;
+                while mi < monomorphs.length() {
+                    if monomorphs[mi].length() == paramCount {
+                        variants.push(monomorphs[mi]);
+                    }
+                    mi = mi + 1;
                 }
-                mi = mi + 1;
-            }
-            if variants.length() == 0 {
-                continue;
+                if variants.length() == 0 {
+                    continue;
+                }
             }
         } else {
             variants.push([]);
         }
+        let single = variants.length() == 1;
         let vi = 0;
         while vi < variants.length() {
             let argTexts = variants[vi];
             vi = vi + 1;
             let suffix = "";
-            let ai = 0;
-            while ai < argTexts.length() {
-                let parsed = primitiveTyText(argTexts[ai]);
-                if parsed != null {
-                    suffix = suffix + tySuffix(parsed as RnxTy);
+            if !single {
+                let ai = 0;
+                while ai < argTexts.length() {
+                    let parsed = primitiveTyText(argTexts[ai]);
+                    if parsed != null {
+                        suffix = suffix + tySuffix(parsed as RnxTy);
+                    }
+                    ai = ai + 1;
                 }
-                ai = ai + 1;
             }
             let sig = baseSig;
             if item.isGeneric {
@@ -7702,8 +9265,13 @@ fn lowerItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<St
             }
             let displayName = suffix;
             let rnxSuffixed = rnxFunctionName(item.name) + suffix;
-            let built = buildBridgeFn(module, item, sig, displayName, rnxSuffixed, callSuffix, indexes, structsPair.structs, enums, opaques);
+            let reasons: Array<String> = [];
+            let built = buildBridgeFn(module, item, sig, displayName, rnxSuffixed, callSuffix, indexes, structsPair.structs, enums, opaques, asyncPromise, reasons);
             if built == null {
+                if reasons.length() != 0 {
+                    unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, reasons[0]));
+                    continue;
+                }
                 let unsupportedParam: String? = null;
                 let ppi = 0;
                 while ppi < sig.params.length() {
@@ -7728,6 +9296,64 @@ fn lowerItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<St
                 continue;
             }
             fns.push(built as BridgeFn);
+            if item.isAsync && !asyncPromise {
+                asyncShim = true;
+            }
+        }
+    }
+    if emitTrailing {
+        let generated = new Set<String>();
+        let gi = 0;
+        while gi < fns.length() {
+            generated.add(fns[gi].symbol);
+            gi = gi + 1;
+        }
+        let genKeys = generated.sortedValues();
+        let ti = 0;
+        while ti < items.length() {
+            let item = items[ti];
+            ti = ti + 1;
+            if !item.reachable {
+                continue;
+            }
+            if item.kind != RustItemKind.Function && item.kind != RustItemKind.Method {
+                continue;
+            }
+            if item.typedSignature == null {
+                continue;
+            }
+            let prefix = symbolFor(module, item);
+            let covered = false;
+            let gk = 0;
+            while gk < genKeys.length() {
+                if genKeys[gk].startsWith(prefix) {
+                    covered = true;
+                    break;
+                }
+                gk = gk + 1;
+            }
+            if covered {
+                continue;
+            }
+            let namedUnsupported = false;
+            let ui = 0;
+            while ui < unsupported.length() {
+                if unsupported[ui].name == item.name {
+                    namedUnsupported = true;
+                    break;
+                }
+                ui = ui + 1;
+            }
+            if namedUnsupported {
+                continue;
+            }
+            let reason = "";
+            if item.owner != null {
+                reason = "reachable item produced no generated fn (owner class for `" + (item.owner as String) + "` missing or signature did not lower)";
+            } else {
+                reason = "reachable item produced no generated fn (signature did not lower)";
+            }
+            unsupported.push(new AbiUnsupportedItem(moduleSegmentsFor(module, item), item.name, reason));
         }
     }
     let seen = new Set<String>();
@@ -7754,7 +9380,21 @@ fn lowerItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<St
         }
         a = a + 1;
     }
-    return new AbiLowerPair(deduped, unsupported);
+    return new AbiPromisePair(deduped, unsupported, asyncShim);
+}
+
+fn lowerItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>): AbiLowerPair {
+    let core = lowerAbiCore(module, items, monomorphs, null, false, false);
+    return new AbiLowerPair(core.fns, core.unsupported);
+}
+
+fn lowerItemsWithHints(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?): AbiLowerPair {
+    let core = lowerAbiCore(module, items, monomorphs, hints, false, false);
+    return new AbiLowerPair(core.fns, core.unsupported);
+}
+
+fn lowerItemsWithPromise(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?, asyncPromise: Bool): AbiPromisePair {
+    return lowerAbiCore(module, items, monomorphs, hints, asyncPromise, true);
 }
 
 fn slotIsFloat(slot: AbiSlot): Bool {

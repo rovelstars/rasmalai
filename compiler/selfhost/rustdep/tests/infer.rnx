@@ -498,7 +498,7 @@ test fn rejectedRawNameSetsDifferFromBridgeLoweringOnAbiItemsAndExternals() {
     generic.isGeneric = true;
     generic.typeParams = ["T"];
     let l1gen = l1UsedNames("probe", [generic], [["i32"]], false, null);
-    assert(l1gen.has("pickI32"), "generic l1: " + l1gen.sortedValues().join(","));
+    assert(setEqualsText(l1gen, ["pick"]), "generic l1: " + l1gen.sortedValues().join(","));
 }
 
 test fn rejectedFullSurfaceKeepsAsyncDiagnosticsInModuleOrder() {
