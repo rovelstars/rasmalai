@@ -1,0 +1,2584 @@
+//! Escape analysis and stack promotion, ported from
+//! `compiler/lir/src/escape.rs` (phase 8g). `LocalSet` becomes a growing
+//! `Array<Bool>` flag array; `Option<Local>` alias slots become `Int`
+//! with -1 for none; `EscapeState` becomes an `Int` code (-1 none,
+//! 0 NoEscape, 1 Escapes) so no nullable `Int` crosses a function
+//! boundary.
+import {
+    Instr,
+    Terminator,
+    LirType,
+    CallTarget,
+    CallData,
+    AsmOperand,
+    Module,
+    Function,
+    ClassDesc,
+    TAG_OBJ,
+    TAG_STR,
+    TAG_ARRAY,
+    TAG_ENUM,
+    TAG_CLOSURE,
+    lirTypeTag,
+    objNameOf,
+    instrTag,
+    instrSpan,
+    INSTR_TAG_DEFER,
+    deferBodyOf,
+    callDataOf,
+    flattenInstrs
+} from "./instr";
+import { Map } from "@std/collections";
+import {
+    instrDst,
+    instrReads,
+    termReads,
+    callErrLocal
+} from "./reads";
+
+const ESC_NONE: Int = -1;
+const ESC_NOESCAPE: Int = 0;
+const ESC_ESCAPES: Int = 1;
+
+export class EscapePlan {
+    let promotable: Array<Bool>;
+    let blockedClasses: Array<Bool>;
+    let group: Array<Bool>;
+
+    init(promotable: Array<Bool>, blockedClasses: Array<Bool>, group: Array<Bool>) {
+        this.promotable = promotable;
+        this.blockedClasses = blockedClasses;
+        this.group = group;
+    }
+}
+
+class EscCtx {
+    let module: Module;
+    let memo: Map<String, Bool>;
+    let visiting: Array<String>;
+    let visSize: Int;
+
+    init(module: Module) {
+        this.module = module;
+        this.memo = new Map<String, Bool>();
+        this.visiting = [];
+        this.visSize = 0;
+    }
+}
+
+fn escSetEnsure(flags: Array<Bool>, idx: Int): Void {
+    while flags.length() <= idx {
+        flags.push(false);
+    }
+}
+
+fn escSetInsert(flags: Array<Bool>, idx: Int): Void {
+    if idx < 0 {
+        return;
+    }
+    escSetEnsure(flags, idx);
+    flags[idx] = true;
+}
+
+fn escSetContains(flags: Array<Bool>, idx: Int): Bool {
+    if idx < 0 || idx >= flags.length() {
+        return false;
+    }
+    return flags[idx];
+}
+
+fn escSetAny(flags: Array<Bool>): Bool {
+    let i = 0;
+    while i < flags.length() {
+        if flags[i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn escAliasGet(alias: Array<Int>, idx: Int): Int {
+    if idx < 0 || idx >= alias.length() {
+        return -1;
+    }
+    return alias[idx];
+}
+
+fn escAliasInsert(alias: Array<Int>, idx: Int, val: Int): Void {
+    while alias.length() <= idx {
+        alias.push(-1);
+    }
+    alias[idx] = val;
+}
+
+fn escFindRoot(alias: Array<Int>, x: Int): Int {
+    let path: Array<Int> = [];
+    let cur = x;
+    let root = x;
+    let done = false;
+    while !done {
+        let p = escAliasGet(alias, cur);
+        if p >= 0 && p != cur {
+            path.push(cur);
+            cur = p;
+        } else {
+            root = cur;
+            break;
+        }
+    }
+    let i = 0;
+    while i < path.length() {
+        escAliasInsert(alias, path[i], root);
+        i = i + 1;
+    }
+    return root;
+}
+
+fn escFindRootRef(alias: Array<Int>, xIn: Int): Int {
+    let x = xIn;
+    while true {
+        let p = escAliasGet(alias, x);
+        if p < 0 || p == x {
+            return x;
+        }
+        x = p;
+    }
+    return x;
+}
+
+fn escUnionAlias(alias: Array<Int>, a: Int, b: Int): Void {
+    let ra = escFindRoot(alias, a);
+    let rb = escFindRoot(alias, b);
+    if ra != rb {
+        escAliasInsert(alias, ra, rb);
+    }
+}
+
+fn escCopyDst(ins: Instr): Int {
+    switch ins {
+        case.Copy(_, dst, _): return dst;
+        case.Cast(_, dst, _): return dst;
+        case.Const(_, _, _): return -1;
+        case.Convert(_, _, _, _): return -1;
+        case.Arith(_, _, _, _, _, _): return -1;
+        case.Fma(_, _, _, _, _): return -1;
+        case.Cmp(_, _, _, _, _, _): return -1;
+        case.Not(_, _, _): return -1;
+        case.Neg(_, _, _, _): return -1;
+        case.Concat(_, _, _, _): return -1;
+        case.ToStr(_, _, _): return -1;
+        case.Range(_, _, _, _, _): return -1;
+        case.Stride(_, _, _, _): return -1;
+        case.ArrayNew(_, _, _, _): return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArrayPop(_, _, _): return -1;
+        case.ArrayLen(_, _, _): return -1;
+        case.ArrayGet(_, _, _, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.ObjNew(_, _, _, _): return -1;
+        case.ObjNewArena(_, _, _, _, _): return -1;
+        case.StackAlloc(_, _, _, _): return -1;
+        case.EnumNew(_, _, _, _, _): return -1;
+        case.EnumPayload(_, _, _, _): return -1;
+        case.EnumTag(_, _, _): return -1;
+        case.Extract(_, _, _, _, _): return -1;
+        case.AddrOf(_, _, _): return -1;
+        case.PtrLoad(_, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.RangeLo(_, _, _): return -1;
+        case.RangeHi(_, _, _): return -1;
+        case.RangeStep(_, _, _): return -1;
+        case.GetField(_, _, _, _): return -1;
+        case.GetFieldByName(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.ClosureNew(_, _, _, _, _, _): return -1;
+        case.Call(_): return -1;
+        case.GenRefOf(_, _, _): return -1;
+        case.GenRefEmpty(_, _): return -1;
+        case.GenRefGet(_, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.ThreadSpawn(_, _, _, _, _): return -1;
+        case.ThreadJoin(_, _, _): return -1;
+        case.PoolInit(_, _, _, _): return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.VecNew(_, _, _, _, _, _, _): return -1;
+        case.VecSplat(_, _, _, _): return -1;
+        case.VecExtract(_, _, _, _): return -1;
+        case.VecInsert(_, _, _, _, _): return -1;
+        case.VecArith(_, _, _, _, _, _): return -1;
+        case.VecUnary(_, _, _, _): return -1;
+        case.VecDot(_, _, _, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Retain(_, _, _): return -1;
+        case.Release(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticLoad(_, _, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+        case.Defer(_, _): return -1;
+    }
+}
+
+fn escCopySrc(ins: Instr): Int {
+    switch ins {
+        case.Copy(_, _, src): return src;
+        case.Cast(_, _, src): return src;
+        case.Const(_, _, _): return -1;
+        case.Convert(_, _, _, _): return -1;
+        case.Arith(_, _, _, _, _, _): return -1;
+        case.Fma(_, _, _, _, _): return -1;
+        case.Cmp(_, _, _, _, _, _): return -1;
+        case.Not(_, _, _): return -1;
+        case.Neg(_, _, _, _): return -1;
+        case.Concat(_, _, _, _): return -1;
+        case.ToStr(_, _, _): return -1;
+        case.Range(_, _, _, _, _): return -1;
+        case.Stride(_, _, _, _): return -1;
+        case.ArrayNew(_, _, _, _): return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArrayPop(_, _, _): return -1;
+        case.ArrayLen(_, _, _): return -1;
+        case.ArrayGet(_, _, _, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.ObjNew(_, _, _, _): return -1;
+        case.ObjNewArena(_, _, _, _, _): return -1;
+        case.StackAlloc(_, _, _, _): return -1;
+        case.EnumNew(_, _, _, _, _): return -1;
+        case.EnumPayload(_, _, _, _): return -1;
+        case.EnumTag(_, _, _): return -1;
+        case.Extract(_, _, _, _, _): return -1;
+        case.AddrOf(_, _, _): return -1;
+        case.PtrLoad(_, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.RangeLo(_, _, _): return -1;
+        case.RangeHi(_, _, _): return -1;
+        case.RangeStep(_, _, _): return -1;
+        case.GetField(_, _, _, _): return -1;
+        case.GetFieldByName(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.ClosureNew(_, _, _, _, _, _): return -1;
+        case.Call(_): return -1;
+        case.GenRefOf(_, _, _): return -1;
+        case.GenRefEmpty(_, _): return -1;
+        case.GenRefGet(_, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.ThreadSpawn(_, _, _, _, _): return -1;
+        case.ThreadJoin(_, _, _): return -1;
+        case.PoolInit(_, _, _, _): return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.VecNew(_, _, _, _, _, _, _): return -1;
+        case.VecSplat(_, _, _, _): return -1;
+        case.VecExtract(_, _, _, _): return -1;
+        case.VecInsert(_, _, _, _, _): return -1;
+        case.VecArith(_, _, _, _, _, _): return -1;
+        case.VecUnary(_, _, _, _): return -1;
+        case.VecDot(_, _, _, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Retain(_, _, _): return -1;
+        case.Release(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticLoad(_, _, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+        case.Defer(_, _): return -1;
+    }
+}
+
+fn escCollectAliases(func: Function): Array<Int> {
+    let alias: Array<Int> = [];
+    let ki = 0;
+    while ki < func.locals.length() {
+        alias.push(-1);
+        ki = ki + 1;
+    }
+    let copyDst: Array<Int> = [];
+    let copySrc: Array<Int> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins: Instr = func.blocks[bi].instrs[ii];
+            let d = escCopyDst(ins);
+            if d >= 0 {
+                copyDst.push(d);
+                copySrc.push(escCopySrc(ins));
+            }
+            if instrTag(ins) == INSTR_TAG_DEFER {
+                let body = deferBodyOf(ins);
+                let ni = 0;
+                while ni < body.length() {
+                    let nd = escCopyDst(body[ni]);
+                    if nd >= 0 {
+                        copyDst.push(nd);
+                        copySrc.push(escCopySrc(body[ni]));
+                    }
+                    ni = ni + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    let ci = 0;
+    while ci < copyDst.length() {
+        escUnionAlias(alias, copyDst[ci], copySrc[ci]);
+        ci = ci + 1;
+    }
+    return alias;
+}
+fn escPairKey(id: Int, param: Int): String {
+    return id.toString() + "," + param.toString();
+}
+
+fn escVisitingHas(ctx: EscCtx, key: String): Bool {
+    let i = 0;
+    while i < ctx.visSize {
+        if ctx.visiting[i] == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn escParamSafe(ctx: EscCtx, id: Int, param: Int): Bool {
+    let key = escPairKey(id, param);
+    if ctx.memo.has(key) {
+        return ctx.memo.get(key) as Bool;
+    }
+    if ctx.visSize >= 8 || escVisitingHas(ctx, key) {
+        return false;
+    }
+    if id < 0 || id >= ctx.module.functions.length() {
+        return false;
+    }
+    let callee = ctx.module.functions[id];
+    if param < 0 || param >= callee.params.length() {
+        return false;
+    }
+    if ctx.visSize < ctx.visiting.length() {
+        ctx.visiting[ctx.visSize] = key;
+    } else {
+        ctx.visiting.push(key);
+    }
+    ctx.visSize = ctx.visSize + 1;
+    let safe = escParamBodySafe(ctx, id, param);
+    ctx.visSize = ctx.visSize - 1;
+    ctx.memo.set(key, safe);
+    return safe;
+}
+
+fn escIsMember(alias: Array<Int>, proot: Int, l: Int): Bool {
+    return escFindRootRef(alias, l) == proot;
+}
+
+fn escOwnedLocal(f: Function, l: Int): Bool {
+    if l < 0 || l >= f.locals.length() {
+        return false;
+    }
+    let tag = lirTypeTag(f.locals[l]);
+    return tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_CLOSURE;
+}
+
+fn escAnyMember(args: Array<Int>, alias: Array<Int>, proot: Int): Bool {
+    let i = 0;
+    while i < args.length() {
+        if escIsMember(alias, proot, args[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn escOptLocalMember(opt: Int?, alias: Array<Int>, proot: Int): Bool {
+    if opt == null {
+        return false;
+    }
+    return escIsMember(alias, proot, opt as Int);
+}
+
+fn escParamBodySafe(ctx: EscCtx, id: Int, param: Int): Bool {
+    let callee = ctx.module.functions[id];
+    let alias = escCollectAliases(callee);
+    let proot = escFindRoot(alias, param);
+    let bi = 0;
+    while bi < callee.blocks.length() {
+        let block = callee.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins: Instr = block.instrs[ii];
+            let isCopyLike = false;
+            let copyDst2 = -1;
+            let copySrc2 = -1;
+            switch ins {
+                case.Copy(_, dst, src):
+                isCopyLike = true;
+                copyDst2 = dst;
+                copySrc2 = src;
+                pass;
+                case.Cast(_, dst, src):
+                isCopyLike = true;
+                copyDst2 = dst;
+                copySrc2 = src;
+                pass;
+                case.Const(_, _, _):
+                pass;
+                case.Convert(_, _, _, _):
+                pass;
+                case.Arith(_, _, _, _, _, _):
+                pass;
+                case.Fma(_, _, _, _, _):
+                pass;
+                case.Cmp(_, _, _, _, _, _):
+                pass;
+                case.Not(_, _, _):
+                pass;
+                case.Neg(_, _, _, _):
+                pass;
+                case.Concat(_, _, _, _):
+                pass;
+                case.ToStr(_, _, _):
+                pass;
+                case.Range(_, _, _, _, _):
+                pass;
+                case.Stride(_, _, _, _):
+                pass;
+                case.ArrayNew(_, _, _, _):
+                pass;
+                case.ArrayPush(_, _, _, _):
+                pass;
+                case.ArrayPop(_, _, _):
+                pass;
+                case.ArrayLen(_, _, _):
+                pass;
+                case.ArrayGet(_, _, _, _, _, _):
+                pass;
+                case.ArraySet(_, _, _, _, _, _):
+                pass;
+                case.ObjNew(_, _, _, _):
+                pass;
+                case.ObjNewArena(_, _, _, _, _):
+                pass;
+                case.StackAlloc(_, _, _, _):
+                pass;
+                case.EnumNew(_, _, _, _, _):
+                pass;
+                case.EnumPayload(_, _, _, _):
+                pass;
+                case.EnumTag(_, _, _):
+                pass;
+                case.Extract(_, _, _, _, _):
+                pass;
+                case.AddrOf(_, _, _):
+                pass;
+                case.PtrLoad(_, _, _, _):
+                pass;
+                case.PtrStore(_, _, _, _):
+                pass;
+                case.RangeLo(_, _, _):
+                pass;
+                case.RangeHi(_, _, _):
+                pass;
+                case.RangeStep(_, _, _):
+                pass;
+                case.GetField(_, _, _, _):
+                pass;
+                case.GetFieldByName(_, _, _, _):
+                pass;
+                case.SetField(_, _, _, _):
+                pass;
+                case.SetFieldByName(_, _, _, _):
+                pass;
+                case.ClosureNew(_, _, _, _, _, _):
+                pass;
+                case.Call(_):
+                pass;
+                case.GenRefOf(_, _, _):
+                pass;
+                case.GenRefEmpty(_, _):
+                pass;
+                case.GenRefGet(_, _, _):
+                pass;
+                case.GenRefInvalidate(_, _):
+                pass;
+                case.ThreadSpawn(_, _, _, _, _):
+                pass;
+                case.ThreadJoin(_, _, _):
+                pass;
+                case.PoolInit(_, _, _, _):
+                pass;
+                case.PoolSubmit(_, _, _, _, _, _, _):
+                pass;
+                case.PoolParallelFor(_, _, _, _, _, _, _):
+                pass;
+                case.PoolJoin(_, _):
+                pass;
+                case.PoolShutdown(_, _):
+                pass;
+                case.VecNew(_, _, _, _, _, _, _):
+                pass;
+                case.VecSplat(_, _, _, _):
+                pass;
+                case.VecExtract(_, _, _, _):
+                pass;
+                case.VecInsert(_, _, _, _, _):
+                pass;
+                case.VecArith(_, _, _, _, _, _):
+                pass;
+                case.VecUnary(_, _, _, _):
+                pass;
+                case.VecDot(_, _, _, _):
+                pass;
+                case.ReleaseField(_, _, _, _):
+                pass;
+                case.Retain(_, _, _):
+                pass;
+                case.Release(_, _, _):
+                pass;
+                case.ReleaseAs(_, _, _, _):
+                pass;
+                case.Defer(_, _):
+                pass;
+                case.RunDefers(_, _):
+                pass;
+                case.Assert(_, _, _):
+                pass;
+                case.Panic(_, _):
+                pass;
+                case.StaticLoad(_, _, _):
+                pass;
+                case.StaticStore(_, _, _):
+                pass;
+                case.InlineAsm(_):
+                pass;
+                case.AsmLabel(_, _):
+                pass;
+            }
+            pass;
+            if isCopyLike && escIsMember(alias, proot, copySrc2) && escOwnedLocal(callee, copyDst2) {
+                return false;
+            }
+            if escInstrLeaks(ctx, ins, alias, proot) {
+                return false;
+            }
+            ii = ii + 1;
+        }
+        let term: Terminator = block.term;
+        switch term {
+            case.Ret(v):
+            if escAnyMember(v, alias, proot) {
+                return false;
+            }
+            pass;
+            case.Throw(_, src, _):
+            if escIsMember(alias, proot, src) {
+                return false;
+            }
+            pass;
+            case.Rethrow(_, _, err, _):
+            if escIsMember(alias, proot, err) {
+                return false;
+            }
+            pass;
+            case.Br(_):
+            pass;
+            case.BrIf(_, _, _, _):
+            pass;
+            case.BrErr(_, _, _, _, _, _):
+            pass;
+            case.Switch(_, _, _, _):
+            pass;
+            case.Unreachable(_):
+            pass;
+        }
+        pass;
+        bi = bi + 1;
+    }
+    return true;
+}
+
+fn escInstrLeaks(ctx: EscCtx, ins: Instr, alias: Array<Int>, proot: Int): Bool {
+    switch ins {
+        case.Call(call):
+        let tgt: CallTarget = call.target;
+        switch tgt {
+            case.Fn(fid):
+            let ai = 0;
+            while ai < call.args.length() {
+                let a = call.args[ai];
+                if escIsMember(alias, proot, a) && !escParamSafe(ctx, fid, ai) {
+                    return true;
+                }
+                ai = ai + 1;
+            }
+            return false;
+            case.Method(_, _):
+            return escAnyMember(call.args, alias, proot);
+            case.Dyn(_, _):
+            return escAnyMember(call.args, alias, proot);
+            case.Value(_):
+            return escAnyMember(call.args, alias, proot);
+            case.Builtin(_):
+            return escAnyMember(call.args, alias, proot);
+            case.Foreign(_, _):
+            return escAnyMember(call.args, alias, proot);
+        }
+        return false;
+        case.SetField(_, _, _, value): return escIsMember(alias, proot, value);
+        case.SetFieldByName(_, _, _, value): return escIsMember(alias, proot, value);
+        case.Release(_, obj, _): return escIsMember(alias, proot, obj);
+        case.ReleaseAs(_, obj, _, _): return escIsMember(alias, proot, obj);
+        case.ReleaseField(_, obj, _, _): return escIsMember(alias, proot, obj);
+        case.ArraySet(_, _, _, value, _, _): return escIsMember(alias, proot, value);
+        case.ArrayPush(_, _, value, _): return escIsMember(alias, proot, value);
+        case.EnumNew(_, _, _, _, payload): return escAnyMember(payload, alias, proot);
+        case.ClosureNew(_, _, _, captures, _, _): return escAnyMember(captures, alias, proot);
+        case.GenRefOf(_, _, obj): return escIsMember(alias, proot, obj);
+        case.AddrOf(_, _, src): return escIsMember(alias, proot, src);
+        case.PtrLoad(_, _, ptr, _): return escIsMember(alias, proot, ptr);
+        case.PtrStore(_, _, val, _): return escIsMember(alias, proot, val);
+        case.StaticStore(_, _, src): return escIsMember(alias, proot, src);
+        pass;
+        case.InlineAsm(data):
+        let oi = 0;
+        while oi < data.operands.length() {
+            let op: AsmOperand = data.operands[oi];
+            switch op {
+                case.Reg(idx, _, src, _, _):
+                if escIsMember(alias, proot, src) || escIsMember(alias, proot, idx) {
+                    return true;
+                }
+                pass;
+                case.Imm(src):
+                if escIsMember(alias, proot, src) {
+                    return true;
+                }
+                pass;
+                case.Mem(addr):
+                if escIsMember(alias, proot, addr) {
+                    return true;
+                }
+                pass;
+                case.Sym(_):
+                pass;
+                case.Label(_):
+                pass;
+            }
+            pass;
+            oi = oi + 1;
+        }
+        return false;
+        case.ThreadSpawn(_, _, _, closure, _): return escOptLocalMember(closure, alias, proot);
+        pass;
+        case.PoolSubmit(_, _, _, _, arg, closure, _):
+        if escOptLocalMember(arg, alias, proot) {
+            return true;
+        }
+        return escOptLocalMember(closure, alias, proot);
+        case.PoolParallelFor(_, _, _, _, _, _, closure): return escOptLocalMember(closure, alias, proot);
+        pass;
+        case.Defer(_, body):
+        let ni = 0;
+        while ni < body.length() {
+            if escInstrLeaks(ctx, body[ni], alias, proot) {
+                return true;
+            }
+            ni = ni + 1;
+        }
+        return false;
+        case.Const(_, _, _): return false;
+        case.Copy(_, _, _): return false;
+        case.Cast(_, _, _): return false;
+        case.Convert(_, _, _, _): return false;
+        case.Arith(_, _, _, _, _, _): return false;
+        case.Fma(_, _, _, _, _): return false;
+        case.Cmp(_, _, _, _, _, _): return false;
+        case.Not(_, _, _): return false;
+        case.Neg(_, _, _, _): return false;
+        case.Concat(_, _, _, _): return false;
+        case.ToStr(_, _, _): return false;
+        case.Range(_, _, _, _, _): return false;
+        case.Stride(_, _, _, _): return false;
+        case.ArrayNew(_, _, _, _): return false;
+        case.ArrayPop(_, _, _): return false;
+        case.ArrayLen(_, _, _): return false;
+        case.ArrayGet(_, _, _, _, _, _): return false;
+        case.ObjNew(_, _, _, _): return false;
+        case.ObjNewArena(_, _, _, _, _): return false;
+        case.StackAlloc(_, _, _, _): return false;
+        case.EnumPayload(_, _, _, _): return false;
+        case.EnumTag(_, _, _): return false;
+        case.Extract(_, _, _, _, _): return false;
+        case.RangeLo(_, _, _): return false;
+        case.RangeHi(_, _, _): return false;
+        case.RangeStep(_, _, _): return false;
+        case.GetField(_, _, _, _): return false;
+        case.GetFieldByName(_, _, _, _): return false;
+        case.GenRefEmpty(_, _): return false;
+        case.GenRefGet(_, _, _): return false;
+        case.GenRefInvalidate(_, _): return false;
+        case.ThreadJoin(_, _, _): return false;
+        case.PoolInit(_, _, _, _): return false;
+        case.PoolJoin(_, _): return false;
+        case.PoolShutdown(_, _): return false;
+        case.VecNew(_, _, _, _, _, _, _): return false;
+        case.VecSplat(_, _, _, _): return false;
+        case.VecExtract(_, _, _, _): return false;
+        case.VecInsert(_, _, _, _, _): return false;
+        case.VecArith(_, _, _, _, _, _): return false;
+        case.VecUnary(_, _, _, _): return false;
+        case.VecDot(_, _, _, _): return false;
+        case.Retain(_, _, _): return false;
+        case.RunDefers(_, _): return false;
+        case.Assert(_, _, _): return false;
+        case.StaticLoad(_, _, _): return false;
+        case.AsmLabel(_, _): return false;
+        case.Panic(_, _): return false;
+        pass;
+    }
+}
+
+fn escEscapeOne(alias: Array<Int>, roots: Array<Bool>, l: Int): Void {
+    escSetInsert(roots, escFindRoot(alias, l));
+}
+
+fn escScanTop(ctx: EscCtx, ins: Instr, alias: Array<Int>, roots: Array<Bool>): Void {
+    switch ins {
+        case.Call(call):
+        let tgt: CallTarget = call.target;
+        switch tgt {
+            case.Fn(fid):
+            let ai = 0;
+            while ai < call.args.length() {
+                if !escParamSafe(ctx, fid, ai) {
+                    escEscapeOne(alias, roots, call.args[ai]);
+                }
+                ai = ai + 1;
+            }
+            pass;
+            case.Method(_, _):
+            let ai2 = 0;
+            while ai2 < call.args.length() {
+                escEscapeOne(alias, roots, call.args[ai2]);
+                ai2 = ai2 + 1;
+            }
+            pass;
+            case.Dyn(_, _):
+            let ai3 = 0;
+            while ai3 < call.args.length() {
+                escEscapeOne(alias, roots, call.args[ai3]);
+                ai3 = ai3 + 1;
+            }
+            pass;
+            case.Value(_):
+            let ai4 = 0;
+            while ai4 < call.args.length() {
+                escEscapeOne(alias, roots, call.args[ai4]);
+                ai4 = ai4 + 1;
+            }
+            pass;
+            case.Builtin(_):
+            let ai5 = 0;
+            while ai5 < call.args.length() {
+                escEscapeOne(alias, roots, call.args[ai5]);
+                ai5 = ai5 + 1;
+            }
+            pass;
+            case.Foreign(_, _):
+            let ai6 = 0;
+            while ai6 < call.args.length() {
+                escEscapeOne(alias, roots, call.args[ai6]);
+                ai6 = ai6 + 1;
+            }
+            pass;
+        }
+        pass;
+        case.SetField(_, _, _, value):
+        escEscapeOne(alias, roots, value);
+        pass;
+        case.SetFieldByName(_, _, _, value):
+        escEscapeOne(alias, roots, value);
+        pass;
+        case.ArraySet(_, _, _, value, _, _):
+        escEscapeOne(alias, roots, value);
+        pass;
+        case.ArrayPush(_, _, value, _):
+        escEscapeOne(alias, roots, value);
+        pass;
+        case.EnumNew(_, _, _, _, payload):
+        let pi = 0;
+        while pi < payload.length() {
+            escEscapeOne(alias, roots, payload[pi]);
+            pi = pi + 1;
+        }
+        pass;
+        case.ClosureNew(_, _, _, captures, _, _):
+        let ci2 = 0;
+        while ci2 < captures.length() {
+            escEscapeOne(alias, roots, captures[ci2]);
+            ci2 = ci2 + 1;
+        }
+        pass;
+        case.GenRefOf(_, _, obj):
+        escEscapeOne(alias, roots, obj);
+        pass;
+        case.AddrOf(_, _, src):
+        escEscapeOne(alias, roots, src);
+        pass;
+        case.PtrStore(_, _, val, _):
+        escEscapeOne(alias, roots, val);
+        pass;
+        case.StaticStore(_, _, src):
+        escEscapeOne(alias, roots, src);
+        pass;
+        case.InlineAsm(data):
+        let oi = 0;
+        while oi < data.operands.length() {
+            let op: AsmOperand = data.operands[oi];
+            switch op {
+                case.Reg(idx, _, src, _, _):
+                escEscapeOne(alias, roots, idx);
+                escEscapeOne(alias, roots, src);
+                pass;
+                case.Imm(src):
+                escEscapeOne(alias, roots, src);
+                pass;
+                case.Mem(addr):
+                escEscapeOne(alias, roots, addr);
+                pass;
+                case.Sym(_):
+                pass;
+                case.Label(_):
+                pass;
+            }
+            pass;
+            oi = oi + 1;
+        }
+        pass;
+        case.ThreadSpawn(_, _, _, closure, _):
+        if closure != null {
+            escEscapeOne(alias, roots, closure as Int);
+        }
+        pass;
+        case.PoolSubmit(_, _, _, _, arg, closure, _):
+        if arg != null {
+            escEscapeOne(alias, roots, arg as Int);
+        }
+        if closure != null {
+            escEscapeOne(alias, roots, closure as Int);
+        }
+        pass;
+        case.PoolParallelFor(_, _, _, _, _, _, closure):
+        if closure != null {
+            escEscapeOne(alias, roots, closure as Int);
+        }
+        pass;
+        case.Defer(_, body):
+        let ni = 0;
+        while ni < body.length() {
+            escScanTop(ctx, body[ni], alias, roots);
+            ni = ni + 1;
+        }
+        pass;
+        case.Const(_, _, _):
+        pass;
+        case.Copy(_, _, _):
+        pass;
+        case.Cast(_, _, _):
+        pass;
+        case.Convert(_, _, _, _):
+        pass;
+        case.Arith(_, _, _, _, _, _):
+        pass;
+        case.Fma(_, _, _, _, _):
+        pass;
+        case.Cmp(_, _, _, _, _, _):
+        pass;
+        case.Not(_, _, _):
+        pass;
+        case.Neg(_, _, _, _):
+        pass;
+        case.Concat(_, _, _, _):
+        pass;
+        case.ToStr(_, _, _):
+        pass;
+        case.Range(_, _, _, _, _):
+        pass;
+        case.Stride(_, _, _, _):
+        pass;
+        case.ArrayNew(_, _, _, _):
+        pass;
+        case.ArrayPop(_, _, _):
+        pass;
+        case.ArrayLen(_, _, _):
+        pass;
+        case.ArrayGet(_, _, _, _, _, _):
+        pass;
+        case.PtrLoad(_, _, _, _):
+        pass;
+        case.ObjNew(_, _, _, _):
+        pass;
+        case.ObjNewArena(_, _, _, _, _):
+        pass;
+        case.StackAlloc(_, _, _, _):
+        pass;
+        case.EnumPayload(_, _, _, _):
+        pass;
+        case.EnumTag(_, _, _):
+        pass;
+        case.Extract(_, _, _, _, _):
+        pass;
+        case.RangeLo(_, _, _):
+        pass;
+        case.RangeHi(_, _, _):
+        pass;
+        case.RangeStep(_, _, _):
+        pass;
+        case.GetField(_, _, _, _):
+        pass;
+        case.GetFieldByName(_, _, _, _):
+        pass;
+        case.GenRefEmpty(_, _):
+        pass;
+        case.GenRefGet(_, _, _):
+        pass;
+        case.GenRefInvalidate(_, _):
+        pass;
+        case.ThreadJoin(_, _, _):
+        pass;
+        case.PoolInit(_, _, _, _):
+        pass;
+        case.PoolJoin(_, _):
+        pass;
+        case.PoolShutdown(_, _):
+        pass;
+        case.VecNew(_, _, _, _, _, _, _):
+        pass;
+        case.VecSplat(_, _, _, _):
+        pass;
+        case.VecExtract(_, _, _, _):
+        pass;
+        case.VecInsert(_, _, _, _, _):
+        pass;
+        case.VecArith(_, _, _, _, _, _):
+        pass;
+        case.VecUnary(_, _, _, _):
+        pass;
+        case.VecDot(_, _, _, _):
+        pass;
+        case.ReleaseField(_, _, _, _):
+        pass;
+        case.Retain(_, _, _):
+        pass;
+        case.Release(_, _, _):
+        pass;
+        case.ReleaseAs(_, _, _, _):
+        pass;
+        case.RunDefers(_, _):
+        pass;
+        case.Assert(_, _, _):
+        pass;
+        case.StaticLoad(_, _, _):
+        pass;
+        case.AsmLabel(_, _):
+        pass;
+        case.Panic(_, _):
+        pass;
+    }
+    pass;
+}
+
+fn escRoots(ctx: EscCtx, func: Function): Array<Bool> {
+    let alias = escCollectAliases(func);
+    let roots: Array<Bool> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            escScanTop(ctx, block.instrs[ii], alias, roots);
+            ii = ii + 1;
+        }
+        let term: Terminator = block.term;
+        switch term {
+            case.Ret(v):
+            let ri = 0;
+            while ri < v.length() {
+                escEscapeOne(alias, roots, v[ri]);
+                ri = ri + 1;
+            }
+            pass;
+            case.Throw(_, src, _):
+            escEscapeOne(alias, roots, src);
+            pass;
+            case.Rethrow(_, _, err, _):
+            escEscapeOne(alias, roots, err);
+            pass;
+            case.Br(_):
+            pass;
+            case.BrIf(_, _, _, _):
+            pass;
+            case.BrErr(_, _, _, _, _, _):
+            pass;
+            case.Switch(_, _, _, _):
+            pass;
+            case.Unreachable(_):
+            pass;
+        }
+        pass;
+        bi = bi + 1;
+    }
+    return roots;
+}
+
+fn computeEscapeStates(module: Module, func: Function): Array<Int> {
+    let ctx = new EscCtx(module);
+    let roots = escRoots(ctx, func);
+    let alias = escCollectAliases(func);
+    let states: Array<Int> = [];
+    let si = 0;
+    while si < func.locals.length() {
+        states.push(ESC_NONE);
+        si = si + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins: Instr = func.blocks[bi].instrs[ii];
+            switch ins {
+                case.ObjNew(_, dst, _, _):
+                let state = ESC_NOESCAPE;
+                if escSetContains(roots, escFindRoot(alias, dst)) {
+                    state = ESC_ESCAPES;
+                }
+                while states.length() <= dst {
+                    states.push(ESC_NONE);
+                }
+                states[dst] = state;
+                pass;
+                case.ObjNewArena(_, dst, _, _, _):
+                while states.length() <= dst {
+                    states.push(ESC_NONE);
+                }
+                states[dst] = ESC_ESCAPES;
+                pass;
+                case.Const(_, _, _):
+                pass;
+                case.Copy(_, _, _):
+                pass;
+                case.Cast(_, _, _):
+                pass;
+                case.Convert(_, _, _, _):
+                pass;
+                case.Arith(_, _, _, _, _, _):
+                pass;
+                case.Fma(_, _, _, _, _):
+                pass;
+                case.Cmp(_, _, _, _, _, _):
+                pass;
+                case.Not(_, _, _):
+                pass;
+                case.Neg(_, _, _, _):
+                pass;
+                case.Concat(_, _, _, _):
+                pass;
+                case.ToStr(_, _, _):
+                pass;
+                case.Range(_, _, _, _, _):
+                pass;
+                case.Stride(_, _, _, _):
+                pass;
+                case.ArrayNew(_, _, _, _):
+                pass;
+                case.ArrayPush(_, _, _, _):
+                pass;
+                case.ArrayPop(_, _, _):
+                pass;
+                case.ArrayLen(_, _, _):
+                pass;
+                case.ArrayGet(_, _, _, _, _, _):
+                pass;
+                case.ArraySet(_, _, _, _, _, _):
+                pass;
+                case.StackAlloc(_, _, _, _):
+                pass;
+                case.EnumNew(_, _, _, _, _):
+                pass;
+                case.EnumPayload(_, _, _, _):
+                pass;
+                case.EnumTag(_, _, _):
+                pass;
+                case.Extract(_, _, _, _, _):
+                pass;
+                case.AddrOf(_, _, _):
+                pass;
+                case.PtrLoad(_, _, _, _):
+                pass;
+                case.PtrStore(_, _, _, _):
+                pass;
+                case.RangeLo(_, _, _):
+                pass;
+                case.RangeHi(_, _, _):
+                pass;
+                case.RangeStep(_, _, _):
+                pass;
+                case.GetField(_, _, _, _):
+                pass;
+                case.GetFieldByName(_, _, _, _):
+                pass;
+                case.SetField(_, _, _, _):
+                pass;
+                case.SetFieldByName(_, _, _, _):
+                pass;
+                case.ClosureNew(_, _, _, _, _, _):
+                pass;
+                case.Call(_):
+                pass;
+                case.GenRefOf(_, _, _):
+                pass;
+                case.GenRefEmpty(_, _):
+                pass;
+                case.GenRefGet(_, _, _):
+                pass;
+                case.GenRefInvalidate(_, _):
+                pass;
+                case.ThreadSpawn(_, _, _, _, _):
+                pass;
+                case.ThreadJoin(_, _, _):
+                pass;
+                case.PoolInit(_, _, _, _):
+                pass;
+                case.PoolSubmit(_, _, _, _, _, _, _):
+                pass;
+                case.PoolParallelFor(_, _, _, _, _, _, _):
+                pass;
+                case.PoolJoin(_, _):
+                pass;
+                case.PoolShutdown(_, _):
+                pass;
+                case.VecNew(_, _, _, _, _, _, _):
+                pass;
+                case.VecSplat(_, _, _, _):
+                pass;
+                case.VecExtract(_, _, _, _):
+                pass;
+                case.VecInsert(_, _, _, _, _):
+                pass;
+                case.VecArith(_, _, _, _, _, _):
+                pass;
+                case.VecUnary(_, _, _, _):
+                pass;
+                case.VecDot(_, _, _, _):
+                pass;
+                case.ReleaseField(_, _, _, _):
+                pass;
+                case.Retain(_, _, _):
+                pass;
+                case.Release(_, _, _):
+                pass;
+                case.ReleaseAs(_, _, _, _):
+                pass;
+                case.Defer(_, _):
+                pass;
+                case.RunDefers(_, _):
+                pass;
+                case.Assert(_, _, _):
+                pass;
+                case.Panic(_, _):
+                pass;
+                case.StaticLoad(_, _, _):
+                pass;
+                case.StaticStore(_, _, _):
+                pass;
+                case.InlineAsm(_):
+                pass;
+                case.AsmLabel(_, _):
+                pass;
+            }
+            pass;
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return states;
+}
+
+fn escBrErrBind(term: Terminator): Int {
+    switch term {
+        case.BrErr(_, _, _, catchBind, _, _): return catchBind;
+        case.Ret(_): return -1;
+        case.Br(_): return -1;
+        case.BrIf(_, _, _, _): return -1;
+        case.Switch(_, _, _, _): return -1;
+        case.Throw(_, _, _): return -1;
+        case.Rethrow(_, _, _, _): return -1;
+        case.Unreachable(_): return -1;
+    }
+}
+
+fn escAllLocalsOne(ins: Instr, out: Array<Bool>): Void {
+    let dst = instrDst(ins);
+    if dst >= 0 {
+        escSetInsert(out, dst);
+    }
+    let tmp: Array<Int> = [];
+    instrReads(ins, tmp);
+    let ti = 0;
+    while ti < tmp.length() {
+        escSetInsert(out, tmp[ti]);
+        ti = ti + 1;
+    }
+    let tag = instrTag(ins);
+    if tag == 38 {
+        let call = callDataOf(ins);
+        let di = 0;
+        while di < call.dsts.length() {
+            escSetInsert(out, call.dsts[di]);
+            di = di + 1;
+        }
+        let errLocal = callErrLocal(call);
+        if errLocal >= 0 {
+            escSetInsert(out, errLocal);
+        }
+    }
+    if tag == INSTR_TAG_DEFER {
+        let body = deferBodyOf(ins);
+        let ni = 0;
+        while ni < body.length() {
+            let nested: Instr = body[ni];
+            let ndst = instrDst(nested);
+            if ndst >= 0 {
+                escSetInsert(out, ndst);
+            }
+            let ntmp: Array<Int> = [];
+            instrReads(nested, ntmp);
+            let nti = 0;
+            while nti < ntmp.length() {
+                escSetInsert(out, ntmp[nti]);
+                nti = nti + 1;
+            }
+            ni = ni + 1;
+        }
+    }
+}
+
+fn escAllLocals(func: Function): Array<Bool> {
+    let out: Array<Bool> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            escAllLocalsOne(block.instrs[ii], out);
+            ii = ii + 1;
+        }
+        let tmp: Array<Int> = [];
+        termReads(block.term, tmp);
+        let ti = 0;
+        while ti < tmp.length() {
+            escSetInsert(out, tmp[ti]);
+            ti = ti + 1;
+        }
+        let bind = escBrErrBind(block.term);
+        if bind >= 0 {
+            escSetInsert(out, bind);
+        }
+        bi = bi + 1;
+    }
+    return out;
+}
+
+fn escIsTransparent(ins: Instr): Bool {
+    let tag = instrTag(ins);
+    return tag == 2 || tag == 3;
+}
+
+fn escBump(counts: Array<Int>, local: Int): Void {
+    while counts.length() <= local {
+        counts.push(-1);
+    }
+    if counts[local] < 0 {
+        counts[local] = 0;
+    }
+    counts[local] = counts[local] + 1;
+}
+
+fn escDefCountsOne(ins: Instr, counts: Array<Int>): Void {
+    let dst = instrDst(ins);
+    if dst >= 0 && !escIsTransparent(ins) {
+        escBump(counts, dst);
+    }
+    let tag = instrTag(ins);
+    if tag == 38 {
+        let call = callDataOf(ins);
+        let seen: Array<Int> = [];
+        let di = 0;
+        while di < call.dsts.length() {
+            let d = call.dsts[di];
+            if !escIntSeen(seen, d) {
+                seen.push(d);
+            }
+            di = di + 1;
+        }
+        let errLocal = callErrLocal(call);
+        if errLocal >= 0 && !escIntSeen(seen, errLocal) {
+            seen.push(errLocal);
+        }
+        let si2 = 0;
+        while si2 < seen.length() {
+            escBump(counts, seen[si2]);
+            si2 = si2 + 1;
+        }
+    }
+    if tag == INSTR_TAG_DEFER {
+        let body = deferBodyOf(ins);
+        let ni = 0;
+        while ni < body.length() {
+            let nested: Instr = body[ni];
+            let ndst = instrDst(nested);
+            if ndst >= 0 && !escIsTransparent(nested) {
+                escBump(counts, ndst);
+            }
+            ni = ni + 1;
+        }
+    }
+}
+
+fn escDefCounts(func: Function): Array<Int> {
+    let counts: Array<Int> = [];
+    let ci = 0;
+    while ci < func.locals.length() {
+        counts.push(-1);
+        ci = ci + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            escDefCountsOne(block.instrs[ii], counts);
+            ii = ii + 1;
+        }
+        let bind = escBrErrBind(block.term);
+        if bind >= 0 {
+            escBump(counts, bind);
+        }
+        bi = bi + 1;
+    }
+    return counts;
+}
+fn escIntSeen(xs: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn escDefCountAt(counts: Array<Int>, local: Int): Int {
+    if local < 0 || local >= counts.length() {
+        return 0;
+    }
+    if counts[local] < 0 {
+        return 0;
+    }
+    return counts[local];
+}
+
+fn escMarkWalk(instrs: Array<Instr>, func: Function, states: Array<Int>, defCounts: Array<Int>, alias: Array<Int>, known: Map<String, Bool>): Int {
+    let flagged = 0;
+    let ii = 0;
+    while ii < instrs.length() {
+        let ins: Instr = instrs[ii];
+        switch ins {
+            case.Defer(sp, body):
+            let newBody: Array<Instr> = [];
+            let ni = 0;
+            while ni < body.length() {
+                newBody.push(body[ni]);
+                ni = ni + 1;
+            }
+            flagged = flagged + escMarkWalk(newBody, func, states, defCounts, alias, known);
+            instrs[ii] = Instr.Defer(sp, newBody);
+            pass;
+            case.Retain(sp, obj, localFlag):
+            let root = escFindRoot(alias, obj);
+            let objTyped = false;
+            if obj >= 0 && obj < func.locals.length() && lirTypeTag(func.locals[obj]) == TAG_OBJ {
+                if known.has(objNameOf(func.locals[obj])) {
+                    objTyped = true;
+                }
+            }
+            if objTyped && root >= 0 && root < states.length() && states[root] == ESC_NOESCAPE && escDefCountAt(defCounts, root) == 1 {
+                instrs[ii] = Instr.Retain(sp, obj, true);
+                flagged = flagged + 1;
+            }
+            pass;
+            case.Release(sp, obj, localFlag):
+            let root2 = escFindRoot(alias, obj);
+            let objTyped2 = false;
+            if obj >= 0 && obj < func.locals.length() && lirTypeTag(func.locals[obj]) == TAG_OBJ {
+                if known.has(objNameOf(func.locals[obj])) {
+                    objTyped2 = true;
+                }
+            }
+            if objTyped2 && root2 >= 0 && root2 < states.length() && states[root2] == ESC_NOESCAPE && escDefCountAt(defCounts, root2) == 1 {
+                instrs[ii] = Instr.Release(sp, obj, true);
+                flagged = flagged + 1;
+            }
+            pass;
+            case.ReleaseAs(sp, obj, classId, localFlag):
+            let root3 = escFindRoot(alias, obj);
+            let objTyped3 = false;
+            if obj >= 0 && obj < func.locals.length() && lirTypeTag(func.locals[obj]) == TAG_OBJ {
+                if known.has(objNameOf(func.locals[obj])) {
+                    objTyped3 = true;
+                }
+            }
+            if objTyped3 && root3 >= 0 && root3 < states.length() && states[root3] == ESC_NOESCAPE && escDefCountAt(defCounts, root3) == 1 {
+                instrs[ii] = Instr.ReleaseAs(sp, obj, classId, true);
+                flagged = flagged + 1;
+            }
+            pass;
+            case.Const(_, _, _):
+            pass;
+            case.Copy(_, _, _):
+            pass;
+            case.Cast(_, _, _):
+            pass;
+            case.Convert(_, _, _, _):
+            pass;
+            case.Arith(_, _, _, _, _, _):
+            pass;
+            case.Fma(_, _, _, _, _):
+            pass;
+            case.Cmp(_, _, _, _, _, _):
+            pass;
+            case.Not(_, _, _):
+            pass;
+            case.Neg(_, _, _, _):
+            pass;
+            case.Concat(_, _, _, _):
+            pass;
+            case.ToStr(_, _, _):
+            pass;
+            case.Range(_, _, _, _, _):
+            pass;
+            case.Stride(_, _, _, _):
+            pass;
+            case.ArrayNew(_, _, _, _):
+            pass;
+            case.ArrayPush(_, _, _, _):
+            pass;
+            case.ArrayPop(_, _, _):
+            pass;
+            case.ArrayLen(_, _, _):
+            pass;
+            case.ArrayGet(_, _, _, _, _, _):
+            pass;
+            case.ArraySet(_, _, _, _, _, _):
+            pass;
+            case.ObjNew(_, _, _, _):
+            pass;
+            case.ObjNewArena(_, _, _, _, _):
+            pass;
+            case.StackAlloc(_, _, _, _):
+            pass;
+            case.EnumNew(_, _, _, _, _):
+            pass;
+            case.EnumPayload(_, _, _, _):
+            pass;
+            case.EnumTag(_, _, _):
+            pass;
+            case.Extract(_, _, _, _, _):
+            pass;
+            case.AddrOf(_, _, _):
+            pass;
+            case.PtrLoad(_, _, _, _):
+            pass;
+            case.PtrStore(_, _, _, _):
+            pass;
+            case.RangeLo(_, _, _):
+            pass;
+            case.RangeHi(_, _, _):
+            pass;
+            case.RangeStep(_, _, _):
+            pass;
+            case.GetField(_, _, _, _):
+            pass;
+            case.GetFieldByName(_, _, _, _):
+            pass;
+            case.SetField(_, _, _, _):
+            pass;
+            case.SetFieldByName(_, _, _, _):
+            pass;
+            case.ClosureNew(_, _, _, _, _, _):
+            pass;
+            case.Call(_):
+            pass;
+            case.GenRefOf(_, _, _):
+            pass;
+            case.GenRefEmpty(_, _):
+            pass;
+            case.GenRefGet(_, _, _):
+            pass;
+            case.GenRefInvalidate(_, _):
+            pass;
+            case.ThreadSpawn(_, _, _, _, _):
+            pass;
+            case.ThreadJoin(_, _, _):
+            pass;
+            case.PoolInit(_, _, _, _):
+            pass;
+            case.PoolSubmit(_, _, _, _, _, _, _):
+            pass;
+            case.PoolParallelFor(_, _, _, _, _, _, _):
+            pass;
+            case.PoolJoin(_, _):
+            pass;
+            case.PoolShutdown(_, _):
+            pass;
+            case.VecNew(_, _, _, _, _, _, _):
+            pass;
+            case.VecSplat(_, _, _, _):
+            pass;
+            case.VecExtract(_, _, _, _):
+            pass;
+            case.VecInsert(_, _, _, _, _):
+            pass;
+            case.VecArith(_, _, _, _, _, _):
+            pass;
+            case.VecUnary(_, _, _, _):
+            pass;
+            case.VecDot(_, _, _, _):
+            pass;
+            case.ReleaseField(_, _, _, _):
+            pass;
+            case.RunDefers(_, _):
+            pass;
+            case.Assert(_, _, _):
+            pass;
+            case.Panic(_, _):
+            pass;
+            case.StaticLoad(_, _, _):
+            pass;
+            case.StaticStore(_, _, _):
+            pass;
+            case.InlineAsm(_):
+            pass;
+            case.AsmLabel(_, _):
+            pass;
+        }
+        pass;
+        ii = ii + 1;
+    }
+    return flagged;
+}
+
+fn markLocalArc(module: Module): Int {
+    let allStates: Array<Array<Int>> = [];
+    let fi0 = 0;
+    while fi0 < module.functions.length() {
+        allStates.push(computeEscapeStates(module, module.functions[fi0]));
+        fi0 = fi0 + 1;
+    }
+    let known = new Map<String, Bool>();
+    let kkeys = module.classIndex.sortedKeys();
+    let ki = 0;
+    while ki < kkeys.length() {
+        known.set(kkeys[ki], true);
+        ki = ki + 1;
+    }
+    let cli = 0;
+    while cli < module.classes.length() {
+        known.set(module.classes[cli].name, true);
+        cli = cli + 1;
+    }
+    let flagged = 0;
+    let fi = 0;
+    while fi < module.functions.length() {
+        let func = module.functions[fi];
+        let states = allStates[fi];
+        let defCounts = escDefCounts(func);
+        let alias = escCollectAliases(func);
+        let bi = 0;
+        while bi < func.blocks.length() {
+            flagged = flagged + escMarkWalk(func.blocks[bi].instrs, func, states, defCounts, alias, known);
+            bi = bi + 1;
+        }
+        fi = fi + 1;
+    }
+    return flagged;
+}
+
+fn escIsGenRefInvalidate(ins: Instr): Bool {
+    switch ins {
+        case.GenRefInvalidate(_, _): return true;
+        case.Const(_, _, _): return false;
+        case.Copy(_, _, _): return false;
+        case.Cast(_, _, _): return false;
+        case.Convert(_, _, _, _): return false;
+        case.Arith(_, _, _, _, _, _): return false;
+        case.Fma(_, _, _, _, _): return false;
+        case.Cmp(_, _, _, _, _, _): return false;
+        case.Not(_, _, _): return false;
+        case.Neg(_, _, _, _): return false;
+        case.Concat(_, _, _, _): return false;
+        case.ToStr(_, _, _): return false;
+        case.Range(_, _, _, _, _): return false;
+        case.Stride(_, _, _, _): return false;
+        case.ArrayNew(_, _, _, _): return false;
+        case.ArrayPush(_, _, _, _): return false;
+        case.ArrayPop(_, _, _): return false;
+        case.ArrayLen(_, _, _): return false;
+        case.ArrayGet(_, _, _, _, _, _): return false;
+        case.ArraySet(_, _, _, _, _, _): return false;
+        case.ObjNew(_, _, _, _): return false;
+        case.ObjNewArena(_, _, _, _, _): return false;
+        case.StackAlloc(_, _, _, _): return false;
+        case.EnumNew(_, _, _, _, _): return false;
+        case.EnumPayload(_, _, _, _): return false;
+        case.EnumTag(_, _, _): return false;
+        case.Extract(_, _, _, _, _): return false;
+        case.AddrOf(_, _, _): return false;
+        case.PtrLoad(_, _, _, _): return false;
+        case.PtrStore(_, _, _, _): return false;
+        case.RangeLo(_, _, _): return false;
+        case.RangeHi(_, _, _): return false;
+        case.RangeStep(_, _, _): return false;
+        case.GetField(_, _, _, _): return false;
+        case.GetFieldByName(_, _, _, _): return false;
+        case.SetField(_, _, _, _): return false;
+        case.SetFieldByName(_, _, _, _): return false;
+        case.ClosureNew(_, _, _, _, _, _): return false;
+        case.Call(_): return false;
+        case.GenRefOf(_, _, _): return false;
+        case.GenRefEmpty(_, _): return false;
+        case.GenRefGet(_, _, _): return false;
+        case.ThreadSpawn(_, _, _, _, _): return false;
+        case.ThreadJoin(_, _, _): return false;
+        case.PoolInit(_, _, _, _): return false;
+        case.PoolSubmit(_, _, _, _, _, _, _): return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return false;
+        case.PoolJoin(_, _): return false;
+        case.PoolShutdown(_, _): return false;
+        case.VecNew(_, _, _, _, _, _, _): return false;
+        case.VecSplat(_, _, _, _): return false;
+        case.VecExtract(_, _, _, _): return false;
+        case.VecInsert(_, _, _, _, _): return false;
+        case.VecArith(_, _, _, _, _, _): return false;
+        case.VecUnary(_, _, _, _): return false;
+        case.VecDot(_, _, _, _): return false;
+        case.ReleaseField(_, _, _, _): return false;
+        case.Retain(_, _, _): return false;
+        case.Release(_, _, _): return false;
+        case.ReleaseAs(_, _, _, _): return false;
+        case.Defer(_, _): return false;
+        case.RunDefers(_, _): return false;
+        case.Assert(_, _, _): return false;
+        case.Panic(_, _): return false;
+        case.StaticLoad(_, _, _): return false;
+        case.StaticStore(_, _, _): return false;
+        case.InlineAsm(_): return false;
+        case.AsmLabel(_, _): return false;
+        pass;
+    }
+}
+
+fn isTrivialDtor(functions: Array<Function>, id: Int): Bool {
+    if id < 0 || id >= functions.length() {
+        return false;
+    }
+    let func = functions[id];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            if !escIsGenRefInvalidate(block.instrs[ii]) {
+                return false;
+            }
+            ii = ii + 1;
+        }
+        let term: Terminator = block.term;
+        switch term {
+            case.Ret(_):
+            pass;
+            case.Br(_):
+            pass;
+            case.BrIf(_, _, _, _): return false;
+            case.BrErr(_, _, _, _, _, _): return false;
+            case.Switch(_, _, _, _): return false;
+            case.Throw(_, _, _): return false;
+            case.Rethrow(_, _, _, _): return false;
+            case.Unreachable(_): return false;
+            pass;
+        }
+        pass;
+        bi = bi + 1;
+    }
+    return true;
+}
+
+fn escClassDeinit(cls: ClassDesc): Int {
+    if cls.deinitSentinel >= 0 {
+        return cls.deinitSentinel;
+    }
+    if cls.deinitFn == null {
+        return -1;
+    }
+    return cls.deinitFn as Int;
+}
+
+fn escClassDtor(cls: ClassDesc): Int {
+    if cls.dtorSentinel >= 0 {
+        return cls.dtorSentinel;
+    }
+    if cls.dtor == null {
+        return -1;
+    }
+    return cls.dtor as Int;
+}
+
+fn blockedClasses(module: Module): Array<Bool> {
+    let out: Array<Bool> = [];
+    let ci = 0;
+    while ci < module.classes.length() {
+        out.push(false);
+        ci = ci + 1;
+    }
+    let i = 0;
+    while i < module.classes.length() {
+        let cls = module.classes[i];
+        let deinitId = escClassDeinit(cls);
+        let dtorId = escClassDtor(cls);
+        if deinitId >= 0 {
+            out[i] = true;
+        } else if dtorId >= 0 && !isTrivialDtor(module.functions, dtorId) {
+            out[i] = true;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn analyzeStackAllocationsWithBlocked(module: Module, func: Function, blocked: Array<Bool>): EscapePlan? {
+    let states = computeEscapeStates(module, func);
+    let anyState = false;
+    let si = 0;
+    while si < states.length() {
+        if states[si] != ESC_NONE {
+            anyState = true;
+        }
+        si = si + 1;
+    }
+    if !anyState {
+        return null;
+    }
+    let alias = escCollectAliases(func);
+    let universe = escAllLocals(func);
+    let defCounts = escDefCounts(func);
+    let promotable: Array<Bool> = [];
+    let li = 0;
+    while li < states.length() {
+        if states[li] == ESC_NOESCAPE && escDefCountAt(defCounts, li) == 1 {
+            escSetInsert(promotable, li);
+        }
+        li = li + 1;
+    }
+    if !escSetAny(promotable) {
+        return null;
+    }
+    let promoted: Array<Bool> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins: Instr = func.blocks[bi].instrs[ii];
+            switch ins {
+                case.ObjNew(_, dst, classId, _):
+                if escSetContains(promotable, dst) && !escSetContains(blocked, classId) {
+                    escSetInsert(promoted, dst);
+                }
+                pass;
+                case.Const(_, _, _):
+                pass;
+                case.Copy(_, _, _):
+                pass;
+                case.Cast(_, _, _):
+                pass;
+                case.Convert(_, _, _, _):
+                pass;
+                case.Arith(_, _, _, _, _, _):
+                pass;
+                case.Fma(_, _, _, _, _):
+                pass;
+                case.Cmp(_, _, _, _, _, _):
+                pass;
+                case.Not(_, _, _):
+                pass;
+                case.Neg(_, _, _, _):
+                pass;
+                case.Concat(_, _, _, _):
+                pass;
+                case.ToStr(_, _, _):
+                pass;
+                case.Range(_, _, _, _, _):
+                pass;
+                case.Stride(_, _, _, _):
+                pass;
+                case.ArrayNew(_, _, _, _):
+                pass;
+                case.ArrayPush(_, _, _, _):
+                pass;
+                case.ArrayPop(_, _, _):
+                pass;
+                case.ArrayLen(_, _, _):
+                pass;
+                case.ArrayGet(_, _, _, _, _, _):
+                pass;
+                case.ArraySet(_, _, _, _, _, _):
+                pass;
+                case.ObjNewArena(_, _, _, _, _):
+                pass;
+                case.StackAlloc(_, _, _, _):
+                pass;
+                case.EnumNew(_, _, _, _, _):
+                pass;
+                case.EnumPayload(_, _, _, _):
+                pass;
+                case.EnumTag(_, _, _):
+                pass;
+                case.Extract(_, _, _, _, _):
+                pass;
+                case.AddrOf(_, _, _):
+                pass;
+                case.PtrLoad(_, _, _, _):
+                pass;
+                case.PtrStore(_, _, _, _):
+                pass;
+                case.RangeLo(_, _, _):
+                pass;
+                case.RangeHi(_, _, _):
+                pass;
+                case.RangeStep(_, _, _):
+                pass;
+                case.GetField(_, _, _, _):
+                pass;
+                case.GetFieldByName(_, _, _, _):
+                pass;
+                case.SetField(_, _, _, _):
+                pass;
+                case.SetFieldByName(_, _, _, _):
+                pass;
+                case.ClosureNew(_, _, _, _, _, _):
+                pass;
+                case.Call(_):
+                pass;
+                case.GenRefOf(_, _, _):
+                pass;
+                case.GenRefEmpty(_, _):
+                pass;
+                case.GenRefGet(_, _, _):
+                pass;
+                case.GenRefInvalidate(_, _):
+                pass;
+                case.ThreadSpawn(_, _, _, _, _):
+                pass;
+                case.ThreadJoin(_, _, _):
+                pass;
+                case.PoolInit(_, _, _, _):
+                pass;
+                case.PoolSubmit(_, _, _, _, _, _, _):
+                pass;
+                case.PoolParallelFor(_, _, _, _, _, _, _):
+                pass;
+                case.PoolJoin(_, _):
+                pass;
+                case.PoolShutdown(_, _):
+                pass;
+                case.VecNew(_, _, _, _, _, _, _):
+                pass;
+                case.VecSplat(_, _, _, _):
+                pass;
+                case.VecExtract(_, _, _, _):
+                pass;
+                case.VecInsert(_, _, _, _, _):
+                pass;
+                case.VecArith(_, _, _, _, _, _):
+                pass;
+                case.VecUnary(_, _, _, _):
+                pass;
+                case.VecDot(_, _, _, _):
+                pass;
+                case.ReleaseField(_, _, _, _):
+                pass;
+                case.Retain(_, _, _):
+                pass;
+                case.Release(_, _, _):
+                pass;
+                case.ReleaseAs(_, _, _, _):
+                pass;
+                case.Defer(_, _):
+                pass;
+                case.RunDefers(_, _):
+                pass;
+                case.Assert(_, _, _):
+                pass;
+                case.Panic(_, _):
+                pass;
+                case.StaticLoad(_, _, _):
+                pass;
+                case.StaticStore(_, _, _):
+                pass;
+                case.InlineAsm(_):
+                pass;
+                case.AsmLabel(_, _):
+                pass;
+            }
+            pass;
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    if !escSetAny(promoted) {
+        return null;
+    }
+    let filteredPromoted: Array<Bool> = [];
+    let ri = 0;
+    while ri < promoted.length() {
+        if promoted[ri] {
+            let rr = escFindRoot(alias, ri);
+            let okRoot = true;
+            let mi = 0;
+            while mi < universe.length() {
+                if universe[mi] {
+                    if mi != ri && escFindRoot(alias, mi) == rr && escDefCountAt(defCounts, mi) != 0 {
+                        okRoot = false;
+                    }
+                }
+                mi = mi + 1;
+            }
+            if okRoot {
+                escSetInsert(filteredPromoted, ri);
+            }
+        }
+        ri = ri + 1;
+    }
+    if !escSetAny(filteredPromoted) {
+        return null;
+    }
+    let promotedRoots: Array<Bool> = [];
+    let pi2 = 0;
+    while pi2 < filteredPromoted.length() {
+        if filteredPromoted[pi2] {
+            escSetInsert(promotedRoots, escFindRoot(alias, pi2));
+        }
+        pi2 = pi2 + 1;
+    }
+    let group: Array<Bool> = [];
+    let gi = 0;
+    while gi < universe.length() {
+        if universe[gi] && escSetContains(promotedRoots, escFindRoot(alias, gi)) {
+            escSetInsert(group, gi);
+        }
+        gi = gi + 1;
+    }
+    let safePromotable: Array<Bool> = [];
+    let spi = 0;
+    while spi < promotable.length() {
+        if promotable[spi] && escSetContains(filteredPromoted, spi) {
+            escSetInsert(safePromotable, spi);
+        }
+        spi = spi + 1;
+    }
+    let blockedCopy: Array<Bool> = [];
+    let bci = 0;
+    while bci < blocked.length() {
+        blockedCopy.push(blocked[bci]);
+        bci = bci + 1;
+    }
+    return new EscapePlan(safePromotable, blockedCopy, group);
+}
+
+fn analyzeStackAllocations(module: Module, func: Function): EscapePlan? {
+    let blocked = blockedClasses(module);
+    return analyzeStackAllocationsWithBlocked(module, func, blocked);
+}
+
+fn applyStackAllocations(func: Function, plan: EscapePlan): Bool {
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins: Instr = block.instrs[ii];
+            switch ins {
+                case.ObjNew(sp, dst, classId, instanceSize):
+                if escSetContains(plan.promotable, dst) && !escSetContains(plan.blockedClasses, classId) {
+                    block.instrs[ii] = Instr.StackAlloc(instrSpan(ins), dst, classId, instanceSize);
+                }
+                pass;
+                case.Const(_, _, _):
+                pass;
+                case.Copy(_, _, _):
+                pass;
+                case.Cast(_, _, _):
+                pass;
+                case.Convert(_, _, _, _):
+                pass;
+                case.Arith(_, _, _, _, _, _):
+                pass;
+                case.Fma(_, _, _, _, _):
+                pass;
+                case.Cmp(_, _, _, _, _, _):
+                pass;
+                case.Not(_, _, _):
+                pass;
+                case.Neg(_, _, _, _):
+                pass;
+                case.Concat(_, _, _, _):
+                pass;
+                case.ToStr(_, _, _):
+                pass;
+                case.Range(_, _, _, _, _):
+                pass;
+                case.Stride(_, _, _, _):
+                pass;
+                case.ArrayNew(_, _, _, _):
+                pass;
+                case.ArrayPush(_, _, _, _):
+                pass;
+                case.ArrayPop(_, _, _):
+                pass;
+                case.ArrayLen(_, _, _):
+                pass;
+                case.ArrayGet(_, _, _, _, _, _):
+                pass;
+                case.ArraySet(_, _, _, _, _, _):
+                pass;
+                case.ObjNewArena(_, _, _, _, _):
+                pass;
+                case.StackAlloc(_, _, _, _):
+                pass;
+                case.EnumNew(_, _, _, _, _):
+                pass;
+                case.EnumPayload(_, _, _, _):
+                pass;
+                case.EnumTag(_, _, _):
+                pass;
+                case.Extract(_, _, _, _, _):
+                pass;
+                case.AddrOf(_, _, _):
+                pass;
+                case.PtrLoad(_, _, _, _):
+                pass;
+                case.PtrStore(_, _, _, _):
+                pass;
+                case.RangeLo(_, _, _):
+                pass;
+                case.RangeHi(_, _, _):
+                pass;
+                case.RangeStep(_, _, _):
+                pass;
+                case.GetField(_, _, _, _):
+                pass;
+                case.GetFieldByName(_, _, _, _):
+                pass;
+                case.SetField(_, _, _, _):
+                pass;
+                case.SetFieldByName(_, _, _, _):
+                pass;
+                case.ClosureNew(_, _, _, _, _, _):
+                pass;
+                case.Call(_):
+                pass;
+                case.GenRefOf(_, _, _):
+                pass;
+                case.GenRefEmpty(_, _):
+                pass;
+                case.GenRefGet(_, _, _):
+                pass;
+                case.GenRefInvalidate(_, _):
+                pass;
+                case.ThreadSpawn(_, _, _, _, _):
+                pass;
+                case.ThreadJoin(_, _, _):
+                pass;
+                case.PoolInit(_, _, _, _):
+                pass;
+                case.PoolSubmit(_, _, _, _, _, _, _):
+                pass;
+                case.PoolParallelFor(_, _, _, _, _, _, _):
+                pass;
+                case.PoolJoin(_, _):
+                pass;
+                case.PoolShutdown(_, _):
+                pass;
+                case.VecNew(_, _, _, _, _, _, _):
+                pass;
+                case.VecSplat(_, _, _, _):
+                pass;
+                case.VecExtract(_, _, _, _):
+                pass;
+                case.VecInsert(_, _, _, _, _):
+                pass;
+                case.VecArith(_, _, _, _, _, _):
+                pass;
+                case.VecUnary(_, _, _, _):
+                pass;
+                case.VecDot(_, _, _, _):
+                pass;
+                case.ReleaseField(_, _, _, _):
+                pass;
+                case.Retain(_, _, _):
+                pass;
+                case.Release(_, _, _):
+                pass;
+                case.ReleaseAs(_, _, _, _):
+                pass;
+                case.Defer(_, _):
+                pass;
+                case.RunDefers(_, _):
+                pass;
+                case.Assert(_, _, _):
+                pass;
+                case.Panic(_, _):
+                pass;
+                case.StaticLoad(_, _, _):
+                pass;
+                case.StaticStore(_, _, _):
+                pass;
+                case.InlineAsm(_):
+                pass;
+                case.AsmLabel(_, _):
+                pass;
+            }
+            pass;
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    let bi2 = 0;
+    while bi2 < func.blocks.length() {
+        let block2 = func.blocks[bi2];
+        let kept: Array<Instr> = [];
+        let ki2 = 0;
+        while ki2 < block2.instrs.length() {
+            let ins2: Instr = block2.instrs[ki2];
+            let dropIt = false;
+            switch ins2 {
+                case.Retain(_, obj, _):
+                if escSetContains(plan.group, obj) {
+                    dropIt = true;
+                }
+                pass;
+                case.Release(_, obj, _):
+                if escSetContains(plan.group, obj) {
+                    dropIt = true;
+                }
+                pass;
+                case.ReleaseAs(_, obj, _, _):
+                if escSetContains(plan.group, obj) {
+                    dropIt = true;
+                }
+                pass;
+                case.Const(_, _, _):
+                pass;
+                case.Copy(_, _, _):
+                pass;
+                case.Cast(_, _, _):
+                pass;
+                case.Convert(_, _, _, _):
+                pass;
+                case.Arith(_, _, _, _, _, _):
+                pass;
+                case.Fma(_, _, _, _, _):
+                pass;
+                case.Cmp(_, _, _, _, _, _):
+                pass;
+                case.Not(_, _, _):
+                pass;
+                case.Neg(_, _, _, _):
+                pass;
+                case.Concat(_, _, _, _):
+                pass;
+                case.ToStr(_, _, _):
+                pass;
+                case.Range(_, _, _, _, _):
+                pass;
+                case.Stride(_, _, _, _):
+                pass;
+                case.ArrayNew(_, _, _, _):
+                pass;
+                case.ArrayPush(_, _, _, _):
+                pass;
+                case.ArrayPop(_, _, _):
+                pass;
+                case.ArrayLen(_, _, _):
+                pass;
+                case.ArrayGet(_, _, _, _, _, _):
+                pass;
+                case.ArraySet(_, _, _, _, _, _):
+                pass;
+                case.ObjNew(_, _, _, _):
+                pass;
+                case.ObjNewArena(_, _, _, _, _):
+                pass;
+                case.StackAlloc(_, _, _, _):
+                pass;
+                case.EnumNew(_, _, _, _, _):
+                pass;
+                case.EnumPayload(_, _, _, _):
+                pass;
+                case.EnumTag(_, _, _):
+                pass;
+                case.Extract(_, _, _, _, _):
+                pass;
+                case.AddrOf(_, _, _):
+                pass;
+                case.PtrLoad(_, _, _, _):
+                pass;
+                case.PtrStore(_, _, _, _):
+                pass;
+                case.RangeLo(_, _, _):
+                pass;
+                case.RangeHi(_, _, _):
+                pass;
+                case.RangeStep(_, _, _):
+                pass;
+                case.GetField(_, _, _, _):
+                pass;
+                case.GetFieldByName(_, _, _, _):
+                pass;
+                case.SetField(_, _, _, _):
+                pass;
+                case.SetFieldByName(_, _, _, _):
+                pass;
+                case.ClosureNew(_, _, _, _, _, _):
+                pass;
+                case.Call(_):
+                pass;
+                case.GenRefOf(_, _, _):
+                pass;
+                case.GenRefEmpty(_, _):
+                pass;
+                case.GenRefGet(_, _, _):
+                pass;
+                case.GenRefInvalidate(_, _):
+                pass;
+                case.ThreadSpawn(_, _, _, _, _):
+                pass;
+                case.ThreadJoin(_, _, _):
+                pass;
+                case.PoolInit(_, _, _, _):
+                pass;
+                case.PoolSubmit(_, _, _, _, _, _, _):
+                pass;
+                case.PoolParallelFor(_, _, _, _, _, _, _):
+                pass;
+                case.PoolJoin(_, _):
+                pass;
+                case.PoolShutdown(_, _):
+                pass;
+                case.VecNew(_, _, _, _, _, _, _):
+                pass;
+                case.VecSplat(_, _, _, _):
+                pass;
+                case.VecExtract(_, _, _, _):
+                pass;
+                case.VecInsert(_, _, _, _, _):
+                pass;
+                case.VecArith(_, _, _, _, _, _):
+                pass;
+                case.VecUnary(_, _, _, _):
+                pass;
+                case.VecDot(_, _, _, _):
+                pass;
+                case.ReleaseField(_, _, _, _):
+                pass;
+                case.Defer(_, _):
+                pass;
+                case.RunDefers(_, _):
+                pass;
+                case.Assert(_, _, _):
+                pass;
+                case.Panic(_, _):
+                pass;
+                case.StaticLoad(_, _, _):
+                pass;
+                case.StaticStore(_, _, _):
+                pass;
+                case.InlineAsm(_):
+                pass;
+                case.AsmLabel(_, _):
+                pass;
+            }
+            pass;
+            if !dropIt {
+                kept.push(ins2);
+            }
+            ki2 = ki2 + 1;
+        }
+        block2.instrs = kept;
+        bi2 = bi2 + 1;
+    }
+    return true;
+}
+
+fn optimizeStackAllocationsWithBlocked(module: Module, fi: Int, blocked: Array<Bool>): Bool {
+    if fi < 0 || fi >= module.functions.length() {
+        return false;
+    }
+    let plan = analyzeStackAllocationsWithBlocked(module, module.functions[fi], blocked);
+    if plan == null {
+        return false;
+    }
+    let p = plan as EscapePlan;
+    return applyStackAllocations(module.functions[fi], p);
+}
+
+fn optimizeStackAllocations(module: Module, fi: Int): Bool {
+    let blocked = blockedClasses(module);
+    return optimizeStackAllocationsWithBlocked(module, fi, blocked);
+}
+
+fn freshArrayRoots(func: Function): Array<Int> {
+    let alias = escCollectAliases(func);
+    let tainted: Array<Bool> = [];
+    let hasNew: Array<Bool> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins: Instr = block.instrs[ii];
+            let single: Array<Instr> = [ins];
+            let flat = flattenInstrs(single);
+            let fi2 = 0;
+            while fi2 < flat.length() {
+                let nested: Instr = flat[fi2];
+                switch nested {
+                    case.ArrayNew(_, dst, _, _):
+                    escSetInsert(hasNew, escFindRoot(alias, dst));
+                    pass;
+                    case.Copy(_, _, _):
+                    pass;
+                    case.Cast(_, _, _):
+                    pass;
+                    case.Call(call):
+                    let di = 0;
+                    while di < call.dsts.length() {
+                        escSetInsert(tainted, escFindRoot(alias, call.dsts[di]));
+                        di = di + 1;
+                    }
+                    let errLocal = callErrLocal(call);
+                    if errLocal >= 0 {
+                        escSetInsert(tainted, escFindRoot(alias, errLocal));
+                    }
+                    pass;
+                    case.Const(_, _, _):
+                    pass;
+                    case.Convert(_, _, _, _):
+                    pass;
+                    case.Arith(_, _, _, _, _, _):
+                    pass;
+                    case.Fma(_, _, _, _, _):
+                    pass;
+                    case.Cmp(_, _, _, _, _, _):
+                    pass;
+                    case.Not(_, _, _):
+                    pass;
+                    case.Neg(_, _, _, _):
+                    pass;
+                    case.Concat(_, _, _, _):
+                    pass;
+                    case.ToStr(_, _, _):
+                    pass;
+                    case.Range(_, _, _, _, _):
+                    pass;
+                    case.Stride(_, _, _, _):
+                    pass;
+                    case.ArrayPush(_, _, _, _):
+                    pass;
+                    case.ArrayPop(_, _, _):
+                    pass;
+                    case.ArrayLen(_, _, _):
+                    pass;
+                    case.ArrayGet(_, _, _, _, _, _):
+                    pass;
+                    case.ArraySet(_, _, _, _, _, _):
+                    pass;
+                    case.ObjNew(_, _, _, _):
+                    pass;
+                    case.ObjNewArena(_, _, _, _, _):
+                    pass;
+                    case.StackAlloc(_, _, _, _):
+                    pass;
+                    case.EnumNew(_, _, _, _, _):
+                    pass;
+                    case.EnumPayload(_, _, _, _):
+                    pass;
+                    case.EnumTag(_, _, _):
+                    pass;
+                    case.Extract(_, _, _, _, _):
+                    pass;
+                    case.AddrOf(_, _, _):
+                    pass;
+                    case.PtrLoad(_, _, _, _):
+                    pass;
+                    case.PtrStore(_, _, _, _):
+                    pass;
+                    case.RangeLo(_, _, _):
+                    pass;
+                    case.RangeHi(_, _, _):
+                    pass;
+                    case.RangeStep(_, _, _):
+                    pass;
+                    case.GetField(_, _, _, _):
+                    pass;
+                    case.GetFieldByName(_, _, _, _):
+                    pass;
+                    case.SetField(_, _, _, _):
+                    pass;
+                    case.SetFieldByName(_, _, _, _):
+                    pass;
+                    case.ClosureNew(_, _, _, _, _, _):
+                    pass;
+                    case.GenRefOf(_, _, _):
+                    pass;
+                    case.GenRefEmpty(_, _):
+                    pass;
+                    case.GenRefGet(_, _, _):
+                    pass;
+                    case.GenRefInvalidate(_, _):
+                    pass;
+                    case.ThreadSpawn(_, _, _, _, _):
+                    pass;
+                    case.ThreadJoin(_, _, _):
+                    pass;
+                    case.PoolInit(_, _, _, _):
+                    pass;
+                    case.PoolSubmit(_, _, _, _, _, _, _):
+                    pass;
+                    case.PoolParallelFor(_, _, _, _, _, _, _):
+                    pass;
+                    case.PoolJoin(_, _):
+                    pass;
+                    case.PoolShutdown(_, _):
+                    pass;
+                    case.VecNew(_, _, _, _, _, _, _):
+                    pass;
+                    case.VecSplat(_, _, _, _):
+                    pass;
+                    case.VecExtract(_, _, _, _):
+                    pass;
+                    case.VecInsert(_, _, _, _, _):
+                    pass;
+                    case.VecArith(_, _, _, _, _, _):
+                    pass;
+                    case.VecUnary(_, _, _, _):
+                    pass;
+                    case.VecDot(_, _, _, _):
+                    pass;
+                    case.ReleaseField(_, _, _, _):
+                    pass;
+                    case.Retain(_, _, _):
+                    pass;
+                    case.Release(_, _, _):
+                    pass;
+                    case.ReleaseAs(_, _, _, _):
+                    pass;
+                    case.Defer(_, _):
+                    pass;
+                    case.RunDefers(_, _):
+                    pass;
+                    case.Assert(_, _, _):
+                    pass;
+                    case.Panic(_, _):
+                    pass;
+                    case.StaticLoad(_, _, _):
+                    pass;
+                    case.StaticStore(_, _, _):
+                    pass;
+                    case.InlineAsm(_):
+                    pass;
+                    case.AsmLabel(_, _):
+                    let ndst = instrDst(nested);
+                    if ndst >= 0 {
+                        escSetInsert(tainted, escFindRoot(alias, ndst));
+                    }
+                    pass;
+                }
+                pass;
+                fi2 = fi2 + 1;
+            }
+            ii = ii + 1;
+        }
+        let term4: Terminator = block.term;
+        switch term4 {
+            case.BrErr(_, _, _, catchBind, _, _):
+            escSetInsert(tainted, escFindRoot(alias, catchBind));
+            pass;
+            case.Ret(_):
+            pass;
+            case.Br(_):
+            pass;
+            case.BrIf(_, _, _, _):
+            pass;
+            case.Switch(_, _, _, _):
+            pass;
+            case.Throw(_, _, _):
+            pass;
+            case.Rethrow(_, _, _, _):
+            pass;
+            case.Unreachable(_):
+            pass;
+        }
+        pass;
+        bi = bi + 1;
+    }
+    let out: Array<Int> = [];
+    let oi2 = 0;
+    while oi2 < func.locals.length() {
+        out.push(-1);
+        oi2 = oi2 + 1;
+    }
+    let universe = escAllLocals(func);
+    let li2 = 0;
+    while li2 < universe.length() {
+        if universe[li2] {
+            let root = escFindRoot(alias, li2);
+            if escSetContains(hasNew, root) && !escSetContains(tainted, root) {
+                while out.length() <= li2 {
+                    out.push(-1);
+                }
+                out[li2] = root;
+            }
+        }
+        li2 = li2 + 1;
+    }
+    return out;
+}

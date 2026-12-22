@@ -1,0 +1,390 @@
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    CallData,
+    CallTarget,
+    ClassDesc,
+    FieldDesc,
+    MethodRef,
+    unknownSpan,
+    computeDominators,
+    eliminateRedundantArc,
+    dumpModule
+} from "../lib";
+import { Map } from "@std/collections";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn arcMkFunc(locals: Array<LirType>, blocks: Array<Block>): Function {
+    return new Function("f", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+fn arcObjLocals(nObj: Int, nExtra: Int): Array<LirType> {
+    let out: Array<LirType> = [];
+    let i = 0;
+    while i < nObj {
+        out.push(LirType.Obj("C"));
+        i = i + 1;
+    }
+    let j = 0;
+    while j < nExtra {
+        out.push(LirType.I64);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn arcRetain(obj: Int): Instr {
+    return Instr.Retain(unknownSpan(), obj, false);
+}
+
+fn arcRelease(obj: Int): Instr {
+    return Instr.Release(unknownSpan(), obj, false);
+}
+
+fn arcGetf(dst: Int, obj: Int): Instr {
+    return Instr.GetField(unknownSpan(), dst, obj, 0);
+}
+
+fn arcBuiltinCall(): Instr {
+    return Instr.Call(new CallData(unknownSpan(), [], null, CallTarget.Builtin("__rnx_io_pretty"), []));
+}
+
+fn arcTestModule(func: Function): Module {
+    let m = new Module();
+    let fields: Array<FieldDesc> = [new FieldDesc("x", LirType.I64, false, "C")];
+    let findex = new Map<String, Int>();
+    findex.set("x", 0);
+    m.classes.push(new ClassDesc("C", false, [], fields, findex, new Map<String, MethodRef>(), null, null, [], null));
+    m.functions.push(func);
+    let fidx = new Map<String, Int>();
+    fidx.set("f", 0);
+    m.fnIndex = fidx;
+    let cidx = new Map<String, Int>();
+    cidx.set("C", 0);
+    m.classIndex = cidx;
+    return m;
+}
+
+fn countArc(func: Function): Array<Int> {
+    let retains = 0;
+    let releases = 0;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins: Instr = func.blocks[bi].instrs[ii];
+            switch ins {
+                case.Retain(_, _, _):
+                retains = retains + 1;
+                pass;
+                case.Release(_, _, _):
+                releases = releases + 1;
+                pass;
+                case.Const(_, _, _):
+                pass;
+                case.Copy(_, _, _):
+                pass;
+                case.Cast(_, _, _):
+                pass;
+                case.Convert(_, _, _, _):
+                pass;
+                case.Arith(_, _, _, _, _, _):
+                pass;
+                case.Fma(_, _, _, _, _):
+                pass;
+                case.Cmp(_, _, _, _, _, _):
+                pass;
+                case.Not(_, _, _):
+                pass;
+                case.Neg(_, _, _, _):
+                pass;
+                case.Concat(_, _, _, _):
+                pass;
+                case.ToStr(_, _, _):
+                pass;
+                case.Range(_, _, _, _, _):
+                pass;
+                case.Stride(_, _, _, _):
+                pass;
+                case.ArrayNew(_, _, _, _):
+                pass;
+                case.ArrayPush(_, _, _, _):
+                pass;
+                case.ArrayPop(_, _, _):
+                pass;
+                case.ArrayLen(_, _, _):
+                pass;
+                case.ArrayGet(_, _, _, _, _, _):
+                pass;
+                case.ArraySet(_, _, _, _, _, _):
+                pass;
+                case.ObjNew(_, _, _, _):
+                pass;
+                case.ObjNewArena(_, _, _, _, _):
+                pass;
+                case.StackAlloc(_, _, _, _):
+                pass;
+                case.EnumNew(_, _, _, _, _):
+                pass;
+                case.EnumPayload(_, _, _, _):
+                pass;
+                case.EnumTag(_, _, _):
+                pass;
+                case.Extract(_, _, _, _, _):
+                pass;
+                case.AddrOf(_, _, _):
+                pass;
+                case.PtrLoad(_, _, _, _):
+                pass;
+                case.PtrStore(_, _, _, _):
+                pass;
+                case.RangeLo(_, _, _):
+                pass;
+                case.RangeHi(_, _, _):
+                pass;
+                case.RangeStep(_, _, _):
+                pass;
+                case.GetField(_, _, _, _):
+                pass;
+                case.GetFieldByName(_, _, _, _):
+                pass;
+                case.SetField(_, _, _, _):
+                pass;
+                case.SetFieldByName(_, _, _, _):
+                pass;
+                case.ClosureNew(_, _, _, _, _, _):
+                pass;
+                case.Call(_):
+                pass;
+                case.GenRefOf(_, _, _):
+                pass;
+                case.GenRefEmpty(_, _):
+                pass;
+                case.GenRefGet(_, _, _):
+                pass;
+                case.GenRefInvalidate(_, _):
+                pass;
+                case.ThreadSpawn(_, _, _, _, _):
+                pass;
+                case.ThreadJoin(_, _, _):
+                pass;
+                case.PoolInit(_, _, _, _):
+                pass;
+                case.PoolSubmit(_, _, _, _, _, _, _):
+                pass;
+                case.PoolParallelFor(_, _, _, _, _, _, _):
+                pass;
+                case.PoolJoin(_, _):
+                pass;
+                case.PoolShutdown(_, _):
+                pass;
+                case.VecNew(_, _, _, _, _, _, _):
+                pass;
+                case.VecSplat(_, _, _, _):
+                pass;
+                case.VecExtract(_, _, _, _):
+                pass;
+                case.VecInsert(_, _, _, _, _):
+                pass;
+                case.VecArith(_, _, _, _, _, _):
+                pass;
+                case.VecUnary(_, _, _, _):
+                pass;
+                case.VecDot(_, _, _, _):
+                pass;
+                case.ReleaseField(_, _, _, _):
+                pass;
+                case.ReleaseAs(_, _, _, _):
+                pass;
+                case.Defer(_, _):
+                pass;
+                case.RunDefers(_, _):
+                pass;
+                case.Assert(_, _, _):
+                pass;
+                case.Panic(_, _):
+                pass;
+                case.StaticLoad(_, _, _):
+                pass;
+                case.StaticStore(_, _, _):
+                pass;
+                case.InlineAsm(_):
+                pass;
+                case.AsmLabel(_, _):
+                pass;
+            }
+            pass;
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return[retains, releases];
+}
+
+fn arcCaseText(name: String, func: Function): String {
+    let m = arcTestModule(func);
+    let before = countArc(m.functions[0]);
+    let beforeDump = dumpModule(m);
+    let dom = computeDominators(m.functions[0]);
+    let changed = eliminateRedundantArc(m, 0, dom);
+    let after = countArc(m.functions[0]);
+    return "=== " + name + " ===\nchanged=" + boolTextArc(changed) + " retains=" + before[0].toString() + "->" + after[0].toString() + " releases=" + before[1].toString() + "->" + after[1].toString() + "\n---before---\n" + beforeDump + "---after---\n" + dumpModule(m);
+}
+
+fn boolTextArc(v: Bool): String {
+    if v {
+        return "true";
+    }
+    return "false";
+}
+
+fn containsLocalH(s: String, sub: String): Bool {
+    let i = 0;
+    while i + sub.length() <= s.length() {
+        if s.slice(i, i + sub.length()) == sub {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn caseDensePairs(): Function {
+    let instrs: Array<Instr> = [];
+    let i = 0;
+    while i < 6 {
+        instrs.push(arcRetain(i));
+        instrs.push(arcGetf(100 + i, i));
+        instrs.push(arcRelease(i));
+        i = i + 1;
+    }
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([100]))];
+    return arcMkFunc(arcObjLocals(6, 110), blocks);
+}
+
+fn caseCallBarrier(): Function {
+    let instrs: Array<Instr> = [arcRetain(0), arcBuiltinCall(), arcGetf(1, 0), arcRelease(0)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+    return arcMkFunc(arcObjLocals(1, 4), blocks);
+}
+
+fn caseCallIntra(): Function {
+    let instrs: Array<Instr> = [arcRetain(0), arcBuiltinCall(), arcRelease(0), arcRetain(0)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([]))];
+    return arcMkFunc(arcObjLocals(1, 4), blocks);
+}
+
+fn caseSparseSetfield(): Function {
+    let instrs: Array<Instr> = [
+        arcRetain(0),
+        Instr.SetField(unknownSpan(), 5, 0, 6),
+        arcRetain(1),
+        Instr.SetField(unknownSpan(), 5, 0, 0),
+        arcRelease(0),
+        arcRelease(1),
+        arcRetain(2),
+        Instr.SetField(unknownSpan(), 2, 0, 6),
+        arcRelease(2)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([4]))];
+        return arcMkFunc(arcObjLocals(3, 10), blocks);
+}
+
+fn caseFirstRetainWins(): Function {
+    let instrs: Array<Instr> = [arcRetain(0), arcRetain(0), arcRelease(0)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+    return arcMkFunc(arcObjLocals(1, 4), blocks);
+}
+
+fn caseLoneRelease(): Function {
+    let instrs: Array<Instr> = [arcRelease(0)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+    return arcMkFunc(arcObjLocals(1, 4), blocks);
+}
+
+fn caseArrayTypeIneligible(): Function {
+    let locals: Array<LirType> = [LirType.Array(LirType.I64), LirType.I64];
+    let instrs: Array<Instr> = [arcRetain(0), arcRelease(0)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+    return arcMkFunc(locals, blocks);
+}
+
+fn caseEpiloguePair(): Function {
+    let b0Instrs: Array<Instr> = [arcRetain(0)];
+    let b1Instrs: Array<Instr> = [arcGetf(1, 0), arcRelease(0)];
+    let blocks: Array<Block> = [new Block(b0Instrs, Terminator.Br(1)), new Block(b1Instrs, Terminator.Ret([1]))];
+    let locals: Array<LirType> = [LirType.Obj("C"), LirType.I64];
+    return arcMkFunc(locals, blocks);
+}
+
+fn caseDiamondEpilogue(): Function {
+    let b0Instrs: Array<Instr> = [arcRetain(0)];
+    let b1Instrs: Array<Instr> = [arcRelease(0)];
+    let b2Instrs: Array<Instr> = [arcRelease(0)];
+    let blocks: Array<Block> = [
+        new Block(b0Instrs, Terminator.BrIf(unknownSpan(), 2, 1, 2)),
+        new Block(b1Instrs, Terminator.Ret([])),
+        new Block(b2Instrs, Terminator.Ret([]))];
+        return arcMkFunc(arcObjLocals(1, 4), blocks);
+}
+
+test fn pairsCancelledIntraBlock() {
+    let instrs: Array<Instr> = [arcRetain(0), arcGetf(1, 0), arcRelease(0)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+    let locals: Array<LirType> = [LirType.Obj("C"), LirType.I64];
+    let m = arcTestModule(arcMkFunc(locals, blocks));
+    let dom = computeDominators(m.functions[0]);
+    assert(eliminateRedundantArc(m, 0, dom), "changed");
+    let counts = countArc(m.functions[0]);
+    assert(counts[0] == 0 && counts[1] == 0, "pair gone");
+}
+
+test fn epiloguePairRemoved() {
+    let m = arcTestModule(caseEpiloguePair());
+    let dom = computeDominators(m.functions[0]);
+    assert(eliminateRedundantArc(m, 0, dom), "changed");
+    let counts = countArc(m.functions[0]);
+    assert(counts[0] == 0 && counts[1] == 0, "epilogue pair gone");
+}
+
+test fn arcCorpusCounts() {
+    let dense = arcCaseText("dense_pairs", caseDensePairs());
+    assert(containsLocalH(dense, "=== dense_pairs ===\nchanged=true retains=6->0 releases=6->0"), "dense");
+    let barrier = arcCaseText("call_barrier", caseCallBarrier());
+    assert(containsLocalH(barrier, "=== call_barrier ===\nchanged=true retains=1->0 releases=1->0"), "call barrier epilogue");
+    let intra = arcCaseText("call_intra", caseCallIntra());
+    assert(containsLocalH(intra, "=== call_intra ===\nchanged=false retains=2->2 releases=1->1"), "call intra barrier");
+    let sparse = arcCaseText("sparse_setfield", caseSparseSetfield());
+    assert(containsLocalH(sparse, "=== sparse_setfield ===\nchanged=true retains=3->1 releases=3->1"), "sparse");
+    let first = arcCaseText("first_retain_wins", caseFirstRetainWins());
+    assert(containsLocalH(first, "=== first_retain_wins ===\nchanged=true retains=2->1 releases=1->0"), "first retain");
+    let lone = arcCaseText("lone_release", caseLoneRelease());
+    assert(containsLocalH(lone, "=== lone_release ===\nchanged=false retains=0->0 releases=1->1"), "lone");
+    let arr = arcCaseText("array_type_ineligible", caseArrayTypeIneligible());
+    assert(containsLocalH(arr, "=== array_type_ineligible ===\nchanged=false"), "array ineligible");
+}
+
+test fn arcDumpEvidence() {
+    let dir = Env.get("RNX_8G_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        let text = arcCaseText("dense_pairs", caseDensePairs())
+        + arcCaseText("call_barrier", caseCallBarrier())
+        + arcCaseText("call_intra", caseCallIntra())
+        + arcCaseText("sparse_setfield", caseSparseSetfield())
+        + arcCaseText("first_retain_wins", caseFirstRetainWins())
+        + arcCaseText("lone_release", caseLoneRelease())
+        + arcCaseText("array_type_ineligible", caseArrayTypeIneligible())
+        + arcCaseText("epilogue_pair", caseEpiloguePair())
+        + arcCaseText("diamond_epilogue", caseDiamondEpilogue());
+        fs.mkdirAll(dir);
+        let r = fs.writeText(dir + "/arc_corpus", text, .Overwrite);
+        assert(r.isOk(), "arc dump write");
+        pass;
+    }
+}

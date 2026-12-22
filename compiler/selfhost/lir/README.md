@@ -1074,3 +1074,167 @@ extracted from an array fails with "payload of non-enum"
 (the usual param-typed helper pattern applies); the
 prelude-rename harness transform works because the dump
 prints the renamed enum name on both sides.
+
+## Survey of the optimization passes (phase 8g, recorded before coding)
+
+Dependency edges in the Rust crate at HEAD `b526721`, from the call
+sites in `opt.rs` (the pipeline) and the pass files' imports:
+
+- `opt.rs` runs, in order: `reach::shake_module_multi`, then per
+  function `escape::optimize_stack_allocations_with_blocked`
+  (blocked set from `escape::blocked_classes`), `sroa`, `accum`
+  (with `licm` facts + `perflint` receipts), `licm`, `bce`,
+  `arc_opt::eliminate_redundant_arc` (needs `licm::DominatorTree`
+  via `CfgFacts`), `tco`, `temp_sweep`, then
+  `escape::mark_local_arc`, then `perflint`. So `reach` runs
+  before everything and feeds the rest by shrinking the module;
+  `escape` runs twice (stack promotion early, ARC marking late);
+  `arc_opt` is the only consumer of `DominatorTree::dominates`
+  among the in-scope passes.
+- `escape.rs` depends on `opt::{instr_dst, instr_reads,
+  term_reads}` only. Its `fresh_array_roots` feeds `accum.rs` and
+  `loopdep.rs`; its `is_trivial_dtor` feeds `sroa.rs`. Both
+  consumers are deferred whole, so `freshArrayRoots` is ported as
+  a leaf API and verified directly.
+- `arc_opt.rs` depends on `opt::instr_dst` and
+  `licm::DominatorTree` (only `dominates(0, bi)` and
+  `compute_dominators`). No other licm surface is needed.
+- `reach.rs` depends only on `instr.rs` (`type_key`, `fn_id`,
+  `walk_instrs`).
+- `codegen_hash.rs` depends only on `instr.rs` and `sha2`. Its
+  sole consumer is the CLI build cache (`compiler/cli`), which
+  compares `module_salt` and per-function `fn_hash` strings, so
+  the values are the oracle: SHA-256 over a deterministic
+  little-endian byte stream (domain byte 1 for `fn_hash`, 2 for
+  `module_salt`, then every field in declaration order, maps in
+  `BTreeMap` order).
+- `asm_table.rs`: `lookup_all` is consumed by lowering (ported in
+  8f over the embedded kinds table) and by the LLVM backend in
+  `compiler/llvm` (outside this package). The singular `lookup`
+  (first match) has no callers anywhere in `compiler/`. The
+  `template` strings are consumed only by the LLVM backend's
+  asm emission. No pass-facing surface remains for a lir pass:
+  item 4 of the 8g boundary closes with no code.
+
+## Phase 8g boundary
+
+In, in land order (top-down, byte-verified per area, whole passes
+deferred rather than half-ported):
+
+1. `reach.rs` whole: `reachableSet`/`reachableSetMulti`/
+   `shakeModule`/`shakeModuleMulti` in `reach.rnx`, plus the
+   `ShakeStats` holder.
+2. `escape.rs` whole API: `computeEscapeStates`, `markLocalArc`,
+   `isTrivialDtor`, `blockedClasses`,
+   `analyzeStackAllocations[WithBlocked]`, `applyStackAllocations`,
+   `optimizeStackAllocations[WithBlocked]`, `freshArrayRoots` in
+   `escape.rnx`; and `arc_opt.rs` whole API: `analyzeArc`,
+   `applyArc`, `eliminateRedundantArc` in `redundant_arc.rnx`
+   (named to sort after `builder.rnx`; see stage-0 findings),
+   with the `licm.rs` dominator subset (`DominatorTree`,
+   `computeDominators`) in `cfg.rnx`. The LICM pass itself stays
+   deferred. `instr_dst` and a `callErrLocal` helper are added
+   to `reads.rnx` (the `opt.rs` helpers `escape`/`arc_opt`
+   actually call).
+3. `codegen_hash.rs` whole: `fnHash` and `moduleSalt` in
+   `codegen_hash.rnx`, accumulating the same byte stream and
+   hashing once with the stdlib SHA-256 (`sha256Hex`).
+4. `asm_table.rs` remainder: nothing to port (see survey).
+
+Out, still failing loud where they were (9x), named whole:
+`opt.rs` core pipeline and its passes (`sroa`, `licm` pass,
+`bce`, `accum`, `tco`, `temp_sweep`, `loopdep`, `perflint` pass
+logic, `parallel`).
+
+Representation notes: sets are growing `Array<Bool>` flag arrays
+indexed once per pass (no per-element map traffic); alias
+`Option<Local>` slots are `Int` with -1 for none;
+`computeEscapeStates` returns `Int` codes (-1 none, 0 NoEscape,
+1 Escapes) and `analyzeArc` returns flag arrays, so no nullable
+`Int` crosses a function boundary (existing stage-0 rule).
+Dominator rows are `Array<Bool>` instead of bitsets, with the
+same iterative intersection and the same unreachable-block
+result (`{b}`). `ShakeStats` is a two-field class.
+
+## Phase 8g results (reachability, escape + ARC, codegen hash)
+
+Landed: `reach.rnx` (1437 lines incl. the 8a-style evidence
+helpers), `escape.rnx` (2584), `cfg.rnx` (154),
+`redundant_arc.rnx` (2066), `codegen_hash.rnx` (1399) with
+`reads.rnx` gains (`instrDst`, `callErrLocal`). Tests:
+`tests/pass_reach.rnx` (168), `tests/pass_escape.rnx` (443),
+`tests/pass_arc.rnx` (390), `tests/pass_hash.rnx` (199),
+`tests/pass_corpus.rnx` (158). The Rust `#[cfg(test)]` suites
+for reach (5), escape (17) and arc_opt (4 tests + the
+differential corpus counts) and codegen_hash (4) are ported
+1:1 as always-on assertions, with the lowering-backed escape
+tests (`returned_objnew`, `any_param_narrowing`, the fresh-array
+source tests) covered in hand-built IR form here and in
+lowered form by the corpus below.
+
+Equivalence: gated dumps under `target/8g-out/` (`rnx-dumps/`
+vs `rust-dumps/` from a purpose-built oracle in
+`target/8g-out/oracle`, path dependencies on `compiler/lir` and
+`compiler/frontend`, dump format mirrored from `dump.rnx`).
+Byte-identical on both sides: the hand-built reach fixtures
+(transitive, iface, value-call), the escape object fixture
+(states line, after markLocalArc, after stack promotion), the
+nine-case ARC corpus (before/after dumps and retain/release
+counts), the hash fixture values (`fn_hash`/`module_salt`
+strings over the kitchen module: every `Lit` kind incl. a
+non-ASCII string and `UInt` max-bits, tuples, GenRef, pointer,
+foreign, namespace consts, all index maps), and the lowered
+corpus (f06 classes, f17 arrays/records, f23 closure, f40
+vecfloat, f42 threadpool) run through lower + shake + escape
+promotion + markLocalArc + ARC elision with dump, salt,
+per-function hashes and verify output compared at every stage.
+The generated 200-function biggen module is also identical
+after the full pass sequence. `rnx test --project lir` passes
+(40 tests: 8 pre-existing + 32 new).
+
+Perf (passes only, largest fixture = generated 200-function
+module, 10 iterations, lowering/clone outside the timer, dump
+outside): Rust oracle 278-573 µs total, rnx (JIT, gated
+`passPerfEvidence`) 12 ms total, roughly 25-40x slower, in line
+with the 16x lowering baseline order (the pass sequence here is
+dominated by per-function analyses over 200 small functions).
+
+Deviations specific to 8g: `verifyParallel`-style shortcuts are
+not needed; `analyzeArc` returns a flag array instead of a
+`BTreeSet<Local>` and `computeEscapeStates` returns `Int` codes
+instead of `Option<EscapeState>` (see representation notes).
+Optional-local hashing follows the sentinel-first rule:
+`CallData.err` uses the 8d `errSentinel` mirror, and
+class/enum deinit/dtor/parent resolve through the sentinel
+fields first, so lowering-produced modules hash correctly; a
+constructor-set optional local with value 0 (e.g. a
+hand-built `ThreadSpawn` closure local 0) still reads back as
+absent under the known JIT `Int?` pitfall and would hash as
+`None` where Rust hashes `Some(0)`. No fixture exercises that
+shape (the 8a evidence avoids it the same way), and emitting a
+wrong hash silently is avoided by keeping the limitation
+documented rather than guessed at. `DominatorTree` rows are
+`Bool` sets (see above).
+
+New stage-0 findings: a `.rnx` file that sorts before
+`builder.rnx` alphabetically and imports from `./instr`
+breaks JIT-subset resolution (`unresolved field in
+state.LowerState.init`) for the whole package, even when the
+file is a one-function stub; the ARC file is therefore named
+`redundant_arc.rnx`. Stacked switch cases do not share a body:
+each case needs its own statements ending in `pass;`/`return;`,
+including single-line cases, and a body shared by a stacked
+group silently applies only to the last case (this broke the
+ARC barrier clear-all group until it was rewritten as a
+value-returning kind helper). Switches inside loops over
+instructions, and nested switches binding payloads, trip
+`jit subset: mixed object copy` in the JIT; the affected
+disatches were reshaped to `instrTag` integer dispatch plus
+per-instruction helpers that take the instruction as a
+parameter, the same pattern as earlier phases. `var` is not a
+declaration keyword in rnx (use `let`); module-level functions
+exported through `lib.rnx` are plain `fn`, since `export fn`
+requires C-ABI signatures; an `Int?` local passed into the
+`PoolSubmit` constructor reads back garbage in the test
+harness, while the literal passed directly at construction is
+correct (the 8f ThreadSpawn finding, reconfirmed).

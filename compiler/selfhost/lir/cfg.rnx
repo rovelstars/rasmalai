@@ -1,0 +1,154 @@
+//! CFG facts subset ported from `compiler/lir/src/licm.rs` (phase 8g):
+//! `DominatorTree` and `compute_dominators`. The LICM pass itself stays
+//! deferred; `arc_opt.rs` is the consumer that needs dominators. The
+//! Rust bitsets become `Array<Bool>` rows with identical membership
+//! semantics.
+import {
+    Terminator,
+    Block,
+    Function,
+    CatchBinding
+} from "./instr";
+
+export class DominatorTree {
+    let dom: Array<Array<Bool>>;
+
+    init(dom: Array<Array<Bool>>) {
+        this.dom = dom;
+    }
+
+    fn dominates(a: Int, b: Int): Bool {
+        if b < 0 || b >= this.dom.length() {
+            return false;
+        }
+        if a < 0 || a >= this.dom[b].length() {
+            return false;
+        }
+        return this.dom[b][a];
+    }
+}
+
+fn cfgTermTargets(t: Terminator): Array<Int> {
+    let out: Array<Int> = [];
+    switch t {
+        case.Ret(_): return out;
+        case.Unreachable(_): return out;
+        case.Br(bb):
+        out.push(bb);
+        return out;
+        case.BrIf(_, _, thenBb, elseBb):
+        out.push(thenBb);
+        out.push(elseBb);
+        return out;
+        case.BrErr(_, _, catchBb, _, nextBb, _):
+        out.push(catchBb);
+        out.push(nextBb);
+        return out;
+        case.Switch(_, _, cases, defaultBb):
+        let i = 0;
+        while i < cases.length() {
+            out.push(cases[i].bb);
+            i = i + 1;
+        }
+        out.push(defaultBb);
+        return out;
+        case.Throw(_, _, catchB):
+        if catchB != null {
+            let cb = catchB as CatchBinding;
+            out.push(cb.bb);
+        }
+        return out;
+        case.Rethrow(_, _, catchBb2, _):
+        out.push(catchBb2);
+        return out;
+    }
+    pass;
+}
+
+fn computeDominators(func: Function): DominatorTree {
+    let n = func.blocks.length();
+    let preds: Array<Array<Int>> = [];
+    let pi = 0;
+    while pi < n {
+        let row: Array<Int> = [];
+        preds.push(row);
+        pi = pi + 1;
+    }
+    let bi = 0;
+    while bi < n {
+        let targets = cfgTermTargets(func.blocks[bi].term);
+        let ti = 0;
+        while ti < targets.length() {
+            let t = targets[ti];
+            if t >= 0 && t < n {
+                preds[t].push(bi);
+            }
+            ti = ti + 1;
+        }
+        bi = bi + 1;
+    }
+    let dom: Array<Array<Bool>> = [];
+    let di = 0;
+    while di < n {
+        let row2: Array<Bool> = [];
+        let wi = 0;
+        while wi < n {
+            row2.push(true);
+            wi = wi + 1;
+        }
+        dom.push(row2);
+        di = di + 1;
+    }
+    if n > 0 {
+        let wi2 = 0;
+        while wi2 < n {
+            dom[0][wi2] = false;
+            wi2 = wi2 + 1;
+        }
+        dom[0][0] = true;
+    }
+    let changed = true;
+    while changed {
+        changed = false;
+        let b = 1;
+        while b < n {
+            let next: Array<Bool> = [];
+            let wi3 = 0;
+            while wi3 < n {
+                if preds[b].length() == 0 {
+                    next.push(false);
+                } else {
+                    next.push(dom[preds[b][0]][wi3]);
+                }
+                wi3 = wi3 + 1;
+            }
+            let pj = 1;
+            while pj < preds[b].length() {
+                let prow = dom[preds[b][pj]];
+                let wi4 = 0;
+                while wi4 < n {
+                    if !prow[wi4] {
+                        next[wi4] = false;
+                    }
+                    wi4 = wi4 + 1;
+                }
+                pj = pj + 1;
+            }
+            next[b] = true;
+            let same = true;
+            let wi5 = 0;
+            while wi5 < n {
+                if next[wi5] != dom[b][wi5] {
+                    same = false;
+                }
+                wi5 = wi5 + 1;
+            }
+            if !same {
+                dom[b] = next;
+                changed = true;
+            }
+            b = b + 1;
+        }
+    }
+    return new DominatorTree(dom);
+}

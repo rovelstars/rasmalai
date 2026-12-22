@@ -1,0 +1,1437 @@
+//! Reachability shake, ported from `compiler/lir/src/reach.rs` (phase 8g).
+//! Sets are index arrays sized once per pass; the worklist is a stack
+//! pointer over a reused array because `Array.pop()` reads back garbage
+//! in the JIT. String sets are maps, snapshotted with `sortedKeys()`.
+import {
+    Instr,
+    Terminator,
+    SwitchPat,
+    SwitchCase,
+    CallTarget,
+    CallData,
+    LirType,
+    AsmOperand,
+    Module,
+    Function,
+    ClassDesc,
+    EnumDesc,
+    MethodRef,
+    TAG_OBJ,
+    TAG_ENUM,
+    TAG_ARRAY,
+    TAG_TUPLE,
+    TAG_GENREF,
+    lirTypeTag,
+    objNameOf,
+    enumIdOf,
+    innerOf,
+    tupleItemsOf,
+    genRefNameOf,
+    typeKey,
+    flattenInstrs,
+    callDataOf
+} from "./instr";
+import { Map } from "@std/collections";
+
+export class ShakeStats {
+    let kept: Int;
+    let dropped: Int;
+
+    init(kept: Int, dropped: Int) {
+        this.kept = kept;
+        this.dropped = dropped;
+    }
+}
+
+class ReachState {
+    let module: Module;
+    let reachable: Array<Bool>;
+    let worklist: Array<Int>;
+    let workSize: Int;
+    let scannedFns: Array<Bool>;
+    let scannedClasses: Array<Bool>;
+    let scannedEnums: Array<Bool>;
+    let refClasses: Array<Bool>;
+    let refEnums: Array<Bool>;
+    let refArrays: Map<String, Bool>;
+    let dynNames: Map<String, Bool>;
+    let unknownDyn: Map<String, Bool>;
+    let addressTaken: Array<Bool>;
+    let sawValueCall: Bool;
+
+    init(module: Module) {
+        this.module = module;
+        this.reachable = boolArray(module.functions.length());
+        this.worklist = [];
+        this.workSize = 0;
+        this.scannedFns = boolArray(module.functions.length());
+        this.scannedClasses = boolArray(module.classes.length());
+        this.scannedEnums = boolArray(module.enums.length());
+        this.refClasses = boolArray(module.classes.length());
+        this.refEnums = boolArray(module.enums.length());
+        this.refArrays = new Map<String, Bool>();
+        this.dynNames = new Map<String, Bool>();
+        this.unknownDyn = new Map<String, Bool>();
+        this.addressTaken = collectAddressTaken(module);
+        this.sawValueCall = false;
+    }
+}
+
+fn boolArray(n: Int): Array<Bool> {
+    let out: Array<Bool> = [];
+    let i = 0;
+    while i < n {
+        out.push(false);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn collectAddressTaken(module: Module): Array<Bool> {
+    let taken = boolArray(module.functions.length());
+    let i = 0;
+    while i < module.functions.length() {
+        let f = module.functions[i];
+        if f.isClosure {
+            taken[i] = true;
+        }
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let flat = flattenInstrs(f.blocks[bi].instrs);
+            let ii = 0;
+            while ii < flat.length() {
+                let ins: Instr = flat[ii];
+                switch ins {
+                    case.ClosureNew(_, _, funcId, _, _, _):
+                    if funcId >= 0 && funcId < taken.length() {
+                        taken[funcId] = true;
+                    }
+                    pass;
+                    case.Const(_, _, _):
+                    pass;
+                    case.Copy(_, _, _):
+                    pass;
+                    case.Call(_):
+                    pass;
+                    case.Defer(_, _):
+                    pass;
+                    case.ThreadSpawn(_, _, _, _, _):
+                    pass;
+                    case.PoolSubmit(_, _, _, _, _, _, _):
+                    pass;
+                    case.PoolParallelFor(_, _, _, _, _, _, _):
+                    pass;
+                    case.InlineAsm(_):
+                    pass;
+                    case.ObjNew(_, _, _, _):
+                    pass;
+                    case.EnumNew(_, _, _, _, _):
+                    pass;
+                    case.ThreadJoin(_, _, _):
+                    pass;
+                    case.PoolInit(_, _, _, _):
+                    pass;
+                    case.GenRefOf(_, _, _):
+                    pass;
+                    case.StaticLoad(_, _, _):
+                    pass;
+                    case.ArrayNew(_, _, _, _):
+                    pass;
+                    case.AsmLabel(_, _):
+                    pass;
+                    case.Cast(_, _, _):
+                    pass;
+                    case.Convert(_, _, _, _):
+                    pass;
+                    case.Arith(_, _, _, _, _, _):
+                    pass;
+                    case.Fma(_, _, _, _, _):
+                    pass;
+                    case.Cmp(_, _, _, _, _, _):
+                    pass;
+                    case.Not(_, _, _):
+                    pass;
+                    case.Neg(_, _, _, _):
+                    pass;
+                    case.Concat(_, _, _, _):
+                    pass;
+                    case.ToStr(_, _, _):
+                    pass;
+                    case.Range(_, _, _, _, _):
+                    pass;
+                    case.Stride(_, _, _, _):
+                    pass;
+                    case.ArrayPush(_, _, _, _):
+                    pass;
+                    case.ArrayPop(_, _, _):
+                    pass;
+                    case.ArrayLen(_, _, _):
+                    pass;
+                    case.ArrayGet(_, _, _, _, _, _):
+                    pass;
+                    case.ArraySet(_, _, _, _, _, _):
+                    pass;
+                    case.ObjNewArena(_, _, _, _, _):
+                    pass;
+                    case.StackAlloc(_, _, _, _):
+                    pass;
+                    case.EnumPayload(_, _, _, _):
+                    pass;
+                    case.EnumTag(_, _, _):
+                    pass;
+                    case.Extract(_, _, _, _, _):
+                    pass;
+                    case.AddrOf(_, _, _):
+                    pass;
+                    case.PtrLoad(_, _, _, _):
+                    pass;
+                    case.PtrStore(_, _, _, _):
+                    pass;
+                    case.RangeLo(_, _, _):
+                    pass;
+                    case.RangeHi(_, _, _):
+                    pass;
+                    case.RangeStep(_, _, _):
+                    pass;
+                    case.GetField(_, _, _, _):
+                    pass;
+                    case.GetFieldByName(_, _, _, _):
+                    pass;
+                    case.SetField(_, _, _, _):
+                    pass;
+                    case.SetFieldByName(_, _, _, _):
+                    pass;
+                    case.GenRefEmpty(_, _):
+                    pass;
+                    case.GenRefGet(_, _, _):
+                    pass;
+                    case.GenRefInvalidate(_, _):
+                    pass;
+                    case.PoolJoin(_, _):
+                    pass;
+                    case.PoolShutdown(_, _):
+                    pass;
+                    case.VecNew(_, _, _, _, _, _, _):
+                    pass;
+                    case.VecSplat(_, _, _, _):
+                    pass;
+                    case.VecExtract(_, _, _, _):
+                    pass;
+                    case.VecInsert(_, _, _, _, _):
+                    pass;
+                    case.VecArith(_, _, _, _, _, _):
+                    pass;
+                    case.VecUnary(_, _, _, _):
+                    pass;
+                    case.VecDot(_, _, _, _):
+                    pass;
+                    case.ReleaseField(_, _, _, _):
+                    pass;
+                    case.Retain(_, _, _):
+                    pass;
+                    case.Release(_, _, _):
+                    pass;
+                    case.ReleaseAs(_, _, _, _):
+                    pass;
+                    case.RunDefers(_, _):
+                    pass;
+                    case.Assert(_, _, _):
+                    pass;
+                    case.Panic(_, _):
+                    pass;
+                    case.StaticStore(_, _, _):
+                    pass;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        i = i + 1;
+    }
+    return taken;
+}
+
+fn reachMark(st: ReachState, id: Int): Bool {
+    if id >= 0 && id < st.module.functions.length() && !st.reachable[id] {
+        st.reachable[id] = true;
+        if st.workSize < st.worklist.length() {
+            st.worklist[st.workSize] = id;
+        } else {
+            st.worklist.push(id);
+        }
+        st.workSize = st.workSize + 1;
+        return true;
+    }
+    return false;
+}
+
+fn reachPop(st: ReachState): Int {
+    if st.workSize <= 0 {
+        return -1;
+    }
+    st.workSize = st.workSize - 1;
+    return st.worklist[st.workSize];
+}
+
+fn classParentOf(cls: ClassDesc): Int {
+    if cls.parentSentinel >= 0 {
+        return cls.parentSentinel;
+    }
+    if cls.parent == null {
+        return -1;
+    }
+    return cls.parent as Int;
+}
+
+fn classDeinitOf(cls: ClassDesc): Int {
+    if cls.deinitSentinel >= 0 {
+        return cls.deinitSentinel;
+    }
+    if cls.deinitFn == null {
+        return -1;
+    }
+    return cls.deinitFn as Int;
+}
+
+fn classDtorOf(cls: ClassDesc): Int {
+    if cls.dtorSentinel >= 0 {
+        return cls.dtorSentinel;
+    }
+    if cls.dtor == null {
+        return -1;
+    }
+    return cls.dtor as Int;
+}
+
+fn enumDtorOf(en: EnumDesc): Int {
+    if en.dtorSentinel >= 0 {
+        return en.dtorSentinel;
+    }
+    if en.dtor == null {
+        return -1;
+    }
+    return en.dtor as Int;
+}
+
+fn ifaceImplId(module: Module, ci: Int, name: String): Int {
+    let cur = ci;
+    while cur >= 0 && cur < module.classes.length() {
+        let cls = module.classes[cur];
+        if cls.methods.has(name) {
+            let mr = cls.methods.get(name) as MethodRef;
+            return mr.id;
+        }
+        cur = classParentOf(cls);
+    }
+    return -1;
+}
+
+fn reachRootsMulti(st: ReachState, entries: Array<String>): Void {
+    let module = st.module;
+    let ei = 0;
+    while ei < entries.length() {
+        let id = module.fnId(entries[ei]);
+        if id >= 0 {
+            reachMark(st, id);
+        }
+        ei = ei + 1;
+    }
+    let i = 0;
+    while i < module.functions.length() {
+        if module.functions[i].isPub {
+            reachMark(st, i);
+        }
+        i = i + 1;
+    }
+    let ci = 0;
+    while ci < module.classes.length() {
+        let cls = module.classes[ci];
+        let ifaces: Array<Int> = [];
+        let ii = 0;
+        while ii < cls.ifaces.length() {
+            ifaces.push(cls.ifaces[ii]);
+            ii = ii + 1;
+        }
+        let fi2 = 0;
+        while fi2 < ifaces.length() {
+            let ifaceId = ifaces[fi2];
+            if ifaceId >= 0 && ifaceId < module.interfaces.length() {
+                let iface = module.interfaces[ifaceId];
+                let mi = 0;
+                while mi < iface.methods.length() {
+                    let mid = ifaceImplId(module, ci, iface.methods[mi].name);
+                    if mid >= 0 {
+                        reachMark(st, mid);
+                    }
+                    mi = mi + 1;
+                }
+            }
+            fi2 = fi2 + 1;
+        }
+        ci = ci + 1;
+    }
+}
+
+fn markIns(st: ReachState, ins: Instr): Bool {
+    let progress = false;
+    switch ins {
+        case.Call(call):
+        let tgt: CallTarget = call.target;
+        switch tgt {
+            case.Fn(fid):
+            if reachMark(st, fid) {
+                progress = true;
+            }
+            pass;
+            case.Method(_, mid):
+            if reachMark(st, mid) {
+                progress = true;
+            }
+            pass;
+            case.Dyn(_, _):
+            pass;
+            case.Value(_):
+            pass;
+            case.Builtin(_):
+            pass;
+            case.Foreign(_, _):
+            pass;
+        }
+        pass;
+        case.ThreadSpawn(_, _, funcId, _, _):
+        if reachMark(st, funcId) {
+            progress = true;
+        }
+        pass;
+        case.PoolSubmit(_, _, funcId, _, _, _, _):
+        if reachMark(st, funcId) {
+            progress = true;
+        }
+        pass;
+        case.PoolParallelFor(_, _, funcId, _, _, _, _):
+        if reachMark(st, funcId) {
+            progress = true;
+        }
+        pass;
+        case.ClosureNew(_, _, funcId, _, _, _):
+        if reachMark(st, funcId) {
+            progress = true;
+        }
+        pass;
+        case.InlineAsm(data):
+        let oi = 0;
+        while oi < data.operands.length() {
+            let op: AsmOperand = data.operands[oi];
+            switch op {
+                case.Sym(symName):
+                let sid = st.module.fnId(symName);
+                if sid >= 0 && reachMark(st, sid) {
+                    progress = true;
+                }
+                pass;
+                case.Reg(_, _, _, _, _):
+                pass;
+                case.Imm(_):
+                pass;
+                case.Mem(_):
+                pass;
+                case.Label(_):
+                pass;
+            }
+            oi = oi + 1;
+        }
+        pass;
+        case.Defer(_, body):
+        let ni = 0;
+        while ni < body.length() {
+            if markIns(st, body[ni]) {
+                progress = true;
+            }
+            ni = ni + 1;
+        }
+        pass;
+        case.Const(_, _, _):
+        pass;
+        case.Copy(_, _, _):
+        pass;
+        case.Cast(_, _, _):
+        pass;
+        case.Convert(_, _, _, _):
+        pass;
+        case.Arith(_, _, _, _, _, _):
+        pass;
+        case.Fma(_, _, _, _, _):
+        pass;
+        case.Cmp(_, _, _, _, _, _):
+        pass;
+        case.Not(_, _, _):
+        pass;
+        case.Neg(_, _, _, _):
+        pass;
+        case.Concat(_, _, _, _):
+        pass;
+        case.ToStr(_, _, _):
+        pass;
+        case.Range(_, _, _, _, _):
+        pass;
+        case.Stride(_, _, _, _):
+        pass;
+        case.ArrayNew(_, _, _, _):
+        pass;
+        case.ArrayPush(_, _, _, _):
+        pass;
+        case.ArrayPop(_, _, _):
+        pass;
+        case.ArrayLen(_, _, _):
+        pass;
+        case.ArrayGet(_, _, _, _, _, _):
+        pass;
+        case.ArraySet(_, _, _, _, _, _):
+        pass;
+        case.ObjNew(_, _, _, _):
+        pass;
+        case.ObjNewArena(_, _, _, _, _):
+        pass;
+        case.StackAlloc(_, _, _, _):
+        pass;
+        case.EnumNew(_, _, _, _, _):
+        pass;
+        case.EnumPayload(_, _, _, _):
+        pass;
+        case.EnumTag(_, _, _):
+        pass;
+        case.Extract(_, _, _, _, _):
+        pass;
+        case.AddrOf(_, _, _):
+        pass;
+        case.PtrLoad(_, _, _, _):
+        pass;
+        case.PtrStore(_, _, _, _):
+        pass;
+        case.RangeLo(_, _, _):
+        pass;
+        case.RangeHi(_, _, _):
+        pass;
+        case.RangeStep(_, _, _):
+        pass;
+        case.GetField(_, _, _, _):
+        pass;
+        case.GetFieldByName(_, _, _, _):
+        pass;
+        case.SetField(_, _, _, _):
+        pass;
+        case.SetFieldByName(_, _, _, _):
+        pass;
+        case.GenRefOf(_, _, _):
+        pass;
+        case.GenRefEmpty(_, _):
+        pass;
+        case.GenRefGet(_, _, _):
+        pass;
+        case.GenRefInvalidate(_, _):
+        pass;
+        case.ThreadJoin(_, _, _):
+        pass;
+        case.PoolInit(_, _, _, _):
+        pass;
+        case.PoolJoin(_, _):
+        pass;
+        case.PoolShutdown(_, _):
+        pass;
+        case.VecNew(_, _, _, _, _, _, _):
+        pass;
+        case.VecSplat(_, _, _, _):
+        pass;
+        case.VecExtract(_, _, _, _):
+        pass;
+        case.VecInsert(_, _, _, _, _):
+        pass;
+        case.VecArith(_, _, _, _, _, _):
+        pass;
+        case.VecUnary(_, _, _, _):
+        pass;
+        case.VecDot(_, _, _, _):
+        pass;
+        case.ReleaseField(_, _, _, _):
+        pass;
+        case.Retain(_, _, _):
+        pass;
+        case.Release(_, _, _):
+        pass;
+        case.ReleaseAs(_, _, _, _):
+        pass;
+        case.RunDefers(_, _):
+        pass;
+        case.Assert(_, _, _):
+        pass;
+        case.Panic(_, _):
+        pass;
+        case.StaticLoad(_, _, _):
+        pass;
+        case.StaticStore(_, _, _):
+        pass;
+        case.AsmLabel(_, _):
+        pass;
+    }
+    return progress;
+}
+
+fn collectTypeRefs(st: ReachState, ty: LirType): Void {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_OBJ {
+        let n = objNameOf(ty);
+        let ci = st.module.classIndex.get(n);
+        if ci != null {
+            st.refClasses[ci as Int] = true;
+        }
+        return;
+    }
+    if tag == TAG_ENUM {
+        let eid = enumIdOf(ty);
+        if eid >= 0 && eid < st.refEnums.length() {
+            st.refEnums[eid] = true;
+        }
+        return;
+    }
+    if tag == TAG_ARRAY {
+        let inner = innerOf(ty);
+        st.refArrays.set(typeKey(inner), true);
+        collectTypeRefs(st, inner);
+        return;
+    }
+    if tag == TAG_TUPLE {
+        let items = tupleItemsOf(ty);
+        let i = 0;
+        while i < items.length() {
+            collectTypeRefs(st, items[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    if tag == TAG_GENREF {
+        let n2 = genRefNameOf(ty);
+        if n2 != "" {
+            let ci2 = st.module.classIndex.get(n2);
+            if ci2 != null {
+                st.refClasses[ci2 as Int] = true;
+            }
+        }
+        return;
+    }
+}
+
+fn scanIns(st: ReachState, f: Function, ins: Instr): Void {
+    switch ins {
+        case.ObjNew(_, _, classId, _):
+        if classId >= 0 && classId < st.refClasses.length() {
+            st.refClasses[classId] = true;
+        }
+        pass;
+        case.ObjNewArena(_, _, classId, _, _):
+        if classId >= 0 && classId < st.refClasses.length() {
+            st.refClasses[classId] = true;
+        }
+        pass;
+        case.StackAlloc(_, _, classId, _):
+        if classId >= 0 && classId < st.refClasses.length() {
+            st.refClasses[classId] = true;
+        }
+        pass;
+        case.EnumNew(_, _, enuId, _, _):
+        if enuId >= 0 && enuId < st.refEnums.length() {
+            st.refEnums[enuId] = true;
+        }
+        pass;
+        case.Call(call):
+        scanCallTarget(st, f, call.target);
+        pass;
+        case.Defer(_, body):
+        let ni = 0;
+        while ni < body.length() {
+            scanIns(st, f, body[ni]);
+            ni = ni + 1;
+        }
+        pass;
+        case.Const(_, _, _):
+        pass;
+        case.Copy(_, _, _):
+        pass;
+        case.Cast(_, _, _):
+        pass;
+        case.Convert(_, _, _, _):
+        pass;
+        case.Arith(_, _, _, _, _, _):
+        pass;
+        case.Fma(_, _, _, _, _):
+        pass;
+        case.Cmp(_, _, _, _, _, _):
+        pass;
+        case.Not(_, _, _):
+        pass;
+        case.Neg(_, _, _, _):
+        pass;
+        case.Concat(_, _, _, _):
+        pass;
+        case.ToStr(_, _, _):
+        pass;
+        case.Range(_, _, _, _, _):
+        pass;
+        case.Stride(_, _, _, _):
+        pass;
+        case.ArrayNew(_, _, _, _):
+        pass;
+        case.ArrayPush(_, _, _, _):
+        pass;
+        case.ArrayPop(_, _, _):
+        pass;
+        case.ArrayLen(_, _, _):
+        pass;
+        case.ArrayGet(_, _, _, _, _, _):
+        pass;
+        case.ArraySet(_, _, _, _, _, _):
+        pass;
+        case.EnumPayload(_, _, _, _):
+        pass;
+        case.EnumTag(_, _, _):
+        pass;
+        case.Extract(_, _, _, _, _):
+        pass;
+        case.AddrOf(_, _, _):
+        pass;
+        case.PtrLoad(_, _, _, _):
+        pass;
+        case.PtrStore(_, _, _, _):
+        pass;
+        case.RangeLo(_, _, _):
+        pass;
+        case.RangeHi(_, _, _):
+        pass;
+        case.RangeStep(_, _, _):
+        pass;
+        case.GetField(_, _, _, _):
+        pass;
+        case.GetFieldByName(_, _, _, _):
+        pass;
+        case.SetField(_, _, _, _):
+        pass;
+        case.SetFieldByName(_, _, _, _):
+        pass;
+        case.ClosureNew(_, _, _, _, _, _):
+        pass;
+        case.GenRefOf(_, _, _):
+        pass;
+        case.GenRefEmpty(_, _):
+        pass;
+        case.GenRefGet(_, _, _):
+        pass;
+        case.GenRefInvalidate(_, _):
+        pass;
+        case.ThreadSpawn(_, _, _, _, _):
+        pass;
+        case.ThreadJoin(_, _, _):
+        pass;
+        case.PoolInit(_, _, _, _):
+        pass;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        pass;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        pass;
+        case.PoolJoin(_, _):
+        pass;
+        case.PoolShutdown(_, _):
+        pass;
+        case.VecNew(_, _, _, _, _, _, _):
+        pass;
+        case.VecSplat(_, _, _, _):
+        pass;
+        case.VecExtract(_, _, _, _):
+        pass;
+        case.VecInsert(_, _, _, _, _):
+        pass;
+        case.VecArith(_, _, _, _, _, _):
+        pass;
+        case.VecUnary(_, _, _, _):
+        pass;
+        case.VecDot(_, _, _, _):
+        pass;
+        case.ReleaseField(_, _, _, _):
+        pass;
+        case.Retain(_, _, _):
+        pass;
+        case.Release(_, _, _):
+        pass;
+        case.ReleaseAs(_, _, _, _):
+        pass;
+        case.RunDefers(_, _):
+        pass;
+        case.Assert(_, _, _):
+        pass;
+        case.Panic(_, _):
+        pass;
+        case.StaticLoad(_, _, _):
+        pass;
+        case.StaticStore(_, _, _):
+        pass;
+        case.InlineAsm(_):
+        pass;
+        case.AsmLabel(_, _):
+        pass;
+    }
+}
+
+fn scanCallTarget(st: ReachState, f: Function, tgt: CallTarget): Void {
+    switch tgt {
+        case.Method(classId, _):
+        if classId >= 0 && classId < st.refClasses.length() {
+            st.refClasses[classId] = true;
+        }
+        pass;
+        case.Dyn(obj, method):
+        st.dynNames.set(method, true);
+        let handled = false;
+        if obj >= 0 && obj < f.locals.length() {
+            let lt = f.locals[obj];
+            if lirTypeTag(lt) == TAG_OBJ {
+                handled = true;
+                let n = objNameOf(lt);
+                let ci = st.module.classIndex.get(n);
+                if ci != null {
+                    st.refClasses[ci as Int] = true;
+                } else {
+                    st.unknownDyn.set(method, true);
+                }
+            }
+        }
+        if !handled {
+            st.unknownDyn.set(method, true);
+        }
+        pass;
+        case.Value(_):
+        st.sawValueCall = true;
+        pass;
+        case.Fn(_):
+        pass;
+        case.Builtin(_):
+        pass;
+        case.Foreign(_, _):
+        pass;
+    }
+}
+
+fn scanFn(st: ReachState, fi: Int): Void {
+    let module = st.module;
+    if fi < 0 || fi >= module.functions.length() {
+        return;
+    }
+    let f = module.functions[fi];
+    let ti = 0;
+    while ti < f.params.length() {
+        collectTypeRefs(st, f.params[ti]);
+        ti = ti + 1;
+    }
+    ti = 0;
+    while ti < f.sigParams.length() {
+        collectTypeRefs(st, f.sigParams[ti]);
+        ti = ti + 1;
+    }
+    collectTypeRefs(st, f.ret);
+    ti = 0;
+    while ti < f.locals.length() {
+        collectTypeRefs(st, f.locals[ti]);
+        ti = ti + 1;
+    }
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let block = f.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            scanIns(st, f, block.instrs[ii]);
+            ii = ii + 1;
+        }
+        let term: Terminator = block.term;
+        switch term {
+            case.Switch(_, _, cases, _):
+            scanSwitchCases(st, cases);
+            pass;
+            case.Ret(_):
+            pass;
+            case.Br(_):
+            pass;
+            case.BrIf(_, _, _, _):
+            pass;
+            case.BrErr(_, _, _, _, _, _):
+            pass;
+            case.Throw(_, _, _):
+            pass;
+            case.Rethrow(_, _, _, _):
+            pass;
+            case.Unreachable(_):
+            pass;
+        }
+        bi = bi + 1;
+    }
+}
+
+fn scanSwitchCases(st: ReachState, cases: Array<SwitchCase>): Void {
+    let module = st.module;
+    let i = 0;
+    while i < cases.length() {
+        let c = cases[i];
+        let pat: SwitchPat = c.pat;
+        switch pat {
+            case.Enum(enuId, _):
+            if enuId >= 0 && enuId < st.refEnums.length() {
+                st.refEnums[enuId] = true;
+            }
+            pass;
+            case.Is(tagName, _, _):
+            let cix = module.classIndex.get(tagName);
+            if cix != null {
+                st.refClasses[cix as Int] = true;
+            } else {
+                let iix = module.interfaceIndex.get(tagName);
+                if iix != null {
+                    let ifaceId = iix as Int;
+                    let ci = 0;
+                    while ci < module.classes.length() {
+                        if intContains(module.classes[ci].ifaces, ifaceId) {
+                            st.refClasses[ci] = true;
+                        }
+                        ci = ci + 1;
+                    }
+                }
+            }
+            pass;
+            case.Int(_):
+            pass;
+            case.Range(_, _, _):
+            pass;
+        }
+        i = i + 1;
+    }
+}
+
+fn intContains(xs: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn expandTypes(st: ReachState): Bool {
+    let progress = false;
+    let module = st.module;
+    let ci = 0;
+    while ci < st.refClasses.length() {
+        if st.refClasses[ci] && !st.scannedClasses[ci] {
+            st.scannedClasses[ci] = true;
+            if ci < module.classes.length() {
+                let cls = module.classes[ci];
+                let par = classParentOf(cls);
+                if par >= 0 && par < st.refClasses.length() {
+                    st.refClasses[par] = true;
+                }
+                let fi = 0;
+                while fi < cls.fields.length() {
+                    collectTypeRefs(st, cls.fields[fi].ty);
+                    fi = fi + 1;
+                }
+            }
+        }
+        ci = ci + 1;
+    }
+    let ei = 0;
+    while ei < st.refEnums.length() {
+        if st.refEnums[ei] && !st.scannedEnums[ei] {
+            st.scannedEnums[ei] = true;
+            if ei < module.enums.length() {
+                let en = module.enums[ei];
+                let vi = 0;
+                while vi < en.variants.length() {
+                    let pi = 0;
+                    while pi < en.variants[vi].payload.length() {
+                        collectTypeRefs(st, en.variants[vi].payload[pi]);
+                        pi = pi + 1;
+                    }
+                    vi = vi + 1;
+                }
+            }
+        }
+        ei = ei + 1;
+    }
+    let dynKeys = st.dynNames.sortedKeys();
+    ci = 0;
+    while ci < st.refClasses.length() {
+        if st.refClasses[ci] && ci < module.classes.length() {
+            let cls = module.classes[ci];
+            let deinitId = classDeinitOf(cls);
+            if deinitId >= 0 && reachMark(st, deinitId) {
+                progress = true;
+            }
+            let dtorId = classDtorOf(cls);
+            if dtorId >= 0 && reachMark(st, dtorId) {
+                progress = true;
+            }
+            let di = 0;
+            while di < dynKeys.length() {
+                let nm = dynKeys[di];
+                if cls.methods.has(nm) {
+                    let mr = cls.methods.get(nm) as MethodRef;
+                    if reachMark(st, mr.id) {
+                        progress = true;
+                    }
+                }
+                di = di + 1;
+            }
+        }
+        ci = ci + 1;
+    }
+    ei = 0;
+    while ei < st.refEnums.length() {
+        if st.refEnums[ei] && ei < module.enums.length() {
+            let did = enumDtorOf(module.enums[ei]);
+            if did >= 0 && reachMark(st, did) {
+                progress = true;
+            }
+        }
+        ei = ei + 1;
+    }
+    let arrKeys = st.refArrays.sortedKeys();
+    let ai = 0;
+    while ai < arrKeys.length() {
+        let key = arrKeys[ai];
+        if module.arrayDtors.has(key) {
+            let did2 = module.arrayDtors.get(key) as Int;
+            if reachMark(st, did2) {
+                progress = true;
+            }
+        }
+        ai = ai + 1;
+    }
+    return progress;
+}
+
+fn reachClosure(st: ReachState): Void {
+    while true {
+        let progress = false;
+        let fi = reachPop(st);
+        while fi >= 0 {
+            if fi < st.module.functions.length() {
+                let f = st.module.functions[fi];
+                let bi = 0;
+                while bi < f.blocks.length() {
+                    let ii = 0;
+                    while ii < f.blocks[bi].instrs.length() {
+                        if markIns(st, f.blocks[bi].instrs[ii]) {
+                            progress = true;
+                        }
+                        ii = ii + 1;
+                    }
+                    bi = bi + 1;
+                }
+            }
+            fi = reachPop(st);
+        }
+        let ri = 0;
+        while ri < st.reachable.length() {
+            if st.reachable[ri] && !st.scannedFns[ri] {
+                st.scannedFns[ri] = true;
+                scanFn(st, ri);
+            }
+            ri = ri + 1;
+        }
+        if expandTypes(st) {
+            progress = true;
+        }
+        if st.sawValueCall {
+            let ti = 0;
+            while ti < st.addressTaken.length() {
+                if st.addressTaken[ti] && reachMark(st, ti) {
+                    progress = true;
+                }
+                ti = ti + 1;
+            }
+        }
+        let unknownKeys = st.unknownDyn.sortedKeys();
+        let ui = 0;
+        while ui < unknownKeys.length() {
+            let nm = unknownKeys[ui];
+            let ci = 0;
+            while ci < st.refClasses.length() {
+                if st.refClasses[ci] && ci < st.module.classes.length() {
+                    let cls = st.module.classes[ci];
+                    if cls.methods.has(nm) {
+                        let mr = cls.methods.get(nm) as MethodRef;
+                        if reachMark(st, mr.id) {
+                            progress = true;
+                        }
+                    }
+                }
+                ci = ci + 1;
+            }
+            ui = ui + 1;
+        }
+        if !progress {
+            break;
+        }
+    }
+}
+
+fn reachableSet(module: Module, entry: String, isLibrary: Bool): Array<Bool> {
+    let entries: Array<String> = [entry];
+    return reachableSetMulti(module, entries, isLibrary);
+}
+
+fn reachableSetMulti(module: Module, entries: Array<String>, isLibrary: Bool): Array<Bool> {
+    let st = new ReachState(module);
+    reachRootsMulti(st, entries);
+    let anyReach = false;
+    let i = 0;
+    while i < st.reachable.length() {
+        if st.reachable[i] {
+            anyReach = true;
+        }
+        i = i + 1;
+    }
+    if !anyReach {
+        let all: Array<Bool> = [];
+        let j = 0;
+        while j < module.functions.length() {
+            all.push(true);
+            j = j + 1;
+        }
+        return all;
+    }
+    reachClosure(st);
+    return st.reachable;
+}
+
+fn mapGet(mapArr: Array<Int>, id: Int): Int {
+    if id >= 0 && id < mapArr.length() {
+        return mapArr[id];
+    }
+    return -1;
+}
+
+fn remapIns(ins: Instr, mapArr: Array<Int>): Instr {
+    switch ins {
+        case.Call(call):
+        let tgt: CallTarget = call.target;
+        switch tgt {
+            case.Fn(fid):
+            call.target = CallTarget.Fn(mapGet(mapArr, fid));
+            return ins;
+            case.Method(classId, mid):
+            call.target = CallTarget.Method(classId, mapGet(mapArr, mid));
+            return ins;
+            case.Dyn(_, _):
+            return ins;
+            case.Value(_):
+            return ins;
+            case.Builtin(_):
+            return ins;
+            case.Foreign(_, _):
+            return ins;
+        }
+        return ins;
+        case.ThreadSpawn(sp, dst, funcId, argLocal, extra):
+        let nf = funcId;
+        if funcId != -1 {
+            nf = mapGet(mapArr, funcId);
+        }
+        return Instr.ThreadSpawn(sp, dst, nf, argLocal, extra);
+        case.PoolSubmit(sp, dst, funcId, poolLocal, argLocal, sizeLocal, extra):
+        let nf2 = funcId;
+        if funcId != -1 {
+            nf2 = mapGet(mapArr, funcId);
+        }
+        return Instr.PoolSubmit(sp, dst, nf2, poolLocal, argLocal, sizeLocal, extra);
+        case.PoolParallelFor(sp, dst, funcId, poolLocal, lo, hi, argLocal):
+        let nf3 = funcId;
+        if funcId != -1 {
+            nf3 = mapGet(mapArr, funcId);
+        }
+        return Instr.PoolParallelFor(sp, dst, nf3, poolLocal, lo, hi, argLocal);
+        case.ClosureNew(sp, dst, funcId, caps, decay, decayThis):
+        return Instr.ClosureNew(sp, dst, mapGet(mapArr, funcId), caps, decay, decayThis);
+        case.Defer(sp, body):
+        let newBody: Array<Instr> = [];
+        let bi2 = 0;
+        while bi2 < body.length() {
+            newBody.push(remapIns(body[bi2], mapArr));
+            bi2 = bi2 + 1;
+        }
+        return Instr.Defer(sp, newBody);
+        case.Const(_, _, _):
+        return ins;
+        case.Copy(_, _, _):
+        return ins;
+        case.Cast(_, _, _):
+        return ins;
+        case.Convert(_, _, _, _):
+        return ins;
+        case.Arith(_, _, _, _, _, _):
+        return ins;
+        case.Fma(_, _, _, _, _):
+        return ins;
+        case.Cmp(_, _, _, _, _, _):
+        return ins;
+        case.Not(_, _, _):
+        return ins;
+        case.Neg(_, _, _, _):
+        return ins;
+        case.Concat(_, _, _, _):
+        return ins;
+        case.ToStr(_, _, _):
+        return ins;
+        case.Range(_, _, _, _, _):
+        return ins;
+        case.Stride(_, _, _, _):
+        return ins;
+        case.ArrayNew(_, _, _, _):
+        return ins;
+        case.ArrayPush(_, _, _, _):
+        return ins;
+        case.ArrayPop(_, _, _):
+        return ins;
+        case.ArrayLen(_, _, _):
+        return ins;
+        case.ArrayGet(_, _, _, _, _, _):
+        return ins;
+        case.ArraySet(_, _, _, _, _, _):
+        return ins;
+        case.ObjNew(_, _, _, _):
+        return ins;
+        case.ObjNewArena(_, _, _, _, _):
+        return ins;
+        case.StackAlloc(_, _, _, _):
+        return ins;
+        case.EnumNew(_, _, _, _, _):
+        return ins;
+        case.EnumPayload(_, _, _, _):
+        return ins;
+        case.EnumTag(_, _, _):
+        return ins;
+        case.Extract(_, _, _, _, _):
+        return ins;
+        case.AddrOf(_, _, _):
+        return ins;
+        case.PtrLoad(_, _, _, _):
+        return ins;
+        case.PtrStore(_, _, _, _):
+        return ins;
+        case.RangeLo(_, _, _):
+        return ins;
+        case.RangeHi(_, _, _):
+        return ins;
+        case.RangeStep(_, _, _):
+        return ins;
+        case.GetField(_, _, _, _):
+        return ins;
+        case.GetFieldByName(_, _, _, _):
+        return ins;
+        case.SetField(_, _, _, _):
+        return ins;
+        case.SetFieldByName(_, _, _, _):
+        return ins;
+        case.GenRefOf(_, _, _):
+        return ins;
+        case.GenRefEmpty(_, _):
+        return ins;
+        case.GenRefGet(_, _, _):
+        return ins;
+        case.GenRefInvalidate(_, _):
+        return ins;
+        case.ThreadJoin(_, _, _):
+        return ins;
+        case.PoolInit(_, _, _, _):
+        return ins;
+        case.PoolJoin(_, _):
+        return ins;
+        case.PoolShutdown(_, _):
+        return ins;
+        case.VecNew(_, _, _, _, _, _, _):
+        return ins;
+        case.VecSplat(_, _, _, _):
+        return ins;
+        case.VecExtract(_, _, _, _):
+        return ins;
+        case.VecInsert(_, _, _, _, _):
+        return ins;
+        case.VecArith(_, _, _, _, _, _):
+        return ins;
+        case.VecUnary(_, _, _, _):
+        return ins;
+        case.VecDot(_, _, _, _):
+        return ins;
+        case.ReleaseField(_, _, _, _):
+        return ins;
+        case.Retain(_, _, _):
+        return ins;
+        case.Release(_, _, _):
+        return ins;
+        case.ReleaseAs(_, _, _, _):
+        return ins;
+        case.RunDefers(_, _):
+        return ins;
+        case.Assert(_, _, _):
+        return ins;
+        case.Panic(_, _):
+        return ins;
+        case.StaticLoad(_, _, _):
+        return ins;
+        case.StaticStore(_, _, _):
+        return ins;
+        case.InlineAsm(_):
+        return ins;
+        case.AsmLabel(_, _):
+        return ins;
+    }
+}
+
+fn optIntOf(v: Int): Int? {
+    let r: Int? = null;
+    if v >= 0 {
+        r = v;
+    }
+    return r;
+}
+
+fn shakeModule(module: Module, entry: String, isLibrary: Bool): ShakeStats {
+    let entries: Array<String> = [entry];
+    return shakeModuleMulti(module, entries, isLibrary);
+}
+
+fn shakeModuleMulti(module: Module, entries: Array<String>, isLibrary: Bool): ShakeStats {
+    let reachable = reachableSetMulti(module, entries, isLibrary);
+    let keptCount = 0;
+    let ci0 = 0;
+    while ci0 < reachable.length() {
+        if reachable[ci0] {
+            keptCount = keptCount + 1;
+        }
+        ci0 = ci0 + 1;
+    }
+    if keptCount == module.functions.length() {
+        return new ShakeStats(keptCount, 0);
+    }
+    let mapArr: Array<Int> = [];
+    let mi = 0;
+    while mi < module.functions.length() {
+        mapArr.push(-1);
+        mi = mi + 1;
+    }
+    let kept: Array<Function> = [];
+    let fi = 0;
+    while fi < module.functions.length() {
+        if reachable[fi] {
+            mapArr[fi] = kept.length();
+            kept.push(module.functions[fi]);
+        }
+        fi = fi + 1;
+    }
+    let dropped = 0;
+    let di0 = 0;
+    while di0 < mapArr.length() {
+        if mapArr[di0] == -1 {
+            dropped = dropped + 1;
+        }
+        di0 = di0 + 1;
+    }
+    module.functions = kept;
+    let gi = 0;
+    while gi < module.functions.length() {
+        let gf = module.functions[gi];
+        let bi = 0;
+        while bi < gf.blocks.length() {
+            let ii = 0;
+            while ii < gf.blocks[bi].instrs.length() {
+                gf.blocks[bi].instrs[ii] = remapIns(gf.blocks[bi].instrs[ii], mapArr);
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        gi = gi + 1;
+    }
+    let newClasses: Array<ClassDesc> = [];
+    let cli = 0;
+    while cli < module.classes.length() {
+        let cls = module.classes[cli];
+        let newMethods = new Map<String, MethodRef>();
+        let mkeys = cls.methods.sortedKeys();
+        let mki = 0;
+        while mki < mkeys.length() {
+            let mr = cls.methods.get(mkeys[mki]) as MethodRef;
+            let mapped = mapGet(mapArr, mr.id);
+            if mapped >= 0 {
+                newMethods.set(mkeys[mki], new MethodRef(mapped, mr.priv, mr.owner));
+            }
+            mki = mki + 1;
+        }
+        let deinitId = classDeinitOf(cls);
+        let deinitMapped = -1;
+        if deinitId >= 0 {
+            deinitMapped = mapGet(mapArr, deinitId);
+        }
+        let dtorId = classDtorOf(cls);
+        let dtorMapped = -1;
+        if dtorId >= 0 {
+            dtorMapped = mapGet(mapArr, dtorId);
+        }
+        let parentId = classParentOf(cls);
+        let nc = new ClassDesc(cls.name, cls.isStruct, cls.typeParams, cls.fields, cls.fieldIndex, newMethods, optIntOf(deinitMapped), optIntOf(dtorMapped), cls.ifaces, optIntOf(parentId));
+        if deinitMapped >= 0 {
+            nc.deinitSentinel = deinitMapped;
+        }
+        if dtorMapped >= 0 {
+            nc.dtorSentinel = dtorMapped;
+        }
+        if parentId >= 0 {
+            nc.parentSentinel = parentId;
+        }
+        newClasses.push(nc);
+        cli = cli + 1;
+    }
+    module.classes = newClasses;
+    let newEnums: Array<EnumDesc> = [];
+    let eni = 0;
+    while eni < module.enums.length() {
+        let en = module.enums[eni];
+        let did = enumDtorOf(en);
+        let mappedD = -1;
+        if did >= 0 {
+            mappedD = mapGet(mapArr, did);
+        }
+        let ne = new EnumDesc(en.name, en.variants, en.variantIndex, optIntOf(mappedD));
+        if mappedD >= 0 {
+            ne.dtorSentinel = mappedD;
+        }
+        newEnums.push(ne);
+        eni = eni + 1;
+    }
+    module.enums = newEnums;
+    let newArrayDtors = new Map<String, Int>();
+    let akeys = module.arrayDtors.sortedKeys();
+    let aki = 0;
+    while aki < akeys.length() {
+        let aid = module.arrayDtors.get(akeys[aki]) as Int;
+        let amapped = mapGet(mapArr, aid);
+        if amapped >= 0 {
+            newArrayDtors.set(akeys[aki], amapped);
+        }
+        aki = aki + 1;
+    }
+    module.arrayDtors = newArrayDtors;
+    let newIndex = new Map<String, Int>();
+    let ni2 = 0;
+    while ni2 < module.functions.length() {
+        newIndex.set(module.functions[ni2].name, ni2);
+        ni2 = ni2 + 1;
+    }
+    module.fnIndex = newIndex;
+    return new ShakeStats(module.functions.length(), dropped);
+}

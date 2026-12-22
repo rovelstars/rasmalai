@@ -12,8 +12,100 @@ import {
     SwitchPat,
     AsmOperand,
     InlineAsmData,
-    CallTarget
+    CallTarget,
+    CallData
 } from "./instr";
+
+// Ported from `instr_dst` in `compiler/lir/src/opt.rs` (lines 384-441)
+// in phase 8g, where the escape and ARC passes need it. Returns -1 for
+// `None` (the sentinel style used across this package instead of a
+// nullable `Int` return, which the JIT corrupts).
+fn instrDst(ins: Instr): Int {
+    switch ins {
+        case.Const(_, dst, _): return dst;
+        case.Copy(_, dst, _): return dst;
+        case.Cast(_, dst, _): return dst;
+        case.Convert(_, dst, _, _): return dst;
+        case.Arith(_, _, _, dst, _, _): return dst;
+        case.Fma(_, dst, _, _, _): return dst;
+        case.Cmp(_, _, _, dst, _, _): return dst;
+        case.Not(_, dst, _): return dst;
+        case.Neg(_, _, dst, _): return dst;
+        case.Concat(_, dst, _, _): return dst;
+        case.ToStr(_, dst, _): return dst;
+        case.Range(_, dst, _, _, _): return dst;
+        case.Stride(_, dst, _, _): return dst;
+        case.ArrayNew(_, dst, _, _): return dst;
+        case.ArrayPop(_, dst, _): return dst;
+        case.ArrayLen(_, dst, _): return dst;
+        case.ArrayGet(_, dst, _, _, _, _): return dst;
+        case.EnumNew(_, dst, _, _, _): return dst;
+        case.EnumPayload(_, dst, _, _): return dst;
+        case.EnumTag(_, dst, _): return dst;
+        case.Extract(_, dst, _, _, _): return dst;
+        case.AddrOf(_, dst, _): return dst;
+        case.PtrLoad(_, dst, _, _): return dst;
+        case.RangeLo(_, dst, _): return dst;
+        case.RangeHi(_, dst, _): return dst;
+        case.RangeStep(_, dst, _): return dst;
+        case.GetField(_, dst, _, _): return dst;
+        case.GetFieldByName(_, dst, _, _): return dst;
+        case.ObjNew(_, dst, _, _): return dst;
+        case.ObjNewArena(_, dst, _, _, _): return dst;
+        case.StackAlloc(_, dst, _, _): return dst;
+        case.ClosureNew(_, dst, _, _, _, _): return dst;
+        case.GenRefOf(_, dst, _): return dst;
+        case.GenRefEmpty(_, dst): return dst;
+        case.GenRefGet(_, dst, _): return dst;
+        case.ThreadSpawn(_, dst, _, _, _): return dst;
+        case.ThreadJoin(_, dst, _): return dst;
+        case.PoolInit(_, dst, _, _): return dst;
+        case.VecNew(_, dst, _, _, _, _, _): return dst;
+        case.VecSplat(_, dst, _, _): return dst;
+        case.VecExtract(_, dst, _, _): return dst;
+        case.VecInsert(_, dst, _, _, _): return dst;
+        case.VecArith(_, dst, _, _, _, _): return dst;
+        case.VecUnary(_, dst, _, _): return dst;
+        case.VecDot(_, dst, _, _): return dst;
+        case.StaticLoad(_, dst, _): return dst;
+        case.Call(call):
+        if call.dsts.length() == 1 {
+            return call.dsts[0];
+        }
+        return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Retain(_, _, _): return -1;
+        case.Release(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.Defer(_, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+    }
+}
+
+fn callErrLocal(call: CallData): Int {
+    if call.errSentinel >= 0 {
+        return call.errSentinel;
+    }
+    if call.err == null {
+        return -1;
+    }
+    return call.err as Int;
+}
 
 fn instrReads(ins: Instr, out: Array<Int>): Void {
     switch ins {

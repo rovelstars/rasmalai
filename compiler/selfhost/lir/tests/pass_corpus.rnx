@@ -1,0 +1,158 @@
+import {
+    Module,
+    lowerModule,
+    verify,
+    dumpModule,
+    dumpDiags,
+    diagLine,
+    shakeModuleMulti,
+    optimizeStackAllocations,
+    markLocalArc,
+    computeDominators,
+    eliminateRedundantArc,
+    fnHash,
+    moduleSalt
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import { Clock } from "@std/time";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn stageText(tag: String, mod: Module): String {
+    let text = "---" + tag + "---\n" + dumpModule(mod);
+    text = text + "salt=" + moduleSalt(mod) + "\n";
+    let fi = 0;
+    while fi < mod.functions.length() {
+        text = text + "fnhash " + fi.toString() + " " + mod.functions[fi].name + " " + fnHash(mod.functions[fi]) + "\n";
+        fi = fi + 1;
+    }
+    text = text + "---verify---\n" + dumpDiags(verify(mod));
+    return text;
+}
+
+fn runPasses(mod: Module): String {
+    let text = stageText("stage0-lowered", mod);
+    let entry = "";
+    if mod.functions.length() > 0 {
+        entry = mod.functions[0].name;
+    }
+    let entries: Array<String> = [entry];
+    let stats = shakeModuleMulti(mod, entries, false);
+    text = text + "shake kept=" + stats.kept.toString() + " dropped=" + stats.dropped.toString() + "\n";
+    text = text + stageText("stage1-shaken", mod);
+    let fi = 0;
+    while fi < mod.functions.length() {
+        optimizeStackAllocations(mod, fi);
+        fi = fi + 1;
+    }
+    text = text + stageText("stage2-escape", mod);
+    let flagged = markLocalArc(mod);
+    text = text + "marklocalarc=" + flagged.toString() + "\n";
+    text = text + stageText("stage3-markarc", mod);
+    fi = 0;
+    while fi < mod.functions.length() {
+        let dom = computeDominators(mod.functions[fi]);
+        eliminateRedundantArc(mod, fi, dom);
+        fi = fi + 1;
+    }
+    text = text + stageText("stage4-arcopt", mod);
+    return text;
+}
+
+fn corpusText(src: String): String {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        if res.hasErr {
+            return "ERR " + diagLine(res.errDiag) + "\n";
+        }
+        return runPasses(res.module);
+        case.Err(d):
+        return "ERR " + diagLine(d) + "\n";
+    }
+}
+
+fn bigSource(): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < 200 {
+        parts.push("fn perf" + i.toString() + "(a: Int, b: Int): Int \{ let x: Int = a + " + i.toString() + "; let y: Int = x * b; if y > 1000 \{ return y; } let z: Int = y - a; return z; }\n");
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+test fn passCorpusEvidence() {
+    let dir = Env.get("RNX_8G_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let cases: Array<Array<String>> = [
+            ["f06_classes", "class Widget \{\n    let count: Int;\n    let label: String;\n    fn describe(): Int \{\n        return 1;\n    }\n    fn label2(): String \{\n        return \"w\";\n    }\n}\nstruct Pair \{\n    let first: Int;\n    let second: Int;\n}\nenum Choice \{\n    Alpha,\n    Beta(Int),\n    Gamma(String, Bool)\n}\nrecord PointRec(x: Int, y: String)\ninterface Drawable \{\n    fn draw(): Int;\n}\nfn giveChoice(): Choice \{\n    return Alpha;\n}\n"],
+            ["f17_arrays_records", "fn arrLit(): Array<Int> \{\n    return [1, 2, 3];\n}\nfn arrIdx(xs: Array<Int>): Int \{\n    return xs[0] + xs[1];\n}\nfn arrLen(xs: Array<Int>): Int \{\n    return xs.length;\n}\nfn arrEmpty(): Array<Int> \{\n    let e: Array<Int> = [];\n    return e;\n}\nfn arrPush(xs: Array<Int>, v: Int) \{\n    xs.push(v);\n}\nfn recLit(): Int \{\n    let r = \{x: 1, y: 2};\n    return r.x + r.y;\n}\nclass Map \{\n    let handle: Int;\n}\nfn mapLit(): Int \{\n    let m = \{a: 1};\n    return 1;\n}\n"],
+            ["f23_closure", "fn apply(): Int \{\n    let h = (x: Int) => x + 1;\n    return h(1);\n}\nfn capture(): Int \{\n    let base = 40;\n    let h = (x: Int) => x + base;\n    return h(2);\n}\nfn capture2(): Int \{\n    let a = 1;\n    let b = 2;\n    let h = (x: Int) => x + a + b;\n    return h(10);\n}\nfn blockBody(): Int \{\n    let h = (x: Int) => \{\n        let y = x * 2;\n        return y + 1;\n    };\n    return h(20);\n}\nfn noParam(): Int \{\n    let h = () => 42;\n    return h();\n}\nfn inClass(): Int \{\n    let c = 5;\n    let h = (x: Int) => x * c;\n    return h(3) + h(4);\n}\n"],
+            ["f40_vecfloat", "fn splatF(x: Float): Vec4f \{\n    return Vec4f.splat(x);\n}\nfn splatI(n: Int): Vec4i \{\n    return Vec4i.splat(n);\n}\nfn lanes(v: Vec4f): Float \{\n    return v.x + v.y + v.z + v.w;\n}\nfn laneGet(v: Vec4i, i: Int): Int \{\n    return v.get(i);\n}\nfn dotF(a: Vec4f, b: Vec4f): Float \{\n    return a.dot(b);\n}\nfn minF(a: Vec4f, b: Vec4f): Vec4f \{\n    return a.min(b);\n}\nfn maxF(a: Vec4f, b: Vec4f): Vec4f \{\n    return a.max(b);\n}\nfn sqrtF(a: Vec4f): Vec4f \{\n    return a.sqrt();\n}\nfn isnan(x: Float): Bool \{\n    return Float.isNaN(x);\n}\nfn nanv(): Float \{\n    return Float.nan();\n}\nfn fmaV(a: Float, b: Float, c: Float): Float \{\n    return Float.fma(a, b, c);\n}\nfn fromBitsV(n: Int): Float \{\n    return Float.fromBits(n);\n}\nfn isnan32(x: Float32): Bool \{\n    return Float32.isNaN(x);\n}\nfn nan32(): Float32 \{\n    return Float32.nan();\n}\nfn fma32(a: Float32, b: Float32, c: Float32): Float32 \{\n    return Float32.fma(a, b, c);\n}\nfn fromBits32(n: Int): Float32 \{\n    return Float32.fromBits(n);\n}\nfn intStr(n: Int): String \{\n    return n.toString();\n}\nfn uintStr(u: UInt): String \{\n    return u.toString();\n}\nfn boolStr(b: Bool): String \{\n    return b.toString();\n}\nfn floatStr(x: Float): String \{\n    return x.toString();\n}\nfn float32Str(x: Float32): String \{\n    return x.toString();\n}\nfn floatBits(x: Float): Int \{\n    return x.toBits();\n}\nfn float32Bits(x: Float32): Int \{\n    return x.toBits();\n}\nclass Vec4f \{\n}\nclass Vec4i \{\n}\n"],
+            ["f42_threadpool", "fn worker(): Int \{\n    return 42;\n}\nfn workerArg(n: Int): Int \{\n    return n + 1;\n}\nfn spawnFn(dummy: Int): Int \{\n    return Thread.spawn(worker);\n}\nfn spawnClo(dummy: Int): Int \{\n    return Thread.spawn(() => 42);\n}\nfn poolNew(): Int \{\n    let p = ThreadPool.new(2);\n    return 0;\n}\nfn poolById(): Int \{\n    let p = ThreadPool.byId(7, 3);\n    return 0;\n}\nfn poolUse(): Int \{\n    let p = ThreadPool.new(2);\n    let t = p.submit(worker);\n    p.join();\n    p.shutdown();\n    return 0;\n}\nfn poolUse2(n: Int): Int \{\n    let p = ThreadPool.new(2);\n    let t = p.submitArg(workerArg, n + 1);\n    return 0;\n}\nfn poolPar(): Int \{\n    let p = ThreadPool.new(2);\n    p.parallelFor(0, 10, 2, workerArg);\n    return 0;\n}\nfn poolClo(): Int \{\n    let p = ThreadPool.new(2);\n    let t = p.submit(() => 5);\n    return 0;\n}\nfn hasAvx(): Bool \{\n    return CPU.has(\"avx2\");\n}\nclass Channel \{\n    let id: Int;\n}\nfn sendInt(ch: Channel, v: Int) \{\n    ch.send(v);\n}\nfn sendStr(ch: Channel, s: String) \{\n    ch.send(s);\n}\nfn sendFloat(ch: Channel, x: Float) \{\n    ch.send(x);\n}\nfn sendArr(ch: Channel, xs: Array<Int>) \{\n    ch.send(xs);\n}\nfn sendObj(ch: Channel, o: Channel) \{\n    ch.send(o);\n}\n"]];
+            let ci = 0;
+            while ci < cases.length() {
+                let text = corpusText(cases[ci][1]);
+                assert(!text.startsWith("ERR "), cases[ci][0] + " lowers and passes clean");
+                let r = fs.writeText(dir + "/corpus_" + cases[ci][0], text, .Overwrite);
+                assert(r.isOk(), "corpus write " + cases[ci][0]);
+                ci = ci + 1;
+            }
+        pass;
+    }
+}
+
+test fn passPerfEvidence() {
+    let dir = Env.get("RNX_8G_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        let src = bigSource();
+        let pr = parseModule(src);
+        switch pr {
+            case.Ok(m2):
+            let totalNs = 0;
+            let iters = 10;
+            let it = 0;
+            while it < iters {
+                let res = lowerModule(m2);
+                assert(!res.hasErr, "perf lowering clean");
+                let t0 = Clock.mono().nanos;
+                let entry2: Array<String> = [res.module.functions[0].name];
+                shakeModuleMulti(res.module, entry2, false);
+                let pfi = 0;
+                while pfi < res.module.functions.length() {
+                    optimizeStackAllocations(res.module, pfi);
+                    pfi = pfi + 1;
+                }
+                markLocalArc(res.module);
+                pfi = 0;
+                while pfi < res.module.functions.length() {
+                    let pdom = computeDominators(res.module.functions[pfi]);
+                    eliminateRedundantArc(res.module, pfi, pdom);
+                    pfi = pfi + 1;
+                }
+                let t1 = Clock.mono().nanos;
+                let text = dumpModule(res.module);
+                totalNs = totalNs + (t1 - t0);
+                if it == 0 {
+                    let r0 = fs.writeText(dir + "/corpus_biggen", text, .Overwrite);
+                    assert(r0.isOk(), "biggen write");
+                }
+                it = it + 1;
+            }
+            let ms = totalNs / 1000000;
+            let rw = fs.writeText(dir + "/pass_perf.txt", "passPerf iters=10 ms=" + ms.toString() + "\n", .Overwrite);
+            assert(rw.isOk(), "perf write");
+            pass;
+            case.Err(_):
+            assert(false, "perf parse failed");
+            pass;
+        }
+    }
+}

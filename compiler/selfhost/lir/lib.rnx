@@ -155,12 +155,47 @@ export {
 } from "./instr";
 export {
     instrReads,
-    termReads
+    termReads,
+    instrDst,
+    callErrLocal
 } from "./reads";
 export {
     verify,
     verifyParallel
 } from "./verify";
+export {
+    ShakeStats,
+    reachableSet,
+    reachableSetMulti,
+    shakeModule,
+    shakeModuleMulti
+} from "./reach";
+export {
+    EscapePlan,
+    computeEscapeStates,
+    markLocalArc,
+    isTrivialDtor,
+    blockedClasses,
+    analyzeStackAllocations,
+    analyzeStackAllocationsWithBlocked,
+    applyStackAllocations,
+    optimizeStackAllocations,
+    optimizeStackAllocationsWithBlocked,
+    freshArrayRoots
+} from "./escape";
+export {
+    DominatorTree,
+    computeDominators
+} from "./cfg";
+export {
+    analyzeArc,
+    applyArc,
+    eliminateRedundantArc
+} from "./redundant_arc";
+export {
+    fnHash,
+    moduleSalt
+} from "./codegen_hash";
 export {
     Simple,
     OptType,

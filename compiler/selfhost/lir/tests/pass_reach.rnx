@@ -1,0 +1,168 @@
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    CallData,
+    CallTarget,
+    ClassDesc,
+    InterfaceDesc,
+    IfaceMethod,
+    MethodRef,
+    Span,
+    unknownSpan,
+    shakeModule,
+    dumpModule,
+    verify
+} from "../lib";
+import { Map } from "@std/collections";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn reachFunc(name: String, calls: Array<Int>): Function {
+    let instrs: Array<Instr> = [];
+    let i = 0;
+    while i < calls.length() {
+        instrs.push(Instr.Call(new CallData(unknownSpan(), [], null, CallTarget.Fn(calls[i]), [])));
+        i = i + 1;
+    }
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([]))];
+    return new Function(name, [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [], blocks);
+}
+
+fn reachIndexed(functions: Array<Function>): Module {
+    let m = new Module();
+    let i = 0;
+    while i < functions.length() {
+        m.functions.push(functions[i]);
+        i = i + 1;
+    }
+    let idx = new Map<String, Int>();
+    let j = 0;
+    while j < m.functions.length() {
+        idx.set(m.functions[j].name, j);
+        j = j + 1;
+    }
+    m.fnIndex = idx;
+    return m;
+}
+
+fn fnNames(m: Module): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < m.functions.length() {
+        parts.push(m.functions[i].name);
+        i = i + 1;
+    }
+    return parts.join(",");
+}
+
+fn reachIfaceModule(): Module {
+    let f0 = reachFunc("Main", []);
+    let f1 = reachFunc("K.render", []);
+    let f2 = reachFunc("K.other", []);
+    let m = reachIndexed([f0, f1, f2]);
+    let imethods: Array<IfaceMethod> = [new IfaceMethod("render", [], LirType.I64, false)];
+    let iindex = new Map<String, Int>();
+    iindex.set("render", 0);
+    m.interfaces.push(new InterfaceDesc("Drawable", [], imethods, iindex));
+    let iidx = new Map<String, Int>();
+    iidx.set("Drawable", 0);
+    m.interfaceIndex = iidx;
+    let cidx = new Map<String, Int>();
+    cidx.set("K", 0);
+    m.classIndex = cidx;
+    let methods = new Map<String, MethodRef>();
+    methods.set("render", new MethodRef(1, false, "K"));
+    methods.set("other", new MethodRef(2, false, "K"));
+    let ifaces: Array<Int> = [0];
+    m.classes.push(new ClassDesc("K", false, [], [], new Map<String, Int>(), methods, null, null, ifaces, null));
+    return m;
+}
+
+test fn dropsUnreachableFnKeepsTransitive() {
+    let m = reachIndexed([reachFunc("Main", [1]), reachFunc("A", [2]), reachFunc("B", []), reachFunc("orphan", [])]);
+    let stats = shakeModule(m, "Main", false);
+    assert(fnNames(m) == "Main,A,B", "keeps transitive");
+    assert(stats.kept == 3 && stats.dropped == 1, "stats");
+    assert(m.fnId("B") == 2, "fn index remapped");
+}
+
+test fn keepsPubExportInAppMode() {
+    let helper = reachFunc("helper", []);
+    let m = reachIndexed([reachFunc("Main", []), helper]);
+    m.functions[1].isPub = true;
+    shakeModule(m, "Main", false);
+    assert(fnNames(m) == "Main,helper", "pub kept");
+}
+
+test fn keepsIfaceImplWithoutDirectCall() {
+    let m = reachIfaceModule();
+    shakeModule(m, "Main", false);
+    assert(fnNames(m) == "Main,K.render", "iface impl kept");
+    assert(m.classes[0].methods.sortedKeys().length() == 1, "other method dropped from class");
+}
+
+test fn valueCallKeepsOnlyAddressTaken() {
+    let main = reachFunc("Main", []);
+    main.blocks[0].instrs.push(Instr.ClosureNew(unknownSpan(), 0, 1, [], false, false));
+    main.blocks[0].instrs.push(Instr.Call(new CallData(unknownSpan(), [], null, CallTarget.Value(0), [])));
+    let m = reachIndexed([main, reachFunc("cb", []), reachFunc("orphan", [])]);
+    let stats = shakeModule(m, "Main", false);
+    assert(stats.dropped == 1, "one dropped");
+    assert(fnNames(m) == "Main,cb", "address taken kept");
+}
+
+test fn unknownDynReceiverKeepsOnlyRetainedClassMethods() {
+    let main = reachFunc("Main", []);
+    main.locals.push(LirType.Any);
+    main.blocks[0].instrs.push(Instr.ObjNew(unknownSpan(), 0, 0, 0));
+    main.blocks[0].instrs.push(Instr.Call(new CallData(unknownSpan(), [], null, CallTarget.Dyn(0, "render"), [])));
+    let m = reachIndexed([main, reachFunc("K.render", []), reachFunc("J.render", []), reachFunc("J.other", [])]);
+    let cidx = new Map<String, Int>();
+    cidx.set("K", 0);
+    cidx.set("J", 1);
+    m.classIndex = cidx;
+    let km = new Map<String, MethodRef>();
+    km.set("render", new MethodRef(1, false, "K"));
+    m.classes.push(new ClassDesc("K", false, [], [], new Map<String, Int>(), km, null, null, [], null));
+    let jm = new Map<String, MethodRef>();
+    jm.set("render", new MethodRef(2, false, "J"));
+    jm.set("other", new MethodRef(3, false, "J"));
+    m.classes.push(new ClassDesc("J", false, [], [], new Map<String, Int>(), jm, null, null, [], null));
+    shakeModule(m, "Main", false);
+    assert(fnNames(m) == "Main,K.render", "only retained class dyn method kept");
+}
+
+test fn reachDumpEvidence() {
+    let mode = Env.get("RNX_8G_DUMP_DIR");
+    if mode == "" {
+        pass;
+    } else {
+        let m = reachIndexed([reachFunc("Main", [1]), reachFunc("A", [2]), reachFunc("B", []), reachFunc("orphan", [])]);
+        let before = dumpModule(m);
+        shakeModule(m, "Main", false);
+        let after = dumpModule(m);
+        writeDumpFile("reach_transitive", before + "---after---\n" + after, mode);
+        let m2 = reachIfaceModule();
+        let before2 = dumpModule(m2);
+        shakeModule(m2, "Main", false);
+        writeDumpFile("reach_iface", before2 + "---after---\n" + dumpModule(m2), mode);
+        let main = reachFunc("Main", []);
+        main.blocks[0].instrs.push(Instr.ClosureNew(unknownSpan(), 0, 1, [], false, false));
+        main.blocks[0].instrs.push(Instr.Call(new CallData(unknownSpan(), [], null, CallTarget.Value(0), [])));
+        let m3 = reachIndexed([main, reachFunc("cb", []), reachFunc("orphan", [])]);
+        let before3 = dumpModule(m3);
+        shakeModule(m3, "Main", false);
+        writeDumpFile("reach_valuecall", before3 + "---after---\n" + dumpModule(m3), mode);
+        pass;
+    }
+}
+
+fn writeDumpFile(name: String, text: String, dir: String): Void {
+    fs.mkdirAll(dir);
+    let r = fs.writeText(dir + "/" + name, text, .Overwrite);
+    assert(r.isOk(), "dump write " + name);
+}

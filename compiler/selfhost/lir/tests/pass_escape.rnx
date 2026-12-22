@@ -1,0 +1,443 @@
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    CallData,
+    CallTarget,
+    ClassDesc,
+    MethodRef,
+    unknownSpan,
+    computeEscapeStates,
+    markLocalArc,
+    analyzeStackAllocations,
+    optimizeStackAllocations,
+    freshArrayRoots,
+    dumpModule,
+    verify
+} from "../lib";
+import { Map } from "@std/collections";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn escObjFunc(): Function {
+    let locals: Array<LirType> = [LirType.Obj("C"), LirType.Obj("C"), LirType.Obj("C"), LirType.Obj("C")];
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(unknownSpan(), 0, 0, 24),
+        Instr.Copy(unknownSpan(), 1, 0),
+        Instr.GetField(unknownSpan(), 2, 1, 0),
+        Instr.Retain(unknownSpan(), 0, false),
+        Instr.Release(unknownSpan(), 1, false)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([2]))];
+        return new Function("f", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+fn escTestModule(func: Function): Module {
+    let m = new Module();
+    m.functions.push(func);
+    m.classes.push(new ClassDesc("C", false, [], [], new Map<String, Int>(), new Map<String, MethodRef>(), null, null, [], null));
+    let cidx = new Map<String, Int>();
+    cidx.set("C", 0);
+    m.classIndex = cidx;
+    let fidx = new Map<String, Int>();
+    fidx.set("f", 0);
+    m.fnIndex = fidx;
+    return m;
+}
+
+fn arcLocalFlags(func: Function): Array<Bool> {
+    let out: Array<Bool> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            arcCollectFlag(func.blocks[bi].instrs[ii], out);
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return out;
+}
+
+fn arcCollectFlag(ins: Instr, out: Array<Bool>): Void {
+    switch ins {
+        case.Retain(_, _, localFlag):
+        out.push(localFlag);
+        pass;
+        case.Release(_, _, localFlag):
+        out.push(localFlag);
+        pass;
+        case.ReleaseAs(_, _, _, localFlag):
+        out.push(localFlag);
+        pass;
+        case.Defer(_, body):
+        let ni = 0;
+        while ni < body.length() {
+            arcCollectFlag(body[ni], out);
+            ni = ni + 1;
+        }
+        pass;
+        case.Const(_, _, _):
+        pass;
+        case.Copy(_, _, _):
+        pass;
+        case.Cast(_, _, _):
+        pass;
+        case.Convert(_, _, _, _):
+        pass;
+        case.Arith(_, _, _, _, _, _):
+        pass;
+        case.Fma(_, _, _, _, _):
+        pass;
+        case.Cmp(_, _, _, _, _, _):
+        pass;
+        case.Not(_, _, _):
+        pass;
+        case.Neg(_, _, _, _):
+        pass;
+        case.Concat(_, _, _, _):
+        pass;
+        case.ToStr(_, _, _):
+        pass;
+        case.Range(_, _, _, _, _):
+        pass;
+        case.Stride(_, _, _, _):
+        pass;
+        case.ArrayNew(_, _, _, _):
+        pass;
+        case.ArrayPush(_, _, _, _):
+        pass;
+        case.ArrayPop(_, _, _):
+        pass;
+        case.ArrayLen(_, _, _):
+        pass;
+        case.ArrayGet(_, _, _, _, _, _):
+        pass;
+        case.ArraySet(_, _, _, _, _, _):
+        pass;
+        case.ObjNew(_, _, _, _):
+        pass;
+        case.ObjNewArena(_, _, _, _, _):
+        pass;
+        case.StackAlloc(_, _, _, _):
+        pass;
+        case.EnumNew(_, _, _, _, _):
+        pass;
+        case.EnumPayload(_, _, _, _):
+        pass;
+        case.EnumTag(_, _, _):
+        pass;
+        case.Extract(_, _, _, _, _):
+        pass;
+        case.AddrOf(_, _, _):
+        pass;
+        case.PtrLoad(_, _, _, _):
+        pass;
+        case.PtrStore(_, _, _, _):
+        pass;
+        case.RangeLo(_, _, _):
+        pass;
+        case.RangeHi(_, _, _):
+        pass;
+        case.RangeStep(_, _, _):
+        pass;
+        case.GetField(_, _, _, _):
+        pass;
+        case.GetFieldByName(_, _, _, _):
+        pass;
+        case.SetField(_, _, _, _):
+        pass;
+        case.SetFieldByName(_, _, _, _):
+        pass;
+        case.ClosureNew(_, _, _, _, _, _):
+        pass;
+        case.Call(_):
+        pass;
+        case.GenRefOf(_, _, _):
+        pass;
+        case.GenRefEmpty(_, _):
+        pass;
+        case.GenRefGet(_, _, _):
+        pass;
+        case.GenRefInvalidate(_, _):
+        pass;
+        case.ThreadSpawn(_, _, _, _, _):
+        pass;
+        case.ThreadJoin(_, _, _):
+        pass;
+        case.PoolInit(_, _, _, _):
+        pass;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        pass;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        pass;
+        case.PoolJoin(_, _):
+        pass;
+        case.PoolShutdown(_, _):
+        pass;
+        case.VecNew(_, _, _, _, _, _, _):
+        pass;
+        case.VecSplat(_, _, _, _):
+        pass;
+        case.VecExtract(_, _, _, _):
+        pass;
+        case.VecInsert(_, _, _, _, _):
+        pass;
+        case.VecArith(_, _, _, _, _, _):
+        pass;
+        case.VecUnary(_, _, _, _):
+        pass;
+        case.VecDot(_, _, _, _):
+        pass;
+        case.ReleaseField(_, _, _, _):
+        pass;
+        case.RunDefers(_, _):
+        pass;
+        case.Assert(_, _, _):
+        pass;
+        case.Panic(_, _):
+        pass;
+        case.StaticLoad(_, _, _):
+        pass;
+        case.StaticStore(_, _, _):
+        pass;
+        case.InlineAsm(_):
+        pass;
+        case.AsmLabel(_, _):
+        pass;
+    }
+    pass;
+}
+
+fn flagsText(flags: Array<Bool>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < flags.length() {
+        if flags[i] {
+            parts.push("true");
+        } else {
+            parts.push("false");
+        }
+        i = i + 1;
+    }
+    return parts.join(",");
+}
+
+test fn noEscapeThroughAlias() {
+    let m = escTestModule(escObjFunc());
+    let states = computeEscapeStates(m, m.functions[0]);
+    assert(states.length() > 0 && states[0] == 0, "local 0 NoEscape");
+}
+
+test fn escapesOnReturn() {
+    let m = escTestModule(escObjFunc());
+    m.functions[0].blocks[0].term = Terminator.Ret([0]);
+    let states = computeEscapeStates(m, m.functions[0]);
+    assert(states[0] == 1, "local 0 Escapes on return");
+}
+
+test fn escapesOnCallArg() {
+    let m = escTestModule(escObjFunc());
+    m.functions[0].blocks[0].instrs.push(Instr.Call(new CallData(unknownSpan(), [], null, CallTarget.Builtin("__rnx_io_pretty"), [1])));
+    let states = computeEscapeStates(m, m.functions[0]);
+    assert(states[0] == 1, "local 0 Escapes on builtin call arg");
+}
+
+test fn localObjnewArcOpsAreFlagged() {
+    let m = escTestModule(escObjFunc());
+    assert(markLocalArc(m) >= 2, "at least two flagged");
+    assert(flagsText(arcLocalFlags(m.functions[0])) == "true,true", "both local");
+}
+
+test fn storedObjnewArcOpsStayAtomic() {
+    let m = escTestModule(escObjFunc());
+    m.functions[0].blocks[0].instrs.push(Instr.SetField(unknownSpan(), 1, 0, 0));
+    markLocalArc(m);
+    assert(flagsText(arcLocalFlags(m.functions[0])) == "false,false", "stored stays atomic");
+}
+
+test fn poolSubmittedObjnewArcOpsStayAtomic() {
+    let m = escTestModule(escObjFunc());
+    m.functions[0].blocks[0].instrs.push(Instr.PoolSubmit(unknownSpan(), 2, 3, 0, 1, null, 0));
+    markLocalArc(m);
+    assert(flagsText(arcLocalFlags(m.functions[0])) == "false,false", "pool submitted stays atomic");
+}
+
+test fn deferNestedArcOpsAreFlagged() {
+    let func = escObjFunc();
+    let retain = func.blocks[0].instrs[3];
+    let kept: Array<Instr> = [];
+    let i = 0;
+    while i < func.blocks[0].instrs.length() {
+        if i == 3 {
+            let body: Array<Instr> = [retain];
+            kept.push(Instr.Defer(unknownSpan(), body));
+        } else if i != 3 {
+            kept.push(func.blocks[0].instrs[i]);
+        }
+        i = i + 1;
+    }
+    func.blocks[0].instrs = kept;
+    let m = escTestModule(func);
+    assert(markLocalArc(m) >= 2, "defer nested flagged");
+    assert(flagsText(arcLocalFlags(m.functions[0])) == "true,true", "both local");
+}
+
+test fn promotesAndStripsGroupRetains() {
+    let m = escTestModule(escObjFunc());
+    assert(optimizeStackAllocations(m, 0), "promoted");
+    let text = dumpModule(m);
+    assert(containsLocal(text, "StackAlloc"), "StackAlloc present");
+    assert(arcLocalFlags(m.functions[0]).length() == 0, "arc ops stripped");
+}
+
+fn dumpTextOf(m: Module): String {
+    return dumpModule(m);
+}
+
+fn dumpTextOfInstr(ins: Instr): String {
+    let m = new Module();
+    let body: Array<Instr> = [ins];
+    let blocks: Array<Block> = [new Block(body, Terminator.Ret([]))];
+    let f = new Function("probe", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [], blocks);
+    m.functions.push(f);
+    return dumpModule(m);
+}
+
+fn containsLocal(s: String, sub: String): Bool {
+    let i = 0;
+    while i + sub.length() <= s.length() {
+        if s.slice(i, i + sub.length()) == sub {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn aliasWithOtherDefinitionBlocksStackPromotion() {
+    let locals: Array<LirType> = [LirType.Obj("C"), LirType.Obj("C"), LirType.I64];
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(unknownSpan(), 0, 0, 24),
+        Instr.Copy(unknownSpan(), 1, 0),
+        Instr.GetFieldByName(unknownSpan(), 1, 0, "v"),
+        Instr.GetField(unknownSpan(), 2, 1, 0)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([2]))];
+        let func = new Function("f", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+        let m = escTestModule(func);
+        let plan = analyzeStackAllocations(m, m.functions[0]);
+        assert(plan == null, "no plan");
+        assert(!optimizeStackAllocations(m, 0), "not optimized");
+        assert(containsLocal(dumpTextOfInstr(m.functions[0].blocks[0].instrs[0]), "ObjNew"), "still ObjNew");
+}
+
+test fn skipsDtorClasses() {
+    let m = escTestModule(escObjFunc());
+    m.classes[0].dtorSentinel = 7;
+    assert(!optimizeStackAllocations(m, 0), "dtor class not promoted");
+    assert(containsLocal(dumpTextOfInstr(m.functions[0].blocks[0].instrs[0]), "ObjNew"), "still ObjNew");
+}
+
+fn freshFunc(instrs: Array<Instr>, locals: Array<LirType>, params: Array<LirType>): Function {
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
+    return new Function("F", params, [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+fn distinctRoots(roots: Array<Int>): Int {
+    let seen: Array<Int> = [];
+    let count = 0;
+    let i = 0;
+    while i < roots.length() {
+        let r = roots[i];
+        if r >= 0 {
+            let dup = false;
+            let j = 0;
+            while j < seen.length() {
+                if seen[j] == r {
+                    dup = true;
+                }
+                j = j + 1;
+            }
+            if !dup {
+                seen.push(r);
+                count = count + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+test fn freshArraysGetDistinctRoots() {
+    let arrT = LirType.Array(LirType.I64);
+    let locals: Array<LirType> = [arrT, arrT, arrT, arrT];
+    let instrs: Array<Instr> = [
+        Instr.ArrayNew(unknownSpan(), 1, 2, 8),
+        Instr.ArrayNew(unknownSpan(), 2, 1, 8),
+        Instr.Copy(unknownSpan(), 3, 1)];
+        let f = freshFunc(instrs, locals, [arrT]);
+        let roots = freshArrayRoots(f);
+        assert(distinctRoots(roots) == 2, "two distinct fresh roots");
+        assert(roots[0] == -1, "param never fresh");
+        assert(roots[1] >= 0 && roots[3] == roots[1], "copy shares root");
+}
+
+test fn callResultArrayIsNotFresh() {
+    let arrT = LirType.Array(LirType.I64);
+    let locals: Array<LirType> = [arrT, arrT, arrT];
+    let instrs: Array<Instr> = [
+        Instr.ArrayNew(unknownSpan(), 1, 2, 8),
+        Instr.Call(new CallData(unknownSpan(), [2], null, CallTarget.Fn(0), [1]))];
+        let f = freshFunc(instrs, locals, []);
+        let roots = freshArrayRoots(f);
+        assert(distinctRoots(roots) == 1, "one fresh root");
+}
+
+test fn nestedArrayGetIsNotFresh() {
+    let inner = LirType.Array(LirType.I64);
+    let outer = LirType.Array(inner);
+    let locals: Array<LirType> = [outer, inner, LirType.I64];
+    let instrs: Array<Instr> = [
+        Instr.ArrayGet(unknownSpan(), 1, 0, 0, 8, false),
+        Instr.ArrayGet(unknownSpan(), 2, 1, 0, 8, false)];
+        let f = freshFunc(instrs, locals, [outer]);
+        let roots = freshArrayRoots(f);
+        assert(distinctRoots(roots) == 0, "no fresh roots");
+}
+
+test fn paramsOnlyGivesNoRoots() {
+    let arrT = LirType.Array(LirType.I64);
+    let locals: Array<LirType> = [arrT, arrT, LirType.I64];
+    let instrs: Array<Instr> = [
+        Instr.ArrayGet(unknownSpan(), 2, 0, 0, 8, false)];
+        let f = freshFunc(instrs, locals, [arrT, arrT]);
+        let roots = freshArrayRoots(f);
+        assert(distinctRoots(roots) == 0, "no fresh roots for params");
+}
+
+test fn escapeDumpEvidence() {
+    let dir = Env.get("RNX_8G_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        let m = escTestModule(escObjFunc());
+        let before = dumpTextOf(m);
+        let states = computeEscapeStates(m, m.functions[0]);
+        let stateText = "states=";
+        let si = 0;
+        while si < states.length() {
+            stateText = stateText + states[si].toString() + ",";
+            si = si + 1;
+        }
+        markLocalArc(m);
+        let afterMark = dumpTextOf(m);
+        let m2 = escTestModule(escObjFunc());
+        optimizeStackAllocations(m2, 0);
+        fs.mkdirAll(dir);
+        let r1 = fs.writeText(dir + "/escape_objfunc", before + "---states---\n" + stateText + "\n---after-mark---\n" + afterMark + "\n---after-promote---\n" + dumpTextOf(m2), .Overwrite);
+        assert(r1.isOk(), "escape dump write");
+        pass;
+    }
+}

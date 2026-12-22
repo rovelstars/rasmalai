@@ -1,0 +1,199 @@
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    Lit,
+    FloatKind,
+    ArithOp,
+    NumKind,
+    ClassDesc,
+    FieldDesc,
+    MethodRef,
+    EnumDesc,
+    VariantDesc,
+    InterfaceDesc,
+    IfaceMethod,
+    ForeignFn,
+    NamespaceDesc,
+    NsExport,
+    NsKind,
+    unknownSpan,
+    Span,
+    fnHash,
+    moduleSalt,
+    dumpModule
+} from "../lib";
+import { Map } from "@std/collections";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn hashOneFn(): Function {
+    let blocks: Array<Block> = [new Block([], Terminator.Ret([]))];
+    return new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [], blocks);
+}
+
+fn isHex64(s: String): Bool {
+    if s.length() != 64 {
+        return false;
+    }
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+test fn hashIsStableAndHex() {
+    let a = fnHash(hashOneFn());
+    assert(a.length() == 64, "64 hex chars");
+    assert(a == fnHash(hashOneFn()), "stable");
+    assert(isHex64(a), "lowercase hex");
+}
+
+test fn hashCoversNameSigLocalsAndFlags() {
+    let base = fnHash(hashOneFn());
+    let renamed = hashOneFn();
+    renamed.name = "Other";
+    assert(base != fnHash(renamed), "name covered");
+    let withParam = hashOneFn();
+    withParam.params = [LirType.I64];
+    assert(base != fnHash(withParam), "params covered");
+    let boolRet = hashOneFn();
+    boolRet.ret = LirType.Bool;
+    assert(base != fnHash(boolRet), "ret covered");
+    let withLocal = hashOneFn();
+    withLocal.locals = [LirType.Str];
+    assert(base != fnHash(withLocal), "locals covered");
+    let closure = hashOneFn();
+    closure.isClosure = true;
+    assert(base != fnHash(closure), "isClosure covered");
+    let throwing = hashOneFn();
+    throwing.throwsFlag = true;
+    assert(base != fnHash(throwing), "throws covered");
+    let featured = hashOneFn();
+    featured.targetFeatures = ["avx2"];
+    assert(base != fnHash(featured), "features covered");
+}
+
+test fn hashCoversSpans() {
+    let base = fnHash(hashOneFn());
+    let f = hashOneFn();
+    f.blocks[0].instrs = [Instr.Panic(Span(4, 9), 0)];
+    let moved = fnHash(f);
+    assert(base != moved, "span instr covered");
+    f.blocks[0].instrs = [Instr.Panic(Span(40, 90), 0)];
+    assert(moved != fnHash(f), "span values covered");
+}
+
+fn hashTwoFnModule(): Module {
+    let m = new Module();
+    m.functions.push(hashOneFn());
+    let other = hashOneFn();
+    other.name = "Help";
+    m.functions.push(other);
+    return m;
+}
+
+test fn saltCoversOrderAndSchema() {
+    let m = hashTwoFnModule();
+    let base = moduleSalt(m);
+    assert(base.length() == 64, "salt 64 hex");
+    let first = m.functions[0];
+    m.functions[0] = m.functions[1];
+    m.functions[1] = first;
+    assert(base != moduleSalt(m), "order covered");
+    m.functions[1] = m.functions[0];
+    m.functions[0] = first;
+    assert(base == moduleSalt(m), "order restored");
+    m.functions[0].isClosure = true;
+    assert(base != moduleSalt(m), "closure covered");
+}
+
+fn hashKitchen(): Module {
+    let m = new Module();
+    let f = hashOneFn();
+    f.name = "kitchen";
+    f.params = [LirType.I64, LirType.Array(LirType.Str), LirType.GenRef("C")];
+    f.sigParams = [LirType.F64(FloatKind.Strict)];
+    f.ret = LirType.Tuple([LirType.I64, LirType.Bool]);
+    f.locals = [LirType.Obj("C"), LirType.Enum(0), LirType.Pointer(LirType.Vec4f)];
+    let instrs: Array<Instr> = [
+        Instr.Const(Span(1, 2), 0, Lit.Int(-42)),
+        Instr.Const(Span(3, 4), 1, Lit.Float(1.5, FloatKind.Strict)),
+        Instr.Const(Span(5, 6), 2, Lit.Str("héllo")),
+        Instr.Const(Span(7, 8), 3, Lit.UInt(-1)),
+        Instr.Const(Span(9, 10), 4, Lit.Bool(true)),
+        Instr.Const(Span(11, 12), 5, Lit.Null),
+        Instr.Copy(Span(13, 14), 6, 0),
+        Instr.Arith(Span(15, 16), ArithOp.Add, NumKind.Int, 7, 0, 1)];
+        f.blocks[0].instrs = instrs;
+        f.blocks[0].term = Terminator.Ret([7]);
+        m.functions.push(f);
+        let fields: Array<FieldDesc> = [new FieldDesc("x", LirType.I64, false, "C")];
+        let findex = new Map<String, Int>();
+        findex.set("x", 0);
+        let methods = new Map<String, MethodRef>();
+        methods.set("render", new MethodRef(0, false, "C"));
+        m.classes.push(new ClassDesc("C", false, ["T"], fields, findex, methods, null, null, [0], null));
+        let cidx = new Map<String, Int>();
+        cidx.set("C", 0);
+        m.classIndex = cidx;
+        let ifm: Array<IfaceMethod> = [new IfaceMethod("draw", [LirType.I64], LirType.Bool, true)];
+        let mindex = new Map<String, Int>();
+        mindex.set("draw", 0);
+        m.interfaces.push(new InterfaceDesc("Drawable", [], ifm, mindex));
+        let iidx = new Map<String, Int>();
+        iidx.set("Drawable", 0);
+        m.interfaceIndex = iidx;
+        let vars: Array<VariantDesc> = [new VariantDesc("A", []), new VariantDesc("B", [LirType.Str, LirType.I64])];
+        let vindex = new Map<String, Int>();
+        vindex.set("A", 0);
+        vindex.set("B", 1);
+        m.enums.push(new EnumDesc("Choice", vars, vindex, null));
+        let eidx = new Map<String, Int>();
+        eidx.set("Choice", 0);
+        m.enumIndex = eidx;
+        m.foreign.push(new ForeignFn("puts", "libc", "puts", [LirType.Pointer(LirType.I8)], LirType.I64));
+        let fidx = new Map<String, Int>();
+        fidx.set("puts", 0);
+        m.foreignIndex = fidx;
+        let exports: Array<NsExport> = [new NsExport("f", NsKind.Function), new NsExport("ANSWER", NsKind.Const(Lit.Int(42)))];
+        let ns = new NamespaceDesc("ns", "ns-key", exports);
+        m.namespaces.set("ns", ns);
+        m.statics = [LirType.I64, LirType.Str];
+        let adt = new Map<String, Int>();
+        adt.set("I64", 0);
+        m.arrayDtors = adt;
+        let fidx2 = new Map<String, Int>();
+        fidx2.set("kitchen", 0);
+        m.fnIndex = fidx2;
+        return m;
+}
+
+test fn hashDumpEvidence() {
+    let dir = Env.get("RNX_8G_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        let one = hashOneFn();
+        let two = hashTwoFnModule();
+        let kitchen = hashKitchen();
+        let text = "one_fn=" + fnHash(one) + "\n"
+        + "one_salt=" + moduleSalt(two) + "\n"
+        + "kitchen_fn=" + fnHash(kitchen.functions[0]) + "\n"
+        + "kitchen_salt=" + moduleSalt(kitchen) + "\n"
+        + dumpModule(kitchen);
+        fs.mkdirAll(dir);
+        let r = fs.writeText(dir + "/hash_values", text, .Overwrite);
+        assert(r.isOk(), "hash dump write");
+        pass;
+    }
+}

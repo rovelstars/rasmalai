@@ -1,0 +1,1399 @@
+//! Codegen cache hashing, ported from `compiler/lir/src/codegen_hash.rs`
+//! (phase 8g). The Rust writer is a streaming SHA-256 over little-endian
+//! primitives; here the byte stream is accumulated in an `Array<Int>`
+//! (each element one byte) and hashed once with the stdlib SHA-256,
+//! which produces the identical digest. String fields hash their UTF-8
+//! bytes behind an 8-byte little-endian length, exactly as Rust.
+import {
+    Instr,
+    Terminator,
+    LirType,
+    Lit,
+    FloatKind,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    ConvertKind,
+    VecKind,
+    VecOp,
+    VecUnaryOp,
+    AsmRegKind,
+    IsDecision,
+    SwitchPat,
+    SwitchCase,
+    CatchBinding,
+    CallTarget,
+    CallData,
+    AsmOperand,
+    InlineAsmData,
+    Module,
+    Function,
+    ClassDesc,
+    InterfaceDesc,
+    EnumDesc,
+    ForeignFn,
+    NamespaceDesc,
+    NsKind,
+    MethodRef,
+    Block
+} from "./instr";
+import { Span } from "../diagnostics/lib";
+import { Map } from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { sha256Hex } from "@std/crypto";
+import { callErrLocal } from "./reads";
+
+class HashBytes {
+    let bytes: Array<Int>;
+
+    init() {
+        this.bytes = [];
+    }
+}
+
+fn hU8(w: HashBytes, v: Int): Void {
+    w.bytes.push(v & 255);
+}
+
+fn hU32(w: HashBytes, v: Int): Void {
+    let i = 0;
+    while i < 4 {
+        w.bytes.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn hU64(w: HashBytes, v: Int): Void {
+    let i = 0;
+    while i < 8 {
+        w.bytes.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn hBool(w: HashBytes, v: Bool): Void {
+    if v {
+        w.bytes.push(1);
+    } else {
+        w.bytes.push(0);
+    }
+}
+
+fn hStr(w: HashBytes, s: String): Void {
+    let b = ByteBuffer.fromString(s).toArray();
+    hU64(w, b.length());
+    let i = 0;
+    while i < b.length() {
+        w.bytes.push(b[i]);
+        i = i + 1;
+    }
+}
+
+fn hSpan(w: HashBytes, s: Span): Void {
+    hU32(w, s.start);
+    hU32(w, s.end);
+}
+
+fn hFloatKind(w: HashBytes, k: FloatKind): Void {
+    switch k {
+        case.Strict: hU8(w, 0);
+        pass;
+        case.Fast: hU8(w, 1);
+        pass;
+    }
+    pass;
+}
+
+fn hTy(w: HashBytes, t: LirType): Void {
+    switch t {
+        case.I64: hU8(w, 1);
+        pass;
+        case.U64: hU8(w, 21);
+        pass;
+        case.I8: hU8(w, 2);
+        pass;
+        case.F64(k):
+        hU8(w, 3);
+        hFloatKind(w, k);
+        pass;
+        case.F32(k):
+        hU8(w, 22);
+        hFloatKind(w, k);
+        pass;
+        case.Bool: hU8(w, 4);
+        pass;
+        case.Str: hU8(w, 5);
+        pass;
+        case.Null: hU8(w, 6);
+        pass;
+        case.Any: hU8(w, 7);
+        pass;
+        case.Obj(n):
+        hU8(w, 8);
+        hStr(w, n);
+        pass;
+        case.Enum(id):
+        hU8(w, 9);
+        hU64(w, id);
+        pass;
+        case.Pointer(inner):
+        hU8(w, 10);
+        hTy(w, inner);
+        pass;
+        case.Pool: hU8(w, 11);
+        pass;
+        case.Vec4f: hU8(w, 12);
+        pass;
+        case.Vec4i: hU8(w, 13);
+        pass;
+        case.Array(inner):
+        hU8(w, 14);
+        hTy(w, inner);
+        pass;
+        case.Tuple(items):
+        hU8(w, 15);
+        hU64(w, items.length());
+        let ti = 0;
+        while ti < items.length() {
+            hTy(w, items[ti]);
+            ti = ti + 1;
+        }
+        pass;
+        case.Closure: hU8(w, 16);
+        pass;
+        case.GenRef(nameOpt):
+        hU8(w, 17);
+        if nameOpt == null {
+            hU8(w, 0);
+        } else {
+            hU8(w, 1);
+            hStr(w, nameOpt as String);
+        }
+        pass;
+        case.Range: hU8(w, 18);
+        pass;
+        case.Error: hU8(w, 19);
+        pass;
+        case.Void: hU8(w, 20);
+        pass;
+    }
+    pass;
+}
+
+fn hLit(w: HashBytes, l: Lit): Void {
+    switch l {
+        case.Int(v):
+        hU8(w, 1);
+        hU64(w, v);
+        pass;
+        case.Float(v, k):
+        hU8(w, 2);
+        hU64(w, v.toBits());
+        hFloatKind(w, k);
+        pass;
+        case.Bool(v):
+        hU8(w, 3);
+        hBool(w, v);
+        pass;
+        case.Str(s):
+        hU8(w, 4);
+        hStr(w, s);
+        pass;
+        case.UInt(v):
+        hU8(w, 6);
+        hU64(w, v);
+        pass;
+        case.Null: hU8(w, 5);
+        pass;
+    }
+    pass;
+}
+
+fn hArithOp(w: HashBytes, op: ArithOp): Void {
+    switch op {
+        case.Add: hU8(w, 1);
+        pass;
+        case.Sub: hU8(w, 2);
+        pass;
+        case.Mul: hU8(w, 3);
+        pass;
+        case.Div: hU8(w, 4);
+        pass;
+        case.Mod: hU8(w, 5);
+        pass;
+        case.BitAnd: hU8(w, 6);
+        pass;
+        case.BitOr: hU8(w, 7);
+        pass;
+        case.BitXor: hU8(w, 8);
+        pass;
+        case.Shl: hU8(w, 9);
+        pass;
+        case.Shr: hU8(w, 10);
+        pass;
+        case.Zshr: hU8(w, 11);
+        pass;
+    }
+    pass;
+}
+
+fn hCmpOp(w: HashBytes, op: CmpOp): Void {
+    switch op {
+        case.Eq: hU8(w, 1);
+        pass;
+        case.NotEq: hU8(w, 2);
+        pass;
+        case.Lt: hU8(w, 3);
+        pass;
+        case.LtEq: hU8(w, 4);
+        pass;
+        case.Gt: hU8(w, 5);
+        pass;
+        case.GtEq: hU8(w, 6);
+        pass;
+    }
+    pass;
+}
+
+fn hNumKind(w: HashBytes, k: NumKind): Void {
+    switch k {
+        case.Int: hU8(w, 0);
+        pass;
+        case.UInt: hU8(w, 2);
+        pass;
+        case.Float(f):
+        hU8(w, 1);
+        hFloatKind(w, f);
+        pass;
+    }
+    pass;
+}
+
+fn hConvertKind(w: HashBytes, k: ConvertKind): Void {
+    switch k {
+        case.IntToFloat(f):
+        hU8(w, 0);
+        hFloatKind(w, f);
+        pass;
+        case.FloatToInt: hU8(w, 1);
+        pass;
+        case.F32ToF64: hU8(w, 2);
+        pass;
+        case.F64ToF32: hU8(w, 3);
+        pass;
+    }
+    pass;
+}
+
+fn hVecKind(w: HashBytes, k: VecKind): Void {
+    switch k {
+        case.F: hU8(w, 0);
+        pass;
+        case.I: hU8(w, 1);
+        pass;
+    }
+    pass;
+}
+
+fn hVecOp(w: HashBytes, op: VecOp): Void {
+    switch op {
+        case.Add: hU8(w, 1);
+        pass;
+        case.Sub: hU8(w, 2);
+        pass;
+        case.Mul: hU8(w, 3);
+        pass;
+        case.Div: hU8(w, 4);
+        pass;
+        case.Min: hU8(w, 5);
+        pass;
+        case.Max: hU8(w, 6);
+        pass;
+    }
+    pass;
+}
+
+fn hTarget(w: HashBytes, t: CallTarget): Void {
+    switch t {
+        case.Fn(id):
+        hU8(w, 1);
+        hU64(w, id);
+        pass;
+        case.Method(classId, methodId):
+        hU8(w, 2);
+        hU64(w, classId);
+        hU64(w, methodId);
+        pass;
+        case.Dyn(obj, method):
+        hU8(w, 3);
+        hU32(w, obj);
+        hStr(w, method);
+        pass;
+        case.Builtin(n):
+        hU8(w, 4);
+        hStr(w, n);
+        pass;
+        case.Value(l):
+        hU8(w, 5);
+        hU32(w, l);
+        pass;
+        case.Foreign(lib, symbol):
+        hU8(w, 6);
+        hStr(w, lib);
+        hStr(w, symbol);
+        pass;
+    }
+    pass;
+}
+
+fn hIsDecision(w: HashBytes, d: IsDecision): Void {
+    switch d {
+        case.Const(b):
+        hU8(w, 1);
+        hBool(w, b);
+        pass;
+        case.Tag(t):
+        hU8(w, 2);
+        hU64(w, t);
+        pass;
+        case.Class(c):
+        hU8(w, 3);
+        hU64(w, c);
+        pass;
+        case.Iface(i):
+        hU8(w, 4);
+        hU64(w, i);
+        pass;
+        case.EnumVar(enu, variant):
+        hU8(w, 5);
+        hU64(w, enu);
+        hU64(w, variant);
+        pass;
+    }
+    pass;
+}
+
+fn hSwitchPat(w: HashBytes, p: SwitchPat): Void {
+    switch p {
+        case.Int(n):
+        hU8(w, 1);
+        hU64(w, n);
+        pass;
+        case.Is(tag, source, check):
+        hU8(w, 2);
+        hStr(w, tag);
+        hU32(w, source);
+        hIsDecision(w, check);
+        pass;
+        case.Range(lo, hi, inclusive):
+        hU8(w, 3);
+        hU64(w, lo);
+        hU64(w, hi);
+        hBool(w, inclusive);
+        pass;
+        case.Enum(enu, variant):
+        hU8(w, 4);
+        hU64(w, enu);
+        hU64(w, variant);
+        pass;
+    }
+    pass;
+}
+
+fn hOptLocalVal(w: HashBytes, present: Bool, v: Int): Void {
+    if present {
+        hU8(w, 1);
+        hU32(w, v);
+    } else {
+        hU8(w, 0);
+    }
+}
+
+fn hLocals(w: HashBytes, xs: Array<Int>): Void {
+    let i = 0;
+    while i < xs.length() {
+        hU32(w, xs[i]);
+        i = i + 1;
+    }
+}
+
+fn hInstr(w: HashBytes, ins: Instr): Void {
+    switch ins {
+        case.Const(sp, dst, lit):
+        hU8(w, 1);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hLit(w, lit);
+        pass;
+        case.Copy(sp, dst, src):
+        hU8(w, 2);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, src);
+        pass;
+        case.Cast(sp, dst, src):
+        hU8(w, 3);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, src);
+        pass;
+        case.Convert(sp, dst, src, kind):
+        hU8(w, 4);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, src);
+        hConvertKind(w, kind);
+        pass;
+        case.Arith(sp, op, kind, dst, lhs, rhs):
+        hU8(w, 5);
+        hSpan(w, sp);
+        hArithOp(w, op);
+        hNumKind(w, kind);
+        hU32(w, dst);
+        hU32(w, lhs);
+        hU32(w, rhs);
+        pass;
+        case.Fma(sp, dst, a, b, c):
+        hU8(w, 6);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, a);
+        hU32(w, b);
+        hU32(w, c);
+        pass;
+        case.Cmp(sp, op, kind, dst, lhs, rhs):
+        hU8(w, 7);
+        hSpan(w, sp);
+        hCmpOp(w, op);
+        hNumKind(w, kind);
+        hU32(w, dst);
+        hU32(w, lhs);
+        hU32(w, rhs);
+        pass;
+        case.Not(sp, dst, src):
+        hU8(w, 8);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, src);
+        pass;
+        case.Neg(sp, kind, dst, src):
+        hU8(w, 9);
+        hSpan(w, sp);
+        hNumKind(w, kind);
+        hU32(w, dst);
+        hU32(w, src);
+        pass;
+        case.Concat(sp, dst, lhs, rhs):
+        hU8(w, 10);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, lhs);
+        hU32(w, rhs);
+        pass;
+        case.ToStr(sp, dst, src):
+        hU8(w, 11);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, src);
+        pass;
+        case.Range(sp, dst, lo, hi, inclusive):
+        hU8(w, 12);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, lo);
+        hU32(w, hi);
+        hBool(w, inclusive);
+        pass;
+        case.Stride(sp, dst, rangeLocal, step):
+        hU8(w, 13);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, rangeLocal);
+        hU32(w, step);
+        pass;
+        case.ArrayNew(sp, dst, cap, elemSize):
+        hU8(w, 14);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU64(w, cap);
+        hU64(w, elemSize);
+        pass;
+        case.ArrayPush(sp, arr, value, elemSize):
+        hU8(w, 15);
+        hSpan(w, sp);
+        hU32(w, arr);
+        hU32(w, value);
+        hU64(w, elemSize);
+        pass;
+        case.ArrayPop(sp, dst, arr):
+        hU8(w, 16);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, arr);
+        pass;
+        case.ArrayLen(sp, dst, arr):
+        hU8(w, 17);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, arr);
+        pass;
+        case.ArrayGet(sp, dst, arr, index, elemSize, unchecked):
+        hU8(w, 18);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, arr);
+        hU32(w, index);
+        hU64(w, elemSize);
+        hBool(w, unchecked);
+        pass;
+        case.ArraySet(sp, arr, index, value, elemSize, unchecked):
+        hU8(w, 19);
+        hSpan(w, sp);
+        hU32(w, arr);
+        hU32(w, index);
+        hU32(w, value);
+        hU64(w, elemSize);
+        hBool(w, unchecked);
+        pass;
+        case.ObjNew(sp, dst, classId, instanceSize):
+        hU8(w, 20);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU64(w, classId);
+        hU64(w, instanceSize);
+        pass;
+        case.ObjNewArena(sp, dst, arena, classId, instanceSize):
+        hU8(w, 68);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, arena);
+        hU64(w, classId);
+        hU64(w, instanceSize);
+        pass;
+        case.StackAlloc(sp, dst, classId, instanceSize):
+        hU8(w, 21);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU64(w, classId);
+        hU64(w, instanceSize);
+        pass;
+        case.EnumNew(sp, dst, enu, variant, payload):
+        hU8(w, 22);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU64(w, enu);
+        hU64(w, variant);
+        hU64(w, payload.length());
+        hLocals(w, payload);
+        pass;
+        case.EnumPayload(sp, dst, scrut, index):
+        hU8(w, 23);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, scrut);
+        hU64(w, index);
+        pass;
+        case.EnumTag(sp, dst, scrut):
+        hU8(w, 24);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, scrut);
+        pass;
+        case.Extract(sp, dst, base, index, field):
+        hU8(w, 25);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, base);
+        hU64(w, index);
+        hStr(w, field);
+        pass;
+        case.AddrOf(sp, dst, src):
+        hU8(w, 26);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, src);
+        pass;
+        case.PtrLoad(sp, dst, ptr, volatileFlag):
+        hU8(w, 27);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, ptr);
+        hBool(w, volatileFlag);
+        pass;
+        case.PtrStore(sp, ptr, val, volatileFlag):
+        hU8(w, 28);
+        hSpan(w, sp);
+        hU32(w, ptr);
+        hU32(w, val);
+        hBool(w, volatileFlag);
+        pass;
+        case.RangeLo(sp, dst, rangeLocal):
+        hU8(w, 29);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, rangeLocal);
+        pass;
+        case.RangeHi(sp, dst, rangeLocal):
+        hU8(w, 30);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, rangeLocal);
+        pass;
+        case.RangeStep(sp, dst, rangeLocal):
+        hU8(w, 31);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, rangeLocal);
+        pass;
+        case.GetField(sp, dst, obj, field):
+        hU8(w, 32);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, obj);
+        hU64(w, field);
+        pass;
+        case.GetFieldByName(sp, dst, obj, field):
+        hU8(w, 33);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, obj);
+        hStr(w, field);
+        pass;
+        case.SetField(sp, obj, field, value):
+        hU8(w, 34);
+        hSpan(w, sp);
+        hU32(w, obj);
+        hU64(w, field);
+        hU32(w, value);
+        pass;
+        case.SetFieldByName(sp, obj, field, value):
+        hU8(w, 35);
+        hSpan(w, sp);
+        hU32(w, obj);
+        hStr(w, field);
+        hU32(w, value);
+        pass;
+        case.ClosureNew(sp, dst, funcId, captures, decay, decayThis):
+        hU8(w, 36);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU64(w, funcId);
+        hU64(w, captures.length());
+        hLocals(w, captures);
+        hBool(w, decay);
+        hBool(w, decayThis);
+        pass;
+        case.Call(call):
+        hU8(w, 37);
+        hSpan(w, call.span);
+        hU64(w, call.dsts.length());
+        hLocals(w, call.dsts);
+        let errLocal = callErrLocal(call);
+        if errLocal >= 0 {
+            hOptLocalVal(w, true, errLocal);
+        } else {
+            hOptLocalVal(w, false, 0);
+        }
+        hTarget(w, call.target);
+        hU64(w, call.args.length());
+        hLocals(w, call.args);
+        pass;
+        case.GenRefOf(sp, dst, obj):
+        hU8(w, 38);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, obj);
+        pass;
+        case.GenRefEmpty(sp, dst):
+        hU8(w, 39);
+        hSpan(w, sp);
+        hU32(w, dst);
+        pass;
+        case.GenRefGet(sp, dst, gref):
+        hU8(w, 40);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, gref);
+        pass;
+        case.GenRefInvalidate(sp, obj):
+        hU8(w, 41);
+        hSpan(w, sp);
+        hU32(w, obj);
+        pass;
+        case.ThreadSpawn(sp, dst, funcId, closure, retTag):
+        hU8(w, 42);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU64(w, funcId);
+        if closure == null {
+            hOptLocalVal(w, false, 0);
+        } else {
+            hOptLocalVal(w, true, closure as Int);
+        }
+        hU32(w, retTag);
+        pass;
+        case.ThreadJoin(sp, dst, handle):
+        hU8(w, 43);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, handle);
+        pass;
+        case.PoolInit(sp, dst, idLocal, workers):
+        hU8(w, 44);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, idLocal);
+        hU32(w, workers);
+        pass;
+        case.PoolSubmit(sp, dst, pool, funcId, arg, closure, retTag):
+        hU8(w, 45);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, pool);
+        hU64(w, funcId);
+        if arg == null {
+            hOptLocalVal(w, false, 0);
+        } else {
+            hOptLocalVal(w, true, arg as Int);
+        }
+        if closure == null {
+            hOptLocalVal(w, false, 0);
+        } else {
+            hOptLocalVal(w, true, closure as Int);
+        }
+        hU32(w, retTag);
+        pass;
+        case.PoolParallelFor(sp, pool, start, end, chunk, funcId, closure):
+        hU8(w, 46);
+        hSpan(w, sp);
+        hU32(w, pool);
+        hU32(w, start);
+        hU32(w, end);
+        hU32(w, chunk);
+        hU64(w, funcId);
+        if closure == null {
+            hOptLocalVal(w, false, 0);
+        } else {
+            hOptLocalVal(w, true, closure as Int);
+        }
+        pass;
+        case.PoolJoin(sp, pool):
+        hU8(w, 47);
+        hSpan(w, sp);
+        hU32(w, pool);
+        pass;
+        case.PoolShutdown(sp, pool):
+        hU8(w, 48);
+        hSpan(w, sp);
+        hU32(w, pool);
+        pass;
+        case.VecNew(sp, dst, kind, x, y, z, wLocal):
+        hU8(w, 49);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hVecKind(w, kind);
+        hU32(w, x);
+        hU32(w, y);
+        hU32(w, z);
+        hU32(w, wLocal);
+        pass;
+        case.VecSplat(sp, dst, kind, val):
+        hU8(w, 50);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hVecKind(w, kind);
+        hU32(w, val);
+        pass;
+        case.VecExtract(sp, dst, vecLocal, lane):
+        hU8(w, 51);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, vecLocal);
+        hU32(w, lane);
+        pass;
+        case.VecInsert(sp, dst, vecLocal, lane, val):
+        hU8(w, 52);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, vecLocal);
+        hU8(w, lane);
+        hU32(w, val);
+        pass;
+        case.VecArith(sp, dst, op, kind, lhs, rhs):
+        hU8(w, 53);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hVecOp(w, op);
+        hVecKind(w, kind);
+        hU32(w, lhs);
+        hU32(w, rhs);
+        pass;
+        case.VecUnary(sp, dst, op, src):
+        hU8(w, 54);
+        hSpan(w, sp);
+        hU32(w, dst);
+        switch op {
+            case.Sqrt: hU8(w, 1);
+            pass;
+        }
+        pass;
+        hU32(w, src);
+        pass;
+        case.VecDot(sp, dst, lhs, rhs):
+        hU8(w, 55);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU32(w, lhs);
+        hU32(w, rhs);
+        pass;
+        case.ReleaseField(sp, obj, field, localFlag):
+        hU8(w, 56);
+        hSpan(w, sp);
+        hU32(w, obj);
+        hU64(w, field);
+        hU8(w, boolByte(localFlag));
+        pass;
+        case.Retain(sp, obj, localFlag):
+        hU8(w, 57);
+        hSpan(w, sp);
+        hU32(w, obj);
+        hU8(w, boolByte(localFlag));
+        pass;
+        case.Release(sp, obj, localFlag):
+        hU8(w, 58);
+        hSpan(w, sp);
+        hU32(w, obj);
+        hU8(w, boolByte(localFlag));
+        pass;
+        case.ReleaseAs(sp, obj, classId, localFlag):
+        hU8(w, 59);
+        hSpan(w, sp);
+        hU32(w, obj);
+        hU64(w, classId);
+        hU8(w, boolByte(localFlag));
+        pass;
+        case.Defer(sp, body):
+        hU8(w, 60);
+        hSpan(w, sp);
+        hU64(w, body.length());
+        let dbi = 0;
+        while dbi < body.length() {
+            hInstr(w, body[dbi]);
+            dbi = dbi + 1;
+        }
+        pass;
+        case.RunDefers(sp, keep):
+        hU8(w, 61);
+        hSpan(w, sp);
+        hU64(w, keep);
+        pass;
+        case.Assert(sp, cond, message):
+        hU8(w, 62);
+        hSpan(w, sp);
+        hU32(w, cond);
+        hU32(w, message);
+        pass;
+        case.Panic(sp, message):
+        hU8(w, 63);
+        hSpan(w, sp);
+        hU32(w, message);
+        pass;
+        case.StaticLoad(sp, dst, slot):
+        hU8(w, 64);
+        hSpan(w, sp);
+        hU32(w, dst);
+        hU64(w, slot);
+        pass;
+        case.StaticStore(sp, slot, src):
+        hU8(w, 65);
+        hSpan(w, sp);
+        hU64(w, slot);
+        hU32(w, src);
+        pass;
+        case.InlineAsm(data):
+        hU8(w, 66);
+        hSpan(w, data.span);
+        hStr(w, data.arch);
+        hStr(w, data.mnemonic);
+        hU64(w, data.implicitTail);
+        hU64(w, data.operands.length());
+        let oi = 0;
+        while oi < data.operands.length() {
+            hAsmOperand(w, data.operands[oi]);
+            oi = oi + 1;
+        }
+        pass;
+        case.AsmLabel(sp, name):
+        hU8(w, 67);
+        hSpan(w, sp);
+        hStr(w, name);
+        pass;
+    }
+    pass;
+}
+
+fn boolByte(v: Bool): Int {
+    if v {
+        return 1;
+    }
+    return 0;
+}
+
+fn hAsmRegKind(w: HashBytes, k: AsmRegKind): Void {
+    switch k {
+        case.Reg: hU8(w, 1);
+        pass;
+        case.WReg: hU8(w, 2);
+        pass;
+        case.VReg: hU8(w, 3);
+        pass;
+    }
+    pass;
+}
+
+fn hAsmOperand(w: HashBytes, op: AsmOperand): Void {
+    switch op {
+        case.Reg(idx, reg, src, out, kind):
+        hU8(w, 1);
+        hU32(w, idx);
+        hU64(w, reg);
+        hU32(w, src);
+        hU32(w, out);
+        hAsmRegKind(w, kind);
+        pass;
+        case.Imm(src):
+        hU8(w, 2);
+        hU32(w, src);
+        pass;
+        case.Mem(addr):
+        hU8(w, 3);
+        hU32(w, addr);
+        pass;
+        case.Sym(name):
+        hU8(w, 4);
+        hStr(w, name);
+        pass;
+        case.Label(name):
+        hU8(w, 5);
+        hStr(w, name);
+        pass;
+    }
+    pass;
+}
+
+fn hTerm(w: HashBytes, t: Terminator): Void {
+    switch t {
+        case.Ret(v):
+        hU8(w, 1);
+        hU64(w, v.length());
+        hLocals(w, v);
+        pass;
+        case.Br(bb):
+        hU8(w, 2);
+        hU64(w, bb);
+        pass;
+        case.BrIf(sp, cond, thenBb, elseBb):
+        hU8(w, 3);
+        hSpan(w, sp);
+        hU32(w, cond);
+        hU64(w, thenBb);
+        hU64(w, elseBb);
+        pass;
+        case.BrErr(sp, err, catchBb, catchBind, nextBb, depth):
+        hU8(w, 4);
+        hSpan(w, sp);
+        hU32(w, err);
+        hU64(w, catchBb);
+        hU32(w, catchBind);
+        hU64(w, nextBb);
+        hU64(w, depth);
+        pass;
+        case.Switch(sp, scrut, cases, defaultBb):
+        hU8(w, 5);
+        hSpan(w, sp);
+        hU32(w, scrut);
+        hU64(w, cases.length());
+        let ci = 0;
+        while ci < cases.length() {
+            hSwitchPat(w, cases[ci].pat);
+            hU64(w, cases[ci].bb);
+            ci = ci + 1;
+        }
+        hU64(w, defaultBb);
+        pass;
+        case.Throw(sp, src, catchOpt):
+        hU8(w, 6);
+        hSpan(w, sp);
+        hU32(w, src);
+        if catchOpt == null {
+            hU8(w, 0);
+        } else {
+            let cb = catchOpt as CatchBinding;
+            hU8(w, 1);
+            hU64(w, cb.bb);
+            hU32(w, cb.local);
+            hU64(w, cb.depth);
+        }
+        pass;
+        case.Rethrow(sp, catchBb, err, depth):
+        hU8(w, 7);
+        hSpan(w, sp);
+        hU64(w, catchBb);
+        hU32(w, err);
+        hU64(w, depth);
+        pass;
+        case.Unreachable(sp):
+        hU8(w, 8);
+        hSpan(w, sp);
+        pass;
+    }
+    pass;
+}
+
+fn hBlock(w: HashBytes, b: Block): Void {
+    hU64(w, b.instrs.length());
+    let i = 0;
+    while i < b.instrs.length() {
+        hInstr(w, b.instrs[i]);
+        i = i + 1;
+    }
+    hTerm(w, b.term);
+}
+
+fn hOptStr(w: HashBytes, v: String?): Void {
+    if v == null {
+        hU8(w, 0);
+    } else {
+        hU8(w, 1);
+        hStr(w, v as String);
+    }
+}
+
+fn hOptIdxVal(w: HashBytes, v: Int): Void {
+    if v < 0 {
+        hU8(w, 0);
+        return;
+    }
+    hU8(w, 1);
+    hU64(w, v);
+}
+
+fn hClassDeinitVal(cls: ClassDesc): Int {
+    if cls.deinitSentinel >= 0 {
+        return cls.deinitSentinel;
+    }
+    if cls.deinitFn == null {
+        return -1;
+    }
+    return cls.deinitFn as Int;
+}
+
+fn hClassDtorVal(cls: ClassDesc): Int {
+    if cls.dtorSentinel >= 0 {
+        return cls.dtorSentinel;
+    }
+    if cls.dtor == null {
+        return -1;
+    }
+    return cls.dtor as Int;
+}
+
+fn hClassParentVal(cls: ClassDesc): Int {
+    if cls.parentSentinel >= 0 {
+        return cls.parentSentinel;
+    }
+    if cls.parent == null {
+        return -1;
+    }
+    return cls.parent as Int;
+}
+
+fn hEnumDtorVal(en: EnumDesc): Int {
+    if en.dtorSentinel >= 0 {
+        return en.dtorSentinel;
+    }
+    if en.dtor == null {
+        return -1;
+    }
+    return en.dtor as Int;
+}
+
+fn hFunction(w: HashBytes, f: Function): Void {
+    hStr(w, f.name);
+    hU64(w, f.params.length());
+    let i = 0;
+    while i < f.params.length() {
+        hTy(w, f.params[i]);
+        i = i + 1;
+    }
+    hU64(w, f.sigParams.length());
+    i = 0;
+    while i < f.sigParams.length() {
+        hTy(w, f.sigParams[i]);
+        i = i + 1;
+    }
+    hTy(w, f.ret);
+    hBool(w, f.throwsFlag);
+    hBool(w, f.isUnsafe);
+    hBool(w, f.methodSelf);
+    hBool(w, f.isPub);
+    hBool(w, f.isClosure);
+    hU64(w, f.targetFeatures.length());
+    i = 0;
+    while i < f.targetFeatures.length() {
+        hStr(w, f.targetFeatures[i]);
+        i = i + 1;
+    }
+    hBool(w, f.naked);
+    hStr(w, f.section);
+    hU64(w, f.align);
+    hOptStr(w, f.asmExport);
+    hU64(w, f.locals.length());
+    i = 0;
+    while i < f.locals.length() {
+        hTy(w, f.locals[i]);
+        i = i + 1;
+    }
+    hU64(w, f.blocks.length());
+    i = 0;
+    while i < f.blocks.length() {
+        hBlock(w, f.blocks[i]);
+        i = i + 1;
+    }
+}
+
+fn hMethodRef(w: HashBytes, m: MethodRef): Void {
+    hU64(w, m.id);
+    hBool(w, m.priv);
+    hStr(w, m.owner);
+}
+
+fn hIntMap(w: HashBytes, m: Map<String, Int>): Void {
+    hU64(w, m.sortedKeys().length());
+    let keys = m.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        hStr(w, keys[i]);
+        hU64(w, m.get(keys[i]) as Int);
+        i = i + 1;
+    }
+}
+
+fn hClass(w: HashBytes, c: ClassDesc): Void {
+    hStr(w, c.name);
+    hBool(w, c.isStruct);
+    hU64(w, c.typeParams.length());
+    let i = 0;
+    while i < c.typeParams.length() {
+        hStr(w, c.typeParams[i]);
+        i = i + 1;
+    }
+    hU64(w, c.fields.length());
+    i = 0;
+    while i < c.fields.length() {
+        let fld = c.fields[i];
+        hStr(w, fld.name);
+        hTy(w, fld.ty);
+        hBool(w, fld.priv);
+        hStr(w, fld.owner);
+        i = i + 1;
+    }
+    hIntMap(w, c.fieldIndex);
+    hU64(w, c.methods.sortedKeys().length());
+    let mkeys = c.methods.sortedKeys();
+    i = 0;
+    while i < mkeys.length() {
+        hStr(w, mkeys[i]);
+        hMethodRef(w, c.methods.get(mkeys[i]) as MethodRef);
+        i = i + 1;
+    }
+    hOptIdxVal(w, hClassDeinitVal(c));
+    hOptIdxVal(w, hClassDtorVal(c));
+    hU64(w, c.ifaces.length());
+    i = 0;
+    while i < c.ifaces.length() {
+        hU64(w, c.ifaces[i]);
+        i = i + 1;
+    }
+    hOptIdxVal(w, hClassParentVal(c));
+}
+
+fn hIfaceMethod(w: HashBytes, name: String, params: Array<LirType>, ret: LirType, throwsFlag: Bool): Void {
+    hStr(w, name);
+    hU64(w, params.length());
+    let i = 0;
+    while i < params.length() {
+        hTy(w, params[i]);
+        i = i + 1;
+    }
+    hTy(w, ret);
+    hU8(w, boolByte(throwsFlag));
+}
+
+fn hIface(w: HashBytes, iface: InterfaceDesc): Void {
+    hStr(w, iface.name);
+    hU64(w, iface.typeParams.length());
+    let i = 0;
+    while i < iface.typeParams.length() {
+        hStr(w, iface.typeParams[i]);
+        i = i + 1;
+    }
+    hU64(w, iface.methods.length());
+    i = 0;
+    while i < iface.methods.length() {
+        let m = iface.methods[i];
+        hIfaceMethod(w, m.name, m.params, m.ret, m.throwsFlag);
+        i = i + 1;
+    }
+    hIntMap(w, iface.methodIndex);
+}
+
+fn hEnum(w: HashBytes, en: EnumDesc): Void {
+    hStr(w, en.name);
+    hU64(w, en.variants.length());
+    let i = 0;
+    while i < en.variants.length() {
+        let v = en.variants[i];
+        hStr(w, v.name);
+        hU64(w, v.payload.length());
+        let pi = 0;
+        while pi < v.payload.length() {
+            hTy(w, v.payload[pi]);
+            pi = pi + 1;
+        }
+        i = i + 1;
+    }
+    hIntMap(w, en.variantIndex);
+    hOptIdxVal(w, hEnumDtorVal(en));
+}
+
+fn hForeign(w: HashBytes, f: ForeignFn): Void {
+    hStr(w, f.local);
+    hStr(w, f.lib);
+    hStr(w, f.symbol);
+    hU64(w, f.params.length());
+    let i = 0;
+    while i < f.params.length() {
+        hTy(w, f.params[i]);
+        i = i + 1;
+    }
+    hTy(w, f.ret);
+}
+
+fn hNs(w: HashBytes, n: NamespaceDesc): Void {
+    hStr(w, n.alias);
+    hStr(w, n.key);
+    hU64(w, n.exports.length());
+    let i = 0;
+    while i < n.exports.length() {
+        let e = n.exports[i];
+        hStr(w, e.name);
+        let kind: NsKind = e.kind;
+        switch kind {
+            case.Function: hU8(w, 1);
+            pass;
+            case.Class: hU8(w, 2);
+            pass;
+            case.Enum: hU8(w, 3);
+            pass;
+            case.Const(lit):
+            hU8(w, 4);
+            hLit(w, lit);
+            pass;
+        }
+        pass;
+        i = i + 1;
+    }
+}
+
+fn hashHexOf(w: HashBytes): String {
+    return sha256Hex(ByteBuffer.fromArray(w.bytes));
+}
+
+fn fnHash(f: Function): String {
+    let w = new HashBytes();
+    hU8(w, 1);
+    hFunction(w, f);
+    return hashHexOf(w);
+}
+
+fn moduleSalt(m: Module): String {
+    let w = new HashBytes();
+    hU8(w, 2);
+    hU64(w, m.functions.length());
+    let i = 0;
+    while i < m.functions.length() {
+        let f = m.functions[i];
+        hStr(w, f.name);
+        hU64(w, f.params.length());
+        let j = 0;
+        while j < f.params.length() {
+            hTy(w, f.params[j]);
+            j = j + 1;
+        }
+        hU64(w, f.sigParams.length());
+        j = 0;
+        while j < f.sigParams.length() {
+            hTy(w, f.sigParams[j]);
+            j = j + 1;
+        }
+        hTy(w, f.ret);
+        hBool(w, f.isClosure);
+        hU64(w, f.targetFeatures.length());
+        j = 0;
+        while j < f.targetFeatures.length() {
+            hStr(w, f.targetFeatures[j]);
+            j = j + 1;
+        }
+        hBool(w, f.naked);
+        hStr(w, f.section);
+        hU64(w, f.align);
+        hOptStr(w, f.asmExport);
+        i = i + 1;
+    }
+    hU64(w, m.classes.length());
+    i = 0;
+    while i < m.classes.length() {
+        hClass(w, m.classes[i]);
+        i = i + 1;
+    }
+    hU64(w, m.interfaces.length());
+    i = 0;
+    while i < m.interfaces.length() {
+        hIface(w, m.interfaces[i]);
+        i = i + 1;
+    }
+    hU64(w, m.enums.length());
+    i = 0;
+    while i < m.enums.length() {
+        hEnum(w, m.enums[i]);
+        i = i + 1;
+    }
+    hU64(w, m.foreign.length());
+    i = 0;
+    while i < m.foreign.length() {
+        hForeign(w, m.foreign[i]);
+        i = i + 1;
+    }
+    hU64(w, m.namespaces.sortedKeys().length());
+    let nkeys = m.namespaces.sortedKeys();
+    i = 0;
+    while i < nkeys.length() {
+        hStr(w, nkeys[i]);
+        hNs(w, m.namespaces.get(nkeys[i]) as NamespaceDesc);
+        i = i + 1;
+    }
+    hU64(w, m.statics.length());
+    i = 0;
+    while i < m.statics.length() {
+        hTy(w, m.statics[i]);
+        i = i + 1;
+    }
+    hIntMap(w, m.arrayDtors);
+    hIntMap(w, m.classIndex);
+    hIntMap(w, m.interfaceIndex);
+    hIntMap(w, m.enumIndex);
+    hIntMap(w, m.fnIndex);
+    hIntMap(w, m.foreignIndex);
+    return hashHexOf(w);
+}
