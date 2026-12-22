@@ -284,6 +284,22 @@ fn unescape(s: &str) -> String {
     out
 }
 
+fn escape_note(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\p"),
+            ';' => out.push_str("\\s"),
+            ':' => out.push_str("\\c"),
+            ',' => out.push_str("\\m"),
+            '=' => out.push_str("\\e"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn pretty_untrack(ptr: usize) {
     if ptr != 0 {
         unsafe {
@@ -877,6 +893,97 @@ pub unsafe extern "C" fn rnx_io_pretty(any: u64, fd: i64) -> *mut u8 {
     alloc_str(&pretty_any_colored(any, fd))
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_pretty_color_on(fd: i64) -> i64 {
+    if pretty_color_on(fd) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_note_fields_desc(idx: u64) -> *mut u8 {
+    let Some(fields) = class_fields_of(idx) else {
+        return std::ptr::null_mut();
+    };
+    let mut out = String::new();
+    for (i, (name, kind)) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(name);
+        out.push(':');
+        out.push_str(kind);
+    }
+    alloc_str(&out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_note_enum_desc(enu: u64, variant: u64) -> *mut u8 {
+    let Some(schema) = enum_schema_of(enu, variant) else {
+        return std::ptr::null_mut();
+    };
+    let mut out = schema.0.to_string();
+    if !schema.1.is_empty() {
+        out.push(':');
+        out.push_str(&schema.1.join(","));
+    }
+    alloc_str(&out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_note_namespace_desc(idx: u64) -> *mut u8 {
+    let Some(ns) = namespace_of(idx) else {
+        return std::ptr::null_mut();
+    };
+    let mut out = escape_note(&ns.0);
+    out.push('|');
+    for (i, (name, kind)) in ns.1.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&escape_note(name));
+        out.push(':');
+        out.push_str(kind);
+    }
+    alloc_str(&out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_heap_kind(any: u64) -> i64 {
+    heap_kind_of(any).map(|kind| kind as i64).unwrap_or(-1)
+}
+
+// An inline scalar's address is borrowed thread-local scratch (see any_box_addr): read the payload word at addr + 8 before any other inline decode on this thread, and never free or retain through it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_any_box_addr(any: u64) -> i64 {
+    any_box_addr(any).map(|addr| addr as i64).unwrap_or(0)
+}
+
+// The returned substrate array holds flat retained key/value words in snapshot order (null when the live pointer is null). The caller releases each pair with rnx_any_release and the shell with rnx_release_array(arr, 8, None).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_gmap_snapshot(handle: *mut u8) -> *mut u8 {
+    let live = gmap_live_ptr(handle);
+    if live.is_null() {
+        return std::ptr::null_mut();
+    }
+    let pairs = gmap_state(live).snapshot();
+    let out = unsafe { rnx_array_new(pairs.len() * 2, 8) };
+    if out.is_null() {
+        for (key, val) in &pairs {
+            unsafe {
+                rnx_any_release(*key);
+                rnx_any_release(*val);
+            }
+        }
+        return std::ptr::null_mut();
+    }
+    for (key, val) in &pairs {
+        unsafe {
+            rnx_array_push(out, *key, 8);
+            rnx_array_push(out, *val, 8);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,5 +1142,215 @@ mod tests {
                 });
             }
         });
+    }
+
+    fn desc_text(ptr: *mut u8) -> String {
+        assert!(!ptr.is_null());
+        let text = native_str(ptr);
+        unsafe { crate::native::rnx_str_free(ptr) };
+        text
+    }
+
+    #[test]
+    fn note_fields_desc_round_trip() {
+        unsafe {
+            assert!(__rnx_note_fields_desc(0x10BC_0FF1).is_null());
+            let planted = alloc_str("width:int,height:float,label:str");
+            rnx_note_fields(0x10BC_0001, planted);
+            assert_eq!(
+                desc_text(__rnx_note_fields_desc(0x10BC_0001)),
+                "width:int,height:float,label:str"
+            );
+            let fields = class_fields_of(0x10BC_0001).expect("fields noted");
+            assert_eq!(fields.as_ref(), [
+                ("width".to_string(), "int".to_string()),
+                ("height".to_string(), "float".to_string()),
+                ("label".to_string(), "str".to_string()),
+            ]);
+            crate::native::rnx_str_free(planted);
+            let planted = alloc_str("lonely");
+            rnx_note_fields(0x10BC_0002, planted);
+            assert_eq!(desc_text(__rnx_note_fields_desc(0x10BC_0002)), "lonely:");
+            crate::native::rnx_str_free(planted);
+            let planted = alloc_str("");
+            rnx_note_fields(0x10BC_0003, planted);
+            assert_eq!(desc_text(__rnx_note_fields_desc(0x10BC_0003)), "");
+            crate::native::rnx_str_free(planted);
+        }
+    }
+
+    #[test]
+    fn note_enum_desc_round_trip() {
+        unsafe {
+            assert!(__rnx_note_enum_desc(0x10BC_1001, 99).is_null());
+            let planted = alloc_str("Shape:int,str");
+            rnx_note_enum(std::ptr::null_mut(), 0x10BC_1001, 3, planted);
+            assert_eq!(desc_text(__rnx_note_enum_desc(0x10BC_1001, 3)), "Shape:int,str");
+            let schema = enum_schema_of(0x10BC_1001, 3).expect("enum noted");
+            assert_eq!(&*schema.0, "Shape");
+            assert_eq!(schema.1.as_ref(), ["int".to_string(), "str".to_string()]);
+            crate::native::rnx_str_free(planted);
+            let planted = alloc_str("Bare");
+            rnx_note_enum(std::ptr::null_mut(), 0x10BC_1001, 4, planted);
+            assert_eq!(desc_text(__rnx_note_enum_desc(0x10BC_1001, 4)), "Bare");
+            crate::native::rnx_str_free(planted);
+            let planted = alloc_str("Odd:");
+            rnx_note_enum(std::ptr::null_mut(), 0x10BC_1001, 5, planted);
+            assert_eq!(desc_text(__rnx_note_enum_desc(0x10BC_1001, 5)), "Odd:");
+            crate::native::rnx_str_free(planted);
+        }
+    }
+
+    #[test]
+    fn note_namespace_desc_round_trip() {
+        unsafe {
+            assert!(__rnx_note_namespace_desc(0x10BC_2FF1).is_null());
+            let planted = alloc_str(r"a\pb|n\cm:int=1,plain:str=a\sb");
+            rnx_note_namespace(0x10BC_2001, planted);
+            assert_eq!(
+                desc_text(__rnx_note_namespace_desc(0x10BC_2001)),
+                r"a\pb|n\cm:int=1,plain:str=a\sb"
+            );
+            let ns = namespace_of(0x10BC_2001).expect("namespace noted");
+            assert_eq!(&*ns.0, "a|b");
+            assert_eq!(ns.1.as_ref(), [
+                ("n:m".to_string(), "int=1".to_string()),
+                ("plain".to_string(), r"str=a\sb".to_string()),
+            ]);
+            crate::native::rnx_str_free(planted);
+            let planted = alloc_str(r"x\\y|z:bool=true");
+            rnx_note_namespace(0x10BC_2002, planted);
+            assert_eq!(desc_text(__rnx_note_namespace_desc(0x10BC_2002)), r"x\\y|z:bool=true");
+            assert_eq!(&*namespace_of(0x10BC_2002).expect("namespace noted").0, r"x\y");
+            crate::native::rnx_str_free(planted);
+        }
+    }
+
+    #[test]
+    fn heap_kind_export_matrix() {
+        unsafe {
+            for kind in [HEAP_ARRAY, HEAP_STR, HEAP_OBJ, HEAP_ENUM, HEAP_BOX] {
+                let ptr = rnx_alloc(16, 8);
+                assert!(!ptr.is_null());
+                (ptr as *mut u32).write(1);
+                rnx_heap_track(ptr, kind, 8, 0);
+                assert_eq!(__rnx_heap_kind(ptr as u64), kind as i64);
+                heap_untrack(ptr);
+                assert_eq!(__rnx_heap_kind(ptr as u64), -1);
+                rnx_free(ptr, 16);
+            }
+            assert_eq!(__rnx_heap_kind(0), -1);
+            assert_eq!(__rnx_heap_kind(42), -1);
+            let inline = rnx_any_box(TAG_INT, 5);
+            assert_eq!(__rnx_heap_kind(inline), -1);
+            rnx_any_release(inline);
+            let boxed = rnx_any_box(TAG_FLOAT, 1.5f64.to_bits());
+            assert_eq!(__rnx_heap_kind(boxed), -1);
+            rnx_any_release(boxed);
+        }
+    }
+
+    #[test]
+    fn any_box_addr_export_membership() {
+        unsafe {
+            assert_eq!(__rnx_any_box_addr(0), 0);
+            assert_eq!(__rnx_any_box_addr(42), 0);
+            let ptr = rnx_alloc(16, 8);
+            assert!(!ptr.is_null());
+            assert_eq!(__rnx_any_box_addr(ptr as u64 | ANY_BOX_INT), 0);
+            rnx_free(ptr, 16);
+            let boxed = rnx_any_box(TAG_FLOAT, 1.5f64.to_bits());
+            let addr = __rnx_any_box_addr(boxed);
+            assert_eq!(addr, (boxed & !ANY_BOX_MASK) as i64);
+            assert_eq!(
+                ((addr as *const u8).add(8) as *const u64).read_unaligned(),
+                1.5f64.to_bits()
+            );
+            rnx_any_release(boxed);
+            let inline = rnx_any_box(TAG_INT, 42);
+            assert!(any_inline_tag(inline).is_some());
+            let addr = __rnx_any_box_addr(inline);
+            assert_ne!(addr, 0);
+            assert_eq!(((addr as *const u8).add(8) as *const u64).read_unaligned(), 42);
+            rnx_any_release(inline);
+        }
+    }
+
+    #[test]
+    fn gmap_snapshot_export_contents() {
+        unsafe {
+            assert!(__rnx_gmap_snapshot(std::ptr::null_mut()).is_null());
+            let map = rnx_gmap_new();
+            assert!(!map.is_null());
+            let empty = __rnx_gmap_snapshot(map);
+            assert!(!empty.is_null());
+            assert_eq!(rnx_array_len(empty), 0);
+            rnx_release_array(empty, 8, None);
+            let key1 = rnx_any_box(TAG_FLOAT, 1.5f64.to_bits());
+            let val1 = rnx_any_box(TAG_INT, i64::MIN as u64);
+            let val1b = rnx_any_box(TAG_INT, 1_234_567_890_123_456_789u64);
+            let key2 = rnx_any_box(TAG_FLOAT, 2.5f64.to_bits());
+            let val2 = rnx_any_box(TAG_INT, i64::MAX as u64);
+            let key3 = rnx_any_box(TAG_FLOAT, 3.5f64.to_bits());
+            let val3 = rnx_any_box(TAG_INT, (i64::MIN + 12_345) as u64);
+            rnx_gmap_set(map, key1, val1);
+            rnx_gmap_set(map, key2, val2);
+            rnx_gmap_set(map, key3, val3);
+            assert!(rnx_gmap_delete(map, key3));
+            rnx_gmap_set(map, key1, val1b);
+            let snap = __rnx_gmap_snapshot(map);
+            assert!(!snap.is_null());
+            assert_eq!(rnx_array_len(snap), 4);
+            let words: Vec<u64> = (0..4).map(|i| rnx_array_get(snap, i, 8)).collect();
+            assert_eq!(words, [key1, val1b, key2, val2]);
+            for pair in words.chunks_exact(2) {
+                rnx_any_release(pair[0]);
+                rnx_any_release(pair[1]);
+            }
+            rnx_release_array(snap, 8, None);
+            for word in [key1, val1, val1b, key2, val2, key3, val3] {
+                rnx_any_release(word);
+            }
+            rnx_gmap_free(map);
+        }
+    }
+
+    #[test]
+    fn pretty_color_on_export_matches_cached_decision() {
+        for fd in [-1i64, 1, 65_535] {
+            let want = if pretty_color_on(fd) { 1 } else { 0 };
+            assert_eq!(unsafe { __rnx_pretty_color_on(fd) }, want);
+            assert_eq!(unsafe { __rnx_pretty_color_on(fd) }, want);
+        }
+    }
+
+    #[test]
+    fn pretty_color_on_export_profile_first_wins() {
+        if std::env::var_os("RNX_PRETTY_COLOR_CHILD").is_some() {
+            unsafe {
+                std::env::remove_var("NO_COLOR");
+                std::env::remove_var("COLORTERM");
+                std::env::set_var("TERM", "dumb");
+            }
+            assert_eq!(cached_pretty_profile(), 0);
+            unsafe { std::env::set_var("TERM", "xterm-256color") };
+            assert_eq!(cached_pretty_profile(), 0);
+            assert_eq!(unsafe { __rnx_pretty_color_on(-1) }, 0);
+            return;
+        }
+        let exe = std::env::current_exe().expect("current exe");
+        let out = std::process::Command::new(exe)
+            .arg("pretty_color_on_export_profile_first_wins")
+            .arg("--nocapture")
+            .env("RNX_PRETTY_COLOR_CHILD", "1")
+            .output()
+            .expect("spawn child test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child failed: {} {}",
+            stdout,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

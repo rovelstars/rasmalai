@@ -1,3 +1,4 @@
+__rnx_any_box_addr
 __rnx_asm_barrier
 __rnx_asm_dmb
 __rnx_asm_dsb
@@ -12,6 +13,8 @@ __rnx_dc_cvac
 __rnx_future_cancel
 __rnx_future_poll
 __rnx_future_start
+__rnx_gmap_snapshot
+__rnx_heap_kind
 __rnx_hw_disable
 __rnx_hw_enable
 __rnx_hw_enabled
@@ -23,8 +26,12 @@ __rnx_invlpg
 __rnx_is_protected_path
 __rnx_msr_read
 __rnx_msr_write
+__rnx_note_enum_desc
+__rnx_note_fields_desc
+__rnx_note_namespace_desc
 __rnx_port_in
 __rnx_port_out
+__rnx_pretty_color_on
 __rnx_rdtsc
 __rnx_reactor_bind_accept
 __rnx_reactor_bind_connect

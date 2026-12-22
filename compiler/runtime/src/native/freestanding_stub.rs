@@ -1030,8 +1030,9 @@ use alloc::vec::Vec;
 
 use super::super::collections::{
     any_box_addr, arr_len, gmap_live_ptr, gmap_state, heap_kind_of, rnx_any_release, rnx_array_get,
-    rnx_obj_class, type_name_get, ANY_BOX_BOOL, ANY_BOX_FLOAT, ANY_BOX_INT, ANY_BOX_MASK,
-    ANY_BOX_STR, ANY_BOX_UINT, HEAP_ARRAY, HEAP_BOX, HEAP_ENUM, HEAP_OBJ, HEAP_STR, SpinMutex,
+    rnx_array_new, rnx_array_push, rnx_obj_class, type_name_get, ANY_BOX_BOOL, ANY_BOX_FLOAT,
+    ANY_BOX_INT, ANY_BOX_MASK, ANY_BOX_STR, ANY_BOX_UINT, HEAP_ARRAY, HEAP_BOX, HEAP_ENUM,
+    HEAP_OBJ, HEAP_STR, SpinMutex,
 };
 use super::super::common::{
     alloc_str, fmt_float, fmt_float_into, native_str, str_bytes, TAG_BOOL, TAG_FLOAT, TAG_INT,
@@ -1759,6 +1760,115 @@ pub fn pretty_scalar_tagged(bits: u64, tag: u32) -> String {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_io_pretty(any: u64, fd: i64) -> *mut u8 {
     alloc_str(&pretty_any_colored(any, fd))
+}
+
+fn escape_note(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\p"),
+            ';' => out.push_str("\\s"),
+            ':' => out.push_str("\\c"),
+            ',' => out.push_str("\\m"),
+            '=' => out.push_str("\\e"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_pretty_color_on(_fd: i64) -> i64 { 0 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_note_fields_desc(idx: u64) -> *mut u8 {
+    let Some(fields) = class_fields_of(idx) else {
+        return core::ptr::null_mut();
+    };
+    let mut out = String::new();
+    for (i, (name, kind)) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(name);
+        out.push(':');
+        out.push_str(kind);
+    }
+    alloc_str(&out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_note_enum_desc(enu: u64, variant: u64) -> *mut u8 {
+    let Some(schema) = enum_schema_of(enu, variant) else {
+        return core::ptr::null_mut();
+    };
+    let mut out = String::new();
+    out.push_str(&schema.0);
+    if !schema.1.is_empty() {
+        out.push(':');
+        for (i, kind) in schema.1.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(kind);
+        }
+    }
+    alloc_str(&out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_note_namespace_desc(idx: u64) -> *mut u8 {
+    let Some(ns) = namespace_of(idx) else {
+        return core::ptr::null_mut();
+    };
+    let mut out = escape_note(&ns.0);
+    out.push('|');
+    for (i, (name, kind)) in ns.1.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&escape_note(name));
+        out.push(':');
+        out.push_str(kind);
+    }
+    alloc_str(&out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_heap_kind(any: u64) -> i64 {
+    heap_kind_of(any).map(|kind| kind as i64).unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_any_box_addr(any: u64) -> i64 {
+    any_box_addr(any).map(|addr| addr as i64).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_gmap_snapshot(handle: *mut u8) -> *mut u8 {
+    let live = gmap_live_ptr(handle);
+    if live.is_null() {
+        return core::ptr::null_mut();
+    }
+    let pairs = gmap_state(live).snapshot();
+    let out = unsafe { rnx_array_new(pairs.len() * 2, 8) };
+    if out.is_null() {
+        for (key, val) in &pairs {
+            unsafe {
+                rnx_any_release(*key);
+                rnx_any_release(*val);
+            }
+        }
+        return core::ptr::null_mut();
+    }
+    for (key, val) in &pairs {
+        unsafe {
+            rnx_array_push(out, *key, 8);
+            rnx_array_push(out, *val, 8);
+        }
+    }
+    out
 }
 }
 
