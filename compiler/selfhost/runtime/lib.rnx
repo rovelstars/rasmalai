@@ -23650,6 +23650,22 @@ fn rtPrettyBraceClose(): String {
     return "\u{7d}";
 }
 
+fn rtPrettyEsc(): String {
+    let bytes: Array<Int> = [27];
+    return rtTextOfBytes(bytes);
+}
+
+fn rtPrettyPaint(color: Bool, code: String, text: String, parts: Array<String>): Void {
+    if color {
+        let e = rtPrettyEsc();
+        parts.push(e + "[" + code + "m");
+        parts.push(text);
+        parts.push(e + "[0m");
+    } else {
+        parts.push(text);
+    }
+}
+
 fn rtPrettySplitText(text: String, sep: String): Array<String> {
     let out: Array<String> = [];
     let start = 0;
@@ -23836,8 +23852,31 @@ export class RtPrettyGmapSnap {
     }
 }
 
+export class RtPrettyProfile {
+    static fn profileOf(hasNoColor: Bool, colorTerm: String, term: String): Int {
+        if hasNoColor {
+            return 0;
+        }
+        if colorTerm == "truecolor" || colorTerm == "24bit" {
+            return 3;
+        }
+        if term.indexOf("256color") >= 0 {
+            return 2;
+        }
+        if term.length() > 0 && term != "dumb" {
+            return 1;
+        }
+        return 0;
+    }
+
+    static fn colorOn(profile: Int, isTty: Bool): Bool {
+        return isTty && profile != 0;
+    }
+}
+
 export class RtPrettyPlain {
     let decode: RtAnyDecode;
+    let color: Bool;
     let stack: Array<Int>;
     let kindAddr: Array<Int>;
     let kindWords: Array<Int>;
@@ -23860,6 +23899,7 @@ export class RtPrettyPlain {
 
     init(decode: RtAnyDecode) {
         this.decode = decode;
+        this.color = false;
         this.stack = [];
         this.kindAddr = [];
         this.kindWords = [];
@@ -24333,29 +24373,54 @@ export class RtPrettyPlain {
         }
     }
 
+    fn paintNum(text: String, parts: Array<String>): Void {
+        rtPrettyPaint(this.color, "36", text, parts);
+    }
+
+    fn paintStr(text: String, parts: Array<String>): Void {
+        rtPrettyPaint(this.color, "32", text, parts);
+    }
+
+    fn paintBool(text: String, parts: Array<String>): Void {
+        rtPrettyPaint(this.color, "35", text, parts);
+    }
+
+    fn keyText(text: String, parts: Array<String>): Void {
+        if this.color {
+            let saved = this.color;
+            this.color = false;
+            parts.push(rtPrettyEsc() + "[33m");
+            parts.push(text);
+            this.color = saved;
+            parts.push(rtPrettyEsc() + "[0m");
+        } else {
+            parts.push(text);
+        }
+    }
+
     fn fmtScalarBox(payload: Int, marker: Int, parts: Array<String>): Void {
         if marker == 1 {
-            parts.push(payload.toString());
+            this.paintNum(payload.toString(), parts);
         } else if marker == 5 {
-            parts.push(rtDecU64Bits(payload));
+            this.paintNum(rtDecU64Bits(payload), parts);
         } else if marker == 2 {
             if (payload & 1) != 0 {
-                parts.push("true");
+                this.paintBool("true", parts);
             } else {
-                parts.push("false");
+                this.paintBool("false", parts);
             }
         } else if marker == 3 {
-            parts.push(rtDisplayFloat(Float.fromBits(payload)));
+            this.paintNum(rtDisplayFloat(Float.fromBits(payload)), parts);
         } else if payload == 0 {
-            parts.push("null");
+            this.paintBool("null", parts);
         } else {
-            parts.push(this.strTextOf(payload));
+            this.paintStr(this.strTextOf(payload), parts);
         }
     }
 
     fn fmtAny(bits: Int, depth: Int, parts: Array<String>): Void {
         if bits == 0 {
-            parts.push("null");
+            this.paintBool("null", parts);
             return;
         }
         let ba = this.decode.boxAddrOf(bits);
@@ -24367,7 +24432,7 @@ export class RtPrettyPlain {
         let kind = this.decode.model.track.heapKindOf(bits);
         if kind != 0 {
             if kind == RT_HEAP_STR {
-                parts.push(this.strTextOf(bits));
+                this.paintStr(this.strTextOf(bits), parts);
             } else if kind == RT_HEAP_ARRAY {
                 this.fmtArray(bits, depth, parts);
             } else if kind == RT_HEAP_OBJ {
@@ -24391,7 +24456,7 @@ export class RtPrettyPlain {
         }
         let idx = this.objClassOf(bits);
         if idx == 0 {
-            parts.push(this.strTextOf(bits));
+            this.paintStr(this.strTextOf(bits), parts);
         } else if this.fieldsPresent(idx) {
             this.fmtObj(bits, depth, parts);
         } else {
@@ -24401,38 +24466,38 @@ export class RtPrettyPlain {
 
     fn fmtElem(kind: Int, aux: Int, bits: Int, depth: Int, parts: Array<String>): Void {
         if kind == RT_KIND_INT {
-            parts.push(bits.toString());
+            this.paintNum(bits.toString(), parts);
         } else if kind == RT_KIND_UINT {
-            parts.push(rtDecU64Bits(bits));
+            this.paintNum(rtDecU64Bits(bits), parts);
         } else if kind == RT_KIND_BOOL {
             if (bits & 1) != 0 {
-                parts.push("true");
+                this.paintBool("true", parts);
             } else {
-                parts.push("false");
+                this.paintBool("false", parts);
             }
         } else if kind == RT_KIND_FLOAT {
-            parts.push(rtDisplayFloat(Float.fromBits(bits)));
+            this.paintNum(rtDisplayFloat(Float.fromBits(bits)), parts);
         } else if kind == RT_KIND_STR {
             if bits == 0 {
-                parts.push("null");
+                this.paintBool("null", parts);
             } else {
-                parts.push(this.strTextOf(bits));
+                this.paintStr(this.strTextOf(bits), parts);
             }
         } else if kind == RT_KIND_ARRAY {
             if bits == 0 {
-                parts.push("null");
+                this.paintBool("null", parts);
             } else {
                 this.fmtArray(bits, depth, parts);
             }
         } else if kind == RT_KIND_OBJ {
             if bits == 0 {
-                parts.push("null");
+                this.paintBool("null", parts);
             } else {
                 this.fmtObj(bits, depth, parts);
             }
         } else if kind == RT_KIND_ENUM {
             if bits == 0 {
-                parts.push("null");
+                this.paintBool("null", parts);
             } else {
                 this.fmtEnumNoted(bits, aux, depth, parts);
             }
@@ -24531,7 +24596,7 @@ export class RtPrettyPlain {
                 parts.push(", ");
             }
             let slot = this.cellWordOf(addr, i);
-            parts.push(rows[i].name);
+            this.keyText(rows[i].name, parts);
             parts.push(": ");
             this.fmtField(rows[i].kind, slot, depth + 1, parts);
             i = i + 1;
@@ -24559,7 +24624,7 @@ export class RtPrettyPlain {
             }
             let name = ns.names[i];
             let kind = ns.kinds[i];
-            parts.push(name);
+            this.keyText(name, parts);
             parts.push(": ");
             if kind == "fn" {
                 parts.push("[Function: " + name + "]");
@@ -24568,24 +24633,24 @@ export class RtPrettyPlain {
             } else if kind == "enum" {
                 parts.push("[Enum: " + name + "]");
             } else if kind == "null" {
-                parts.push("null");
+                this.paintBool("null", parts);
             } else if rtPrettyStartsWith(kind, "int=") {
-                parts.push(rtPrettyParseI64(kind.slice(4, kind.length())).toString());
+                this.paintNum(rtPrettyParseI64(kind.slice(4, kind.length())).toString(), parts);
             } else if rtPrettyStartsWith(kind, "bool=") {
                 if kind.slice(5, kind.length()) == "true" {
-                    parts.push("true");
+                    this.paintBool("true", parts);
                 } else {
-                    parts.push("false");
+                    this.paintBool("false", parts);
                 }
             } else if rtPrettyStartsWith(kind, "float=") {
                 let bits = rtPrettyParseU64(kind.slice(6, kind.length()));
-                parts.push(rtDisplayFloat(Float.fromBits(bits)));
+                this.paintNum(rtDisplayFloat(Float.fromBits(bits)), parts);
             } else if rtPrettyStartsWith(kind, "str=") {
                 let v = kind.slice(4, kind.length());
                 if v.indexOf("\\") >= 0 {
-                    parts.push(RtPrettyPlain.unescape(v));
+                    this.paintStr(RtPrettyPlain.unescape(v), parts);
                 } else {
-                    parts.push(v);
+                    this.paintStr(v, parts);
                 }
             } else {
                 parts.push("<unknown>");
@@ -24618,7 +24683,16 @@ export class RtPrettyPlain {
             if i > 0 {
                 parts.push(", ");
             }
-            this.fmtAny(snap.keys[i], depth + 1, parts);
+            if this.color {
+                let savedKeyColor = this.color;
+                this.color = false;
+                parts.push(rtPrettyEsc() + "[33m");
+                this.fmtAny(snap.keys[i], depth + 1, parts);
+                this.color = savedKeyColor;
+                parts.push(rtPrettyEsc() + "[0m");
+            } else {
+                this.fmtAny(snap.keys[i], depth + 1, parts);
+            }
             parts.push(": ");
             this.fmtAny(snap.vals[i], depth + 1, parts);
             i = i + 1;
@@ -24730,10 +24804,31 @@ export class RtPrettyPlain {
     }
 
     fn prettyAnyPlain(bits: Int): String {
+        let saved = this.color;
+        this.color = false;
         let parts: Array<String> = [];
         this.stack = [];
         this.fmtAny(bits, 0, parts);
+        this.color = saved;
         return parts.join("");
+    }
+
+    fn prettyAnyColored(bits: Int, color: Bool): String {
+        let saved = this.color;
+        this.color = color;
+        let parts: Array<String> = [];
+        this.stack = [];
+        this.fmtAny(bits, 0, parts);
+        this.color = saved;
+        return parts.join("");
+    }
+
+    fn prettyAnyProfiled(bits: Int, profile: Int, isTty: Bool): String {
+        return this.prettyAnyColored(bits, RtPrettyProfile.colorOn(profile, isTty));
+    }
+
+    fn ioPretty(bits: Int, profile: Int, isTty: Bool): String {
+        return this.prettyAnyProfiled(bits, profile, isTty);
     }
 
     fn prettyScalarTagged(bits: Int, tag: Int): String {
@@ -24883,6 +24978,7 @@ export class RtPrettyCtx {
 
 export class RtValuePretty {
     let ctx: RtPrettyCtx;
+    let color: Bool;
     let stackKind: Array<Int>;
     let stackA: Array<Int>;
     let stackB: Array<Int>;
@@ -24890,6 +24986,7 @@ export class RtValuePretty {
 
     init(ctx: RtPrettyCtx) {
         this.ctx = ctx;
+        this.color = false;
         this.stackKind = [];
         this.stackA = [];
         this.stackB = [];
@@ -24924,13 +25021,40 @@ export class RtValuePretty {
     }
 
     fn pretty(v: RtValue): String {
+        return this.prettyColored(v, false);
+    }
+
+    fn prettyColored(v: RtValue, color: Bool): String {
+        let saved = this.color;
+        this.color = color;
         let parts: Array<String> = [];
         this.stackKind = [];
         this.stackA = [];
         this.stackB = [];
         this.stackC = [];
         this.prettyInto(v, 0, parts);
+        this.color = saved;
         return parts.join("");
+    }
+
+    fn prettyProfiled(v: RtValue, profile: Int, isTty: Bool): String {
+        return this.prettyColored(v, RtPrettyProfile.colorOn(profile, isTty));
+    }
+
+    fn paintNumV(text: String, parts: Array<String>): Void {
+        rtPrettyPaint(this.color, "36", text, parts);
+    }
+
+    fn paintStrV(text: String, parts: Array<String>): Void {
+        rtPrettyPaint(this.color, "32", text, parts);
+    }
+
+    fn paintBoolV(text: String, parts: Array<String>): Void {
+        rtPrettyPaint(this.color, "35", text, parts);
+    }
+
+    fn paintKeyV(text: String, parts: Array<String>): Void {
+        rtPrettyPaint(this.color, "33", text, parts);
     }
 
     fn lossyText(bytes: Array<Int>): String {
@@ -24940,31 +25064,31 @@ export class RtValuePretty {
     fn prettyInto(v: RtValue, depth: Int, parts: Array<String>): Void {
         let t = v.tag;
         if t == RT_TAG_INT {
-            parts.push(v.a.toString());
+            this.paintNumV(v.a.toString(), parts);
             return;
         }
         if t == RT_TAG_UINT {
-            parts.push(rtDecU64Bits(v.a));
+            this.paintNumV(rtDecU64Bits(v.a), parts);
             return;
         }
         if t == RT_TAG_FLOAT {
-            parts.push(rtDisplayFloat(Float.fromBits(v.a)));
+            this.paintNumV(rtDisplayFloat(Float.fromBits(v.a)), parts);
             return;
         }
         if t == RT_TAG_BOOL {
             if v.a != 0 {
-                parts.push("true");
+                this.paintBoolV("true", parts);
             } else {
-                parts.push("false");
+                this.paintBoolV("false", parts);
             }
             return;
         }
         if t == RT_TAG_STR {
-            parts.push(this.lossyText(v.bytes));
+            this.paintStrV(this.lossyText(v.bytes), parts);
             return;
         }
         if t == RT_TAG_NULL {
-            parts.push("null");
+            this.paintBoolV("null", parts);
             return;
         }
         if t == RT_TAG_ARRAY {
@@ -25024,9 +25148,9 @@ export class RtValuePretty {
                 }
                 let fname = this.ctx.fieldNameOf(v.a, i);
                 if fname.ok {
-                    parts.push(fname.text);
+                    this.paintKeyV(fname.text, parts);
                 } else {
-                    parts.push("?");
+                    this.paintKeyV("?", parts);
                 }
                 parts.push(": ");
                 this.prettyInto(v.items[i], depth + 1, parts);
@@ -25075,7 +25199,7 @@ export class RtValuePretty {
             }
             let cls = this.ctx.arena.getClass(v.b, v.c);
             if !cls.ok {
-                parts.push("null");
+                this.paintBoolV("null", parts);
                 return;
             }
             this.prettyObj(v.b, v.c, depth, parts);
@@ -25088,7 +25212,7 @@ export class RtValuePretty {
             return;
         }
         if t == RT_TAG_ERROR {
-            parts.push(v.text);
+            this.paintStrV(v.text, parts);
             return;
         }
         if t == RT_TAG_CLOSURE {
@@ -25129,7 +25253,7 @@ export class RtValuePretty {
         }
         let cls = this.ctx.arena.getClass(slot, epoch);
         if !cls.ok {
-            parts.push("null");
+            this.paintBoolV("null", parts);
             return;
         }
         let classIdx = cls.value;
@@ -25158,7 +25282,7 @@ export class RtValuePretty {
         }
         let got = this.ctx.arena.fields(slot, epoch);
         if !got.ok {
-            parts.push("null");
+            this.paintBoolV("null", parts);
             return;
         }
         this.stackPush(1, slot, epoch, 0);
@@ -25171,9 +25295,9 @@ export class RtValuePretty {
             }
             let fname = this.ctx.fieldNameOf(classIdx, i);
             if fname.ok {
-                parts.push(fname.text);
+                this.paintKeyV(fname.text, parts);
             } else {
-                parts.push("?");
+                this.paintKeyV("?", parts);
             }
             parts.push(": ");
             this.prettyInto(got.fields[i], depth + 1, parts);
@@ -25200,7 +25324,7 @@ export class RtValuePretty {
             if i > 0 {
                 parts.push(", ");
             }
-            parts.push(ns.names[i]);
+            this.paintKeyV(ns.names[i], parts);
             parts.push(": ");
             let k = ns.kinds[i];
             if k == 0 {
@@ -25254,7 +25378,16 @@ export class RtValuePretty {
             if i > 0 {
                 parts.push(", ");
             }
-            this.keyValueInto(entries.keys[i], depth, parts);
+            if this.color {
+                let savedGmapColor = this.color;
+                this.color = false;
+                let keyParts: Array<String> = [];
+                this.keyValueInto(entries.keys[i], depth, keyParts);
+                this.color = savedGmapColor;
+                rtPrettyPaint(true, "33", keyParts.join(""), parts);
+            } else {
+                this.keyValueInto(entries.keys[i], depth, parts);
+            }
             parts.push(": ");
             this.prettyInto(entries.vals[i], depth + 1, parts);
             i = i + 1;
@@ -25308,23 +25441,23 @@ export class RtValuePretty {
 
     fn keyValueInto(k: RtGMapKey, depth: Int, parts: Array<String>): Void {
         if k.tag == 0 {
-            parts.push(k.a.toString());
+            this.paintNumV(k.a.toString(), parts);
             return;
         }
         if k.tag == 1 {
-            parts.push(rtDisplayFloat(Float.fromBits(k.a)));
+            this.paintNumV(rtDisplayFloat(Float.fromBits(k.a)), parts);
             return;
         }
         if k.tag == 2 {
             if k.a != 0 {
-                parts.push("true");
+                this.paintBoolV("true", parts);
             } else {
-                parts.push("false");
+                this.paintBoolV("false", parts);
             }
             return;
         }
         if k.tag == 3 {
-            parts.push(this.lossyText(k.bytes));
+            this.paintStrV(this.lossyText(k.bytes), parts);
             return;
         }
         this.prettyObj(k.a, k.b, depth, parts);

@@ -1,0 +1,282 @@
+//! Phase 10ah directed tests: colored pretty over the landed
+//! plain walkers. Rust tests ported 1:1 where deterministic:
+//! profile_rules_in_order (pretty.rs) over the explicit-input
+//! RtPrettyProfile, and walker_key_color_wraps_without_inner_color
+//! over a native gmap key. The tty-cache Rust tests stay
+//! Rust-side (substrate caches).
+import {
+    RtAnyDecode,
+    RtArena,
+    RtArrayTable,
+    RtGMapKey,
+    RtGenericMapTable,
+    RtHeapModel,
+    RtPrettyCtx,
+    RtPrettyPlain,
+    RtPrettyProfile,
+    RtPrettyValueNamespace,
+    RtValue,
+    RtValuePretty,
+    RtValues
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn esc(): String {
+    return ByteBuffer.fromArray([27]).readString(0, 1);
+}
+
+fn paintWith(code: String, text: String): String {
+    return esc() + "[" + code + "m" + text + esc() + "[0m";
+}
+
+fn ob(): String {
+    return "\u{7b}";
+}
+
+fn cb(): String {
+    return "\u{7d}";
+}
+
+fn freshPretty(): RtPrettyPlain {
+    return new RtPrettyPlain(new RtAnyDecode(new RtHeapModel(false, true)));
+}
+
+test fn profileRulesInOrder(): Void {
+    assert(RtPrettyProfile.profileOf(true, "truecolor", "xterm-256color") == 0, "NO_COLOR presence wins over everything");
+    assert(RtPrettyProfile.profileOf(true, "", "") == 0, "NO_COLOR empty value still wins");
+    assert(RtPrettyProfile.profileOf(false, "truecolor", "xterm") == 3, "truecolor wins");
+    assert(RtPrettyProfile.profileOf(false, "24bit", "xterm") == 3, "24bit wins");
+    assert(RtPrettyProfile.profileOf(false, "truecolor", "xterm-256color") == 3, "COLORTERM checked before TERM");
+    assert(RtPrettyProfile.profileOf(false, "TRUECOLOR", "xterm") == 1, "COLORTERM match is exact case");
+    assert(RtPrettyProfile.profileOf(false, "", "xterm-256color") == 2, "256color term");
+    assert(RtPrettyProfile.profileOf(false, "", "x256colorx") == 2, "TERM 256color is a substring test");
+    assert(RtPrettyProfile.profileOf(false, "", "dumb") == 0, "dumb term");
+    assert(RtPrettyProfile.profileOf(false, "", "") == 0, "empty term");
+    assert(RtPrettyProfile.profileOf(false, "", "xterm") == 1, "plain term");
+    assert(RtPrettyProfile.profileOf(false, "yes", "screen") == 1, "unknown COLORTERM falls through to TERM");
+}
+
+test fn profileColorOnMatrix(): Void {
+    assert(RtPrettyProfile.colorOn(3, true), "profile 3 tty on");
+    assert(RtPrettyProfile.colorOn(2, true), "profile 2 tty on");
+    assert(RtPrettyProfile.colorOn(1, true), "profile 1 tty on");
+    assert(!RtPrettyProfile.colorOn(0, true), "profile 0 tty off");
+    assert(!RtPrettyProfile.colorOn(3, false), "profile 3 pipe off");
+    assert(!RtPrettyProfile.colorOn(0, false), "profile 0 pipe off");
+}
+
+test fn coloredNativeScalars(): Void {
+    let p = freshPretty();
+    assert(p.prettyAnyColored(0, true) == paintWith("35", "null"), "colored null word");
+    let word = p.decode.anyBox(0, 42);
+    assert(p.prettyAnyColored(word, true) == paintWith("36", "42"), "colored boxed int");
+    let maxu = p.decode.anyBox(10, -1);
+    assert(p.prettyAnyColored(maxu, true) == paintWith("36", "18446744073709551615"), "colored boxed uint max");
+    let bt = p.decode.anyBox(1, 1);
+    assert(p.prettyAnyColored(bt, true) == paintWith("35", "true"), "colored boxed bool");
+    let bf = p.decode.anyBox(2, 4607182418800017408);
+    assert(p.prettyAnyColored(bf, true) == paintWith("36", "1.0"), "colored boxed float");
+    let saddr = p.decode.allocStrBytes([104, 105]);
+    let bs = p.decode.anyBox(3, saddr);
+    assert(p.prettyAnyColored(bs, true) == paintWith("32", "hi"), "colored boxed str");
+    assert(p.prettyAnyColored(saddr, true) == paintWith("32", "hi"), "colored heap str");
+    assert(p.prettyAnyColored(0, false) == "null", "color off is plain null");
+    assert(p.prettyAnyColored(word, false) == "42", "color off is plain int");
+}
+
+test fn coloredNativeComposites(): Void {
+    let p = freshPretty();
+    let ints = p.decode.model.allocArray(8, 0, [0, 1, -1]);
+    p.noteArrayKind(ints, 1, 0);
+    assert(p.prettyAnyColored(ints, true) == "[" + paintWith("36", "0") + ", " + paintWith("36", "1") + ", " + paintWith("36", "-1") + "]", "colored int array");
+    let bools = p.decode.model.allocArray(8, 0, [0, 1]);
+    p.noteArrayKind(bools, 2, 0);
+    assert(p.prettyAnyColored(bools, true) == "[" + paintWith("35", "false") + ", " + paintWith("35", "true") + "]", "colored bool array");
+    let saddr = p.decode.allocStrBytes([120]);
+    let strs = p.decode.model.allocArray(8, 0, [saddr, 0]);
+    p.noteArrayKind(strs, 4, 0);
+    assert(p.prettyAnyColored(strs, true) == "[" + paintWith("32", "x") + ", " + paintWith("35", "null") + "]", "colored str array and zero null");
+    let obj = p.decode.model.allocObj(2, 0);
+    p.decode.model.setWord(obj, 0, 42);
+    p.decode.model.setWord(obj, 1, saddr);
+    p.noteObjClass(obj, 5);
+    p.noteTypeName(5, "mod.Point");
+    p.noteFields(5, "x:int,name:str");
+    assert(p.prettyAnyColored(obj, true) == "Point" + ob() + paintWith("33", "x") + ": " + paintWith("36", "42") + ", " + paintWith("33", "name") + ": " + paintWith("32", "x") + cb(), "colored obj fields");
+    let bare = p.decode.model.allocObj(1, 0);
+    p.noteObjClass(bare, 6);
+    p.noteTypeName(6, "mod.Bare");
+    assert(p.prettyAnyColored(bare, true) == "Bare" + ob() + "..." + cb(), "colored bare obj unpainted");
+    let cyc = p.decode.model.allocArray(8, 0, []);
+    p.decode.model.setWord(cyc, 0, cyc);
+    p.noteArrayKind(cyc, 6, 0);
+    assert(p.prettyAnyColored(cyc, true) == "[<cycle>]", "colored cycle unpainted");
+    let clo = p.decode.model.allocClosureBox([3], [42]);
+    assert(p.prettyAnyColored(clo, true) == "<fn>", "colored closure unpainted");
+}
+
+test fn coloredNativeDepthCap(): Void {
+    let p = freshPretty();
+    let a1 = p.decode.model.allocArray(8, 0, [7]);
+    let a2 = p.decode.model.allocArray(8, 0, [a1]);
+    let a3 = p.decode.model.allocArray(8, 0, [a2]);
+    let a4 = p.decode.model.allocArray(8, 0, [a3]);
+    p.noteArrayKind(a1, 1, 0);
+    p.noteArrayKind(a2, 6, 0);
+    p.noteArrayKind(a3, 6, 0);
+    p.noteArrayKind(a4, 6, 0);
+    assert(p.prettyAnyColored(a4, true) == "[[[...]]]", "colored depth cap unpainted");
+    assert(p.prettyAnyColored(a2, true) == "[[" + paintWith("36", "7") + "]]", "colored scalar at depth edge painted");
+}
+
+test fn coloredNativeGmapKeyWrapsWithoutInnerColor(): Void {
+    let p = freshPretty();
+    let handle = 777;
+    let kWord = p.decode.anyBox(0, 5);
+    let vWord = p.decode.anyBox(1, 1);
+    p.registerGmap(handle, true, [kWord], [vWord]);
+    let mapObj = p.decode.model.allocObj(1, 0);
+    p.decode.model.setWord(mapObj, 0, handle);
+    p.noteObjClass(mapObj, 20);
+    p.noteTypeName(20, "std.Map");
+    p.noteFields(20, "handle:int");
+    let expect = ob() + paintWith("33", "5") + ": " + paintWith("35", "true") + cb();
+    assert(p.prettyAnyColored(mapObj, true) == expect, "gmap key one yellow wrap, no inner cyan");
+    let inner = p.decode.model.allocObj(1, 0);
+    p.decode.model.setWord(inner, 0, handle);
+    p.noteObjClass(inner, 20);
+    let setObj = p.decode.model.allocObj(1, 0);
+    p.decode.model.setWord(setObj, 0, inner);
+    p.noteObjClass(setObj, 21);
+    p.noteTypeName(21, "std.Set");
+    p.noteFields(21, "inner:obj");
+    assert(p.prettyAnyColored(setObj, true) == "[" + paintWith("36", "5") + "]", "set key keeps per-kind paint");
+}
+
+test fn coloredNativeNamespace(): Void {
+    let p = freshPretty();
+    let obj = p.decode.model.allocObj(0, 0);
+    p.noteObjClass(obj, 11);
+    p.noteNamespace(11, "al|run:fn,count:int=-7,flag:bool=true,ratio:float=4607182418800017408,label:str=hi\\sthere,nothing:null,mystery:zzz");
+    let expect = "[Module al] " + ob() + " " + paintWith("33", "run") + ": [Function: run], " + paintWith("33", "count") + ": " + paintWith("36", "-7") + ", " + paintWith("33", "flag") + ": " + paintWith("35", "true") + ", " + paintWith("33", "ratio") + ": " + paintWith("36", "1.0") + ", " + paintWith("33", "label") + ": " + paintWith("32", "hi;there") + ", " + paintWith("33", "nothing") + ": " + paintWith("35", "null") + ", " + paintWith("33", "mystery") + ": <unknown> " + cb();
+    assert(p.prettyAnyColored(obj, true) == expect, "colored namespace exports");
+}
+
+test fn coloredNativeProfiledAndIoPretty(): Void {
+    let p = freshPretty();
+    let word = p.decode.anyBox(0, 42);
+    assert(p.prettyAnyProfiled(word, 3, true) == paintWith("36", "42"), "profiled colored");
+    assert(p.prettyAnyProfiled(word, 2, true) == paintWith("36", "42"), "profile 2 same sequences");
+    assert(p.prettyAnyProfiled(word, 1, true) == paintWith("36", "42"), "profile 1 same sequences");
+    assert(p.prettyAnyProfiled(word, 0, true) == "42", "profile 0 plain");
+    assert(p.prettyAnyProfiled(word, 3, false) == "42", "pipe plain");
+    assert(p.ioPretty(word, 3, true) == paintWith("36", "42"), "ioPretty colored");
+    assert(p.ioPretty(word, 0, true) == "42", "ioPretty plain");
+    assert(p.prettyAnyPlain(word) == "42", "plain after colored calls unchanged");
+    assert(p.prettyScalarTagged(4607182418800017408, 2) == "1.0", "tagged float stays plain");
+    assert(p.prettyAnyColored(word, true) == paintWith("36", "42"), "colored again after plain");
+    assert(p.prettyAnyPlain(word) == "42", "plain again unchanged");
+}
+
+fn valueCtx(): RtPrettyCtx {
+    let arena = new RtArena();
+    let arrays = new RtArrayTable();
+    let gmaps = new RtGenericMapTable();
+    let classPresent: Array<Bool> = [false, true, true, true, true];
+    let classNames: Array<String> = ["", "mod.Point", "std.Map", "std.Set", "mod.Box"];
+    let classFields: Array<Array<String>> = [];
+    let row0: Array<String> = [];
+    let row1: Array<String> = ["x", "y"];
+    let row2: Array<String> = ["handle"];
+    let row3: Array<String> = ["inner"];
+    let row4: Array<String> = ["val"];
+    classFields.push(row0);
+    classFields.push(row1);
+    classFields.push(row2);
+    classFields.push(row3);
+    classFields.push(row4);
+    let enumPresent: Array<Bool> = [true];
+    let enumVariants: Array<Array<String>> = [];
+    let variants0: Array<String> = ["mod.Opt.Some", "mod.Opt.None"];
+    enumVariants.push(variants0);
+    return new RtPrettyCtx(arena, arrays, gmaps, classPresent, classNames, classFields, enumPresent, enumVariants, [], []);
+}
+
+test fn coloredValueScalars(): Void {
+    let pretty = new RtValuePretty(valueCtx());
+    assert(pretty.prettyColored(RtValues.intOf(-5), true) == paintWith("36", "-5"), "value int cyan");
+    assert(pretty.prettyColored(RtValues.uintOf(-1), true) == paintWith("36", "18446744073709551615"), "value uint cyan");
+    assert(pretty.prettyColored(RtValues.floatOf(Float(1.5), 0), true) == paintWith("36", "1.5"), "value float cyan");
+    assert(pretty.prettyColored(RtValues.boolOf(true), true) == paintWith("35", "true"), "value bool magenta");
+    assert(pretty.prettyColored(RtValues.strOf("hi"), true) == paintWith("32", "hi"), "value str green");
+    assert(pretty.prettyColored(RtValues.nullOf(), true) == paintWith("35", "null"), "value null magenta");
+    assert(pretty.prettyColored(RtValues.errorOf("E", "boom"), true) == paintWith("32", "boom"), "value error green");
+    assert(pretty.prettyColored(RtValues.rangeOf(2, 9, true, 1), true) == "2..9", "value range unpainted");
+    assert(pretty.prettyColored(RtValues.pointerOf(77), true) == "<ptr#77>", "value pointer unpainted");
+    assert(pretty.prettyColored(RtValues.vec4iOf(1, -2, 3, 4), true) == "Vec4i(1, -2, 3, 4)", "value vec4i unpainted");
+    assert(pretty.prettyColored(RtValues.closureOf(9, [RtValues.intOf(1)], false, false), true) == "<fn>", "value closure unpainted");
+    assert(pretty.prettyColored(RtValues.moduleOf("std"), true) == "<std>", "value module unpainted");
+    assert(pretty.prettyColored(RtValues.genRefNoneOf(4), true) == "<empty>", "value genref none unpainted");
+    assert(pretty.prettyColored(RtValues.intOf(-5), false) == "-5", "value color off plain");
+    assert(pretty.pretty(RtValues.intOf(-5)) == "-5", "value plain entry unchanged");
+}
+
+test fn coloredValueStructObjEnum(): Void {
+    let ctx = valueCtx();
+    let pretty = new RtValuePretty(ctx);
+    let s = RtValues.structOf(1, [RtValues.intOf(1), RtValues.strOf("a")]);
+    assert(pretty.prettyColored(s, true) == "Point" + ob() + paintWith("33", "x") + ": " + paintWith("36", "1") + ", " + paintWith("33", "y") + ": " + paintWith("32", "a") + cb(), "value struct colored");
+    let anon = RtValues.structOf(99, [RtValues.intOf(1)]);
+    assert(pretty.prettyColored(anon, true) == "Unknown" + ob() + paintWith("33", "?") + ": " + paintWith("36", "1") + cb(), "value struct missing descriptor painted question");
+    let someE = RtValues.enumOf(0, 0, "mod.Opt.None", [RtValues.intOf(3)]);
+    assert(pretty.prettyColored(someE, true) == "Some(" + paintWith("36", "3") + ")", "value enum colored payload only");
+    let slot = ctx.arena.alloc(1, [RtValues.intOf(1), RtValues.strOf("z")]);
+    let obj = RtValues.objOf(slot.slot, slot.epoch);
+    assert(pretty.prettyColored(obj, true) == "Point" + ob() + paintWith("33", "x") + ": " + paintWith("36", "1") + ", " + paintWith("33", "y") + ": " + paintWith("32", "z") + cb(), "value obj colored");
+    assert(pretty.prettyColored(RtValues.objOf(99, 1), true) == paintWith("35", "null"), "value dead obj null magenta");
+    assert(pretty.prettyColored(RtValues.genRefSomeOf(99, 1), true) == paintWith("35", "null"), "value dead genref null magenta");
+    let innerId = ctx.arrays.allocWith([RtValues.intOf(1), RtValues.strOf("v")]);
+    assert(pretty.prettyColored(RtValues.arrayOf(innerId), true) == "[" + paintWith("36", "1") + ", " + paintWith("32", "v") + "]", "value array colored");
+    assert(pretty.prettyColored(RtValues.arrayOf(999), true) == "<unknown>", "value dead array unpainted");
+}
+
+test fn coloredValueMapSetNamespace(): Void {
+    let ctx = valueCtx();
+    let pretty = new RtValuePretty(ctx);
+    let handle = ctx.gmaps.alloc();
+    let st = ctx.gmaps.stateOf(handle);
+    assert(st.ok, "gmap state present");
+    st.state.set(new RtGMapKey(0, 5, 0, "", []), RtValues.strOf("v"));
+    st.state.set(new RtGMapKey(3, 0, 0, "k", [107]), RtValues.intOf(2));
+    let mapSlot = ctx.arena.alloc(2, [RtValues.intOf(handle)]);
+    let mapObj = RtValues.objOf(mapSlot.slot, mapSlot.epoch);
+    let expectMap = ob() + paintWith("33", "5") + ": " + paintWith("32", "v") + ", " + paintWith("33", "k") + ": " + paintWith("36", "2") + cb();
+    assert(pretty.prettyColored(mapObj, true) == expectMap, "value gmap keys one yellow wrap");
+    let innerSlot = ctx.arena.alloc(2, [RtValues.intOf(handle)]);
+    let innerObj = RtValues.objOf(innerSlot.slot, innerSlot.epoch);
+    let setSlot = ctx.arena.alloc(3, [innerObj]);
+    let setObj = RtValues.objOf(setSlot.slot, setSlot.epoch);
+    assert(pretty.prettyColored(setObj, true) == "[" + paintWith("36", "5") + ", " + paintWith("32", "k") + "]", "value set keys per-kind paints");
+    let nsNames: Array<String> = ["run", "Point", "count"];
+    let nsKinds: Array<Int> = [0, 1, 3];
+    let nsVals: Array<RtValue> = [RtValues.nullOf(), RtValues.nullOf(), RtValues.intOf(42)];
+    let ctx2 = valueCtx();
+    ctx2.nsClasses.push(4);
+    ctx2.nsRows.push(new RtPrettyValueNamespace("al", nsNames, nsKinds, nsVals));
+    let pretty2 = new RtValuePretty(ctx2);
+    let nsSlot = ctx2.arena.alloc(4, [RtValues.intOf(0)]);
+    let nsObj = RtValues.objOf(nsSlot.slot, nsSlot.epoch);
+    let expectNs = "[Module al] " + ob() + " " + paintWith("33", "run") + ": [Function: run], " + paintWith("33", "Point") + ": [Class: Point], " + paintWith("33", "count") + ": " + paintWith("36", "42") + " " + cb();
+    assert(pretty2.prettyColored(nsObj, true) == expectNs, "value namespace colored");
+}
+
+test fn coloredValueProfiledEntries(): Void {
+    let pretty = new RtValuePretty(valueCtx());
+    let v = RtValues.intOf(7);
+    assert(pretty.prettyProfiled(v, 3, true) == paintWith("36", "7"), "value profiled colored");
+    assert(pretty.prettyProfiled(v, 0, true) == "7", "value profile 0 plain");
+    assert(pretty.prettyProfiled(v, 2, false) == "7", "value pipe plain");
+    assert(pretty.pretty(v) == "7", "value plain after profiled");
+    assert(pretty.prettyColored(v, true) == paintWith("36", "7"), "value colored again");
+    assert(pretty.pretty(v) == "7", "value plain again unchanged");
+}

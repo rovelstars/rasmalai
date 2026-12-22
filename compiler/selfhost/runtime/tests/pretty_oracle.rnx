@@ -112,12 +112,14 @@ fn findName(names: Array<String>, name: String): Int {
 
 class RtPrettyNativeScript {
     let p: RtPrettyPlain;
+    let mode: Int;
     let names: Array<String>;
     let addrs: Array<Int>;
     let boxes: Array<Int>;
 
     init() {
         this.p = new RtPrettyPlain(new RtAnyDecode(new RtHeapModel(false, true)));
+        this.mode = 0;
         this.names = [];
         this.addrs = [];
         this.boxes = [];
@@ -225,7 +227,22 @@ class RtPrettyNativeScript {
                 } else if op == "rgmap" {
                     this.p.registerGmap(this.wordOf(t[1]), t[2] == "1", this.wordsOf(t[3]), this.wordsOf(t[4]));
                 } else if op == "q" {
-                    out = out + "q" + qi.toString() + " " + hexOfText(this.p.prettyAnyPlain(this.wordOf(t[1]))) + "\n";
+                    let word = this.wordOf(t[1]);
+                    let text = "";
+                    if this.mode == 1 {
+                        text = this.p.prettyAnyColored(word, true);
+                    } else if this.mode == 2 {
+                        text = this.p.prettyAnyProfiled(word, 3, true);
+                    } else if this.mode == 3 {
+                        text = this.p.prettyAnyProfiled(word, 0, true);
+                    } else if this.mode == 4 {
+                        text = this.p.prettyAnyProfiled(word, 2, false);
+                    } else if this.mode == 5 {
+                        text = this.p.prettyAnyProfiled(word, 1, true);
+                    } else {
+                        text = this.p.prettyAnyPlain(word);
+                    }
+                    out = out + "q" + qi.toString() + " " + hexOfText(text) + "\n";
                     qi = qi + 1;
                 } else if op == "qt" {
                     out = out + "q" + qi.toString() + " " + hexOfText(this.p.prettyScalarTagged(this.wordOf(t[1]), parseDec(t[2]))) + "\n";
@@ -240,6 +257,7 @@ class RtPrettyNativeScript {
 class RtPrettyValueScript {
     let ctx: RtPrettyCtx;
     let pretty: RtValuePretty;
+    let mode: Int;
     let valNames: Array<String>;
     let vals: Array<RtValue>;
     let slotNames: Array<String>;
@@ -251,6 +269,7 @@ class RtPrettyValueScript {
     init() {
         this.ctx = RtPrettyCtx.empty(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
         this.pretty = new RtValuePretty(this.ctx);
+        this.mode = 0;
         this.valNames = [];
         this.vals = [];
         this.slotNames = [];
@@ -477,7 +496,22 @@ class RtPrettyValueScript {
                         this.ctx.nsRows.push(row);
                     }
                 } else if op == "q" {
-                    out = out + "q" + qi.toString() + " " + hexOfText(this.pretty.pretty(this.valOf(t[1]))) + "\n";
+                    let v = this.valOf(t[1]);
+                    let text = "";
+                    if this.mode == 1 {
+                        text = this.pretty.prettyColored(v, true);
+                    } else if this.mode == 2 {
+                        text = this.pretty.prettyProfiled(v, 3, true);
+                    } else if this.mode == 3 {
+                        text = this.pretty.prettyProfiled(v, 0, true);
+                    } else if this.mode == 4 {
+                        text = this.pretty.prettyProfiled(v, 2, false);
+                    } else if this.mode == 5 {
+                        text = this.pretty.prettyProfiled(v, 1, true);
+                    } else {
+                        text = this.pretty.pretty(v);
+                    }
+                    out = out + "q" + qi.toString() + " " + hexOfText(text) + "\n";
                     qi = qi + 1;
                 }
             }
@@ -630,4 +664,109 @@ test fn prettyOracleCorpusMatches(): Void {
 test fn prettyOracleGatedDumpsIdentical(): Void {
     let dir = Env.get("RNX_10AC_DUMP_DIR");
     assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}
+
+test fn prettyColorCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AH_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let esc = textOfBytes([27]);
+    let decodedAll = "";
+    let totalQueries = 0;
+    let names = nativeNames();
+    let idx = 0;
+    while idx < names.length() {
+        let script = readText(root + "pretty_fixtures/" + names[idx] + ".script");
+        assert(script != "", "native script present " + names[idx]);
+        let gen = new RtPrettyNativeScript();
+        gen.mode = 1;
+        let dump = gen.run(script);
+        let expect = readText(root + "prettycolor_fixtures/" + names[idx] + ".txt");
+        if dir != "" {
+            fs.writeText(dir + "/" + names[idx] + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "native colored corpus " + names[idx]);
+        decodedAll = decodedAll + decodedDump(dump);
+        totalQueries = totalQueries + countOcc(dump, "\n");
+        idx = idx + 1;
+    }
+    let vnames = valueNames();
+    idx = 0;
+    while idx < vnames.length() {
+        let script = readText(root + "pretty_fixtures/" + vnames[idx] + ".script");
+        assert(script != "", "value script present " + vnames[idx]);
+        let gen = new RtPrettyValueScript();
+        gen.mode = 1;
+        let dump = gen.run(script);
+        let expect = readText(root + "prettycolor_fixtures/" + vnames[idx] + ".txt");
+        if dir != "" {
+            fs.writeText(dir + "/" + vnames[idx] + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "value colored corpus " + vnames[idx]);
+        decodedAll = decodedAll + decodedDump(dump);
+        totalQueries = totalQueries + countOcc(dump, "\n");
+        idx = idx + 1;
+    }
+    assert(totalQueries == 156, "colored corpus query count is 156, got " + totalQueries.toString());
+    assert(countOcc(decodedAll, esc + "[36m") >= 80, "cyan number paints exercised");
+    assert(countOcc(decodedAll, esc + "[32m") >= 40, "green string paints exercised");
+    assert(countOcc(decodedAll, esc + "[35m") >= 20, "magenta bool paints exercised");
+    assert(countOcc(decodedAll, esc + "[33m") >= 45, "yellow key paints exercised");
+    assert(countOcc(decodedAll, esc + "[0m") >= 200, "reset paints exercised");
+    assert(countOcc(decodedAll, "<cycle>") >= 6, "colored cycle marker exercised");
+    assert(countOcc(decodedAll, "...") >= 8, "colored depth marker exercised");
+    assert(countOcc(decodedAll, "Unknown") >= 4, "colored unknown-name exercised");
+    assert(countOcc(decodedAll, "[Module ") >= 4, "colored namespace exercised");
+}
+
+test fn prettyProfileMatrixMatches(): Void {
+    let root = fixturesRoot();
+    let totalQueries = 0;
+    let names = nativeNames();
+    let idx = 0;
+    while idx < names.length() {
+        let script = readText(root + "pretty_fixtures/" + names[idx] + ".script");
+        let colored = readText(root + "prettycolor_fixtures/" + names[idx] + ".txt");
+        let plain = readText(root + "pretty_fixtures/" + names[idx] + ".txt");
+        let modes: Array<Int> = [2, 5, 3, 4];
+        let mi = 0;
+        while mi < modes.length() {
+            let gen = new RtPrettyNativeScript();
+            gen.mode = modes[mi];
+            let dump = gen.run(script);
+            if modes[mi] == 2 || modes[mi] == 5 {
+                assert(dump == colored, "native profile mode " + modes[mi].toString() + " colored " + names[idx]);
+            } else {
+                assert(dump == plain, "native profile mode " + modes[mi].toString() + " plain " + names[idx]);
+            }
+            mi = mi + 1;
+        }
+        totalQueries = totalQueries + countOcc(colored, "\n");
+        idx = idx + 1;
+    }
+    let vnames = valueNames();
+    idx = 0;
+    while idx < vnames.length() {
+        let script = readText(root + "pretty_fixtures/" + vnames[idx] + ".script");
+        let colored = readText(root + "prettycolor_fixtures/" + vnames[idx] + ".txt");
+        let plain = readText(root + "pretty_fixtures/" + vnames[idx] + ".txt");
+        let modes2: Array<Int> = [2, 5, 3, 4];
+        let mj = 0;
+        while mj < modes2.length() {
+            let gen2 = new RtPrettyValueScript();
+            gen2.mode = modes2[mj];
+            let dump2 = gen2.run(script);
+            if modes2[mj] == 2 || modes2[mj] == 5 {
+                assert(dump2 == colored, "value profile mode " + modes2[mj].toString() + " colored " + vnames[idx]);
+            } else {
+                assert(dump2 == plain, "value profile mode " + modes2[mj].toString() + " plain " + vnames[idx]);
+            }
+            mj = mj + 1;
+        }
+        totalQueries = totalQueries + countOcc(colored, "\n");
+        idx = idx + 1;
+    }
+    assert(totalQueries == 156, "profile matrix query count is 156, got " + totalQueries.toString());
 }

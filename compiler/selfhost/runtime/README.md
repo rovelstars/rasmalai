@@ -8275,3 +8275,263 @@ over the landed descriptor and decode tables, since
 the closure-shape conversion pocket is now complete
 on both the invoke (10af) and pool-interpreter
 (10ag) paths.
+
+## Slice 10ah boundary (recorded before coding)
+
+Survey of the color surfaces at HEAD 6e5fa00a. Both walkers
+landed plain in 10ac share one paint vocabulary, transcribed
+here literally from the Rust emission order (ESC is byte 27;
+every escape below is built from that byte code in rnx source,
+never a literal control character):
+
+- `paint(code, text)`: when color is on, emit ESC `[` code
+  `m`, the text, then ESC `[0m`; when off, emit the text
+  alone. Codes: numbers (int, uint, float, including boxed
+  scalars and namespace const numbers) `36` cyan (floats go
+  through the same wrap around `fmt_float_into`, not a
+  separate sequence); strings `32` green (raw lossy text, no
+  quotes, exactly as plain); booleans and `null` `35`
+  magenta. Separators, brackets, braces, class/enum/namespace
+  type names, `...`, `<cycle>`, `<unknown>`, `Unknown`,
+  `<fn>`, `[Function:`/`[Class:`/`[Enum:` labels, pointer,
+  stack, vec4, module and range text are never painted.
+- Native `Walker::key` (pretty.rs): wraps a whole render
+  closure: it turns color off, emits ESC `[33m`, renders,
+  restores color on, then emits ESC `[0m`. Call sites: object
+  field names and namespace export names (the render is only
+  the name text, so the wrap is over that text alone) and
+  generic-map keys in `fmt_gmap` (the render is a full
+  `fmt_any` of the key, so the entire key text sits under one
+  yellow wrap and no inner paint fires inside it). Set keys
+  call `fmt_any` directly and keep their per-kind paints.
+- Value `PrettyCtx::key`/`key_owned` (value.rs): a plain
+  `paint("33", text)` over field names, namespace export
+  names, and (only in the color branch of `pretty_gmap`) the
+  whole gmap key. The color branch renders the key first
+  with a temporary plain context (`gmap_key_string`), then
+  paints the resulting string yellow, which is the same
+  observable text as the native toggle wrap. Value set keys
+  go through `gmap_key_value` with the colored context and
+  keep per-kind paints. Value-only paint sites with no
+  native twin: dead obj/genref `null` is boolean-painted,
+  and the error message is `str_tok`-painted.
+- `pretty_scalar_tagged` has no color arm in Rust (plain
+  `to_string`/`fmt_float`/lossy fallback to `pretty_any_plain`),
+  so no colored tagged entry is invented here.
+
+Profile decision ladder (`pretty_profile`, `pretty_color_on`
+in pretty.rs; consumed at machine/mod.rs `pretty_ctx` and by
+`pretty_any_colored`/`rnx_io_pretty`):
+
+1. `NO_COLOR` present at all (`var_os`, any value including
+   empty) returns profile 0.
+2. `COLORTERM` exactly `truecolor` or `24bit` returns 3.
+3. `TERM` containing `256color` returns 2; otherwise `TERM`
+   non-empty and not exactly `dumb` returns 1; otherwise 0.
+   A non-UTF8 or missing `COLORTERM`/`TERM` reads as a miss
+   through `var()`, which is the empty-string case below.
+4. Color is on exactly when the fd is a tty (cached per fd)
+   and the (once-cached) profile is non-zero. Profiles 1, 2
+   and 3 are indistinguishable to the walkers: both take a
+   single `color: bool`, so no ANSI sequence varies by level.
+
+Port shape, top-down:
+
+1. `RtPrettyProfile` in `lib.rnx`: pure decisions over
+   explicit inputs, per the pocket precedents. `profileOf`
+   takes `hasNoColor: Bool`, `colorTerm: String`,
+   `term: String` (the caller maps a missing or non-UTF8 env
+   read to the empty string, which the ladder treats
+   identically to the Rust miss branches; `hasNoColor` keeps
+   the presence-only `var_os` distinction the empty string
+   would lose). `colorOn(profile, isTty)` is the
+   `pretty_color_on` conjunction. Real env reads, the
+   profile once-cache, the per-fd tty cache and the isatty
+   syscall stay substrate.
+2. `RtPrettyPlain` gains a `color` flag (default off, so
+   `prettyAnyPlain` is byte-identical): paint helpers for
+   36/32/35, a faithful `key` toggle wrap for field and
+   namespace names and for gmap keys, and entries
+   `prettyAnyColored(bits, color)`, `prettyAnyProfiled(bits,
+   profile, isTty)` and `ioPretty(bits, profile, isTty)`
+   (the `rnx_io_pretty` decision over modeled fd-tty and
+   profile inputs; allocation of the result string and stdout
+   wiring stay substrate).
+3. `RtValuePretty` gains the same flag on the walker object
+   (not on `RtPrettyCtx`, whose constructor the 10ac tests
+   pin): `pretty` stays plain, `prettyColored(v, color)` and
+   `prettyProfiled(v, profile, isTty)` paint per the value
+   map above, including the plain-render-then-yellow gmap
+   key rule and the painted dead-null and error arms.
+
+Out: machine/exec pretty dispatch beyond these modeled
+entries, real tty/env syscalls and their caches, any Rust
+edit, and the `rustdep/`/`linker/`/`cli/` trees.
+
+Equivalence: a Rust oracle under `target/10ah-out/`
+includes the real `native/pretty.rs` walker and the real
+`value.rs` pretty decisions over modeled backing tables
+(the 10ac extraction method), generating corpora by
+replaying the 10ac scripts under every color decision
+(color on, color off, and profile/isTty combinations that
+collapse onto the same two outcomes). Fixture encoding:
+dumps stay hex-per-query (`q<i> <hex of raw bytes>`), so ESC
+bytes appear as `1b` inside the hex and never as literal
+control characters in fixture files; directory listings and
+coverage counts assert both outcomes (escaped and plain)
+occur. The Rust color tests port 1:1 where deterministic:
+`profile_rules_in_order` (over the explicit inputs) and
+`walker_key_color_wraps_without_inner_color` (over a gmap
+key whose render would paint). The tty-cache tests stay
+Rust-side (substrate caches).
+
+## Slice 10ah: pretty color profile substrate (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtPrettyProfile` in `lib.rnx`: `profileOf(hasNoColor,
+   colorTerm, term)` transcribes the ladder (presence wins,
+   then exact `truecolor`/`24bit`, then `256color` substring,
+   then non-empty non-`dumb`), and `colorOn(profile, isTty)`
+   is the `pretty_color_on` conjunction. Env reads, the
+   once-cached profile, the per-fd tty cache and isatty stay
+   substrate; callers pass the decisions in.
+2. `RtPrettyPlain` gains a `color` flag feeding one shared
+   paint helper (ESC built from byte 27 via the byte pool,
+   never a literal control character in source). Numbers
+   paint 36, strings 32, booleans and `null` 35, through the
+   boxed-scalar, element, heap, fallback and namespace arms.
+   Field and namespace names go through the faithful native
+   `key` toggle (color off, ESC `[33m`, render, restore,
+   ESC `[0m`), and native gmap keys render their whole
+   `fmt_any` under that wrap with no inner paint. Entries:
+   `prettyAnyColored(bits, color)`, `prettyAnyProfiled(bits,
+   profile, isTty)` and `ioPretty(bits, profile, isTty)` for
+   the `rnx_io_pretty` decision over modeled inputs.
+   `prettyAnyPlain` forces color off for its walk and
+   restores the flag, and `prettyScalarTagged` stays plain
+   exactly as in Rust, so the 10ac surface is byte-identical.
+3. `RtValuePretty` gains the same flag on the walker object
+   (`pretty` stays plain; `prettyColored` and
+   `prettyProfiled` are the colored entries): scalars paint
+   36/32/35 as above, field and namespace names paint 33,
+   dead obj/genref `null` paints 35, the error message paints
+   32, and gmap keys in the color branch render plain first
+   and then take one 33 wrap, mirroring `gmap_key_string` +
+   `key_owned`. Set keys keep per-kind paints. Range,
+   pointer, stack, vec4, module, closure, depth, cycle and
+   unknown texts stay unpainted on both walkers. Profiles 1,
+   2 and 3 emit identical bytes; only zero versus non-zero
+   reaches the walkers, as in Rust.
+
+Equivalence evidence:
+
+- The oracle (`target/10ah-out/oracle.rs`, sources kept,
+  binary and gated dumps removed) transcribes both Rust
+  walkers with the real paint/key emission order over the
+  modeled tables from 10ac. Its plain mode was diffed
+  against the landed 10ac fixtures before its colored mode
+  was trusted, and its colored mode produced
+  `tests/prettycolor_fixtures/` (9 dumps, 156 queries, the
+  10ac scripts replayed). Fixture encoding is the 10ac hex
+  dump (`q<i> <hex>`), so ESC appears as byte `1b` inside
+  the hex; no literal control characters sit in any fixture
+  or rnx source (the directed tests build expected escapes
+  from byte 27 and compare decoded strings). Decoded
+  coverage over the colored corpus, asserted in-test:
+  203 resets (86 cyan, 49 yellow, 45 green, 23 magenta
+  paints), 9 `<cycle>`, 10 `...`, 5 namespaces, and 49 of
+  156 queries byte-identical to plain (tagged scalars and
+  unpainted-only shapes, as Rust dictates).
+- `tests/pretty_oracle.rnx` gained `prettyColorCorpusMatches`
+  (mode 1 over both runners against the colored fixtures)
+  and `prettyProfileMatrixMatches`: profile 3 and profile 1
+  on a tty reproduce the colored dumps, profile 0 on a tty
+  and profile 2 on a pipe reproduce the plain 10ac dumps,
+  for all 156 queries on both walkers. The gated direction
+  (`RNX_10AH_DUMP_DIR`, plus `RNX_10AC_DUMP_DIR` for plain)
+  diffed identical against both fixture sets.
+- Directed tests in `tests/pretty_color.rnx` (12 tests):
+  `profile_rules_in_order` 1:1 over the explicit inputs
+  (including empty `NO_COLOR`, the `256color` substring
+  case, and `dumb`), the `colorOn` matrix, colored scalars
+  and composites on both walkers, the gmap key wrap with no
+  inner paint (the Rust key test's shape on the native side
+  and the value side), set keys keeping per-kind paints,
+  namespace paints, depth/cycle unpainted corners, dead-null
+  and error paints, and plain entries unchanged after
+  colored calls on the same instance.
+- Regression: bounded pretty subset passes 43 tests (the
+  10ac directed and oracle suites unchanged, the 12 new
+  directed tests, the 2 new oracle tests, and both bench
+  pairs), and the gated plain dumps stayed identical. The
+  full bounded `rnx test` in the package produced no
+  summary inside its 120 s bound on either of two attempts
+  under the parallel agent's load (the one rerun the load
+  rule allows; the log held only the usual vendor warnings
+  and no failures); the expected count is 586 (570 prior +
+  12 directed + 2 oracle + 2 bench). Rerun it when the
+  machine is quiet before relying on the full count.
+
+Perf: same constructions as the 10ac bench (native
+10-mid/50-leaf/50-int tree, 10 queries, 250,000 element
+visits each; value depth-6 binary struct tree, 2,000
+queries), colored on both sides, checksums over raw
+colored-text bytes. Rust oracle bench mode: native about
+89 ms, value about 21 ms (checksums `194914480` and
+`29830000`). rnx bench (`tests/bench_pretty_color.rnx`,
+JIT): native about 1.0 s and value about 0.2 s single-test
+time, checksums identical. The first cut of the bench
+checksummed through the 10ac hex dump helper and took
+43.6 s on the native tree; the quadratic cost was in that
+hex harness, not the walker, so the landed bench sums raw
+text bytes (the oracle prints the same raw sum).
+
+Deviations and findings:
+
+- Profiles 1, 2 and 3 are indistinguishable to the walkers
+  by construction in Rust (both take one `color: bool` and
+  `pretty_color_on` only tests non-zero), so the profile
+  ladder's finer levels affect no emitted byte today. The
+  port keeps the levels in `RtPrettyProfile` because the
+  Rust tests pin them and a future walker could split on
+  them; the matrix test pins the collapse.
+- The native `key` toggle and the value plain-then-paint
+  gmap key rule are different mechanisms with the same
+  observable text; both are transcribed as written rather
+  than unified, so each side can be diffed against its own
+  Rust source.
+- `pretty_scalar_tagged` has no colored form in Rust and
+  none was invented: tagged scalars stay plain even on a
+  walker instance that just printed colored output.
+- No Rust sources were touched and no minimal hook was
+  needed. The `benches/*.rnx` tweaks and the parallel
+  `rustdep/` work in the tree are untouched.
+
+Files: `lib.rnx` (+185/-52 lines: `RtPrettyProfile`, the
+`rtPrettyEsc`/`rtPrettyPaint` helpers, the `color` flags
+and paint sites on both walkers), `tests/pretty_color.rnx`
+(12 directed tests), `tests/pretty_oracle.rnx` (+141/-2:
+runner modes and 2 tests), `tests/bench_pretty_color.rnx`
+(2 tests), `tests/prettycolor_fixtures/` (9 dumps), this
+README section (boundary plus landed).
+Verification: bounded pretty subset (43 passed), gated
+10ac plain and 10ah colored dumps identical, `rnx fmt
+--check` clean on touched rnx files. Full suite: two
+120 s attempts produced no summary under parallel load
+(see above); no Rust tiers were needed (no Rust touched).
+
+Deferred, named: machine/exec pretty dispatch wiring for
+the colored entries (`__rnx_io_pretty` against a real fd),
+the env-read and tty-cache substrate behind `profileOf` and
+`colorOn` inputs, the 10ac deferrals that still stand (the
+`pretty_untrack` write, closure capture descriptors in
+pretty output beyond `<fn>`, the freestanding float
+spelling), and any profile-level-dependent sequences if a
+future walker ever splits on levels 1-3.
+
+Recommended 10ai: re-run the full bounded runtime suite to
+close the 586 count once the parallel load clears, then
+the machine/exec pretty dispatch wiring (`__rnx_io_pretty`
+over real fds) or the next unported runtime pocket from
+the survey.
