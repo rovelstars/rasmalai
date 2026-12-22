@@ -1,0 +1,2230 @@
+//! PE (COFF) writer ported from `compiler/linker/src/pe.rs`.
+//!
+//! The x86_64 PE pipeline runs archive member selection, COMDAT dedupe,
+//! section merging by output name, common allocation, symbol definition
+//! collection, import classification with thunk stubs, RVAs, import data
+//! (ILT/IAT/hint-name/DLL bytes), thunk fill, COFF relocation application
+//! (addend-in-place kinds), pdata sorting, the base relocation block, and
+//! image emission with the DOS stub and PE32+ headers. Path-based inputs
+//! (`ObjectPath`, `LibraryPath`, the mmap reader) and the file write are
+//! deferred: the entry takes in-memory bytes and returns the image, the
+//! same shape as the ELF and Mach-O facades. Errors are plain `String`
+//! payloads.
+import { ByteBuffer } from "@std/bytes";
+import {
+    Map,
+    Set,
+    sortInPlaceBy
+} from "@std/collections";
+import {
+    Bytes,
+    alignUpU64,
+    cmpString,
+    cmpU64,
+    copyBytesInto,
+    decString,
+    divCeil,
+    hexU,
+    indexOfName,
+    nextPowerOfTwo,
+    padU64,
+    pairKey,
+    putU16LE,
+    putU32LE,
+    putU64LE,
+    signExtend16,
+    signExtend32,
+    trimEnd,
+    trimEndChars,
+    trimEndNul,
+    trimStart
+} from "./bytesx";
+
+const MACHINE_AMD64: Int = 0x8664;
+const IMAGE_BASE: Int = 0x140000000;
+const SECTION_ALIGN: Int = 0x1000;
+const FILE_ALIGN: Int = 0x200;
+const SCN_CNT_CODE: Int = 0x00000020;
+const SCN_CNT_INITIALIZED_DATA: Int = 0x00000040;
+const SCN_CNT_UNINITIALIZED_DATA: Int = 0x00000080;
+const SCN_LNK_COMDAT: Int = 0x00001000;
+const SCN_MEM_DISCARDABLE: Int = 0x02000000;
+const SCN_MEM_EXECUTE: Int = 0x20000000;
+const SCN_MEM_READ: Int = 0x40000000;
+const SCN_MEM_WRITE: Int = 0x80000000;
+const SCN_ALIGN_MASK: Int = 0x00f00000;
+const SYM_CLASS_EXTERNAL: Int = 2;
+const SYM_CLASS_STATIC: Int = 3;
+const SYM_CLASS_SECTION: Int = 104;
+const SYM_CLASS_WEAK_EXTERNAL: Int = 105;
+
+export class PeReloc {
+    let offset: Int;
+    let symbol: Int;
+    let kind: Int;
+
+    init(offset: Int, symbol: Int, kind: Int) {
+        this.offset = offset;
+        this.symbol = symbol;
+        this.kind = kind;
+    }
+}
+
+export class PeSection {
+    let name: String;
+    let data: Bytes;
+    let relocs: Array<PeReloc>;
+    let chars: Int;
+    let align: Int;
+    let vsize: Int;
+
+    init(name: String, data: Bytes, relocs: Array<PeReloc>, chars: Int, align: Int, vsize: Int) {
+        this.name = name;
+        this.data = data;
+        this.relocs = relocs;
+        this.chars = chars;
+        this.align = align;
+        this.vsize = vsize;
+    }
+}
+
+export class PeSymbol {
+    let name: String;
+    let value: Int;
+    let section: Int;
+    let storage: Int;
+    let hasAux: Bool;
+    let auxTag: Int;
+    let auxSel: Int;
+
+    init(name: String, value: Int, section: Int, storage: Int, hasAux: Bool, auxTag: Int, auxSel: Int) {
+        this.name = name;
+        this.value = value;
+        this.section = section;
+        this.storage = storage;
+        this.hasAux = hasAux;
+        this.auxTag = auxTag;
+        this.auxSel = auxSel;
+    }
+}
+
+export class PeObject {
+    let label: String;
+    let sections: Array<PeSection>;
+    let symbols: Array<PeSymbol>;
+    let symbolIndex: Array<Int>;
+
+    init(label: String, sections: Array<PeSection>, symbols: Array<PeSymbol>, symbolIndex: Array<Int>) {
+        this.label = label;
+        this.sections = sections;
+        this.symbols = symbols;
+        this.symbolIndex = symbolIndex;
+    }
+}
+
+export class PeImportDef {
+    let dll: String;
+    let exportName: String;
+    let ordinal: Int;
+    let hint: Int;
+    let code: Bool;
+
+    init(dll: String, exportName: String, ordinal: Int, hint: Int, code: Bool) {
+        this.dll = dll;
+        this.exportName = exportName;
+        this.ordinal = ordinal;
+        this.hint = hint;
+        this.code = code;
+    }
+}
+
+class PeLibrary {
+    let imports: Array<PeImportDef>;
+    let objects: Array<PeObject>;
+
+    init(imports: Array<PeImportDef>, objects: Array<PeObject>) {
+        this.imports = imports;
+        this.objects = objects;
+    }
+}
+
+class PeArchMember {
+    let name: String;
+    let data: ByteBuffer;
+
+    init(name: String, data: ByteBuffer) {
+        this.name = name;
+        this.data = data;
+    }
+}
+
+class PeTarget {
+    let rva: Int;
+    let sec: Int;
+    let secOff: Int;
+
+    init(rva: Int, sec: Int, secOff: Int) {
+        this.rva = rva;
+        this.sec = sec;
+        this.secOff = secOff;
+    }
+}
+
+class PeOutSection {
+    let name: String;
+    let chars: Int;
+    let align: Int;
+    let data: Bytes;
+    let memsz: Int;
+    let rva: Int;
+    let rawOff: Int;
+    let rawSize: Int;
+
+    init(name: String, chars: Int, align: Int, data: Bytes, memsz: Int, rva: Int, rawOff: Int, rawSize: Int) {
+        this.name = name;
+        this.chars = chars;
+        this.align = align;
+        this.data = data;
+        this.memsz = memsz;
+        this.rva = rva;
+        this.rawOff = rawOff;
+        this.rawSize = rawSize;
+    }
+}
+
+export class PeLinkResult {
+    let out: Bytes;
+    let imageSize: Int;
+    let imports: Int;
+    let baseRelocations: Int;
+    let sections: Int;
+
+    init(out: Bytes, imageSize: Int, imports: Int, baseRelocations: Int, sections: Int) {
+        this.out = out;
+        this.imageSize = imageSize;
+        this.imports = imports;
+        this.baseRelocations = baseRelocations;
+        this.sections = sections;
+    }
+}
+
+class IdatInfo {
+    let base: Int;
+    let dirSize: Int;
+    let firstIat: Int;
+    let totalIat: Int;
+
+    init(base: Int, dirSize: Int, firstIat: Int, totalIat: Int) {
+        this.base = base;
+        this.dirSize = dirSize;
+        this.firstIat = firstIat;
+        this.totalIat = totalIat;
+    }
+}
+
+class SecSpan {
+    let rva: Int;
+    let size: Int;
+
+    init(rva: Int, size: Int) {
+        this.rva = rva;
+        this.size = size;
+    }
+}
+
+class CommonItem {
+    let oi: Int;
+    let si: Int;
+    let name: String;
+    let size: Int;
+
+    init(oi: Int, si: Int, name: String, size: Int) {
+        this.oi = oi;
+        this.si = si;
+        this.name = name;
+        this.size = size;
+    }
+}
+
+fn readU16At(data: ByteBuffer, at: Int): Int throws {
+    if at < 0 || at + 2 > data.length() {
+        throw "truncated COFF field";
+    }
+    return (data.readUInt8(at) | (data.readUInt8(at + 1) << 8)) & 65535;
+}
+
+fn readU32At(data: ByteBuffer, at: Int): Int throws {
+    if at < 0 || at + 4 > data.length() {
+        throw "truncated COFF field";
+    }
+    return (data.readUInt8(at) | (data.readUInt8(at + 1) << 8) | (data.readUInt8(at + 2) << 16) | (data.readUInt8(at + 3) << 24)) & 4294967295;
+}
+
+fn readU64At(data: ByteBuffer, at: Int): Int throws {
+    if at < 0 || at + 8 > data.length() {
+        throw "truncated 64-bit COFF field";
+    }
+    let v = 0;
+    let i = 7;
+    while i >= 0 {
+        v = (v << 8) | data.readUInt8(at + i);
+        i = i - 1;
+    }
+    return v;
+}
+
+fn readI16At(data: ByteBuffer, at: Int): Int throws {
+    return signExtend16(readU16At(data, at));
+}
+
+fn readU64Bytes(data: Bytes, at: Int): Int throws {
+    if at < 0 || at + 8 > data.len() {
+        throw "truncated 64-bit COFF field";
+    }
+    let v = 0;
+    let i = 7;
+    while i >= 0 {
+        v = (v << 8) | data.get(at + i);
+        i = i - 1;
+    }
+    return v;
+}
+
+fn cstrAt(data: ByteBuffer, at: Int): String throws {
+    let n = data.length();
+    if at > n {
+        throw "string out of range";
+    }
+    let end = at;
+    while end < n && data.readUInt8(end) != 0 {
+        end = end + 1;
+    }
+    return data.slice(at, end).readString(0, end - at);
+}
+
+fn cstrBytes(data: Bytes, at: Int): String {
+    let n = data.len();
+    let end = at;
+    while end < n && data.get(end) != 0 {
+        end = end + 1;
+    }
+    let all = data.asArray();
+    let sub: Array<Int> = [];
+    let i = at;
+    while i < end {
+        sub.push(all[i]);
+        i = i + 1;
+    }
+    return ByteBuffer.fromArray(sub).readString(0, end - at);
+}
+
+fn parseUsizeOpt(text: String): Int {
+    if text.length() == 0 {
+        return -1;
+    }
+    let maxU: UInt = (0 - 1) as UInt;
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        let d = UInt(c - 48);
+        if u > (maxU - d) / 10 {
+            return -1;
+        }
+        u = u * 10 + d;
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn parseSizeField(text: String, label: String): Int throws {
+    if text.length() == 0 {
+        throw label + ": bad archive member size";
+    }
+    let maxU: UInt = (0 - 1) as UInt;
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            throw label + ": bad archive member size";
+        }
+        let d = UInt(c - 48);
+        if u > (maxU - d) / 10 {
+            throw label + ": bad archive member size";
+        }
+        u = u * 10 + d;
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn parsePairKey2(key: String): Array<Int> {
+    let cut = key.indexOf(":");
+    let first = key.slice(0, cut);
+    let rest = key.slice(cut + 1, key.length());
+    return[decFromPadded(first), decFromPadded(rest)];
+}
+
+fn decFromPadded(text: String): Int {
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        u = u * 10 + UInt(text.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn filledArray(n: Int, v: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < n {
+        out.push(v);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn filledBool(n: Int, v: Bool): Array<Bool> {
+    let out: Array<Bool> = [];
+    let i = 0;
+    while i < n {
+        out.push(v);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn allZero(data: Bytes): Bool {
+    let i = 0;
+    while i < data.len() {
+        if data.get(i) != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn canonicalChars(name: String, chars: Int): Int {
+    if name == ".text" {
+        return SCN_CNT_CODE | SCN_MEM_EXECUTE | SCN_MEM_READ;
+    }
+    if name == ".rdata" || name == ".pdata" || name == ".xdata" {
+        return SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ;
+    }
+    if name == ".data" || name == ".idata" {
+        return SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE;
+    }
+    if name == ".bss" {
+        return SCN_CNT_UNINITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE;
+    }
+    return chars & (SCN_CNT_CODE | SCN_CNT_INITIALIZED_DATA | SCN_CNT_UNINITIALIZED_DATA | SCN_MEM_EXECUTE | SCN_MEM_READ | SCN_MEM_WRITE | SCN_MEM_DISCARDABLE);
+}
+
+fn outputSectionName(name: String): String throws {
+    if name.length() <= 8 {
+        return name;
+    }
+    let bases: Array<String> = [".text", ".rdata", ".rodata", ".data", ".bss", ".pdata", ".xdata"];
+    let bi = 0;
+    while bi < bases.length() {
+        let base = bases[bi];
+        if name.startsWith(base) {
+            let rest = name.slice(base.length(), name.length());
+            if rest.startsWith(".") || rest.startsWith("$") {
+                if base == ".rodata" {
+                    return ".rdata";
+                }
+                return base;
+            }
+        }
+        bi = bi + 1;
+    }
+    let cut = name.indexOf("$");
+    if cut >= 0 {
+        let base = name.slice(0, cut);
+        if base.length() <= 8 {
+            return base;
+        }
+    }
+    throw "section name `" + name + "` cannot be shortened for a PE image";
+}
+
+fn isMetadataSection(name: String): Bool {
+    if name == ".llvmbc" || name == ".llvmcmd" || name == ".eh_frame" || name == ".debug" || name == ".drectve" || name == ".note.GNU-stack" {
+        return true;
+    }
+    return name.startsWith(".debug");
+}
+
+fn sectionAlignment(chars: Int): Int {
+    let encoded = (chars & SCN_ALIGN_MASK) >>> 20;
+    if encoded == 0 || encoded == 1 {
+        return 1;
+    }
+    if encoded >= 2 && encoded <= 14 {
+        return 1 << (encoded - 1);
+    }
+    return 0x2000;
+}
+
+fn longNameAt(data: ByteBuffer, table: Bytes, at: Int): String {
+    let text = data.slice(at, at + 8).readString(0, 8);
+    if text.startsWith("/") {
+        let n = trimEndNul(text.slice(1, text.length()));
+        let off = parseUsizeOpt(n);
+        if off >= 0 {
+            if off > table.len() {
+                return "";
+            }
+            return cstrBytes(table, off);
+        }
+    }
+    let end = at;
+    let limit = at + 8;
+    while end < limit && data.readUInt8(end) != 0 {
+        end = end + 1;
+    }
+    return data.slice(at, end).readString(0, end - at);
+}
+
+fn parseObject(label: String, data: ByteBuffer): PeObject throws {
+    if data.length() < 20 {
+        throw label + ": truncated COFF header";
+    }
+    let machine = readU16At(data, 0);
+    if machine != MACHINE_AMD64 {
+        throw label + ": machine type " + hexU(machine) + " is not x86_64";
+    }
+    let sectionCount = readU16At(data, 2);
+    let symbolOffset = readU32At(data, 8);
+    let symbolCount = readU32At(data, 12);
+    let optionalSize = readU16At(data, 16);
+    let sectionTable = 20 + optionalSize;
+    let sections: Array<PeSection> = [];
+    let i = 0;
+    while i < sectionCount {
+        let at = sectionTable + i * 40;
+        if at + 40 > data.length() {
+            throw label + ": truncated section table";
+        }
+        let vsize = readU32At(data, at + 8);
+        let size = readU32At(data, at + 16);
+        let rawPtr = readU32At(data, at + 20);
+        let relocPtr = readU32At(data, at + 24);
+        let relocCount = readU16At(data, at + 32);
+        let chars = readU32At(data, at + 36);
+        let sectionData = new Bytes(0);
+        if size > 0 && rawPtr > 0 {
+            if rawPtr + size > data.length() {
+                throw label + ": section data out of range";
+            }
+            sectionData = new Bytes(size);
+            let di = 0;
+            while di < size {
+                sectionData.set(di, data.readUInt8(rawPtr + di));
+                di = di + 1;
+            }
+        }
+        // An uninitialized object section keeps its byte count in
+        // SizeOfRawData and leaves PointerToRawData at zero. The PE writer
+        // needs that count as memory size, not as raw file bytes.
+        let vsize2 = vsize;
+        if sectionData.len() == 0 && size > 0 {
+            vsize2 = size;
+        }
+        let relocs: Array<PeReloc> = [];
+        if relocCount > 0 {
+            let maxU: UInt = (0 - 1) as UInt;
+            let endU: UInt = (relocPtr as UInt) + (relocCount as UInt) * 10;
+            if endU > maxU {
+                throw label + ": relocation table overflow";
+            }
+            if endU > data.length() as UInt {
+                throw label + ": relocation table out of range";
+            }
+            let ri = 0;
+            while ri < relocCount {
+                let rAt = relocPtr + ri * 10;
+                relocs.push(new PeReloc(readU32At(data, rAt), readU32At(data, rAt + 4), readU16At(data, rAt + 8)));
+                ri = ri + 1;
+            }
+        }
+        sections.push(new PeSection("", sectionData, relocs, chars, sectionAlignment(chars), vsize2));
+        i = i + 1;
+    }
+    let stringTable = new Bytes(0);
+    if symbolOffset > 0 && symbolCount > 0 && symbolOffset < data.length() {
+        let at = symbolOffset + symbolCount * 18;
+        let size = 4;
+        if at + 4 <= data.length() {
+            size = readU32At(data, at);
+        }
+        if size >= 4 && at + size <= data.length() {
+            stringTable = new Bytes(size);
+            let si = 0;
+            while si < size {
+                stringTable.set(si, data.readUInt8(at + si));
+                si = si + 1;
+            }
+        }
+    }
+    let ni = 0;
+    while ni < sections.length() {
+        let at = sectionTable + ni * 40;
+        sections[ni].name = longNameAt(data, stringTable, at);
+        ni = ni + 1;
+    }
+    let symbols: Array<PeSymbol> = [];
+    let symbolIndex = filledArray(symbolCount, -1);
+    if symbolCount > 0 {
+        let i2 = 0;
+        while i2 < symbolCount {
+            let at = symbolOffset + i2 * 18;
+            if at + 18 > data.length() {
+                throw label + ": symbol table out of range";
+            }
+            let name = "";
+            if data.readUInt8(at) == 0 && data.readUInt8(at + 1) == 0 && data.readUInt8(at + 2) == 0 && data.readUInt8(at + 3) == 0 {
+                let off = readU32At(data, at + 4);
+                if off > stringTable.len() {
+                    throw label + ": symbol name out of range";
+                }
+                name = cstrBytes(stringTable, off);
+            } else {
+                let end = at;
+                let limit = at + 8;
+                while end < limit && data.readUInt8(end) != 0 {
+                    end = end + 1;
+                }
+                name = data.slice(at, end).readString(0, end - at);
+            }
+            let value = readU32At(data, at + 8);
+            let section = readI16At(data, at + 12);
+            let storage = data.readUInt8(at + 16);
+            let auxCount = data.readUInt8(at + 17);
+            let hasAux = auxCount > 0;
+            let auxTag = 0;
+            let auxSel = 0;
+            if hasAux {
+                let auxAt = at + 18;
+                if auxAt + 18 > data.length() {
+                    throw label + ": auxiliary symbol out of range";
+                }
+                auxTag = (data.readUInt8(auxAt) | (data.readUInt8(auxAt + 1) << 8) | (data.readUInt8(auxAt + 2) << 16) | (data.readUInt8(auxAt + 3) << 24)) & 4294967295;
+                auxSel = data.readUInt8(auxAt + 14);
+            }
+            symbolIndex[i2] = symbols.length();
+            symbols.push(new PeSymbol(name, value, section, storage, hasAux, auxTag, auxSel));
+            i2 = i2 + 1 + auxCount;
+        }
+    }
+    return new PeObject(label, sections, symbols, symbolIndex);
+}
+
+fn archiveMembers(data: ByteBuffer, label: String): Array < PeArchMember > throws {
+    if data.length() < 8 {
+        throw label + ": not an archive";
+    }
+    let magic: Array<Int> = [0x21, 0x3c, 0x61, 0x72, 0x63, 0x68, 0x3e, 0x0a];
+    let mi = 0;
+    while mi < 8 {
+        if data.readUInt8(mi) != magic[mi] {
+            throw label + ": not an archive";
+        }
+        mi = mi + 1;
+    }
+    let out: Array<PeArchMember> = [];
+    let at = 8;
+    let longNames = new Bytes(0);
+    while at + 60 <= data.length() {
+        let rawName = trimStart(trimEnd(data.slice(at, at + 16).readString(0, 16)));
+        let sizeText = trimStart(trimEnd(data.slice(at + 48, at + 58).readString(0, 10)));
+        let size = parseSizeField(sizeText, label);
+        let dataAt = at + 60;
+        if dataAt + size > data.length() {
+            throw label + ": archive member out of range";
+        }
+        let memberData = data.slice(dataAt, dataAt + size);
+        let name = "";
+        if rawName == "/" {
+            name = "";
+        } else if rawName == "//" {
+            longNames = bytesOf(memberData);
+            name = "";
+        } else {
+            let off = -1;
+            if rawName.startsWith("/") {
+                off = parseUsizeOpt(rawName.slice(1, rawName.length()));
+            }
+            if off >= 0 {
+                let n = longNames.len();
+                let start = off < n? off: n;
+                let end = start;
+                while end < n {
+                    let b = longNames.get(end);
+                    if b == 0 || b == 47 {
+                        break;
+                    }
+                    end = end + 1;
+                }
+                name = cstrRange(longNames, start, end);
+            } else {
+                name = trimEndChars(rawName, "/");
+            }
+        }
+        if name.length() > 0 {
+            out.push(new PeArchMember(name, memberData));
+        }
+        at = dataAt + size;
+        if (at & 1) == 1 {
+            at = at + 1;
+        }
+    }
+    return out;
+}
+
+fn bytesOf(data: ByteBuffer): Bytes {
+    let n = data.length();
+    let b = new Bytes(n);
+    let i = 0;
+    while i < n {
+        b.set(i, data.readUInt8(i));
+        i = i + 1;
+    }
+    return b;
+}
+
+fn cstrRange(data: Bytes, at: Int, end: Int): String {
+    let all = data.asArray();
+    let sub: Array<Int> = [];
+    let i = at;
+    while i < end {
+        sub.push(all[i]);
+        i = i + 1;
+    }
+    return ByteBuffer.fromArray(sub).readString(0, end - at);
+}
+
+fn parseImportMember(data: ByteBuffer): PeImportDef? throws {
+    if data.length() < 20 {
+        return null;
+    }
+    let sig1 = readU16At(data, 0);
+    let sig2 = readU16At(data, 2);
+    let long = sig1 == 0xffff && sig2 == 0;
+    let short = sig1 == 0 && sig2 == 0xffff;
+    if !long && !short {
+        return null;
+    }
+    let machine = readU16At(data, 6);
+    if machine != 0 && machine != MACHINE_AMD64 {
+        throw "import object machine " + hexU(machine) + " is not x86_64";
+    }
+    let size = readU32At(data, 12);
+    let ordinalHint = readU16At(data, 16);
+    let flags = readU16At(data, 18);
+    let kind = flags & 3;
+    let nameType = (flags >>> 2) & 7;
+    if 20 + size > data.length() {
+        throw "import object data out of range";
+    }
+    let strings = data.slice(20, 20 + size);
+    let symbol = "";
+    let dll = "";
+    let exportName = "";
+    if long {
+        symbol = cstrAt(strings, 0);
+        let rest = symbol.length() + 1;
+        if rest > strings.length() {
+            rest = strings.length();
+        }
+        dll = cstrAt(strings, rest);
+        let rest2 = rest + dll.length() + 1;
+        if rest2 > strings.length() {
+            rest2 = strings.length();
+        }
+        if rest2 < strings.length() {
+            exportName = cstrAt(strings, rest2);
+        } else {
+            exportName = symbol;
+        }
+    } else {
+        let rest = 0;
+        if nameType == 0 {
+            symbol = "";
+            rest = 0;
+        } else if nameType >= 1 && nameType <= 4 {
+            symbol = cstrAt(strings, 0);
+            rest = symbol.length() + 1;
+        } else {
+            throw "unknown import name type";
+        }
+        dll = cstrAt(strings, rest);
+        if symbol.length() == 0 {
+            exportName = "ordinal_" + decString(ordinalHint);
+        } else {
+            exportName = symbol;
+        }
+    }
+    if dll.length() == 0 {
+        throw "import object names no DLL";
+    }
+    let ordinal = -1;
+    if nameType == 0 {
+        ordinal = ordinalHint;
+    }
+    let trimmed = exportName;
+    while trimmed.startsWith("__imp_") {
+        trimmed = trimmed.slice(7, trimmed.length());
+    }
+    return new PeImportDef(dll, trimmed, ordinal, ordinalHint, kind == 0);
+}
+
+fn parseLibrary(label: String, data: ByteBuffer): PeLibrary throws {
+    let members = archiveMembers(data, label);
+    let imports: Array<PeImportDef> = [];
+    let objects: Array<PeObject> = [];
+    let mi = 0;
+    while mi < members.length() {
+        let member = members[mi];
+        let importMember = parseImportMember(member.data);
+        if importMember != null {
+            imports.push(importMember as PeImportDef);
+            mi = mi + 1;
+            continue;
+        }
+        let object = parseObject(label + "(" + member.name + ")", member.data);
+        let skip = false;
+        let si = 0;
+        while si < object.sections.length() {
+            if object.sections[si].name.startsWith(".idata$") {
+                skip = true;
+            }
+            si = si + 1;
+        }
+        if !skip {
+            objects.push(object);
+        }
+        mi = mi + 1;
+    }
+    return new PeLibrary(imports, objects);
+}
+
+fn collectUndefined(object: PeObject, wanted: Set<String>) {
+    let si = 0;
+    while si < object.symbols.length() {
+        let symbol = object.symbols[si];
+        if symbol.name.length() == 0 {
+            si = si + 1;
+            continue;
+        }
+        if symbol.section > 0 {
+            si = si + 1;
+            continue;
+        }
+        if symbol.storage == SYM_CLASS_WEAK_EXTERNAL {
+            if symbol.hasAux {
+                let tag = symbol.auxTag;
+                if tag < object.symbols.length() {
+                    wanted.add(object.symbols[tag].name);
+                }
+            }
+            si = si + 1;
+            continue;
+        }
+        wanted.add(symbol.name);
+        si = si + 1;
+    }
+}
+
+fn rankOf(order: Array<String>, name: String): Int {
+    let at = indexOfName(order, name);
+    if at < 0 {
+        return order.length();
+    }
+    return at;
+}
+
+class PeLinker {
+    let objects: Array<PeObject>;
+    let pool: Array<PeObject>;
+    let pulled: Array<Bool>;
+    let kept: Array<Array<Bool>>;
+    let placeOut: Array<Array<Int>>;
+    let placeOff: Array<Array<Int>>;
+    let discards: Map<String, String>;
+    let out: Array<PeOutSection>;
+    let defs: Map<String, String>;
+    let absolute: Map<String, String>;
+    let commons: Map<String, String>;
+    let imports: Array<PeImportDef>;
+    let importSymbols: Map<String, String>;
+    let usedImports: Set<Int>;
+    let thunks: Map<Int, Int>;
+    let iat: Map<Int, Int>;
+    let entry: String;
+    let subsystem: Int;
+
+    init(objects: Array<PeObject>, pool: Array<PeObject>, imports: Array<PeImportDef>, entry: String, subsystem: Int) {
+        this.objects = objects;
+        this.pool = pool;
+        this.imports = imports;
+        this.entry = entry;
+        this.subsystem = subsystem;
+        this.pulled = filledBool(pool.length(), false);
+        this.kept = [];
+        this.placeOut = [];
+        this.placeOff = [];
+        let oi = 0;
+        while oi < objects.length() {
+            this.kept.push(filledBool(objects[oi].sections.length(), true));
+            this.placeOut.push(filledArray(objects[oi].sections.length(), -1));
+            this.placeOff.push(filledArray(objects[oi].sections.length(), 0));
+            oi = oi + 1;
+        }
+        this.discards = new Map<String, String>();
+        this.out = [];
+        this.defs = new Map<String, String>();
+        this.absolute = new Map<String, String>();
+        this.commons = new Map<String, String>();
+        this.importSymbols = new Map<String, String>();
+        this.usedImports = new Set<Int>();
+        this.thunks = new Map<Int, Int>();
+        this.iat = new Map<Int, Int>();
+        let index = 0;
+        while index < imports.length() {
+            this.importSymbols.set("__imp_" + imports[index].exportName, decString(index));
+            this.importSymbols.set(imports[index].exportName, decString(index));
+            index = index + 1;
+        }
+    }
+
+    fn pullArchiveMembers() {
+        if this.pool.length() == 0 {
+            return;
+        }
+        let wanted = new Set<String>();
+        wanted.add(this.entry);
+        let oi = 0;
+        while oi < this.objects.length() {
+            collectUndefined(this.objects[oi], wanted);
+            oi = oi + 1;
+        }
+        while true {
+            let pulledAny = false;
+            let index = 0;
+            while index < this.pool.length() {
+                if !this.pulled[index] {
+                    let object = this.pool[index];
+                    let needed = false;
+                    let si = 0;
+                    while si < object.symbols.length() {
+                        let sym = object.symbols[si];
+                        if sym.name.length() > 0 && wanted.has(sym.name) {
+                            if sym.section > 0 {
+                                needed = true;
+                                break;
+                            }
+                            // A weak external with an auxiliary tag names a fallback
+                            // symbol in the same member, so the member provides it.
+                            if sym.storage == SYM_CLASS_WEAK_EXTERNAL && sym.auxTag != 0 {
+                                needed = true;
+                                break;
+                            }
+                        }
+                        si = si + 1;
+                    }
+                    if needed {
+                        this.pulled[index] = true;
+                        pulledAny = true;
+                        collectUndefined(object, wanted);
+                    }
+                }
+                index = index + 1;
+            }
+            if !pulledAny {
+                break;
+            }
+        }
+        let index2 = 0;
+        while index2 < this.pool.length() {
+            if this.pulled[index2] {
+                this.objects.push(this.pool[index2]);
+            }
+            index2 = index2 + 1;
+        }
+    }
+
+    fn rawSymbol(oi: Int, raw: Int): Int throws {
+        let count = 0;
+        let label = "?";
+        if oi < this.objects.length() {
+            let object = this.objects[oi];
+            label = object.label;
+            count = object.symbolIndex.length();
+            if raw < count {
+                let index = object.symbolIndex[raw];
+                if index >= 0 {
+                    return index;
+                }
+            }
+        }
+        throw "debug: relocation symbol " + decString(raw) + " of " + decString(count) + " in " + label;
+    }
+
+    fn dedupeComdat() throws {
+        let seen = new Map<String, String>();
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.sections.length() {
+                let section = object.sections[si];
+                if (section.chars & SCN_LNK_COMDAT) != 0 {
+                    let name = section.name;
+                    let signature = "";
+                    let hasSig = false;
+                    let yi = 0;
+                    while yi < object.symbols.length() {
+                        let sym = object.symbols[yi];
+                        if sym.section == si + 1 && sym.storage == SYM_CLASS_STATIC && sym.hasAux {
+                            let selection = sym.auxSel;
+                            // Only ANY, SAME_SIZE, and EXACT_MATCH carry a
+                            // duplicate-discard rule. NODUPLICATES must surface a
+                            // real duplicate, and a section symbol (named after
+                            // its own section) is not a COMDAT key at all.
+                            if selection < 2 || selection > 4 || sym.name == name {
+                                yi = yi + 1;
+                                continue;
+                            }
+                            signature = sym.name;
+                            hasSig = true;
+                            break;
+                        }
+                        yi = yi + 1;
+                    }
+                    if hasSig {
+                        let existing = seen.get(signature);
+                        if existing != null {
+                            this.kept[oi][si] = false;
+                            let dk = parsePairKey2(existing as String);
+                            this.discards.set(pairKey(oi, si), pairKey(dk[0], dk[1]));
+                        } else {
+                            seen.set(signature, pairKey(oi, si));
+                        }
+                    }
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+    }
+
+    fn mergeSections() throws {
+        let order: Array<String> = [".text", ".rdata", ".data", ".bss", ".pdata", ".xdata"];
+        let names: Array<String> = [];
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.sections.length() {
+                if !this.kept[oi][si] {
+                    si = si + 1;
+                    continue;
+                }
+                let section = object.sections[si];
+                if section.name == ".idata" || section.name == ".reloc" {
+                    throw object.label + ": input section " + section.name + " conflicts with the PE linker output";
+                }
+                let dataLen = section.data.len();
+                let vsize = section.vsize;
+                let span = dataLen > vsize? dataLen: vsize;
+                if span > 0 {
+                    let name = outputSectionName(section.name);
+                    if indexOfName(names, name) < 0 {
+                        names.push(name);
+                    }
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        sortInPlaceBy(names, (a: String, b: String) => {
+            let ra = rankOf(order, a);
+            let rb = rankOf(order, b);
+            if ra != rb {
+                return ra - rb;
+            }
+            return cmpString(a, b);
+        });
+        let ni = 0;
+        while ni < names.length() {
+            this.ensureSection(names[ni]);
+            ni = ni + 1;
+        }
+        let placements: Array<Array<Int>> = [];
+        let placeOffs: Array<Array<Int>> = [];
+        oi = 0;
+        while oi < this.objects.length() {
+            placements.push(filledArray(this.objects[oi].sections.length(), -1));
+            placeOffs.push(filledArray(this.objects[oi].sections.length(), 0));
+            oi = oi + 1;
+        }
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.sections.length() {
+                if !this.kept[oi][si] {
+                    si = si + 1;
+                    continue;
+                }
+                let section = object.sections[si];
+                let bss = (section.chars & SCN_CNT_UNINITIALIZED_DATA) != 0 && allZero(section.data);
+                let name = outputSectionName(section.name);
+                let align = section.align;
+                let chars = section.chars;
+                let dataLen = section.data.len();
+                let vsize = section.vsize;
+                let span = dataLen > vsize? dataLen: vsize;
+                if span == 0 {
+                    si = si + 1;
+                    continue;
+                }
+                let out = this.ensureSection(name);
+                let outSec = this.out[out];
+                let outAlign = outSec.align > align? outSec.align: align;
+                outSec.align = outAlign;
+                let off = 0;
+                if bss {
+                    off = alignUpU64(outSec.memsz, align);
+                    outSec.memsz = off + span;
+                } else {
+                    off = alignUpU64(outSec.data.len(), align);
+                    if off > outSec.data.len() {
+                        outSec.data.resizeZeros(off);
+                    }
+                    outSec.data.extend(section.data);
+                    outSec.memsz = outSec.data.len();
+                }
+                outSec.chars = outSec.chars | (chars & (SCN_CNT_CODE | SCN_CNT_INITIALIZED_DATA | SCN_CNT_UNINITIALIZED_DATA | SCN_MEM_EXECUTE | SCN_MEM_READ | SCN_MEM_WRITE | SCN_MEM_DISCARDABLE));
+                outSec.chars = canonicalChars(outSec.name, outSec.chars);
+                placements[oi][si] = out;
+                placeOffs[oi][si] = off;
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        this.placeOut = placements;
+        this.placeOff = placeOffs;
+    }
+
+    fn ensureSection(name: String): Int {
+        let i = 0;
+        while i < this.out.length() {
+            if this.out[i].name == name {
+                return i;
+            }
+            i = i + 1;
+        }
+        let chars = SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ;
+        let align = 16;
+        if name == ".text" {
+            chars = SCN_CNT_CODE | SCN_MEM_EXECUTE | SCN_MEM_READ;
+        } else if name == ".rdata" {
+            chars = SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ;
+        } else if name == ".data" {
+            chars = SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE;
+        } else if name == ".bss" {
+            chars = SCN_CNT_UNINITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE;
+        } else if name == ".pdata" || name == ".xdata" {
+            chars = SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ;
+            align = 4;
+        }
+        this.out.push(new PeOutSection(name, chars, align, new Bytes(0), 0, 0, 0, 0));
+        return this.out.length() - 1;
+    }
+
+    fn allocateCommons() throws {
+        let items: Array<CommonItem> = [];
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.symbols.length() {
+                let symbol = object.symbols[si];
+                if symbol.section == 0 && symbol.value > 0 && symbol.storage == SYM_CLASS_EXTERNAL && symbol.name.length() > 0 {
+                    items.push(new CommonItem(oi, si, symbol.name, symbol.value));
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        let keys: Array<String> = [];
+        let order: Array<Int> = [];
+        let ci = 0;
+        while ci < items.length() {
+            let item = items[ci];
+            keys.push(item.name + "\u{1}" + padU64(item.oi) + "\u{1}" + padU64(item.si));
+            order.push(ci);
+            ci = ci + 1;
+        }
+        sortInPlaceBy(order, (a: Int, b: Int) => cmpString(keys[a], keys[b]));
+        let ki = 0;
+        while ki < order.length() {
+            let item = items[order[ki]];
+            if this.defs.has(item.name) {
+                ki = ki + 1;
+                continue;
+            }
+            let bss = this.ensureSection(".bss");
+            let bssSec = this.out[bss];
+            let align = nextPowerOfTwo(item.size);
+            if align > 16 {
+                align = 16;
+            }
+            if align < 1 {
+                align = 1;
+            }
+            let off = alignUpU64(bssSec.memsz, align);
+            bssSec.memsz = off + item.size;
+            this.commons.set(pairKey(item.oi, item.si), pairKey(bss, off));
+            ki = ki + 1;
+        }
+    }
+
+    fn buildDefs() throws {
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.symbols.length() {
+                let symbol = object.symbols[si];
+                if symbol.name.length() == 0 {
+                    si = si + 1;
+                    continue;
+                }
+                if symbol.storage == SYM_CLASS_SECTION || (symbol.storage == SYM_CLASS_STATIC && symbol.hasAux) {
+                    si = si + 1;
+                    continue;
+                }
+                if symbol.section == -1 {
+                    if !this.absolute.has(symbol.name) {
+                        this.absolute.set(symbol.name, decString(symbol.value));
+                    }
+                    si = si + 1;
+                    continue;
+                }
+                if symbol.section == 0 && symbol.storage == SYM_CLASS_WEAK_EXTERNAL {
+                    let tag = symbol.auxTag;
+                    if tag != 0 {
+                        let target = -1;
+                        let ok = true;
+                        try {
+                            target = this.rawSymbol(oi, tag);
+                        } catch (err) {
+                            ok = false;
+                        }
+                        if ok {
+                            let fallback = object.symbols[target];
+                            let fs = fallback.section;
+                            if fs < 1 {
+                                fs = 1;
+                            }
+                            let fallbackSection = fs - 1;
+                            if fallback.section > 0 && fallbackSection < this.kept[oi].length() && this.kept[oi][fallbackSection] {
+                                if !this.defs.has(symbol.name) {
+                                    this.defs.set(symbol.name, pairKey(oi, target));
+                                }
+                            }
+                        }
+                    }
+                    si = si + 1;
+                    continue;
+                }
+                if symbol.section <= 0 {
+                    si = si + 1;
+                    continue;
+                }
+                let section = symbol.section - 1;
+                if section >= this.kept[oi].length() || !this.kept[oi][section] {
+                    si = si + 1;
+                    continue;
+                }
+                let existing = this.defs.get(symbol.name);
+                if existing != null {
+                    let ex = parsePairKey2(existing as String);
+                    if ex[0] == oi && ex[1] == si {
+                        si = si + 1;
+                        continue;
+                    }
+                    if symbol.storage == SYM_CLASS_WEAK_EXTERNAL {
+                        si = si + 1;
+                        continue;
+                    }
+                    throw "duplicate symbol `" + symbol.name + "` in " + this.objects[ex[0]].label + " and " + object.label;
+                }
+                this.defs.set(symbol.name, pairKey(oi, si));
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+    }
+
+    fn sectionTarget(oi: Int, si: Int, value: Int): PeTarget throws {
+        if si >= this.kept[oi].length() {
+            throw "symbol names a section outside the object";
+        }
+        if !this.kept[oi][si] {
+            let discardBox = this.discards.get(pairKey(oi, si));
+            if discardBox != null {
+                let dk = parsePairKey2(discardBox as String);
+                if this.placeOut[dk[0]][dk[1]] >= 0 {
+                    let out = this.placeOut[dk[0]][dk[1]];
+                    let off = this.placeOff[dk[0]][dk[1]];
+                    return new PeTarget(this.out[out].rva + off + value, out, off + value);
+                }
+            }
+            return new PeTarget(0, -1, 0);
+        }
+        let out = this.placeOut[oi][si];
+        if out < 0 {
+            let section = this.objects[oi].sections[si];
+            // Empty objects (zero-length statics, empty string literals)
+            // occupy no image bytes, so they get no output section and no
+            // real address. Nothing can read through them.
+            if section.data.len() == 0 && section.vsize == 0 {
+                return new PeTarget(0, -1, 0);
+            }
+            throw this.objects[oi].label + ": section " + decString(si) + " has no placement";
+        }
+        let off = this.placeOff[oi][si];
+        return new PeTarget(this.out[out].rva + off + value, out, off + value);
+    }
+
+    fn importTarget(name: String): PeTarget? {
+        let indexBox = this.importSymbols.get(name);
+        if indexBox == null {
+            return null;
+        }
+        let index = decFromPadded(indexBox as String);
+        if !this.usedImports.has(index) {
+            return null;
+        }
+        let slotBox = this.iat.get(index);
+        if slotBox == null {
+            return null;
+        }
+        let slot = slotBox as Int;
+        if !name.startsWith("__imp_") && this.imports[index].code {
+            let thunkBox = this.thunks.get(index);
+            if thunkBox != null {
+                return new PeTarget(thunkBox as Int, -1, 0);
+            }
+        }
+        return new PeTarget(slot, -1, 0);
+    }
+
+    fn resolveSymbol(oi: Int, si: Int, depth: Int): PeTarget throws {
+        if depth > 16 {
+            throw "weak external chain is too deep";
+        }
+        if oi >= this.objects.length() || si >= this.objects[oi].symbols.length() {
+            throw "relocation names a missing symbol";
+        }
+        let symbol = this.objects[oi].symbols[si];
+        let section = symbol.section;
+        if section == -1 {
+            return new PeTarget(symbol.value, -1, symbol.value);
+        }
+        if section == -2 {
+            return new PeTarget(0, -1, 0);
+        }
+        if section == 0 {
+            if symbol.storage == SYM_CLASS_WEAK_EXTERNAL {
+                let tag = symbol.auxTag;
+                if tag == 0 {
+                    return new PeTarget(0, -1, 0);
+                }
+                let tagIndex = this.rawSymbol(oi, tag);
+                return this.resolveSymbol(oi, tagIndex, depth + 1);
+            }
+            if symbol.value > 0 {
+                let commonBox = this.commons.get(pairKey(oi, si));
+                if commonBox != null {
+                    let co = parsePairKey2(commonBox as String);
+                    return new PeTarget(this.out[co[0]].rva + co[1], co[0], co[1]);
+                }
+            }
+            let existingBox = this.defs.get(symbol.name);
+            if existingBox != null {
+                let ex = parsePairKey2(existingBox as String);
+                if ex[0] != oi || ex[1] != si {
+                    return this.resolveSymbol(ex[0], ex[1], depth + 1);
+                }
+            }
+            let absoluteBox = this.absolute.get(symbol.name);
+            if absoluteBox != null {
+                let value = decFromPadded(absoluteBox as String);
+                return new PeTarget(value, -1, value);
+            }
+            let imported = this.importTarget(symbol.name);
+            if imported != null {
+                return imported;
+            }
+            if symbol.name == "__ImageBase" || symbol.name == "_image_base__" {
+                return new PeTarget(0, -1, 0);
+            }
+            throw "undefined symbol `" + symbol.name + "`";
+        }
+        if section > 0 {
+            return this.sectionTarget(oi, section - 1, symbol.value);
+        }
+        throw "unsupported COFF symbol section";
+    }
+
+    fn collectImports() throws {
+        let thunkImports = new Set<Int>();
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.sections.length() {
+                if !this.kept[oi][si] {
+                    si = si + 1;
+                    continue;
+                }
+                let relocs = object.sections[si].relocs;
+                let ri = 0;
+                while ri < relocs.length() {
+                    let reloc = relocs[ri];
+                    let raw = this.rawSymbol(oi, reloc.symbol);
+                    if raw >= object.symbols.length() {
+                        throw "relocation names a missing symbol";
+                    }
+                    let symbol = object.symbols[raw];
+                    if symbol.section != 0 || symbol.value != 0 {
+                        ri = ri + 1;
+                        continue;
+                    }
+                    if symbol.storage == SYM_CLASS_WEAK_EXTERNAL {
+                        let tag = symbol.auxTag;
+                        if tag != 0 {
+                            let tagIndex = this.rawSymbol(oi, tag);
+                            let alias = object.symbols[tagIndex];
+                            let idxBox = this.importSymbols.get(alias.name);
+                            if idxBox != null {
+                                this.usedImports.add(decFromPadded(idxBox as String));
+                            }
+                        }
+                        ri = ri + 1;
+                        continue;
+                    }
+                    if this.defs.has(symbol.name) || this.absolute.has(symbol.name) {
+                        ri = ri + 1;
+                        continue;
+                    }
+                    let idxBox = this.importSymbols.get(symbol.name);
+                    if idxBox != null {
+                        let index = decFromPadded(idxBox as String);
+                        this.usedImports.add(index);
+                        if !symbol.name.startsWith("__imp_") && this.imports[index].code {
+                            thunkImports.add(index);
+                        }
+                    }
+                    ri = ri + 1;
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        // Resolve references that only appear as weak aliases or symbols with
+        // non-zero addends in the common table.
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.symbols.length() {
+                let symbol = object.symbols[si];
+                if symbol.section == 0 && symbol.storage != SYM_CLASS_WEAK_EXTERNAL && symbol.value == 0 && symbol.name.length() > 0 && !this.defs.has(symbol.name) && !this.absolute.has(symbol.name) {
+                    let idxBox = this.importSymbols.get(symbol.name);
+                    if idxBox != null {
+                        this.usedImports.add(decFromPadded(idxBox as String));
+                    }
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        if this.usedImports.len() > 0 {
+            let text = this.ensureSection(".text");
+            let textSec = this.out[text];
+            let base = alignUpU64(textSec.data.len(), 16);
+            textSec.data.resizeZeros(base);
+            let sortedThunks = thunkImports.sortedValues();
+            let n = 0;
+            while n < sortedThunks.length() {
+                let index = sortedThunks[n];
+                this.thunks.set(index, 0);
+                let off = base + n * 6;
+                textSec.data.resizeZeros(off + 6);
+                textSec.memsz = textSec.data.len();
+                n = n + 1;
+            }
+            let thunkAt = base;
+            let ti = 0;
+            while ti < sortedThunks.length() {
+                let index = sortedThunks[ti];
+                this.thunks.set(index, thunkAt);
+                thunkAt = thunkAt + 6;
+                ti = ti + 1;
+            }
+        }
+    }
+
+    fn assignRvas() {
+        let rva = SECTION_ALIGN;
+        let i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            rva = alignUpU64(rva, SECTION_ALIGN);
+            section.rva = rva;
+            let span = section.memsz > section.data.len()? section.memsz: section.data.len();
+            rva = rva + span;
+            i = i + 1;
+        }
+    }
+
+    fn buildIdata(): IdatInfo throws {
+        if this.usedImports.len() == 0 {
+            return new IdatInfo(0, 0, 0, 0);
+        }
+        let grouped = new Map<String, Array<Int>>();
+        let usedSorted = this.usedImports.sortedValues();
+        let ui = 0;
+        while ui < usedSorted.length() {
+            let index = usedSorted[ui];
+            let dll = this.imports[index].dll;
+            let listBox = grouped.get(dll);
+            if listBox == null {
+                let list: Array<Int> = [];
+                list.push(index);
+                grouped.set(dll, list);
+            } else {
+                let list = listBox as Array<Int>;
+                list.push(index);
+            }
+            ui = ui + 1;
+        }
+        let groups = grouped.sortedKeys();
+        let gi = 0;
+        while gi < groups.length() {
+            let entries = grouped.get(groups[gi]) as Array<Int>;
+            let keys: Array<String> = [];
+            let ei = 0;
+            while ei < entries.length() {
+                keys.push(this.imports[entries[ei]].exportName + "\u{1}" + padU64(entries[ei]));
+                ei = ei + 1;
+            }
+            let ordinals: Array<Int> = [];
+            ei = 0;
+            while ei < entries.length() {
+                ordinals.push(ei);
+                ei = ei + 1;
+            }
+            sortInPlaceBy(ordinals, (a: Int, b: Int) => cmpString(keys[a], keys[b]));
+            let sorted: Array<Int> = [];
+            ei = 0;
+            while ei < ordinals.length() {
+                sorted.push(entries[ordinals[ei]]);
+                ei = ei + 1;
+            }
+            grouped.set(groups[gi], sorted);
+            gi = gi + 1;
+        }
+        let dirSize = (groups.length() + 1) * 20;
+        let cursor = dirSize;
+        let iltOff: Array<Int> = [];
+        let iatOff: Array<Int> = [];
+        gi = 0;
+        while gi < groups.length() {
+            let entries = grouped.get(groups[gi]) as Array<Int>;
+            iltOff.push(cursor);
+            cursor = cursor + (entries.length() + 1) * 8;
+            iatOff.push(cursor);
+            cursor = cursor + (entries.length() + 1) * 8;
+            gi = gi + 1;
+        }
+        let hintOff = new Map<Int, Int>();
+        gi = 0;
+        while gi < groups.length() {
+            let entries = grouped.get(groups[gi]) as Array<Int>;
+            let ei = 0;
+            while ei < entries.length() {
+                let index = entries[ei];
+                let imp = this.imports[index];
+                if imp.ordinal < 0 {
+                    hintOff.set(index, cursor);
+                    cursor = cursor + 2 + imp.exportName.length() + 1;
+                    if (cursor & 1) == 1 {
+                        cursor = cursor + 1;
+                    }
+                }
+                ei = ei + 1;
+            }
+            gi = gi + 1;
+        }
+        let dllOff = new Map<String, Int>();
+        gi = 0;
+        while gi < groups.length() {
+            let dll = groups[gi];
+            dllOff.set(dll, cursor);
+            cursor = cursor + dll.length() + 1;
+            gi = gi + 1;
+        }
+        let size = alignUpU64(cursor, 4);
+        let idata = this.ensureSection(".idata");
+        let idataSec = this.out[idata];
+        idataSec.chars = SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE;
+        idataSec.memsz = size;
+        idataSec.data = new Bytes(size);
+        this.assignRvas();
+        let base = this.out[idata].rva;
+        let bytes = new Bytes(size);
+        let dir = 0;
+        gi = 0;
+        while gi < groups.length() {
+            let dll = groups[gi];
+            let entries = grouped.get(dll) as Array<Int>;
+            let ilt = base + iltOff[gi];
+            let iat = base + iatOff[gi];
+            putU32LE(bytes, dir, ilt);
+            let dllBox = dllOff.get(dll);
+            putU32LE(bytes, dir + 12, base + (dllBox as Int));
+            putU32LE(bytes, dir + 16, iat);
+            dir = dir + 20;
+            let slot = 0;
+            let ei = 0;
+            while ei < entries.length() {
+                let index = entries[ei];
+                let imp = this.imports[index];
+                this.iat.set(index, base + iatOff[gi] + slot * 8);
+                let entry = 0;
+                if imp.ordinal >= 0 {
+                    // Rust ORs the u64 high bit into the ordinal; the UInt form
+                    // keeps the literal in range and casts back to the Int bit
+                    // pattern the writers expect.
+                    let entryU: UInt = (imp.ordinal as UInt) | 0x8000000000000000;
+                    entry = entryU as Int;
+                } else {
+                    let hBox = hintOff.get(index);
+                    entry = base + (hBox as Int);
+                }
+                putU64LE(bytes, iltOff[gi] + slot * 8, entry);
+                putU64LE(bytes, iatOff[gi] + slot * 8, entry);
+                slot = slot + 1;
+                ei = ei + 1;
+            }
+            putU64LE(bytes, iltOff[gi] + slot * 8, 0);
+            putU64LE(bytes, iatOff[gi] + slot * 8, 0);
+            gi = gi + 1;
+        }
+        gi = 0;
+        while gi < groups.length() {
+            let entries = grouped.get(groups[gi]) as Array<Int>;
+            let ei = 0;
+            while ei < entries.length() {
+                let index = entries[ei];
+                let hBox = hintOff.get(index);
+                if hBox != null {
+                    let off = hBox as Int;
+                    let imp = this.imports[index];
+                    putU16LE(bytes, off, imp.hint);
+                    let name = imp.exportName;
+                    let ni = 0;
+                    while ni < name.length() {
+                        bytes.set(off + 2 + ni, name.charCodeAt(ni));
+                        ni = ni + 1;
+                    }
+                }
+                ei = ei + 1;
+            }
+            gi = gi + 1;
+        }
+        gi = 0;
+        while gi < groups.length() {
+            let dll = groups[gi];
+            let dllBox = dllOff.get(dll);
+            let off = dllBox as Int;
+            let ni = 0;
+            while ni < dll.length() {
+                bytes.set(off + ni, dll.charCodeAt(ni));
+                ni = ni + 1;
+            }
+            gi = gi + 1;
+        }
+        idataSec.data = bytes;
+        let firstIat = 0;
+        if iatOff.length() > 0 {
+            firstIat = base + iatOff[0];
+        }
+        let totalIat = 0;
+        gi = 0;
+        while gi < groups.length() {
+            let entries = grouped.get(groups[gi]) as Array<Int>;
+            totalIat = totalIat + (entries.length() + 1) * 8;
+            gi = gi + 1;
+        }
+        return new IdatInfo(base, dirSize, firstIat, totalIat);
+    }
+
+    fn fillThunks() throws {
+        let text = -1;
+        let i = 0;
+        while i < this.out.length() {
+            if this.out[i].name == ".text" {
+                text = i;
+            }
+            i = i + 1;
+        }
+        if text < 0 {
+            throw "import thunks need a .text section";
+        }
+        let thunkKeys = this.thunks.sortedKeys();
+        let ti = 0;
+        while ti < thunkKeys.length() {
+            let index = thunkKeys[ti];
+            let slotBox = this.iat.get(index);
+            if slotBox == null {
+                throw "import thunk has no IAT slot";
+            }
+            let slot = slotBox as Int;
+            let offBox = this.thunks.get(index);
+            let off = offBox as Int;
+            let at = this.out[text].rva + off;
+            let disp = slot - (at + 6);
+            if disp != signExtend32(disp) {
+                throw "import thunk displacement overflows 32 bits";
+            }
+            let data = this.out[text].data;
+            data.set(off, 0xff);
+            data.set(off + 1, 0x25);
+            putU32LE(data, off + 2, disp);
+            ti = ti + 1;
+        }
+    }
+
+    fn applyRelocations(): Array < Array < Int >> throws {
+        let baseRelocs: Array<Array<Int>> = [];
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.sections.length() {
+                if !this.kept[oi][si] {
+                    si = si + 1;
+                    continue;
+                }
+                let out = this.placeOut[oi][si];
+                if out < 0 {
+                    si = si + 1;
+                    continue;
+                }
+                let off = this.placeOff[oi][si];
+                let relocs = object.sections[si].relocs;
+                let ri = 0;
+                while ri < relocs.length() {
+                    let reloc = relocs[ri];
+                    let p = this.out[out].rva + off + reloc.offset;
+                    let raw = this.rawSymbol(oi, reloc.symbol);
+                    let target = this.resolveSymbol(oi, raw, 0);
+                    let site = off + reloc.offset;
+                    let data = this.out[out].data;
+                    let kind = reloc.kind;
+                    let need = 4;
+                    if kind == 1 {
+                        need = 8;
+                    } else if kind == 10 {
+                        need = 2;
+                    } else if kind == 12 {
+                        need = 1;
+                    }
+                    if site + need > data.len() {
+                        throw object.label + ": relocation at " + hexU(reloc.offset) + " is out of range";
+                    }
+                    if kind == 0 { // ABSOLUTE: nothing to do.
+                    } else if kind == 1 {
+                        let addend = readU64Bytes(data, site);
+                        // IMAGE_BASE + rva + addend wraps like the Rust i64
+                        // arithmetic on every reachable input; overflow here
+                        // would need 64-bit addresses.
+                        let value = IMAGE_BASE + target.rva + addend;
+                        putU64LE(data, site, value);
+                        baseRelocs.push([p, 10]);
+                    } else if kind == 2 {
+                        let addend = readU32Bytes(data, site);
+                        let value = IMAGE_BASE + target.rva + addend;
+                        if value != signExtend32(value) {
+                            throw "ADDR32 absolute address exceeds 32 bits";
+                        }
+                        putU32LE(data, site, value);
+                        baseRelocs.push([p, 3]);
+                    } else if kind == 3 {
+                        let addend = readU32Bytes(data, site);
+                        let value = target.rva + addend;
+                        if value != signExtend32(value) {
+                            throw "ADDR32NB address exceeds 32 bits";
+                        }
+                        putU32LE(data, site, value);
+                    } else if kind >= 4 && kind <= 9 {
+                        let extra = 0;
+                        if kind != 4 {
+                            extra = kind - 4;
+                        }
+                        let addend = signExtend32(readU32Bytes(data, site));
+                        let value = target.rva + addend - (p + 4 + extra);
+                        if value != signExtend32(value) {
+                            throw "REL32 displacement exceeds 32 bits";
+                        }
+                        putU32LE(data, site, value);
+                    } else if kind == 10 {
+                        if target.sec < 0 {
+                            throw "SECTION relocation names an absolute symbol";
+                        }
+                        putU16LE(data, site, target.sec + 1);
+                    } else if kind == 11 || kind == 12 {
+                        let value = target.secOff;
+                        if kind == 11 {
+                            if (value as UInt) > 4294967295 {
+                                throw "SECREL offset exceeds 32 bits";
+                            }
+                            putU32LE(data, site, value);
+                        } else {
+                            data.set(site, value & 0x7f);
+                        }
+                    } else {
+                        throw object.label + ": unsupported x86_64 COFF relocation " + decString(kind);
+                    }
+                    ri = ri + 1;
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        return baseRelocs;
+    }
+
+    fn sortPdata() {
+        let pdata = -1;
+        let i = 0;
+        while i < this.out.length() {
+            if this.out[i].name == ".pdata" {
+                pdata = i;
+            }
+            i = i + 1;
+        }
+        if pdata < 0 {
+            return;
+        }
+        let section = this.out[pdata];
+        if (section.data.len() % 12) != 0 {
+            return;
+        }
+        let count = section.data.len() / 12;
+        let keys: Array<String> = [];
+        let order: Array<Int> = [];
+        let ci = 0;
+        while ci < count {
+            let at = ci * 12;
+            let key = (section.data.get(at) | (section.data.get(at + 1) << 8) | (section.data.get(at + 2) << 16) | (section.data.get(at + 3) << 24)) & 4294967295;
+            keys.push(padU64(key) + "\u{1}" + padU64(ci));
+            order.push(ci);
+            ci = ci + 1;
+        }
+        sortInPlaceBy(order, (a: Int, b: Int) => cmpString(keys[a], keys[b]));
+        let sorted: Array<Bytes> = [];
+        ci = 0;
+        while ci < order.length() {
+            let src = order[ci] * 12;
+            let entry = new Bytes(12);
+            let bi = 0;
+            while bi < 12 {
+                entry.set(bi, section.data.get(src + bi));
+                bi = bi + 1;
+            }
+            sorted.push(entry);
+            ci = ci + 1;
+        }
+        ci = 0;
+        while ci < sorted.length() {
+            let entry = sorted[ci];
+            let at = ci * 12;
+            let bi = 0;
+            while bi < 12 {
+                section.data.set(at + bi, entry.get(bi));
+                bi = bi + 1;
+            }
+            ci = ci + 1;
+        }
+    }
+
+    fn addRelocSection(relocs: Array<Array<Int>>): SecSpan throws {
+        if relocs.length() == 0 {
+            return new SecSpan(0, 0);
+        }
+        sortInPlaceBy(relocs, (a: Array<Int>, b: Array<Int>) => {
+            let c = cmpU64(a[0], b[0]);
+            if c != 0 {
+                return c;
+            }
+            return a[1] - b[1];
+        });
+        let bytes = new Bytes(0);
+        let i = 0;
+        while i < relocs.length() {
+            let page = relocs[i][0] & -4096;
+            let entries: Array<Array<Int>> = [];
+            while i < relocs.length() && (relocs[i][0] & -4096) == page {
+                entries.push([relocs[i][0] & 0xfff, relocs[i][1]]);
+                i = i + 1;
+            }
+            let block = 8 + entries.length() * 2;
+            block = divCeil(block, 4) * 4;
+            let at = bytes.len();
+            bytes.resizeZeros(at + block);
+            putU32LE(bytes, at, page);
+            putU32LE(bytes, at + 4, block);
+            let n = 0;
+            while n < entries.length() {
+                putU16LE(bytes, at + 8 + n * 2, (entries[n][1] << 12) | entries[n][0]);
+                n = n + 1;
+            }
+        }
+        let relocSec = this.ensureSection(".reloc");
+        let sec = this.out[relocSec];
+        sec.chars = SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_DISCARDABLE;
+        sec.data = bytes;
+        sec.memsz = bytes.len();
+        this.assignRvas();
+        return new SecSpan(this.out[relocSec].rva, this.out[relocSec].memsz);
+    }
+
+    fn entryRva(): Int throws {
+        let candidates: Array<String> = [this.entry];
+        if this.entry == "mainCRTStartup" {
+            // MinGW CRTs name the C entry `main` and some hand-written stubs
+            // call it `start`; a target with its own runtime (UEFI's
+            // `efi_main`) must resolve exactly the symbol it asked for.
+            candidates.push("main");
+            candidates.push("start");
+        }
+        let ci = 0;
+        while ci < candidates.length() {
+            let existing = this.defs.get(candidates[ci]);
+            if existing != null {
+                let ex = parsePairKey2(existing as String);
+                let symbol = this.objects[ex[0]].symbols[ex[1]];
+                if symbol.section <= 0 {
+                    throw "symbol names a section outside the object";
+                }
+                let target = this.sectionTarget(ex[0], symbol.section - 1, symbol.value);
+                return target.rva;
+            }
+            ci = ci + 1;
+        }
+        throw "entry symbol `" + this.entry + "` is not defined";
+    }
+
+    fn writePe(pdataRva: Int, pdataSize: Int, idataBase: Int, idataDir: Int, relocRva: Int, relocSize: Int, entry: Int, baseRelocCount: Int): PeLinkResult throws {
+        let sectionCount = this.out.length();
+        let nameTable = new Bytes(0);
+        let offsets: Array<Int> = [];
+        let i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            if section.name.length() <= 8 {
+                offsets.push(-1);
+            } else {
+                offsets.push(nameTable.len());
+                let ni = 0;
+                while ni < section.name.length() {
+                    nameTable.push(section.name.charCodeAt(ni));
+                    ni = ni + 1;
+                }
+                nameTable.push(0);
+            }
+            i = i + 1;
+        }
+        let sectionTable = 0x80 + 4 + 20 + 240;
+        let headerEnd = sectionTable + sectionCount * 40 + nameTable.len();
+        let headersSize = alignUpU64(headerEnd, FILE_ALIGN);
+        let raw = headersSize;
+        i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            let size = section.data.len();
+            if size == 0 {
+                section.rawSize = 0;
+                section.rawOff = 0;
+            } else {
+                section.rawSize = alignUpU64(size, FILE_ALIGN);
+                section.rawOff = raw;
+                raw = raw + section.rawSize;
+            }
+            i = i + 1;
+        }
+        let imageEnd = -1;
+        i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            let span = section.memsz > section.data.len()? section.memsz: section.data.len();
+            let end = section.rva + span;
+            if imageEnd < 0 || end > imageEnd {
+                imageEnd = end;
+            }
+            i = i + 1;
+        }
+        if imageEnd < 0 {
+            imageEnd = SECTION_ALIGN;
+        }
+        let imageSize = alignUpU64(imageEnd, SECTION_ALIGN);
+        let sizeOfCode = 0;
+        let sizeOfInit = 0;
+        let sizeOfBss = 0;
+        i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            if (section.chars & SCN_CNT_CODE) != 0 {
+                sizeOfCode = sizeOfCode + section.rawSize;
+            } else if (section.chars & SCN_CNT_UNINITIALIZED_DATA) == 0 {
+                sizeOfInit = sizeOfInit + section.rawSize;
+            }
+            if (section.chars & SCN_CNT_UNINITIALIZED_DATA) != 0 {
+                sizeOfBss = sizeOfBss + section.memsz;
+            }
+            i = i + 1;
+        }
+        let file = new Bytes(raw);
+        file.set(0, 0x4d);
+        file.set(1, 0x5a);
+        putU32LE(file, 0x3c, 0x80);
+        let stub: Array<Int> = [0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd, 0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21];
+        let si2 = 0;
+        while si2 < 14 {
+            file.set(0x40 + si2, stub[si2]);
+            si2 = si2 + 1;
+        }
+        file.set(0x80, 0x50);
+        file.set(0x81, 0x45);
+        file.set(0x82, 0);
+        file.set(0x83, 0);
+        let coff = 0x84;
+        putU16LE(file, coff, MACHINE_AMD64);
+        putU16LE(file, coff + 2, sectionCount);
+        putU32LE(file, coff + 4, 0);
+        putU32LE(file, coff + 8, 0);
+        putU32LE(file, coff + 12, 0);
+        putU16LE(file, coff + 16, 240);
+        putU16LE(file, coff + 18, 0x0022);
+        let opt = coff + 20;
+        putU16LE(file, opt, 0x20b);
+        file.set(opt + 2, 0);
+        file.set(opt + 3, 0);
+        putU32LE(file, opt + 4, sizeOfCode);
+        putU32LE(file, opt + 8, sizeOfInit);
+        putU32LE(file, opt + 12, sizeOfBss);
+        putU32LE(file, opt + 16, entry);
+        let text = -1;
+        i = 0;
+        while i < this.out.length() {
+            if this.out[i].name == ".text" {
+                text = i;
+            }
+            i = i + 1;
+        }
+        let textRva = 0;
+        if text >= 0 {
+            textRva = this.out[text].rva;
+        }
+        putU32LE(file, opt + 20, textRva);
+        putU64LE(file, opt + 24, IMAGE_BASE);
+        putU32LE(file, opt + 32, SECTION_ALIGN);
+        putU32LE(file, opt + 36, FILE_ALIGN);
+        putU16LE(file, opt + 40, 6);
+        putU16LE(file, opt + 42, 0);
+        putU16LE(file, opt + 44, 0);
+        putU16LE(file, opt + 46, 0);
+        putU16LE(file, opt + 48, 6);
+        putU16LE(file, opt + 50, 0);
+        putU32LE(file, opt + 52, 0);
+        putU32LE(file, opt + 56, imageSize);
+        putU32LE(file, opt + 60, headersSize);
+        putU32LE(file, opt + 64, 0);
+        putU16LE(file, opt + 68, this.subsystem);
+        putU16LE(file, opt + 70, 0x0100);
+        putU64LE(file, opt + 72, 0x100000);
+        putU64LE(file, opt + 80, 0x1000);
+        putU64LE(file, opt + 88, 0x100000);
+        putU64LE(file, opt + 96, 0x1000);
+        putU32LE(file, opt + 104, 0);
+        putU32LE(file, opt + 108, 16);
+        let dirs = opt + 112;
+        if idataBase != 0 {
+            putU32LE(file, dirs + 8, idataBase);
+            putU32LE(file, dirs + 12, idataDir);
+        }
+        if pdataRva != 0 {
+            putU32LE(file, dirs + 24, pdataRva);
+            putU32LE(file, dirs + 28, pdataSize);
+        }
+        if relocRva != 0 {
+            putU32LE(file, dirs + 40, relocRva);
+            putU32LE(file, dirs + 44, relocSize);
+        }
+        let at = sectionTable;
+        i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            let offset = offsets[i];
+            let n = 0;
+            if offset >= 0 {
+                let text2 = "/" + decString(offset);
+                n = text2.length() < 8? text2.length(): 8;
+                let bi = 0;
+                while bi < n {
+                    file.set(at + bi, text2.charCodeAt(bi));
+                    bi = bi + 1;
+                }
+            } else {
+                n = section.name.length() < 8? section.name.length(): 8;
+                let bi = 0;
+                while bi < n {
+                    file.set(at + bi, section.name.charCodeAt(bi));
+                    bi = bi + 1;
+                }
+            }
+            let span = section.memsz > section.data.len()? section.memsz: section.data.len();
+            putU32LE(file, at + 8, span);
+            putU32LE(file, at + 12, section.rva);
+            putU32LE(file, at + 16, section.rawSize);
+            putU32LE(file, at + 20, section.rawOff);
+            putU32LE(file, at + 24, 0);
+            putU32LE(file, at + 28, 0);
+            putU16LE(file, at + 32, 0);
+            putU16LE(file, at + 34, 0);
+            putU32LE(file, at + 36, section.chars);
+            at = at + 40;
+            i = i + 1;
+        }
+        if nameTable.len() > 0 {
+            let start = sectionTable + sectionCount * 40;
+            copyBytesInto(file, start, nameTable);
+        }
+        i = 0;
+        while i < this.out.length() {
+            let section = this.out[i];
+            if section.rawSize == 0 {
+                i = i + 1;
+                continue;
+            }
+            copyBytesInto(file, section.rawOff, section.data);
+            i = i + 1;
+        }
+        return new PeLinkResult(file, imageSize, this.usedImports.len(), baseRelocCount, sectionCount);
+    }
+
+    fn dropMetadata() {
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.sections.length() {
+                if isMetadataSection(object.sections[si].name) {
+                    this.kept[oi][si] = false;
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+    }
+
+    fn run(): PeLinkResult throws {
+        this.pullArchiveMembers();
+        this.kept = [];
+        this.placeOut = [];
+        this.placeOff = [];
+        let oi = 0;
+        while oi < this.objects.length() {
+            this.kept.push(filledBool(this.objects[oi].sections.length(), true));
+            this.placeOut.push(filledArray(this.objects[oi].sections.length(), -1));
+            this.placeOff.push(filledArray(this.objects[oi].sections.length(), 0));
+            oi = oi + 1;
+        }
+        this.dropMetadata();
+        this.dedupeComdat();
+        this.mergeSections();
+        this.allocateCommons();
+        this.buildDefs();
+        this.collectImports();
+        this.assignRvas();
+        let idata = this.buildIdata();
+        this.fillThunks();
+        let relocs = this.applyRelocations();
+        this.sortPdata();
+        let baseRelocCount = relocs.length();
+        let reloc = this.addRelocSection(relocs);
+        let entry = this.entryRva();
+        let pdataRva = 0;
+        let pdataSize = 0;
+        let i = 0;
+        while i < this.out.length() {
+            if this.out[i].name == ".pdata" {
+                pdataRva = this.out[i].rva;
+                pdataSize = this.out[i].memsz;
+            }
+            i = i + 1;
+        }
+        return this.writePe(pdataRva, pdataSize, idata.base, idata.dirSize, reloc.rva, reloc.size, entry, baseRelocCount);
+    }
+}
+
+fn readU32Bytes(data: Bytes, at: Int): Int throws {
+    if at < 0 || at + 4 > data.len() {
+        throw "truncated COFF field";
+    }
+    return (data.get(at) | (data.get(at + 1) << 8) | (data.get(at + 2) << 16) | (data.get(at + 3) << 24)) & 4294967295;
+}
+
+fn linkPeBytes(objectBytes: Array<ByteBuffer>, objectLabels: Array<String>, libraryBytes: Array<ByteBuffer>, entry: String, subsystem: Int): PeLinkResult throws {
+    let objects: Array<PeObject> = [];
+    let pool: Array<PeObject> = [];
+    let imports: Array<PeImportDef> = [];
+    let i = 0;
+    while i < objectBytes.length() {
+        objects.push(parseObject(objectLabels[i], objectBytes[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < libraryBytes.length() {
+        let library = parseLibrary("<library>", libraryBytes[i]);
+        let li = 0;
+        while li < library.imports.length() {
+            imports.push(library.imports[li]);
+            li = li + 1;
+        }
+        li = 0;
+        while li < library.objects.length() {
+            pool.push(library.objects[li]);
+            li = li + 1;
+        }
+        i = i + 1;
+    }
+    let linker = new PeLinker(objects, pool, imports, entry, subsystem);
+    return linker.run();
+}

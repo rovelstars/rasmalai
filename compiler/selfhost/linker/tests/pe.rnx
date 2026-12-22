@@ -1,0 +1,347 @@
+//! Byte-equivalence tests for the ported PE (COFF) writer.
+//!
+//! Each pipeline test assembles fixture objects with llvm-mc (both
+//! `x86_64-pc-windows-msvc` and `x86_64-w64-windows-gnu` triples are
+//! available here; the msvc triple crashes on `.comm`, so common-symbol
+//! fixtures use the gnu triple), links them through `linkPeBytes`, and
+//! compares the image byte-for-byte against the Rust oracle replaying
+//! `pe.rs::link`. The oracle project lives in `target/pe-out` (gitignored,
+//! on disk): build it once with `cargo build` inside that directory, then
+//! run the suite. Point `PE_ORACLE` elsewhere to override the path.
+//!
+//! Import libraries are synthesized member-by-member (the same shape as the
+//! `#[cfg(test)]` helpers in `pe.rs`) and bundled with `llvm-ar`. The four
+//! unit tests are 1:1 ports of the `#[cfg(test)]` cases in `pe.rs`.
+import {
+    linkPeBytes,
+    parseImportMember,
+    isMetadataSection,
+    PeImportDef,
+    Bytes
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { ByteBuffer } from "@std/bytes";
+
+fn decOf(v: Int): String {
+    if v == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    let out = "";
+    while v > 0 {
+        let d = v % 10;
+        out = digits.slice(d, d + 1) + out;
+        v = v / 10;
+    }
+    return out;
+}
+
+const START_X86: String = ".text\n.globl _start\n_start:\n    call foo\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+const FOO_X86: String = ".text\n.globl foo\nfoo:\n    ret\n";
+const DATA_X86: String = ".data\n.globl payload_q\npayload_q:\n    .quad 0x1122334455667788\n.globl payload_addr\npayload_addr:\n    .quad foo\n.comm scratch, 64, 8\n.text\n.globl run_scratch\nrun_scratch:\n    movq scratch(%rip), %rax\n    ret\n";
+const START_DATA_X86: String = ".text\n.globl _start\n_start:\n    call foo\n    movq payload_q(%rip), %rax\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+const EXT_X86: String = ".text\n.globl _start\n_start:\n    call ExitProcess\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+const ADDR32_X86: String = ".data\n.globl payload_addr\npayload_addr:\n    .long foo\n";
+const EXT2_X86: String = ".text\n.globl _start\n_start:\n    call ExitProcess\n    call malloc\n    movl $60, %eax\n    xorl %edi, %edi\n    syscall\n";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn assemble(work: String, name: String, triple: String, asm: String): ByteBuffer throws {
+    let srcPath = work + "/" + name + ".s";
+    let objPath = work + "/" + name + ".o";
+    let w = fs.writeText(srcPath, asm, .Overwrite);
+    assert(w.isOk(), "write asm " + name);
+    let mc = Process.run("llvm-mc", ["-triple", triple, "-filetype=obj", "-o", objPath, srcPath]);
+    assert(mc.exitCode == 0, "llvm-mc " + name + ": " + mc.stderrText());
+    let r = fs.readBytes(objPath);
+    assert(r.isOk(), "read obj " + name);
+    return r.unwrap();
+}
+
+fn set16At(b: Array<Int>, at: Int, v: Int) {
+    b[at] = v & 255;
+    b[at + 1] = (v >>> 8) & 255;
+}
+
+fn set32At(b: Array<Int>, at: Int, v: Int) {
+    b[at] = v & 255;
+    b[at + 1] = (v >>> 8) & 255;
+    b[at + 2] = (v >>> 16) & 255;
+    b[at + 3] = (v >>> 24) & 255;
+}
+
+fn pushCPart(text: String, out: Array<Int>) {
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    out.push(0);
+}
+
+fn importMember(sig1: Int, sig2: Int, payload: Array<Int>, flags: Int): ByteBuffer {
+    let bytes: Array<Int> = [];
+    let i = 0;
+    while i < 20 {
+        bytes.push(0);
+        i = i + 1;
+    }
+    set16At(bytes, 0, sig1);
+    set16At(bytes, 2, sig2);
+    set16At(bytes, 4, 0);
+    set16At(bytes, 6, 0x8664);
+    set32At(bytes, 8, 0);
+    set32At(bytes, 12, payload.length());
+    set16At(bytes, 16, 0);
+    set16At(bytes, 18, flags);
+    let pi = 0;
+    while pi < payload.length() {
+        bytes.push(payload[pi]);
+        pi = pi + 1;
+    }
+    return ByteBuffer.fromArray(bytes);
+}
+
+fn writeImportLib(work: String, libName: String, memberName: String, payload: Array<Int>, flags: Int) throws {
+    let member = importMember(0, 0xffff, payload, flags);
+    let memberPath = work + "/" + memberName;
+    let w = fs.writeBytes(memberPath, member, .Overwrite);
+    assert(w.isOk(), "write import member " + memberName);
+    let libPath = work + "/" + libName;
+    let ar = Process.run("llvm-ar", ["rcs", libPath, memberPath]);
+    assert(ar.exitCode == 0, "llvm-ar " + libName + ": " + ar.stderrText());
+}
+
+fn peOraclePath(): String {
+    let p = Env.get("PE_ORACLE");
+    if p == "" {
+        p = Env.cwd() + "/../../../target/pe-out/target/debug/pelink";
+    }
+    return p;
+}
+
+fn runOracle(entry: String, subsystem: Int, work: String, objNames: Array<String>, libNames: Array<String>): ByteBuffer throws {
+    let oracle = peOraclePath();
+    assert(fs.isFile(oracle), "pe oracle binary missing: cargo build in target/pe-out, or set PE_ORACLE");
+    let goldenPath = work + "/golden.bin";
+    let args: Array<String> = [entry, decOf(subsystem), goldenPath];
+    let i = 0;
+    while i < objNames.length() {
+        args.push(work + "/" + objNames[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < libNames.length() {
+        args.push(work + "/" + libNames[i]);
+        i = i + 1;
+    }
+    let run = Process.run(oracle, args);
+    assert(run.exitCode == 0, "oracle run: " + run.stderrText());
+    let golden = fs.readBytes(goldenPath);
+    assert(golden.isOk(), "read golden");
+    return golden.unwrap();
+}
+
+fn firstDiff(a: ByteBuffer, b: Bytes): Int {
+    if a.length() != b.len() {
+        return -1;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a.readUInt8(i) != b.get(i) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn prepareWork(dir: String) throws {
+    let root = sandboxRoot();
+    let work = root + "/" + dir;
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+}
+
+fn checkAgainstGolden(res: ByteBuffer, golden: ByteBuffer) throws {
+    assert(res.length() == golden.length(), "output length " + decOf(res.length()) + " vs " + decOf(golden.length()));
+    let d = firstDiff(golden, res);
+    assert(d < 0, "byte mismatch at " + decOf(d));
+}
+
+test fn shortImportMemberParses() throws {
+    let payload: Array<Int> = [];
+    pushCPart("ExitProcess", payload);
+    pushCPart("kernel32.dll", payload);
+    let member = importMember(0, 0xffff, payload, 1 << 2);
+    let result = parseImportMember(member);
+    assert(result != null, "short import member must parse");
+    let imp = result as PeImportDef;
+    assert(imp.dll == "kernel32.dll", "dll");
+    assert(imp.exportName == "ExitProcess", "export");
+    assert(imp.code, "code import");
+}
+
+test fn longImportMemberParses() throws {
+    let payload: Array<Int> = [];
+    pushCPart("__imp_ExitProcess", payload);
+    pushCPart("kernel32.dll", payload);
+    pushCPart("ExitProcess", payload);
+    let member = importMember(0xffff, 0, payload, 1 << 2);
+    let result = parseImportMember(member);
+    assert(result != null, "long import member must parse");
+    let imp = result as PeImportDef;
+    assert(imp.dll == "kernel32.dll", "dll");
+    assert(imp.exportName == "ExitProcess", "export");
+}
+
+test fn nonImportMembersAreIgnored() throws {
+    let payload: Array<Int> = [];
+    let member = importMember(0x1234, 0x5678, payload, 0);
+    let result = parseImportMember(member);
+    assert(result == null, "non-import member must be ignored");
+}
+
+test fn debugSectionsAreMetadata() throws {
+    let names: Array<String> = [".debug", ".debug_info", ".debug_abbrev", ".debug_str", ".debug$info", ".debug.line"];
+    let i = 0;
+    while i < names.length() {
+        assert(isMetadataSection(names[i]), names[i] + " should be dropped from a PE image");
+        i = i + 1;
+    }
+    assert(!isMetadataSection(".text"), ".text is not metadata");
+    assert(!isMetadataSection(".rdata"), ".rdata is not metadata");
+}
+
+test fn x86StaticPipelineMatchesOracle() throws {
+    prepareWork("linker-pe-x86");
+    let work = sandboxRoot() + "/linker-pe-x86";
+    let start = assemble(work, "start", "x86_64-pc-windows-msvc", START_X86);
+    let foo = assemble(work, "foo", "x86_64-pc-windows-msvc", FOO_X86);
+    let res = linkPeBytes([start, foo], ["start.o", "foo.o"], [], "_start", 3);
+    let golden = runOracle("_start", 3, work, ["start.o", "foo.o"], []);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn x86StaticPipelineWithDataMatchesOracle() throws {
+    prepareWork("linker-pe-x86-data");
+    let work = sandboxRoot() + "/linker-pe-x86-data";
+    let data = assemble(work, "data", "x86_64-w64-windows-gnu", DATA_X86);
+    let foo = assemble(work, "foo", "x86_64-w64-windows-gnu", FOO_X86);
+    let start = assemble(work, "start2", "x86_64-w64-windows-gnu", START_DATA_X86);
+    let res = linkPeBytes([data, foo, start], ["data.o", "foo.o", "start2.o"], [], "_start", 3);
+    let golden = runOracle("_start", 3, work, ["data.o", "foo.o", "start2.o"], []);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn x86ImportPipelineMatchesOracle() throws {
+    prepareWork("linker-pe-x86-import");
+    let work = sandboxRoot() + "/linker-pe-x86-import";
+    let ext = assemble(work, "ext", "x86_64-pc-windows-msvc", EXT_X86);
+    let payload: Array<Int> = [];
+    pushCPart("ExitProcess", payload);
+    pushCPart("kernel32.dll", payload);
+    writeImportLib(work, "kernel32.a", "exit.obj", payload, 1 << 2);
+    let lib = fs.readBytes(work + "/kernel32.a");
+    assert(lib.isOk(), "read import lib");
+    let res = linkPeBytes([ext], ["ext.o"], [lib.unwrap()], "_start", 3);
+    let golden = runOracle("_start", 3, work, ["ext.o"], ["kernel32.a"]);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn x86MultiImportPipelineMatchesOracle() throws {
+    prepareWork("linker-pe-x86-multiimport");
+    let work = sandboxRoot() + "/linker-pe-x86-multiimport";
+    let ext = assemble(work, "ext2", "x86_64-pc-windows-msvc", EXT2_X86);
+    let kernelPayload: Array<Int> = [];
+    pushCPart("ExitProcess", kernelPayload);
+    pushCPart("kernel32.dll", kernelPayload);
+    writeImportLib(work, "kernel32.a", "exit.obj", kernelPayload, 1 << 2);
+    let msvcPayload: Array<Int> = [];
+    pushCPart("malloc", msvcPayload);
+    pushCPart("msvcrt.dll", msvcPayload);
+    writeImportLib(work, "msvcrt.a", "malloc.obj", msvcPayload, 1 << 2);
+    let kernelLib = fs.readBytes(work + "/kernel32.a");
+    assert(kernelLib.isOk(), "read kernel32 import lib");
+    let msvcLib = fs.readBytes(work + "/msvcrt.a");
+    assert(msvcLib.isOk(), "read msvcrt import lib");
+    let res = linkPeBytes([ext], ["ext2.o"], [kernelLib.unwrap(), msvcLib.unwrap()], "_start", 3);
+    let golden = runOracle("_start", 3, work, ["ext2.o"], ["kernel32.a", "msvcrt.a"]);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn x86ArchivePipelineMatchesOracle() throws {
+    prepareWork("linker-pe-x86-arch");
+    let work = sandboxRoot() + "/linker-pe-x86-arch";
+    let start = assemble(work, "start", "x86_64-pc-windows-msvc", START_X86);
+    let foo = assemble(work, "foo", "x86_64-pc-windows-msvc", FOO_X86);
+    let ar = Process.run("llvm-ar", ["rcs", work + "/libfoo.a", work + "/foo.o"]);
+    assert(ar.exitCode == 0, "llvm-ar: " + ar.stderrText());
+    let lib = fs.readBytes(work + "/libfoo.a");
+    assert(lib.isOk(), "read archive");
+    let res = linkPeBytes([start], ["start.o"], [lib.unwrap()], "_start", 3);
+    let golden = runOracle("_start", 3, work, ["start.o"], ["libfoo.a"]);
+    checkAgainstGolden(res.out.buffer(), golden);
+}
+
+test fn addr32PipelineRejectedLikeOracle() throws {
+    prepareWork("linker-pe-x86-addr32");
+    let work = sandboxRoot() + "/linker-pe-x86-addr32";
+    let addr = assemble(work, "addr32", "x86_64-w64-windows-gnu", ADDR32_X86);
+    let foo = assemble(work, "foo", "x86_64-w64-windows-gnu", FOO_X86);
+    let start = assemble(work, "start3", "x86_64-pc-windows-msvc", START_X86);
+    // The Rust writer rejects every ADDR32 site: IMAGE_BASE 0x140000000 does
+    // not fit the i32 range check, so the port must fail the same way.
+    let want = "ADDR32 absolute address exceeds 32 bits";
+    let threw = false;
+    let msg = "";
+    try {
+        linkPeBytes([addr, foo, start], ["addr32.o", "foo.o", "start3.o"], [], "_start", 3);
+    } catch (err) {
+        threw = true;
+        msg = err as String;
+    }
+    assert(threw, "ADDR32 site must fail like the Rust linker");
+    assert(msg == want, "error text mismatch: " + msg);
+    let oracle = peOraclePath();
+    assert(fs.isFile(oracle), "pe oracle binary missing: cargo build in target/pe-out, or set PE_ORACLE");
+    let args: Array<String> = ["_start", "3", work + "/never.bin", work + "/addr32.o", work + "/foo.o", work + "/start3.o"];
+    let run = Process.run(oracle, args);
+    assert(run.exitCode != 0, "oracle must fail too");
+    assert(run.stderrText().contains(want), "oracle error text: " + run.stderrText());
+}
+
+test fn duplicateSymbolRejectedLikeOracle() throws {
+    prepareWork("linker-pe-x86-dup");
+    let work = sandboxRoot() + "/linker-pe-x86-dup";
+    let a = assemble(work, "dupa", "x86_64-pc-windows-msvc", FOO_X86);
+    let b = assemble(work, "dupb", "x86_64-pc-windows-msvc", FOO_X86);
+    let want = "duplicate symbol `foo` in <object> and <object>";
+    let threw = false;
+    let msg = "";
+    try {
+        linkPeBytes([a, b], ["<object>", "<object>"], [], "_start", 3);
+    } catch (err) {
+        threw = true;
+        msg = err as String;
+    }
+    assert(threw, "duplicate definitions must fail like the Rust linker");
+    assert(msg == want, "error text mismatch: " + msg);
+    let oracle = peOraclePath();
+    assert(fs.isFile(oracle), "pe oracle binary missing: cargo build in target/pe-out, or set PE_ORACLE");
+    let args: Array<String> = ["_start", "3", work + "/never.bin", work + "/dupa.o", work + "/dupb.o"];
+    let run = Process.run(oracle, args);
+    assert(run.exitCode != 0, "oracle must fail too");
+    assert(run.stderrText().contains(want), "oracle error text: " + run.stderrText());
+}

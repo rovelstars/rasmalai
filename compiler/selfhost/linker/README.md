@@ -2,8 +2,8 @@
 
 A port of the Rust linker's object-format writers (`compiler/linker/src`) to rnx.
 The native ELF path is complete and verified byte-for-byte against the Rust code
-on fixture inputs. The Mach-O writer is ported the same way. The PE and wasm
-writers are deferred; reasons below.
+on fixture inputs. The Mach-O and PE writers are ported the same way. The wasm
+writer is deferred; reasons below.
 
 ## Modules
 
@@ -20,6 +20,7 @@ writers are deferred; reasons below.
 | `archive.rnx` | `core/archive.rs` |
 | `native.rnx` | byte-level core of `native.rs` plus archive bundling from `lib.rs` |
 | `macho.rnx` | `macho.rs` |
+| `pe.rnx` | `pe.rs` |
 | `lib.rnx` | package facade |
 
 The ELF entry point is `linkStaticBytes`:
@@ -59,9 +60,29 @@ adhoc code signature. Path-based inputs (`ObjectPath`, `LibraryPath`, the mmap
 reader) and the file write are deferred; the entry takes in-memory bytes and
 returns the image, the same shape as the ELF facade.
 
+The PE entry point is `linkPeBytes`:
+
+```
+linkPeBytes(objectBytes: Array<ByteBuffer>, objectLabels: Array<String>,
+    libraryBytes: Array<ByteBuffer>, entry: String, subsystem: Int): PeLinkResult throws
+```
+
+`PeLinkResult` carries the output image plus counters (`imageSize`, `imports`,
+`baseRelocations`, `sections`). The pipeline parses objects and import-library
+archives, pulls the archive members a symbol reference needs, drops metadata
+sections, dedupes COMDAT groups, merges sections by output name, allocates
+commons, collects definitions (with weak-external fallbacks), classifies imports
+and reserves thunk stubs, assigns RVAs, builds the import data
+(ILT/IAT/hint-name/DLL bytes and the import directory), fills the thunks,
+applies COFF relocations with addends in place, sorts `.pdata`, writes the base
+relocation blocks, and emits the PE32+ image with the DOS stub. Path-based
+inputs (`ObjectPath`, `LibraryPath`, the mmap reader) and the file write are
+deferred; the entry takes in-memory bytes and returns the image, the same shape
+as the ELF and Mach-O facades.
+
 ## Equivalence
 
-Each pipeline test in `tests/elf.rnx` and `tests/macho.rnx` assembles fixture
+Each pipeline test in `tests/elf.rnx`, `tests/macho.rnx`, and `tests/pe.rnx` assembles fixture
 objects with `llvm-mc`, links them through the port, and byte-compares the
 result against the Rust oracle.
 
@@ -167,6 +188,87 @@ set `MACHO_ORACLE` to point elsewhere. Twelve Mach-O tests pass:
 Fixtures assemble with `llvm-mc --triple=x86_64-apple-darwin` and
 `--triple=arm64-apple-darwin`; both triples are available here (LLVM 23).
 
+The PE oracle lives in `target/pe-out` (inside the repo, gitignored, on disk
+because `/tmp` quota is tight): a Cargo workspace that path-depends on
+`compiler/linker` and calls `pe::link` from its public primitives on in-memory
+object bytes and import-library archives. The project is kept at `target/pe-out`
+in this working copy; if it is missing, recreate `target/pe-out/Cargo.toml` with:
+
+```toml
+[package]
+name = "pelink"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+linker = { path = "<repo-root>/compiler/linker" }
+
+[workspace]
+```
+
+and `target/pe-out/src/main.rs` with:
+
+```rust
+use std::path::Path;
+use linker::pe::{link, PeInput};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let entry = &args[1];
+    let subsystem: u16 = args[2].parse().expect("subsystem");
+    let out = Path::new(&args[3]);
+    let mut inputs: Vec<PeInput> = Vec::new();
+    for path in &args[4..] {
+        let bytes = std::fs::read(path).expect("read input");
+        if path.ends_with(".a") {
+            inputs.push(PeInput::Library(bytes));
+        } else {
+            inputs.push(PeInput::Object(bytes));
+        }
+    }
+    let stats = link(&inputs, out, entry, subsystem).expect("link");
+    println!("{} {} {} {}", stats.image_size, stats.imports, stats.base_relocations, stats.sections);
+}
+```
+
+Build it once:
+
+```sh
+cd target/pe-out && cargo build
+```
+
+Usage: `pelink <entry> <subsystem> <out.bin> <input...>`. The tests look for
+`target/pe-out/target/debug/pelink` relative to the package directory; set
+`PE_ORACLE` to point elsewhere. Eleven PE tests pass:
+
+- `shortImportMemberParses`, `longImportMemberParses`, `nonImportMembersAreIgnored`,
+  `debugSectionsAreMetadata`: 1:1 ports of the four `#[cfg(test)]` cases in `pe.rs`.
+- `x86StaticPipelineMatchesOracle`: static `_start` + `foo` with a cross-object
+  `call` (REL32), byte-compare.
+- `x86StaticPipelineWithDataMatchesOracle`: `.data` with an ADDR64 pointer to a
+  cross-object `foo`, a `.comm` common resolved through the commons table, and a
+  `.reloc` base-relocation block, byte-compare.
+- `x86ImportPipelineMatchesOracle`: undefined `ExitProcess` resolved through a
+  synthesized import member (thunk `ff 25`, IAT slot, `.idata` directory),
+  byte-compare.
+- `x86MultiImportPipelineMatchesOracle`: two import libraries (kernel32.dll,
+  msvcrt.dll) exercising DLL group ordering and per-group export sorting,
+  byte-compare.
+- `x86ArchivePipelineMatchesOracle`: member pull from an `llvm-ar` archive,
+  byte-compare.
+- `addr32PipelineRejectedLikeOracle`: structural check that the port and the
+  Rust writer reject every ADDR32 site with the same error text. pe.rs range-checks
+  `IMAGE_BASE + rva + addend` against i32, and IMAGE_BASE `0x140000000` does not
+  fit, so kind-2 relocations always fail on both sides.
+- `duplicateSymbolRejectedLikeOracle`: structural check that duplicate
+  definitions fail with the same error text.
+
+Fixtures assemble with `llvm-mc --triple=x86_64-pc-windows-msvc` and
+`--triple=x86_64-w64-windows-gnu` (LLVM 23); the msvc triple crashes llvm-mc
+on `.comm`, so the common-symbol fixture uses the gnu triple. Import-library
+members are synthesized with the same byte layout as the `pe.rs` test helpers
+and bundled with `llvm-ar`.
+
 Run from `compiler/selfhost`:
 
 ```sh
@@ -222,6 +324,28 @@ These are deliberate, and none changes output on the tested inputs:
   are ASCII, so behavior matches on every exercised path. Name fields are
   sized with `String.length()` (character count) where Rust uses byte length,
   same as the archive-name note above.
+- PE `Symbol.aux` (`Vec<[u8; 18]>`) is flattened to `hasAux`/`auxTag`/`auxSel`
+  fields: every Rust read goes through `aux.first()` (the 4-byte tag) or
+  `aux[0][14]` (the COMDAT selection byte), so nothing else is stored.
+- PE `Option<Placement>` uses the same `-1` sentinel plus parallel offset array
+  as Mach-O; `Target` becomes a `PeTarget` class with an `rva`, a `sec` index
+  (`-1` for `None`/absolute), and a `secOff`.
+- PE `importSymbols` and `absolute` store their `Int` values as decimal strings:
+  the JIT misreads a `Some(0)` map value as null, and both maps legitimately
+  hold zero (import index 0, absolute value 0). The other PE maps hold values
+  that are provably nonzero on reachable inputs and stay `Map<Int, Int>`.
+- PE import thunks store the offset inside `.text` data, and `import_target`
+  hands that offset out as the target RVA. The Rust code does exactly the same
+  (thunk RVAs are only formed in `fill_thunks`, as `rva + off`), so the quirk is
+  preserved verbatim rather than fixed.
+- The PE `PeImportDef` field is named `exportName`; `export` is a reserved
+  token in rnx. The value is identical.
+- PE archive `/N` long-name references past the end of the `//` symbol table
+  make Rust panic on the out-of-range slice; the port clamps to an empty name
+  and skips the member. Valid archives never reach this.
+- PE COMDAT dedupe and `.pdata` sorting rely on Rust's stable sorts; the port
+  makes the order explicit with composite keys (selection signature, pdata
+  first-word + construction index), same pattern as the Mach-O locals.
 
 ## Deferred
 
@@ -238,18 +362,23 @@ Deferred with reasons, no silent stubs:
   mmap reader) and the output file write: the port exposes in-memory bytes
   only, matching the ELF facade shape. The byte-level pipeline itself,
   including archive member parsing and `.tbd` stub parsing, is complete.
-- `pe.rs` (1836 lines), `wasm.rs` (2767 lines): not ported. Each format needs
-  its own relocation engine (COFF relocation blocks, wasm reloc sections), its
-  own record writers, and a new oracle pipeline plus fixture toolchain wiring.
-  The ELF and Mach-O ports surfaced repeated JIT-subset workarounds
-  (closure captures, throw payloads, enum dispatch, return-type inference)
-  that each additional writer would have to rediscover against its own code
-  shape. `wasm.rs` additionally carries a `#[cfg(test)]` Builder that emits
-  wasm object bytes in Rust, which would need porting before any wasm test
-  could compare output.
+- `pe.rs` path inputs (`ObjectPath`, `LibraryPath`, the `with_mapped_file`
+  mmap reader) and the output file write: same deferral as Mach-O. The
+  byte-level pipeline, including COFF import-library member parsing, is
+  complete.
+- `wasm.rs` (2767 lines): not ported. It needs its own relocation engine (wasm
+  reloc sections) and record writers, plus a new oracle pipeline and fixture
+  toolchain wiring; the ELF, Mach-O, and PE ports surfaced repeated
+  JIT-subset workarounds (closure captures, throw payloads, enum dispatch,
+  return-type inference) that each additional writer would have to rediscover
+  against its own code shape. `wasm.rs` additionally carries a `#[cfg(test)]`
+  Builder that emits wasm object bytes in Rust, which would need porting before
+  any wasm test could compare output.
 
 ## Tests
 
-16 tests in `tests/elf.rnx` and `tests/macho.rnx`, all passing. Byte-comparison
-against the Rust oracles on x86_64 and aarch64 fixture objects, the two `macho.rs`
-unit-test ports, and two structural checks (strip, common-reference rejection).
+27 tests in `tests/elf.rnx`, `tests/macho.rnx`, and `tests/pe.rnx`, all passing.
+Byte-comparison against the Rust oracles on x86_64 and aarch64 fixture objects,
+the four `pe.rs` unit-test ports, the two `macho.rs` unit-test ports, and four
+structural checks (strip, common-reference rejection, ADDR32 rejection,
+duplicate-symbol rejection).

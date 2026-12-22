@@ -105,3 +105,15 @@ export {
     parseTbd,
     linkMachBytes
 } from "./macho";
+export {
+    PeObject,
+    PeSection,
+    PeSymbol,
+    PeReloc,
+    PeImportDef,
+    PeLinkResult,
+    parseObject,
+    parseImportMember,
+    isMetadataSection,
+    linkPeBytes
+} from "./pe";
