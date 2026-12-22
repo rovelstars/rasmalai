@@ -342,6 +342,34 @@ malformed ARC handle (see Deviations), so nested parameters are
 blocked from a byte-level dump comparison and are documented
 structurally instead.
 
+The Category 2 slice extends the same harness with twelve
+fixtures covering the shapes that were previously reported
+unsupported: option returns (scalar, `&str`, enum, and
+enum-with-struct-payload), fixed arrays as results and as struct
+fields, `Vec<unit-enum>` results and borrowed/owned enum-slice
+struct fields, `Vec<struct>` results and payload-slice struct
+fields, and `Vec<tuple>` results plus tuple-view struct fields
+with stride 2. The oracle binary lives in `target/abi2-out/`
+(gitignored) with the extended case list in its `src/main.rs`
+and the dumps in `evidence-oracle/` and `evidence-rnx/` under
+the same directory. All 42 fixture cases are byte-identical on
+both sides, and the combined 21-item lowering produces the same
+11076 bytes of bridge plus wrapper text on both sides. The
+ported `#[cfg(test)]` cases cover the enum-slice tag width
+table (2/256/257/65537 variants), borrowed versus owned enum
+slice fields, the fieldless-enum tag view result, fixed array
+result and field kinds, the payload-slice result decode loop,
+the stride-2 tuple-view result and field, and the option return
+tag-and-payload encodings.
+
+Category 2 lowering perf over the combined 21-item fixture set
+(the twelve new fixtures merged into one `lower_items` call,
+median of three in-process runs, both sides): Rust oracle
+0 ms, rnx JIT 0-1 ms across repeated runs. Both sides are
+sub-millisecond at this scale, so no meaningful ratio exists;
+the Cat1 ~21x JIT gap was measured over 2000 functions and is
+unchanged by this slice.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -466,16 +494,27 @@ Deferred to later Phase 7 slices, with their tests:
   owners with no shape item, by-value and borrowed forms, with
   destroy functions); simple callbacks (scalar and
   borrowed-string inputs, scalar/string/unit outputs, `Fn` and
-  `FnMut`); and generic free functions over monomorph
-  substitutions. Out of profile, each reported unsupported
+  `FnMut`); generic free functions over monomorph
+  substitutions; and the Category 2 slice: option returns (tag
+  plus payload slots, the encoding the oracle uses for tagged
+  parameters), fixed arrays as results and struct fields,
+  enum-slice and payload-slice struct fields and results, and
+  tuple-view strides. Out of profile, each reported unsupported
   with a reason rather than emitted differently: bitflags and
-  std scalar conversions, fixed arrays, enum-slice and
-  payload-slice layouts, tuple-view strides, option returns,
+  std scalar conversions, Cow slices, string-pair slices,
   trait adapters and facade class declarations, methods on owners
   with a shape item, default/deref constructor synthesis,
   opaque constructor and method tables from project config,
   async promises, and `abi.rs` state globals (call-site hints,
-  seeded bitflags, type identities). The unsupported reason
+  seeded bitflags, type identities). The parameter side of the
+  Category 2 field kinds stays out: a struct parameter carrying
+  an array, enum-slice, tuple-view, or payload-slice field is
+  still reported unsupported, because the parameter lowering
+  path was not extended; the result and collect paths cover
+  those kinds. The named tuple-result synthesis for
+  payload-vector results (the `RowsResult`-style declaration
+  rewrite) is also unported, so a `Vec<tuple>` result keeps the
+  plain element type instead of a named struct. The unsupported reason
   for a deferred lowering matches the Rust oracle verbatim:
   `signature needs an explicit marshalling rule: <Debug-quoted
   signature>`. Two reason details stay deviations: an
@@ -740,8 +779,8 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 295 listed across the eighteen test files (285 ported
-plus ten gated harness tests), run with a hard timeout on every
+Test count: 307 listed across the eighteen test files (296 ported
+plus eleven gated harness tests), run with a hard timeout on every
 invocation. The largest files are docs (56), build_layout (53),
 infer (30), bridge (29), lowering (26), and abi (21); the gated
 harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,

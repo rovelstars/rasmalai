@@ -388,6 +388,75 @@ fn casesFor(which: String): Array<RustItem> {
     if which == "opaquevalue" {
         return[deviceItem(), item("take_dev", "fn take_dev(d: Device) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("d", named("Device"))], RnxTy.I32))];
     }
+    if which == "optscalarmaybe" {
+        return[item("maybe", "fn maybe() -> Option<i32>", "", RustItemKind.Function, null, sig([], RnxTy.Option(RnxTy.I32)))];
+    }
+    if which == "optstructnext" {
+        let st = item("LineData", "struct LineData", "", RustItemKind.Struct, null, null);
+        st.shape = TypeShape.Struct([], [new NamedTy("advance", RnxTy.F64), new NamedTy("lines", RnxTy.I32)], true);
+        st.path = ["LineData"];
+        let en = item("YieldData", "enum YieldData", "", RustItemKind.Enum, null, null);
+        en.shape = TypeShape.Enum([], [new EnumVariant("Line", [named("LineData")])], new Map<String, Array<String>>());
+        en.path = ["YieldData"];
+        return[st, en, item("next", "fn next() -> Option<YieldData>", "", RustItemKind.Function, null, sig([], RnxTy.Option(named("YieldData"))))];
+    }
+    if which == "optenummode" {
+        let en = item("Mode", "enum Mode", "", RustItemKind.Enum, null, null);
+        en.shape = TypeShape.Enum([], [new EnumVariant("Off", []), new EnumVariant("Label", [named("String")])], new Map<String, Array<String>>());
+        en.path = ["Mode"];
+        return[en, item("pick", "fn pick() -> Option<Mode>", "", RustItemKind.Function, null, sig([], RnxTy.Option(named("Mode"))))];
+    }
+    if which == "optstringname" {
+        return[item("opt_name", "fn opt_name() -> Option<&str>", "", RustItemKind.Function, null, sig([], RnxTy.Option(RnxTy.Ref(false, RnxTy.Str))))];
+    }
+    if which == "fixedarraywindow" {
+        return[item("window", "fn window() -> [f64; 4]", "", RustItemKind.Function, null, sig([], RnxTy.Array(RnxTy.F64, 4)))];
+    }
+    if which == "fixedarrayfield" {
+        let st = item("Grid", "struct Grid", "", RustItemKind.Struct, null, null);
+        st.shape = TypeShape.Struct([], [new NamedTy("corner", RnxTy.Array(RnxTy.F32, 3)), new NamedTy("tag", RnxTy.I32)], true);
+        st.path = ["Grid"];
+        return[st, item("grid", "fn grid() -> Grid", "", RustItemKind.Function, null, sig([], named("Grid")))];
+    }
+    if which == "enumsliceret" {
+        let en = item("Kind", "enum Kind", "", RustItemKind.Enum, null, null);
+        en.shape = TypeShape.Enum([], [new EnumVariant("X11", []), new EnumVariant("Wayland", [])], new Map<String, Array<String>>());
+        en.path = ["Kind"];
+        return[en, item("make_kinds", "fn make_kinds() -> Vec<Kind>", "", RustItemKind.Function, null, sig([], RnxTy.Vec(named("Kind"))))];
+    }
+    if which == "enumslicefield" {
+        let en = item("Kind", "enum Kind", "", RustItemKind.Enum, null, null);
+        en.shape = TypeShape.Enum([], [new EnumVariant("X11", []), new EnumVariant("Wayland", [])], new Map<String, Array<String>>());
+        en.path = ["Kind"];
+        let st = item("Config", "struct Config", "", RustItemKind.Struct, null, null);
+        st.shape = TypeShape.Struct([], [new NamedTy("borrowed", RnxTy.Ref(false, RnxTy.Slice(named("Kind")))), new NamedTy("owned", RnxTy.Vec(named("Kind")))], true);
+        st.path = ["Config"];
+        return[en, st, item("config", "fn config() -> Config", "", RustItemKind.Function, null, sig([], named("Config")))];
+    }
+    if which == "payloadslicevec" {
+        let st = item("Point", "struct Point", "", RustItemKind.Struct, null, null);
+        st.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32), new NamedTy("y", RnxTy.I32)], true);
+        st.path = ["Point"];
+        return[st, item("make_points", "fn make_points() -> Vec<Point>", "", RustItemKind.Function, null, sig([], RnxTy.Vec(named("Point"))))];
+    }
+    if which == "payloadslicefield" {
+        let st = item("Point", "struct Point", "", RustItemKind.Struct, null, null);
+        st.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32), new NamedTy("y", RnxTy.I32)], true);
+        st.path = ["Point"];
+        let bk = item("Basket", "struct Basket", "", RustItemKind.Struct, null, null);
+        bk.shape = TypeShape.Struct([], [new NamedTy("points", RnxTy.Vec(named("Point")))], true);
+        bk.path = ["Basket"];
+        return[st, bk, item("basket", "fn basket() -> Basket", "", RustItemKind.Function, null, sig([], named("Basket")))];
+    }
+    if which == "tupleviewret" {
+        return[item("pair_rows", "fn pair_rows() -> Vec<(f64, f64)>", "", RustItemKind.Function, null, sig([], RnxTy.Vec(RnxTy.Tuple([RnxTy.F64, RnxTy.F64]))))];
+    }
+    if which == "tupleviewfield" {
+        let pr = item("Pairs", "struct Pairs", "", RustItemKind.Struct, null, null);
+        pr.shape = TypeShape.Struct([], [new NamedTy("rows", RnxTy.Vec(RnxTy.Tuple([RnxTy.F32, RnxTy.F32])))], true);
+        pr.path = ["Pairs"];
+        return[pr, item("pairs", "fn pairs() -> Pairs", "", RustItemKind.Function, null, sig([], named("Pairs")))];
+    }
     return[];
 }
 
@@ -396,7 +465,7 @@ test fn abiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["scalar", "string", "slice", "vecret", "result", "callback", "structfn", "enumfn", "handle", "structparam", "enumparam", "ownedstr", "boolchar", "tupleret", "voidfn", "unitret", "structborrow", "optscalar", "resultparam", "enumtag", "resultboth", "resultopt", "enumfloat", "resulttuple", "enumstruct", "enumopaque", "cbstr", "cbvoid", "opaqueparam", "opaquevalue"];
+    const caseNames: Array<String> = ["scalar", "string", "slice", "vecret", "result", "callback", "structfn", "enumfn", "handle", "structparam", "enumparam", "ownedstr", "boolchar", "tupleret", "voidfn", "unitret", "structborrow", "optscalar", "resultparam", "enumtag", "resultboth", "resultopt", "enumfloat", "resulttuple", "enumstruct", "enumopaque", "cbstr", "cbvoid", "opaqueparam", "opaquevalue", "optscalarmaybe", "optstructnext", "optenummode", "optstringname", "fixedarraywindow", "fixedarrayfield", "enumsliceret", "enumslicefield", "payloadslicevec", "payloadslicefield", "tupleviewret", "tupleviewfield"];
     let ci = 0;
     while ci < caseNames.length() {
         let caseName = caseNames[ci];
@@ -431,4 +500,89 @@ test fn abiPerfEvidence() {
     let text = "perf fns=" + pair.fns.length().toString() + " uns=" + pair.unsupported.length().toString() + " bytes=" + outLen.toString() + " ms=" + ms.toString() + "\n";
     fs.writeText(dir + "/rnx-perf.txt", text, .Overwrite);
     assert(true, "perf written");
+}
+
+test fn cat2PerfEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    let line = item("LineData", "struct LineData", "", RustItemKind.Struct, null, null);
+    line.shape = TypeShape.Struct([], [new NamedTy("advance", RnxTy.F64), new NamedTy("lines", RnxTy.I32)], true);
+    line.path = ["LineData"];
+    let ydata = item("YieldData", "enum YieldData", "", RustItemKind.Enum, null, null);
+    ydata.shape = TypeShape.Enum([], [new EnumVariant("Line", [named("LineData")])], new Map<String, Array<String>>());
+    ydata.path = ["YieldData"];
+    let mode = item("Mode", "enum Mode", "", RustItemKind.Enum, null, null);
+    mode.shape = TypeShape.Enum([], [new EnumVariant("Off", []), new EnumVariant("Label", [named("String")])], new Map<String, Array<String>>());
+    mode.path = ["Mode"];
+    let kind = item("Kind", "enum Kind", "", RustItemKind.Enum, null, null);
+    kind.shape = TypeShape.Enum([], [new EnumVariant("X11", []), new EnumVariant("Wayland", [])], new Map<String, Array<String>>());
+    kind.path = ["Kind"];
+    let grid = item("Grid", "struct Grid", "", RustItemKind.Struct, null, null);
+    grid.shape = TypeShape.Struct([], [new NamedTy("corner", RnxTy.Array(RnxTy.F32, 3)), new NamedTy("tag", RnxTy.I32)], true);
+    grid.path = ["Grid"];
+    let point = item("Point", "struct Point", "", RustItemKind.Struct, null, null);
+    point.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32), new NamedTy("y", RnxTy.I32)], true);
+    point.path = ["Point"];
+    let config = item("Config", "struct Config", "", RustItemKind.Struct, null, null);
+    config.shape = TypeShape.Struct([], [new NamedTy("borrowed", RnxTy.Ref(false, RnxTy.Slice(named("Kind")))), new NamedTy("owned", RnxTy.Vec(named("Kind")))], true);
+    config.path = ["Config"];
+    let basket = item("Basket", "struct Basket", "", RustItemKind.Struct, null, null);
+    basket.shape = TypeShape.Struct([], [new NamedTy("points", RnxTy.Vec(named("Point")))], true);
+    basket.path = ["Basket"];
+    let pairs = item("Pairs", "struct Pairs", "", RustItemKind.Struct, null, null);
+    pairs.shape = TypeShape.Struct([], [new NamedTy("rows", RnxTy.Vec(RnxTy.Tuple([RnxTy.F32, RnxTy.F32])))], true);
+    pairs.path = ["Pairs"];
+    let items: Array<RustItem> = [line, ydata, mode, kind, grid, point, config, basket, pairs,
+        item("maybe", "fn maybe() -> Option<i32>", "", RustItemKind.Function, null, sig([], RnxTy.Option(RnxTy.I32))),
+        item("next", "fn next() -> Option<YieldData>", "", RustItemKind.Function, null, sig([], RnxTy.Option(named("YieldData")))),
+        item("pick", "fn pick() -> Option<Mode>", "", RustItemKind.Function, null, sig([], RnxTy.Option(named("Mode")))),
+        item("opt_name", "fn opt_name() -> Option<&str>", "", RustItemKind.Function, null, sig([], RnxTy.Option(RnxTy.Ref(false, RnxTy.Str)))),
+        item("window", "fn window() -> [f64; 4]", "", RustItemKind.Function, null, sig([], RnxTy.Array(RnxTy.F64, 4))),
+        item("grid", "fn grid() -> Grid", "", RustItemKind.Function, null, sig([], named("Grid"))),
+        item("make_kinds", "fn make_kinds() -> Vec<Kind>", "", RustItemKind.Function, null, sig([], RnxTy.Vec(named("Kind")))),
+        item("config", "fn config() -> Config", "", RustItemKind.Function, null, sig([], named("Config"))),
+        item("make_points", "fn make_points() -> Vec<Point>", "", RustItemKind.Function, null, sig([], RnxTy.Vec(named("Point")))),
+        item("basket", "fn basket() -> Basket", "", RustItemKind.Function, null, sig([], named("Basket"))),
+        item("pair_rows", "fn pair_rows() -> Vec<(f64, f64)>", "", RustItemKind.Function, null, sig([], RnxTy.Vec(RnxTy.Tuple([RnxTy.F64, RnxTy.F64])))),
+        item("pairs", "fn pairs() -> Pairs", "", RustItemKind.Function, null, sig([], named("Pairs")))];
+        let times: Array<Int> = [];
+        let outLen = 0;
+        let fnCount = 0;
+        let unsCount = 0;
+        let run = 0;
+        while run < 3 {
+            let t0 = Clock.mono().nanos;
+            let pair = lowerItems("probe", items, []);
+            let ms = (Clock.mono().nanos - t0) / 1000000;
+            times.push(ms);
+            fnCount = pair.fns.length();
+            outLen = 0;
+            let fi = 0;
+            while fi < pair.fns.length() {
+                outLen = outLen + pair.fns[fi].bridgeCode.length() + pair.fns[fi].wrapperBody.length();
+                fi = fi + 1;
+            }
+            unsCount = pair.unsupported.length();
+            run = run + 1;
+        }
+    let lo = times[0];
+    if times[1] < lo {
+        lo = times[1];
+    }
+    if times[2] < lo {
+        lo = times[2];
+    }
+    let hi = times[0];
+    if times[1] > hi {
+        hi = times[1];
+    }
+    if times[2] > hi {
+        hi = times[2];
+    }
+    let median = times[0] + times[1] + times[2] - lo - hi;
+    let text = "cat2perf fns=" + fnCount.toString() + " uns=" + unsCount.toString() + " bytes=" + outLen.toString() + " median_ms=" + median.toString() + "\n";
+    fs.writeText(dir + "/rnx-cat2perf.txt", text, .Overwrite);
+    assert(true, "cat2 perf written");
 }

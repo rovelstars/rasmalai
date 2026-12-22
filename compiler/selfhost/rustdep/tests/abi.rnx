@@ -18,7 +18,10 @@ import {
 } from "../lib";
 import {
     AbiSlot,
+    BridgeFn,
     EnumInfo,
+    EnumSlicePlan,
+    enumSlicePlanOf,
     NamedLayout,
     OpaqueInfo,
     PayloadKind,
@@ -377,4 +380,228 @@ test fn optionEnumPayloadUsesTaggedSlots() {
     assert(info.rustPath == "std::option::Option", "option rust path");
     assert(info.variants.length() == 2, "two variants");
     assert(info.variants[0].name == "None" && info.variants[1].name == "Some", "variant names");
+}
+
+test fn optionResultUsesTagAndStructPayloadSlots() {
+    let line = item("LineData", "struct LineData", "", RustItemKind.Struct);
+    line.kind = RustItemKind.Struct;
+    line.path = ["LineData"];
+    line.shape = TypeShape.Struct([], [new NamedTy("advance", RnxTy.F64), new NamedTy("lines", RnxTy.I32)], true);
+    let data = item("YieldData", "enum YieldData", "", RustItemKind.Enum);
+    data.path = ["YieldData"];
+    data.shape = TypeShape.Enum([], [new EnumVariant("Line", [named("LineData")])], new Map<String, Array<String>>());
+    let next = item("next", "fn next() -> Option<YieldData>", "", RustItemKind.Function);
+    next.typedSignature = sig([], RnxTy.Option(named("YieldData")));
+    let pair = lowerItems("probe", [line, data, next], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let fn0: BridgeFn? = null;
+    let fi = 0;
+    while fi < pair.fns.length() {
+        if pair.fns[fi].rnxName == "next" {
+            fn0 = pair.fns[fi];
+        }
+        fi = fi + 1;
+    }
+    assert(fn0 != null, "next lowered");
+    let f = fn0 as BridgeFn;
+    assert(f.importLine.contains("out_slots: Int"), "import out_slots");
+    assert(f.wrapperBody.contains("fn next(): YieldData?"), "wrapper nullable");
+    assert(f.wrapperBody.contains("if result_tag == 0 \{ return null }"), "null tag");
+    assert(f.wrapperBody.contains("YieldData.Line(LineData("), "nested decode");
+    assert(f.bridgeCode.contains("None => 0"), "none arm");
+    assert(f.bridgeCode.contains("Some(__v0) =>"), "some arm");
+    assert(f.bridgeCode.contains("*slots.add(1) = (__v0_0.advance).to_bits() as i64"), "payload write");
+}
+
+test fn optionResultWithScalarPayloadReturnsNullableScalar() {
+    let maybe = item("maybe", "fn maybe() -> Option<i32>", "", RustItemKind.Function);
+    maybe.typedSignature = sig([], RnxTy.Option(RnxTy.I32));
+    let pair = lowerItems("probe", [maybe], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let f = pair.fns[0];
+    assert(f.wrapperBody.contains("fn maybe(): Int?"), "nullable scalar");
+    assert(f.wrapperBody.contains("return out_slots.readInt64LE(0)"), "scalar decode");
+}
+
+test fn enumSliceTagWidthTracksVariantCount() {
+    let kinds = new Map<String, EnumInfo>();
+    let count2 = 2;
+    let variants2: Array<EnumVariant> = [];
+    let vi = 0;
+    while vi < count2 {
+        variants2.push(new EnumVariant("V" + vi.toString(), []));
+        vi = vi + 1;
+    }
+    kinds.set("Kind", new EnumInfo("Kind", "crate::probe::Kind", [], [], variants2, new Map<String, Array<String>>(), "", false));
+    let plan2 = enumSlicePlanOf(RnxTy.Vec(named("Kind")), kinds);
+    assert(plan2 != null, "plan for two variants");
+    assert((plan2 as EnumSlicePlan).view == "UInt8View", "u8 view");
+    assert((plan2 as EnumSlicePlan).tagRust == "u8", "u8 tag");
+    let kinds256 = new Map<String, EnumInfo>();
+    let variants256: Array<EnumVariant> = [];
+    let vi2 = 0;
+    while vi2 < 256 {
+        variants256.push(new EnumVariant("V" + vi2.toString(), []));
+        vi2 = vi2 + 1;
+    }
+    kinds256.set("Kind", new EnumInfo("Kind", "crate::probe::Kind", [], [], variants256, new Map<String, Array<String>>(), "", false));
+    let plan256 = enumSlicePlanOf(RnxTy.Vec(named("Kind")), kinds256);
+    assert(plan256 != null && (plan256 as EnumSlicePlan).view == "UInt8View", "u8 view at 256");
+    let kinds257 = new Map<String, EnumInfo>();
+    let variants257: Array<EnumVariant> = [];
+    let vi3 = 0;
+    while vi3 < 257 {
+        variants257.push(new EnumVariant("V" + vi3.toString(), []));
+        vi3 = vi3 + 1;
+    }
+    kinds257.set("Kind", new EnumInfo("Kind", "crate::probe::Kind", [], [], variants257, new Map<String, Array<String>>(), "", false));
+    let plan257 = enumSlicePlanOf(RnxTy.Vec(named("Kind")), kinds257);
+    assert(plan257 != null && (plan257 as EnumSlicePlan).view == "UInt16View", "u16 view at 257");
+    assert((plan257 as EnumSlicePlan).tagRust == "u16", "u16 tag");
+}
+
+test fn borrowedAndOwnedEnumSliceFieldsUseTagViews() {
+    let kind = item("Kind", "enum Kind", "", RustItemKind.Enum);
+    kind.shape = TypeShape.Enum([], [new EnumVariant("X11", []), new EnumVariant("Wayland", [])], new Map<String, Array<String>>());
+    kind.path = ["Kind"];
+    let config = item("Config", "struct Config", "", RustItemKind.Struct);
+    config.shape = TypeShape.Struct([], [new NamedTy("borrowed", RnxTy.Ref(false, RnxTy.Slice(named("Kind")))), new NamedTy("owned", RnxTy.Vec(named("Kind")))], true);
+    config.path = ["Config"];
+    let enums = collectEnums("probe", [kind]);
+    let pair = collectStructs("probe", [config], [], enums);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let st = pair.structs.get("Config") as StructInfo;
+    let fields = st.fields;
+    assert(fields[0].rnxType == "UInt8View", "borrowed view");
+    assert(fields[1].rnxType == "UInt8View", "owned view");
+    let owned0 = false;
+    switch fields[0].kind {
+        case.EnumSliceF(_, _, _, _, _, _, o): owned0 = o;
+        pass;
+        default: owned0 = owned0;
+        pass;
+    }
+    assert(!owned0, "borrowed slice not owned");
+    let owned1 = false;
+    switch fields[1].kind {
+        case.EnumSliceF(_, _, _, _, _, _, o): owned1 = o;
+        pass;
+        default: owned1 = owned1;
+        pass;
+    }
+    assert(owned1, "owned vec is owned");
+}
+
+test fn vecOfFieldlessEnumResultReturnsATagView() {
+    let kind = item("Kind", "enum Kind", "", RustItemKind.Enum);
+    kind.shape = TypeShape.Enum([], [new EnumVariant("X11", []), new EnumVariant("Wayland", [])], new Map<String, Array<String>>());
+    kind.path = ["Kind"];
+    let make = item("make_kinds", "fn make_kinds() -> Vec<Kind>", "", RustItemKind.Function);
+    make.typedSignature = sig([], RnxTy.Vec(named("Kind")));
+    let pair = lowerItems("probe", [kind, make], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let f = pair.fns[0];
+    assert(f.rnxName == "makeKinds", "rnx name");
+    assert(f.wrapperBody.contains("fn makeKinds(): UInt8View"), "tag view result");
+    assert(f.bridgeCode.contains("Vec<u8>"), "tag vector");
+    assert(f.bridgeCode.contains("crate::probe::Kind::X11 => 0"), "reverse arm");
+    assert(f.bufferTypes.length() == 1 && f.bufferTypes[0] == "UInt8View", "buffer types");
+}
+
+test fn fixedArrayResultLowersToBufferBits() {
+    let window = item("window", "fn window() -> [f64; 4]", "", RustItemKind.Function);
+    window.typedSignature = sig([], RnxTy.Array(RnxTy.F64, 4));
+    let pair = lowerItems("probe", [window], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let f = pair.fns[0];
+    assert(f.wrapperBody.contains("fn window(): Float64View"), "view result");
+    assert(f.bridgeCode.contains("__v.len() * std::mem::size_of::<f64>()"), "buffer bits");
+    assert(f.bridgeCode.contains("if __len > 0"), "len guard");
+    assert(f.bufferTypes.length() == 1 && f.bufferTypes[0] == "Float64View", "buffer types");
+}
+
+test fn fixedArrayFieldLowersToArrayKind() {
+    let grid = item("Grid", "struct Grid", "", RustItemKind.Struct);
+    grid.shape = TypeShape.Struct([], [new NamedTy("corner", RnxTy.Array(RnxTy.F32, 3)), new NamedTy("tag", RnxTy.I32)], true);
+    grid.path = ["Grid"];
+    let pair = collectStructs("probe", [grid], [], new Map<String, EnumInfo>());
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let st = pair.structs.get("Grid") as StructInfo;
+    let len = 0;
+    switch st.fields[0].kind {
+        case.FixedArrayF(_, _, l): len = l;
+        pass;
+        default: len = len;
+        pass;
+    }
+    assert(len == 3, "array length");
+    assert(st.fields[0].rnxType == "Float32View", "array view");
+}
+
+test fn payloadSliceResultDecodesTypedArray() {
+    let point = item("Point", "struct Point", "", RustItemKind.Struct);
+    point.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32), new NamedTy("y", RnxTy.I32)], true);
+    point.path = ["Point"];
+    let make = item("make_points", "fn make_points() -> Vec<Point>", "", RustItemKind.Function);
+    make.typedSignature = sig([], RnxTy.Vec(named("Point")));
+    let pair = lowerItems("probe", [point, make], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let f = pair.fns[0];
+    assert(f.wrapperBody.contains("fn makePoints(): Array<Point>"), "typed array result");
+    assert(f.wrapperBody.contains("__pv_arr"), "array decode var");
+    assert(f.wrapperBody.contains(".push(Point("), "element push");
+    assert(f.bridgeCode.contains("let __items = (value).into_iter().enumerate()"), "vec iteration");
+}
+
+test fn tupleVecResultUsesStrideTwo() {
+    let rows = item("pair_rows", "fn pair_rows() -> Vec<(f64, f64)>", "", RustItemKind.Function);
+    rows.typedSignature = sig([], RnxTy.Vec(RnxTy.Tuple([RnxTy.F64, RnxTy.F64])));
+    let pair = lowerItems("probe", [rows], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let f = pair.fns[0];
+    assert(f.wrapperBody.contains("fn pairRows(): UInt64View"), "view result");
+    assert(f.bridgeCode.contains("*data.add(__i * 2 + 0) = (__v.0).to_bits() as i64"), "stride write");
+    assert(f.bufferTypes.length() == 1 && f.bufferTypes[0] == "UInt64View", "buffer types");
+}
+
+test fn tupleViewFieldLowersToStrideShape() {
+    let pairs = item("Pairs", "struct Pairs", "", RustItemKind.Struct);
+    pairs.shape = TypeShape.Struct([], [new NamedTy("rows", RnxTy.Vec(RnxTy.Tuple([RnxTy.F32, RnxTy.F32])))], true);
+    pairs.path = ["Pairs"];
+    let pair = collectStructs("probe", [pairs], [], new Map<String, EnumInfo>());
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let st = pair.structs.get("Pairs") as StructInfo;
+    let stride = 0;
+    switch st.fields[0].kind {
+        case.TupleViewF(_, s, _, _): stride = s;
+        pass;
+        default: stride = stride;
+        pass;
+    }
+    assert(stride == 2, "stride two");
+    assert(st.fields[0].rnxType == "UInt64View", "tuple view type");
+}
+
+test fn payloadSliceFieldUsesVecStorage() {
+    let point = item("Point", "struct Point", "", RustItemKind.Struct);
+    point.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32), new NamedTy("y", RnxTy.I32)], true);
+    point.path = ["Point"];
+    let basket = item("Basket", "struct Basket", "", RustItemKind.Struct);
+    basket.shape = TypeShape.Struct([], [new NamedTy("points", RnxTy.Vec(named("Point")))], true);
+    basket.path = ["Basket"];
+    let pair = collectStructs("probe", [point, basket], [], new Map<String, EnumInfo>());
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let st = pair.structs.get("Basket") as StructInfo;
+    let storage = -1;
+    let elemRnx = "";
+    switch st.fields[0].kind {
+        case.PayloadSliceF(r, _, s): elemRnx = r;
+        storage = s;
+        pass;
+        default: storage = storage;
+        pass;
+    }
+    assert(storage == 1, "vec storage");
+    assert(elemRnx == "Point", "elem rnx");
+    assert(st.fields[0].rnxType == "Array<Point>", "array rnx type");
 }

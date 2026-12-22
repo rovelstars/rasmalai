@@ -150,7 +150,10 @@ export enum StructFieldKind {
     BorrowedStructF(String, Array<StructField>),
     TaggedF(TaggedInfo),
     OptionalF(StructFieldKind),
-    TupleF(Array<StructField>)
+    TupleF(Array<StructField>),
+    EnumSliceF(String, String, String, String, String, String, Bool),
+    TupleViewF(String, Int, Array<String>, Array<String>),
+    PayloadSliceF(String, StructFieldKind, Int)
 }
 
 export class StructInfo {
@@ -244,7 +247,10 @@ export enum PayloadKind {
     POptional(PayloadLayout),
     PStruct(String, String, Array<NamedLayout>, StructConversion?),
     PBorrowedStruct(String, String, Array<NamedLayout>),
-    PTuple(Array<NamedLayout>)
+    PTuple(Array<NamedLayout>),
+    PConvert(PayloadKind, String, String, String),
+    PTupleVec(String, String, Int, Array<String>, Array<String>, Bool),
+    PPayloadSlice(PayloadLayout, Int)
 }
 
 export class NamedLayout {
@@ -1423,6 +1429,127 @@ fn fkInnerKind(kind: StructFieldKind): StructFieldKind {
     }
 }
 
+fn fkEnumSliceRust(kind: StructFieldKind): String {
+    switch kind {
+        case.EnumSliceF(r, _, _, _, _, _, _): return r;
+        default: return "";
+    }
+}
+
+fn fkEnumSliceView(kind: StructFieldKind): String {
+    switch kind {
+        case.EnumSliceF(_, v, _, _, _, _, _): return v;
+        default: return "";
+    }
+}
+
+fn fkEnumSliceTag(kind: StructFieldKind): String {
+    switch kind {
+        case.EnumSliceF(_, _, t, _, _, _, _): return t;
+        default: return "";
+    }
+}
+
+fn fkEnumSliceArms(kind: StructFieldKind): String {
+    switch kind {
+        case.EnumSliceF(_, _, _, a, _, _, _): return a;
+        default: return "";
+    }
+}
+
+fn fkEnumSliceReverseArms(kind: StructFieldKind): String {
+    switch kind {
+        case.EnumSliceF(_, _, _, _, ra, _, _): return ra;
+        default: return "";
+    }
+}
+
+fn fkEnumSliceFallback(kind: StructFieldKind): String {
+    switch kind {
+        case.EnumSliceF(_, _, _, _, _, fb, _): return fb;
+        default: return "";
+    }
+}
+
+fn fkEnumSliceOwned(kind: StructFieldKind): Bool {
+    switch kind {
+        case.EnumSliceF(_, _, _, _, _, _, o): return o;
+        default: return false;
+    }
+}
+
+fn fkFixedArrayLen(kind: StructFieldKind): Int {
+    switch kind {
+        case.FixedArrayF(_, _, l): return l;
+        default: return 0;
+    }
+}
+
+fn fkTupleViewView(kind: StructFieldKind): String {
+    switch kind {
+        case.TupleViewF(v, _, _, _): return v;
+        default: return "";
+    }
+}
+
+fn fkTupleViewStride(kind: StructFieldKind): Int {
+    switch kind {
+        case.TupleViewF(_, s, _, _): return s;
+        default: return 0;
+    }
+}
+
+fn fkTupleViewFromBits(kind: StructFieldKind): Array<String> {
+    switch kind {
+        case.TupleViewF(_, _, f, _): return f;
+        default: return[];
+    }
+}
+
+fn fkTupleViewToBits(kind: StructFieldKind): Array<String> {
+    switch kind {
+        case.TupleViewF(_, _, _, t): return t;
+        default: return[];
+    }
+}
+
+fn fkPayloadSliceElemRnx(kind: StructFieldKind): String {
+    switch kind {
+        case.PayloadSliceF(r, _, _): return r;
+        default: return "";
+    }
+}
+
+fn fkPayloadSliceElemKind(kind: StructFieldKind): StructFieldKind {
+    switch kind {
+        case.PayloadSliceF(_, e, _): return e;
+        default: return StructFieldKind.StringF;
+    }
+}
+
+fn fkPayloadSliceStorage(kind: StructFieldKind): Int {
+    switch kind {
+        case.PayloadSliceF(_, _, s): return s;
+        default: return 0;
+    }
+}
+
+fn arrayLiftExprText(readExpr: String, rustTy: String, len: Int): String {
+    return "\{ let __s = " + readExpr + "; let mut __a = [" + rustTy + "::default(); " + len.toString() + "]; let __k = __s.len().min(" + len.toString() + "); __a[..__k].copy_from_slice(&__s[..__k]); __a }";
+}
+
+fn bufferReturnBitsText(valueExpr: String, rustTy: String): String {
+    return "\{ let __v = (" + valueExpr + "); let __len = __v.len() * std::mem::size_of::<" + rustTy + ">(); let __h = rnx_bytes_alloc(__len as i64); if __h.is_null() \{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) } if __len > 0 \{ std::ptr::copy_nonoverlapping(__v.as_ptr() as *const u8, rnx_bytes_data(__h), __len); } __h as i64 }";
+}
+
+fn enumSliceLiftText(arms: String, fallback: String, raw: String): String {
+    return "\{ let __raw = " + raw + "; __raw.iter().map(|__tag| match *__tag as usize \{ " + arms + ", _ => " + fallback + " }).collect::<Vec<_>>() }";
+}
+
+fn enumSliceTagifyText(tagRust: String, reverseArms: String): String {
+    return "\{ let __tags: Vec<" + tagRust + "> = (\{value}).iter().map(|__v| match __v \{ " + reverseArms + ", _ => 0 }).collect(); __tags }";
+}
+
 fn structFieldPayload(field: StructField): PayloadLayout {
     let kind = field.kind;
     let tag = fieldKindTag(kind);
@@ -1440,7 +1567,8 @@ fn structFieldPayload(field: StructField): PayloadLayout {
         return new PayloadLayout(PayloadKind.PBuffer(fkViewRust(kind), fkViewName(kind), fkViewOwned(kind)), field.rnxType);
     }
     if tag == 4 {
-        return new PayloadLayout(PayloadKind.PBuffer(fkViewRust(kind), fkViewName(kind), true), field.rnxType);
+        let lift = arrayLiftExprText("\{value}", fkViewRust(kind), fkFixedArrayLen(kind));
+        return new PayloadLayout(PayloadKind.PConvert(PayloadKind.PBuffer(fkViewRust(kind), fkViewName(kind), true), lift, "(\{value}).to_vec()", ""), field.rnxType);
     }
     if tag == 5 {
         return new PayloadLayout(PayloadKind.POpaque(fieldRustPathOf(kind), field.rnxType), field.rnxType);
@@ -1487,6 +1615,22 @@ fn structFieldPayload(field: StructField): PayloadLayout {
         let innerField = new StructField("", innerRnx, AbiSlot.Int, innerKind);
         return new PayloadLayout(PayloadKind.POptional(new PayloadLayout(structFieldPayload(innerField).kind, innerRnx)), field.rnxType);
     }
+    if tag == 12 {
+        let lift = enumSliceLiftText(fkEnumSliceArms(kind), fkEnumSliceFallback(kind), "\{value}");
+        let tagify = enumSliceTagifyText(fkEnumSliceTag(kind), fkEnumSliceReverseArms(kind));
+        let inner = PayloadKind.PBuffer(fkEnumSliceTag(kind), fkEnumSliceView(kind), fkEnumSliceOwned(kind));
+        return new PayloadLayout(PayloadKind.PConvert(inner, lift, tagify, ""), field.rnxType);
+    }
+    if tag == 13 {
+        return new PayloadLayout(PayloadKind.PTupleVec("i64", fkTupleViewView(kind), fkTupleViewStride(kind), fkTupleViewFromBits(kind), fkTupleViewToBits(kind), true), field.rnxType);
+    }
+    if tag == 14 {
+        let elemRnx = fkPayloadSliceElemRnx(kind);
+        let elemKind = fkPayloadSliceElemKind(kind);
+        let elemField = new StructField("", elemRnx, AbiSlot.Int, elemKind);
+        let elemLayout = new PayloadLayout(structFieldPayload(elemField).kind, elemRnx);
+        return new PayloadLayout(PayloadKind.PPayloadSlice(elemLayout, fkPayloadSliceStorage(kind)), field.rnxType);
+    }
     let fields = fieldsOfFieldKind(kind);
     let named: Array<NamedLayout> = [];
     let i = 0;
@@ -1511,6 +1655,9 @@ fn fieldKindTag(kind: StructFieldKind): Int {
         case.TaggedF(_): return 9;
         case.OptionalF(_): return 10;
         case.TupleF(_): return 11;
+        case.EnumSliceF(_, _, _, _, _, _, _): return 12;
+        case.TupleViewF(_, _, _, _): return 13;
+        case.PayloadSliceF(_, _, _): return 14;
         default: return -1;
     }
 }
@@ -1530,6 +1677,9 @@ fn payloadKindTag(kind: PayloadKind): Int {
         case.PStruct(_, _, _, _): return 10;
         case.PBorrowedStruct(_, _, _): return 11;
         case.PTuple(_): return 12;
+        case.PConvert(_, _, _, _): return 13;
+        case.PTupleVec(_, _, _, _, _, _): return 14;
+        case.PPayloadSlice(_, _): return 15;
         default: return -1;
     }
 }
@@ -1605,6 +1755,62 @@ fn bufferToBitsText(rustTy: String, value: String): String {
     return "\{ let value = " + value + "; let byte_len = value.len() * std::mem::size_of::<" + rustTy + ">(); let h = rnx_bytes_alloc(byte_len as i64); if h.is_null() \{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) } std::ptr::copy_nonoverlapping(value.as_ptr() as *const u8, rnx_bytes_data(h), byte_len); h as i64 }";
 }
 
+fn pConvertInner(kind: PayloadKind): PayloadKind {
+    switch kind {
+        case.PConvert(i, _, _, _): return i;
+        default: return PayloadKind.PUnit;
+    }
+}
+
+fn pConvertFromRust(kind: PayloadKind): String {
+    switch kind {
+        case.PConvert(_, _, fr, _): return fr;
+        default: return "";
+    }
+}
+
+fn pConvertResBits(kind: PayloadKind): String {
+    switch kind {
+        case.PConvert(_, _, _, rb): return rb;
+        default: return "";
+    }
+}
+
+fn pTupleVecView(kind: PayloadKind): String {
+    switch kind {
+        case.PTupleVec(_, v, _, _, _, _): return v;
+        default: return "";
+    }
+}
+
+fn pTupleVecStride(kind: PayloadKind): Int {
+    switch kind {
+        case.PTupleVec(_, _, s, _, _, _): return s;
+        default: return 0;
+    }
+}
+
+fn pTupleVecToBits(kind: PayloadKind): Array<String> {
+    switch kind {
+        case.PTupleVec(_, _, _, _, tb, _): return tb;
+        default: return[];
+    }
+}
+
+fn pPayloadSliceElem(kind: PayloadKind): PayloadLayout {
+    switch kind {
+        case.PPayloadSlice(e, _): return e;
+        default: return new PayloadLayout(PayloadKind.PUnit, "Int");
+    }
+}
+
+fn pPayloadSliceStorage(kind: PayloadKind): Int {
+    switch kind {
+        case.PPayloadSlice(_, s): return s;
+        default: return 0;
+    }
+}
+
 fn payloadToBits(kind: PayloadKind, value: String): String {
     let tag = payloadKindTag(kind);
     if tag == 0 {
@@ -1664,7 +1870,63 @@ fn payloadToBits(kind: PayloadKind, value: String): String {
         }
         return "(" + value + ") as *const " + rustPath + " as i64";
     }
+    if tag == 13 {
+        return payloadToBits(pConvertInner(kind), pConvertFromRust(kind).replaceAll("\{value}", value));
+    }
+    if tag == 14 {
+        let stride = pTupleVecStride(kind);
+        let toBits: Array<String> = pTupleVecToBits(kind);
+        let writes: Array<String> = [];
+        let bi = 0;
+        while bi < toBits.length() {
+            writes.push("*data.add(__i * " + stride.toString() + " + " + bi.toString() + ") = " + toBits[bi] + ";");
+            bi = bi + 1;
+        }
+        return "\{ let value = " + value + "; let byte_len = value.len() * " + stride.toString() + " * 8; let h = rnx_bytes_alloc(byte_len as i64); if h.is_null() \{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) } let data = rnx_bytes_data(h) as *mut i64; for (__i, __v) in value.iter().enumerate() \{ " + writes.join(" ") + " } h as i64 }";
+    }
+    if tag == 15 {
+        let elem: PayloadLayout = pPayloadSliceElem(kind);
+        let storage = pPayloadSliceStorage(kind);
+        let iter = "";
+        if storage == 1 {
+            iter = "(" + value + ").into_iter().enumerate()";
+        } else if storage == 2 {
+            iter = "(" + value + ").into_owned().into_iter().enumerate()";
+        } else {
+            iter = "(" + value + ").iter().cloned().enumerate()";
+        }
+        let elemBits = payloadElemToBits(elem, "__item");
+        return "\{ let __items = " + iter + "; let __vals: Vec<i64> = __items.map(|(_, __item)| " + elemBits + ").collect(); let __byte_len = __vals.len() * 8; let __h = rnx_bytes_alloc(__byte_len as i64); if __h.is_null() \{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) } let __data = rnx_bytes_data(__h) as *mut i64; for (__i, __v) in __vals.iter().enumerate() \{ *__data.add(__i) = *__v; } __h as i64 }";
+    }
     return value;
+}
+
+fn needsElemBuffer(kind: PayloadKind): Bool {
+    let t = payloadKindTag(kind);
+    if t == 8 || t == 9 || t == 10 || t == 11 || t == 12 {
+        return true;
+    }
+    return payloadSlotCount(kind) > 1;
+}
+
+fn payloadElemToBits(elem: PayloadLayout, item: String): String {
+    if needsElemBuffer(elem.kind) {
+        let slots = payloadSlotCount(elem.kind);
+        let writes: Array<String> = [];
+        fieldWrites([new NamedLayout("0", elem)], [item], 0, writes);
+        let stripped: Array<String> = [];
+        let wi = 0;
+        while wi < writes.length() {
+            let t = writes[wi];
+            if t.endsWith(";") {
+                t = t.slice(0, t.length() - 1);
+            }
+            stripped.push(t);
+            wi = wi + 1;
+        }
+        return "\{ let __ebuf = rnx_bytes_alloc(" + slots.toString() + " * 8); if __ebuf.is_null() \{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) } let slots = rnx_bytes_data(__ebuf) as *mut i64; " + stripped.join("; ") + "; __ebuf as i64 }";
+    }
+    return payloadToBits(elem.kind, item);
 }
 
 fn payloadFromBits(kind: PayloadKind, bits: String): String {
@@ -1837,6 +2099,16 @@ fn payloadLayout(ty: RnxTy, indexes: TypeIndexes, depth: Int): PayloadLayout? {
         let pair = slicePair as ViewPair;
         return new PayloadLayout(PayloadKind.PBuffer(pair.rustTy, pair.view, false), pair.view);
     }
+    if tag == 19 {
+        let pair3 = numericViewOf(innerOf(ty));
+        if pair3 != null {
+            let p = pair3 as ViewPair;
+            let len = arrayLenOf(ty);
+            let lift = arrayLiftExprText("\{value}", p.rustTy, len);
+            let bits = bufferReturnBitsText("\{value}", p.rustTy);
+            return new PayloadLayout(PayloadKind.PConvert(PayloadKind.PBuffer(p.rustTy, p.view, true), lift, "(\{value}).to_vec()", bits), p.view);
+        }
+    }
     if tag == 15 {
         return new PayloadLayout(PayloadKind.PString, "String");
     }
@@ -1872,7 +2144,6 @@ fn payloadLayout(ty: RnxTy, indexes: TypeIndexes, depth: Int): PayloadLayout? {
                 return new PayloadLayout(PayloadKind.PBorrowedHandle(oinfo.rustPath, oinfo.rnxName), oinfo.rnxName);
             }
         }
-        return null;
     }
     if tag == 21 {
         let inner = innerOf(ty);
@@ -1990,7 +2261,357 @@ fn payloadLayout(ty: RnxTy, indexes: TypeIndexes, depth: Int): PayloadLayout? {
         }
         return null;
     }
+    let sliceShape = payloadSliceShapeOf(ty);
+    if sliceShape != null {
+        let s = sliceShape as SliceShape;
+        let elem = payloadLayout(s.elemTy, indexes, depth + 1);
+        if elem != null {
+            let elemLayout = elem as PayloadLayout;
+            return new PayloadLayout(PayloadKind.PPayloadSlice(elemLayout, s.storage), "Array<" + elemLayout.rnxType + ">");
+        }
+    }
     return null;
+}
+
+class SliceShape {
+    let elemTy: RnxTy;
+    let storage: Int;
+
+    init(elemTy: RnxTy, storage: Int) {
+        this.elemTy = elemTy;
+        this.storage = storage;
+    }
+}
+
+export class EnumSlicePlan {
+    let rustPath: String;
+    let view: String;
+    let tagRust: String;
+    let arms: String;
+    let reverseArms: String;
+    let fallback: String;
+
+    init(rustPath: String, view: String, tagRust: String, arms: String, reverseArms: String, fallback: String) {
+        this.rustPath = rustPath;
+        this.view = view;
+        this.tagRust = tagRust;
+        this.arms = arms;
+        this.reverseArms = reverseArms;
+        this.fallback = fallback;
+    }
+}
+
+class TupleViewShape {
+    let stride: Int;
+    let fromBits: Array<String>;
+    let toBits: Array<String>;
+
+    init(stride: Int, fromBits: Array<String>, toBits: Array<String>) {
+        this.stride = stride;
+        this.fromBits = fromBits;
+        this.toBits = toBits;
+    }
+}
+
+fn payloadSliceShapeOf(ty: RnxTy): SliceShape? {
+    let tag = tyTag(ty);
+    if tag == 20 {
+        return new SliceShape(innerOf(ty), 1);
+    }
+    if tag == 18 {
+        return new SliceShape(innerOf(ty), 0);
+    }
+    if tag == 24 {
+        let inner = innerOf(ty);
+        if tyTag(inner) == 18 {
+            return new SliceShape(innerOf(inner), 0);
+        }
+        return null;
+    }
+    if tag == 29 {
+        if namedLeaf(ty) != "Cow" {
+            return null;
+        }
+        let path = namedPathOf(ty);
+        let first = path.length() != 0? path[0]: "";
+        if first != "std" && first != "core" && first != "alloc" {
+            return null;
+        }
+        let args = namedArgsOf(ty);
+        if args.length() != 1 || tyTag(args[0]) != 18 {
+            return null;
+        }
+        return new SliceShape(innerOf(args[0]), 2);
+    }
+    return null;
+}
+
+fn enumSlicePlanOf(ty: RnxTy, enums: Map<String, EnumInfo>): EnumSlicePlan? {
+    let tag = tyTag(ty);
+    let inner: RnxTy? = null;
+    if tag == 20 || tag == 18 {
+        inner = innerOf(ty);
+    } else if tag == 24 {
+        let refInner = innerOf(ty);
+        if tyTag(refInner) != 18 {
+            return null;
+        }
+        inner = innerOf(refInner);
+    } else {
+        return null;
+    }
+    let it = inner as RnxTy;
+    if tyTag(it) != 29 {
+        return null;
+    }
+    let args = namedArgsOf(it);
+    if args.length() != 0 {
+        return null;
+    }
+    let hit = findEnumInMap(enums, it);
+    if hit == null {
+        return null;
+    }
+    let einfo = hit as EnumInfo;
+    if einfo.variants.length() == 0 {
+        return null;
+    }
+    let vi = 0;
+    while vi < einfo.variants.length() {
+        if einfo.variants[vi].fields.length() != 0 {
+            return null;
+        }
+        vi = vi + 1;
+    }
+    let view = "";
+    let tagRust = "";
+    if einfo.variants.length() <= 256 {
+        view = "UInt8View";
+        tagRust = "u8";
+    } else if einfo.variants.length() <= 65536 {
+        view = "UInt16View";
+        tagRust = "u16";
+    } else {
+        view = "UInt64View";
+        tagRust = "u64";
+    }
+    let fish = turbofishPath(einfo.rustPath);
+    let arms: Array<String> = [];
+    let rev: Array<String> = [];
+    let vi2 = 0;
+    while vi2 < einfo.variants.length() {
+        arms.push(vi2.toString() + " => " + fish + "::" + einfo.variants[vi2].name);
+        rev.push(fish + "::" + einfo.variants[vi2].name + " => " + vi2.toString());
+        vi2 = vi2 + 1;
+    }
+    return new EnumSlicePlan(einfo.rustPath, view, tagRust, arms.join(", "), rev.join(", "), fish + "::" + einfo.variants[0].name);
+}
+
+fn tupleVecViewShapeOf(inner: RnxTy, shapes: Map<String, ShapeEntry>, opaques: Map<String, OpaqueInfo>, prefix: Array<String>): TupleViewShape? {
+    if tyTag(inner) != 23 {
+        return null;
+    }
+    let items = tupleItemsOf(inner);
+    let fromBits: Array<String> = [];
+    let toBits: Array<String> = [];
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        let raw = "__raw[" + i.toString() + "]";
+        let value = "__v." + i.toString();
+        let sc = rustScalar(item);
+        if sc != null {
+            let info = sc as ScalarInfo;
+            fromBits.push("(" + raw + ") as " + info.rustTy);
+            toBits.push("(" + value + ") as i64");
+            i = i + 1;
+            continue;
+        }
+        if tyTag(item) == 29 {
+            let args = namedArgsOf(item);
+            if args.length() == 0 {
+                let opaqueHit = findOpaqueInMap(opaques, item);
+                if opaqueHit != null {
+                    let oinfo = opaqueHit as OpaqueInfo;
+                    fromBits.push("*Box::from_raw((" + raw + ") as *mut " + oinfo.rustPath + ")");
+                    toBits.push("Box::into_raw(Box::new(" + value + ")) as i64");
+                    i = i + 1;
+                    continue;
+                }
+                let leaf = namedLeaf(item);
+                if shapes.has(leaf) {
+                    let entry = shapes.get(leaf) as ShapeEntry;
+                    if entry.typeParams.length() == 0 && entry.fields.length() == 1 {
+                        let fsc = rustScalar(entry.fields[0].ty);
+                        if fsc != null {
+                            let finfo = fsc as ScalarInfo;
+                            fromBits.push(leaf + " \{ " + entry.fields[0].name + ": (" + raw + ") as " + finfo.rustTy + " }");
+                            toBits.push("(" + value + "." + entry.fields[0].name + ") as i64");
+                            i = i + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+        return null;
+    }
+    return new TupleViewShape(items.length(), fromBits, toBits);
+}
+
+fn singleSlotFromBits(kind: PayloadKind, raw: String): String? {
+    if payloadSlotCount(kind) != 1 {
+        return null;
+    }
+    let tag = payloadKindTag(kind);
+    if tag == 10 {
+        let named: Array<NamedLayout> = [];
+        switch kind {
+            case.PStruct(_, _, f, _): named = f;
+            pass;
+            default: named = named;
+            pass;
+        }
+        if named.length() == 1 {
+            return singleSlotFromBits(named[0].layout.kind, raw);
+        }
+    }
+    if tag == 8 {
+        let info: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
+        switch kind {
+            case.PTagged(t): info = t;
+            pass;
+            default: info = info;
+            pass;
+        }
+        if info.variants.length() == 0 {
+            return null;
+        }
+        let vi = 0;
+        while vi < info.variants.length() {
+            if info.variants[vi].fields.length() != 0 {
+                return null;
+            }
+            vi = vi + 1;
+        }
+        let fish = turbofishPath(info.rustPath);
+        let arms: Array<String> = [];
+        let vi2 = 0;
+        while vi2 < info.variants.length() {
+            arms.push(vi2.toString() + " => " + fish + "::" + info.variants[vi2].name);
+            vi2 = vi2 + 1;
+        }
+        let first = fish + "::" + info.variants[0].name;
+        return "match (" + raw + ") \{ " + arms.join(", ") + ", _ => " + first + " }";
+    }
+    return payloadFromBits(kind, raw);
+}
+
+fn singleSlotToBits(kind: PayloadKind, value: String): String? {
+    if payloadSlotCount(kind) != 1 {
+        return null;
+    }
+    let tag = payloadKindTag(kind);
+    if tag == 10 {
+        let named: Array<NamedLayout> = [];
+        switch kind {
+            case.PStruct(_, _, f, _): named = f;
+            pass;
+            default: named = named;
+            pass;
+        }
+        if named.length() == 1 {
+            return singleSlotToBits(named[0].layout.kind, value + "." + named[0].name);
+        }
+    }
+    if tag == 8 {
+        let info: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
+        switch kind {
+            case.PTagged(t): info = t;
+            pass;
+            default: info = info;
+            pass;
+        }
+        if info.variants.length() == 0 {
+            return null;
+        }
+        let fish = turbofishPath(info.rustPath);
+        let arms: Array<String> = [];
+        let vi = 0;
+        while vi < info.variants.length() {
+            arms.push(fish + "::" + info.variants[vi].name + " \{ .. } => " + vi.toString());
+            vi = vi + 1;
+        }
+        return "match (" + value + ") \{ " + arms.join(", ") + ", _ => 0 }";
+    }
+    return payloadToBits(kind, value);
+}
+
+fn tupleVecResultOf(ty: RnxTy, indexes: TypeIndexes): PayloadKind? {
+    if tyTag(ty) != 20 {
+        return null;
+    }
+    let inner = innerOf(ty);
+    if tyTag(inner) != 23 {
+        return null;
+    }
+    let items = tupleItemsOf(inner);
+    let fromBits: Array<String> = [];
+    let toBits: Array<String> = [];
+    let i = 0;
+    while i < items.length() {
+        let layout = payloadLayout(items[i], indexes, 0);
+        if layout == null {
+            return null;
+        }
+        let fromBit = singleSlotFromBits((layout as PayloadLayout).kind, "__raw[" + i.toString() + "]");
+        if fromBit == null {
+            return null;
+        }
+        let toBit = singleSlotToBits((layout as PayloadLayout).kind, "__v." + i.toString());
+        if toBit == null {
+            return null;
+        }
+        fromBits.push(fromBit as String);
+        toBits.push(toBit as String);
+        i = i + 1;
+    }
+    return PayloadKind.PTupleVec("i64", "UInt64View", items.length(), fromBits, toBits, true);
+}
+
+fn resultLayoutOf(ty: RnxTy, indexes: TypeIndexes, enums: Map<String, EnumInfo>): PayloadLayout? {
+    if tyTag(ty) == 20 {
+        let plan = enumSlicePlanOf(ty, enums);
+        if plan != null {
+            let es = plan as EnumSlicePlan;
+            let tagsBlock = "\{ let __tags: Vec<" + es.tagRust + "> = (\{value}).iter().map(|__v| match __v \{ " + es.reverseArms + ", _ => 0 }).collect(); let __len = __tags.len() * std::mem::size_of::<" + es.tagRust + ">(); let __h = rnx_bytes_alloc(__len as i64); if __h.is_null() \{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) } std::ptr::copy_nonoverlapping(__tags.as_ptr() as *const u8, rnx_bytes_data(__h), __len); __h as i64 }";
+            let inner = PayloadKind.PBuffer(es.tagRust, es.view, true);
+            return new PayloadLayout(PayloadKind.PConvert(inner, "", "", tagsBlock), es.view);
+        }
+    }
+    let tvKind = tupleVecResultOf(ty, indexes);
+    if tvKind != null {
+        return new PayloadLayout(tvKind, "UInt64View");
+    }
+    return payloadLayout(ty, indexes, 0);
+}
+
+fn tryLowerPayloadSliceField(name: String, ty: RnxTy, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, prefix: Array<String>, depth: Int): StructField? {
+    if depth >= 4 {
+        return null;
+    }
+    let shape = payloadSliceShapeOf(ty);
+    if shape == null {
+        return null;
+    }
+    let s = shape as SliceShape;
+    let elemResult = lowerStructFields([new NamedTy("elem", s.elemTy)], shapes, structsSoFar, enums, opaques, prefix, depth + 1);
+    if elemResult.failReason != null || elemResult.fields.length() == 0 {
+        return null;
+    }
+    let elem = elemResult.fields[0];
+    return new StructField(name, "Array<" + elem.rnxType + ">", AbiSlot.Int, StructFieldKind.PayloadSliceF(elem.rnxType, elem.kind, s.storage));
 }
 
 fn enumIsUnlowerable(info: EnumInfo): Bool {
@@ -2269,6 +2890,21 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
             mapped.push(new StructField(name, pair2.view, AbiSlot.Int, StructFieldKind.ViewF(pair2.rustTy, pair2.view, isVec)));
             continue;
         }
+        let esPlan = enumSlicePlanOf(ty, enums);
+        if esPlan != null {
+            let es = esPlan as EnumSlicePlan;
+            let owned = tyTag(ty) == 20;
+            mapped.push(new StructField(name, es.view, AbiSlot.Int, StructFieldKind.EnumSliceF(es.rustPath, es.view, es.tagRust, es.arms, es.reverseArms, es.fallback, owned)));
+            continue;
+        }
+        if tyTag(ty) == 20 {
+            let tvShape = tupleVecViewShapeOf(innerOf(ty), shapes, opaques, prefix);
+            if tvShape != null {
+                let tv = tvShape as TupleViewShape;
+                mapped.push(new StructField(name, "UInt64View", AbiSlot.Int, StructFieldKind.TupleViewF("UInt64View", tv.stride, tv.fromBits, tv.toBits)));
+                continue;
+            }
+        }
         if tyTag(ty) == 24 {
             let inner = innerOf(ty);
             if tyTag(inner) == 15 {
@@ -2293,6 +2929,11 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
                     let lastField = mapped[mapped.length() - 1];
                     mapped[mapped.length() - 1] = new StructField(name, innerField2.rnxType, AbiSlot.Int, innerField2.kind);
                 }
+                continue;
+            }
+            let psRef = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, prefix, depth);
+            if psRef != null {
+                mapped.push(psRef);
                 continue;
             }
             return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
@@ -2335,6 +2976,14 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
                 mapped.push(new StructField(name, rnxType, AbiSlot.Int, StructFieldKind.TupleF(inner)));
                 continue;
             }
+            return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
+        }
+        let psField = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, prefix, depth);
+        if psField != null {
+            mapped.push(psField);
+            continue;
+        }
+        if payloadSliceShapeOf(ty) != null {
             return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
         }
         if tyTag(ty) == 29 {
@@ -3403,6 +4052,15 @@ fn zeroPayload(kind: PayloadKind): String {
     }
     if tag == 9 {
         return "Option.None";
+    }
+    if tag == 13 {
+        return zeroPayload(pConvertInner(kind));
+    }
+    if tag == 14 {
+        return pTupleVecView(kind) + ".fromHandle(0)";
+    }
+    if tag == 15 {
+        return "[]";
     }
     if tag == 8 {
         let info: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
@@ -4770,66 +5428,31 @@ fn lowerParam(ty: RnxTy, name: String, state: ParamState, indexes: TypeIndexes):
     return false;
 }
 
-fn collectBufferViews(kind: PayloadKind, out: Set<String>) {
-    let tag = payloadKindTag(kind);
-    if tag == 4 {
-        switch kind {
-            case.PBuffer(_, view, _): out.add(view);
-            pass;
-            default: out.add("");
-            pass;
+fn identCharsOf(text: String): String {
+    let out = "";
+    let i = 0;
+    while i < text.length() {
+        let c = text.slice(i, i + 1);
+        let code = text.charCodeAt(i);
+        let ok = (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+        if ok {
+            out = out + c;
+        } else {
+            out = out + "_";
         }
-        return;
+        i = i + 1;
     }
-    if tag == 9 {
-        let inner: PayloadLayout = new PayloadLayout(PayloadKind.PUnit, "Int");
-        switch kind {
-            case.POptional(l): inner = l;
-            pass;
-            default: inner = inner;
-            pass;
-        }
-        collectBufferViews(inner.kind, out);
-        return;
+    return out;
+}
+
+fn namedOfFields(fields: Array<PayloadLayout>): Array<NamedLayout> {
+    let named: Array<NamedLayout> = [];
+    let i = 0;
+    while i < fields.length() {
+        named.push(new NamedLayout(i.toString(), fields[i]));
+        i = i + 1;
     }
-    if tag == 10 || tag == 11 || tag == 12 {
-        let named: Array<NamedLayout> = [];
-        switch kind {
-            case.PStruct(_, _, f, _): named = f;
-            pass;
-            case.PBorrowedStruct(_, _, f): named = f;
-            pass;
-            case.PTuple(f): named = f;
-            pass;
-            default: named = named;
-            pass;
-        }
-        let i = 0;
-        while i < named.length() {
-            collectBufferViews(named[i].layout.kind, out);
-            i = i + 1;
-        }
-        return;
-    }
-    if tag == 8 {
-        let info: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
-        switch kind {
-            case.PTagged(t): info = t;
-            pass;
-            default: info = info;
-            pass;
-        }
-        let i = 0;
-        while i < info.variants.length() {
-            let fields = info.variants[i].fields;
-            let j = 0;
-            while j < fields.length() {
-                collectBufferViews(fields[j].kind, out);
-                j = j + 1;
-            }
-            i = i + 1;
-        }
-    }
+    return named;
 }
 
 fn fieldWrites(named: Array<NamedLayout>, binds: Array<String>, base: Int, lines: Array<String>): Bool {
@@ -4840,10 +5463,12 @@ fn fieldWrites(named: Array<NamedLayout>, binds: Array<String>, base: Int, lines
         let bind = binds[i];
         i = i + 1;
         let tag = payloadKindTag(layout.kind);
-        if tag == 10 {
+        if tag == 10 || tag == 11 {
             let innerNamed: Array<NamedLayout> = [];
             switch layout.kind {
                 case.PStruct(_, _, f, _): innerNamed = f;
+                pass;
+                case.PBorrowedStruct(_, _, f): innerNamed = f;
                 pass;
                 default: innerNamed = innerNamed;
                 pass;
@@ -4860,7 +5485,102 @@ fn fieldWrites(named: Array<NamedLayout>, binds: Array<String>, base: Int, lines
             offset = offset + payloadSlotCount(layout.kind);
             continue;
         }
-        if tag == 2 || tag == 3 || tag == 4 || tag == 5 || tag == 6 || tag == 7 || tag == 1 || tag == 0 {
+        if tag == 12 {
+            let innerNamed2: Array<NamedLayout> = [];
+            switch layout.kind {
+                case.PTuple(f): innerNamed2 = f;
+                pass;
+                default: innerNamed2 = innerNamed2;
+                pass;
+            }
+            let innerBinds2: Array<String> = [];
+            let j2 = 0;
+            while j2 < innerNamed2.length() {
+                innerBinds2.push(bind + "." + j2.toString());
+                j2 = j2 + 1;
+            }
+            if !fieldWrites(innerNamed2, innerBinds2, offset, lines) {
+                return false;
+            }
+            offset = offset + payloadSlotCount(layout.kind);
+            continue;
+        }
+        if tag == 8 {
+            let info: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
+            switch layout.kind {
+                case.PTagged(t): info = t;
+                pass;
+                default: info = info;
+                pass;
+            }
+            let prefix = identCharsOf(bind);
+            let arms: Array<String> = [];
+            let vi = 0;
+            while vi < info.variants.length() {
+                let variant = info.variants[vi];
+                let index = vi;
+                vi = vi + 1;
+                let innerBinds: Array<String> = [];
+                let pi = 0;
+                while pi < variant.fields.length() {
+                    innerBinds.push(prefix + "_" + pi.toString());
+                    pi = pi + 1;
+                }
+                let pattern = "";
+                if innerBinds.length() == 0 {
+                    pattern = turbofishPath(info.rustPath) + "::" + variant.name + " \{ .. }";
+                } else {
+                    pattern = rustVariantExpr(info, variant.name, innerBinds);
+                }
+                let innerLines: Array<String> = [];
+                if innerBinds.length() != 0 {
+                    if !fieldWrites(namedOfFields(variant.fields), innerBinds, offset + 1, innerLines) {
+                        return false;
+                    }
+                }
+                let stmts: Array<String> = ["*slots.add(" + offset.toString() + ") = " + index.toString()];
+                let si = 0;
+                while si < innerLines.length() {
+                    let t = innerLines[si];
+                    if t.endsWith(";") {
+                        t = t.slice(0, t.length() - 1);
+                    }
+                    stmts.push(t);
+                    si = si + 1;
+                }
+                arms.push(pattern + " => \{ " + stmts.join("; ") + " },");
+            }
+            arms.push("_ => \{}");
+            lines.push("match " + bind + " \{ " + arms.join(" ") + " }");
+            offset = offset + payloadSlotCount(layout.kind);
+            continue;
+        }
+        if tag == 9 {
+            let innerLayout: PayloadLayout = new PayloadLayout(PayloadKind.PUnit, "Int");
+            switch layout.kind {
+                case.POptional(l): innerLayout = l;
+                pass;
+                default: innerLayout = innerLayout;
+                pass;
+            }
+            let prefix = identCharsOf(bind);
+            let bindName = prefix + "_v";
+            let innerLines: Array<String> = [];
+            if !fieldWrites([new NamedLayout("0", innerLayout)], [bindName], offset + 1, innerLines) {
+                return false;
+            }
+            let someParts: Array<String> = [];
+            let ii = 0;
+            while ii < innerLines.length() {
+                someParts.push(innerLines[ii] + ";");
+                ii = ii + 1;
+            }
+            let some = someParts.join(" ");
+            lines.push("match " + bind + " \{ None => \{ *slots.add(" + offset.toString() + ") = 0; *slots.add(" + (offset + 1).toString() + ") = 0 }, Some(" + bindName + ") => \{ *slots.add(" + offset.toString() + ") = 1; " + some + " } }");
+            offset = offset + 1 + payloadSlotCount(innerLayout.kind);
+            continue;
+        }
+        if tag == 2 || tag == 3 || tag == 4 || tag == 5 || tag == 6 || tag == 7 || tag == 1 || tag == 0 || tag == 13 || tag == 14 || tag == 15 {
             lines.push("*slots.add(" + offset.toString() + ") = " + payloadToBits(layout.kind, bind) + ";");
             offset = offset + payloadSlotCount(layout.kind);
             continue;
@@ -4934,6 +5654,8 @@ fn fieldReadsRnx(named: Array<NamedLayout>, base: Int, tmp: String, prelude: Arr
             }
             let innerOut2 = fieldReadsRnx(innerNamed2, offset, tmp + "_" + i.toString(), prelude, indexes);
             out.push("(" + innerOut2.join(", ") + ")");
+        } else if tag == 13 || tag == 14 || tag == 15 {
+            out.push(payloadFromRnxSlotOpt(layout.kind, slotExpr, prelude, tmp + "_" + i.toString(), indexes));
         } else if tag == 0 {
             out.push("0");
         } else {
@@ -4943,6 +5665,281 @@ fn fieldReadsRnx(named: Array<NamedLayout>, base: Int, tmp: String, prelude: Arr
         i = i + 1;
     }
     return out;
+}
+
+fn trimTrailingQ(text: String): String {
+    let t = text;
+    while t.endsWith("?") {
+        t = t.slice(0, t.length() - 1);
+    }
+    return t;
+}
+
+fn tupleTypeFromText(name: String): String {
+    let t = name;
+    if t.startsWith("(") && t.endsWith(")") && t.length() >= 2 {
+        let inner = t.slice(1, t.length() - 1);
+        let parts: Array<String> = [];
+        let chunks = inner.split(",");
+        let ci = 0;
+        while ci < chunks.length() {
+            let cleaned = "";
+            let k = 0;
+            while k < chunks[ci].length() {
+                let code = chunks[ci].charCodeAt(k);
+                let ok = (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || chunks[ci].slice(k, k + 1) == "_";
+                if ok {
+                    cleaned = cleaned + chunks[ci].slice(k, k + 1);
+                }
+                k = k + 1;
+            }
+            parts.push(cleaned);
+            ci = ci + 1;
+        }
+        return "Tuple_" + parts.join("_");
+    }
+    return t;
+}
+
+fn payloadSliceFromRnx(kind: PayloadKind, slot: String, prelude: Array<String>, tmp: String, indexes: TypeIndexes): String {
+    let elem: PayloadLayout = pPayloadSliceElem(kind);
+    let storage = pPayloadSliceStorage(kind);
+    let buf = tmp + "_arr_buf";
+    let count = tmp + "_arr_len";
+    let outVar = tmp + "_arr";
+    let idx = tmp + "_arr_i";
+    let elemType = tupleTypeFromText(elem.rnxType);
+    prelude.push("let " + buf + " = new ByteBuffer(" + slot + ")");
+    prelude.push("let " + count + " = " + buf + ".length() / 8");
+    prelude.push("let " + outVar + ": Array<" + elemType + "> = []");
+    let loopLines: Array<String> = [];
+    let elemSlot = buf + ".readInt64LE(" + idx + " * 8)";
+    let elemVal = "";
+    if needsElemBuffer(elem.kind) {
+        let ebuf = tmp + "_ebuf";
+        loopLines.push("let " + ebuf + " = new ByteBuffer(" + elemSlot + ")");
+        let decoded = fieldDecodesOpt([new NamedLayout("0", elem)], ebuf, 0, tmp + "_e", loopLines, elemType, indexes);
+        elemVal = decoded[0];
+    } else {
+        elemVal = payloadFromRnxSlotOpt(elem.kind, elemSlot, loopLines, tmp + "_e", indexes);
+    }
+    loopLines.push(outVar + ".push(" + elemVal + ")");
+    loopLines.push(idx + " = " + idx + " + 1");
+    prelude.push("let " + idx + " = 0");
+    prelude.push("while " + idx + " < " + count + " \{\n        " + loopLines.join("\n        ") + "\n    }");
+    return outVar;
+}
+
+fn payloadFromRnxSlotOpt(kind: PayloadKind, slot: String, prelude: Array<String>, tmp: String, indexes: TypeIndexes): String {
+    let tag = payloadKindTag(kind);
+    if tag == 0 {
+        return slot;
+    }
+    if tag == 1 {
+        let rustTy = "";
+        switch kind {
+            case.PScalar(r, _): rustTy = r;
+            pass;
+            default: rustTy = "";
+            pass;
+        }
+        if rustTy == "bool" {
+            return slot + " != 0";
+        }
+        if rustTy == "f32" || rustTy == "f64" {
+            return "Float.fromBits(" + slot + ")";
+        }
+        return slot;
+    }
+    if tag == 2 || tag == 3 {
+        let buf = tmp + "_buf";
+        prelude.push("let " + buf + " = new ByteBuffer(" + slot + ")");
+        return buf + ".readString(0, " + buf + ".length())";
+    }
+    if tag == 4 {
+        let view = "";
+        switch kind {
+            case.PBuffer(_, v, _): view = v;
+            pass;
+            default: view = "";
+            pass;
+        }
+        return view + ".fromHandle(" + slot + ")";
+    }
+    if tag == 5 || tag == 6 || tag == 7 {
+        let rnxName = "";
+        switch kind {
+            case.POpaque(_, n): rnxName = n;
+            pass;
+            case.PBorrowedOpaque(_, n, _): rnxName = n;
+            pass;
+            case.PBorrowedHandle(_, n): rnxName = n;
+            pass;
+            default: rnxName = "";
+            pass;
+        }
+        return rnxName + ".wrap(" + slot + ")";
+    }
+    if tag == 13 {
+        return payloadFromRnxSlotOpt(pConvertInner(kind), slot, prelude, tmp, indexes);
+    }
+    if tag == 14 {
+        return pTupleVecView(kind) + ".fromHandle(" + slot + ")";
+    }
+    if tag == 15 {
+        return payloadSliceFromRnx(kind, slot, prelude, tmp, indexes);
+    }
+    return slot;
+}
+
+fn fieldDecodesOpt(named: Array<NamedLayout>, buffer: String, base: Int, tmp: String, prelude: Array<String>, tupleName: String?, indexes: TypeIndexes): Array<String> {
+    let out: Array<String> = [];
+    let offset = base;
+    let p = 0;
+    while p < named.length() {
+        let layout = named[p].layout;
+        let fieldName = named[p].name;
+        let slotExpr = buffer + ".readInt64LE(" + (offset * 8).toString() + ")";
+        let name = tmp + "_" + p.toString();
+        let tag = payloadKindTag(layout.kind);
+        if tag == 0 {
+            out.push(slotExpr);
+            offset = offset + 1;
+        } else if tag == 8 {
+            let info: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
+            switch layout.kind {
+                case.PTagged(t): info = t;
+                pass;
+                default: info = info;
+                pass;
+            }
+            if info.rnxName == "Option" && info.variants.length() == 2 && info.variants[1].fields.length() == 1 {
+                let inner = info.variants[1].fields[0];
+                let innerTuple = tupleTypeFromText(trimTrailingQ(inner.rnxType));
+                let tagVar = name + "_tag";
+                prelude.push("let " + tagVar + " = " + slotExpr);
+                let innerLines: Array<String> = [];
+                let innerVal = fieldDecodesOpt([new NamedLayout("0", inner)], buffer, offset + 1, name + "_1", innerLines, innerTuple, indexes);
+                prelude.push("let " + name + ": " + innerTuple + "? = null");
+                innerLines.push(name + " = " + innerVal[0]);
+                prelude.push("if " + tagVar + " == 1 \{\n        " + innerLines.join("\n        ") + "\n    }");
+                out.push(name);
+                offset = offset + payloadSlotCount(layout.kind);
+            } else {
+                let tagVar = name + "_tag";
+                prelude.push("let " + tagVar + " = " + slotExpr);
+                prelude.push("let " + name + " = " + zeroPayload(layout.kind));
+                let vi = 0;
+                while vi < info.variants.length() {
+                    let variant = info.variants[vi];
+                    let index = vi;
+                    vi = vi + 1;
+                    let innerOffset = offset + 1;
+                    let variantLines: Array<String> = [];
+                    let inner: Array<String> = [];
+                    let fi = 0;
+                    while fi < variant.fields.length() {
+                        let field = variant.fields[fi];
+                        let tuple = tupleTypeFromText(field.rnxType);
+                        let decoded = fieldDecodesOpt([new NamedLayout(fi.toString(), field)], buffer, innerOffset, name + "_" + index.toString() + "_" + fi.toString(), variantLines, tuple, indexes);
+                        innerOffset = innerOffset + payloadSlotCount(field.kind);
+                        inner.push(decoded.length() != 0? decoded[0]: "0");
+                        fi = fi + 1;
+                    }
+                    let expr = "";
+                    if inner.length() == 0 {
+                        expr = info.rnxName + "." + variant.name;
+                    } else {
+                        expr = info.rnxName + "." + variant.name + "(" + inner.join(", ") + ")";
+                    }
+                    variantLines.push(name + " = " + expr + ";");
+                    prelude.push("if " + tagVar + " == " + index.toString() + " \{\n        " + variantLines.join("\n        ") + "\n    }");
+                }
+                out.push(name);
+                offset = offset + payloadSlotCount(layout.kind);
+            }
+        } else if tag == 10 || tag == 11 {
+            let innerNamed: Array<NamedLayout> = [];
+            let rnxName2 = layout.rnxType;
+            let rustPath2 = "";
+            switch layout.kind {
+                case.PStruct(rp, rn, f, _): rustPath2 = rp;
+                rnxName2 = rn;
+                innerNamed = f;
+                pass;
+                case.PBorrowedStruct(rp, rn, f): rustPath2 = rp;
+                rnxName2 = rn;
+                innerNamed = f;
+                pass;
+                default: rnxName2 = rnxName2;
+                pass;
+            }
+            let structName = tmp + "_" + p.toString() + "_" + fieldName;
+            let args = fieldDecodesOpt(innerNamed, buffer, offset, structName, prelude, null, indexes);
+            let clean = trimTrailingQ(rnxName2);
+            let isOpaqueTwin = false;
+            if args.length() == 1 {
+                let okKeys = indexes.opaques.sortedKeys();
+                let oi = 0;
+                while oi < okKeys.length() && !isOpaqueTwin {
+                    let info = indexes.opaques.get(okKeys[oi]) as OpaqueInfo;
+                    if info.rnxName == clean || info.rustPath == rustPath2 {
+                        isOpaqueTwin = true;
+                    }
+                    oi = oi + 1;
+                }
+            }
+            if isOpaqueTwin && clean != "Int" && clean != "Float" && clean != "Bool" && clean != "String" && clean != "Char" {
+                out.push(clean + ".wrap(" + args[0] + ")");
+            } else {
+                out.push(clean + "(" + args.join(", ") + ")");
+            }
+            offset = offset + payloadSlotCount(layout.kind);
+        } else if tag == 12 {
+            let innerNamed2: Array<NamedLayout> = [];
+            switch layout.kind {
+                case.PTuple(f): innerNamed2 = f;
+                pass;
+                default: innerNamed2 = innerNamed2;
+                pass;
+            }
+            let args = fieldDecodesOpt(innerNamed2, buffer, offset, name, prelude, null, indexes);
+            let value = args.join(", ");
+            if tupleName != null {
+                out.push(tupleName + "(" + value + ")");
+            } else {
+                out.push("(" + value + ")");
+            }
+            offset = offset + payloadSlotCount(layout.kind);
+        } else {
+            out.push(payloadFromRnxSlotOpt(layout.kind, slotExpr, prelude, name, indexes));
+            offset = offset + 1;
+        }
+        p = p + 1;
+    }
+    return out;
+}
+
+fn optionBridgeBody(pl: PayloadLayout, callText: String): String? {
+    let wlines: Array<String> = [];
+    if !fieldWrites([new NamedLayout("field0", pl)], ["__v0"], 0, wlines) {
+        return null;
+    }
+    let stripped: Array<String> = [];
+    let wl = 0;
+    while wl < wlines.length() {
+        let t = wlines[wl];
+        if t.endsWith(";") {
+            t = t.slice(0, t.length() - 1);
+        }
+        stripped.push(t);
+        wl = wl + 1;
+    }
+    let someExpr = "1";
+    if stripped.length() != 0 {
+        someExpr = "\{ " + stripped.join("; ") + "; 1 }";
+    }
+    return "    let value = " + callText + ";\n    let slots = rnx_bytes_data(out_slots as *mut u8) as *mut i64;\n    let tag: i64 = match value \{\n        None => 0,\n        Some(__v0) => " + someExpr + ",\n    };\n    tag\n";
 }
 
 fn taggedSlotWidth(info: TaggedInfo): Int {
@@ -5199,7 +6196,7 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
     }
     let resultLayout: PayloadLayout? = null;
     if sig.result != null {
-        let layout = payloadLayout(sig.result as RnxTy, indexes, 0);
+        let layout = resultLayoutOf(sig.result as RnxTy, indexes, enums);
         if layout == null {
             return null;
         }
@@ -5244,6 +6241,8 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
     let bodyText = "";
     let wrapperTail = "";
     let decodePreludeAll: Array<String> = [];
+    let optionDeclared: String? = null;
+    let optionPayload: PayloadLayout? = null;
     if resultLayout == null {
         facadeResultType = "Void";
         bodyText = "    let _ = " + callText + ";\n";
@@ -5270,6 +6269,24 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             }
             bridgeResultType = " -> " + abiTy;
             bodyText = "    (" + callText + ") as " + abiTy + "\n";
+        } else if kindTagValue == 2 && lay.rnxType == "String?" {
+            let plStr = new PayloadLayout(PayloadKind.PString, "String");
+            let innerRnxStr = payloadRnxType(innerOf(sig.result as RnxTy), indexes);
+            if innerRnxStr == null {
+                return null;
+            }
+            optionDeclared = innerRnxStr + "?";
+            optionPayload = plStr;
+            facadeResultType = "Int";
+            bridgeResultType = " -> i64";
+            needsPlain = true;
+            slotResult = true;
+            bufferSet.add("ByteBuffer");
+            let obStr = optionBridgeBody(plStr, callText);
+            if obStr == null {
+                return null;
+            }
+            bodyText = obStr as String;
         } else if kindTagValue == 2 || kindTagValue == 3 {
             facadeResultType = "Int";
             bridgeResultType = " -> i64";
@@ -5301,7 +6318,6 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             needsPlain = true;
             slotResult = true;
             bufferSet.add("ByteBuffer");
-            collectBufferViews(lay.kind, bufferSet);
             let rustPath = "";
             let namedFields: Array<NamedLayout> = [];
             let rnxName2 = lay.rnxType;
@@ -5340,7 +6356,6 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             needsPlain = true;
             slotResult = true;
             bufferSet.add("ByteBuffer");
-            collectBufferViews(lay.kind, bufferSet);
             let namedFields2: Array<NamedLayout> = [];
             switch lay.kind {
                 case.PTuple(f): namedFields2 = f;
@@ -5376,19 +6391,81 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
                 pass;
             }
             if info.rnxName == "Option" {
-                return null;
+                if info.variants.length() != 2 {
+                    return null;
+                }
+                let someFields = info.variants[1].fields;
+                if someFields.length() != 1 {
+                    return null;
+                }
+                let pl = someFields[0];
+                if payloadKindTag(pl.kind) == 12 {
+                    return null;
+                }
+                let innerTy = innerOf(sig.result as RnxTy);
+                let innerRnx: String? = null;
+                let plTag = payloadKindTag(pl.kind);
+                if plTag == 10 || plTag == 11 {
+                    innerRnx = pl.rnxType;
+                } else {
+                    innerRnx = payloadRnxType(innerTy, indexes);
+                }
+                if innerRnx == null {
+                    return null;
+                }
+                optionDeclared = innerRnx + "?";
+                optionPayload = pl;
+                facadeResultType = "Int";
+                bridgeResultType = " -> i64";
+                needsPlain = true;
+                slotResult = true;
+                bufferSet.add("ByteBuffer");
+                let obOpt = optionBridgeBody(pl, callText);
+                if obOpt == null {
+                    return null;
+                }
+                bodyText = obOpt as String;
+            } else {
+                facadeResultType = "Int";
+                bridgeResultType = " -> i64";
+                needsPlain = true;
+                slotResult = true;
+                bufferSet.add("ByteBuffer");
+                let taggedBody = taggedReturnBridge(info, callText);
+                if taggedBody == null {
+                    return null;
+                }
+                bodyText = taggedBody as String;
+            }
+        } else if kindTagValue == 13 {
+            let resBits = pConvertResBits(lay.kind);
+            let rnxT13 = lay.rnxType;
+            let converted = resBits.replaceAll("\{value}", "value");
+            let written = "";
+            if rnxT13 == "String" {
+                written = payloadToBits(PayloadKind.PString, converted);
+            } else {
+                written = "(" + converted + ") as i64";
             }
             facadeResultType = "Int";
             bridgeResultType = " -> i64";
-            needsPlain = true;
-            slotResult = true;
-            bufferSet.add("ByteBuffer");
-            collectBufferViews(lay.kind, bufferSet);
-            let taggedBody = taggedReturnBridge(info, callText);
-            if taggedBody == null {
-                return null;
+            bodyText = "    let value = " + callText + ";\n    " + written + "\n";
+            if rnxT13.endsWith("View") {
+                bufferSet.add(rnxT13);
             }
-            bodyText = taggedBody as String;
+        } else if kindTagValue == 14 {
+            let view5 = pTupleVecView(lay.kind);
+            facadeResultType = "Int";
+            bridgeResultType = " -> i64";
+            needsPlain = true;
+            bufferSet.add(view5);
+            bodyText = "    (" + payloadToBits(lay.kind, callText) + ")\n";
+        } else if kindTagValue == 15 {
+            facadeResultType = "Int";
+            bridgeResultType = " -> i64";
+            needsPlain = true;
+            bufferSet.add("ByteBuffer");
+            bodyText = "    let value = " + callText + ";\n    " + payloadToBits(lay.kind, "value") + "\n";
         } else {
             return null;
         }
@@ -5451,7 +6528,9 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         visibility = "export fn";
     }
     let rnxResultType = "Void";
-    if resultLayout != null {
+    if optionDeclared != null {
+        rnxResultType = optionDeclared as String;
+    } else if resultLayout != null {
         let lay2 = resultLayout as PayloadLayout;
         let kt2 = payloadKindTag(lay2.kind);
         if kt2 == 0 {
@@ -5502,7 +6581,9 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
     if slotResult {
         let lay3 = resultLayout as PayloadLayout;
         let width = payloadSlotCount(lay3.kind) * 8;
-        if payloadKindTag(lay3.kind) == 8 {
+        if optionPayload != null {
+            width = payloadSlotCount((optionPayload as PayloadLayout).kind) * 8;
+        } else if payloadKindTag(lay3.kind) == 8 {
             let tinfo3: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
             switch lay3.kind {
                 case.PTagged(t3): tinfo3 = t3;
@@ -5514,70 +6595,86 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         wrapperParts.push("    let out_slots = ByteBuffer.allocate(" + width.toString() + ")\n");
         wrapperParts.push("    let result_tag = 0\n");
         wrapperParts.push("    unsafe \{ result_tag = " + alias + "(" + callArgsText + ") }\n");
-        let kt3 = payloadKindTag(lay3.kind);
-        if kt3 == 10 || kt3 == 11 {
-            let namedFields3: Array<NamedLayout> = [];
-            let rnxName3 = lay3.rnxType;
-            switch lay3.kind {
-                case.PStruct(_, rn, f, _): rnxName3 = rn;
-                namedFields3 = f;
-                pass;
-                case.PBorrowedStruct(_, rn, f): rnxName3 = rn;
-                namedFields3 = f;
-                pass;
-                default: rnxName3 = rnxName3;
-                pass;
+        if optionPayload != null {
+            wrapperParts.push("    if result_tag == 0 \{ return null }\n");
+            let dpreludeOpt: Array<String> = [];
+            let valuesOpt = fieldDecodesOpt([new NamedLayout("field0", optionPayload as PayloadLayout)], "out_slots", 0, "__v", dpreludeOpt, null, indexes);
+            let do2 = 0;
+            while do2 < dpreludeOpt.length() {
+                wrapperParts.push("    " + dpreludeOpt[do2] + "\n");
+                do2 = do2 + 1;
             }
-            let dprelude: Array<String> = [];
-            let args3 = fieldReadsRnx(namedFields3, 0, "__s", dprelude, indexes);
-            let di3 = 0;
-            while di3 < dprelude.length() {
-                wrapperParts.push("    " + dprelude[di3] + "\n");
-                di3 = di3 + 1;
+            let retExprOpt = "null";
+            if valuesOpt.length() != 0 {
+                retExprOpt = valuesOpt[0];
             }
-            wrapperParts.push("    return " + rnxName3 + "(" + args3.join(", ") + ")\n");
-        } else if kt3 == 12 {
-            let namedFields4: Array<NamedLayout> = [];
-            switch lay3.kind {
-                case.PTuple(f): namedFields4 = f;
-                pass;
-                default: namedFields4 = namedFields4;
-                pass;
-            }
-            let dprelude2: Array<String> = [];
-            let args4 = fieldReadsRnx(namedFields4, 0, "__t", dprelude2, indexes);
-            let di4 = 0;
-            while di4 < dprelude2.length() {
-                wrapperParts.push("    " + dprelude2[di4] + "\n");
-                di4 = di4 + 1;
-            }
-            wrapperParts.push("    return (" + args4.join(", ") + ")\n");
-        } else if kt3 == 8 {
-            let info2: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
-            switch lay3.kind {
-                case.PTagged(t): info2 = t;
-                pass;
-                default: info2 = info2;
-                pass;
-            }
-            let isResultForm = info2.rnxName == "Result";
-            let taggedWrapper = taggedReturnWrapper(info2, alias, nativeArgsAll, rnxResultType, isResultForm);
-            if taggedWrapper == null {
-                return null;
-            }
-            let tw = taggedWrapper as String;
-            if tw.startsWith("    let out_slots") {
-                let skipLines = 3;
-                let restLines = tw.split("\n");
-                let rli = skipLines;
-                while rli < restLines.length() {
-                    if restLines[rli].length() != 0 {
-                        wrapperParts.push(restLines[rli] + "\n");
-                    }
-                    rli = rli + 1;
+            wrapperParts.push("    return " + retExprOpt + "\n");
+        } else {
+            let kt3 = payloadKindTag(lay3.kind);
+            if kt3 == 10 || kt3 == 11 {
+                let namedFields3: Array<NamedLayout> = [];
+                let rnxName3 = lay3.rnxType;
+                switch lay3.kind {
+                    case.PStruct(_, rn, f, _): rnxName3 = rn;
+                    namedFields3 = f;
+                    pass;
+                    case.PBorrowedStruct(_, rn, f): rnxName3 = rn;
+                    namedFields3 = f;
+                    pass;
+                    default: rnxName3 = rnxName3;
+                    pass;
                 }
-            } else {
-                wrapperParts.push(tw);
+                let dprelude: Array<String> = [];
+                let args3 = fieldReadsRnx(namedFields3, 0, "__s", dprelude, indexes);
+                let di3 = 0;
+                while di3 < dprelude.length() {
+                    wrapperParts.push("    " + dprelude[di3] + "\n");
+                    di3 = di3 + 1;
+                }
+                wrapperParts.push("    return " + rnxName3 + "(" + args3.join(", ") + ")\n");
+            } else if kt3 == 12 {
+                let namedFields4: Array<NamedLayout> = [];
+                switch lay3.kind {
+                    case.PTuple(f): namedFields4 = f;
+                    pass;
+                    default: namedFields4 = namedFields4;
+                    pass;
+                }
+                let dprelude2: Array<String> = [];
+                let args4 = fieldReadsRnx(namedFields4, 0, "__t", dprelude2, indexes);
+                let di4 = 0;
+                while di4 < dprelude2.length() {
+                    wrapperParts.push("    " + dprelude2[di4] + "\n");
+                    di4 = di4 + 1;
+                }
+                wrapperParts.push("    return (" + args4.join(", ") + ")\n");
+            } else if kt3 == 8 {
+                let info2: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
+                switch lay3.kind {
+                    case.PTagged(t): info2 = t;
+                    pass;
+                    default: info2 = info2;
+                    pass;
+                }
+                let isResultForm = info2.rnxName == "Result";
+                let taggedWrapper = taggedReturnWrapper(info2, alias, nativeArgsAll, rnxResultType, isResultForm);
+                if taggedWrapper == null {
+                    return null;
+                }
+                let tw = taggedWrapper as String;
+                if tw.startsWith("    let out_slots") {
+                    let skipLines = 3;
+                    let restLines = tw.split("\n");
+                    let rli = skipLines;
+                    while rli < restLines.length() {
+                        if restLines[rli].length() != 0 {
+                            wrapperParts.push(restLines[rli] + "\n");
+                        }
+                        rli = rli + 1;
+                    }
+                } else {
+                    wrapperParts.push(tw);
+                }
             }
         }
     } else if resultLayout == null || payloadKindTag((resultLayout as PayloadLayout).kind) == 0 {
@@ -5605,6 +6702,32 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             wrapperParts.push("    let result = 0\n");
             wrapperParts.push("    unsafe \{ result = " + alias + "(" + callArgsText + ") }\n");
             wrapperParts.push("    return " + lay4.rnxType + ".wrap(result)\n");
+        } else if kt4 == 13 {
+            let view6 = lay4.rnxType;
+            wrapperParts.push("    let result = 0\n");
+            wrapperParts.push("    unsafe \{ result = " + alias + "(" + callArgsText + ") }\n");
+            if view6 == "String" {
+                wrapperParts.push("    let result_buf = new ByteBuffer(result)\n");
+                wrapperParts.push("    return result_buf.readString(0, result_buf.length())\n");
+            } else if view6.endsWith("View") {
+                wrapperParts.push("    return " + view6 + ".fromHandle(result)\n");
+            }
+        } else if kt4 == 14 {
+            let view7 = pTupleVecView(lay4.kind);
+            wrapperParts.push("    let result = 0\n");
+            wrapperParts.push("    unsafe \{ result = " + alias + "(" + callArgsText + ") }\n");
+            wrapperParts.push("    return " + view7 + ".fromHandle(result)\n");
+        } else if kt4 == 15 {
+            wrapperParts.push("    let raw = 0\n");
+            wrapperParts.push("    unsafe \{ raw = " + alias + "(" + callArgsText + ") }\n");
+            let decodeLines15: Array<String> = [];
+            let expr15 = payloadSliceFromRnx(lay4.kind, "raw", decodeLines15, "__pv", indexes);
+            let dl15 = 0;
+            while dl15 < decodeLines15.length() {
+                wrapperParts.push("    " + decodeLines15[dl15] + "\n");
+                dl15 = dl15 + 1;
+            }
+            wrapperParts.push("    return " + expr15 + "\n");
         } else if kt4 == 1 {
             let zero = "0";
             if lay4.rnxType == "Float" {
@@ -5840,6 +6963,34 @@ fn abiQuote(s: String): String {
     return "\"" + s + "\"";
 }
 
+fn stringArrayDebug(xs: Array<String>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(abiQuote(xs[i]));
+        i = i + 1;
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn structFieldDebugText(field: StructField): String {
+    let slotName = "Int";
+    if slotIsFloat(field.slot) {
+        slotName = "Float";
+    }
+    return "StructField \{ name: " + abiQuote(field.name) + ", rnx_type: " + abiQuote(field.rnxType) + ", slot: " + slotName + ", kind: " + fieldKindDebugText(field.kind) + " }";
+}
+
+fn structFieldsDebugText(fields: Array<StructField>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < fields.length() {
+        parts.push(structFieldDebugText(fields[i]));
+        i = i + 1;
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
 fn fieldKindDebugText(kind: StructFieldKind): String {
     let tag = fieldKindTag(kind);
     if tag == 0 {
@@ -5859,11 +7010,47 @@ fn fieldKindDebugText(kind: StructFieldKind): String {
         }
         return "View \{ rust_ty: " + abiQuote(fkViewRust(kind)) + ", view: " + abiQuote(fkViewName(kind)) + ", owned: " + ownedText + " }";
     }
+    if tag == 4 {
+        return "Array \{ rust_ty: " + abiQuote(fkViewRust(kind)) + ", view: " + abiQuote(fkViewName(kind)) + ", len: " + fkFixedArrayLen(kind).toString() + " }";
+    }
     if tag == 5 {
         return "Opaque \{ rust_path: " + abiQuote(fieldRustPathOf(kind)) + " }";
     }
     if tag == 6 {
         return "BorrowedOpaque \{ rust_path: " + abiQuote(fieldRustPathOf(kind)) + " }";
+    }
+    if tag == 7 || tag == 8 {
+        let head = "Struct";
+        if tag == 8 {
+            head = "BorrowedStruct";
+        }
+        return head + " \{ rust_path: " + abiQuote(fieldRustPathOf(kind)) + ", fields: " + structFieldsDebugText(fieldsOfFieldKind(kind)) + " }";
+    }
+    if tag == 10 {
+        return "Optional \{ inner: " + fieldKindDebugText(fkInnerKind(kind)) + " }";
+    }
+    if tag == 11 {
+        return "Tuple \{ fields: " + structFieldsDebugText(fieldsOfFieldKind(kind)) + " }";
+    }
+    if tag == 12 {
+        let ownedText = "false";
+        if fkEnumSliceOwned(kind) {
+            ownedText = "true";
+        }
+        return "EnumSlice \{ plan: EnumSlicePlan \{ rust_path: " + abiQuote(fkEnumSliceRust(kind)) + ", view: " + abiQuote(fkEnumSliceView(kind)) + ", tag_rust: " + abiQuote(fkEnumSliceTag(kind)) + ", arms: " + abiQuote(fkEnumSliceArms(kind)) + ", reverse_arms: " + abiQuote(fkEnumSliceReverseArms(kind)) + ", fallback: " + abiQuote(fkEnumSliceFallback(kind)) + " }, owned: " + ownedText + " }";
+    }
+    if tag == 13 {
+        return "TupleView \{ view: " + abiQuote(fkTupleViewView(kind)) + ", stride: " + fkTupleViewStride(kind).toString() + ", field_from_bits: " + stringArrayDebug(fkTupleViewFromBits(kind)) + ", field_to_bits: " + stringArrayDebug(fkTupleViewToBits(kind)) + " }";
+    }
+    if tag == 14 {
+        let storageText = "Slice";
+        let storage = fkPayloadSliceStorage(kind);
+        if storage == 1 {
+            storageText = "Vec";
+        } else if storage == 2 {
+            storageText = "Cow";
+        }
+        return "PayloadSlice \{ elem_rnx: " + abiQuote(fkPayloadSliceElemRnx(kind)) + ", elem: " + fieldKindDebugText(fkPayloadSliceElemKind(kind)) + ", storage: " + storageText + " }";
     }
     return "Other";
 }
