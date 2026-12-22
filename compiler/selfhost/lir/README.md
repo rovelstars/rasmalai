@@ -1694,3 +1694,224 @@ resolution (`unresolved field` in the owning function); holders
 with an assignable array field are the workaround. Implicit-
 fallthrough errors for many cases still misattribute to
 `diagnostics/theme.rnx`, so counting them is the only signal.
+
+## Survey of temp_sweep, the opt driver/inliner, and parallel (phase 8k, recorded before coding)
+
+Dependency edges in the Rust crate at HEAD `961430e`, from the call
+sites in `opt.rs` (the pipeline) and the pass files' imports:
+
+- `temp_sweep.rs` (3043 lines, no `#[cfg(test)]` suite in the file)
+  public surface: `SweepShared::from_parts` (classes, class index,
+  functions; precomputes per-function return types, flat return
+  lengths, method-self flags, may-consume flags, and the memoized
+  `returns_fresh_orig` table), `sweep_temps` (module form),
+  `sweep_temps_inner[_with_facts]` (the per-function sweep), and
+  `release_old_sites` (the ownership-lattice result the LLVM backend
+  consumes in `compiler/llvm/src/codegen/lower_fn.rs`, not the
+  pipeline). The pipeline calls only `from_parts` plus
+  `sweep_temps_inner_with_facts`. Crate-private edges consumed by
+  `opt.rs`: `fresh_builtin` (the JSON/string/array builtin name
+  table), `consuming_builtin`, `alias_root`, and
+  `callee_may_consume` (the inliner's argument checks). Internally:
+  `retain_borrowed_returns_shared`, the direct release insertion in
+  `sweep_temps_inner_with_facts`, `release_dead_temps_shared`
+  (copy-group liveness over eligible groups), and
+  `release_overwrites_shared` (reaching-def sites through
+  `ReachingInfo`/`unique_reaching_def`, loop innermost facts, and
+  `chain_fresh`). The `OwnCat` lattice (`Top/Unsafe/Null/Immortal/
+  Owned/SafeMix`, meet, transfer, `own_read_before_def`,
+  `escaping_locals`) feeds only `release_old_sites`. temp_sweep has
+  its own `term_reads` copy whose `Switch` arm reads only the
+  scrutinee (the `opt.rs` one also reads `Is` sources); the port
+  keeps the local copy. `rpo_order` is consumed from `opt.rs` by
+  `release_old_sites`; in the port it lands in `cfg.rnx` next to
+  `termTargets` so neither new file imports the other for it.
+- `opt.rs` (4517 lines) splits into: the driver
+  (`optimize_lir_impl`, order: shake multi, inliner, escape stack
+  promotion with the blocked set, sroa, accum tracked with receipts
+  and missed records, licm with facts, then per function BCE
+  versioning with receipts, BCE elision, and ARC elision reusing
+  the same facts, tco, the fixpoint core, fma reassociation gated
+  on the loop facts, temp_sweep with a shared `SweepShared`,
+  `mark_local_arc`, dead-function elimination multi, live-record
+  retention, and perflint gated lint), the fixpoint core
+  (`fixpoint_function` over fold-consts, fma synthesis, branch
+  simplification, unreachable pruning, trampoline compaction, and
+  dce, with the dirty-bit dependent matrix and the `MAX_PASSES`
+  cap of 10), the const walk (`const_walk`/`fold_instr`/
+  `track_const`/`arith_const` with checked arithmetic),
+  `fma_reassoc_loops`, the inliner (`is_inline_candidate`,
+  `remap_instr` over every variant, `shift_term`, callee summaries
+  with slot/arg releasability, `splice_call`,
+  `inline_call_sites` with the advisory growth budget),
+  `eliminate_dead_functions[_multi]` (thin shake wrappers),
+  `single_exit[_in_place]` (backend-consumed, LLVM), and
+  `rpo_order` (backend- and temp_sweep-consumed). Timings ride in
+  `OptTimings`; like accum's `AccumTimes`, duration fields have no
+  rnx equivalent here and stay zero (the 8j precedent).
+- `parallel.rs` (204 lines) is only a rayon pool cache (`pool_for`/
+  `with_pool`, pub(crate)) plus tests. The parallel driver entry
+  points live in `opt.rs` (`optimize_lir_parallel[_with_perf_scan]`,
+  `optimize_lir_lib_parallel`, `optimize_lir_impl_parallel`): the
+  parallel impl differs from sequential in shake form (single
+  entry), arc handling (analyze all, then apply all), and dead
+  elimination form (single entry), and Rust's own tests assert the
+  outputs are identical to sequential for every job count. The
+  port drops rayon (prior-slice precedent: `verifyParallel` runs
+  sequentially) and ports the parallel impl literally as serial
+  loops, so receipts and missed records keep the parallel impl's
+  collection order. `lower_parallel` (`lower/parallel.rs`, named
+  deferred whole since 8b) gets the same serial treatment: a
+  `lowerParallel` delegation to `lowerModule` ignoring `jobs`,
+  which is output-identical by the same argument.
+- Test suites in these files: `opt.rs` has four `#[cfg(test)]`
+  modules (the fixpoint/core suite at line 1347 with 10 tests
+  including timing rows, dce/fma tests, and two pipeline tests;
+  `dce_tests` at 3736 covering `eliminate_dead_functions` with 5
+  tests; `single_exit_tests` with 3; `rpo_tests` with 2).
+  `temp_sweep.rs` has none standalone (pipeline fixtures are its
+  surface). `parallel.rs` has 5 tests (nested pool, parallel
+  lower/opt/verify match sequential, and a timing test).
+
+## Phase 8k boundary
+
+In, in land order (the brief's preference order):
+
+1. `tempsweep.rnx` (sorts after `builder.rnx`): `temp_sweep.rs`
+   whole - `SweepShared`/`sweepSharedFromParts`, `freshBuiltin`,
+   `consumingBuiltin`, `aliasRoot`, `calleeMayConsume`,
+   `sweepTemps`, `sweepTempsInner[_WithFacts]`, and
+   `releaseOldSites` with its `ReleaseOldRes` holder (the Rust
+   tuple of maps/sets as parallel arrays). Bitsets ride as
+   `Array<Bool>` flag rows (the 8g precedent); `OwnCat` rides as
+   `Int` codes.
+2. `optpipe.rnx` (sorts after `builder.rnx`): `opt.rs` driver and
+   core - `OptTimings`, `optimizeLir[_Multi][Lib][Timed][WithPerfScan]`
+   and the impl in exact Rust order over the landed passes, the
+   fixpoint core (const walk, fma synthesis/reassoc, branch
+   simplify, prune, compact, dce), the inliner whole
+   (`isInlineCandidate`, `remapInstr`, `shiftTerm`,
+   `inlineCallSites`, `spliceCall` with callee summaries),
+   `eliminateDeadFunctions[Multi]`, `singleExit[InPlace]`, and
+   `rpoOrder` in `cfg.rnx`. Internal fixpoint helpers are exported
+   for the ported test suite (`fixpointFunction`,
+   `fmaSynthesis`, `dce`, `fmaReassocLoops`).
+3. `parpipe.rnx`: `parallel.rs` surface -
+   `optimizeLirParallel[WithPerfScan]`, `optimizeLirLibParallel`
+   (serial ports of the parallel impl), and `lowerParallel`
+   (serial delegation, jobs ignored).
+
+Out: nothing within `compiler/lir/src` if all of the above lands.
+The timing-row and wall-clock assertions in the Rust opt suite
+(`opt_rows_sum_to_pipeline_total`'s duration comparisons) and the
+parallel timing test become gated perf evidence, following the
+8j `AccumTimes` precedent. `lower_parallel`'s own parallel body
+lowering (`lower/parallel.rs`) stays deferred whole behind the
+serial delegation above.
+
+## Phase 8k results (temp_sweep, opt driver/inliner, parallel)
+
+Landed, in land order: `tempsweep.rnx` (4825 lines) -
+`temp_sweep.rs` whole: `SweepShared`/`sweepSharedFromParts`,
+`freshBuiltin`, `consumingBuiltin`, `aliasRoot`,
+`calleeMayConsume`, `sweepTemps`, `sweepTempsInner[WithFacts]`,
+and `releaseOldSites` with the `ReleaseOldRes` holder (the Rust
+tuple of maps/sets as parallel arrays; `OwnCat` as `Int` codes,
+bitsets as `Array<Bool>` rows). `optpipe.rnx` (3311 lines) -
+`opt.rs` driver and core: `OptTimings` (zero duration fields, the
+8j precedent), `optimizeLir[_Multi][Lib][Timed][WithPerfScan]`
+with `optimizeLirImpl` in exact Rust order (shake multi, inliner,
+escape promotion with the blocked set, sroa, accum tracked with
+receipts and missed records, licm, BCE versioning with receipts,
+BCE elision, ARC elision on the same facts, tco, fixpoint core,
+FMA reassociation, temp_sweep over one `SweepShared`,
+`markLocalArc`, dead-function elimination, live-record
+retention, gated perflint), the fixpoint core (`foldConsts`,
+`fmaSynthesis`, `simplifyBranches`, `pruneUnreachable`,
+`compactTrampolines`, `dce`, the const walk with checked
+arithmetic, `fmaReassocLoops`), the inliner whole
+(`isInlineCandidate`, `remapInstr` over every variant,
+`shiftTerm`, callee summaries with slot/arg releasability,
+`spliceCall`, `inlineCallSites`), `eliminateDeadFunctions[Multi]`,
+`singleExit[InPlace]`, and `rpoOrder` appended to `cfg.rnx`.
+`parpipe.rnx` (248 lines): `optimizeLirParallel[WithPerfScan]`
+and `optimizeLirLibParallel` as serial ports of the parallel
+impl (single-entry shake, arc analyze-then-apply, single-entry
+dead elimination, receipts collected then pushed in order), and
+`lowerParallel` as a serial delegation to `lowerModule` ignoring
+`jobs`. `lib.rnx` exports for all of the above. Tests:
+`tests/pass_optpipe.rnx` (1276 lines, 24 new tests; suite is 158
+passing, 134 prior + 24). The Rust `#[cfg(test)]` suites are
+ported 1:1 as always-on tests: opt core (folds chain, level-zero
+identity, prunes constant-false branch, dce sweep cap, dce
+enables FMA, FMA fusion, reassociation fixpoint, three const
+worklist tests, opt-zero shake, timings rows adapted to the
+zero-duration representation), `dce_tests` (4 dead-function
+tests), `single_exit_tests` (3), `rpo_tests` (2), and the
+parallel opt/verify match tests (5 job counts, dump-compared).
+Not ported: `opt_rows_sum_to_pipeline_total`'s wall-clock and
+nonzero-duration assertions (zero-duration `OptTimings`), the
+parallel timing test (becomes the gated perf evidence below),
+and `nested_with_pool_runs` (no pool surface in the serial
+port). `temp_sweep.rs` has no standalone Rust tests, so its
+surface here is the direct `sweepTemps` fixtures below plus the
+full pipeline fixtures.
+
+Equivalence: gated dumps under `target/8k-out/` (`rnx-dumps/` vs
+`rust-dumps/` from a purpose-built oracle in
+`target/8k-out/oracle`, path dependencies on `compiler/lir` and
+`compiler/frontend`; the oracle calls the real `optimize_lir`
+for the pipeline fixtures and the public
+`temp_sweep::sweep_temps` entry point for the sweep fixtures).
+All 15 compared dump files are byte-identical: 10 full-pipeline
+fixtures (dump at pipeline end, verify output, receipts, missed
+records, perf lints, and diagnostics) - `pipe_inlineprobe`
+(Fill inlining; this retires 8j's harness-side inliner
+adaptation, and the 8j `optLike` harness is unchanged), matmul-256,
+float matmul, stencil, inner-alloc, concat accumulators, const
+folding, dead-function elimination, and a pure-arithmetic inline
+candidate - and 5 direct sweep fixtures (before/after dumps and
+verify). Regressions: the 8g, 8h, 8i, and 8j gated harnesses
+re-ran against their stored oracle dumps and are byte-identical
+on every non-perf file (12, 18, 21, and 19 files). The oracle
+cargo target directory was removed after the run; oracle
+sources, fixtures, and dumps stay under `target/8k-out/`.
+
+Perf (full pipeline, largest fixture = lowered matmul-256
+`Main`, 10 iterations, lowering/clone outside the timer, dump
+outside): Rust oracle 7 ms total, rnx (JIT, gated
+`pipelinePerfEvidence`) 134 ms total, roughly 19x slower, in
+line with the 8j accum band (25-50x) and better than it; the
+timed work per iteration is the whole `optimize_lir` pipeline
+on both sides.
+
+Deviations specific to 8k: `slotReleasableFn`/`argReleasableFn`
+read the checked local through `instrReads` (the Rust arms check
+the single source/obj operand of Copy/Cast/AddrOf/GenRef/ARC
+instructions, whose read sets are exactly that operand).
+`ThreadSpawn`/`PoolSubmit`/`PoolParallelFor` optional locals
+read through the nullable payloads, so a closure local of 0
+reads back as absent under the known JIT `Int?` pitfall (the
+8g codegen_hash caveat, unchanged; no fixture exercises it).
+`releaseOldSites` returns parallel arrays in `ReleaseOldRes`
+instead of the Rust `BTreeMap`/`BTreeSet` tuple; map insertion
+order is the Rust sweep order (block, instruction, dst order),
+and overwrites replace in place as a `BTreeMap` does. The
+memoized fresh-return analyses pop their recursion stack by
+writing a sentinel (the `Array.pop()` garbage rule), which is
+invisible to the contains checks. `singleExit` returns the
+input function itself when no merge applies (the Rust
+`Cow::Borrowed` case); the owned case deep-copies blocks and
+locals.
+
+New stage-0 findings: `let mut` does not exist here (plain
+`let` is the mutable binding; `let mut x` parses `mut` as the
+variable name and cascades undefined-variable errors).
+`(dirty & bit) != 0` needs the parentheses: `dirty & bit != 0`
+binds the comparison first and reports a bitwise-on-Bool error.
+A single-line statement case in a statement switch still needs
+an explicit terminator even when the statement is one push or
+assignment. The `RNX_VENDOR_DIR` value must be the absolute
+repo path when the shell working directory is
+`compiler/selfhost` (a `$PWD`-relative value silently points
+at a nonexistent tree and every `sortedKeys` call fails).

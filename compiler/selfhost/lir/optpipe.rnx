@@ -1,0 +1,3311 @@
+//! Optimization pipeline driver and core transforms, ported from
+//! `compiler/lir/src/opt.rs` (phase 8k): the driver assembly in
+//! exact Rust order over the landed passes, the fixpoint core
+//! (const folding, FMA synthesis and reassociation, branch
+//! simplification, unreachable pruning, trampoline compaction,
+//! DCE), the inliner, dead-function elimination, single-exit
+//! normalization, and the parallel-entry wrappers live in
+//! `parpipe.rnx`. `OptTimings` duration fields are zero (the 8j
+//! `AccumTimes` precedent: no `Duration` equivalent here).
+import { Span } from "../diagnostics/lib";
+import {
+    Module,
+    Instr,
+    Terminator,
+    Block,
+    Function,
+    ClassDesc,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    FloatKind,
+    CallData,
+    CallTarget,
+    SwitchCase,
+    CatchBinding,
+    InlineAsmData,
+    AsmOperand,
+    unknownSpan,
+    instrTag,
+    instrSpan,
+    callDataOf,
+    flatSig,
+    lirTypeTag,
+    lirTypeEq,
+    objNameOf,
+    enumIdOf,
+    innerOf,
+    containsStr,
+    TAG_OBJ,
+    TAG_STR,
+    TAG_ARRAY,
+    TAG_ENUM,
+    TAG_ANY,
+    TAG_ERROR,
+    TAG_CLOSURE,
+    TAG_NULL,
+    TAG_F64
+} from "./instr";
+import { Map } from "@std/collections";
+import {
+    instrDst,
+    instrDsts,
+    instrReads,
+    termReads,
+    callErrLocal
+} from "./reads";
+import {
+    DominatorTree,
+    NaturalLoop,
+    CfgSlot,
+    computeDominators,
+    ensureCfgFacts,
+    termTargets,
+    rpoOrder
+} from "./cfg";
+import {
+    shakeModule,
+    shakeModuleMulti
+} from "./reach";
+import {
+    blockedClasses,
+    optimizeStackAllocationsWithBlocked,
+    markLocalArc
+} from "./escape";
+import { scalarReplaceAggregates } from "./sroa";
+import {
+    ACCUM_V1,
+    ACCUM_PEEL
+} from "./loopaccum";
+import {
+    accumulateInterchangeTrackedWithDom
+} from "./perflint";
+import { loopInvariantCodeMotionWithFacts } from "./licm";
+import {
+    versionCountedLoopsTrackedWithFacts,
+    eliminateBoundsChecks
+} from "./loopbce";
+import {
+    analyzeArc,
+    applyArc,
+    eliminateRedundantArc
+} from "./redundant_arc";
+import { optimizeTailCalls } from "./looptco";
+import {
+    SweepShared,
+    sweepSharedFromParts,
+    sweepTempsInnerWithFacts,
+    consumingBuiltin,
+    calleeMayConsume,
+    aliasRoot
+} from "./tempsweep";
+import { lintModuleWithCacheGated } from "./perflint";
+import {
+    ReceiptKind,
+    TransformReceipt,
+    MissedReduction
+} from "./instr";
+
+export class OptTimings {
+    let inline: Int;
+    let escape: Int;
+    let sroa: Int;
+    let licm: Int;
+    let bce: Int;
+    let loopdep: Int;
+    let accum: Int;
+    let arc: Int;
+    let tco: Int;
+    let fixpoint: Int;
+    let sweep: Int;
+    let deadfn: Int;
+    let dom: Int;
+    let perflint: Int;
+
+    init() {
+        this.inline = 0;
+        this.escape = 0;
+        this.sroa = 0;
+        this.licm = 0;
+        this.bce = 0;
+        this.loopdep = 0;
+        this.accum = 0;
+        this.arc = 0;
+        this.tco = 0;
+        this.fixpoint = 0;
+        this.sweep = 0;
+        this.deadfn = 0;
+        this.dom = 0;
+        this.perflint = 0;
+    }
+
+    fn total(): Int {
+        return this.inline + this.escape + this.sroa + this.licm + this.bce + this.loopdep + this.accum + this.arc + this.tco + this.fixpoint + this.sweep + this.deadfn + this.dom + this.perflint;
+    }
+
+    fn subRowNames(): Array<String> {
+        let out: Array<String> = [];
+        out.push("opt_inline");
+        out.push("opt_escape");
+        out.push("opt_sroa");
+        out.push("opt_licm");
+        out.push("opt_bce");
+        out.push("opt_loopdep");
+        out.push("opt_accum");
+        out.push("opt_arc");
+        out.push("opt_tco");
+        out.push("opt_fixpoint");
+        out.push("opt_sweep");
+        out.push("opt_deadfn");
+        out.push("opt_dom");
+        out.push("opt_perflint");
+        return out;
+    }
+}
+
+fn opIntEnsure(vals: Array<Int>, idx: Int, fill: Int): Void {
+    if idx < 0 {
+        return;
+    }
+    while vals.length() <= idx {
+        vals.push(fill);
+    }
+}
+
+fn opIntGet(vals: Array<Int>, idx: Int, fill: Int): Int {
+    if idx < 0 || idx >= vals.length() {
+        return fill;
+    }
+    return vals[idx];
+}
+
+fn opContains(xs: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn opCopyInts(xs: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn opIntsEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn opEmptyInts(): Array<Int> {
+    let out: Array<Int> = [];
+    return out;
+}
+
+fn opTyAt(func: Function, l: Int): LirType {
+    if l < 0 || l >= func.locals.length() {
+        return LirType.Any;
+    }
+    return func.locals[l];
+}
+
+fn opTyTagAt(func: Function, l: Int): Int {
+    if l < 0 || l >= func.locals.length() {
+        return -1;
+    }
+    return lirTypeTag(func.locals[l]);
+}
+
+export class OpArithRes {
+    let has: Bool;
+    let op: ArithOp;
+    let isInt: Bool;
+    let isFastFloat: Bool;
+    let span: Span;
+    let dst: Int;
+    let lhs: Int;
+    let rhs: Int;
+
+    init(has: Bool, op: ArithOp, isInt: Bool, isFastFloat: Bool, span: Span, dst: Int, lhs: Int, rhs: Int) {
+        this.has = has;
+        this.op = op;
+        this.isInt = isInt;
+        this.isFastFloat = isFastFloat;
+        this.span = span;
+        this.dst = dst;
+        this.lhs = lhs;
+        this.rhs = rhs;
+    }
+}
+
+fn opKindInfo(kind: NumKind): OpArithRes {
+    let unk = unknownSpan();
+    switch kind {
+        case.Int: return new OpArithRes(false, ArithOp.Add, true, false, unk, 0, 0, 0);
+        case.UInt: return new OpArithRes(false, ArithOp.Add, false, false, unk, 0, 0, 0);
+        case.Float(fk):
+        let isFast = false;
+        switch fk {
+            case.Fast: isFast = true;
+            case.Strict: pass;
+        }
+        return new OpArithRes(false, ArithOp.Add, false, isFast, unk, 0, 0, 0);
+    }
+}
+
+fn opArithParts(ins: Instr): OpArithRes {
+    switch ins {
+        case.Arith(span, op, kind, dst, lhs, rhs):
+        let info = opKindInfo(kind);
+        return new OpArithRes(true, op, info.isInt, info.isFastFloat, span, dst, lhs, rhs);
+        case.Const(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Copy(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Cast(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Convert(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Fma(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Cmp(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Not(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Neg(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Concat(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ToStr(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Range(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Stride(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayNew(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayPush(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayPop(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayLen(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayGet(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArraySet(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ObjNew(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ObjNewArena(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.StackAlloc(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.EnumNew(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.EnumPayload(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.EnumTag(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Extract(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.AddrOf(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PtrLoad(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PtrStore(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.RangeLo(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.RangeHi(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.RangeStep(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GetField(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GetFieldByName(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.SetField(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.SetFieldByName(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ClosureNew(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Call(_): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GenRefOf(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GenRefEmpty(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GenRefGet(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GenRefInvalidate(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ThreadSpawn(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ThreadJoin(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolInit(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolSubmit(_, _, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolParallelFor(_, _, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolJoin(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolShutdown(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecNew(_, _, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecSplat(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecExtract(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecInsert(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecArith(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecUnary(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecDot(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ReleaseField(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Retain(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Release(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ReleaseAs(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Defer(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.RunDefers(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Assert(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Panic(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.StaticLoad(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.StaticStore(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.InlineAsm(_): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.AsmLabel(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+    }
+}
+
+fn opConstLitOf(ins: Instr): Lit {
+    switch ins {
+        case.Const(_, _, lit): return lit;
+        case.Copy(_, _, _): return Lit.Null;
+        case.Cast(_, _, _): return Lit.Null;
+        case.Convert(_, _, _, _): return Lit.Null;
+        case.Arith(_, _, _, _, _, _): return Lit.Null;
+        case.Fma(_, _, _, _, _): return Lit.Null;
+        case.Cmp(_, _, _, _, _, _): return Lit.Null;
+        case.Not(_, _, _): return Lit.Null;
+        case.Neg(_, _, _, _): return Lit.Null;
+        case.Concat(_, _, _, _): return Lit.Null;
+        case.ToStr(_, _, _): return Lit.Null;
+        case.Range(_, _, _, _, _): return Lit.Null;
+        case.Stride(_, _, _, _): return Lit.Null;
+        case.ArrayNew(_, _, _, _): return Lit.Null;
+        case.ArrayPush(_, _, _, _): return Lit.Null;
+        case.ArrayPop(_, _, _): return Lit.Null;
+        case.ArrayLen(_, _, _): return Lit.Null;
+        case.ArrayGet(_, _, _, _, _, _): return Lit.Null;
+        case.ArraySet(_, _, _, _, _, _): return Lit.Null;
+        case.ObjNew(_, _, _, _): return Lit.Null;
+        case.ObjNewArena(_, _, _, _, _): return Lit.Null;
+        case.StackAlloc(_, _, _, _): return Lit.Null;
+        case.EnumNew(_, _, _, _, _): return Lit.Null;
+        case.EnumPayload(_, _, _, _): return Lit.Null;
+        case.EnumTag(_, _, _): return Lit.Null;
+        case.Extract(_, _, _, _, _): return Lit.Null;
+        case.AddrOf(_, _, _): return Lit.Null;
+        case.PtrLoad(_, _, _, _): return Lit.Null;
+        case.PtrStore(_, _, _, _): return Lit.Null;
+        case.RangeLo(_, _, _): return Lit.Null;
+        case.RangeHi(_, _, _): return Lit.Null;
+        case.RangeStep(_, _, _): return Lit.Null;
+        case.GetField(_, _, _, _): return Lit.Null;
+        case.GetFieldByName(_, _, _, _): return Lit.Null;
+        case.SetField(_, _, _, _): return Lit.Null;
+        case.SetFieldByName(_, _, _, _): return Lit.Null;
+        case.ClosureNew(_, _, _, _, _, _): return Lit.Null;
+        case.Call(_): return Lit.Null;
+        case.GenRefOf(_, _, _): return Lit.Null;
+        case.GenRefEmpty(_, _): return Lit.Null;
+        case.GenRefGet(_, _, _): return Lit.Null;
+        case.GenRefInvalidate(_, _): return Lit.Null;
+        case.ThreadSpawn(_, _, _, _, _): return Lit.Null;
+        case.ThreadJoin(_, _, _): return Lit.Null;
+        case.PoolInit(_, _, _, _): return Lit.Null;
+        case.PoolSubmit(_, _, _, _, _, _, _): return Lit.Null;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return Lit.Null;
+        case.PoolJoin(_, _): return Lit.Null;
+        case.PoolShutdown(_, _): return Lit.Null;
+        case.VecNew(_, _, _, _, _, _, _): return Lit.Null;
+        case.VecSplat(_, _, _, _): return Lit.Null;
+        case.VecExtract(_, _, _, _): return Lit.Null;
+        case.VecInsert(_, _, _, _, _): return Lit.Null;
+        case.VecArith(_, _, _, _, _, _): return Lit.Null;
+        case.VecUnary(_, _, _, _): return Lit.Null;
+        case.VecDot(_, _, _, _): return Lit.Null;
+        case.ReleaseField(_, _, _, _): return Lit.Null;
+        case.Retain(_, _, _): return Lit.Null;
+        case.Release(_, _, _): return Lit.Null;
+        case.ReleaseAs(_, _, _, _): return Lit.Null;
+        case.Defer(_, _): return Lit.Null;
+        case.RunDefers(_, _): return Lit.Null;
+        case.Assert(_, _, _): return Lit.Null;
+        case.Panic(_, _): return Lit.Null;
+        case.StaticLoad(_, _, _): return Lit.Null;
+        case.StaticStore(_, _, _): return Lit.Null;
+        case.InlineAsm(_): return Lit.Null;
+        case.AsmLabel(_, _): return Lit.Null;
+    }
+}
+
+fn opCopyParts(ins: Instr): OpArithRes {
+    switch ins {
+        case.Copy(span, dst, src): return new OpArithRes(true, ArithOp.Add, false, false, span, dst, src, 0);
+        case.Cast(span, dst, src): return new OpArithRes(true, ArithOp.Add, false, false, span, dst, src, 0);
+        case.Const(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Convert(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Arith(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Fma(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Cmp(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Not(span, dst, src): return new OpArithRes(true, ArithOp.Add, false, false, span, dst, src, 0);
+        case.Neg(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Concat(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ToStr(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Range(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Stride(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayNew(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayPush(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayPop(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayLen(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArrayGet(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ArraySet(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ObjNew(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ObjNewArena(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.StackAlloc(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.EnumNew(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.EnumPayload(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.EnumTag(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Extract(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.AddrOf(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PtrLoad(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PtrStore(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.RangeLo(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.RangeHi(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.RangeStep(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GetField(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GetFieldByName(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.SetField(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.SetFieldByName(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ClosureNew(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Call(_): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GenRefOf(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GenRefEmpty(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GenRefGet(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.GenRefInvalidate(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ThreadSpawn(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ThreadJoin(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolInit(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolSubmit(_, _, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolParallelFor(_, _, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolJoin(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.PoolShutdown(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecNew(_, _, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecSplat(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecExtract(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecInsert(_, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecArith(_, _, _, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecUnary(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.VecDot(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ReleaseField(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Retain(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Release(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.ReleaseAs(_, _, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Defer(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.RunDefers(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Assert(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.Panic(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.StaticLoad(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.StaticStore(_, _, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.InlineAsm(_): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+        case.AsmLabel(_, _): return new OpArithRes(false, ArithOp.Add, false, false, unknownSpan(), 0, 0, 0);
+    }
+}
+
+fn opCvGetKind(kinds: Array<Int>, local: Int): Int {
+    return opIntGet(kinds, local, 0);
+}
+
+fn opCvSet(kinds: Array<Int>, vals: Array<Int>, local: Int, kind: Int, v: Int): Void {
+    if local < 0 {
+        return;
+    }
+    opIntEnsure(kinds, local, 0);
+    opIntEnsure(vals, local, 0);
+    kinds[local] = kind;
+    vals[local] = v;
+}
+
+fn opCvRemove(kinds: Array<Int>, local: Int): Void {
+    if local >= 0 && local < kinds.length() {
+        kinds[local] = 0;
+    }
+}
+
+fn opCvFillNone(kinds: Array<Int>): Void {
+    let i = 0;
+    while i < kinds.length() {
+        kinds[i] = 0;
+        i = i + 1;
+    }
+}
+
+fn opIsIntZero(local: Int, kinds: Array<Int>, vals: Array<Int>): Bool {
+    return opCvGetKind(kinds, local) == 1 && opIntGet(vals, local, 0) == 0;
+}
+
+fn opIsIntOne(local: Int, kinds: Array<Int>, vals: Array<Int>): Bool {
+    return opCvGetKind(kinds, local) == 1 && opIntGet(vals, local, 0) == 1;
+}
+
+fn opIsIntMinusOne(local: Int, kinds: Array<Int>, vals: Array<Int>): Bool {
+    return opCvGetKind(kinds, local) == 1 && opIntGet(vals, local, 0) == -1;
+}
+
+export class OpConstRes {
+    let has: Bool;
+    let value: Int;
+
+    init(has: Bool, value: Int) {
+        this.has = has;
+        this.value = value;
+    }
+}
+
+fn opArithShr(a0: Int, k: Int): Int {
+    let a = a0;
+    let i = 0;
+    while i < k {
+        if a >= 0 {
+            a = a / 2;
+        } else {
+            a = -(((-a) + 1) / 2);
+        }
+        i = i + 1;
+    }
+    return a;
+}
+
+fn opArithConst(op: ArithOp, a: Int, b: Int): OpConstRes {
+    switch op {
+        case.Add:
+        let r = a + b;
+        if (b > 0 && r < a) || (b < 0 && r > a) {
+            return new OpConstRes(false, 0);
+        }
+        return new OpConstRes(true, r);
+        case.Sub:
+        let r2 = a - b;
+        if (b < 0 && r2 < a) || (b > 0 && r2 > a) {
+            return new OpConstRes(false, 0);
+        }
+        return new OpConstRes(true, r2);
+        case.Mul:
+        if a == 0 || b == 0 {
+            return new OpConstRes(true, 0);
+        }
+        if a == 1 {
+            return new OpConstRes(true, b);
+        }
+        if b == 1 {
+            return new OpConstRes(true, a);
+        }
+        let r3 = a * b;
+        if r3 / a != b {
+            return new OpConstRes(false, 0);
+        }
+        return new OpConstRes(true, r3);
+        case.Div:
+        if b == 0 {
+            return new OpConstRes(false, 0);
+        }
+        return new OpConstRes(true, a / b);
+        case.Mod:
+        if b == 0 {
+            return new OpConstRes(false, 0);
+        }
+        return new OpConstRes(true, a % b);
+        case.BitAnd: return new OpConstRes(true, a & b);
+        case.BitOr: return new OpConstRes(true, a | b);
+        case.BitXor: return new OpConstRes(true, a ^ b);
+        case.Shl:
+        let k1 = b & 63;
+        if k1 < 0 {
+            return new OpConstRes(true, a);
+        }
+        return new OpConstRes(true, a << k1);
+        case.Shr:
+        let k2 = b & 63;
+        if k2 < 0 {
+            return new OpConstRes(true, a);
+        }
+        return new OpConstRes(true, opArithShr(a, k2));
+        case.Zshr:
+        let k3 = b & 63;
+        if k3 < 0 {
+            return new OpConstRes(true, a);
+        }
+        if k3 == 0 {
+            return new OpConstRes(true, a);
+        }
+        if a >= 0 {
+            return new OpConstRes(true, opArithShr(a, k3));
+        }
+        let shifted = opArithShr(a, k3);
+        let mask = -1;
+        let mi = 0;
+        while mi < 64 - k3 {
+            mask = mask * 2;
+            mi = mi + 1;
+        }
+        return new OpConstRes(true, shifted | mask);
+    }
+}
+
+fn opIdentityCopy(op: ArithOp, lhs: Int, rhs: Int, kinds: Array<Int>, vals: Array<Int>): Int {
+    switch op {
+        case.Add:
+        if opIsIntZero(rhs, kinds, vals) {
+            return lhs;
+        }
+        if opIsIntZero(lhs, kinds, vals) {
+            return rhs;
+        }
+        return -1;
+        case.Sub:
+        if opIsIntZero(rhs, kinds, vals) {
+            return lhs;
+        }
+        return -1;
+        case.Mul:
+        if opIsIntOne(rhs, kinds, vals) {
+            return lhs;
+        }
+        if opIsIntOne(lhs, kinds, vals) {
+            return rhs;
+        }
+        return -1;
+        case.Div:
+        if opIsIntOne(rhs, kinds, vals) {
+            return lhs;
+        }
+        return -1;
+        case.BitAnd:
+        if opIsIntMinusOne(rhs, kinds, vals) {
+            return lhs;
+        }
+        if opIsIntMinusOne(lhs, kinds, vals) {
+            return rhs;
+        }
+        return -1;
+        case.BitOr:
+        if opIsIntZero(rhs, kinds, vals) {
+            return lhs;
+        }
+        if opIsIntZero(lhs, kinds, vals) {
+            return rhs;
+        }
+        return -1;
+        case.BitXor:
+        if opIsIntZero(rhs, kinds, vals) {
+            return lhs;
+        }
+        if opIsIntZero(lhs, kinds, vals) {
+            return rhs;
+        }
+        return -1;
+        case.Mod: return -1;
+        case.Shl: return -1;
+        case.Shr: return -1;
+        case.Zshr: return -1;
+    }
+}
+
+fn opCmpResult(op: CmpOp, a: Int, b: Int): Bool {
+    switch op {
+        case.Eq: return a == b;
+        case.NotEq: return a != b;
+        case.Lt: return a < b;
+        case.LtEq: return a <= b;
+        case.Gt: return a > b;
+        case.GtEq: return a >= b;
+    }
+}
+
+fn trackConst(ins: Instr, kinds: Array<Int>, vals: Array<Int>): Void {
+    let tag = instrTag(ins);
+    if tag == 1 {
+        let dst = instrDst(ins);
+        let lit = opConstLitOf(ins);
+        switch lit {
+            case.Int(n):
+            opCvSet(kinds, vals, dst, 1, n);
+            pass;
+            case.Bool(bv):
+            if bv {
+                opCvSet(kinds, vals, dst, 2, 1);
+            } else {
+                opCvSet(kinds, vals, dst, 2, 0);
+            }
+            pass;
+            case.UInt(_):
+            opCvRemove(kinds, dst);
+            pass;
+            case.Float(_, _):
+            opCvRemove(kinds, dst);
+            pass;
+            case.Str(_):
+            opCvRemove(kinds, dst);
+            pass;
+            case.Null:
+            opCvRemove(kinds, dst);
+            pass;
+        }
+    } else if tag == 2 {
+        let parts = opCopyParts(ins);
+        let sk = opCvGetKind(kinds, parts.lhs);
+        if sk == 1 || sk == 2 {
+            opCvSet(kinds, vals, parts.dst, sk, opIntGet(vals, parts.lhs, 0));
+        } else {
+            opCvRemove(kinds, parts.dst);
+        }
+    } else if tag == 3 {
+        let partsD = opCopyParts(ins);
+        opCvRemove(kinds, partsD.dst);
+    } else if tag == 9000 || tag == 62 {
+        opCvFillNone(kinds);
+    } else {
+        let d = instrDst(ins);
+        if d >= 0 {
+            opCvRemove(kinds, d);
+        }
+    }
+}
+
+export class OpFoldRes {
+    let changed: Bool;
+    let ins: Instr;
+
+    init(changed: Bool, ins: Instr) {
+        this.changed = changed;
+        this.ins = ins;
+    }
+}
+
+fn foldInstr(ins: Instr, kinds: Array<Int>, vals: Array<Int>): OpFoldRes {
+    let changed = false;
+    let out = ins;
+    let tag = instrTag(ins);
+    if tag == 2 {
+        let parts = opCopyParts(ins);
+        let sk = opCvGetKind(kinds, parts.lhs);
+        if sk == 1 {
+            out = Instr.Const(parts.span, parts.dst, Lit.Int(opIntGet(vals, parts.lhs, 0)));
+            changed = true;
+        } else if sk == 2 {
+            let bv = opIntGet(vals, parts.lhs, 0) != 0;
+            out = Instr.Const(parts.span, parts.dst, Lit.Bool(bv));
+            changed = true;
+        }
+    } else if tag == 5 {
+        let ap = opArithParts(ins);
+        if ap.isInt {
+            let lk = opCvGetKind(kinds, ap.lhs);
+            let rk = opCvGetKind(kinds, ap.rhs);
+            let folded = new OpConstRes(false, 0);
+            let haveFold = false;
+            let foldVal = 0;
+            if lk == 1 && rk == 1 {
+                let res = opArithConst(ap.op, opIntGet(vals, ap.lhs, 0), opIntGet(vals, ap.rhs, 0));
+                if res.has {
+                    haveFold = true;
+                    foldVal = res.value;
+                }
+            }
+            if haveFold {
+                out = Instr.Const(ap.span, ap.dst, Lit.Int(foldVal));
+                changed = true;
+            } else {
+                let isSub = false;
+                switch ap.op {
+                    case.Sub:
+                    isSub = true;
+                    pass;
+                    case.Add: pass;
+                    case.Mul: pass;
+                    case.Div: pass;
+                    case.Mod: pass;
+                    case.BitAnd: pass;
+                    case.BitOr: pass;
+                    case.BitXor: pass;
+                    case.Shl: pass;
+                    case.Shr: pass;
+                    case.Zshr: pass;
+                }
+                let isMod = false;
+                switch ap.op {
+                    case.Mod:
+                    isMod = true;
+                    pass;
+                    case.Add: pass;
+                    case.Sub: pass;
+                    case.Mul: pass;
+                    case.Div: pass;
+                    case.BitAnd: pass;
+                    case.BitOr: pass;
+                    case.BitXor: pass;
+                    case.Shl: pass;
+                    case.Shr: pass;
+                    case.Zshr: pass;
+                }
+                let isMul = false;
+                switch ap.op {
+                    case.Mul:
+                    isMul = true;
+                    pass;
+                    case.Add: pass;
+                    case.Sub: pass;
+                    case.Div: pass;
+                    case.Mod: pass;
+                    case.BitAnd: pass;
+                    case.BitOr: pass;
+                    case.BitXor: pass;
+                    case.Shl: pass;
+                    case.Shr: pass;
+                    case.Zshr: pass;
+                }
+                if ap.lhs == ap.rhs && isSub {
+                    out = Instr.Const(ap.span, ap.dst, Lit.Int(0));
+                    changed = true;
+                } else if isMod && opIsIntOne(ap.rhs, kinds, vals) {
+                    out = Instr.Const(ap.span, ap.dst, Lit.Int(0));
+                    changed = true;
+                } else if isMul && (opIsIntZero(ap.lhs, kinds, vals) || opIsIntZero(ap.rhs, kinds, vals)) {
+                    out = Instr.Const(ap.span, ap.dst, Lit.Int(0));
+                    changed = true;
+                } else {
+                    let srcId = opIdentityCopy(ap.op, ap.lhs, ap.rhs, kinds, vals);
+                    if srcId >= 0 {
+                        out = Instr.Copy(ap.span, ap.dst, srcId);
+                        changed = true;
+                    }
+                }
+            }
+            let unusedFold = folded;
+            pass;
+        }
+    } else if tag == 7 {
+        let cp = opCmpParts(ins);
+        if cp.isInt {
+            let lk2 = opCvGetKind(kinds, cp.lhs);
+            let rk2 = opCvGetKind(kinds, cp.rhs);
+            if lk2 == 1 && rk2 == 1 {
+                let v = opCmpResult(cp.op, opIntGet(vals, cp.lhs, 0), opIntGet(vals, cp.rhs, 0));
+                out = Instr.Const(cp.span, cp.dst, Lit.Bool(v));
+                changed = true;
+            }
+        }
+    } else if tag == 8 {
+        let np = opCopyParts(ins);
+        if opCvGetKind(kinds, np.lhs) == 2 {
+            let bv2 = opIntGet(vals, np.lhs, 0) == 0;
+            out = Instr.Const(np.span, np.dst, Lit.Bool(bv2));
+            changed = true;
+        }
+    }
+    trackConst(out, kinds, vals);
+    return new OpFoldRes(changed, out);
+}
+
+export class OpCmpRes {
+    let has: Bool;
+    let op: CmpOp;
+    let isInt: Bool;
+    let span: Span;
+    let dst: Int;
+    let lhs: Int;
+    let rhs: Int;
+
+    init(has: Bool, op: CmpOp, isInt: Bool, span: Span, dst: Int, lhs: Int, rhs: Int) {
+        this.has = has;
+        this.op = op;
+        this.isInt = isInt;
+        this.span = span;
+        this.dst = dst;
+        this.lhs = lhs;
+        this.rhs = rhs;
+    }
+}
+
+fn opCmpParts(ins: Instr): OpCmpRes {
+    switch ins {
+        case.Cmp(span, op, kind, dst, lhs, rhs):
+        let info = opKindInfo(kind);
+        return new OpCmpRes(true, op, info.isInt, span, dst, lhs, rhs);
+        case.Const(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Copy(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Cast(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Convert(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Arith(_, _, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Fma(_, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Not(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Neg(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Concat(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ToStr(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Range(_, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Stride(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ArrayNew(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ArrayPush(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ArrayPop(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ArrayLen(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ArrayGet(_, _, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ArraySet(_, _, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ObjNew(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ObjNewArena(_, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.StackAlloc(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.EnumNew(_, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.EnumPayload(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.EnumTag(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Extract(_, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.AddrOf(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.PtrLoad(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.PtrStore(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.RangeLo(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.RangeHi(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.RangeStep(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.GetField(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.GetFieldByName(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.SetField(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.SetFieldByName(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ClosureNew(_, _, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Call(_): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.GenRefOf(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.GenRefEmpty(_, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.GenRefGet(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.GenRefInvalidate(_, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ThreadSpawn(_, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ThreadJoin(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.PoolInit(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.PoolSubmit(_, _, _, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.PoolParallelFor(_, _, _, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.PoolJoin(_, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.PoolShutdown(_, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.VecNew(_, _, _, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.VecSplat(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.VecExtract(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.VecInsert(_, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.VecArith(_, _, _, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.VecUnary(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.VecDot(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ReleaseField(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Retain(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Release(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.ReleaseAs(_, _, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Defer(_, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.RunDefers(_, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Assert(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.Panic(_, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.StaticLoad(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.StaticStore(_, _, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.InlineAsm(_): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+        case.AsmLabel(_, _): return new OpCmpRes(false, CmpOp.Eq, false, unknownSpan(), 0, 0, 0);
+    }
+}
+
+export class ConstWalkRes {
+    let endsKind: Array<Array<Int>>;
+    let endsVal: Array<Array<Int>>;
+    let changed: Bool;
+
+    init(endsKind: Array<Array<Int>>, endsVal: Array<Array<Int>>, changed: Bool) {
+        this.endsKind = endsKind;
+        this.endsVal = endsVal;
+        this.changed = changed;
+    }
+}
+
+fn constWalk(f: Function, foldIt: Bool): ConstWalkRes {
+    let nblocks = f.blocks.length();
+    let preds: Array<Array<Int>> = [];
+    let pi0 = 0;
+    while pi0 < nblocks {
+        let row: Array<Int> = [];
+        preds.push(row);
+        pi0 = pi0 + 1;
+    }
+    let bi0 = 0;
+    while bi0 < nblocks {
+        let targets = termTargets(f.blocks[bi0].term);
+        let ti = 0;
+        while ti < targets.length() {
+            let t = targets[ti];
+            if t >= 0 && t < preds.length() {
+                preds[t].push(bi0);
+            }
+            ti = ti + 1;
+        }
+        bi0 = bi0 + 1;
+    }
+    let nlocals = f.locals.length();
+    let exitsKind: Array<Array<Int>> = [];
+    let exitsVal: Array<Array<Int>> = [];
+    let ei = 0;
+    while ei < nblocks {
+        let krow: Array<Int> = [];
+        let vrow: Array<Int> = [];
+        let li = 0;
+        while li < nlocals {
+            krow.push(0);
+            vrow.push(0);
+            li = li + 1;
+        }
+        exitsKind.push(krow);
+        exitsVal.push(vrow);
+        ei = ei + 1;
+    }
+    let queue: Array<Int> = [];
+    let queued: Array<Bool> = [];
+    let qi = 0;
+    while qi < nblocks {
+        queue.push(qi);
+        queued.push(true);
+        qi = qi + 1;
+    }
+    let changed = false;
+    let head = 0;
+    while head < queue.length() {
+        let i = queue[head];
+        head = head + 1;
+        queued[i] = false;
+        let knownKind: Array<Int> = [];
+        let knownVal: Array<Int> = [];
+        let usePred = preds[i].length() == 1 && preds[i][0] != i && preds[i][0] < i;
+        if usePred {
+            let pk = exitsKind[preds[i][0]];
+            let pv = exitsVal[preds[i][0]];
+            let ci = 0;
+            while ci < nlocals {
+                knownKind.push(pk[ci]);
+                knownVal.push(pv[ci]);
+                ci = ci + 1;
+            }
+        } else {
+            let ci2 = 0;
+            while ci2 < nlocals {
+                knownKind.push(0);
+                knownVal.push(0);
+                ci2 = ci2 + 1;
+            }
+        }
+        let ii = 0;
+        while ii < f.blocks[i].instrs.length() {
+            if foldIt {
+                let res = foldInstr(f.blocks[i].instrs[ii], knownKind, knownVal);
+                f.blocks[i].instrs[ii] = res.ins;
+                if res.changed {
+                    changed = true;
+                }
+            } else {
+                trackConst(f.blocks[i].instrs[ii], knownKind, knownVal);
+            }
+            ii = ii + 1;
+        }
+        if !opIntsEq(knownKind, exitsKind[i]) || !opIntsEq(knownVal, exitsVal[i]) {
+            exitsKind[i] = opCopyInts(knownKind);
+            exitsVal[i] = opCopyInts(knownVal);
+            let targets2 = termTargets(f.blocks[i].term);
+            let ti2 = 0;
+            while ti2 < targets2.length() {
+                let s = targets2[ti2];
+                if s >= 0 && s < queued.length() && !queued[s] {
+                    queued[s] = true;
+                    queue.push(s);
+                }
+                ti2 = ti2 + 1;
+            }
+        }
+    }
+    return new ConstWalkRes(exitsKind, exitsVal, changed);
+}
+
+fn foldConsts(f: Function): Bool {
+    return constWalk(f, true).changed;
+}
+
+export class OpBrIfRes {
+    let has: Bool;
+    let cond: Int;
+    let thenB: Int;
+    let elseB: Int;
+
+    init(has: Bool, cond: Int, thenB: Int, elseB: Int) {
+        this.has = has;
+        this.cond = cond;
+        this.thenB = thenB;
+        this.elseB = elseB;
+    }
+}
+
+fn opBrIfOf(term: Terminator): OpBrIfRes {
+    switch term {
+        case.BrIf(_, cond, tb, eb): return new OpBrIfRes(true, cond, tb, eb);
+        case.Ret(_): return new OpBrIfRes(false, 0, 0, 0);
+        case.Br(_): return new OpBrIfRes(false, 0, 0, 0);
+        case.BrErr(_, _, _, _, _, _): return new OpBrIfRes(false, 0, 0, 0);
+        case.Switch(_, _, _, _): return new OpBrIfRes(false, 0, 0, 0);
+        case.Throw(_, _, _): return new OpBrIfRes(false, 0, 0, 0);
+        case.Rethrow(_, _, _, _): return new OpBrIfRes(false, 0, 0, 0);
+        case.Unreachable(_): return new OpBrIfRes(false, 0, 0, 0);
+    }
+}
+
+fn simplifyBranches(f: Function): Bool {
+    let ends = constWalk(f, false);
+    let changed = false;
+    let i = 0;
+    while i < f.blocks.length() {
+        let br = opBrIfOf(f.blocks[i].term);
+        if br.has {
+            let k = opCvGetKind(ends.endsKind[i], br.cond);
+            if k == 2 && opIntGet(ends.endsVal[i], br.cond, 0) == 1 {
+                f.blocks[i].term = Terminator.Br(br.thenB);
+                changed = true;
+            } else if k == 2 && opIntGet(ends.endsVal[i], br.cond, 0) == 0 {
+                f.blocks[i].term = Terminator.Br(br.elseB);
+                changed = true;
+            }
+        }
+        i = i + 1;
+    }
+    return changed;
+}
+
+export class OpTermRes {
+    let term: Terminator;
+    let changed: Bool;
+
+    init(term: Terminator, changed: Bool) {
+        this.term = term;
+        this.changed = changed;
+    }
+}
+
+fn opMapTarget(map: Array<Int>, b: Int): Int {
+    if b >= 0 && b < map.length() {
+        return map[b];
+    }
+    return b;
+}
+
+fn opRemapTerm(term: Terminator, map: Array<Int>): OpTermRes {
+    switch term {
+        case.Ret(vals): return new OpTermRes(Terminator.Ret(vals), false);
+        case.Unreachable(span): return new OpTermRes(Terminator.Unreachable(span), false);
+        case.Br(t):
+        let nt = opMapTarget(map, t);
+        return new OpTermRes(Terminator.Br(nt), nt != t);
+        case.BrIf(span, cond, tb, eb):
+        let ntb = opMapTarget(map, tb);
+        let neb = opMapTarget(map, eb);
+        return new OpTermRes(Terminator.BrIf(span, cond, ntb, neb), ntb != tb || neb != eb);
+        case.BrErr(span, err, catchBb, bind, nextBb, depth):
+        let ncb = opMapTarget(map, catchBb);
+        let nnb = opMapTarget(map, nextBb);
+        return new OpTermRes(Terminator.BrErr(span, err, ncb, bind, nnb, depth), ncb != catchBb || nnb != nextBb);
+        case.Switch(span, scrut, cases, defaultBb):
+        let ncases: Array<SwitchCase> = [];
+        let ch = false;
+        let ci = 0;
+        while ci < cases.length() {
+            let nb = opMapTarget(map, cases[ci].bb);
+            if nb != cases[ci].bb {
+                ch = true;
+            }
+            ncases.push(new SwitchCase(cases[ci].pat, nb));
+            ci = ci + 1;
+        }
+        let nd = opMapTarget(map, defaultBb);
+        if nd != defaultBb {
+            ch = true;
+        }
+        return new OpTermRes(Terminator.Switch(span, scrut, ncases, nd), ch);
+        case.Throw(span, src, catchB):
+        if catchB != null {
+            let cb = catchB as CatchBinding;
+            let nb2 = opMapTarget(map, cb.bb);
+            return new OpTermRes(Terminator.Throw(span, src, new CatchBinding(nb2, cb.local, cb.depth)), nb2 != cb.bb);
+        }
+        let noneBind: CatchBinding? = null;
+        return new OpTermRes(Terminator.Throw(span, src, noneBind), false);
+        case.Rethrow(span, err, catchBb2, depth2):
+        let nr = opMapTarget(map, catchBb2);
+        return new OpTermRes(Terminator.Rethrow(span, err, nr, depth2), nr != catchBb2);
+    }
+}
+
+fn pruneUnreachable(f: Function): Bool {
+    let n = f.blocks.length();
+    if n == 0 {
+        return false;
+    }
+    let seen: Array<Bool> = [];
+    let stackArr: Array<Int> = [];
+    let si0 = 0;
+    while si0 < n {
+        seen.push(false);
+        stackArr.push(0);
+        si0 = si0 + 1;
+    }
+    let sp = 0;
+    seen[0] = true;
+    stackArr[0] = 0;
+    sp = 1;
+    while sp > 0 {
+        sp = sp - 1;
+        let b = stackArr[sp];
+        let targets = termTargets(f.blocks[b].term);
+        let ti = 0;
+        while ti < targets.length() {
+            let t = targets[ti];
+            if t >= 0 && t < n && !seen[t] {
+                seen[t] = true;
+                if sp >= stackArr.length() {
+                    stackArr.push(t);
+                } else {
+                    stackArr[sp] = t;
+                }
+                sp = sp + 1;
+            }
+            ti = ti + 1;
+        }
+    }
+    let all = true;
+    let ai = 0;
+    while ai < n {
+        if !seen[ai] {
+            all = false;
+        }
+        ai = ai + 1;
+    }
+    if all {
+        return false;
+    }
+    let map: Array<Int> = [];
+    let kept: Array<Block> = [];
+    let bi = 0;
+    while bi < n {
+        map.push(-1);
+        if seen[bi] {
+            map[bi] = kept.length();
+            kept.push(f.blocks[bi]);
+        }
+        bi = bi + 1;
+    }
+    let ki = 0;
+    while ki < kept.length() {
+        kept[ki].term = opRemapTerm(kept[ki].term, map).term;
+        ki = ki + 1;
+    }
+    f.blocks = kept;
+    return true;
+}
+
+fn opBrTarget(term: Terminator): Int {
+    switch term {
+        case.Br(t): return t;
+        case.Ret(_): return -1;
+        case.BrIf(_, _, _, _): return -1;
+        case.BrErr(_, _, _, _, _, _): return -1;
+        case.Switch(_, _, _, _): return -1;
+        case.Throw(_, _, _): return -1;
+        case.Rethrow(_, _, _, _): return -1;
+        case.Unreachable(_): return -1;
+    }
+}
+
+fn opFollowRedirect(redirect: Array<Int>, cur0: Int): Int {
+    let cur = cur0;
+    let steps = 0;
+    while cur >= 0 && cur < redirect.length() {
+        let nxt = redirect[cur];
+        if nxt >= 0 && nxt != cur {
+            cur = nxt;
+            steps = steps + 1;
+            if steps > redirect.length() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    return cur;
+}
+
+fn compactTrampolines(f: Function): Bool {
+    let n = f.blocks.length();
+    let direct: Array<Int> = [];
+    let bi = 0;
+    while bi < n {
+        direct.push(-1);
+        bi = bi + 1;
+    }
+    let bj = 0;
+    while bj < n {
+        let t = opBrTarget(f.blocks[bj].term);
+        if t >= 0 && f.blocks[bj].instrs.length() == 0 && t != bj {
+            direct[bj] = t;
+        }
+        bj = bj + 1;
+    }
+    let any = false;
+    let ai = 0;
+    while ai < n {
+        if direct[ai] >= 0 {
+            any = true;
+        }
+        ai = ai + 1;
+    }
+    if !any {
+        return false;
+    }
+    let redirect: Array<Int> = [];
+    let ri0 = 0;
+    while ri0 < n {
+        redirect.push(-1);
+        ri0 = ri0 + 1;
+    }
+    let bk = 0;
+    while bk < n {
+        if direct[bk] >= 0 {
+            let resolved = opFollowRedirect(redirect, direct[bk]);
+            if resolved != bk {
+                redirect[bk] = resolved;
+            }
+        }
+        bk = bk + 1;
+    }
+    let map: Array<Int> = [];
+    let mi = 0;
+    while mi < n {
+        map.push(opFollowRedirect(redirect, mi));
+        mi = mi + 1;
+    }
+    let changed = false;
+    let ci = 0;
+    while ci < f.blocks.length() {
+        let res = opRemapTerm(f.blocks[ci].term, map);
+        f.blocks[ci].term = res.term;
+        if res.changed {
+            changed = true;
+        }
+        ci = ci + 1;
+    }
+    return changed;
+}
+
+fn opUseCounts(f: Function, uses: Array<Int>): Void {
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let ii = 0;
+        while ii < f.blocks[bi].instrs.length() {
+            let reads: Array<Int> = [];
+            instrReads(f.blocks[bi].instrs[ii], reads);
+            let ri = 0;
+            while ri < reads.length() {
+                let l = reads[ri];
+                opIntEnsure(uses, l, 0);
+                if l >= 0 {
+                    uses[l] = uses[l] + 1;
+                }
+                ri = ri + 1;
+            }
+            ii = ii + 1;
+        }
+        let treads: Array<Int> = [];
+        termReads(f.blocks[bi].term, treads);
+        let ti = 0;
+        while ti < treads.length() {
+            let l2 = treads[ti];
+            opIntEnsure(uses, l2, 0);
+            if l2 >= 0 {
+                uses[l2] = uses[l2] + 1;
+            }
+            ti = ti + 1;
+        }
+        bi = bi + 1;
+    }
+}
+
+fn opIsAddOp(op: ArithOp): Bool {
+    switch op {
+        case.Add: return true;
+        case.Sub: return false;
+        case.Mul: return false;
+        case.Div: return false;
+        case.Mod: return false;
+        case.BitAnd: return false;
+        case.BitOr: return false;
+        case.BitXor: return false;
+        case.Shl: return false;
+        case.Shr: return false;
+        case.Zshr: return false;
+    }
+}
+
+fn opIsMulOp(op: ArithOp): Bool {
+    switch op {
+        case.Mul: return true;
+        case.Add: return false;
+        case.Sub: return false;
+        case.Div: return false;
+        case.Mod: return false;
+        case.BitAnd: return false;
+        case.BitOr: return false;
+        case.BitXor: return false;
+        case.Shl: return false;
+        case.Shr: return false;
+        case.Zshr: return false;
+    }
+}
+
+fn opIsSubOp(op: ArithOp): Bool {
+    switch op {
+        case.Sub: return true;
+        case.Add: return false;
+        case.Mul: return false;
+        case.Div: return false;
+        case.Mod: return false;
+        case.BitAnd: return false;
+        case.BitOr: return false;
+        case.BitXor: return false;
+        case.Shl: return false;
+        case.Shr: return false;
+        case.Zshr: return false;
+    }
+}
+
+fn fmaSynthesis(f: Function): Bool {
+    let uses: Array<Int> = [];
+    opUseCounts(f, uses);
+    let changed = false;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let defMap: Array<Int> = [];
+        let ii0 = 0;
+        while ii0 < f.blocks[bi].instrs.length() {
+            let d = instrDst(f.blocks[bi].instrs[ii0]);
+            if d >= 0 {
+                opIntEnsure(defMap, d, -1);
+                defMap[d] = ii0;
+            }
+            ii0 = ii0 + 1;
+        }
+        let at = 0;
+        while at < f.blocks[bi].instrs.length() {
+            let ins = f.blocks[bi].instrs[at];
+            let ap = opArithParts(ins);
+            if ap.has && opIsAddOp(ap.op) && ap.isFastFloat {
+                let tt = ap.lhs;
+                let cc = ap.rhs;
+                let mCand = -1;
+                let cCand = -1;
+                if opIntGet(uses, tt, 0) == 1 {
+                    mCand = tt;
+                    cCand = cc;
+                } else if opIntGet(uses, cc, 0) == 1 {
+                    mCand = cc;
+                    cCand = tt;
+                }
+                if mCand >= 0 && ap.dst != mCand {
+                    let mi = opIntGet(defMap, mCand, -1);
+                    if mi >= 0 && mi < at {
+                        let mp = opArithParts(f.blocks[bi].instrs[mi]);
+                        if mp.has && opIsMulOp(mp.op) && mp.isFastFloat && mp.dst == mCand {
+                            f.blocks[bi].instrs[at] = Instr.Fma(ap.span, ap.dst, mp.lhs, mp.rhs, cCand);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            at = at + 1;
+        }
+        bi = bi + 1;
+    }
+    return changed;
+}
+
+fn opSoleHome(defBlock: Array<Int>, multi: Array<Bool>, l: Int): Int {
+    let i = 0;
+    while i < multi.length() {
+        if l == i && multi[i] {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return opIntGet(defBlock, l, -1);
+}
+
+fn fmaReassocLoops(f: Function, loops: Array<NaturalLoop>): Bool {
+    let changed = false;
+    let uses: Array<Int> = [];
+    opUseCounts(f, uses);
+    let defBlock: Array<Int> = [];
+    let multi: Array<Bool> = [];
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let ii = 0;
+        while ii < f.blocks[bi].instrs.length() {
+            let d = instrDst(f.blocks[bi].instrs[ii]);
+            if d >= 0 {
+                opIntEnsure(defBlock, d, -1);
+                while multi.length() <= d {
+                    multi.push(false);
+                }
+                if defBlock[d] >= 0 {
+                    multi[d] = true;
+                }
+                defBlock[d] = bi;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    let fired = true;
+    while fired {
+        fired = false;
+        let li = 0;
+        while li < loops.length() {
+            let lp = loops[li];
+            let members = lp.blocks.iterList();
+            let mbi = 0;
+            while mbi < members.length() {
+                let cbi = members[mbi];
+                let at = 0;
+                while at < f.blocks[cbi].instrs.length() {
+                    let ins = f.blocks[cbi].instrs[at];
+                    let ap = opArithParts(ins);
+                    if ap.has && opIsAddOp(ap.op) && ap.isFastFloat {
+                        let tt = ap.lhs;
+                        let cc0 = ap.rhs;
+                        let mCand = -1;
+                        let cCand = -1;
+                        if opIntGet(uses, tt, 0) == 1 {
+                            mCand = tt;
+                            cCand = cc0;
+                        } else if opIntGet(uses, cc0, 0) == 1 {
+                            mCand = cc0;
+                            cCand = tt;
+                        }
+                        if mCand >= 0 && ap.dst != mCand {
+                            let sbi = opSoleHome(defBlock, multi, mCand);
+                            if sbi == cbi && sbi >= 0 {
+                                let subHas = false;
+                                let subA = 0;
+                                let subB = 0;
+                                let si = 0;
+                                while si < f.blocks[sbi].instrs.length() && !subHas {
+                                    if instrDst(f.blocks[sbi].instrs[si]) == mCand {
+                                        let sp = opArithParts(f.blocks[sbi].instrs[si]);
+                                        if sp.has && opIsSubOp(sp.op) && sp.isFastFloat {
+                                            subHas = true;
+                                            subA = sp.lhs;
+                                            subB = sp.rhs;
+                                        }
+                                    }
+                                    si = si + 1;
+                                }
+                                if subHas {
+                                    let cHome = opSoleHome(defBlock, multi, cCand);
+                                    let cOut = cHome >= 0 && !lp.blocks.containsB(cHome);
+                                    let aHome = opSoleHome(defBlock, multi, subA);
+                                    let aIn = aHome >= 0 && lp.blocks.containsB(aHome);
+                                    let bHome = opSoleHome(defBlock, multi, subB);
+                                    let bIn = bHome >= 0 && lp.blocks.containsB(bHome);
+                                    if cOut && (aIn || bIn) && cCand < subA {
+                                        let t2 = f.locals.length();
+                                        let miPos = at;
+                                        let pi3 = 0;
+                                        while pi3 < f.blocks[cbi].instrs.length() {
+                                            if instrDst(f.blocks[cbi].instrs[pi3]) == mCand {
+                                                miPos = pi3;
+                                                break;
+                                            }
+                                            pi3 = pi3 + 1;
+                                        }
+                                        f.blocks[cbi].instrs[miPos] = Instr.Arith(ap.span, ArithOp.Sub, NumKind.Float(FloatKind.Fast), t2, cCand, subB);
+                                        f.blocks[cbi].instrs[at] = Instr.Arith(ap.span, ArithOp.Add, NumKind.Float(FloatKind.Fast), ap.dst, t2, subA);
+                                        f.locals.push(LirType.F64(FloatKind.Fast));
+                                        if mCand >= 0 && mCand < uses.length() {
+                                            uses[mCand] = uses[mCand] - 1;
+                                        }
+                                        opIntEnsure(uses, t2, 0);
+                                        uses[t2] = uses[t2] + 1;
+                                        if mCand >= 0 && mCand < defBlock.length() {
+                                            defBlock[mCand] = -1;
+                                        }
+                                        opIntEnsure(defBlock, t2, -1);
+                                        defBlock[t2] = cbi;
+                                        changed = true;
+                                        fired = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    at = at + 1;
+                }
+                mbi = mbi + 1;
+            }
+            li = li + 1;
+        }
+    }
+    return changed;
+}
+
+fn opIsPure(ins: Instr): Bool {
+    let tag = instrTag(ins);
+    return tag == 1 || tag == 2 || tag == 3 || tag == 5 || tag == 6 || tag == 7 || tag == 8 || tag == 9 || tag == 4 || tag == 22;
+}
+
+fn dce(f: Function): Bool {
+    let readsSet: Array<Bool> = [];
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let ii = 0;
+        while ii < f.blocks[bi].instrs.length() {
+            let reads: Array<Int> = [];
+            instrReads(f.blocks[bi].instrs[ii], reads);
+            let ri = 0;
+            while ri < reads.length() {
+                let l = reads[ri];
+                if l >= 0 {
+                    while readsSet.length() <= l {
+                        readsSet.push(false);
+                    }
+                    readsSet[l] = true;
+                }
+                ri = ri + 1;
+            }
+            ii = ii + 1;
+        }
+        let treads: Array<Bool> = [];
+        let tr: Array<Int> = [];
+        termReads(f.blocks[bi].term, tr);
+        let ti = 0;
+        while ti < tr.length() {
+            let l2 = tr[ti];
+            if l2 >= 0 {
+                while readsSet.length() <= l2 {
+                    readsSet.push(false);
+                }
+                readsSet[l2] = true;
+            }
+            ti = ti + 1;
+        }
+        bi = bi + 1;
+    }
+    let changed = false;
+    let bj = 0;
+    while bj < f.blocks.length() {
+        let kept: Array<Instr> = [];
+        let ii2 = 0;
+        while ii2 < f.blocks[bj].instrs.length() {
+            let ins = f.blocks[bj].instrs[ii2];
+            let keep = true;
+            if opIsPure(ins) {
+                let d = instrDst(ins);
+                if d >= 0 {
+                    keep = d < readsSet.length() && readsSet[d];
+                }
+            }
+            if keep {
+                kept.push(ins);
+            }
+            ii2 = ii2 + 1;
+        }
+        if kept.length() != f.blocks[bj].instrs.length() {
+            changed = true;
+        }
+        f.blocks[bj].instrs = kept;
+        bj = bj + 1;
+    }
+    return changed;
+}
+
+fn opRunPass(idx: Int, f: Function): Bool {
+    if idx == 0 {
+        return foldConsts(f);
+    }
+    if idx == 1 {
+        return fmaSynthesis(f);
+    }
+    if idx == 2 {
+        return simplifyBranches(f);
+    }
+    if idx == 3 {
+        return pruneUnreachable(f);
+    }
+    if idx == 4 {
+        return compactTrampolines(f);
+    }
+    return dce(f);
+}
+
+fn opPow2(i: Int): Int {
+    let r = 1;
+    let j = 0;
+    while j < i {
+        r = r * 2;
+        j = j + 1;
+    }
+    return r;
+}
+
+fn fixpointFunction(f: Function): Void {
+    let dependents: Array<Int> = [39, 34, 63, 63, 29, 50];
+    let dirty = 63;
+    let sweep = 0;
+    while sweep < 10 {
+        if dirty == 0 {
+            break;
+        }
+        let i = 0;
+        while i < 6 {
+            let bit = opPow2(i);
+            if (dirty & bit) != 0 {
+                dirty = dirty & (63 ^ bit);
+                if opRunPass(i, f) {
+                    let dep = dependents[i];
+                    let j = 0;
+                    while j < 6 {
+                        if (dep & opPow2(j)) != 0 {
+                            dirty = dirty | opPow2(j);
+                        }
+                        j = j + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        sweep = sweep + 1;
+    }
+}
+
+fn opTermKind(term: Terminator): Int {
+    switch term {
+        case.Ret(_): return 0;
+        case.Br(_): return 1;
+        case.BrIf(_, _, _, _): return 2;
+        case.BrErr(_, _, _, _, _, _): return 3;
+        case.Switch(_, _, _, _): return 4;
+        case.Throw(_, _, _): return 5;
+        case.Rethrow(_, _, _, _): return 6;
+        case.Unreachable(_): return 7;
+    }
+}
+
+fn opRetValsOf(term: Terminator): Array<Int> {
+    switch term {
+        case.Ret(vals): return vals;
+        case.Br(_): return opEmptyInts();
+        case.BrIf(_, _, _, _): return opEmptyInts();
+        case.BrErr(_, _, _, _, _, _): return opEmptyInts();
+        case.Switch(_, _, _, _): return opEmptyInts();
+        case.Throw(_, _, _): return opEmptyInts();
+        case.Rethrow(_, _, _, _): return opEmptyInts();
+        case.Unreachable(_): return opEmptyInts();
+    }
+}
+
+fn isInlineCandidate(func: Function): Bool {
+    if func.throwsFlag || func.naked || func.targetFeatures.length() > 0 {
+        return false;
+    }
+    let count = 0;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let tag = instrTag(func.blocks[bi].instrs[ii]);
+            if tag == 38 || tag == 63 || tag == 64 || tag == 9000 || tag == 62 {
+                return false;
+            }
+            count = count + 1;
+            if count > 16 {
+                return false;
+            }
+            ii = ii + 1;
+        }
+        let tk = opTermKind(func.blocks[bi].term);
+        if tk != 0 && tk != 1 && tk != 2 && tk != 4 {
+            return false;
+        }
+        bi = bi + 1;
+    }
+    return true;
+}
+
+fn opRemapList(xs: Array<Int>, base: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(base + xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn opRemapCallData(call: CallData, base: Int): CallData {
+    let dsts = opRemapList(call.dsts, base);
+    let args = opRemapList(call.args, base);
+    let e = callErrLocal(call);
+    if e >= 0 {
+        return CallData.withErr(call.span, dsts, base + e, call.target, args);
+    }
+    let noErr: Int? = null;
+    return new CallData(call.span, dsts, noErr, call.target, args);
+}
+
+fn opRemapAsmOperand(op: AsmOperand, base: Int): AsmOperand {
+    switch op {
+        case.Reg(idx, reg, src, outv, kind): return AsmOperand.Reg(base + idx, reg, base + src, base + outv, kind);
+        case.Imm(src): return AsmOperand.Imm(base + src);
+        case.Mem(addr): return AsmOperand.Mem(base + addr);
+        case.Sym(name): return AsmOperand.Sym(name);
+        case.Label(name): return AsmOperand.Label(name);
+    }
+}
+
+fn remapInstr(ins: Instr, base: Int): Instr {
+    switch ins {
+        case.Const(span, dst, lit): return Instr.Const(span, base + dst, lit);
+        case.Copy(span, dst, src): return Instr.Copy(span, base + dst, base + src);
+        case.Cast(span, dst, src): return Instr.Cast(span, base + dst, base + src);
+        case.Convert(span, dst, src, kind): return Instr.Convert(span, base + dst, base + src, kind);
+        case.Arith(span, op, kind, dst, lhs, rhs): return Instr.Arith(span, op, kind, base + dst, base + lhs, base + rhs);
+        case.Fma(span, dst, a, b, c): return Instr.Fma(span, base + dst, base + a, base + b, base + c);
+        case.Cmp(span, op, kind, dst, lhs, rhs): return Instr.Cmp(span, op, kind, base + dst, base + lhs, base + rhs);
+        case.Not(span, dst, src): return Instr.Not(span, base + dst, base + src);
+        case.Neg(span, kind, dst, src): return Instr.Neg(span, kind, base + dst, base + src);
+        case.Concat(span, dst, lhs, rhs): return Instr.Concat(span, base + dst, base + lhs, base + rhs);
+        case.ToStr(span, dst, src): return Instr.ToStr(span, base + dst, base + src);
+        case.Range(span, dst, lo, hi, inclusive): return Instr.Range(span, base + dst, base + lo, base + hi, inclusive);
+        case.Stride(span, dst, range, step): return Instr.Stride(span, base + dst, base + range, base + step);
+        case.ArrayNew(span, dst, cap, elemSize): return Instr.ArrayNew(span, base + dst, cap, elemSize);
+        case.ArrayPush(span, arr, value, elemSize): return Instr.ArrayPush(span, base + arr, base + value, elemSize);
+        case.ArrayPop(span, dst, arr): return Instr.ArrayPop(span, base + dst, base + arr);
+        case.ArrayLen(span, dst, arr): return Instr.ArrayLen(span, base + dst, base + arr);
+        case.ArrayGet(span, dst, arr, index, elemSize, unchecked): return Instr.ArrayGet(span, base + dst, base + arr, base + index, elemSize, unchecked);
+        case.ArraySet(span, arr, index, value, elemSize, unchecked): return Instr.ArraySet(span, base + arr, base + index, base + value, elemSize, unchecked);
+        case.ObjNew(span, dst, klass, instanceSize): return Instr.ObjNew(span, base + dst, klass, instanceSize);
+        case.ObjNewArena(span, dst, arena, klass, instanceSize): return Instr.ObjNewArena(span, base + dst, base + arena, klass, instanceSize);
+        case.StackAlloc(span, dst, klass, instanceSize): return Instr.StackAlloc(span, base + dst, klass, instanceSize);
+        case.EnumNew(span, dst, enu, variant, payload): return Instr.EnumNew(span, base + dst, enu, variant, opRemapList(payload, base));
+        case.EnumPayload(span, dst, scrut, index): return Instr.EnumPayload(span, base + dst, base + scrut, index);
+        case.EnumTag(span, dst, scrut): return Instr.EnumTag(span, base + dst, base + scrut);
+        case.Extract(span, dst, baseL, index, field): return Instr.Extract(span, base + dst, base + baseL, index, field);
+        case.AddrOf(span, dst, src): return Instr.AddrOf(span, base + dst, base + src);
+        case.PtrLoad(span, dst, ptr, volatile): return Instr.PtrLoad(span, base + dst, base + ptr, volatile);
+        case.PtrStore(span, ptr, val, volatile): return Instr.PtrStore(span, base + ptr, base + val, volatile);
+        case.RangeLo(span, dst, range): return Instr.RangeLo(span, base + dst, base + range);
+        case.RangeHi(span, dst, range): return Instr.RangeHi(span, base + dst, base + range);
+        case.RangeStep(span, dst, range): return Instr.RangeStep(span, base + dst, base + range);
+        case.GetField(span, dst, obj, field): return Instr.GetField(span, base + dst, base + obj, field);
+        case.GetFieldByName(span, dst, obj, field): return Instr.GetFieldByName(span, base + dst, base + obj, field);
+        case.SetField(span, obj, field, value): return Instr.SetField(span, base + obj, field, base + value);
+        case.SetFieldByName(span, obj, field, value): return Instr.SetFieldByName(span, base + obj, field, base + value);
+        case.ClosureNew(span, dst, fnId, captures, decay, decayThis): return Instr.ClosureNew(span, base + dst, fnId, opRemapList(captures, base), decay, decayThis);
+        case.Call(call): return Instr.Call(opRemapCallData(call, base));
+        case.GenRefOf(span, dst, obj): return Instr.GenRefOf(span, base + dst, base + obj);
+        case.GenRefEmpty(span, dst): return Instr.GenRefEmpty(span, base + dst);
+        case.GenRefGet(span, dst, gref): return Instr.GenRefGet(span, base + dst, base + gref);
+        case.GenRefInvalidate(span, obj): return Instr.GenRefInvalidate(span, base + obj);
+        case.ThreadSpawn(span, dst, fnId, closure, retTag):
+        if closure != null {
+            let cv = closure as Int;
+            let remapped: Int? = base + cv;
+            return Instr.ThreadSpawn(span, base + dst, fnId, remapped, retTag);
+        }
+        let noneC: Int? = null;
+        return Instr.ThreadSpawn(span, base + dst, fnId, noneC, retTag);
+        case.ThreadJoin(span, dst, handle): return Instr.ThreadJoin(span, base + dst, base + handle);
+        case.PoolInit(span, dst, id, workers): return Instr.PoolInit(span, base + dst, base + id, base + workers);
+        case.PoolSubmit(span, dst, pool, fnId, arg, closure, retTag):
+        let argR: Int? = null;
+        if arg != null {
+            argR = base + (arg as Int);
+        }
+        let closR: Int? = null;
+        if closure != null {
+            closR = base + (closure as Int);
+        }
+        return Instr.PoolSubmit(span, base + dst, base + pool, fnId, argR, closR, retTag);
+        case.PoolParallelFor(span, pool, start, end, chunk, fnId, closure):
+        let closR2: Int? = null;
+        if closure != null {
+            closR2 = base + (closure as Int);
+        }
+        return Instr.PoolParallelFor(span, base + pool, base + start, base + end, base + chunk, fnId, closR2);
+        case.PoolJoin(span, pool): return Instr.PoolJoin(span, base + pool);
+        case.PoolShutdown(span, pool): return Instr.PoolShutdown(span, base + pool);
+        case.VecNew(span, dst, kind, x, y, z, w): return Instr.VecNew(span, base + dst, kind, base + x, base + y, base + z, base + w);
+        case.VecSplat(span, dst, kind, val): return Instr.VecSplat(span, base + dst, kind, base + val);
+        case.VecExtract(span, dst, vec, lane): return Instr.VecExtract(span, base + dst, base + vec, base + lane);
+        case.VecInsert(span, dst, vec, lane, val): return Instr.VecInsert(span, base + dst, base + vec, lane, base + val);
+        case.VecArith(span, dst, op, kind, lhs, rhs): return Instr.VecArith(span, base + dst, op, kind, base + lhs, base + rhs);
+        case.VecUnary(span, dst, op, src): return Instr.VecUnary(span, base + dst, op, base + src);
+        case.VecDot(span, dst, lhs, rhs): return Instr.VecDot(span, base + dst, base + lhs, base + rhs);
+        case.ReleaseField(span, obj, field, local): return Instr.ReleaseField(span, base + obj, field, local);
+        case.Retain(span, obj, local): return Instr.Retain(span, base + obj, local);
+        case.Release(span, obj, local): return Instr.Release(span, base + obj, local);
+        case.ReleaseAs(span, obj, klass, local): return Instr.ReleaseAs(span, base + obj, klass, local);
+        case.Defer(span, body):
+        let newBody: Array<Instr> = [];
+        let bi2 = 0;
+        while bi2 < body.length() {
+            newBody.push(remapInstr(body[bi2], base));
+            bi2 = bi2 + 1;
+        }
+        return Instr.Defer(span, newBody);
+        case.RunDefers(span, keep): return Instr.RunDefers(span, keep);
+        case.Assert(span, cond, message): return Instr.Assert(span, base + cond, base + message);
+        case.Panic(span, message): return Instr.Panic(span, base + message);
+        case.StaticLoad(span, dst, slot): return Instr.StaticLoad(span, base + dst, slot);
+        case.StaticStore(span, slot, src): return Instr.StaticStore(span, slot, base + src);
+        case.InlineAsm(data):
+        let ops: Array<AsmOperand> = [];
+        let oi2 = 0;
+        while oi2 < data.operands.length() {
+            ops.push(opRemapAsmOperand(data.operands[oi2], base));
+            oi2 = oi2 + 1;
+        }
+        return Instr.InlineAsm(new InlineAsmData(data.span, data.arch, data.mnemonic, ops, data.implicitTail));
+        case.AsmLabel(span, name): return Instr.AsmLabel(span, name);
+    }
+}
+
+fn shiftTerm(term: Terminator, blockBase: Int, localBase: Int): Terminator {
+    switch term {
+        case.Ret(vals): return Terminator.Ret(opRemapList(vals, localBase));
+        case.Br(t): return Terminator.Br(blockBase + t);
+        case.BrIf(span, cond, tb, eb): return Terminator.BrIf(span, localBase + cond, blockBase + tb, blockBase + eb);
+        case.BrErr(span, err, catchBb, bind, nextBb, depth): return Terminator.BrErr(span, localBase + err, blockBase + catchBb, localBase + bind, blockBase + nextBb, depth);
+        case.Switch(span, scrut, cases, defaultBb):
+        let ncases: Array<SwitchCase> = [];
+        let ci = 0;
+        while ci < cases.length() {
+            ncases.push(new SwitchCase(cases[ci].pat, blockBase + cases[ci].bb));
+            ci = ci + 1;
+        }
+        return Terminator.Switch(span, localBase + scrut, ncases, blockBase + defaultBb);
+        case.Throw(span, src, catchB):
+        if catchB != null {
+            let cb = catchB as CatchBinding;
+            return Terminator.Throw(span, localBase + src, new CatchBinding(blockBase + cb.bb, localBase + cb.local, cb.depth));
+        }
+        let noneB: CatchBinding? = null;
+        return Terminator.Throw(span, localBase + src, noneB);
+        case.Rethrow(span, err, catchBb, depth): return Terminator.Rethrow(span, localBase + err, blockBase + catchBb, depth);
+        case.Unreachable(span): return Terminator.Unreachable(span);
+    }
+}
+
+export class OpInstrRes {
+    let has: Bool;
+    let ins: Instr;
+
+    init(has: Bool, ins: Instr) {
+        this.has = has;
+        this.ins = ins;
+    }
+}
+
+fn uniqueDefInstr(func: Function, local: Int): OpInstrRes {
+    let dummy = Instr.Const(unknownSpan(), -1, Lit.Null);
+    let foundIns = dummy;
+    let has = false;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins = func.blocks[bi].instrs[ii];
+            let dsts: Array<Int> = [];
+            instrDsts(ins, dsts);
+            if opContains(dsts, local) {
+                if has {
+                    return new OpInstrRes(false, dummy);
+                }
+                has = true;
+                foundIns = ins;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return new OpInstrRes(has, foundIns);
+}
+
+fn copyIsMixedTy(dstTy: LirType, srcTy: LirType): Bool {
+    let dt = lirTypeTag(dstTy);
+    let st = lirTypeTag(srcTy);
+    let pairFalse = (dt == TAG_OBJ && st == TAG_OBJ) || (dt == TAG_STR && st == TAG_STR) || (dt == TAG_ARRAY && st == TAG_ARRAY) || (dt == TAG_ENUM && st == TAG_ENUM) || (dt == TAG_OBJ && st == TAG_ANY) || (dt == TAG_ANY && st == TAG_OBJ) || (dt == TAG_ARRAY && st == TAG_ANY) || (dt == TAG_ANY && st == TAG_ARRAY) || (dt == TAG_ENUM && st == TAG_ANY) || (dt == TAG_ANY && st == TAG_ENUM) || (dt == TAG_OBJ && st == TAG_NULL) || (dt == TAG_ARRAY && st == TAG_NULL) || (dt == TAG_ENUM && st == TAG_NULL) || (dt == TAG_NULL && st == TAG_ENUM);
+    if pairFalse {
+        return false;
+    }
+    if dt == TAG_OBJ || st == TAG_OBJ {
+        return true;
+    }
+    if dt == TAG_ARRAY || st == TAG_ARRAY {
+        return true;
+    }
+    if dt == TAG_ENUM || st == TAG_ENUM {
+        return true;
+    }
+    return false;
+}
+
+fn isMovePairTy(paramTy: LirType, argTy: LirType): Bool {
+    let pt = lirTypeTag(paramTy);
+    let at = lirTypeTag(argTy);
+    return (pt == TAG_OBJ && at == TAG_OBJ) || (pt == TAG_ARRAY && at == TAG_ARRAY) || (pt == TAG_ENUM && at == TAG_ENUM);
+}
+
+fn aliasesRetInliner(aTy: LirType, bTy: LirType): Bool {
+    let ta = lirTypeTag(aTy);
+    let tb = lirTypeTag(bTy);
+    if ta == TAG_OBJ && tb == TAG_OBJ {
+        return objNameOf(aTy) == objNameOf(bTy);
+    }
+    if ta == TAG_STR && tb == TAG_STR {
+        return true;
+    }
+    if ta == TAG_ARRAY && tb == TAG_ARRAY {
+        return lirTypeEq(innerOf(aTy), innerOf(bTy));
+    }
+    if ta == TAG_ENUM && tb == TAG_ENUM {
+        return enumIdOf(aTy) == enumIdOf(bTy);
+    }
+    if ta == TAG_CLOSURE && tb == TAG_CLOSURE {
+        return true;
+    }
+    return false;
+}
+
+fn heapSlotOwnedTypeOp(classIndex: Map<String, Int>, classes: Array<ClassDesc>, ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_OBJ {
+        let ci = classIndex.get(objNameOf(ty));
+        if ci != null {
+            let civ = ci as Int;
+            if civ >= 0 && civ < classes.length() {
+                return !classes[civ].isStruct;
+            }
+        }
+        return false;
+    }
+    return tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_CLOSURE;
+}
+
+export class CalleeLocalFact {
+    let defBlock: Int;
+    let owning: Bool;
+    let explicit: Bool;
+    let escaping: Bool;
+    let defs: Int;
+    let typeOk: Bool;
+
+    init(typeOk: Bool) {
+        this.defBlock = -1;
+        this.owning = false;
+        this.explicit = false;
+        this.escaping = false;
+        this.defs = 0;
+        this.typeOk = typeOk;
+    }
+}
+
+export class CalleeSummary {
+    let retSlots: Array<LirType>;
+    let dominators: DominatorTree;
+    let slotReleasable: Array<Bool>;
+    let argReleasable: Array<Bool>;
+    let localFacts: Array<CalleeLocalFact>;
+    let nParams: Int;
+    let instrCount: Int;
+
+    init(retSlots: Array<LirType>, domTree: DominatorTree, slotReleasable: Array<Bool>, argReleasable: Array<Bool>, localFacts: Array<CalleeLocalFact>, nParams: Int, instrCount: Int) {
+        this.retSlots = retSlots;
+        this.dominators = domTree;
+        this.slotReleasable = slotReleasable;
+        this.argReleasable = argReleasable;
+        this.localFacts = localFacts;
+        this.nParams = nParams;
+        this.instrCount = instrCount;
+    }
+}
+
+fn opHeapTy(ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    return tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_ANY || tag == TAG_ERROR || tag == TAG_CLOSURE;
+}
+
+fn opOwningProducer(ins: Instr, local: Int): Bool {
+    let tag = instrTag(ins);
+    if tag == 20 || tag == 14 || tag == 23 || tag == 37 || tag == 10 || tag == 11 {
+        return instrDst(ins) == local;
+    }
+    return false;
+}
+
+fn opReleaseObjOnly(ins: Instr): Int {
+    switch ins {
+        case.Release(_, obj, _): return obj;
+        case.Const(_, _, _): return -1;
+        case.Copy(_, _, _): return -1;
+        case.Cast(_, _, _): return -1;
+        case.Convert(_, _, _, _): return -1;
+        case.Arith(_, _, _, _, _, _): return -1;
+        case.Fma(_, _, _, _, _): return -1;
+        case.Cmp(_, _, _, _, _, _): return -1;
+        case.Not(_, _, _): return -1;
+        case.Neg(_, _, _, _): return -1;
+        case.Concat(_, _, _, _): return -1;
+        case.ToStr(_, _, _): return -1;
+        case.Range(_, _, _, _, _): return -1;
+        case.Stride(_, _, _, _): return -1;
+        case.ArrayNew(_, _, _, _): return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArrayPop(_, _, _): return -1;
+        case.ArrayLen(_, _, _): return -1;
+        case.ArrayGet(_, _, _, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.ObjNew(_, _, _, _): return -1;
+        case.ObjNewArena(_, _, _, _, _): return -1;
+        case.StackAlloc(_, _, _, _): return -1;
+        case.EnumNew(_, _, _, _, _): return -1;
+        case.EnumPayload(_, _, _, _): return -1;
+        case.EnumTag(_, _, _): return -1;
+        case.Extract(_, _, _, _, _): return -1;
+        case.AddrOf(_, _, _): return -1;
+        case.PtrLoad(_, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.RangeLo(_, _, _): return -1;
+        case.RangeHi(_, _, _): return -1;
+        case.RangeStep(_, _, _): return -1;
+        case.GetField(_, _, _, _): return -1;
+        case.GetFieldByName(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.ClosureNew(_, _, _, _, _, _): return -1;
+        case.Call(_): return -1;
+        case.GenRefOf(_, _, _): return -1;
+        case.GenRefEmpty(_, _): return -1;
+        case.GenRefGet(_, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.ThreadSpawn(_, _, _, _, _): return -1;
+        case.ThreadJoin(_, _, _): return -1;
+        case.PoolInit(_, _, _, _): return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.VecNew(_, _, _, _, _, _, _): return -1;
+        case.VecSplat(_, _, _, _): return -1;
+        case.VecExtract(_, _, _, _): return -1;
+        case.VecInsert(_, _, _, _, _): return -1;
+        case.VecArith(_, _, _, _, _, _): return -1;
+        case.VecUnary(_, _, _, _): return -1;
+        case.VecDot(_, _, _, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Retain(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.Defer(_, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticLoad(_, _, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+    }
+}
+
+fn slotReleasableFn(module: Module, calleeFn: Function, param: Int): Bool {
+    let ty = LirType.Any;
+    if param >= 0 && param < calleeFn.params.length() {
+        if !heapSlotOwnedTypeOp(module.classIndex, module.classes, calleeFn.params[param]) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let bi = 0;
+    while bi < calleeFn.blocks.length() {
+        let ii = 0;
+        while ii < calleeFn.blocks[bi].instrs.length() {
+            let ins = calleeFn.blocks[bi].instrs[ii];
+            let tag = instrTag(ins);
+            if tag == 38 || tag == 43 || tag == 46 || tag == 47 {
+                return false;
+            }
+            let dsts: Array<Int> = [];
+            instrDsts(ins, dsts);
+            if opContains(dsts, param) {
+                return false;
+            }
+            if tag == 2 || tag == 3 || tag == 27 || tag == 39 || tag == 42 || tag == 41 || tag == 58 || tag == 59 || tag == 60 {
+                let reads: Array<Int> = [];
+                instrReads(ins, reads);
+                if opContains(reads, param) {
+                    return false;
+                }
+            }
+            if tag == 9000 {
+                let body = opDeferBodyLocal(ins);
+                let ni = 0;
+                while ni < body.length() {
+                    let nested = body[ni];
+                    let nreads: Array<Int> = [];
+                    instrReads(nested, nreads);
+                    if opContains(nreads, param) {
+                        return false;
+                    }
+                    let ndsts: Array<Int> = [];
+                    instrDsts(nested, ndsts);
+                    if opContains(ndsts, param) {
+                        return false;
+                    }
+                    ni = ni + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        let treads: Array<Int> = [];
+        termReads(calleeFn.blocks[bi].term, treads);
+        if opContains(treads, param) {
+            return false;
+        }
+        bi = bi + 1;
+    }
+    return true;
+}
+
+fn opDeferBodyLocal(ins: Instr): Array<Instr> {
+    switch ins {
+        case.Defer(_, body):
+        let copied: Array<Instr> = [];
+        let i = 0;
+        while i < body.length() {
+            copied.push(body[i]);
+            i = i + 1;
+        }
+        return copied;
+        case.Const(_, _, _): return opEmptyInstrs();
+        case.Copy(_, _, _): return opEmptyInstrs();
+        case.Cast(_, _, _): return opEmptyInstrs();
+        case.Convert(_, _, _, _): return opEmptyInstrs();
+        case.Arith(_, _, _, _, _, _): return opEmptyInstrs();
+        case.Fma(_, _, _, _, _): return opEmptyInstrs();
+        case.Cmp(_, _, _, _, _, _): return opEmptyInstrs();
+        case.Not(_, _, _): return opEmptyInstrs();
+        case.Neg(_, _, _, _): return opEmptyInstrs();
+        case.Concat(_, _, _, _): return opEmptyInstrs();
+        case.ToStr(_, _, _): return opEmptyInstrs();
+        case.Range(_, _, _, _, _): return opEmptyInstrs();
+        case.Stride(_, _, _, _): return opEmptyInstrs();
+        case.ArrayNew(_, _, _, _): return opEmptyInstrs();
+        case.ArrayPush(_, _, _, _): return opEmptyInstrs();
+        case.ArrayPop(_, _, _): return opEmptyInstrs();
+        case.ArrayLen(_, _, _): return opEmptyInstrs();
+        case.ArrayGet(_, _, _, _, _, _): return opEmptyInstrs();
+        case.ArraySet(_, _, _, _, _, _): return opEmptyInstrs();
+        case.ObjNew(_, _, _, _): return opEmptyInstrs();
+        case.ObjNewArena(_, _, _, _, _): return opEmptyInstrs();
+        case.StackAlloc(_, _, _, _): return opEmptyInstrs();
+        case.EnumNew(_, _, _, _, _): return opEmptyInstrs();
+        case.EnumPayload(_, _, _, _): return opEmptyInstrs();
+        case.EnumTag(_, _, _): return opEmptyInstrs();
+        case.Extract(_, _, _, _, _): return opEmptyInstrs();
+        case.AddrOf(_, _, _): return opEmptyInstrs();
+        case.PtrLoad(_, _, _, _): return opEmptyInstrs();
+        case.PtrStore(_, _, _, _): return opEmptyInstrs();
+        case.RangeLo(_, _, _): return opEmptyInstrs();
+        case.RangeHi(_, _, _): return opEmptyInstrs();
+        case.RangeStep(_, _, _): return opEmptyInstrs();
+        case.GetField(_, _, _, _): return opEmptyInstrs();
+        case.GetFieldByName(_, _, _, _): return opEmptyInstrs();
+        case.SetField(_, _, _, _): return opEmptyInstrs();
+        case.SetFieldByName(_, _, _, _): return opEmptyInstrs();
+        case.ClosureNew(_, _, _, _, _, _): return opEmptyInstrs();
+        case.Call(_): return opEmptyInstrs();
+        case.GenRefOf(_, _, _): return opEmptyInstrs();
+        case.GenRefEmpty(_, _): return opEmptyInstrs();
+        case.GenRefGet(_, _, _): return opEmptyInstrs();
+        case.GenRefInvalidate(_, _): return opEmptyInstrs();
+        case.ThreadSpawn(_, _, _, _, _): return opEmptyInstrs();
+        case.ThreadJoin(_, _, _): return opEmptyInstrs();
+        case.PoolInit(_, _, _, _): return opEmptyInstrs();
+        case.PoolSubmit(_, _, _, _, _, _, _): return opEmptyInstrs();
+        case.PoolParallelFor(_, _, _, _, _, _, _): return opEmptyInstrs();
+        case.PoolJoin(_, _): return opEmptyInstrs();
+        case.PoolShutdown(_, _): return opEmptyInstrs();
+        case.VecNew(_, _, _, _, _, _, _): return opEmptyInstrs();
+        case.VecSplat(_, _, _, _): return opEmptyInstrs();
+        case.VecExtract(_, _, _, _): return opEmptyInstrs();
+        case.VecInsert(_, _, _, _, _): return opEmptyInstrs();
+        case.VecArith(_, _, _, _, _, _): return opEmptyInstrs();
+        case.VecUnary(_, _, _, _): return opEmptyInstrs();
+        case.VecDot(_, _, _, _): return opEmptyInstrs();
+        case.ReleaseField(_, _, _, _): return opEmptyInstrs();
+        case.Retain(_, _, _): return opEmptyInstrs();
+        case.Release(_, _, _): return opEmptyInstrs();
+        case.ReleaseAs(_, _, _, _): return opEmptyInstrs();
+        case.RunDefers(_, _): return opEmptyInstrs();
+        case.Assert(_, _, _): return opEmptyInstrs();
+        case.Panic(_, _): return opEmptyInstrs();
+        case.StaticLoad(_, _, _): return opEmptyInstrs();
+        case.StaticStore(_, _, _): return opEmptyInstrs();
+        case.InlineAsm(_): return opEmptyInstrs();
+        case.AsmLabel(_, _): return opEmptyInstrs();
+    }
+}
+
+fn opEmptyInstrs(): Array<Instr> {
+    let out: Array<Instr> = [];
+    return out;
+}
+
+fn opCallTargetId(target: CallTarget): Int {
+    switch target {
+        case.Fn(id): return id;
+        case.Method(_, method): return method;
+        case.Dyn(_, _): return -1;
+        case.Builtin(_): return -1;
+        case.Value(_): return -1;
+        case.Foreign(_, _): return -1;
+    }
+}
+
+fn opCallTargetKind(target: CallTarget): Int {
+    switch target {
+        case.Fn(_): return 0;
+        case.Method(_, _): return 1;
+        case.Dyn(_, _): return 2;
+        case.Builtin(_): return 3;
+        case.Value(_): return 4;
+        case.Foreign(_, _): return 5;
+    }
+}
+
+fn opCallTargetName(target: CallTarget): String {
+    switch target {
+        case.Builtin(name): return name;
+        case.Fn(_): return "";
+        case.Method(_, _): return "";
+        case.Dyn(_, _): return "";
+        case.Value(_): return "";
+        case.Foreign(_, _): return "";
+    }
+}
+
+fn argReleasableFn(module: Module, calleeFn: Function, param: Int): Bool {
+    let bi = 0;
+    while bi < calleeFn.blocks.length() {
+        let ii = 0;
+        while ii < calleeFn.blocks[bi].instrs.length() {
+            let ins = calleeFn.blocks[bi].instrs[ii];
+            let tag = instrTag(ins);
+            if tag == 38 {
+                let call = callDataOf(ins);
+                if opContains(call.args, param) {
+                    let kind = opCallTargetKind(call.target);
+                    if kind == 3 && consumingBuiltin(opCallTargetName(call.target)) {
+                        return false;
+                    }
+                    if kind == 0 && calleeMayConsume(module, opCallTargetId(call.target)) {
+                        return false;
+                    }
+                }
+                if callErrLocal(call) == param {
+                    return false;
+                }
+            }
+            let dsts: Array<Int> = [];
+            instrDsts(ins, dsts);
+            if opContains(dsts, param) {
+                return false;
+            }
+            if tag == 58 || tag == 59 || tag == 60 || tag == 27 || tag == 39 || tag == 42 || tag == 41 {
+                let reads: Array<Int> = [];
+                instrReads(ins, reads);
+                if opContains(reads, param) {
+                    return false;
+                }
+            }
+            if tag == 9000 {
+                let body = opDeferBodyLocal(ins);
+                let ni = 0;
+                while ni < body.length() {
+                    let nested = body[ni];
+                    let nreads: Array<Int> = [];
+                    instrReads(nested, nreads);
+                    if opContains(nreads, param) {
+                        return false;
+                    }
+                    let ndsts: Array<Int> = [];
+                    instrDsts(nested, ndsts);
+                    if opContains(ndsts, param) {
+                        return false;
+                    }
+                    ni = ni + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        if opBrErrBindLocal(calleeFn.blocks[bi].term) == param {
+            return false;
+        }
+        bi = bi + 1;
+    }
+    return true;
+}
+
+fn opBrErrBindLocal(term: Terminator): Int {
+    switch term {
+        case.BrErr(_, _, _, bind, _, _): return bind;
+        case.Ret(_): return -1;
+        case.Br(_): return -1;
+        case.BrIf(_, _, _, _): return -1;
+        case.Switch(_, _, _, _): return -1;
+        case.Throw(_, _, _): return -1;
+        case.Rethrow(_, _, _, _): return -1;
+        case.Unreachable(_): return -1;
+    }
+}
+
+fn buildCalleeSummary(module: Module, calleeFn: Function, known: Array<String>, structs: Array<String>): CalleeSummary {
+    let facts: Array<CalleeLocalFact> = [];
+    let li = 0;
+    while li < calleeFn.locals.length() {
+        let ty = calleeFn.locals[li];
+        let typeOk = opHeapTy(ty);
+        if lirTypeTag(ty) == TAG_OBJ {
+            let nm = objNameOf(ty);
+            if !containsStr(known, nm) || containsStr(structs, nm) {
+                typeOk = false;
+            }
+        }
+        facts.push(new CalleeLocalFact(typeOk));
+        li = li + 1;
+    }
+    let instrCount = 0;
+    let bi = 0;
+    while bi < calleeFn.blocks.length() {
+        let ii = 0;
+        while ii < calleeFn.blocks[bi].instrs.length() {
+            let ins = calleeFn.blocks[bi].instrs[ii];
+            instrCount = instrCount + 1;
+            let tag = instrTag(ins);
+            if tag == 59 {
+                let obj = opReleaseObjOnly(ins);
+                if obj >= 0 && obj < facts.length() {
+                    facts[obj].explicit = true;
+                }
+            }
+            let exempt = tag == 35 || tag == 36 || tag == 19 || tag == 15 || tag == 33 || tag == 34 || tag == 18 || tag == 17 || tag == 16;
+            if !exempt {
+                let reads: Array<Int> = [];
+                instrReads(ins, reads);
+                let ri = 0;
+                while ri < reads.length() {
+                    let l = reads[ri];
+                    if l >= 0 && l < facts.length() {
+                        facts[l].escaping = true;
+                    }
+                    ri = ri + 1;
+                }
+            }
+            let dsts: Array<Int> = [];
+            instrDsts(ins, dsts);
+            let di = 0;
+            while di < dsts.length() {
+                let l2 = dsts[di];
+                if l2 >= 0 && l2 < facts.length() {
+                    facts[l2].defs = facts[l2].defs + 1;
+                    facts[l2].defBlock = bi;
+                    facts[l2].owning = opOwningProducer(ins, l2);
+                }
+                di = di + 1;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    let slotRel: Array<Bool> = [];
+    let argRel: Array<Bool> = [];
+    let pj = 0;
+    while pj < calleeFn.params.length() {
+        slotRel.push(slotReleasableFn(module, calleeFn, pj));
+        argRel.push(argReleasableFn(module, calleeFn, pj));
+        pj = pj + 1;
+    }
+    return new CalleeSummary(flatSig(calleeFn.ret), computeDominators(calleeFn), slotRel, argRel, facts, calleeFn.params.length(), instrCount);
+}
+
+fn inlinedRetReleases(summary: CalleeSummary, retBb: Int, rets: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let li = 0;
+    while li < summary.localFacts.length() {
+        let fact = summary.localFacts[li];
+        let l = li;
+        if li >= summary.nParams && !opContains(rets, l) && fact.typeOk {
+            if !fact.escaping && !fact.explicit && fact.defs == 1 && fact.owning {
+                if fact.defBlock >= 0 && summary.dominators.dominates(fact.defBlock, retBb) {
+                    out.push(l);
+                }
+            }
+        }
+        li = li + 1;
+    }
+    return out;
+}
+
+fn opFactIndex(factL: Array<Int>, a: Int): Int {
+    let i = 0;
+    while i < factL.length() {
+        if factL[i] == a {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn spliceCall(module: Module, caller: Int, bi: Int, ii: Int, callee: Int, dsts: Array<Int>, args: Array<Int>, summary: CalleeSummary): Void {
+    if caller == callee {
+        return;
+    }
+    let relArgP: Array<Int> = [];
+    let relArgA: Array<Int> = [];
+    let releaseSlots: Array<Int> = [];
+    let callerView = module.functions[caller];
+    let calleeView = module.functions[callee];
+    let callerNparams = callerView.params.length();
+    let factL: Array<Int> = [];
+    let factDefs: Array<Int> = [];
+    let factDefB: Array<Int> = [];
+    let factDefI: Array<Int> = [];
+    let factUses: Array<Int> = [];
+    let ai0 = 0;
+    while ai0 < args.length() {
+        if opFactIndex(factL, args[ai0]) < 0 {
+            factL.push(args[ai0]);
+            factDefs.push(0);
+            factDefB.push(-1);
+            factDefI.push(-1);
+            factUses.push(0);
+        }
+        ai0 = ai0 + 1;
+    }
+    let cb = 0;
+    while cb < callerView.blocks.length() {
+        let block = callerView.blocks[cb];
+        let ji = 0;
+        while ji < block.instrs.length() {
+            let ins = block.instrs[ji];
+            let isCallSite = cb == bi && ji == ii;
+            if !isCallSite {
+                let sameBlockBefore = cb == bi && ji < ii && instrTag(ins) != 9000;
+                if sameBlockBefore {
+                    let written: Array<Int> = [];
+                    instrDsts(ins, written);
+                    let fi2 = 0;
+                    while fi2 < factL.length() {
+                        if opContains(written, factL[fi2]) {
+                            factDefs[fi2] = factDefs[fi2] + 1;
+                            factDefB[fi2] = cb;
+                            factDefI[fi2] = ji;
+                        }
+                        fi2 = fi2 + 1;
+                    }
+                } else {
+                    let reads: Array<Int> = [];
+                    instrReads(ins, reads);
+                    let written2: Array<Int> = [];
+                    instrDsts(ins, written2);
+                    let fi3 = 0;
+                    while fi3 < factL.length() {
+                        if opContains(reads, factL[fi3]) {
+                            factUses[fi3] = factUses[fi3] + 1;
+                        }
+                        if opContains(written2, factL[fi3]) {
+                            factDefs[fi3] = factDefs[fi3] + 1;
+                            factDefB[fi3] = cb;
+                            factDefI[fi3] = ji;
+                        }
+                        fi3 = fi3 + 1;
+                    }
+                }
+            }
+            ji = ji + 1;
+        }
+        let treads: Array<Int> = [];
+        termReads(block.term, treads);
+        let fi4 = 0;
+        while fi4 < factL.length() {
+            if opContains(treads, factL[fi4]) {
+                factUses[fi4] = factUses[fi4] + 1;
+            }
+            fi4 = fi4 + 1;
+        }
+        cb = cb + 1;
+    }
+    let pj = 0;
+    while pj < args.length() {
+        let a = args[pj];
+        let paramTy = LirType.Any;
+        if pj < calleeView.params.length() {
+            paramTy = calleeView.params[pj];
+        }
+        let argTy = LirType.Any;
+        if a >= 0 && a < callerView.locals.length() {
+            argTy = callerView.locals[a];
+        }
+        let argIsParam = a >= 0 && a < callerNparams;
+        let argHeapSlot = heapSlotOwnedTypeOp(module.classIndex, module.classes, argTy);
+        let pushedSlot = false;
+        if argIsParam && argHeapSlot && !opContains(dsts, a) {
+            let aliasesRet = aliasesRetInliner(argTy, calleeView.ret);
+            let slotRel = pj < summary.slotReleasable.length() && summary.slotReleasable[pj];
+            if !aliasesRet && slotRel {
+                releaseSlots.push(pj);
+                pushedSlot = true;
+            }
+        }
+        if !pushedSlot && isMovePairTy(paramTy, argTy) && !opContains(dsts, a) {
+            let aliasesRet2 = aliasesRetInliner(argTy, calleeView.ret);
+            if !aliasesRet2 {
+                let fidx = opFactIndex(factL, a);
+                let defsCount = 0;
+                let laterUses = 0;
+                let db = -1;
+                let dj = -1;
+                if fidx >= 0 {
+                    defsCount = factDefs[fidx];
+                    laterUses = factUses[fidx];
+                    db = factDefB[fidx];
+                    dj = factDefI[fidx];
+                }
+                if defsCount == 1 && laterUses == 0 && db >= 0 && db == bi {
+                    let insD = callerView.blocks[db].instrs[dj];
+                    let rootIns = insD;
+                    let dtag = instrTag(insD);
+                    if dtag == 2 || dtag == 3 {
+                        let root = aliasRoot(callerView, a);
+                        if root >= 0 {
+                            let udi = uniqueDefInstr(callerView, root);
+                            if udi.has {
+                                rootIns = udi.ins;
+                            }
+                        }
+                    }
+                    let rtag = instrTag(rootIns);
+                    let fieldTemp = rtag == 33 || rtag == 34 || rtag == 18;
+                    let constructed = rtag == 20 || rtag == 14 || rtag == 23 || rtag == 37 || rtag == 10 || rtag == 11;
+                    let argRel = pj < summary.argReleasable.length() && summary.argReleasable[pj];
+                    if fieldTemp || (constructed && argRel) {
+                        relArgP.push(pj);
+                        relArgA.push(a);
+                    }
+                }
+            }
+        }
+        pj = pj + 1;
+    }
+    let callerFn = module.functions[caller];
+    let calleeFn = module.functions[callee];
+    let base = callerFn.locals.length();
+    let li2 = 0;
+    while li2 < calleeFn.locals.length() {
+        callerFn.locals.push(calleeFn.locals[li2]);
+        li2 = li2 + 1;
+    }
+    let res: Array<Int> = [];
+    if dsts.length() > 0 {
+        let si2 = 0;
+        while si2 < summary.retSlots.length() {
+            let r = callerFn.locals.length();
+            callerFn.locals.push(summary.retSlots[si2]);
+            res.push(r);
+            si2 = si2 + 1;
+        }
+    }
+    let callBlock = callerFn.blocks[bi];
+    let prefix: Array<Instr> = [];
+    let pi2 = 0;
+    while pi2 < ii {
+        prefix.push(callBlock.instrs[pi2]);
+        pi2 = pi2 + 1;
+    }
+    let callSpan = unknownSpan();
+    let tailInstrs: Array<Instr> = [];
+    if ii < callBlock.instrs.length() {
+        callSpan = instrSpan(callBlock.instrs[ii]);
+        let ti3 = ii + 1;
+        while ti3 < callBlock.instrs.length() {
+            tailInstrs.push(callBlock.instrs[ti3]);
+            ti3 = ti3 + 1;
+        }
+    }
+    let origTerm = callBlock.term;
+    callBlock.instrs = prefix;
+    callBlock.term = Terminator.Unreachable(unknownSpan());
+    let contId = callerFn.blocks.length();
+    let contInstrs: Array<Instr> = [];
+    let restoreA: Array<Int> = [];
+    let restoreP: Array<Int> = [];
+    let pj2 = 0;
+    while pj2 < args.length() {
+        let a2 = args[pj2];
+        let paramTy2 = LirType.Any;
+        if pj2 < calleeFn.params.length() {
+            paramTy2 = calleeFn.params[pj2];
+        }
+        let argTy2 = LirType.Any;
+        if a2 >= 0 && a2 < callerFn.locals.length() {
+            argTy2 = callerFn.locals[a2];
+        }
+        if isMovePairTy(paramTy2, argTy2) && !opContains(dsts, a2) && !opContains(releaseSlots, pj2) {
+            restoreA.push(a2);
+            restoreP.push(base + pj2);
+        }
+        pj2 = pj2 + 1;
+    }
+    let ri2 = 0;
+    while ri2 < restoreA.length() {
+        contInstrs.push(Instr.Copy(callSpan, restoreA[ri2], restoreP[ri2]));
+        ri2 = ri2 + 1;
+    }
+    let si3 = 0;
+    while si3 < releaseSlots.length() {
+        contInstrs.push(Instr.Release(callSpan, base + releaseSlots[si3], false));
+        si3 = si3 + 1;
+    }
+    let ai3 = 0;
+    while ai3 < relArgA.length() {
+        contInstrs.push(Instr.Release(callSpan, relArgA[ai3], false));
+        ai3 = ai3 + 1;
+    }
+    let di3 = 0;
+    while di3 < dsts.length() && di3 < res.length() {
+        contInstrs.push(Instr.Copy(callSpan, dsts[di3], res[di3]));
+        di3 = di3 + 1;
+    }
+    let ti4 = 0;
+    while ti4 < tailInstrs.length() {
+        contInstrs.push(tailInstrs[ti4]);
+        ti4 = ti4 + 1;
+    }
+    callerFn.blocks.push(new Block(contInstrs, origTerm));
+    let pj3 = 0;
+    while pj3 < args.length() {
+        callerFn.blocks[bi].instrs.push(Instr.Copy(callSpan, base + pj3, args[pj3]));
+        pj3 = pj3 + 1;
+    }
+    let entryId = callerFn.blocks.length();
+    callerFn.blocks[bi].term = Terminator.Br(entryId);
+    let cbi = 0;
+    while cbi < calleeFn.blocks.length() {
+        let cb2 = calleeFn.blocks[cbi];
+        let instrs: Array<Instr> = [];
+        let ii4 = 0;
+        while ii4 < cb2.instrs.length() {
+            instrs.push(remapInstr(cb2.instrs[ii4], base));
+            ii4 = ii4 + 1;
+        }
+        let term2 = cb2.term;
+        let newTerm = term2;
+        if opTermKind(term2) == 0 {
+            let vals = opRetValsOf(term2);
+            let zi = 0;
+            while zi < res.length() && zi < vals.length() {
+                instrs.push(Instr.Copy(callSpan, res[zi], base + vals[zi]));
+                zi = zi + 1;
+            }
+            let rels = inlinedRetReleases(summary, cbi, vals);
+            let rli = 0;
+            while rli < rels.length() {
+                instrs.push(Instr.Release(callSpan, base + rels[rli], false));
+                rli = rli + 1;
+            }
+            newTerm = Terminator.Br(contId);
+        } else {
+            newTerm = shiftTerm(term2, entryId, base);
+        }
+        callerFn.blocks.push(new Block(instrs, newTerm));
+        cbi = cbi + 1;
+    }
+}
+
+fn inlineCallSites(module: Module): Bool {
+    let nfn = module.functions.length();
+    let candidates: Array<Bool> = [];
+    let ci0 = 0;
+    while ci0 < nfn {
+        candidates.push(isInlineCandidate(module.functions[ci0]));
+        ci0 = ci0 + 1;
+    }
+    let anyCand = false;
+    let ai0 = 0;
+    while ai0 < nfn {
+        if candidates[ai0] {
+            anyCand = true;
+        }
+        ai0 = ai0 + 1;
+    }
+    if !anyCand {
+        return false;
+    }
+    let known: Array<String> = module.classIndex.sortedKeys();
+    let structs: Array<String> = [];
+    let sti = 0;
+    while sti < module.classes.length() {
+        if module.classes[sti].isStruct {
+            structs.push(module.classes[sti].name);
+        }
+        sti = sti + 1;
+    }
+    let summaries: Array<CalleeSummary> = [];
+    let hasSummary: Array<Bool> = [];
+    let si0 = 0;
+    while si0 < nfn {
+        if candidates[si0] {
+            summaries.push(buildCalleeSummary(module, module.functions[si0], known, structs));
+            hasSummary.push(true);
+        } else {
+            summaries.push(new CalleeSummary(opEmptyTysPipe(), new DominatorTree([]), opEmptyBools(), opEmptyBools(), opEmptyFacts(), 0, 0));
+            hasSummary.push(false);
+        }
+        si0 = si0 + 1;
+    }
+    let changed = false;
+    let fi = 0;
+    while fi < module.functions.length() {
+        if candidates[fi] {
+            fi = fi + 1;
+            continue;
+        }
+        let bi = 0;
+        while bi < module.functions[fi].blocks.length() {
+            let ii = 0;
+            while ii < module.functions[fi].blocks[bi].instrs.length() {
+                let ins = module.functions[fi].blocks[bi].instrs[ii];
+                let siteCallee = -1;
+                let siteDsts: Array<Int> = [];
+                let siteArgs: Array<Int> = [];
+                if instrTag(ins) == 38 {
+                    let call = callDataOf(ins);
+                    if callErrLocal(call) < 0 {
+                        let kind = opCallTargetKind(call.target);
+                        let cid = opCallTargetId(call.target);
+                        if kind == 0 || kind == 1 {
+                            if cid != fi && cid >= 0 && cid < module.functions.length() && candidates[cid] && hasSummary[cid] && call.args.length() == module.functions[cid].params.length() && (call.dsts.length() == 0 || call.dsts.length() == summaries[cid].retSlots.length()) {
+                                siteCallee = cid;
+                                let di = 0;
+                                while di < call.dsts.length() {
+                                    siteDsts.push(call.dsts[di]);
+                                    di = di + 1;
+                                }
+                                let ai = 0;
+                                while ai < call.args.length() {
+                                    siteArgs.push(call.args[ai]);
+                                    ai = ai + 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if siteCallee >= 0 {
+                    let callee = siteCallee;
+                    let calleeFn = module.functions[callee];
+                    let callerLocals = module.functions[fi].locals;
+                    let seen: Array<Int> = [];
+                    let aliased = false;
+                    let pi3 = 0;
+                    while pi3 < siteArgs.length() && !aliased {
+                        let a3 = siteArgs[pi3];
+                        let pt = LirType.Any;
+                        if pi3 < calleeFn.params.length() {
+                            pt = calleeFn.params[pi3];
+                        }
+                        let at = LirType.Any;
+                        if a3 >= 0 && a3 < callerLocals.length() {
+                            at = callerLocals[a3];
+                        }
+                        if isMovePairTy(pt, at) {
+                            if opContains(seen, a3) {
+                                aliased = true;
+                            } else {
+                                seen.push(a3);
+                            }
+                        }
+                        pi3 = pi3 + 1;
+                    }
+                    if aliased {
+                        ii = ii + 1;
+                        continue;
+                    }
+                    let mixed = false;
+                    let pi4 = 0;
+                    while pi4 < siteArgs.length() && !mixed {
+                        let a4 = siteArgs[pi4];
+                        let pt4 = LirType.Any;
+                        if pi4 < calleeFn.params.length() {
+                            pt4 = calleeFn.params[pi4];
+                        }
+                        let at4 = LirType.Any;
+                        if a4 >= 0 && a4 < callerLocals.length() {
+                            at4 = callerLocals[a4];
+                        }
+                        if copyIsMixedTy(pt4, at4) {
+                            mixed = true;
+                        }
+                        pi4 = pi4 + 1;
+                    }
+                    if !mixed && siteDsts.length() > 0 {
+                        let retSlots = summaries[callee].retSlots;
+                        let rbi = 0;
+                        while rbi < calleeFn.blocks.length() && !mixed {
+                            if opTermKind(calleeFn.blocks[rbi].term) == 0 {
+                                let vals = opRetValsOf(calleeFn.blocks[rbi].term);
+                                let zi = 0;
+                                while zi < vals.length() && zi < retSlots.length() && !mixed {
+                                    let vt = LirType.Any;
+                                    if vals[zi] >= 0 && vals[zi] < calleeFn.locals.length() {
+                                        vt = calleeFn.locals[vals[zi]];
+                                    }
+                                    if copyIsMixedTy(retSlots[zi], vt) {
+                                        mixed = true;
+                                    }
+                                    zi = zi + 1;
+                                }
+                            }
+                            rbi = rbi + 1;
+                        }
+                    }
+                    if mixed {
+                        ii = ii + 1;
+                        continue;
+                    }
+                    spliceCall(module, fi, bi, ii, callee, siteDsts, siteArgs, summaries[callee]);
+                    changed = true;
+                } else {
+                    ii = ii + 1;
+                }
+            }
+            bi = bi + 1;
+        }
+        fi = fi + 1;
+    }
+    return changed;
+}
+
+fn opEmptyTysPipe(): Array<LirType> {
+    let out: Array<LirType> = [];
+    return out;
+}
+
+fn opEmptyBools(): Array<Bool> {
+    let out: Array<Bool> = [];
+    return out;
+}
+
+fn opEmptyFacts(): Array<CalleeLocalFact> {
+    let out: Array<CalleeLocalFact> = [];
+    return out;
+}
+
+fn eliminateDeadFunctions(module: Module, entry: String, isLibrary: Bool): Void {
+    shakeModule(module, entry, isLibrary);
+}
+
+fn eliminateDeadFunctionsMulti(module: Module, entries: Array<String>, isLibrary: Bool): Void {
+    shakeModuleMulti(module, entries, isLibrary);
+}
+
+fn opRetWidth(term: Terminator): Int {
+    return opRetValsOf(term).length();
+}
+
+fn singleExitInPlace(func: Function): Bool {
+    let retBlocks: Array<Int> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        if opTermKind(func.blocks[bi].term) == 0 {
+            retBlocks.push(bi);
+        }
+        bi = bi + 1;
+    }
+    if retBlocks.length() < 2 {
+        return false;
+    }
+    let width = opRetWidth(func.blocks[retBlocks[0]].term);
+    let wi = 0;
+    while wi < retBlocks.length() {
+        if opRetWidth(func.blocks[retBlocks[wi]].term) != width {
+            return false;
+        }
+        wi = wi + 1;
+    }
+    let retVals: Array<Int> = [];
+    let ri2 = 0;
+    while ri2 < retBlocks.length() {
+        let vals = opRetValsOf(func.blocks[retBlocks[ri2]].term);
+        let vi = 0;
+        while vi < vals.length() {
+            retVals.push(vals[vi]);
+            vi = vi + 1;
+        }
+        ri2 = ri2 + 1;
+    }
+    let sig = flatSig(func.ret);
+    let slots: Array<Int> = [];
+    if width > 0 {
+        let si2 = 0;
+        while si2 < width {
+            let val = retVals[si2];
+            let ty = LirType.Any;
+            let useSig = si2 < sig.length() && lirTypeTag(sig[si2]) != TAG_ANY;
+            if useSig {
+                ty = sig[si2];
+            } else {
+                if val >= 0 && val < func.locals.length() {
+                    let vt = func.locals[val];
+                    if lirTypeTag(vt) != TAG_NULL {
+                        ty = vt;
+                    } else {
+                        ty = LirType.Any;
+                    }
+                } else {
+                    ty = LirType.Any;
+                }
+            }
+            func.locals.push(ty);
+            slots.push(func.locals.length() - 1);
+            si2 = si2 + 1;
+        }
+    }
+    let exitId = func.blocks.length();
+    let idx = 0;
+    while idx < retBlocks.length() {
+        let cbi = retBlocks[idx];
+        let si3 = 0;
+        while si3 < slots.length() {
+            let vpos = idx * width + si3;
+            func.blocks[cbi].instrs.push(Instr.Copy(unknownSpan(), slots[si3], retVals[vpos]));
+            si3 = si3 + 1;
+        }
+        func.blocks[cbi].term = Terminator.Br(exitId);
+        idx = idx + 1;
+    }
+    func.blocks.push(new Block(opEmptyInstrs(), Terminator.Ret(slots)));
+    return true;
+}
+
+fn cloneFunctionOp(f: Function): Function {
+    let paramsCopy: Array<LirType> = opCopyTys(f.params);
+    let sigCopy: Array<LirType> = opCopyTys(f.sigParams);
+    let featsCopy: Array<String> = [];
+    let fi2 = 0;
+    while fi2 < f.targetFeatures.length() {
+        featsCopy.push(f.targetFeatures[fi2]);
+        fi2 = fi2 + 1;
+    }
+    let localsCopy: Array<LirType> = opCopyTys(f.locals);
+    let blocksCopy: Array<Block> = [];
+    let bi2 = 0;
+    while bi2 < f.blocks.length() {
+        let instrsCopy: Array<Instr> = [];
+        let ii2 = 0;
+        while ii2 < f.blocks[bi2].instrs.length() {
+            instrsCopy.push(f.blocks[bi2].instrs[ii2]);
+            ii2 = ii2 + 1;
+        }
+        blocksCopy.push(new Block(instrsCopy, f.blocks[bi2].term));
+        bi2 = bi2 + 1;
+    }
+    return new Function(f.name, paramsCopy, sigCopy, f.ret, f.throwsFlag, f.isUnsafe, f.methodSelf, f.isPub, f.isClosure, featsCopy, f.naked, f.section, f.align, f.asmExport, localsCopy, blocksCopy);
+}
+
+fn opCopyTys(xs: Array<LirType>): Array<LirType> {
+    let out: Array<LirType> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn singleExit(func: Function): Function {
+    let retCount = 0;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        if opTermKind(func.blocks[bi].term) == 0 {
+            retCount = retCount + 1;
+        }
+        bi = bi + 1;
+    }
+    if retCount < 2 {
+        return func;
+    }
+    let width = -1;
+    let mismatch = false;
+    let wi = 0;
+    while wi < func.blocks.length() {
+        if opTermKind(func.blocks[wi].term) == 0 {
+            let w = opRetWidth(func.blocks[wi].term);
+            if width < 0 {
+                width = w;
+            } else if w != width {
+                mismatch = true;
+            }
+        }
+        wi = wi + 1;
+    }
+    if width < 0 || mismatch {
+        return func;
+    }
+    let out = cloneFunctionOp(func);
+    if singleExitInPlace(out) {
+        return out;
+    }
+    return func;
+}
+
+fn retainLiveRecordsOp(module: Module): Void {
+    let live: Array<String> = [];
+    let fi = 0;
+    while fi < module.functions.length() {
+        live.push(module.functions[fi].name);
+        fi = fi + 1;
+    }
+    let keptReceipts: Array<TransformReceipt> = [];
+    let ri = 0;
+    while ri < module.transformReceipts.length() {
+        if containsStr(live, module.transformReceipts[ri].func) {
+            keptReceipts.push(module.transformReceipts[ri]);
+        }
+        ri = ri + 1;
+    }
+    module.transformReceipts = keptReceipts;
+    let keptMissed: Array<MissedReduction> = [];
+    let mi = 0;
+    while mi < module.missedReductions.length() {
+        if containsStr(live, module.missedReductions[mi].func) {
+            keptMissed.push(module.missedReductions[mi]);
+        }
+        mi = mi + 1;
+    }
+    module.missedReductions = keptMissed;
+}
+
+fn optimizeLirImpl(module: Module, optLevel: Int, entries: Array<String>, isLibrary: Bool, perfScan: Bool): OptTimings {
+    let t = new OptTimings();
+    shakeModuleMulti(module, entries, isLibrary);
+    if optLevel == 0 {
+        return t;
+    }
+    inlineCallSites(module);
+    let escapeBlocked = blockedClasses(module);
+    let fi = 0;
+    while fi < module.functions.length() {
+        optimizeStackAllocationsWithBlocked(module, fi, escapeBlocked);
+        fi = fi + 1;
+    }
+    let fi1 = 0;
+    while fi1 < module.functions.length() {
+        scalarReplaceAggregates(module, fi1);
+        fi1 = fi1 + 1;
+    }
+    let slots: Array<CfgSlot> = [];
+    let si0 = 0;
+    while si0 < module.functions.length() {
+        slots.push(new CfgSlot());
+        si0 = si0 + 1;
+    }
+    let fi2 = 0;
+    while fi2 < module.functions.length() {
+        let f = module.functions[fi2];
+        let facts = ensureCfgFacts(slots[fi2], f);
+        let tracked = accumulateInterchangeTrackedWithDom(f, facts.dom);
+        if tracked.action == ACCUM_V1 && tracked.hasSpan {
+            module.transformReceipts.push(new TransformReceipt(f.name, ReceiptKind.AccumV1, tracked.span));
+        }
+        if tracked.action == ACCUM_PEEL && tracked.hasSpan {
+            module.transformReceipts.push(new TransformReceipt(f.name, ReceiptKind.AccumPeel, tracked.span));
+        }
+        if tracked.hasMissed {
+            let allocOpt: Span? = null;
+            if tracked.hasAlloc {
+                allocOpt = tracked.allocSpan;
+            }
+            module.missedReductions.push(new MissedReduction(f.name, tracked.missedReason, tracked.missedSpan, tracked.missedInnerTrip, allocOpt));
+        }
+        fi2 = fi2 + 1;
+    }
+    let fi3 = 0;
+    while fi3 < module.functions.length() {
+        loopInvariantCodeMotionWithFacts(module.functions[fi3], slots[fi3]);
+        fi3 = fi3 + 1;
+    }
+    let fi4 = 0;
+    while fi4 < module.functions.length() {
+        let f4 = module.functions[fi4];
+        let vres = versionCountedLoopsTrackedWithFacts(f4, slots[fi4]);
+        let spi = 0;
+        while spi < vres.spans.length() {
+            module.transformReceipts.push(new TransformReceipt(f4.name, ReceiptKind.BceVersioned, vres.spans[spi]));
+            spi = spi + 1;
+        }
+        let facts4 = ensureCfgFacts(slots[fi4], f4);
+        eliminateBoundsChecks(f4, facts4.dom, facts4.loops);
+        eliminateRedundantArc(module, fi4, facts4.dom);
+        fi4 = fi4 + 1;
+    }
+    let fi5 = 0;
+    while fi5 < module.functions.length() {
+        optimizeTailCalls(module.functions[fi5], fi5);
+        fi5 = fi5 + 1;
+    }
+    let fi6 = 0;
+    while fi6 < module.functions.length() {
+        fixpointFunction(module.functions[fi6]);
+        fi6 = fi6 + 1;
+    }
+    let fi7 = 0;
+    while fi7 < module.functions.length() {
+        let f7 = module.functions[fi7];
+        let facts7 = ensureCfgFacts(slots[fi7], f7);
+        if fmaReassocLoops(f7, facts7.loops) {
+            dce(f7);
+        }
+        fi7 = fi7 + 1;
+    }
+    let shared = sweepSharedFromParts(module.classes, module.classIndex, module.functions);
+    let fi8 = 0;
+    while fi8 < module.functions.length() {
+        sweepTempsInnerWithFacts(shared, module.functions[fi8], slots[fi8]);
+        fi8 = fi8 + 1;
+    }
+    markLocalArc(module);
+    eliminateDeadFunctionsMulti(module, entries, isLibrary);
+    retainLiveRecordsOp(module);
+    let lints = lintModuleWithCacheGated(module, slots, perfScan);
+    module.perfLints = lints;
+    return t;
+}
+
+fn optimizeLir(module: Module, optLevel: Int, entry: String): Void {
+    let entries: Array<String> = [entry];
+    optimizeLirImpl(module, optLevel, entries, false, true);
+}
+
+fn optimizeLirMulti(module: Module, optLevel: Int, entries: Array<String>): Void {
+    optimizeLirImpl(module, optLevel, entries, false, true);
+}
+
+fn optimizeLirLib(module: Module, optLevel: Int): Void {
+    let entries: Array<String> = [""];
+    optimizeLirImpl(module, optLevel, entries, true, false);
+}
+
+fn optimizeLirTimed(module: Module, optLevel: Int, entry: String): OptTimings {
+    let entries: Array<String> = [entry];
+    return optimizeLirImpl(module, optLevel, entries, false, true);
+}
+
+fn optimizeLirTimedWithPerfScan(module: Module, optLevel: Int, entry: String, perfScan: Bool): OptTimings {
+    let entries: Array<String> = [entry];
+    return optimizeLirImpl(module, optLevel, entries, false, perfScan);
+}
+
+fn optimizeLirMultiTimed(module: Module, optLevel: Int, entries: Array<String>): OptTimings {
+    return optimizeLirImpl(module, optLevel, entries, false, true);
+}
+
+fn optimizeLirLibTimed(module: Module, optLevel: Int): OptTimings {
+    let entries: Array<String> = [""];
+    return optimizeLirImpl(module, optLevel, entries, true, false);
+}

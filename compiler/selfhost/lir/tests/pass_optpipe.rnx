@@ -1,0 +1,1276 @@
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../../diagnostics/lib";
+import {
+    Module,
+    Function,
+    Instr,
+    Terminator,
+    Block,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    FloatKind,
+    CallData,
+    CallTarget,
+    ClassDesc,
+    FieldDesc,
+    MethodRef,
+    MissedReason,
+    PerfCode,
+    startsWithStr,
+    ReceiptKind,
+    BlockSet,
+    NaturalLoop,
+    computeDominators,
+    findNaturalLoops,
+    unknownSpan,
+    instrTag,
+    instrDst,
+    lowerModule,
+    verify,
+    verifyParallel,
+    dumpModule,
+    dumpDiags,
+    optimizeLir,
+    optimizeLirTimed,
+    optimizeLirLib,
+    optimizeLirParallel,
+    optimizeLirLibParallel,
+    fixpointFunction,
+    fmaSynthesis,
+    fmaReassocLoops,
+    dce,
+    foldConsts,
+    constWalk,
+    simplifyBranches,
+    eliminateDeadFunctions,
+    singleExitInPlace,
+    singleExit,
+    rpoOrder,
+    sweepTemps,
+    sweepSharedFromParts,
+    sweepTempsInner,
+    toDiagnostics
+} from "../lib";
+import { Map } from "@std/collections";
+import { parseModule } from "../../parser/lib";
+import { Clock } from "@std/time";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn opMkFn(name: String, locals: Array<LirType>, blocks: Array<Block>): Function {
+    let noParams: Array<LirType> = [];
+    return new Function(name, noParams, noParams, LirType.I64, false, false, false, false, false, opStrs(), false, "", 0, null, locals, blocks);
+}
+
+fn opStrs(): Array<String> {
+    let out: Array<String> = [];
+    return out;
+}
+
+fn opI64Locals(n: Int): Array<LirType> {
+    let out: Array<LirType> = [];
+    let i = 0;
+    while i < n {
+        out.push(LirType.I64);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn opMkModule(funcs: Array<Function>): Module {
+    let m = new Module();
+    let i = 0;
+    while i < funcs.length() {
+        m.functions.push(funcs[i]);
+        m.fnIndex.set(funcs[i].name, i);
+        i = i + 1;
+    }
+    return m;
+}
+
+fn opLoopFunction(name: String): Function {
+    let unk = unknownSpan();
+    let blocks: Array<Block> = [
+        new Block([
+            Instr.Const(unk, 2, Lit.Int(10)),
+            Instr.Const(unk, 3, Lit.Int(20))], Terminator.Br(1)),
+        new Block([
+            Instr.Const(unk, 4, Lit.Int(0)),
+            Instr.Cmp(unk, CmpOp.Lt, NumKind.Int, 5, 0, 4)], Terminator.BrIf(unk, 5, 2, 3)),
+        new Block([
+            Instr.Arith(unk, ArithOp.Add, NumKind.Int, 6, 2, 3)], Terminator.Br(1)),
+        new Block([], Terminator.Ret([6]))];
+        return opMkFn(name, opI64Locals(8), blocks);
+}
+
+fn opLoopModule(n: Int): Module {
+    let funcs: Array<Function> = [];
+    let i = 0;
+    while i < n {
+        funcs.push(opLoopFunction("f" + i.toString()));
+        i = i + 1;
+    }
+    return opMkModule(funcs);
+}
+
+fn opSingleBlock(): Function {
+    let unk = unknownSpan();
+    let blocks: Array<Block> = [
+        new Block([
+            Instr.Const(unk, 0, Lit.Int(10)),
+            Instr.Const(unk, 1, Lit.Int(4)),
+            Instr.Arith(unk, ArithOp.Mul, NumKind.Int, 2, 0, 1),
+            Instr.Const(unk, 3, Lit.Int(5)),
+            Instr.Const(unk, 4, Lit.Int(3)),
+            Instr.Arith(unk, ArithOp.Sub, NumKind.Int, 5, 3, 4),
+            Instr.Arith(unk, ArithOp.Add, NumKind.Int, 6, 2, 5),
+            Instr.Copy(unk, 7, 6)], Terminator.Ret([7]))];
+            return opMkFn("compute", opI64Locals(8), blocks);
+}
+
+fn opIntLits(f: Function): Array<Int> {
+    let out: Array<Int> = [];
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let ii = 0;
+        while ii < f.blocks[bi].instrs.length() {
+            let v = opConstIntVal(f.blocks[bi].instrs[ii]);
+            if v >= -2147483648 {
+                out.push(v);
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return out;
+}
+
+fn opConstIntVal(ins: Instr): Int {
+    switch ins {
+        case.Const(_, _, lit):
+        switch lit {
+            case.Int(n): return n;
+            case.UInt(_): return -2147483649;
+            case.Float(_, _): return -2147483649;
+            case.Bool(_): return -2147483649;
+            case.Str(_): return -2147483649;
+            case.Null: return -2147483649;
+        }
+        return -2147483649;
+        case.Copy(_, _, _): return -2147483649;
+        case.Cast(_, _, _): return -2147483649;
+        case.Convert(_, _, _, _): return -2147483649;
+        case.Arith(_, _, _, _, _, _): return -2147483649;
+        case.Fma(_, _, _, _, _): return -2147483649;
+        case.Cmp(_, _, _, _, _, _): return -2147483649;
+        case.Not(_, _, _): return -2147483649;
+        case.Neg(_, _, _, _): return -2147483649;
+        case.Concat(_, _, _, _): return -2147483649;
+        case.ToStr(_, _, _): return -2147483649;
+        case.Range(_, _, _, _, _): return -2147483649;
+        case.Stride(_, _, _, _): return -2147483649;
+        case.ArrayNew(_, _, _, _): return -2147483649;
+        case.ArrayPush(_, _, _, _): return -2147483649;
+        case.ArrayPop(_, _, _): return -2147483649;
+        case.ArrayLen(_, _, _): return -2147483649;
+        case.ArrayGet(_, _, _, _, _, _): return -2147483649;
+        case.ArraySet(_, _, _, _, _, _): return -2147483649;
+        case.ObjNew(_, _, _, _): return -2147483649;
+        case.ObjNewArena(_, _, _, _, _): return -2147483649;
+        case.StackAlloc(_, _, _, _): return -2147483649;
+        case.EnumNew(_, _, _, _, _): return -2147483649;
+        case.EnumPayload(_, _, _, _): return -2147483649;
+        case.EnumTag(_, _, _): return -2147483649;
+        case.Extract(_, _, _, _, _): return -2147483649;
+        case.AddrOf(_, _, _): return -2147483649;
+        case.PtrLoad(_, _, _, _): return -2147483649;
+        case.PtrStore(_, _, _, _): return -2147483649;
+        case.RangeLo(_, _, _): return -2147483649;
+        case.RangeHi(_, _, _): return -2147483649;
+        case.RangeStep(_, _, _): return -2147483649;
+        case.GetField(_, _, _, _): return -2147483649;
+        case.GetFieldByName(_, _, _, _): return -2147483649;
+        case.SetField(_, _, _, _): return -2147483649;
+        case.SetFieldByName(_, _, _, _): return -2147483649;
+        case.ClosureNew(_, _, _, _, _, _): return -2147483649;
+        case.Call(_): return -2147483649;
+        case.GenRefOf(_, _, _): return -2147483649;
+        case.GenRefEmpty(_, _): return -2147483649;
+        case.GenRefGet(_, _, _): return -2147483649;
+        case.GenRefInvalidate(_, _): return -2147483649;
+        case.ThreadSpawn(_, _, _, _, _): return -2147483649;
+        case.ThreadJoin(_, _, _): return -2147483649;
+        case.PoolInit(_, _, _, _): return -2147483649;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -2147483649;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -2147483649;
+        case.PoolJoin(_, _): return -2147483649;
+        case.PoolShutdown(_, _): return -2147483649;
+        case.VecNew(_, _, _, _, _, _, _): return -2147483649;
+        case.VecSplat(_, _, _, _): return -2147483649;
+        case.VecExtract(_, _, _, _): return -2147483649;
+        case.VecInsert(_, _, _, _, _): return -2147483649;
+        case.VecArith(_, _, _, _, _, _): return -2147483649;
+        case.VecUnary(_, _, _, _): return -2147483649;
+        case.VecDot(_, _, _, _): return -2147483649;
+        case.ReleaseField(_, _, _, _): return -2147483649;
+        case.Retain(_, _, _): return -2147483649;
+        case.Release(_, _, _): return -2147483649;
+        case.ReleaseAs(_, _, _, _): return -2147483649;
+        case.Defer(_, _): return -2147483649;
+        case.RunDefers(_, _): return -2147483649;
+        case.Assert(_, _, _): return -2147483649;
+        case.Panic(_, _): return -2147483649;
+        case.StaticLoad(_, _, _): return -2147483649;
+        case.StaticStore(_, _, _): return -2147483649;
+        case.InlineAsm(_): return -2147483649;
+        case.AsmLabel(_, _): return -2147483649;
+    }
+}
+
+fn opContainsInt(xs: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn opIsConstInt(ins: Instr, dst: Int, n: Int): Bool {
+    switch ins {
+        case.Const(_, d, lit):
+        if d != dst {
+            return false;
+        }
+        switch lit {
+            case.Int(v): return v == n;
+            case.UInt(_): return false;
+            case.Float(_, _): return false;
+            case.Bool(_): return false;
+            case.Str(_): return false;
+            case.Null: return false;
+        }
+        return false;
+        case.Copy(_, _, _): return false;
+        case.Cast(_, _, _): return false;
+        case.Convert(_, _, _, _): return false;
+        case.Arith(_, _, _, _, _, _): return false;
+        case.Fma(_, _, _, _, _): return false;
+        case.Cmp(_, _, _, _, _, _): return false;
+        case.Not(_, _, _): return false;
+        case.Neg(_, _, _, _): return false;
+        case.Concat(_, _, _, _): return false;
+        case.ToStr(_, _, _): return false;
+        case.Range(_, _, _, _, _): return false;
+        case.Stride(_, _, _, _): return false;
+        case.ArrayNew(_, _, _, _): return false;
+        case.ArrayPush(_, _, _, _): return false;
+        case.ArrayPop(_, _, _): return false;
+        case.ArrayLen(_, _, _): return false;
+        case.ArrayGet(_, _, _, _, _, _): return false;
+        case.ArraySet(_, _, _, _, _, _): return false;
+        case.ObjNew(_, _, _, _): return false;
+        case.ObjNewArena(_, _, _, _, _): return false;
+        case.StackAlloc(_, _, _, _): return false;
+        case.EnumNew(_, _, _, _, _): return false;
+        case.EnumPayload(_, _, _, _): return false;
+        case.EnumTag(_, _, _): return false;
+        case.Extract(_, _, _, _, _): return false;
+        case.AddrOf(_, _, _): return false;
+        case.PtrLoad(_, _, _, _): return false;
+        case.PtrStore(_, _, _, _): return false;
+        case.RangeLo(_, _, _): return false;
+        case.RangeHi(_, _, _): return false;
+        case.RangeStep(_, _, _): return false;
+        case.GetField(_, _, _, _): return false;
+        case.GetFieldByName(_, _, _, _): return false;
+        case.SetField(_, _, _, _): return false;
+        case.SetFieldByName(_, _, _, _): return false;
+        case.ClosureNew(_, _, _, _, _, _): return false;
+        case.Call(_): return false;
+        case.GenRefOf(_, _, _): return false;
+        case.GenRefEmpty(_, _): return false;
+        case.GenRefGet(_, _, _): return false;
+        case.GenRefInvalidate(_, _): return false;
+        case.ThreadSpawn(_, _, _, _, _): return false;
+        case.ThreadJoin(_, _, _): return false;
+        case.PoolInit(_, _, _, _): return false;
+        case.PoolSubmit(_, _, _, _, _, _, _): return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return false;
+        case.PoolJoin(_, _): return false;
+        case.PoolShutdown(_, _): return false;
+        case.VecNew(_, _, _, _, _, _, _): return false;
+        case.VecSplat(_, _, _, _): return false;
+        case.VecExtract(_, _, _, _): return false;
+        case.VecInsert(_, _, _, _, _): return false;
+        case.VecArith(_, _, _, _, _, _): return false;
+        case.VecUnary(_, _, _, _): return false;
+        case.VecDot(_, _, _, _): return false;
+        case.ReleaseField(_, _, _, _): return false;
+        case.Retain(_, _, _): return false;
+        case.Release(_, _, _): return false;
+        case.ReleaseAs(_, _, _, _): return false;
+        case.Defer(_, _): return false;
+        case.RunDefers(_, _): return false;
+        case.Assert(_, _, _): return false;
+        case.Panic(_, _): return false;
+        case.StaticLoad(_, _, _): return false;
+        case.StaticStore(_, _, _): return false;
+        case.InlineAsm(_): return false;
+        case.AsmLabel(_, _): return false;
+    }
+}
+
+fn opIsConstBool(ins: Instr, dst: Int, bv: Bool): Bool {
+    switch ins {
+        case.Const(_, d, lit):
+        if d != dst {
+            return false;
+        }
+        switch lit {
+            case.Bool(v): return v == bv;
+            case.Int(_): return false;
+            case.UInt(_): return false;
+            case.Float(_, _): return false;
+            case.Str(_): return false;
+            case.Null: return false;
+        }
+        return false;
+        case.Copy(_, _, _): return false;
+        case.Cast(_, _, _): return false;
+        case.Convert(_, _, _, _): return false;
+        case.Arith(_, _, _, _, _, _): return false;
+        case.Fma(_, _, _, _, _): return false;
+        case.Cmp(_, _, _, _, _, _): return false;
+        case.Not(_, _, _): return false;
+        case.Neg(_, _, _, _): return false;
+        case.Concat(_, _, _, _): return false;
+        case.ToStr(_, _, _): return false;
+        case.Range(_, _, _, _, _): return false;
+        case.Stride(_, _, _, _): return false;
+        case.ArrayNew(_, _, _, _): return false;
+        case.ArrayPush(_, _, _, _): return false;
+        case.ArrayPop(_, _, _): return false;
+        case.ArrayLen(_, _, _): return false;
+        case.ArrayGet(_, _, _, _, _, _): return false;
+        case.ArraySet(_, _, _, _, _, _): return false;
+        case.ObjNew(_, _, _, _): return false;
+        case.ObjNewArena(_, _, _, _, _): return false;
+        case.StackAlloc(_, _, _, _): return false;
+        case.EnumNew(_, _, _, _, _): return false;
+        case.EnumPayload(_, _, _, _): return false;
+        case.EnumTag(_, _, _): return false;
+        case.Extract(_, _, _, _, _): return false;
+        case.AddrOf(_, _, _): return false;
+        case.PtrLoad(_, _, _, _): return false;
+        case.PtrStore(_, _, _, _): return false;
+        case.RangeLo(_, _, _): return false;
+        case.RangeHi(_, _, _): return false;
+        case.RangeStep(_, _, _): return false;
+        case.GetField(_, _, _, _): return false;
+        case.GetFieldByName(_, _, _, _): return false;
+        case.SetField(_, _, _, _): return false;
+        case.SetFieldByName(_, _, _, _): return false;
+        case.ClosureNew(_, _, _, _, _, _): return false;
+        case.Call(_): return false;
+        case.GenRefOf(_, _, _): return false;
+        case.GenRefEmpty(_, _): return false;
+        case.GenRefGet(_, _, _): return false;
+        case.GenRefInvalidate(_, _): return false;
+        case.ThreadSpawn(_, _, _, _, _): return false;
+        case.ThreadJoin(_, _, _): return false;
+        case.PoolInit(_, _, _, _): return false;
+        case.PoolSubmit(_, _, _, _, _, _, _): return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return false;
+        case.PoolJoin(_, _): return false;
+        case.PoolShutdown(_, _): return false;
+        case.VecNew(_, _, _, _, _, _, _): return false;
+        case.VecSplat(_, _, _, _): return false;
+        case.VecExtract(_, _, _, _): return false;
+        case.VecInsert(_, _, _, _, _): return false;
+        case.VecArith(_, _, _, _, _, _): return false;
+        case.VecUnary(_, _, _, _): return false;
+        case.VecDot(_, _, _, _): return false;
+        case.ReleaseField(_, _, _, _): return false;
+        case.Retain(_, _, _): return false;
+        case.Release(_, _, _): return false;
+        case.ReleaseAs(_, _, _, _): return false;
+        case.Defer(_, _): return false;
+        case.RunDefers(_, _): return false;
+        case.Assert(_, _, _): return false;
+        case.Panic(_, _): return false;
+        case.StaticLoad(_, _, _): return false;
+        case.StaticStore(_, _, _): return false;
+        case.InlineAsm(_): return false;
+        case.AsmLabel(_, _): return false;
+    }
+}
+
+fn opIsArithDst(ins: Instr, dst: Int): Bool {
+    return instrTag(ins) == 5 && instrDst(ins) == dst;
+}
+
+fn opCountArith(f: Function): Int {
+    let n = 0;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let ii = 0;
+        while ii < f.blocks[bi].instrs.length() {
+            if instrTag(f.blocks[bi].instrs[ii]) == 5 {
+                n = n + 1;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return n;
+}
+
+fn opTermText(term: Terminator): String {
+    switch term {
+        case.Ret(vals):
+        let s = "Ret";
+        let i = 0;
+        while i < vals.length() {
+            s = s + "," + vals[i].toString();
+            i = i + 1;
+        }
+        return s;
+        case.Br(t): return "Br(" + t.toString() + ")";
+        case.BrIf(_, _, _, _): return "BrIf";
+        case.BrErr(_, _, _, _, _, _): return "BrErr";
+        case.Switch(_, _, _, _): return "Switch";
+        case.Throw(_, _, _): return "Throw";
+        case.Rethrow(_, _, _, _): return "Rethrow";
+        case.Unreachable(_): return "Unreachable";
+    }
+}
+
+test fn foldsArithmeticChainToConst() {
+    let mod = opMkModule([opSingleBlock()]);
+    optimizeLir(mod, 1, "Main");
+    assert(mod.functions.length() == 1, "function kept");
+    assert(opCountArith(mod.functions[0]) == 0, "arith folded away");
+    let ints = opIntLits(mod.functions[0]);
+    assert(opContainsInt(ints, 42), "42 folded");
+}
+
+test fn levelZeroIsIdentity() {
+    let mod = opMkModule([opSingleBlock()]);
+    let before = dumpModule(mod);
+    optimizeLir(mod, 0, "Main");
+    assert(mod.functions.length() == 1, "kept at level zero");
+    assert(dumpModule(mod) == before, "level zero identity");
+}
+
+test fn prunesConstantFalseBranch() {
+    let unk = unknownSpan();
+    let locals: Array<LirType> = [LirType.Bool, LirType.I64, LirType.I64];
+    let blocks: Array<Block> = [
+        new Block([Instr.Const(unk, 0, Lit.Bool(false))], Terminator.BrIf(unk, 0, 1, 2)),
+        new Block([Instr.Const(unk, 1, Lit.Int(999))], Terminator.Ret([1])),
+        new Block([Instr.Const(unk, 2, Lit.Int(42))], Terminator.Ret([2]))];
+        let mod = opMkModule([opMkFn("pick", locals, blocks)]);
+        optimizeLir(mod, 1, "Main");
+        let f = mod.functions[mod.functions.length() - 1];
+        assert(f.blocks.length() == 2, "dead branch pruned");
+        assert(opTermText(f.blocks[0].term) == "Br(1)", "branch redirected");
+        let ints = opIntLits(f);
+        assert(!opContainsInt(ints, 999), "999 gone");
+        assert(opContainsInt(ints, 42), "42 kept");
+}
+
+test fn dceChainStopsAtSweepCap() {
+    let unk = unknownSpan();
+    let instrs: Array<Instr> = [];
+    let i = 0;
+    while i < 15 {
+        let dst = 2 + i;
+        let lhs = dst - 1;
+        if i == 0 {
+            lhs = 0;
+        }
+        instrs.push(Instr.Arith(unk, ArithOp.Add, NumKind.Int, dst, lhs, 1));
+        i = i + 1;
+    }
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
+    let f = opMkFn("chain", opI64Locals(20), blocks);
+    fixpointFunction(f);
+    let dsts: Array<Int> = [];
+    let ii = 0;
+    while ii < f.blocks[0].instrs.length() {
+        let d = instrDst(f.blocks[0].instrs[ii]);
+        if d >= 0 {
+            dsts.push(d);
+        }
+        ii = ii + 1;
+    }
+    assert(dsts.length() == 5, "cap leaves five");
+    assert(dsts[0] == 2 && dsts[1] == 3 && dsts[2] == 4 && dsts[3] == 5 && dsts[4] == 6, "dsts 2..6");
+}
+
+fn opFmaFixture(withDeadUse: Bool): Function {
+    let unk = unknownSpan();
+    let ff = NumKind.Float(FloatKind.Fast);
+    let instrs: Array<Instr> = [
+        Instr.Arith(unk, ArithOp.Mul, ff, 3, 0, 1),
+        Instr.Arith(unk, ArithOp.Add, ff, 4, 3, 2)];
+        if withDeadUse {
+            instrs.push(Instr.Arith(unk, ArithOp.Add, NumKind.Int, 5, 3, 0));
+        }
+    let locals: Array<LirType> = [];
+    let li = 0;
+    while li < 9 {
+        locals.push(LirType.F64(FloatKind.Fast));
+        li = li + 1;
+    }
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([4]))];
+    return opMkFn("dce_fma", locals, blocks);
+}
+
+fn opFmaTuples(f: Function): String {
+    let out = "";
+    let ii = 0;
+    while ii < f.blocks[0].instrs.length() {
+        let ins = f.blocks[0].instrs[ii];
+        switch ins {
+            case.Fma(_, dst, a, b, c):
+            out = out + dst.toString() + "," + a.toString() + "," + b.toString() + "," + c.toString() + ";";
+            pass;
+            case.Const(_, _, _): pass;
+            case.Copy(_, _, _): pass;
+            case.Cast(_, _, _): pass;
+            case.Convert(_, _, _, _): pass;
+            case.Arith(_, _, _, _, _, _): pass;
+            case.Cmp(_, _, _, _, _, _): pass;
+            case.Not(_, _, _): pass;
+            case.Neg(_, _, _, _): pass;
+            case.Concat(_, _, _, _): pass;
+            case.ToStr(_, _, _): pass;
+            case.Range(_, _, _, _, _): pass;
+            case.Stride(_, _, _, _): pass;
+            case.ArrayNew(_, _, _, _): pass;
+            case.ArrayPush(_, _, _, _): pass;
+            case.ArrayPop(_, _, _): pass;
+            case.ArrayLen(_, _, _): pass;
+            case.ArrayGet(_, _, _, _, _, _): pass;
+            case.ArraySet(_, _, _, _, _, _): pass;
+            case.ObjNew(_, _, _, _): pass;
+            case.ObjNewArena(_, _, _, _, _): pass;
+            case.StackAlloc(_, _, _, _): pass;
+            case.EnumNew(_, _, _, _, _): pass;
+            case.EnumPayload(_, _, _, _): pass;
+            case.EnumTag(_, _, _): pass;
+            case.Extract(_, _, _, _, _): pass;
+            case.AddrOf(_, _, _): pass;
+            case.PtrLoad(_, _, _, _): pass;
+            case.PtrStore(_, _, _, _): pass;
+            case.RangeLo(_, _, _): pass;
+            case.RangeHi(_, _, _): pass;
+            case.RangeStep(_, _, _): pass;
+            case.GetField(_, _, _, _): pass;
+            case.GetFieldByName(_, _, _, _): pass;
+            case.SetField(_, _, _, _): pass;
+            case.SetFieldByName(_, _, _, _): pass;
+            case.ClosureNew(_, _, _, _, _, _): pass;
+            case.Call(_): pass;
+            case.GenRefOf(_, _, _): pass;
+            case.GenRefEmpty(_, _): pass;
+            case.GenRefGet(_, _, _): pass;
+            case.GenRefInvalidate(_, _): pass;
+            case.ThreadSpawn(_, _, _, _, _): pass;
+            case.ThreadJoin(_, _, _): pass;
+            case.PoolInit(_, _, _, _): pass;
+            case.PoolSubmit(_, _, _, _, _, _, _): pass;
+            case.PoolParallelFor(_, _, _, _, _, _, _): pass;
+            case.PoolJoin(_, _): pass;
+            case.PoolShutdown(_, _): pass;
+            case.VecNew(_, _, _, _, _, _, _): pass;
+            case.VecSplat(_, _, _, _): pass;
+            case.VecExtract(_, _, _, _): pass;
+            case.VecInsert(_, _, _, _, _): pass;
+            case.VecArith(_, _, _, _, _, _): pass;
+            case.VecUnary(_, _, _, _): pass;
+            case.VecDot(_, _, _, _): pass;
+            case.ReleaseField(_, _, _, _): pass;
+            case.Retain(_, _, _): pass;
+            case.Release(_, _, _): pass;
+            case.ReleaseAs(_, _, _, _): pass;
+            case.Defer(_, _): pass;
+            case.RunDefers(_, _): pass;
+            case.Assert(_, _, _): pass;
+            case.Panic(_, _): pass;
+            case.StaticLoad(_, _, _): pass;
+            case.StaticStore(_, _, _): pass;
+            case.InlineAsm(_): pass;
+            case.AsmLabel(_, _): pass;
+        }
+        ii = ii + 1;
+    }
+    return out;
+}
+
+test fn dceDeadUseEnablesFmaInLaterSweep() {
+    let f = opFmaFixture(true);
+    fixpointFunction(f);
+    assert(opFmaTuples(f) == "4,0,1,2;", "fma fused after dce");
+    let hasMul = false;
+    let ii = 0;
+    while ii < f.blocks[0].instrs.length() {
+        let ins = f.blocks[0].instrs[ii];
+        if instrTag(ins) == 5 && instrDst(ins) == 3 {
+            hasMul = true;
+        }
+        ii = ii + 1;
+    }
+    assert(!hasMul, "mul removed");
+}
+
+test fn fusesFastMulAddIntoFma() {
+    let unk = unknownSpan();
+    let ff = NumKind.Float(FloatKind.Fast);
+    let st = NumKind.Float(FloatKind.Strict);
+    let instrs: Array<Instr> = [
+        Instr.Arith(unk, ArithOp.Mul, ff, 3, 0, 1),
+        Instr.Arith(unk, ArithOp.Add, ff, 4, 3, 2),
+        Instr.Arith(unk, ArithOp.Mul, st, 6, 0, 1),
+        Instr.Arith(unk, ArithOp.Add, st, 7, 6, 2),
+        Instr.Arith(unk, ArithOp.Add, ff, 8, 4, 7)];
+        let locals: Array<LirType> = [];
+        let li = 0;
+        while li < 9 {
+            locals.push(LirType.F64(FloatKind.Fast));
+            li = li + 1;
+        }
+    let f = opMkFn("fma", locals, [new Block(instrs, Terminator.Ret([8]))]);
+    assert(fmaSynthesis(f), "fma synthesis fired");
+    assert(opFmaTuples(f) == "4,0,1,2;", "fast fma fused");
+    assert(dce(f), "dce after fma");
+    let hasFastMul = false;
+    let hasStrictMul = false;
+    let ii = 0;
+    while ii < f.blocks[0].instrs.length() {
+        let ins = f.blocks[0].instrs[ii];
+        if instrTag(ins) == 5 && instrDst(ins) == 3 {
+            hasFastMul = true;
+        }
+        if instrTag(ins) == 5 && instrDst(ins) == 6 {
+            hasStrictMul = true;
+        }
+        ii = ii + 1;
+    }
+    assert(!hasFastMul, "fast mul gone");
+    assert(hasStrictMul, "strict mul kept");
+}
+
+test fn reassociatesInvariantAddendOutward() {
+    let unk = unknownSpan();
+    let ff = NumKind.Float(FloatKind.Fast);
+    let locals: Array<LirType> = [];
+    let li = 0;
+    while li < 7 {
+        locals.push(LirType.F64(FloatKind.Fast));
+        li = li + 1;
+    }
+    let blocks: Array<Block> = [
+        new Block([Instr.Copy(unk, 1, 0)], Terminator.Br(1)),
+        new Block([
+            Instr.Copy(unk, 2, 0),
+            Instr.Copy(unk, 5, 0),
+            Instr.Arith(unk, ArithOp.Sub, ff, 3, 5, 2),
+            Instr.Arith(unk, ArithOp.Add, ff, 4, 3, 1)], Terminator.Br(1))];
+            let noParams: Array<LirType> = [];
+            let f = new Function("reassoc", [LirType.F64(FloatKind.Fast)], noParams, LirType.I64, false, false, false, false, false, opStrs(), false, "", 0, null, locals, blocks);
+            let bs = new BlockSet();
+            bs.insertB(1);
+            let loops: Array<NaturalLoop> = [new NaturalLoop(1, bs)];
+            assert(fmaReassocLoops(f, loops), "reassoc fired");
+            let sub = f.blocks[1].instrs[2];
+            let add = f.blocks[1].instrs[3];
+            assert(instrTag(sub) == 5 && instrDst(sub) == 7, "sub dst 7");
+            assert(instrTag(add) == 5 && instrDst(add) == 4, "add dst 4");
+            assert(dumpModule(opMkModule([f])).length() > 0, "dump sanity");
+            assert(!fmaReassocLoops(f, loops), "reassoc fixpoint");
+}
+
+fn opConstCfgFn(name: String, blocks: Array<Block>): Function {
+    return opMkFn(name, opI64Locals(8), blocks);
+}
+
+fn opConstInt(dst: Int, n: Int): Instr {
+    return Instr.Const(unknownSpan(), dst, Lit.Int(n));
+}
+
+fn opIntArithIns(op: ArithOp, dst: Int, lhs: Int, rhs: Int): Instr {
+    return Instr.Arith(unknownSpan(), op, NumKind.Int, dst, lhs, rhs);
+}
+
+fn opChainFixture(): Function {
+    let unk = unknownSpan();
+    let blocks: Array<Block> = [
+        new Block([opConstInt(0, 10), opConstInt(1, 5)], Terminator.Br(1)),
+        new Block([
+            opIntArithIns(ArithOp.Add, 2, 0, 1),
+            Instr.Cmp(unk, CmpOp.Lt, NumKind.Int, 3, 2, 1)], Terminator.BrIf(unk, 3, 2, 3)),
+        new Block([opConstInt(4, 999)], Terminator.Br(4)),
+        new Block([opIntArithIns(ArithOp.Mul, 5, 0, 1)], Terminator.Br(4)),
+        new Block([opIntArithIns(ArithOp.Add, 6, 0, 1)], Terminator.Ret([6]))];
+        return opConstCfgFn("chain", blocks);
+}
+
+test fn constWorklistFoldsForwardChain() {
+    let scanOnly = opChainFixture();
+    assert(!simplifyBranches(scanOnly), "scan only silent");
+    assert(opTermText(scanOnly.blocks[1].term) == "BrIf", "scan keeps branch");
+    let f = opChainFixture();
+    assert(foldConsts(f), "fold fired");
+    assert(opIsConstInt(f.blocks[1].instrs[0], 2, 15), "add folded 15");
+    assert(opIsConstBool(f.blocks[1].instrs[1], 3, false), "cmp folded false");
+    assert(opIsConstInt(f.blocks[3].instrs[0], 5, 50), "mul folded 50");
+    assert(opIsArithDst(f.blocks[4].instrs[0], 6), "merge block stays arith");
+    assert(simplifyBranches(f), "branch simplified");
+    assert(opTermText(f.blocks[1].term) == "Br(3)", "branch to else");
+    assert(!foldConsts(f), "fold quiescent");
+    assert(!simplifyBranches(f), "simplify quiescent");
+}
+
+test fn constWorklistStaysSilentAtLoopHeader() {
+    let unk = unknownSpan();
+    let blocks: Array<Block> = [
+        new Block([opConstInt(0, 7)], Terminator.Br(1)),
+        new Block([opIntArithIns(ArithOp.Add, 1, 0, 0)], Terminator.BrIf(unk, 1, 2, 3)),
+        new Block([Instr.Copy(unk, 0, 1)], Terminator.Br(1)),
+        new Block([], Terminator.Ret([1]))];
+        let f = opConstCfgFn("loopy", blocks);
+        assert(!foldConsts(f), "loop header silent");
+        assert(!simplifyBranches(f), "no simplify");
+        assert(opIsArithDst(f.blocks[1].instrs[0], 1), "arith kept");
+}
+
+test fn constWorklistLatePredAndDeferClears() {
+    let unk = unknownSpan();
+    let lateBlocks: Array<Block> = [
+        new Block([], Terminator.Br(2)),
+        new Block([opIntArithIns(ArithOp.Add, 1, 0, 0)], Terminator.Ret([1])),
+        new Block([opConstInt(0, 3)], Terminator.Br(1))];
+        let late = opConstCfgFn("late", lateBlocks);
+        assert(!foldConsts(late), "late pred ignored");
+        assert(opIsArithDst(late.blocks[1].instrs[0], 1), "late arith kept");
+        let defBlocks: Array<Block> = [
+            new Block([
+                opConstInt(0, 10),
+                Instr.RunDefers(unk, 0),
+                opIntArithIns(ArithOp.Add, 1, 0, 0)], Terminator.Ret([1]))];
+                let deferred = opConstCfgFn("deferred", defBlocks);
+                assert(!foldConsts(deferred), "defer clears");
+                assert(opIsArithDst(deferred.blocks[0].instrs[2], 1), "defer arith kept");
+}
+
+test fn optZeroStillShakesDeadFunctions() {
+    let mod = opLoopModule(6);
+    let t = optimizeLirTimed(mod, 0, "f0");
+    assert(mod.functions.length() == 1, "shaken to entry");
+    assert(mod.functions[0].name == "f0", "entry kept");
+    assert(t.total() == 0, "zero timings at level zero");
+}
+
+test fn optTimingsRowsSum() {
+    let mod = opLoopModule(20);
+    let t = optimizeLirTimed(mod, 1, "f0");
+    let manual = t.inline + t.escape + t.sroa + t.licm + t.bce + t.loopdep + t.accum + t.arc + t.tco + t.fixpoint + t.sweep + t.deadfn + t.dom + t.perflint;
+    assert(manual == t.total(), "rows sum to total");
+    assert(t.subRowNames().length() == 14, "fourteen rows");
+    let par = opLoopModule(20);
+    let tp = optimizeLirParallel(par, 1, "f0", 4);
+    assert(tp.subRowNames().length() == 14, "parallel rows");
+    assert(dumpModule(par) == dumpModule(mod), "parallel matches sequential");
+}
+
+fn opCallFn(name: String, calls: Array<Int>): Function {
+    let unk = unknownSpan();
+    let instrs: Array<Instr> = [];
+    let i = 0;
+    while i < calls.length() {
+        instrs.push(Instr.Call(new CallData(unk, opEmptyInts2(), null, CallTarget.Fn(calls[i]), opEmptyInts2())));
+        i = i + 1;
+    }
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret(opEmptyInts2()))];
+    return opMkFn(name, opEmptyTys2(), blocks);
+}
+
+fn opEmptyInts2(): Array<Int> {
+    let out: Array<Int> = [];
+    return out;
+}
+
+fn opEmptyTys2(): Array<LirType> {
+    let out: Array<LirType> = [];
+    return out;
+}
+
+fn opFnNames(mod: Module): String {
+    let out = "";
+    let i = 0;
+    while i < mod.functions.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + mod.functions[i].name;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn opClassK(methods: Map<String, MethodRef>, deinitId: Int, dtorId: Int): ClassDesc {
+    let noDeinit: Int? = null;
+    let noDtor: Int? = null;
+    let deinitOpt = noDeinit;
+    let dtorOpt = noDtor;
+    if deinitId >= 0 {
+        deinitOpt = deinitId;
+    }
+    if dtorId >= 0 {
+        dtorOpt = dtorId;
+    }
+    let fieldIndex = new Map<String, Int>();
+    let cls = new ClassDesc("K", false, opStrs(), opEmptyFields(), fieldIndex, methods, deinitOpt, dtorOpt, opEmptyInts2(), null);
+    if deinitId >= 0 {
+        cls.deinitSentinel = deinitId;
+    }
+    if dtorId >= 0 {
+        cls.dtorSentinel = dtorId;
+    }
+    return cls;
+}
+
+fn opEmptyFields(): Array<FieldDesc> {
+    let out: Array<FieldDesc> = [];
+    return out;
+}
+
+test fn keepsTransitiveChainDropsOrphan() {
+    let mod = opMkModule([
+        opCallFn("Main", [1]),
+        opCallFn("A", [2]),
+        opCallFn("B", opEmptyInts2()),
+        opCallFn("orphan", opEmptyInts2())]);
+        eliminateDeadFunctions(mod, "Main", false);
+        assert(opFnNames(mod) == "Main,A,B", "transitive kept");
+        let bIdx = mod.fnIndex.get("B");
+        assert(bIdx != null && (bIdx as Int) == 2, "B index rebuilt");
+}
+
+test fn dropsUnreferencedClassRoots() {
+    let mod = opMkModule([
+        opCallFn("Main", opEmptyInts2()),
+        opCallFn("hidden", opEmptyInts2()),
+        opCallFn("kd", opEmptyInts2())]);
+        mod.classIndex.set("K", 0);
+        let methods = new Map<String, MethodRef>();
+        methods.set("m", new MethodRef(1, false, "K"));
+        mod.classes.push(opClassK(methods, 2, 2));
+        eliminateDeadFunctions(mod, "Main", false);
+        assert(opFnNames(mod) == "Main", "only Main");
+        assert(mod.classes[0].methods.sortedKeys().length() == 0, "methods cleared");
+        assert(mod.classes[0].deinitSentinel < 0, "deinit cleared sentinel");
+}
+
+fn opObjUser(klass: Int): Function {
+    let unk = unknownSpan();
+    let locals: Array<LirType> = [LirType.Obj("K")];
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(unk, 0, klass, 8),
+        Instr.Call(new CallData(unk, opEmptyInts2(), null, CallTarget.Dyn(0, "m"), opEmptyInts2()))];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret(opEmptyInts2()))];
+        return opMkFn("Main", locals, blocks);
+}
+
+test fn keepsReferencedTypeDtorsAndDynMethods() {
+    let mod = opMkModule([
+        opObjUser(0),
+        opCallFn("K.m", opEmptyInts2()),
+        opCallFn("K.other", opEmptyInts2()),
+        opCallFn("K.deinit", opEmptyInts2()),
+        opCallFn("K.dtor", opEmptyInts2())]);
+        mod.classIndex.set("K", 0);
+        let methods = new Map<String, MethodRef>();
+        methods.set("m", new MethodRef(1, false, "K"));
+        methods.set("other", new MethodRef(2, false, "K"));
+        mod.classes.push(opClassK(methods, 3, 4));
+        eliminateDeadFunctions(mod, "Main", false);
+        assert(opFnNames(mod) == "Main,K.m,K.deinit,K.dtor", "referenced kept");
+        assert(mod.classes[0].methods.sortedKeys().length() == 1, "one method kept");
+        assert(mod.classes[0].dtorSentinel >= 0, "dtor kept");
+}
+
+test fn keepsImplicitRootsAndLibrary() {
+    let mod = opMkModule([
+        opCallFn("Main", opEmptyInts2()),
+        opCallFn("hidden", opEmptyInts2())]);
+        let methods = new Map<String, MethodRef>();
+        methods.set("m", new MethodRef(1, false, "C"));
+        mod.classes.push(opClassK(methods, -1, -1));
+        eliminateDeadFunctions(mod, "Main", false);
+        assert(opFnNames(mod) == "Main", "unreferenced class method not root");
+        assert(mod.classes[0].methods.sortedKeys().length() == 0, "methods cleared");
+        let mod2 = opMkModule([
+            opCallFn("Main", opEmptyInts2()),
+            opCallFn("hidden", opEmptyInts2())]);
+            mod2.functions[0].isPub = true;
+            eliminateDeadFunctions(mod2, "Main", true);
+            assert(opFnNames(mod2) == "Main", "library still shakes hidden");
+            let mod3 = opMkModule([
+                opCallFn("Main", opEmptyInts2()),
+                opCallFn("hidden", opEmptyInts2())]);
+                eliminateDeadFunctions(mod3, "Missing", false);
+                assert(mod3.functions.length() == 2, "missing entry keeps all");
+}
+
+fn opRetty(name: String, rets: Array<Array<Int>>): Function {
+    let blocks: Array<Block> = [];
+    let i = 0;
+    while i < rets.length() {
+        blocks.push(new Block(opEmptyInstrs2(), Terminator.Ret(rets[i])));
+        i = i + 1;
+    }
+    let locals: Array<LirType> = [LirType.I64, LirType.I64];
+    return opMkFn(name, locals, blocks);
+}
+
+fn opEmptyInstrs2(): Array<Instr> {
+    let out: Array<Instr> = [];
+    return out;
+}
+
+fn opCountRet(f: Function): Int {
+    let n = 0;
+    let i = 0;
+    while i < f.blocks.length() {
+        if startsWithStr(opTermText(f.blocks[i].term), "Ret") {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+test fn singleExitMergesTwoReturns() {
+    let f = opRetty("F", [[0], [1]]);
+    let out = singleExit(f);
+    assert(opCountRet(out) == 1, "one return left");
+    assert(startsWithStr(opTermText(out.blocks[out.blocks.length() - 1].term), "Ret"), "last block returns");
+    assert(opTermText(out.blocks[0].term) == "Br(2)", "first branches to exit");
+    assert(opTermText(out.blocks[1].term) == "Br(2)", "second branches to exit");
+    assert(out.blocks[0].instrs.length() == 1 && out.blocks[1].instrs.length() == 1, "one copy each");
+}
+
+test fn singleExitSingleReturnUnchanged() {
+    let f = opRetty("F", [[0]]);
+    let out = singleExit(f);
+    assert(out.blocks.length() == f.blocks.length(), "unchanged");
+}
+
+test fn singleExitInPlaceMerges() {
+    let f = opRetty("F", [[0], [1]]);
+    assert(singleExitInPlace(f), "in place merged");
+    assert(opCountRet(f) == 1, "one return left");
+    let g = opRetty("G", [[0]]);
+    assert(!singleExitInPlace(g), "single not merged");
+    assert(g.blocks.length() == 1, "single unchanged");
+    assert(g.blocks[0].instrs.length() == 0, "no instrs added");
+}
+
+fn opRpoBranched(): Function {
+    let blocks: Array<Block> = [
+        new Block(opEmptyInstrs2(), Terminator.Br(2)),
+        new Block(opEmptyInstrs2(), Terminator.Ret(opEmptyInts2())),
+        new Block(opEmptyInstrs2(), Terminator.BrIf(unknownSpan(), 0, 3, 1)),
+        new Block(opEmptyInstrs2(), Terminator.Br(1))];
+        return opMkFn("F", opEmptyTys2(), blocks);
+}
+
+fn opRpoLoopy(): Function {
+    let blocks: Array<Block> = [
+        new Block(opEmptyInstrs2(), Terminator.Br(1)),
+        new Block(opEmptyInstrs2(), Terminator.BrIf(unknownSpan(), 0, 1, 2)),
+        new Block(opEmptyInstrs2(), Terminator.Ret(opEmptyInts2()))];
+        return opMkFn("G", opEmptyTys2(), blocks);
+}
+
+fn opPosOf(order: Array<Int>, b: Int): Int {
+    let i = 0;
+    while i < order.length() {
+        if order[i] == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+test fn rpoTerminatesOnCycles() {
+    let order = rpoOrder(opRpoLoopy());
+    assert(order.length() == 3, "all blocks");
+    assert(order[0] == 0, "entry first");
+}
+
+test fn rpoRespectsControlFlow() {
+    let order = rpoOrder(opRpoBranched());
+    assert(order[0] == 0, "entry first");
+    assert(opPosOf(order, 2) < opPosOf(order, 1), "2 before 1");
+    assert(opPosOf(order, 2) < opPosOf(order, 3), "2 before 3");
+    assert(opPosOf(order, 3) < opPosOf(order, 1), "3 before 1");
+    assert(order.length() == 4, "all blocks");
+}
+
+fn opLowerSrc(src: String): Module {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        assert(!res.hasErr, "lowering clean");
+        return res.module;
+        case.Err(d):
+        assert(false, "parse clean");
+        pass;
+    }
+    pass;
+    return new Module();
+}
+
+fn opParSrc(): String {
+    return "fn fib(n: Int): Int \{\n    if n < 2 \{\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\nfn sumTo(n: Int): Int \{\n    let total = 0;\n    let i = 0;\n    while i <= n \{\n        total = total + i;\n        i = i + 1;\n    }\n    return total;\n}\nfn Main(): Int \{\n    return fib(10) + sumTo(10);\n}\n";
+}
+
+test fn parallelOptMatchesSequential() {
+    let base = opLowerSrc(opParSrc());
+    let wantMod = opLowerSrc(opParSrc());
+    optimizeLir(wantMod, 1, "Main");
+    let want = dumpModule(wantMod);
+    let jobsList: Array<Int> = [0, 1, 2, 4, 8];
+    let ji = 0;
+    while ji < jobsList.length() {
+        let gotMod = opLowerSrc(opParSrc());
+        optimizeLirParallel(gotMod, 1, "Main", jobsList[ji]);
+        assert(dumpModule(gotMod) == want, "parallel opt matches");
+        ji = ji + 1;
+    }
+    let wantLibMod = opLowerSrc(opParSrc());
+    optimizeLirLib(wantLibMod, 1);
+    let wantLib = dumpModule(wantLibMod);
+    let ji2 = 0;
+    while ji2 < jobsList.length() {
+        let gotLib = opLowerSrc(opParSrc());
+        optimizeLirLibParallel(gotLib, 1, jobsList[ji2]);
+        assert(dumpModule(gotLib) == wantLib, "parallel lib matches");
+        ji2 = ji2 + 1;
+    }
+    let vBase = dumpDiags(verify(base));
+    let ji3 = 0;
+    while ji3 < jobsList.length() {
+        assert(dumpDiags(verifyParallel(base, jobsList[ji3])) == vBase, "parallel verify matches");
+        ji3 = ji3 + 1;
+    }
+}
+
+fn opReceiptKindText(kind: ReceiptKind): String {
+    switch kind {
+        case.AccumV1: return "AccumV1";
+        case.AccumPeel: return "AccumPeel";
+        case.BceVersioned: return "BceVersioned";
+    }
+}
+
+fn opReasonText(reason: MissedReason): String {
+    switch reason {
+        case.Alias: return "Alias";
+        case.ZeroInit: return "ZeroInit";
+        case.CostGate: return "CostGate";
+        case.SubscriptRole: return "SubscriptRole";
+    }
+}
+
+fn opCodeText(code: PerfCode): String {
+    switch code {
+        case.P101: return "P101";
+        case.P102: return "P102";
+        case.P201: return "P201";
+        case.P202: return "P202";
+        case.P203: return "P203";
+    }
+}
+
+fn opPipelineText(src: String): String {
+    let mod = opLowerSrc(src);
+    optimizeLir(mod, 1, "Main");
+    let text = dumpModule(mod);
+    text = text + "verify:\n" + dumpDiags(verify(mod));
+    text = text + "receipts:\n";
+    let ri = 0;
+    while ri < mod.transformReceipts.length() {
+        let r = mod.transformReceipts[ri];
+        text = text + r.func + "|" + opReceiptKindText(r.kind) + "|" + r.span.start.toString() + ".." + r.span.end.toString() + "\n";
+        ri = ri + 1;
+    }
+    text = text + "missed:\n";
+    let mi = 0;
+    while mi < mod.missedReductions.length() {
+        let ms = mod.missedReductions[mi];
+        let allocText = "-";
+        if ms.alloc != null {
+            let asp = ms.alloc as Span;
+            allocText = asp.start.toString() + ".." + asp.end.toString();
+        }
+        text = text + ms.func + "|" + opReasonText(ms.reason) + "|" + ms.span.start.toString() + ".." + ms.span.end.toString() + "|" + ms.innerTrip.toString() + "|" + allocText + "\n";
+        mi = mi + 1;
+    }
+    text = text + "lints:\n";
+    let li2 = 0;
+    while li2 < mod.perfLints.length() {
+        let l = mod.perfLints[li2];
+        text = text + l.func + "|" + opCodeText(l.code) + "|" + l.span.start.toString() + ".." + l.span.end.toString() + "|" + l.message + "|" + l.hint + "\n";
+        li2 = li2 + 1;
+    }
+    text = text + "diags:\n";
+    let diags = toDiagnostics(mod.perfLints);
+    let di = 0;
+    while di < diags.length() {
+        let d = diags[di];
+        text = text + d.code.asStr() + "|" + d.message + "\n";
+        di = di + 1;
+    }
+    return text;
+}
+
+fn opSweepText(src: String): String {
+    let mod = opLowerSrc(src);
+    let text = "before:\n" + dumpModule(mod);
+    let fi = 0;
+    while fi < mod.functions.length() {
+        sweepTemps(mod, fi);
+        fi = fi + 1;
+    }
+    text = text + "after:\n" + dumpModule(mod);
+    text = text + "verify:\n" + dumpDiags(verify(mod));
+    return text;
+}
+
+fn opInlineProbeSrc(): String {
+    return "fn Fill(n: Int, a: Array<Int>): Int \{\n    let i = 0;\n    let s = 0;\n    while i < n \{\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int \{\n    let a: Array<Int> = [];\n    a.push(1);\n    a.push(2);\n    a.push(3);\n    return Fill(3, a);\n}\n";
+}
+
+fn opMatmul256Src(): String {
+    return "\nfn Main(): Int \{\n    let n = 256;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let r = 0;\n    while r < n \{\n        let k = 0;\n        while k < n \{\n            a[r * n + k] = (r + k) % 64;\n            b[r * n + k] = (r * k) % 64;\n            k = k + 1;\n        }\n        r = r + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    let total = 0;\n    let t = 0;\n    while t < n * n \{\n        total = total + c[t];\n        t = t + 1;\n    }\n    return total;\n}\n";
+}
+
+fn opFloatMmSrc(): String {
+    return "fn Main(): Float \{\n    let n = 32;\n    let a: Array<Float> = [];\n    let b: Array<Float> = [];\n    let c: Array<Float> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0.0);\n        b.push(0.0);\n        c.push(0.0);\n        i = i + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let s = 0.0;\n            let z = 0;\n            while z < n \{\n                s = s + a[x * n + z] * b[z * n + y];\n                z = z + 1;\n            }\n            c[x * n + y] = s;\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return c[0];\n}\n";
+}
+
+fn opStencilSrc(): String {
+    return "fn Main(): Int \{\n    let n = 32;\n    let a: Array<Int> = [];\n    let b: Array<Int> = [];\n    let c: Array<Int> = [];\n    let i = 0;\n    while i < n * n \{\n        a.push(0);\n        b.push(0);\n        c.push(0);\n        i = i + 1;\n    }\n    let x = 0;\n    while x < n \{\n        let y = 0;\n        while y < n \{\n            let z = 0;\n            while z < n \{\n                c[(x * n + y + z) % (n * n)] = a[x * n + z] + b[z * n + y];\n                z = z + 1;\n            }\n            y = y + 1;\n        }\n        x = x + 1;\n    }\n    return c[0];\n}\n";
+}
+
+fn opInnerAllocSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let out: Array<Int> = [];\n    let buf: Array<Int> = [];\n    let i = 0;\n    while i < n \{\n        buf = [];\n        buf.push(i);\n        buf.push(i * 2);\n        out.push(buf[0] + buf[1]);\n        i = i + 1;\n    }\n    return buf[0] + out[0];\n}\n";
+}
+
+fn opConcatAccumSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let s = \"\";\n    let i = 0;\n    while i < n \{\n        s = s + \"ab\";\n        i = i + 1;\n    }\n    return s.length();\n}\n";
+}
+
+fn opConcatFreshSrc(): String {
+    return "fn Main(): Int \{\n    let n = 64;\n    let total = 0;\n    let i = 0;\n    while i < n \{\n        let t = \"x\" + \"y\";\n        total = total + 1;\n        i = i + 1;\n    }\n    return total;\n}\n";
+}
+
+fn opConstFoldSrc(): String {
+    return "fn Main(): Int \{\n    let a = 10;\n    let b = 5;\n    let c = a * b + 2;\n    if c > 100 \{\n        return 999;\n    }\n    return c;\n}\n";
+}
+
+fn opDeadFnSrc(): String {
+    return "fn unused(x: Int): Int \{\n    return x + 1;\n}\nfn helper(x: Int): Int \{\n    return x * 2;\n}\nfn Main(): Int \{\n    return helper(21);\n}\n";
+}
+
+fn opSumsSrc(): String {
+    return "fn sum3(a: Int, b: Int, c: Int): Int \{\n    return a + b + c;\n}\nfn Main(): Int \{\n    return sum3(1, 2, 3) * 2;\n}\n";
+}
+
+fn opTempsSrc(): String {
+    return "class Box \{\n    let val: Int;\n    init(v: Int) \{\n        this.val = v;\n    }\n    get(): Int \{\n        return this.val;\n    }\n}\nfn Main(): Int \{\n    let b = new Box(41);\n    let g = b.get();\n    return g + 1;\n}\n";
+}
+
+fn opSweepLoopSrc(): String {
+    return "fn Main(): Int \{\n    let s = \"\";\n    let i = 0;\n    while i < 4 \{\n        let t = \"x\" + s;\n        s = t;\n        i = i + 1;\n    }\n    return s.length();\n}\n";
+}
+
+test fn pipelineEvidence() {
+    let dir = Env.get("RNX_8K_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let cases: Array<Array<String>> = [
+            ["pipe_inlineprobe", opInlineProbeSrc()],
+            ["pipe_matmul256", opMatmul256Src()],
+            ["pipe_floatmm", opFloatMmSrc()],
+            ["pipe_stencil", opStencilSrc()],
+            ["pipe_inneralloc", opInnerAllocSrc()],
+            ["pipe_concataccum", opConcatAccumSrc()],
+            ["pipe_concatfresh", opConcatFreshSrc()],
+            ["pipe_constfold", opConstFoldSrc()],
+            ["pipe_deadfn", opDeadFnSrc()],
+            ["pipe_sums", opSumsSrc()]];
+            let ci = 0;
+            while ci < cases.length() {
+                let w = fs.writeText(dir + "/" + cases[ci][0], opPipelineText(cases[ci][1]), .Overwrite);
+                assert(w.isOk(), "write pipeline dump");
+                ci = ci + 1;
+            }
+        let sweepCases: Array<Array<String>> = [
+            ["sweep_concatfresh", opConcatFreshSrc()],
+            ["sweep_inneralloc", opInnerAllocSrc()],
+            ["sweep_inlineprobe", opInlineProbeSrc()],
+            ["sweep_temps", opTempsSrc()],
+            ["sweep_loop", opSweepLoopSrc()]];
+            let si = 0;
+            while si < sweepCases.length() {
+                let w2 = fs.writeText(dir + "/" + sweepCases[si][0], opSweepText(sweepCases[si][1]), .Overwrite);
+                assert(w2.isOk(), "write sweep dump");
+                si = si + 1;
+            }
+        pass;
+    }
+}
+
+test fn pipelinePerfEvidence() {
+    let dir = Env.get("RNX_8K_DUMP_DIR");
+    if dir == "" {
+        pass;
+    } else {
+        fs.mkdirAll(dir);
+        let totalMs = 0;
+        let sink = 0;
+        let iter = 0;
+        while iter < 10 {
+            let mod = opLowerSrc(opMatmul256Src());
+            let t0 = Clock.mono().nanos;
+            optimizeLir(mod, 1, "Main");
+            let t1 = Clock.mono().nanos;
+            totalMs = totalMs + (t1 - t0) / 1000000;
+            sink = sink + mod.functions.length();
+            iter = iter + 1;
+        }
+        let w = fs.writeText(dir + "/pass_perf8k_pipeline.txt", "pipelinePerf iters=10 ms=" + totalMs.toString() + "\n", .Overwrite);
+        assert(w.isOk(), "write perf dump");
+        assert(sink > 0, "perf sink");
+        pass;
+    }
+}

@@ -463,3 +463,80 @@ fn ensureCfgFacts(slot: CfgSlot, func: Function): CfgFacts {
     }
     return slot.facts;
 }
+
+fn rpoOrder(func: Function): Array<Int> {
+    let n = func.blocks.length();
+    let pushed: Array<Bool> = [];
+    let seen: Array<Bool> = [];
+    let i0 = 0;
+    while i0 < n {
+        pushed.push(false);
+        seen.push(false);
+        i0 = i0 + 1;
+    }
+    let post: Array<Int> = [];
+    let stackB: Array<Int> = [0];
+    let stackE: Array<Bool> = [false];
+    let sp = 0;
+    if n > 0 {
+        pushed[0] = true;
+        stackB[0] = 0;
+        stackE[0] = false;
+        sp = 1;
+    }
+    let rpoGuard = 0;
+    while sp > 0 && rpoGuard < 4 * n + 16 {
+        rpoGuard = rpoGuard + 1;
+        sp = sp - 1;
+        let b = stackB[sp];
+        let expanded = stackE[sp];
+        if b >= n || seen[b] {
+            continue;
+        }
+        if expanded {
+            seen[b] = true;
+            post.push(b);
+            continue;
+        }
+        if sp >= stackB.length() {
+            stackB.push(b);
+            stackE.push(true);
+        } else {
+            stackB[sp] = b;
+            stackE[sp] = true;
+        }
+        sp = sp + 1;
+        let targets = cfgTermTargets(func.blocks[b].term);
+        let ti = 0;
+        while ti < targets.length() {
+            let t = targets[ti];
+            if t >= 0 && t < n && !pushed[t] {
+                pushed[t] = true;
+                if sp >= stackB.length() {
+                    stackB.push(t);
+                    stackE.push(false);
+                } else {
+                    stackB[sp] = t;
+                    stackE[sp] = false;
+                }
+                sp = sp + 1;
+            }
+            ti = ti + 1;
+        }
+    }
+    let out: Array<Int> = [];
+    let ri = post.length() - 1;
+    let rj = ri;
+    while rj >= 0 {
+        out.push(post[rj]);
+        rj = rj - 1;
+    }
+    let si = 0;
+    while si < n {
+        if !seen[si] {
+            out.push(si);
+        }
+        si = si + 1;
+    }
+    return out;
+}

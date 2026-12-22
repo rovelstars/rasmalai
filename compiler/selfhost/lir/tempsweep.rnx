@@ -1,0 +1,4825 @@
+//! Temporary sweep and the ownership lattice, ported from
+//! `compiler/lir/src/temp_sweep.rs` (phase 8k). The Rust bitsets
+//! become `Array<Bool>` flag rows, `Vec<Option<T>>` tables become
+//! parallel arrays with -1 sentinels, and the six return values of
+//! `release_old_sites` ride in `ReleaseOldRes` parallel arrays.
+//! `OwnCat` rides as `Int` codes (0 Top, 1 Unsafe, 2 Null,
+//! 3 Immortal, 4 Owned, 5 SafeMix).
+import { Span } from "../diagnostics/lib";
+import {
+    Module,
+    Instr,
+    Terminator,
+    Block,
+    Function,
+    ClassDesc,
+    LirType,
+    Lit,
+    CallData,
+    CallTarget,
+    CatchBinding,
+    unknownSpan,
+    instrTag,
+    deferBodyOf,
+    flattenInstrs,
+    callDataOf,
+    instrSpan,
+    lirTypeTag,
+    lirTypeEq,
+    objNameOf,
+    enumIdOf,
+    innerOf,
+    TAG_OBJ,
+    TAG_STR,
+    TAG_ARRAY,
+    TAG_ENUM,
+    TAG_ANY,
+    TAG_ERROR,
+    TAG_CLOSURE,
+    TAG_NULL,
+    TAG_I64,
+    TAG_I8,
+    TAG_POINTER
+} from "./instr";
+import { Map } from "@std/collections";
+import {
+    instrDst,
+    instrDsts,
+    instrReads,
+    termReads,
+    callErrLocal
+} from "./reads";
+import {
+    DominatorTree,
+    CfgSlot,
+    ensureCfgFacts,
+    rpoOrder
+} from "./cfg";
+
+export const OWN_TOP: Int = 0;
+export const OWN_UNSAFE: Int = 1;
+export const OWN_NULL: Int = 2;
+export const OWN_IMMORTAL: Int = 3;
+export const OWN_OWNED: Int = 4;
+export const OWN_SAFE_MIX: Int = 5;
+
+fn tsFlagGet(flags: Array<Bool>, idx: Int): Bool {
+    if idx < 0 || idx >= flags.length() {
+        return false;
+    }
+    return flags[idx];
+}
+
+fn tsFlagSet(flags: Array<Bool>, idx: Int, v: Bool): Void {
+    if idx < 0 {
+        return;
+    }
+    while flags.length() <= idx {
+        flags.push(false);
+    }
+    flags[idx] = v;
+}
+
+fn tsIntEnsure(vals: Array<Int>, idx: Int, fill: Int): Void {
+    if idx < 0 {
+        return;
+    }
+    while vals.length() <= idx {
+        vals.push(fill);
+    }
+}
+
+fn tsIntGet(vals: Array<Int>, idx: Int, fill: Int): Int {
+    if idx < 0 || idx >= vals.length() {
+        return fill;
+    }
+    return vals[idx];
+}
+
+fn tsContains(xs: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tsCopyInts(xs: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tsTyAt(func: Function, l: Int): LirType {
+    if l < 0 || l >= func.locals.length() {
+        return LirType.Any;
+    }
+    return func.locals[l];
+}
+
+fn tsTyTagAt(func: Function, l: Int): Int {
+    if l < 0 || l >= func.locals.length() {
+        return -1;
+    }
+    return lirTypeTag(func.locals[l]);
+}
+
+export class TsPosRes {
+    let has: Bool;
+    let bi: Int;
+    let ii: Int;
+
+    init(has: Bool, bi: Int, ii: Int) {
+        this.has = has;
+        this.bi = bi;
+        this.ii = ii;
+    }
+}
+
+export class TsDefSite {
+    let bi: Int;
+    let ii: Int;
+    let copying: Bool;
+
+    init(bi: Int, ii: Int, copying: Bool) {
+        this.bi = bi;
+        this.ii = ii;
+        this.copying = copying;
+    }
+}
+
+export class TsInsert {
+    let bi: Int;
+    let ii: Int;
+    let local: Int;
+
+    init(bi: Int, ii: Int, local: Int) {
+        this.bi = bi;
+        this.ii = ii;
+        this.local = local;
+    }
+}
+
+fn tsInsertBefore(a: TsInsert, b: TsInsert): Bool {
+    if a.bi != b.bi {
+        return a.bi < b.bi;
+    }
+    if a.ii != b.ii {
+        return a.ii < b.ii;
+    }
+    return a.local < b.local;
+}
+
+fn tsSortInserts(xs: Array<TsInsert>): Void {
+    let i = 0;
+    while i < xs.length() {
+        let j = i + 1;
+        while j < xs.length() {
+            if tsInsertBefore(xs[j], xs[i]) {
+                let tmp = xs[i];
+                xs[i] = xs[j];
+                xs[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn tsDedupInserts(xs: Array<TsInsert>): Array<TsInsert> {
+    let out: Array<TsInsert> = [];
+    let i = 0;
+    while i < xs.length() {
+        let dup = false;
+        if out.length() > 0 {
+            let last = out[out.length() - 1];
+            if last.bi == xs[i].bi && last.ii == xs[i].ii && last.local == xs[i].local {
+                dup = true;
+            }
+        }
+        if !dup {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tsInsertInstrAt(block: Block, idx: Int, ins: Instr): Void {
+    if idx < 0 {
+        return;
+    }
+    if idx >= block.instrs.length() {
+        block.instrs.push(ins);
+        return;
+    }
+    let out: Array<Instr> = [];
+    let i = 0;
+    while i < idx {
+        out.push(block.instrs[i]);
+        i = i + 1;
+    }
+    out.push(ins);
+    let j = idx;
+    while j < block.instrs.length() {
+        out.push(block.instrs[j]);
+        j = j + 1;
+    }
+    block.instrs = out;
+}
+
+fn freshBuiltin(name: String): Bool {
+    if name == "__rnx_json_parse" {
+        return true;
+    }
+    if name == "__rnx_json_parse_err" {
+        return true;
+    }
+    if name == "__rnx_json_parse_typed" {
+        return true;
+    }
+    if name == "__rnx_json_stringify" {
+        return true;
+    }
+    if name == "__rnx_string_concat" {
+        return true;
+    }
+    if name == "__rnx_string_slice" {
+        return true;
+    }
+    if name == "__rnx_string_trim" {
+        return true;
+    }
+    if name == "__rnx_string_split" {
+        return true;
+    }
+    if name == "__rnx_string_from_char_code" {
+        return true;
+    }
+    if name == "__rnx_array_slice" {
+        return true;
+    }
+    if name == "__rnx_bytes_to_array" {
+        return true;
+    }
+    if name == "__rnx_any_to_str" {
+        return true;
+    }
+    if name == "__rnx_int_to_str" {
+        return true;
+    }
+    if name == "__rnx_uint_to_str" {
+        return true;
+    }
+    if name == "__rnx_float_to_str" {
+        return true;
+    }
+    if name == "__rnx_bool_to_str" {
+        return true;
+    }
+    if name == "__rnx_array_pop" {
+        return true;
+    }
+    if name == "__rnx_bytes_read_string" {
+        return true;
+    }
+    if name == "__rnx_file_read_text" {
+        return true;
+    }
+    if name == "__rnx_fs_read_text_err" {
+        return true;
+    }
+    if name == "__rnx_io_read_line" {
+        return true;
+    }
+    if name == "__rnx_env_cwd" {
+        return true;
+    }
+    if name == "__rnx_env_args_get" {
+        return true;
+    }
+    if name == "__rnx_os_tmpdir" {
+        return true;
+    }
+    if name == "__rnx_os_homedir" {
+        return true;
+    }
+    if name == "__rnx_process_all_env_get" {
+        return true;
+    }
+    if name == "__rnx_net_recv_array" {
+        return true;
+    }
+    if name == "__rnx_net_error_text" {
+        return true;
+    }
+    if name == "__rnx_dns_lookup_get" {
+        return true;
+    }
+    if name == "__rnx_dns_lookup_error" {
+        return true;
+    }
+    if name == "__rnx_map_keys" {
+        return true;
+    }
+    if name == "__rnx_map_values" {
+        return true;
+    }
+    if name == "__rnx_gmap_keys" {
+        return true;
+    }
+    if name == "__rnx_gmap_values" {
+        return true;
+    }
+    if name == "__rnx_sync_channel_recv" {
+        return true;
+    }
+    if name == "__rnx_thread_join_val" {
+        return true;
+    }
+    if name == "__rnx_thread_join_err" {
+        return true;
+    }
+    if name == "__rnx_task_await_val" {
+        return true;
+    }
+    if name == "__rnx_task_await_err" {
+        return true;
+    }
+    if name == "__rnx_any_unbox_heap" {
+        return true;
+    }
+    if name == "__rnx_regex_error" {
+        return true;
+    }
+    if name == "__rnx_regex_escape" {
+        return true;
+    }
+    if name == "__rnx_regex_group_names" {
+        return true;
+    }
+    if name == "__rnx_regex_captures_spans" {
+        return true;
+    }
+    if name == "__rnx_regex_capture_texts" {
+        return true;
+    }
+    if name == "__rnx_regex_replace" {
+        return true;
+    }
+    if name == "__rnx_regex_split" {
+        return true;
+    }
+    if name == "__rnx_any_box" {
+        return true;
+    }
+    return false;
+}
+
+fn consumingBuiltin(name: String): Bool {
+    if name == "__rnx_any_release_box" {
+        return true;
+    }
+    if name == "__rnx_json_unwrap" {
+        return true;
+    }
+    if name == "__rnx_gmap_free" {
+        return true;
+    }
+    if name == "__rnx_bytes_free" {
+        return true;
+    }
+    if name == "__rnx_regex_free" {
+        return true;
+    }
+    if name == "__rnx_sync_channel_drop" {
+        return true;
+    }
+    return false;
+}
+
+export class TsCallTarget {
+    let kind: Int;
+    let id: Int;
+    let name: String;
+
+    init(kind: Int, id: Int, name: String) {
+        this.kind = kind;
+        this.id = id;
+        this.name = name;
+    }
+}
+
+fn tsCallTargetOf(target: CallTarget): TsCallTarget {
+    switch target {
+        case.Fn(id): return new TsCallTarget(0, id, "");
+        case.Method(_, method): return new TsCallTarget(1, method, "");
+        case.Dyn(_, _): return new TsCallTarget(2, -1, "");
+        case.Builtin(name): return new TsCallTarget(3, -1, name);
+        case.Value(_): return new TsCallTarget(4, -1, "");
+        case.Foreign(_, _): return new TsCallTarget(5, -1, "");
+    }
+}
+
+fn tsCopySrcOf(ins: Instr): Int {
+    switch ins {
+        case.Copy(_, _, src): return src;
+        case.Cast(_, _, src): return src;
+        case.Const(_, _, _): return -1;
+        case.Convert(_, _, _, _): return -1;
+        case.Arith(_, _, _, _, _, _): return -1;
+        case.Fma(_, _, _, _, _): return -1;
+        case.Cmp(_, _, _, _, _, _): return -1;
+        case.Not(_, _, _): return -1;
+        case.Neg(_, _, _, _): return -1;
+        case.Concat(_, _, _, _): return -1;
+        case.ToStr(_, _, _): return -1;
+        case.Range(_, _, _, _, _): return -1;
+        case.Stride(_, _, _, _): return -1;
+        case.ArrayNew(_, _, _, _): return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArrayPop(_, _, _): return -1;
+        case.ArrayLen(_, _, _): return -1;
+        case.ArrayGet(_, _, _, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.ObjNew(_, _, _, _): return -1;
+        case.ObjNewArena(_, _, _, _, _): return -1;
+        case.StackAlloc(_, _, _, _): return -1;
+        case.EnumNew(_, _, _, _, _): return -1;
+        case.EnumPayload(_, _, _, _): return -1;
+        case.EnumTag(_, _, _): return -1;
+        case.Extract(_, _, _, _, _): return -1;
+        case.AddrOf(_, _, _): return -1;
+        case.PtrLoad(_, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.RangeLo(_, _, _): return -1;
+        case.RangeHi(_, _, _): return -1;
+        case.RangeStep(_, _, _): return -1;
+        case.GetField(_, _, _, _): return -1;
+        case.GetFieldByName(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.ClosureNew(_, _, _, _, _, _): return -1;
+        case.Call(_): return -1;
+        case.GenRefOf(_, _, _): return -1;
+        case.GenRefEmpty(_, _): return -1;
+        case.GenRefGet(_, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.ThreadSpawn(_, _, _, _, _): return -1;
+        case.ThreadJoin(_, _, _): return -1;
+        case.PoolInit(_, _, _, _): return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.VecNew(_, _, _, _, _, _, _): return -1;
+        case.VecSplat(_, _, _, _): return -1;
+        case.VecExtract(_, _, _, _): return -1;
+        case.VecInsert(_, _, _, _, _): return -1;
+        case.VecArith(_, _, _, _, _, _): return -1;
+        case.VecUnary(_, _, _, _): return -1;
+        case.VecDot(_, _, _, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Retain(_, _, _): return -1;
+        case.Release(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.Defer(_, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticLoad(_, _, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+    }
+}
+
+fn tsCopyDstOf(ins: Instr): Int {
+    switch ins {
+        case.Copy(_, dst, _): return dst;
+        case.Cast(_, dst, _): return dst;
+        case.Const(_, _, _): return -1;
+        case.Convert(_, _, _, _): return -1;
+        case.Arith(_, _, _, _, _, _): return -1;
+        case.Fma(_, _, _, _, _): return -1;
+        case.Cmp(_, _, _, _, _, _): return -1;
+        case.Not(_, _, _): return -1;
+        case.Neg(_, _, _, _): return -1;
+        case.Concat(_, _, _, _): return -1;
+        case.ToStr(_, _, _): return -1;
+        case.Range(_, _, _, _, _): return -1;
+        case.Stride(_, _, _, _): return -1;
+        case.ArrayNew(_, _, _, _): return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArrayPop(_, _, _): return -1;
+        case.ArrayLen(_, _, _): return -1;
+        case.ArrayGet(_, _, _, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.ObjNew(_, _, _, _): return -1;
+        case.ObjNewArena(_, _, _, _, _): return -1;
+        case.StackAlloc(_, _, _, _): return -1;
+        case.EnumNew(_, _, _, _, _): return -1;
+        case.EnumPayload(_, _, _, _): return -1;
+        case.EnumTag(_, _, _): return -1;
+        case.Extract(_, _, _, _, _): return -1;
+        case.AddrOf(_, _, _): return -1;
+        case.PtrLoad(_, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.RangeLo(_, _, _): return -1;
+        case.RangeHi(_, _, _): return -1;
+        case.RangeStep(_, _, _): return -1;
+        case.GetField(_, _, _, _): return -1;
+        case.GetFieldByName(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.ClosureNew(_, _, _, _, _, _): return -1;
+        case.Call(_): return -1;
+        case.GenRefOf(_, _, _): return -1;
+        case.GenRefEmpty(_, _): return -1;
+        case.GenRefGet(_, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.ThreadSpawn(_, _, _, _, _): return -1;
+        case.ThreadJoin(_, _, _): return -1;
+        case.PoolInit(_, _, _, _): return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.VecNew(_, _, _, _, _, _, _): return -1;
+        case.VecSplat(_, _, _, _): return -1;
+        case.VecExtract(_, _, _, _): return -1;
+        case.VecInsert(_, _, _, _, _): return -1;
+        case.VecArith(_, _, _, _, _, _): return -1;
+        case.VecUnary(_, _, _, _): return -1;
+        case.VecDot(_, _, _, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Retain(_, _, _): return -1;
+        case.Release(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.Defer(_, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticLoad(_, _, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+    }
+}
+
+fn aliasRoot(func: Function, local0: Int): Int {
+    let seen: Array<Bool> = [];
+    let local = local0;
+    while true {
+        if tsFlagGet(seen, local) {
+            return -1;
+        }
+        tsFlagSet(seen, local, true);
+        let found = -1;
+        let has = false;
+        let bi = 0;
+        while bi < func.blocks.length() {
+            let ii = 0;
+            while ii < func.blocks[bi].instrs.length() {
+                let ins = func.blocks[bi].instrs[ii];
+                if instrTag(ins) == 2 || instrTag(ins) == 3 {
+                    if tsCopyDstOf(ins) == local {
+                        if has {
+                            return -1;
+                        }
+                        has = true;
+                        found = tsCopySrcOf(ins);
+                    }
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        if has {
+            local = found;
+        } else {
+            return local;
+        }
+    }
+    return local;
+}
+
+fn paramAliases(func: Function, local0: Int, nparams: Int): Bool {
+    if local0 < nparams {
+        return true;
+    }
+    let seen: Array<Bool> = [];
+    let cur = local0;
+    while true {
+        if tsFlagGet(seen, cur) {
+            return false;
+        }
+        tsFlagSet(seen, cur, true);
+        let found = -1;
+        let has = false;
+        let multi = false;
+        let bi = 0;
+        while bi < func.blocks.length() && !multi {
+            let ii = 0;
+            while ii < func.blocks[bi].instrs.length() {
+                let ins = func.blocks[bi].instrs[ii];
+                if instrTag(ins) == 2 || instrTag(ins) == 3 {
+                    if tsCopyDstOf(ins) == cur {
+                        if has {
+                            multi = true;
+                            break;
+                        }
+                        has = true;
+                        found = tsCopySrcOf(ins);
+                    }
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        if multi {
+            return false;
+        }
+        if has {
+            if found < nparams {
+                return true;
+            }
+            cur = found;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn tsEmptyTys(): Array<LirType> {
+    let out: Array<LirType> = [];
+    return out;
+}
+
+fn tsEmptyInts(): Array<Int> {
+    let out: Array<Int> = [];
+    return out;
+}
+
+fn tsTupleItems(ty: LirType): Array<LirType> {
+    switch ty {
+        case.Tuple(items):
+        let copied: Array<LirType> = [];
+        let ti = 0;
+        while ti < items.length() {
+            copied.push(items[ti]);
+            ti = ti + 1;
+        }
+        return copied;
+        case.I64: return tsEmptyTys();
+        case.U64: return tsEmptyTys();
+        case.I8: return tsEmptyTys();
+        case.F64(_): return tsEmptyTys();
+        case.F32(_): return tsEmptyTys();
+        case.Bool: return tsEmptyTys();
+        case.Str: return tsEmptyTys();
+        case.Null: return tsEmptyTys();
+        case.Any: return tsEmptyTys();
+        case.Obj(_): return tsEmptyTys();
+        case.Enum(_): return tsEmptyTys();
+        case.Pointer(_): return tsEmptyTys();
+        case.Pool: return tsEmptyTys();
+        case.Vec4f: return tsEmptyTys();
+        case.Vec4i: return tsEmptyTys();
+        case.Array(_): return tsEmptyTys();
+        case.Closure: return tsEmptyTys();
+        case.GenRef(_): return tsEmptyTys();
+        case.Range: return tsEmptyTys();
+        case.Error: return tsEmptyTys();
+        case.Void: return tsEmptyTys();
+    }
+}
+
+fn flatRetLenOf(ty: LirType): Int {
+    let tag = lirTypeTag(ty);
+    if tag == 16 {
+        let items = tsTupleItems(ty);
+        let total = 0;
+        let i = 0;
+        while i < items.length() {
+            total = total + flatRetLenOf(items[i]);
+            i = i + 1;
+        }
+        return total;
+    }
+    if tag == 19 {
+        return 4;
+    }
+    return 1;
+}
+
+fn heapTypeTs(func: Function, local: Int): Bool {
+    let tag = tsTyTagAt(func, local);
+    if tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_ANY || tag == TAG_ERROR || tag == TAG_OBJ {
+        return true;
+    }
+    return false;
+}
+
+fn tsTermReads(term: Terminator, out: Array<Int>): Void {
+    switch term {
+        case.Ret(vals):
+        let i = 0;
+        while i < vals.length() {
+            out.push(vals[i]);
+            i = i + 1;
+        }
+        pass;
+        case.Br(_): pass;
+        case.BrIf(_, cond, _, _):
+        out.push(cond);
+        pass;
+        case.BrErr(_, err, _, _, _, _):
+        out.push(err);
+        pass;
+        case.Switch(_, scrut, _, _):
+        out.push(scrut);
+        pass;
+        case.Throw(_, src, _):
+        out.push(src);
+        pass;
+        case.Rethrow(_, err, _, _):
+        out.push(err);
+        pass;
+        case.Unreachable(_): pass;
+    }
+}
+
+fn tsTermSuccessors(term: Terminator): Array<Int> {
+    let out: Array<Int> = [];
+    switch term {
+        case.Ret(_): pass;
+        case.Unreachable(_): pass;
+        case.Br(t):
+        out.push(t);
+        pass;
+        case.BrIf(_, _, tb, eb):
+        out.push(tb);
+        out.push(eb);
+        pass;
+        case.BrErr(_, _, catchBb, _, nextBb, _):
+        out.push(catchBb);
+        out.push(nextBb);
+        pass;
+        case.Switch(_, _, cases, defaultBb):
+        let i = 0;
+        while i < cases.length() {
+            out.push(cases[i].bb);
+            i = i + 1;
+        }
+        out.push(defaultBb);
+        pass;
+        case.Throw(_, _, catchB):
+        if catchB != null {
+            let cb = catchB as CatchBinding;
+            out.push(cb.bb);
+        }
+        pass;
+        case.Rethrow(_, _, catchBb2, _):
+        out.push(catchBb2);
+        pass;
+    }
+    return out;
+}
+
+fn tsBrErrBind(term: Terminator): Int {
+    switch term {
+        case.BrErr(_, _, _, bind, _, _): return bind;
+        case.Ret(_): return -1;
+        case.Br(_): return -1;
+        case.BrIf(_, _, _, _): return -1;
+        case.Switch(_, _, _, _): return -1;
+        case.Throw(_, _, _): return -1;
+        case.Rethrow(_, _, _, _): return -1;
+        case.Unreachable(_): return -1;
+    }
+}
+
+fn tsThrowBind(term: Terminator): Int {
+    switch term {
+        case.Throw(_, _, catchB):
+        if catchB != null {
+            let cb = catchB as CatchBinding;
+            return cb.local;
+        }
+        return -1;
+        case.Ret(_): return -1;
+        case.Br(_): return -1;
+        case.BrIf(_, _, _, _): return -1;
+        case.BrErr(_, _, _, _, _, _): return -1;
+        case.Switch(_, _, _, _): return -1;
+        case.Rethrow(_, _, _, _): return -1;
+        case.Unreachable(_): return -1;
+    }
+}
+
+fn tsRetVals(term: Terminator): Array<Int> {
+    switch term {
+        case.Ret(vals): return vals;
+        case.Br(_): return tsEmptyInts();
+        case.BrIf(_, _, _, _): return tsEmptyInts();
+        case.BrErr(_, _, _, _, _, _): return tsEmptyInts();
+        case.Switch(_, _, _, _): return tsEmptyInts();
+        case.Throw(_, _, _): return tsEmptyInts();
+        case.Rethrow(_, _, _, _): return tsEmptyInts();
+        case.Unreachable(_): return tsEmptyInts();
+    }
+}
+
+fn tsIsRet(term: Terminator): Bool {
+    switch term {
+        case.Ret(_): return true;
+        case.Br(_): return false;
+        case.BrIf(_, _, _, _): return false;
+        case.BrErr(_, _, _, _, _, _): return false;
+        case.Switch(_, _, _, _): return false;
+        case.Throw(_, _, _): return false;
+        case.Rethrow(_, _, _, _): return false;
+        case.Unreachable(_): return false;
+    }
+}
+
+export class SweepShared {
+    let classes: Array<ClassDesc>;
+    let classIndex: Map<String, Int>;
+    let fnRets: Array<LirType>;
+    let fnFlatRetLens: Array<Int>;
+    let fnMethodSelf: Array<Bool>;
+    let fnMayConsume: Array<Bool>;
+    let fnReturnsFresh: Array<Bool>;
+
+    init(classes: Array<ClassDesc>, classIndex: Map<String, Int>, fnRets: Array<LirType>, fnFlatRetLens: Array<Int>, fnMethodSelf: Array<Bool>, fnMayConsume: Array<Bool>, fnReturnsFresh: Array<Bool>) {
+        this.classes = classes;
+        this.classIndex = classIndex;
+        this.fnRets = fnRets;
+        this.fnFlatRetLens = fnFlatRetLens;
+        this.fnMethodSelf = fnMethodSelf;
+        this.fnMayConsume = fnMayConsume;
+        this.fnReturnsFresh = fnReturnsFresh;
+    }
+}
+
+fn calleeMayConsumeFunc(func: Function): Bool {
+    let nparams = func.params.length();
+    let escapes = false;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins = func.blocks[bi].instrs[ii];
+            if !escapes {
+                escapes = tsMayConsumeOne(func, ins, nparams);
+                if !escapes && instrTag(ins) == 9000 {
+                    let body = deferBodyOf(ins);
+                    let ni = 0;
+                    while ni < body.length() && !escapes {
+                        escapes = tsMayConsumeOne(func, body[ni], nparams);
+                        ni = ni + 1;
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return escapes;
+}
+
+fn tsMayConsumeOne(func: Function, ins: Instr, nparams: Int): Bool {
+    if instrTag(ins) != 38 {
+        return false;
+    }
+    let call = callDataOf(ins);
+    let tgt = tsCallTargetOf(call.target);
+    if tgt.kind == 3 && consumingBuiltin(tgt.name) {
+        let ai = 0;
+        while ai < call.args.length() {
+            if paramAliases(func, call.args[ai], nparams) {
+                return true;
+            }
+            ai = ai + 1;
+        }
+    }
+    return false;
+}
+
+fn calleeMayConsume(mod: Module, fi: Int): Bool {
+    if fi < 0 || fi >= mod.functions.length() {
+        return true;
+    }
+    return calleeMayConsumeFunc(mod.functions[fi]);
+}
+
+fn freshDef(shared: SweepShared, ins: Instr, local: Int): Bool {
+    let tag = instrTag(ins);
+    if tag == 10 || tag == 11 || tag == 20 || tag == 14 || tag == 23 || tag == 37 {
+        return instrDst(ins) == local;
+    }
+    if tag == 33 || tag == 34 || tag == 18 {
+        return instrDst(ins) == local;
+    }
+    if tag == 38 {
+        let call = callDataOf(ins);
+        if !tsContains(call.dsts, local) {
+            return false;
+        }
+        let tgt = tsCallTargetOf(call.target);
+        if tgt.kind == 0 {
+            let didx = 0;
+            let pos = -1;
+            while pos < 0 && didx < call.dsts.length() {
+                if call.dsts[didx] == local {
+                    pos = didx;
+                }
+                didx = didx + 1;
+            }
+            let flatLen = tsIntGet(shared.fnFlatRetLens, tgt.id, 0);
+            if pos < 0 || pos >= flatLen {
+                return false;
+            }
+            return true;
+        }
+        if tgt.kind == 3 {
+            return freshBuiltin(tgt.name);
+        }
+        return false;
+    }
+    return false;
+}
+
+fn tsDstsWithErr(ins: Instr, out: Array<Int>): Void {
+    instrDsts(ins, out);
+    if instrTag(ins) == 38 {
+        let e = callErrLocal(callDataOf(ins));
+        if e >= 0 {
+            out.push(e);
+        }
+    }
+}
+
+fn tsParentFind(parent: Array<Int>, x0: Int): Int {
+    let x = x0;
+    while parent[x] != x {
+        let p = parent[x];
+        parent[x] = parent[p];
+        x = p;
+    }
+    return x;
+}
+
+fn ownCopyParent(func: Function): Array<Int> {
+    let n = func.locals.length();
+    let parent: Array<Int> = [];
+    let i0 = 0;
+    while i0 < n {
+        parent.push(i0);
+        i0 = i0 + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let flat = flattenInstrs(func.blocks[bi].instrs);
+        let ii = 0;
+        while ii < flat.length() {
+            let ins = flat[ii];
+            if instrTag(ins) == 2 || instrTag(ins) == 3 {
+                let a = tsCopyDstOf(ins);
+                let b = tsCopySrcOf(ins);
+                if a >= 0 && a < n && b >= 0 && b < n {
+                    let ra = tsParentFind(parent, a);
+                    let rb = tsParentFind(parent, b);
+                    if ra != rb {
+                        parent[ra] = rb;
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return parent;
+}
+
+fn ownCopyGroup(func: Function, root: Int): Array<Int> {
+    let n = func.locals.length();
+    let out: Array<Int> = [];
+    if root < 0 || root >= n {
+        return out;
+    }
+    let parent = ownCopyParent(func);
+    let rr = tsParentFind(parent, root);
+    let i = 0;
+    while i < n {
+        if tsParentFind(parent, i) == rr {
+            out.push(i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tsConstNullOrStr(ins: Instr): Bool {
+    if instrTag(ins) != 1 {
+        return false;
+    }
+    let lit = tsConstLitOf(ins);
+    switch lit {
+        case.Null: return true;
+        case.Str(_): return true;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Float(_, _): return false;
+        case.Bool(_): return false;
+    }
+}
+
+fn tsConstLitOf(ins: Instr): Lit {
+    switch ins {
+        case.Const(_, _, lit): return lit;
+        case.Copy(_, _, _): return Lit.Null;
+        case.Cast(_, _, _): return Lit.Null;
+        case.Convert(_, _, _, _): return Lit.Null;
+        case.Arith(_, _, _, _, _, _): return Lit.Null;
+        case.Fma(_, _, _, _, _): return Lit.Null;
+        case.Cmp(_, _, _, _, _, _): return Lit.Null;
+        case.Not(_, _, _): return Lit.Null;
+        case.Neg(_, _, _, _): return Lit.Null;
+        case.Concat(_, _, _, _): return Lit.Null;
+        case.ToStr(_, _, _): return Lit.Null;
+        case.Range(_, _, _, _, _): return Lit.Null;
+        case.Stride(_, _, _, _): return Lit.Null;
+        case.ArrayNew(_, _, _, _): return Lit.Null;
+        case.ArrayPush(_, _, _, _): return Lit.Null;
+        case.ArrayPop(_, _, _): return Lit.Null;
+        case.ArrayLen(_, _, _): return Lit.Null;
+        case.ArrayGet(_, _, _, _, _, _): return Lit.Null;
+        case.ArraySet(_, _, _, _, _, _): return Lit.Null;
+        case.ObjNew(_, _, _, _): return Lit.Null;
+        case.ObjNewArena(_, _, _, _, _): return Lit.Null;
+        case.StackAlloc(_, _, _, _): return Lit.Null;
+        case.EnumNew(_, _, _, _, _): return Lit.Null;
+        case.EnumPayload(_, _, _, _): return Lit.Null;
+        case.EnumTag(_, _, _): return Lit.Null;
+        case.Extract(_, _, _, _, _): return Lit.Null;
+        case.AddrOf(_, _, _): return Lit.Null;
+        case.PtrLoad(_, _, _, _): return Lit.Null;
+        case.PtrStore(_, _, _, _): return Lit.Null;
+        case.RangeLo(_, _, _): return Lit.Null;
+        case.RangeHi(_, _, _): return Lit.Null;
+        case.RangeStep(_, _, _): return Lit.Null;
+        case.GetField(_, _, _, _): return Lit.Null;
+        case.GetFieldByName(_, _, _, _): return Lit.Null;
+        case.SetField(_, _, _, _): return Lit.Null;
+        case.SetFieldByName(_, _, _, _): return Lit.Null;
+        case.ClosureNew(_, _, _, _, _, _): return Lit.Null;
+        case.Call(_): return Lit.Null;
+        case.GenRefOf(_, _, _): return Lit.Null;
+        case.GenRefEmpty(_, _): return Lit.Null;
+        case.GenRefGet(_, _, _): return Lit.Null;
+        case.GenRefInvalidate(_, _): return Lit.Null;
+        case.ThreadSpawn(_, _, _, _, _): return Lit.Null;
+        case.ThreadJoin(_, _, _): return Lit.Null;
+        case.PoolInit(_, _, _, _): return Lit.Null;
+        case.PoolSubmit(_, _, _, _, _, _, _): return Lit.Null;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return Lit.Null;
+        case.PoolJoin(_, _): return Lit.Null;
+        case.PoolShutdown(_, _): return Lit.Null;
+        case.VecNew(_, _, _, _, _, _, _): return Lit.Null;
+        case.VecSplat(_, _, _, _): return Lit.Null;
+        case.VecExtract(_, _, _, _): return Lit.Null;
+        case.VecInsert(_, _, _, _, _): return Lit.Null;
+        case.VecArith(_, _, _, _, _, _): return Lit.Null;
+        case.VecUnary(_, _, _, _): return Lit.Null;
+        case.VecDot(_, _, _, _): return Lit.Null;
+        case.ReleaseField(_, _, _, _): return Lit.Null;
+        case.Retain(_, _, _): return Lit.Null;
+        case.Release(_, _, _): return Lit.Null;
+        case.ReleaseAs(_, _, _, _): return Lit.Null;
+        case.Defer(_, _): return Lit.Null;
+        case.RunDefers(_, _): return Lit.Null;
+        case.Assert(_, _, _): return Lit.Null;
+        case.Panic(_, _): return Lit.Null;
+        case.StaticLoad(_, _, _): return Lit.Null;
+        case.StaticStore(_, _, _): return Lit.Null;
+        case.InlineAsm(_): return Lit.Null;
+        case.AsmLabel(_, _): return Lit.Null;
+    }
+}
+
+fn tsIsOwnedProducer(ins: Instr): Bool {
+    let tag = instrTag(ins);
+    if tag == 20 || tag == 14 || tag == 23 || tag == 37 || tag == 10 || tag == 11 || tag == 16 {
+        return true;
+    }
+    if tag == 33 || tag == 34 || tag == 18 || tag == 24 || tag == 41 || tag == 38 {
+        return true;
+    }
+    if tag == 1 && tsConstNullOrStr(ins) {
+        return true;
+    }
+    return false;
+}
+
+fn returnLocalOwned(func: Function, local: Int): Bool {
+    let group = ownCopyGroup(func, local);
+    if group.length() == 0 {
+        return false;
+    }
+    let gi = 0;
+    while gi < group.length() {
+        if group[gi] < func.params.length() {
+            return false;
+        }
+        gi = gi + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins = func.blocks[bi].instrs[ii];
+            if instrTag(ins) != 2 && instrTag(ins) != 3 {
+                let dsts: Array<Int> = [];
+                tsDstsWithErr(ins, dsts);
+                let hit = false;
+                let di = 0;
+                while di < dsts.length() {
+                    if tsContains(group, dsts[di]) {
+                        hit = true;
+                    }
+                    di = di + 1;
+                }
+                if hit && !tsIsOwnedProducer(ins) {
+                    return false;
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return true;
+}
+
+fn tsRetainObjOf(ins: Instr): Int {
+    switch ins {
+        case.Retain(_, obj, _): return obj;
+        case.Const(_, _, _): return -1;
+        case.Copy(_, _, _): return -1;
+        case.Cast(_, _, _): return -1;
+        case.Convert(_, _, _, _): return -1;
+        case.Arith(_, _, _, _, _, _): return -1;
+        case.Fma(_, _, _, _, _): return -1;
+        case.Cmp(_, _, _, _, _, _): return -1;
+        case.Not(_, _, _): return -1;
+        case.Neg(_, _, _, _): return -1;
+        case.Concat(_, _, _, _): return -1;
+        case.ToStr(_, _, _): return -1;
+        case.Range(_, _, _, _, _): return -1;
+        case.Stride(_, _, _, _): return -1;
+        case.ArrayNew(_, _, _, _): return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArrayPop(_, _, _): return -1;
+        case.ArrayLen(_, _, _): return -1;
+        case.ArrayGet(_, _, _, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.ObjNew(_, _, _, _): return -1;
+        case.ObjNewArena(_, _, _, _, _): return -1;
+        case.StackAlloc(_, _, _, _): return -1;
+        case.EnumNew(_, _, _, _, _): return -1;
+        case.EnumPayload(_, _, _, _): return -1;
+        case.EnumTag(_, _, _): return -1;
+        case.Extract(_, _, _, _, _): return -1;
+        case.AddrOf(_, _, _): return -1;
+        case.PtrLoad(_, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.RangeLo(_, _, _): return -1;
+        case.RangeHi(_, _, _): return -1;
+        case.RangeStep(_, _, _): return -1;
+        case.GetField(_, _, _, _): return -1;
+        case.GetFieldByName(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.ClosureNew(_, _, _, _, _, _): return -1;
+        case.Call(_): return -1;
+        case.GenRefOf(_, _, _): return -1;
+        case.GenRefEmpty(_, _): return -1;
+        case.GenRefGet(_, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.ThreadSpawn(_, _, _, _, _): return -1;
+        case.ThreadJoin(_, _, _): return -1;
+        case.PoolInit(_, _, _, _): return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.VecNew(_, _, _, _, _, _, _): return -1;
+        case.VecSplat(_, _, _, _): return -1;
+        case.VecExtract(_, _, _, _): return -1;
+        case.VecInsert(_, _, _, _, _): return -1;
+        case.VecArith(_, _, _, _, _, _): return -1;
+        case.VecUnary(_, _, _, _): return -1;
+        case.VecDot(_, _, _, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Release(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.Defer(_, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticLoad(_, _, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+    }
+}
+
+fn retainBorrowedReturnsShared(shared: SweepShared, func: Function): Bool {
+    if endsWithStrTs(func.name, ".init") {
+        return false;
+    }
+    let insertsB: Array<Int> = [];
+    let insertsL: Array<Array<Int>> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        if tsIsRet(block.term) {
+            let existing: Array<Bool> = [];
+            let vals = tsRetVals(block.term);
+            let ii = block.instrs.length() - 1;
+            while ii >= 0 && instrTag(block.instrs[ii]) == 58 {
+                tsFlagSet(existing, tsRetainObjOf(block.instrs[ii]), true);
+                ii = ii - 1;
+            }
+            let borrows: Array<Int> = [];
+            let vi = 0;
+            while vi < vals.length() {
+                let v = vals[vi];
+                if !tsFlagGet(existing, v) {
+                    let tag = tsTyTagAt(func, v);
+                    if tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_ANY || tag == TAG_CLOSURE {
+                        if !returnLocalOwned(func, v) {
+                            borrows.push(v);
+                        }
+                    }
+                }
+                vi = vi + 1;
+            }
+            if borrows.length() > 0 {
+                insertsB.push(bi);
+                insertsL.push(borrows);
+            }
+        }
+        bi = bi + 1;
+    }
+    if insertsB.length() == 0 {
+        return false;
+    }
+    let qi = 0;
+    while qi < insertsB.length() {
+        let borrows = insertsL[qi];
+        let oi = 0;
+        while oi < borrows.length() {
+            func.blocks[insertsB[qi]].instrs.push(Instr.Retain(unknownSpan(), borrows[oi], false));
+            oi = oi + 1;
+        }
+        qi = qi + 1;
+    }
+    return true;
+}
+
+fn endsWithStrTs(s: String, suffix: String): Bool {
+    if suffix.length() > s.length() {
+        return false;
+    }
+    return s.slice(s.length() - suffix.length(), s.length()) == suffix;
+}
+
+fn startsWithStrTs(s: String, prefix: String): Bool {
+    if prefix.length() > s.length() {
+        return false;
+    }
+    return s.slice(0, prefix.length()) == prefix;
+}
+
+fn tsMemoGet(memo: Array<Int>, fi: Int): Int {
+    return tsIntGet(memo, fi, -1);
+}
+
+fn tsMemoSet(memo: Array<Int>, fi: Int, v: Bool): Void {
+    tsIntEnsure(memo, fi, -1);
+    if v {
+        memo[fi] = 1;
+    } else {
+        memo[fi] = 0;
+    }
+}
+
+fn freshReturnRootOrig(functions: Array<Function>, func: Function, root: Int, memo: Array<Int>, stack: Array<Int>): Bool {
+    let count = 0;
+    let siteB = -1;
+    let siteI = -1;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins = func.blocks[bi].instrs[ii];
+            let dsts: Array<Int> = [];
+            tsDstsWithErr(ins, dsts);
+            if tsContains(dsts, root) {
+                count = count + 1;
+                siteB = bi;
+                siteI = ii;
+            }
+            ii = ii + 1;
+        }
+        if tsBrErrBind(func.blocks[bi].term) == root {
+            count = count + 1;
+        }
+        bi = bi + 1;
+    }
+    if count != 1 {
+        return false;
+    }
+    if siteB < 0 {
+        return false;
+    }
+    let ins = func.blocks[siteB].instrs[siteI];
+    let tag = instrTag(ins);
+    if tag == 20 || tag == 14 || tag == 23 || tag == 37 || tag == 10 || tag == 11 || tag == 16 {
+        return true;
+    }
+    if tag == 33 || tag == 34 || tag == 18 || tag == 24 || tag == 41 {
+        return true;
+    }
+    if tag == 38 {
+        let tgt = tsCallTargetOf(callDataOf(ins).target);
+        if tgt.kind == 0 || tgt.kind == 1 {
+            return returnsFreshOrig(functions, tgt.id, memo, stack);
+        }
+        if tgt.kind == 3 {
+            return freshBuiltin(tgt.name);
+        }
+        return false;
+    }
+    return false;
+}
+
+fn returnsFreshOrig(functions: Array<Function>, fi: Int, memo: Array<Int>, stack: Array<Int>): Bool {
+    let mc = tsMemoGet(memo, fi);
+    if mc >= 0 {
+        return mc == 1;
+    }
+    if fi < 0 {
+        return false;
+    }
+    if tsContains(stack, fi) {
+        return true;
+    }
+    if fi >= functions.length() {
+        return false;
+    }
+    let func = functions[fi];
+    stack.push(fi);
+    let retTag = lirTypeTag(func.ret);
+    let heapRet = retTag == TAG_OBJ || retTag == TAG_STR || retTag == TAG_ARRAY || retTag == TAG_ENUM || retTag == TAG_CLOSURE;
+    let ok = true;
+    let seenRet = false;
+    let bi = 0;
+    while bi < func.blocks.length() && ok {
+        let block = func.blocks[bi];
+        if tsIsRet(block.term) {
+            let vals = tsRetVals(block.term);
+            if vals.length() == 0 {
+                if heapRet {
+                    ok = false;
+                }
+            } else {
+                seenRet = true;
+                let retained: Array<Int> = [];
+                let ii = block.instrs.length() - 1;
+                while ii >= 0 && instrTag(block.instrs[ii]) == 58 {
+                    retained.push(tsRetainObjOf(block.instrs[ii]));
+                    ii = ii - 1;
+                }
+                let vi = 0;
+                while vi < vals.length() && ok {
+                    let r = vals[vi];
+                    let rTag = tsTyTagAt(func, r);
+                    let willRetain = !endsWithStrTs(func.name, ".init") && (rTag == TAG_OBJ || rTag == TAG_STR || rTag == TAG_ARRAY || rTag == TAG_ENUM || rTag == TAG_ANY || rTag == TAG_CLOSURE) && !returnLocalOwned(func, r);
+                    let fresh = tsContains(retained, r) || willRetain;
+                    if !fresh {
+                        let root = aliasRoot(func, r);
+                        if root >= 0 {
+                            fresh = freshReturnRootOrig(functions, func, root, memo, stack);
+                        } else {
+                            fresh = false;
+                        }
+                    }
+                    if !fresh {
+                        ok = false;
+                    }
+                    vi = vi + 1;
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    if !seenRet {
+        ok = false;
+    }
+    let topI = stack.length() - 1;
+    if topI >= 0 && stack[topI] == fi {
+        stack[topI] = -99999;
+    }
+    tsMemoSet(memo, fi, ok);
+    return ok;
+}
+
+fn tsOwnProducerFresh(functions: Array<Function>, ins: Instr, memo: Array<Int>, stack: Array<Int>): Bool {
+    let tag = instrTag(ins);
+    if tag == 20 || tag == 14 || tag == 23 || tag == 37 || tag == 10 || tag == 11 || tag == 16 {
+        return true;
+    }
+    if tag == 33 || tag == 34 || tag == 18 || tag == 24 || tag == 41 {
+        return true;
+    }
+    if tag == 1 && tsConstNullOrStr(ins) {
+        return true;
+    }
+    if tag == 38 {
+        let tgt = tsCallTargetOf(callDataOf(ins).target);
+        if tgt.kind == 0 || tgt.kind == 1 {
+            return ownReturnsFreshOrNull(functions, tgt.id, memo, stack);
+        }
+        if tgt.kind == 3 {
+            return freshBuiltin(tgt.name);
+        }
+        return false;
+    }
+    return false;
+}
+
+fn ownFreshRoot(functions: Array<Function>, func: Function, root: Int, memo: Array<Int>, stack: Array<Int>): Bool {
+    let n = func.locals.length();
+    if root < 0 || root >= n {
+        return false;
+    }
+    let parent = ownCopyParent(func);
+    let rr = tsParentFind(parent, root);
+    let group: Array<Int> = [];
+    let i0 = 0;
+    while i0 < n {
+        if tsParentFind(parent, i0) == rr {
+            if i0 < func.params.length() {
+                return false;
+            }
+            group.push(i0);
+        }
+        i0 = i0 + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        let bind = tsBrErrBind(block.term);
+        if bind >= 0 && tsContains(group, bind) {
+            bi = bi + 1;
+            continue;
+        }
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let ins = block.instrs[ii];
+            if instrTag(ins) != 2 && instrTag(ins) != 3 {
+                let dsts: Array<Int> = [];
+                tsDstsWithErr(ins, dsts);
+                let hit = false;
+                let di = 0;
+                while di < dsts.length() {
+                    if tsContains(group, dsts[di]) {
+                        hit = true;
+                    }
+                    di = di + 1;
+                }
+                if hit && !tsOwnProducerFresh(functions, ins, memo, stack) {
+                    return false;
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return true;
+}
+
+fn ownReturnsFreshOrNull(functions: Array<Function>, fi: Int, memo: Array<Int>, stack: Array<Int>): Bool {
+    let mc = tsMemoGet(memo, fi);
+    if mc >= 0 {
+        return mc == 1;
+    }
+    if fi < 0 {
+        return false;
+    }
+    if tsContains(stack, fi) {
+        return true;
+    }
+    if fi >= functions.length() {
+        return false;
+    }
+    let func = functions[fi];
+    stack.push(fi);
+    let ok = true;
+    let seenRet = false;
+    let bi = 0;
+    while bi < func.blocks.length() && ok {
+        let block = func.blocks[bi];
+        if tsIsRet(block.term) {
+            seenRet = true;
+            let vals = tsRetVals(block.term);
+            let retained: Array<Int> = [];
+            let ii = block.instrs.length() - 1;
+            while ii >= 0 && instrTag(block.instrs[ii]) == 58 {
+                retained.push(tsRetainObjOf(block.instrs[ii]));
+                ii = ii - 1;
+            }
+            let vi = 0;
+            while vi < vals.length() && ok {
+                let r = vals[vi];
+                if !tsContains(retained, r) && !ownFreshRoot(functions, func, r, memo, stack) {
+                    ok = false;
+                }
+                vi = vi + 1;
+            }
+        }
+        bi = bi + 1;
+    }
+    if !seenRet {
+        ok = false;
+    }
+    let topI = stack.length() - 1;
+    if topI >= 0 && stack[topI] == fi {
+        stack[topI] = -99999;
+    }
+    tsMemoSet(memo, fi, ok);
+    return ok;
+}
+
+fn ownDefFresh(shared: SweepShared, func: Function, bi: Int, ii: Int): Bool {
+    let ins = func.blocks[bi].instrs[ii];
+    let tag = instrTag(ins);
+    if tag == 20 || tag == 14 || tag == 23 || tag == 37 || tag == 10 || tag == 11 || tag == 16 {
+        return true;
+    }
+    if tag == 38 {
+        let tgt = tsCallTargetOf(callDataOf(ins).target);
+        if tgt.kind == 0 || tgt.kind == 1 {
+            return tsFlagGet(shared.fnReturnsFresh, tgt.id);
+        }
+        if tgt.kind == 3 {
+            return freshBuiltin(tgt.name);
+        }
+        return false;
+    }
+    return false;
+}
+
+fn lastOwningUse(shared: SweepShared, func: Function, bi: Int, local: Int, defB: Array<Int>, defI: Array<Int>, defCount: Array<Int>): Int {
+    if !heapTypeTs(func, local) {
+        return -1;
+    }
+    if tsIntGet(defCount, local, 0) != 1 {
+        return -1;
+    }
+    let dbi = tsIntGet(defB, local, -1);
+    let dii = tsIntGet(defI, local, -1);
+    if dbi != bi || dii < 0 {
+        return -1;
+    }
+    if !freshDef(shared, func.blocks[bi].instrs[dii], local) {
+        return -1;
+    }
+    let b0 = 0;
+    while b0 < func.blocks.length() {
+        let ii0 = 0;
+        while ii0 < func.blocks[b0].instrs.length() {
+            let ins0 = func.blocks[b0].instrs[ii0];
+            if instrTag(ins0) == 59 {
+                let obj = tsReleaseObjOf(ins0);
+                if obj == local {
+                    return -1;
+                }
+            }
+            if b0 != bi {
+                let reads: Array<Int> = [];
+                instrReads(ins0, reads);
+                if tsContains(reads, local) {
+                    return -1;
+                }
+            }
+            ii0 = ii0 + 1;
+        }
+        if b0 != bi {
+            let treads: Array<Int> = [];
+            tsTermReads(func.blocks[b0].term, treads);
+            if tsContains(treads, local) {
+                return -1;
+            }
+        }
+        b0 = b0 + 1;
+    }
+    let block = func.blocks[bi];
+    let last = -1;
+    let ii = 0;
+    while ii < block.instrs.length() {
+        let ins = block.instrs[ii];
+        let reads: Array<Int> = [];
+        instrReads(ins, reads);
+        if tsContains(reads, local) {
+            let tag = instrTag(ins);
+            if tag == 35 || tag == 36 || tag == 19 || tag == 15 || tag == 33 || tag == 34 || tag == 18 || tag == 17 || tag == 16 {
+                last = ii;
+            } else {
+                return -1;
+            }
+        }
+        ii = ii + 1;
+    }
+    let treads2: Array<Int> = [];
+    tsTermReads(block.term, treads2);
+    if tsContains(treads2, local) {
+        return -1;
+    }
+    if last >= dii {
+        return last;
+    }
+    return -1;
+}
+
+fn tsReleaseObjOf(ins: Instr): Int {
+    switch ins {
+        case.Release(_, obj, _): return obj;
+        case.Retain(_, obj, _): return obj;
+        case.ReleaseAs(_, obj, _, _): return obj;
+        case.Const(_, _, _): return -1;
+        case.Copy(_, _, _): return -1;
+        case.Cast(_, _, _): return -1;
+        case.Convert(_, _, _, _): return -1;
+        case.Arith(_, _, _, _, _, _): return -1;
+        case.Fma(_, _, _, _, _): return -1;
+        case.Cmp(_, _, _, _, _, _): return -1;
+        case.Not(_, _, _): return -1;
+        case.Neg(_, _, _, _): return -1;
+        case.Concat(_, _, _, _): return -1;
+        case.ToStr(_, _, _): return -1;
+        case.Range(_, _, _, _, _): return -1;
+        case.Stride(_, _, _, _): return -1;
+        case.ArrayNew(_, _, _, _): return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArrayPop(_, _, _): return -1;
+        case.ArrayLen(_, _, _): return -1;
+        case.ArrayGet(_, _, _, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.ObjNew(_, _, _, _): return -1;
+        case.ObjNewArena(_, _, _, _, _): return -1;
+        case.StackAlloc(_, _, _, _): return -1;
+        case.EnumNew(_, _, _, _, _): return -1;
+        case.EnumPayload(_, _, _, _): return -1;
+        case.EnumTag(_, _, _): return -1;
+        case.Extract(_, _, _, _, _): return -1;
+        case.AddrOf(_, _, _): return -1;
+        case.PtrLoad(_, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.RangeLo(_, _, _): return -1;
+        case.RangeHi(_, _, _): return -1;
+        case.RangeStep(_, _, _): return -1;
+        case.GetField(_, _, _, _): return -1;
+        case.GetFieldByName(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.ClosureNew(_, _, _, _, _, _): return -1;
+        case.Call(_): return -1;
+        case.GenRefOf(_, _, _): return -1;
+        case.GenRefEmpty(_, _): return -1;
+        case.GenRefGet(_, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.ThreadSpawn(_, _, _, _, _): return -1;
+        case.ThreadJoin(_, _, _): return -1;
+        case.PoolInit(_, _, _, _): return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.VecNew(_, _, _, _, _, _, _): return -1;
+        case.VecSplat(_, _, _, _): return -1;
+        case.VecExtract(_, _, _, _): return -1;
+        case.VecInsert(_, _, _, _, _): return -1;
+        case.VecArith(_, _, _, _, _, _): return -1;
+        case.VecUnary(_, _, _, _): return -1;
+        case.VecDot(_, _, _, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Defer(_, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticLoad(_, _, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+    }
+}
+
+fn sweepSharedFromParts(classes: Array<ClassDesc>, classIndex: Map<String, Int>, functions: Array<Function>): SweepShared {
+    let fnRets: Array<LirType> = [];
+    let fnFlat: Array<Int> = [];
+    let fnSelf: Array<Bool> = [];
+    let fnConsume: Array<Bool> = [];
+    let fi = 0;
+    while fi < functions.length() {
+        fnRets.push(functions[fi].ret);
+        fnFlat.push(flatRetLenOf(functions[fi].ret));
+        fnSelf.push(functions[fi].methodSelf);
+        fnConsume.push(calleeMayConsumeFunc(functions[fi]));
+        fi = fi + 1;
+    }
+    let memo: Array<Int> = [];
+    let fnFresh: Array<Bool> = [];
+    let gi = 0;
+    while gi < functions.length() {
+        let stack: Array<Int> = [];
+        fnFresh.push(returnsFreshOrig(functions, gi, memo, stack));
+        gi = gi + 1;
+    }
+    return new SweepShared(classes, classIndex, fnRets, fnFlat, fnSelf, fnConsume, fnFresh);
+}
+
+export class TsParts {
+    let a: Int;
+    let b: Int;
+    let c: Int;
+    let list: Array<Int>;
+
+    init(a: Int, b: Int, c: Int, list: Array<Int>) {
+        this.a = a;
+        this.b = b;
+        this.c = c;
+        this.list = list;
+    }
+}
+
+fn tsInstrParts(ins: Instr): TsParts {
+    let empty: Array<Int> = [];
+    switch ins {
+        case.Const(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.Copy(_, dst, src): return new TsParts(dst, src, 0, empty);
+        case.Cast(_, dst, src): return new TsParts(dst, src, 0, empty);
+        case.Convert(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.Arith(_, _, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.Fma(_, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.Cmp(_, _, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.Not(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.Neg(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.Concat(_, dst, lhs, rhs): return new TsParts(dst, lhs, rhs, empty);
+        case.ToStr(_, dst, src): return new TsParts(dst, src, 0, empty);
+        case.Range(_, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.Stride(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.ArrayNew(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.ArrayPush(_, arr, value, _): return new TsParts(arr, value, 0, empty);
+        case.ArrayPop(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.ArrayLen(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.ArrayGet(_, _, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.ArraySet(_, arr, _, value, _, _): return new TsParts(arr, value, 0, empty);
+        case.ObjNew(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.ObjNewArena(_, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.StackAlloc(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.EnumNew(_, dst, _, _, payload): return new TsParts(dst, 0, 0, payload);
+        case.EnumPayload(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.EnumTag(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.Extract(_, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.AddrOf(_, dst, src): return new TsParts(dst, src, 0, empty);
+        case.PtrLoad(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.PtrStore(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.RangeLo(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.RangeHi(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.RangeStep(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.GetField(_, dst, obj, _): return new TsParts(dst, obj, 0, empty);
+        case.GetFieldByName(_, dst, obj, _): return new TsParts(dst, obj, 0, empty);
+        case.SetField(_, obj, _, value): return new TsParts(obj, value, 0, empty);
+        case.SetFieldByName(_, obj, _, value): return new TsParts(obj, value, 0, empty);
+        case.ClosureNew(_, dst, _, captures, _, _): return new TsParts(dst, 0, 0, captures);
+        case.Call(_): return new TsParts(0, 0, 0, empty);
+        case.GenRefOf(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.GenRefEmpty(_, _): return new TsParts(0, 0, 0, empty);
+        case.GenRefGet(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.GenRefInvalidate(_, _): return new TsParts(0, 0, 0, empty);
+        case.ThreadSpawn(_, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.ThreadJoin(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.PoolInit(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.PoolSubmit(_, _, _, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.PoolParallelFor(_, _, _, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.PoolJoin(_, _): return new TsParts(0, 0, 0, empty);
+        case.PoolShutdown(_, _): return new TsParts(0, 0, 0, empty);
+        case.VecNew(_, _, _, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.VecSplat(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.VecExtract(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.VecInsert(_, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.VecArith(_, _, _, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.VecUnary(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.VecDot(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.ReleaseField(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.Retain(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.Release(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.ReleaseAs(_, _, _, _): return new TsParts(0, 0, 0, empty);
+        case.Defer(_, _): return new TsParts(0, 0, 0, empty);
+        case.RunDefers(_, _): return new TsParts(0, 0, 0, empty);
+        case.Assert(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.Panic(_, _): return new TsParts(0, 0, 0, empty);
+        case.StaticLoad(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.StaticStore(_, _, _): return new TsParts(0, 0, 0, empty);
+        case.InlineAsm(_): return new TsParts(0, 0, 0, empty);
+        case.AsmLabel(_, _): return new TsParts(0, 0, 0, empty);
+    }
+}
+
+fn tsArrayObjOf(ins: Instr): Int {
+    let parts = tsInstrParts(ins);
+    let tag = instrTag(ins);
+    if tag == 18 || tag == 17 || tag == 16 {
+        let arr = tsArrayArrPayload(ins);
+        return arr;
+    }
+    return parts.b;
+}
+
+fn tsArrayArrPayload(ins: Instr): Int {
+    switch ins {
+        case.ArrayGet(_, _, arr, _, _, _): return arr;
+        case.ArrayLen(_, _, arr): return arr;
+        case.ArrayPop(_, _, arr): return arr;
+        case.Const(_, _, _): return -1;
+        case.Copy(_, _, _): return -1;
+        case.Cast(_, _, _): return -1;
+        case.Convert(_, _, _, _): return -1;
+        case.Arith(_, _, _, _, _, _): return -1;
+        case.Fma(_, _, _, _, _): return -1;
+        case.Cmp(_, _, _, _, _, _): return -1;
+        case.Not(_, _, _): return -1;
+        case.Neg(_, _, _, _): return -1;
+        case.Concat(_, _, _, _): return -1;
+        case.ToStr(_, _, _): return -1;
+        case.Range(_, _, _, _, _): return -1;
+        case.Stride(_, _, _, _): return -1;
+        case.ArrayNew(_, _, _, _): return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.ObjNew(_, _, _, _): return -1;
+        case.ObjNewArena(_, _, _, _, _): return -1;
+        case.StackAlloc(_, _, _, _): return -1;
+        case.EnumNew(_, _, _, _, _): return -1;
+        case.EnumPayload(_, _, _, _): return -1;
+        case.EnumTag(_, _, _): return -1;
+        case.Extract(_, _, _, _, _): return -1;
+        case.AddrOf(_, _, _): return -1;
+        case.PtrLoad(_, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.RangeLo(_, _, _): return -1;
+        case.RangeHi(_, _, _): return -1;
+        case.RangeStep(_, _, _): return -1;
+        case.GetField(_, _, _, _): return -1;
+        case.GetFieldByName(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.ClosureNew(_, _, _, _, _, _): return -1;
+        case.Call(_): return -1;
+        case.GenRefOf(_, _, _): return -1;
+        case.GenRefEmpty(_, _): return -1;
+        case.GenRefGet(_, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.ThreadSpawn(_, _, _, _, _): return -1;
+        case.ThreadJoin(_, _, _): return -1;
+        case.PoolInit(_, _, _, _): return -1;
+        case.PoolSubmit(_, _, _, _, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.VecNew(_, _, _, _, _, _, _): return -1;
+        case.VecSplat(_, _, _, _): return -1;
+        case.VecExtract(_, _, _, _): return -1;
+        case.VecInsert(_, _, _, _, _): return -1;
+        case.VecArith(_, _, _, _, _, _): return -1;
+        case.VecUnary(_, _, _, _): return -1;
+        case.VecDot(_, _, _, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Retain(_, _, _): return -1;
+        case.Release(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.Defer(_, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticLoad(_, _, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+    }
+}
+
+fn tsAliasesRet(aTy: LirType, bTy: LirType): Bool {
+    let ta = lirTypeTag(aTy);
+    let tb = lirTypeTag(bTy);
+    if ta == TAG_OBJ && tb == TAG_OBJ {
+        return objNameOf(aTy) == objNameOf(bTy);
+    }
+    if ta == TAG_STR && tb == TAG_STR {
+        return true;
+    }
+    if ta == TAG_ARRAY && tb == TAG_ARRAY {
+        return lirTypeEq(innerOf(aTy), innerOf(bTy));
+    }
+    if ta == TAG_ENUM && tb == TAG_ENUM {
+        return enumIdOf(aTy) == enumIdOf(bTy);
+    }
+    if ta == TAG_CLOSURE && tb == TAG_CLOSURE {
+        return true;
+    }
+    if ta == TAG_ERROR && tb == TAG_ERROR {
+        return true;
+    }
+    if ta == TAG_ANY && tb == TAG_ANY {
+        return true;
+    }
+    if (ta == TAG_ANY && tb == TAG_ERROR) || (ta == TAG_ERROR && tb == TAG_ANY) {
+        return true;
+    }
+    return false;
+}
+
+fn tsAliasesRetAt(func: Function, a: Int, retTy: LirType, retHas: Bool): Bool {
+    if !retHas {
+        return false;
+    }
+    if a < 0 || a >= func.locals.length() {
+        return false;
+    }
+    return tsAliasesRet(func.locals[a], retTy);
+}
+
+fn releasableTs(shared: SweepShared, func: Function, bi: Int, local: Int, expectUses: Int, uses: Array<Int>, released: Array<Bool>, defCount: Array<Int>, defB: Array<Int>, defI: Array<Int>): Bool {
+    if !heapTypeTs(func, local) || tsFlagGet(released, local) {
+        return false;
+    }
+    if tsIntGet(uses, local, 0) != expectUses {
+        return false;
+    }
+    if tsIntGet(defCount, local, 0) != 1 {
+        return false;
+    }
+    let dbi = tsIntGet(defB, local, -1);
+    let dii = tsIntGet(defI, local, -1);
+    if dbi != bi || dii < 0 {
+        return false;
+    }
+    return freshDef(shared, func.blocks[dbi].instrs[dii], local);
+}
+
+fn tsCallArgSweep(shared: SweepShared, func: Function, bi: Int, ii: Int, call: CallData, retTy: LirType, retHas: Bool, uses: Array<Int>, released: Array<Bool>, defCount: Array<Int>, defB: Array<Int>, defI: Array<Int>, insert: Array<TsInsert>): Void {
+    let err = callErrLocal(call);
+    let ai = 0;
+    while ai < call.args.length() {
+        let a = call.args[ai];
+        if !tsContains(call.dsts, a) && err != a {
+            if releasableTs(shared, func, bi, a, 1, uses, released, defCount, defB, defI) {
+                if !tsAliasesRetAt(func, a, retTy, retHas) {
+                    insert.push(new TsInsert(bi, ii, a));
+                }
+            }
+        }
+        ai = ai + 1;
+    }
+}
+
+fn sweepTempsInnerWithFacts(shared: SweepShared, func: Function, slot: CfgSlot): Bool {
+    retainBorrowedReturnsShared(shared, func);
+    let n0 = func.locals.length();
+    let defB: Array<Int> = [];
+    let defI: Array<Int> = [];
+    let defCount: Array<Int> = [];
+    let di0 = 0;
+    while di0 < n0 {
+        defB.push(-1);
+        defI.push(-1);
+        defCount.push(0);
+        di0 = di0 + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins = func.blocks[bi].instrs[ii];
+            let dsts: Array<Int> = [];
+            tsDstsWithErr(ins, dsts);
+            let ddi = 0;
+            while ddi < dsts.length() {
+                let d = dsts[ddi];
+                tsIntEnsure(defCount, d, 0);
+                defCount[d] = defCount[d] + 1;
+                if tsIntGet(defB, d, -1) < 0 {
+                    tsIntEnsure(defB, d, -1);
+                    tsIntEnsure(defI, d, -1);
+                    defB[d] = bi;
+                    defI[d] = ii;
+                }
+                ddi = ddi + 1;
+            }
+            ii = ii + 1;
+        }
+        let bind = tsBrErrBind(func.blocks[bi].term);
+        if bind >= 0 {
+            tsIntEnsure(defCount, bind, 0);
+            defCount[bind] = defCount[bind] + 1;
+        }
+        bi = bi + 1;
+    }
+    let uses: Array<Int> = [];
+    let released: Array<Bool> = [];
+    let bj = 0;
+    while bj < func.blocks.length() {
+        let ii2 = 0;
+        while ii2 < func.blocks[bj].instrs.length() {
+            let ins2 = func.blocks[bj].instrs[ii2];
+            if instrTag(ins2) == 59 {
+                tsFlagSet(released, tsReleaseObjOf(ins2), true);
+            }
+            let reads: Array<Int> = [];
+            instrReads(ins2, reads);
+            let ri = 0;
+            while ri < reads.length() {
+                let r = reads[ri];
+                tsIntEnsure(uses, r, 0);
+                uses[r] = uses[r] + 1;
+                ri = ri + 1;
+            }
+            ii2 = ii2 + 1;
+        }
+        let treads: Array<Int> = [];
+        tsTermReads(func.blocks[bj].term, treads);
+        let ti = 0;
+        while ti < treads.length() {
+            let r2 = treads[ti];
+            tsIntEnsure(uses, r2, 0);
+            uses[r2] = uses[r2] + 1;
+            ti = ti + 1;
+        }
+        bj = bj + 1;
+    }
+    let insert: Array<TsInsert> = [];
+    let ci = 0;
+    while ci < func.blocks.length() {
+        let ii3 = 0;
+        while ii3 < func.blocks[ci].instrs.length() {
+            let ins3 = func.blocks[ci].instrs[ii3];
+            let tag = instrTag(ins3);
+            if tag == 2 {
+                let parts = tsInstrParts(ins3);
+                if parts.a != parts.b && tsTyTagAt(func, parts.a) == TAG_ANY {
+                    if releasableTs(shared, func, ci, parts.b, 1, uses, released, defCount, defB, defI) {
+                        insert.push(new TsInsert(ci, ii3, parts.b));
+                    }
+                }
+            } else if tag == 10 {
+                let parts2 = tsInstrParts(ins3);
+                if releasableTs(shared, func, ci, parts2.b, 1, uses, released, defCount, defB, defI) {
+                    insert.push(new TsInsert(ci, ii3, parts2.b));
+                }
+                if releasableTs(shared, func, ci, parts2.c, 1, uses, released, defCount, defB, defI) {
+                    insert.push(new TsInsert(ci, ii3, parts2.c));
+                }
+                if releasableTs(shared, func, ci, parts2.a, 0, uses, released, defCount, defB, defI) {
+                    insert.push(new TsInsert(ci, ii3, parts2.a));
+                }
+            } else if tag == 11 {
+                let parts3 = tsInstrParts(ins3);
+                if releasableTs(shared, func, ci, parts3.b, 1, uses, released, defCount, defB, defI) {
+                    insert.push(new TsInsert(ci, ii3, parts3.b));
+                }
+                if releasableTs(shared, func, ci, parts3.a, 0, uses, released, defCount, defB, defI) {
+                    insert.push(new TsInsert(ci, ii3, parts3.a));
+                }
+            } else if tag == 38 {
+                let call = callDataOf(ins3);
+                let ddi2 = 0;
+                while ddi2 < call.dsts.length() {
+                    let d2 = call.dsts[ddi2];
+                    if releasableTs(shared, func, ci, d2, 0, uses, released, defCount, defB, defI) {
+                        insert.push(new TsInsert(ci, ii3, d2));
+                    }
+                    ddi2 = ddi2 + 1;
+                }
+                let tgt = tsCallTargetOf(call.target);
+                if tgt.kind == 0 {
+                    if call.args.length() > 0 {
+                        let recv = call.args[0];
+                        if tsFlagGet(shared.fnMethodSelf, tgt.id) && releasableTs(shared, func, ci, recv, 1, uses, released, defCount, defB, defI) {
+                            let sameClass = false;
+                            let same2 = sameClass;
+                            if tgt.id >= 0 && tgt.id < shared.fnRets.length() && recv >= 0 && recv < func.locals.length() {
+                                if tsAliasesRet(func.locals[recv], shared.fnRets[tgt.id]) {
+                                    let rt = lirTypeTag(shared.fnRets[tgt.id]);
+                                    let vt = lirTypeTag(func.locals[recv]);
+                                    if rt == TAG_OBJ && vt == TAG_OBJ {
+                                        same2 = true;
+                                    }
+                                }
+                            }
+                            if !same2 {
+                                insert.push(new TsInsert(ci, ii3, recv));
+                            }
+                        }
+                    }
+                    let mayCons = tgt.id < 0 || tgt.id >= shared.fnMayConsume.length() || tsFlagGet(shared.fnMayConsume, tgt.id);
+                    if !mayCons {
+                        let retHas = tgt.id >= 0 && tgt.id < shared.fnRets.length();
+                        let retTy0 = LirType.Any;
+                        let retTy = retTy0;
+                        if retHas {
+                            retTy = shared.fnRets[tgt.id];
+                        }
+                        tsCallArgSweep(shared, func, ci, ii3, call, retTy, retHas, uses, released, defCount, defB, defI, insert);
+                    }
+                } else if tgt.kind == 1 || tgt.kind == 2 || tgt.kind == 4 {
+                    let retHas2 = call.dsts.length() > 0 && call.dsts[0] >= 0 && call.dsts[0] < func.locals.length();
+                    let noneTy = LirType.Any;
+                    let retTy2 = noneTy;
+                    if retHas2 {
+                        retTy2 = func.locals[call.dsts[0]];
+                    }
+                    tsCallArgSweep(shared, func, ci, ii3, call, retTy2, retHas2, uses, released, defCount, defB, defI, insert);
+                } else if tgt.kind == 3 {
+                    if !consumingBuiltin(tgt.name) {
+                        let retHas3 = call.dsts.length() > 0 && call.dsts[0] >= 0 && call.dsts[0] < func.locals.length();
+                        let noneTy3 = LirType.Any;
+                        let retTy3 = noneTy3;
+                        if retHas3 {
+                            retTy3 = func.locals[call.dsts[0]];
+                        }
+                        tsCallArgSweep(shared, func, ci, ii3, call, retTy3, retHas3, uses, released, defCount, defB, defI, insert);
+                    }
+                }
+            } else if tag == 35 || tag == 36 {
+                let parts4 = tsInstrParts(ins3);
+                let pair: Array<Int> = [parts4.a, parts4.b];
+                let pi = 0;
+                while pi < pair.length() {
+                    let l = pair[pi];
+                    if releasableTs(shared, func, ci, l, 1, uses, released, defCount, defB, defI) {
+                        insert.push(new TsInsert(ci, ii3, l));
+                    } else {
+                        let last = lastOwningUse(shared, func, ci, l, defB, defI, defCount);
+                        if last >= 0 {
+                            insert.push(new TsInsert(ci, last, l));
+                        }
+                    }
+                    pi = pi + 1;
+                }
+            } else if tag == 19 || tag == 15 {
+                let parts5 = tsInstrParts(ins3);
+                let pair2: Array<Int> = [parts5.a, parts5.b];
+                let pj = 0;
+                while pj < pair2.length() {
+                    let l2 = pair2[pj];
+                    if releasableTs(shared, func, ci, l2, 1, uses, released, defCount, defB, defI) {
+                        insert.push(new TsInsert(ci, ii3, l2));
+                    } else {
+                        let last2 = lastOwningUse(shared, func, ci, l2, defB, defI, defCount);
+                        if last2 >= 0 {
+                            insert.push(new TsInsert(ci, last2, l2));
+                        }
+                    }
+                    pj = pj + 1;
+                }
+            } else if tag == 33 || tag == 34 {
+                let parts6 = tsInstrParts(ins3);
+                if releasableTs(shared, func, ci, parts6.b, 1, uses, released, defCount, defB, defI) {
+                    insert.push(new TsInsert(ci, ii3, parts6.b));
+                }
+            } else if tag == 18 || tag == 17 || tag == 16 {
+                let arr = tsArrayArrPayload(ins3);
+                if releasableTs(shared, func, ci, arr, 1, uses, released, defCount, defB, defI) {
+                    insert.push(new TsInsert(ci, ii3, arr));
+                }
+            } else if tag == 23 {
+                let parts7 = tsInstrParts(ins3);
+                let pi2 = 0;
+                while pi2 < parts7.list.length() {
+                    let p = parts7.list[pi2];
+                    if releasableTs(shared, func, ci, p, 1, uses, released, defCount, defB, defI) {
+                        insert.push(new TsInsert(ci, ii3, p));
+                    }
+                    pi2 = pi2 + 1;
+                }
+            } else if tag == 37 {
+                let parts8 = tsInstrParts(ins3);
+                let pi3 = 0;
+                while pi3 < parts8.list.length() {
+                    let cp = parts8.list[pi3];
+                    if releasableTs(shared, func, ci, cp, 1, uses, released, defCount, defB, defI) {
+                        insert.push(new TsInsert(ci, ii3, cp));
+                    }
+                    pi3 = pi3 + 1;
+                }
+            }
+            ii3 = ii3 + 1;
+        }
+        ci = ci + 1;
+    }
+    let changed = false;
+    if insert.length() > 0 {
+        tsSortInserts(insert);
+        let deduped = tsDedupInserts(insert);
+        let ri2 = deduped.length() - 1;
+        while ri2 >= 0 {
+            let it = deduped[ri2];
+            tsInsertInstrAt(func.blocks[it.bi], it.ii + 1, Instr.Release(unknownSpan(), it.local, false));
+            ri2 = ri2 - 1;
+        }
+        changed = true;
+    }
+    if releaseDeadTempsShared(shared, func) {
+        changed = true;
+    }
+    if releaseOverwritesShared(shared, func, slot) {
+        changed = true;
+    }
+    return changed;
+}
+
+fn sweepTempsInner(shared: SweepShared, func: Function): Bool {
+    let slot = new CfgSlot();
+    return sweepTempsInnerWithFacts(shared, func, slot);
+}
+
+fn sweepTemps(mod: Module, fi: Int): Bool {
+    let shared = sweepSharedFromParts(mod.classes, mod.classIndex, mod.functions);
+    return sweepTempsInner(shared, mod.functions[fi]);
+}
+
+fn tsGroupFind(parent: Array<Int>, x0: Int): Int {
+    let x = x0;
+    while x >= 0 && x < parent.length() {
+        let p = parent[x];
+        if p < 0 {
+            return x;
+        }
+        if p == x {
+            return x;
+        }
+        x = p;
+    }
+    return x;
+}
+
+fn tsGroupUnion(parent: Array<Int>, a: Int, b: Int): Void {
+    let ra = tsGroupFind(parent, a);
+    let rb = tsGroupFind(parent, b);
+    if ra != rb {
+        tsIntEnsure(parent, ra, -1);
+        parent[ra] = rb;
+    }
+}
+
+fn tsWalkDeferDefs(ins: Instr, out: Array<Int>): Void {
+    if instrTag(ins) == 9000 {
+        let body = deferBodyOf(ins);
+        let ni = 0;
+        while ni < body.length() {
+            let nested = body[ni];
+            instrDsts(nested, out);
+            if instrTag(nested) == 38 {
+                let e = callErrLocal(callDataOf(nested));
+                if e >= 0 {
+                    out.push(e);
+                }
+            }
+            tsWalkDeferDefs(nested, out);
+            ni = ni + 1;
+        }
+    }
+}
+
+fn deathOwnedTy(func: Function, shared: SweepShared, local: Int): Bool {
+    if local < 0 || local >= func.locals.length() {
+        return false;
+    }
+    let ty = func.locals[local];
+    let tag = lirTypeTag(ty);
+    if tag == TAG_OBJ {
+        let ci = shared.classIndex.get(objNameOf(ty));
+        if ci != null {
+            let civ = ci as Int;
+            if civ >= 0 && civ < shared.classes.length() {
+                return !shared.classes[civ].isStruct;
+            }
+        }
+        return false;
+    }
+    if tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_CLOSURE {
+        return true;
+    }
+    return false;
+}
+
+fn deathIntPtrTy(func: Function, local: Int): Bool {
+    let tag = tsTyTagAt(func, local);
+    return tag == TAG_I64 || tag == TAG_I8 || tag == TAG_POINTER;
+}
+
+fn tsOptClosureOf(ins: Instr): TsPosRes {
+    switch ins {
+        case.ThreadSpawn(_, _, _, closure, _):
+        if closure != null {
+            return new TsPosRes(true, closure as Int, 0);
+        }
+        return new TsPosRes(false, -1, 0);
+        case.PoolSubmit(_, _, _, _, _, closure, _):
+        if closure != null {
+            return new TsPosRes(true, closure as Int, 0);
+        }
+        return new TsPosRes(false, -1, 0);
+        case.PoolParallelFor(_, _, _, _, _, _, closure):
+        if closure != null {
+            return new TsPosRes(true, closure as Int, 0);
+        }
+        return new TsPosRes(false, -1, 0);
+        case.Const(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Copy(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Cast(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Convert(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Arith(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Fma(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Cmp(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Not(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Neg(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Concat(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ToStr(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Range(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Stride(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayNew(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayPush(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayPop(_, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayLen(_, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayGet(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ArraySet(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ObjNew(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ObjNewArena(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.StackAlloc(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.EnumNew(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.EnumPayload(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.EnumTag(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Extract(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.AddrOf(_, _, _): return new TsPosRes(false, -1, 0);
+        case.PtrLoad(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.PtrStore(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.RangeLo(_, _, _): return new TsPosRes(false, -1, 0);
+        case.RangeHi(_, _, _): return new TsPosRes(false, -1, 0);
+        case.RangeStep(_, _, _): return new TsPosRes(false, -1, 0);
+        case.GetField(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.GetFieldByName(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.SetField(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.SetFieldByName(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ClosureNew(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Call(_): return new TsPosRes(false, -1, 0);
+        case.GenRefOf(_, _, _): return new TsPosRes(false, -1, 0);
+        case.GenRefEmpty(_, _): return new TsPosRes(false, -1, 0);
+        case.GenRefGet(_, _, _): return new TsPosRes(false, -1, 0);
+        case.GenRefInvalidate(_, _): return new TsPosRes(false, -1, 0);
+        case.ThreadJoin(_, _, _): return new TsPosRes(false, -1, 0);
+        case.PoolInit(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.PoolJoin(_, _): return new TsPosRes(false, -1, 0);
+        case.PoolShutdown(_, _): return new TsPosRes(false, -1, 0);
+        case.VecNew(_, _, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecSplat(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecExtract(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecInsert(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecArith(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecUnary(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecDot(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ReleaseField(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Retain(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Release(_, _, _): return new TsPosRes(false, -1, 0);
+        case.ReleaseAs(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Defer(_, _): return new TsPosRes(false, -1, 0);
+        case.RunDefers(_, _): return new TsPosRes(false, -1, 0);
+        case.Assert(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Panic(_, _): return new TsPosRes(false, -1, 0);
+        case.StaticLoad(_, _, _): return new TsPosRes(false, -1, 0);
+        case.StaticStore(_, _, _): return new TsPosRes(false, -1, 0);
+        case.InlineAsm(_): return new TsPosRes(false, -1, 0);
+        case.AsmLabel(_, _): return new TsPosRes(false, -1, 0);
+    }
+}
+
+fn tsPoolSubmitArgOf(ins: Instr): TsPosRes {
+    switch ins {
+        case.PoolSubmit(_, _, _, _, arg, _, _):
+        if arg != null {
+            return new TsPosRes(true, arg as Int, 0);
+        }
+        return new TsPosRes(false, -1, 0);
+        case.Const(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Copy(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Cast(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Convert(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Arith(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Fma(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Cmp(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Not(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Neg(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Concat(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ToStr(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Range(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Stride(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayNew(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayPush(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayPop(_, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayLen(_, _, _): return new TsPosRes(false, -1, 0);
+        case.ArrayGet(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ArraySet(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ObjNew(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ObjNewArena(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.StackAlloc(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.EnumNew(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.EnumPayload(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.EnumTag(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Extract(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.AddrOf(_, _, _): return new TsPosRes(false, -1, 0);
+        case.PtrLoad(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.PtrStore(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.RangeLo(_, _, _): return new TsPosRes(false, -1, 0);
+        case.RangeHi(_, _, _): return new TsPosRes(false, -1, 0);
+        case.RangeStep(_, _, _): return new TsPosRes(false, -1, 0);
+        case.GetField(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.GetFieldByName(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.SetField(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.SetFieldByName(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ClosureNew(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Call(_): return new TsPosRes(false, -1, 0);
+        case.GenRefOf(_, _, _): return new TsPosRes(false, -1, 0);
+        case.GenRefEmpty(_, _): return new TsPosRes(false, -1, 0);
+        case.GenRefGet(_, _, _): return new TsPosRes(false, -1, 0);
+        case.GenRefInvalidate(_, _): return new TsPosRes(false, -1, 0);
+        case.ThreadSpawn(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ThreadJoin(_, _, _): return new TsPosRes(false, -1, 0);
+        case.PoolInit(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.PoolParallelFor(_, _, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.PoolJoin(_, _): return new TsPosRes(false, -1, 0);
+        case.PoolShutdown(_, _): return new TsPosRes(false, -1, 0);
+        case.VecNew(_, _, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecSplat(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecExtract(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecInsert(_, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecArith(_, _, _, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecUnary(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.VecDot(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.ReleaseField(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Retain(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Release(_, _, _): return new TsPosRes(false, -1, 0);
+        case.ReleaseAs(_, _, _, _): return new TsPosRes(false, -1, 0);
+        case.Defer(_, _): return new TsPosRes(false, -1, 0);
+        case.RunDefers(_, _): return new TsPosRes(false, -1, 0);
+        case.Assert(_, _, _): return new TsPosRes(false, -1, 0);
+        case.Panic(_, _): return new TsPosRes(false, -1, 0);
+        case.StaticLoad(_, _, _): return new TsPosRes(false, -1, 0);
+        case.StaticStore(_, _, _): return new TsPosRes(false, -1, 0);
+        case.InlineAsm(_): return new TsPosRes(false, -1, 0);
+        case.AsmLabel(_, _): return new TsPosRes(false, -1, 0);
+    }
+}
+
+fn tsEnsureRows(rows: Array<Array<Int>>, idx: Int): Void {
+    while rows.length() <= idx {
+        let row: Array<Int> = [];
+        rows.push(row);
+    }
+}
+
+fn tsEnsureSiteRows(rows: Array<Array<TsDefSite>>, idx: Int): Void {
+    while rows.length() <= idx {
+        let row: Array<TsDefSite> = [];
+        rows.push(row);
+    }
+}
+
+fn tsPinMember(parent: Array<Int>, groups: Array<Array<Int>>, pinnedRoots: Array<Bool>, l: Int): Void {
+    let root = tsGroupFind(parent, l);
+    if root >= 0 && root < groups.length() && tsContains(groups[root], l) {
+        tsFlagSet(pinnedRoots, root, true);
+    }
+}
+
+fn releaseDeadTempsShared(shared: SweepShared, func: Function): Bool {
+    let anyHeap = false;
+    let hi = 0;
+    while hi < func.locals.length() {
+        let tg = lirTypeTag(func.locals[hi]);
+        if tg == TAG_OBJ || tg == TAG_STR || tg == TAG_ARRAY || tg == TAG_ENUM || tg == TAG_CLOSURE {
+            anyHeap = true;
+        }
+        hi = hi + 1;
+    }
+    if !anyHeap {
+        return false;
+    }
+    let parent: Array<Int> = [];
+    let pi0 = 0;
+    while pi0 < func.locals.length() {
+        parent.push(-1);
+        pi0 = pi0 + 1;
+    }
+    let bj = 0;
+    while bj < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bj].instrs.length() {
+            let ins = func.blocks[bj].instrs[ii];
+            let tag = instrTag(ins);
+            if tag == 2 || tag == 3 {
+                tsGroupUnion(parent, tsCopyDstOf(ins), tsCopySrcOf(ins));
+            } else if tag == 9000 {
+                let body = deferBodyOf(ins);
+                let ni = 0;
+                while ni < body.length() {
+                    let nested = body[ni];
+                    if instrTag(nested) == 2 || instrTag(nested) == 3 {
+                        tsGroupUnion(parent, tsCopyDstOf(nested), tsCopySrcOf(nested));
+                    }
+                    ni = ni + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        bj = bj + 1;
+    }
+    let mentioned: Array<Bool> = [];
+    let bk = 0;
+    while bk < func.blocks.length() {
+        let ii2 = 0;
+        while ii2 < func.blocks[bk].instrs.length() {
+            let ins2 = func.blocks[bk].instrs[ii2];
+            let dsts: Array<Int> = [];
+            instrDsts(ins2, dsts);
+            tsWalkDeferDefs(ins2, dsts);
+            let di = 0;
+            while di < dsts.length() {
+                tsFlagSet(mentioned, dsts[di], true);
+                di = di + 1;
+            }
+            if instrTag(ins2) == 38 {
+                let call = callDataOf(ins2);
+                let ci2 = 0;
+                while ci2 < call.dsts.length() {
+                    tsFlagSet(mentioned, call.dsts[ci2], true);
+                    ci2 = ci2 + 1;
+                }
+                let e = callErrLocal(call);
+                if e >= 0 {
+                    tsFlagSet(mentioned, e, true);
+                }
+            }
+            let reads: Array<Int> = [];
+            instrReads(ins2, reads);
+            let ri = 0;
+            while ri < reads.length() {
+                tsFlagSet(mentioned, reads[ri], true);
+                ri = ri + 1;
+            }
+            ii2 = ii2 + 1;
+        }
+        let treads: Array<Int> = [];
+        termReads(func.blocks[bk].term, treads);
+        let ti = 0;
+        while ti < treads.length() {
+            tsFlagSet(mentioned, treads[ti], true);
+            ti = ti + 1;
+        }
+        let bind = tsBrErrBind(func.blocks[bk].term);
+        if bind >= 0 {
+            tsFlagSet(mentioned, bind, true);
+        }
+        bk = bk + 1;
+    }
+    let groups: Array<Array<Int>> = [];
+    let mi = 0;
+    while mi < mentioned.length() {
+        if mentioned[mi] {
+            let r = tsGroupFind(parent, mi);
+            if r >= 0 {
+                tsEnsureRows(groups, r);
+                groups[r].push(mi);
+            }
+        }
+        mi = mi + 1;
+    }
+    let defs: Array<Array<TsDefSite>> = [];
+    let deferTouched: Array<Bool> = [];
+    let managed: Array<Bool> = [];
+    let bl = 0;
+    while bl < func.blocks.length() {
+        let ii3 = 0;
+        while ii3 < func.blocks[bl].instrs.length() {
+            let ins3 = func.blocks[bl].instrs[ii3];
+            let dsts2: Array<Int> = [];
+            instrDsts(ins3, dsts2);
+            if instrTag(ins3) == 38 {
+                let call3 = callDataOf(ins3);
+                let ci3 = 0;
+                while ci3 < call3.dsts.length() {
+                    if !tsContains(dsts2, call3.dsts[ci3]) {
+                        dsts2.push(call3.dsts[ci3]);
+                    }
+                    ci3 = ci3 + 1;
+                }
+                let e3 = callErrLocal(call3);
+                if e3 >= 0 && !tsContains(dsts2, e3) {
+                    dsts2.push(e3);
+                }
+            }
+            let copying = instrTag(ins3) == 2 || instrTag(ins3) == 3;
+            let di3 = 0;
+            while di3 < dsts2.length() {
+                let d = dsts2[di3];
+                if d >= 0 {
+                    tsEnsureSiteRows(defs, d);
+                    defs[d].push(new TsDefSite(bl, ii3, copying));
+                }
+                di3 = di3 + 1;
+            }
+            let nestedDsts: Array<Int> = [];
+            tsWalkDeferDefs(ins3, nestedDsts);
+            let ni3 = 0;
+            while ni3 < nestedDsts.length() {
+                let nd = nestedDsts[ni3];
+                tsFlagSet(deferTouched, nd, true);
+                if nd >= 0 {
+                    tsEnsureSiteRows(defs, nd);
+                    defs[nd].push(new TsDefSite(bl, ii3, false));
+                }
+                ni3 = ni3 + 1;
+            }
+            let mtag = instrTag(ins3);
+            if mtag == 58 || mtag == 59 || mtag == 60 {
+                tsFlagSet(managed, tsReleaseObjOf(ins3), true);
+            }
+            ii3 = ii3 + 1;
+        }
+        let bind2 = tsBrErrBind(func.blocks[bl].term);
+        if bind2 >= 0 {
+            tsEnsureSiteRows(defs, bind2);
+            defs[bind2].push(new TsDefSite(bl, -1, false));
+        }
+        bl = bl + 1;
+    }
+    let pinnedRoots: Array<Bool> = [];
+    let bm = 0;
+    while bm < func.blocks.length() {
+        let ii4 = 0;
+        while ii4 < func.blocks[bm].instrs.length() {
+            let ins4 = func.blocks[bm].instrs[ii4];
+            let chain: Array<Instr> = [ins4];
+            if instrTag(ins4) == 9000 {
+                let body4 = deferBodyOf(ins4);
+                let bi4 = 0;
+                while bi4 < body4.length() {
+                    chain.push(body4[bi4]);
+                    bi4 = bi4 + 1;
+                }
+            }
+            let ti4 = 0;
+            while ti4 < chain.length() {
+                let t = chain[ti4];
+                let ttag = instrTag(t);
+                if ttag == 27 {
+                    let parts = tsInstrParts(t);
+                    tsPinMember(parent, groups, pinnedRoots, parts.b);
+                } else if ttag == 38 {
+                    let call4 = callDataOf(t);
+                    let tgt = tsCallTargetOf(call4.target);
+                    let pin = tgt.kind == 5;
+                    if !pin {
+                        let di4 = 0;
+                        while di4 < call4.dsts.length() {
+                            if deathIntPtrTy(func, call4.dsts[di4]) {
+                                pin = true;
+                            }
+                            di4 = di4 + 1;
+                        }
+                    }
+                    if pin {
+                        let ai4 = 0;
+                        while ai4 < call4.args.length() {
+                            tsPinMember(parent, groups, pinnedRoots, call4.args[ai4]);
+                            ai4 = ai4 + 1;
+                        }
+                    }
+                } else if ttag == 43 || ttag == 46 || ttag == 47 {
+                    let cl = tsOptClosureOf(t);
+                    if cl.has {
+                        tsPinMember(parent, groups, pinnedRoots, cl.bi);
+                    }
+                    if ttag == 46 {
+                        let ag = tsPoolSubmitArgOf(t);
+                        if ag.has {
+                            tsPinMember(parent, groups, pinnedRoots, ag.bi);
+                        }
+                    }
+                }
+                ti4 = ti4 + 1;
+            }
+            ii4 = ii4 + 1;
+        }
+        bm = bm + 1;
+    }
+    let pinned: Array<Bool> = [];
+    let pri = 0;
+    while pri < pinnedRoots.length() {
+        if pinnedRoots[pri] && pri < groups.length() {
+            let mem = groups[pri];
+            let mi5 = 0;
+            while mi5 < mem.length() {
+                tsFlagSet(pinned, mem[mi5], true);
+                mi5 = mi5 + 1;
+            }
+        }
+        pri = pri + 1;
+    }
+    let eligible: Array<Array<Int>> = [];
+    let gi2 = 0;
+    while gi2 < groups.length() {
+        let members = groups[gi2];
+        if members.length() > 0 {
+            let skip = false;
+            let ci5 = 0;
+            while ci5 < members.length() && !skip {
+                if tsFlagGet(pinned, members[ci5]) || tsFlagGet(deferTouched, members[ci5]) || tsFlagGet(managed, members[ci5]) {
+                    skip = true;
+                }
+                ci5 = ci5 + 1;
+            }
+            if !skip {
+                let ai5 = 0;
+                while ai5 < members.length() && !skip {
+                    if !deathOwnedTy(func, shared, members[ai5]) {
+                        skip = true;
+                    }
+                    if members[ai5] < func.params.length() {
+                        skip = true;
+                    }
+                    ai5 = ai5 + 1;
+                }
+            }
+            if !skip {
+                let realB = -1;
+                let realI = -1;
+                let realM = -1;
+                let okk = true;
+                let mi6 = 0;
+                while mi6 < members.length() && okk {
+                    let m6 = members[mi6];
+                    let row: Array<TsDefSite> = [];
+                    if m6 >= 0 && m6 < defs.length() {
+                        row = defs[m6];
+                    }
+                    if row.length() == 1 && row[0].copying {
+                        pass;
+                    } else if row.length() == 1 && !row[0].copying {
+                        if realB >= 0 {
+                            okk = false;
+                        } else {
+                            realM = m6;
+                            realB = row[0].bi;
+                            realI = row[0].ii;
+                        }
+                    } else {
+                        okk = false;
+                    }
+                    mi6 = mi6 + 1;
+                }
+                if okk && realB >= 0 && realI >= 0 && ownDefFresh(shared, func, realB, realI) {
+                    tsEnsureRows(eligible, gi2);
+                    eligible[gi2] = members;
+                }
+            }
+        }
+        gi2 = gi2 + 1;
+    }
+    let anyEligible = false;
+    let ei6 = 0;
+    while ei6 < eligible.length() {
+        if eligible[ei6].length() > 0 {
+            anyEligible = true;
+        }
+        ei6 = ei6 + 1;
+    }
+    if !anyEligible {
+        return false;
+    }
+    let memberGroup: Array<Int> = [];
+    let bn = 0;
+    while bn < func.locals.length() {
+        memberGroup.push(-1);
+        bn = bn + 1;
+    }
+    let rj = 0;
+    while rj < eligible.length() {
+        if eligible[rj].length() > 0 {
+            let mem2 = eligible[rj];
+            let mi7 = 0;
+            while mi7 < mem2.length() {
+                tsIntEnsure(memberGroup, mem2[mi7], -1);
+                memberGroup[mem2[mi7]] = rj;
+                mi7 = mi7 + 1;
+            }
+        }
+        rj = rj + 1;
+    }
+    let nblocks = func.blocks.length();
+    let genSet: Array<Array<Bool>> = [];
+    let killSet: Array<Array<Bool>> = [];
+    let entryDefs: Array<Array<Bool>> = [];
+    let bi7 = 0;
+    while bi7 < nblocks {
+        let grow: Array<Bool> = [];
+        let krow: Array<Bool> = [];
+        let erow: Array<Bool> = [];
+        genSet.push(grow);
+        killSet.push(krow);
+        entryDefs.push(erow);
+        bi7 = bi7 + 1;
+    }
+    let bo = 0;
+    while bo < func.blocks.length() {
+        let ii8 = 0;
+        while ii8 < func.blocks[bo].instrs.length() {
+            let ins8 = func.blocks[bo].instrs[ii8];
+            let reads8: Array<Int> = [];
+            instrReads(ins8, reads8);
+            let ri8 = 0;
+            while ri8 < reads8.length() {
+                let r8 = reads8[ri8];
+                if !tsFlagGet(killSet[bo], r8) {
+                    tsFlagSet(genSet[bo], r8, true);
+                }
+                ri8 = ri8 + 1;
+            }
+            let dsts8: Array<Int> = [];
+            instrDsts(ins8, dsts8);
+            if instrTag(ins8) == 38 {
+                let call8 = callDataOf(ins8);
+                let ci8 = 0;
+                while ci8 < call8.dsts.length() {
+                    if !tsContains(dsts8, call8.dsts[ci8]) {
+                        dsts8.push(call8.dsts[ci8]);
+                    }
+                    ci8 = ci8 + 1;
+                }
+                let e8 = callErrLocal(call8);
+                if e8 >= 0 && !tsContains(dsts8, e8) {
+                    dsts8.push(e8);
+                }
+            }
+            tsWalkDeferDefs(ins8, dsts8);
+            let di8 = 0;
+            while di8 < dsts8.length() {
+                tsFlagSet(killSet[bo], dsts8[di8], true);
+                di8 = di8 + 1;
+            }
+            ii8 = ii8 + 1;
+        }
+        let treads8: Array<Int> = [];
+        termReads(func.blocks[bo].term, treads8);
+        let ti8 = 0;
+        while ti8 < treads8.length() {
+            let r9 = treads8[ti8];
+            if !tsFlagGet(killSet[bo], r9) {
+                tsFlagSet(genSet[bo], r9, true);
+            }
+            ti8 = ti8 + 1;
+        }
+        let bind8 = tsBrErrBind(func.blocks[bo].term);
+        if bind8 >= 0 {
+            let catchBb = tsBrErrCatchBb(func.blocks[bo].term);
+            if catchBb >= 0 && catchBb < nblocks {
+                tsFlagSet(entryDefs[catchBb], bind8, true);
+            }
+        }
+        let tbind = tsThrowBind(func.blocks[bo].term);
+        if tbind >= 0 {
+            let tbb = tsThrowBb(func.blocks[bo].term);
+            if tbb >= 0 && tbb < nblocks {
+                tsFlagSet(entryDefs[tbb], tbind, true);
+            }
+        }
+        bo = bo + 1;
+    }
+    let words = func.locals.length();
+    let wi = 0;
+    while wi < nblocks {
+        if genSet[wi].length() > words {
+            words = genSet[wi].length();
+        }
+        if killSet[wi].length() > words {
+            words = killSet[wi].length();
+        }
+        if entryDefs[wi].length() > words {
+            words = entryDefs[wi].length();
+        }
+        wi = wi + 1;
+    }
+    if words < 1 {
+        words = 1;
+    }
+    let liveIn: Array<Array<Bool>> = [];
+    let liveOut: Array<Array<Bool>> = [];
+    let li = 0;
+    while li < nblocks {
+        let rowIn: Array<Bool> = [];
+        let rowOut: Array<Bool> = [];
+        let wj = 0;
+        while wj < words {
+            rowIn.push(false);
+            rowOut.push(false);
+            wj = wj + 1;
+        }
+        liveIn.push(rowIn);
+        liveOut.push(rowOut);
+        li = li + 1;
+    }
+    let changedLive = true;
+    while changedLive {
+        changedLive = false;
+        let rev = nblocks - 1;
+        let rb = rev;
+        while rb >= 0 {
+            let succ = tsTermSuccessors(func.blocks[rb].term);
+            let outRow: Array<Bool> = [];
+            let w2 = 0;
+            while w2 < words {
+                outRow.push(false);
+                w2 = w2 + 1;
+            }
+            let si2 = 0;
+            while si2 < succ.length() {
+                let s = succ[si2];
+                if s >= 0 && s < nblocks {
+                    let w3 = 0;
+                    while w3 < words {
+                        if liveIn[s][w3] && !tsFlagGet(entryDefs[s], w3) {
+                            outRow[w3] = true;
+                        }
+                        w3 = w3 + 1;
+                    }
+                }
+                si2 = si2 + 1;
+            }
+            let inRow: Array<Bool> = [];
+            let w4 = 0;
+            while w4 < words {
+                let g = tsFlagGet(genSet[rb], w4);
+                let k = tsFlagGet(killSet[rb], w4);
+                inRow.push(g || (outRow[w4] && !k));
+                w4 = w4 + 1;
+            }
+            let sameOut = tsBoolRowsEq(outRow, liveOut[rb]);
+            if !sameOut {
+                liveOut[rb] = outRow;
+                changedLive = true;
+            }
+            let sameIn = tsBoolRowsEq(inRow, liveIn[rb]);
+            if !sameIn {
+                liveIn[rb] = inRow;
+                changedLive = true;
+            }
+            rb = rb - 1;
+        }
+    }
+    let insert: Array<TsInsert> = [];
+    let groupReads: Array<Int> = [];
+    let gri = 0;
+    while gri < eligible.length() {
+        if eligible[gri].length() > 0 {
+            tsIntEnsure(groupReads, gri, -1);
+            groupReads[gri] = 0;
+        }
+        gri = gri + 1;
+    }
+    let bp = 0;
+    while bp < func.blocks.length() {
+        let block2 = func.blocks[bp];
+        let live: Array<Bool> = [];
+        let lw = 0;
+        while lw < words {
+            live.push(liveOut[bp][lw]);
+            lw = lw + 1;
+        }
+        let treads9: Array<Int> = [];
+        termReads(block2.term, treads9);
+        let ti9 = 0;
+        while ti9 < treads9.length() {
+            let r10 = treads9[ti9];
+            if r10 >= 0 && r10 < words {
+                live[r10] = true;
+            }
+            ti9 = ti9 + 1;
+        }
+        let iiR = block2.instrs.length() - 1;
+        while iiR >= 0 {
+            let ins9 = block2.instrs[iiR];
+            let reads9: Array<Int> = [];
+            instrReads(ins9, reads9);
+            if instrTag(ins9) != 64 {
+                let gi9 = 0;
+                while gi9 < reads9.length() {
+                    let m9 = reads9[gi9];
+                    let gid = tsIntGet(memberGroup, m9, -1);
+                    if gid >= 0 {
+                        if tsIntGet(groupReads, gid, -1) >= 0 {
+                            groupReads[gid] = 1;
+                        }
+                        let isCopySrc = (instrTag(ins9) == 2 || instrTag(ins9) == 3) && tsCopySrcOf(ins9) == m9;
+                        if !isCopySrc {
+                            if gid < eligible.length() && eligible[gid].length() > 0 {
+                                let mem9 = eligible[gid];
+                                let anyLive = false;
+                                let mi9 = 0;
+                                while mi9 < mem9.length() {
+                                    if mem9[mi9] >= 0 && mem9[mi9] < words && live[mem9[mi9]] {
+                                        anyLive = true;
+                                    }
+                                    mi9 = mi9 + 1;
+                                }
+                                if !anyLive {
+                                    insert.push(new TsInsert(bp, iiR, m9));
+                                }
+                            }
+                        }
+                    }
+                    gi9 = gi9 + 1;
+                }
+            }
+            let dsts9: Array<Int> = [];
+            instrDsts(ins9, dsts9);
+            if instrTag(ins9) == 38 {
+                let call9 = callDataOf(ins9);
+                let ci9 = 0;
+                while ci9 < call9.dsts.length() {
+                    if !tsContains(dsts9, call9.dsts[ci9]) {
+                        dsts9.push(call9.dsts[ci9]);
+                    }
+                    ci9 = ci9 + 1;
+                }
+                let e9 = callErrLocal(call9);
+                if e9 >= 0 && !tsContains(dsts9, e9) {
+                    dsts9.push(e9);
+                }
+            }
+            let ri10 = 0;
+            while ri10 < reads9.length() {
+                let r11 = reads9[ri10];
+                if !tsContains(dsts9, r11) && r11 >= 0 && r11 < words {
+                    live[r11] = true;
+                }
+                ri10 = ri10 + 1;
+            }
+            let di10 = 0;
+            while di10 < dsts9.length() {
+                let d10 = dsts9[di10];
+                if d10 >= 0 && d10 < words {
+                    live[d10] = false;
+                }
+                di10 = di10 + 1;
+            }
+            iiR = iiR - 1;
+        }
+        let treads10: Array<Int> = [];
+        termReads(block2.term, treads10);
+        let ti10 = 0;
+        while ti10 < treads10.length() {
+            let gid10 = tsIntGet(memberGroup, treads10[ti10], -1);
+            if gid10 >= 0 && tsIntGet(groupReads, gid10, -1) >= 0 {
+                groupReads[gid10] = 1;
+            }
+            ti10 = ti10 + 1;
+        }
+        bp = bp + 1;
+    }
+    let gf = 0;
+    while gf < eligible.length() {
+        if eligible[gf].length() > 0 {
+            if tsIntGet(groupReads, gf, -1) == 0 {
+                let mem10 = eligible[gf];
+                let foundM = -1;
+                let foundB = -1;
+                let foundI = -1;
+                let mi10 = 0;
+                while mi10 < mem10.length() && foundM < 0 {
+                    let m10 = mem10[mi10];
+                    if m10 >= 0 && m10 < defs.length() {
+                        let row10 = defs[m10];
+                        if row10.length() == 1 && !row10[0].copying {
+                            foundM = m10;
+                            foundB = row10[0].bi;
+                            foundI = row10[0].ii;
+                        }
+                    }
+                    mi10 = mi10 + 1;
+                }
+                if foundM >= 0 && foundI >= 0 {
+                    insert.push(new TsInsert(foundB, foundI, foundM));
+                }
+            }
+        }
+        gf = gf + 1;
+    }
+    if insert.length() == 0 {
+        return false;
+    }
+    tsSortInserts(insert);
+    let deduped2 = tsDedupInserts(insert);
+    let ri11 = deduped2.length() - 1;
+    while ri11 >= 0 {
+        let it2 = deduped2[ri11];
+        let rel = Instr.Release(unknownSpan(), it2.local, false);
+        if it2.ii >= func.blocks[it2.bi].instrs.length() {
+            func.blocks[it2.bi].instrs.push(rel);
+        } else {
+            tsInsertInstrAt(func.blocks[it2.bi], it2.ii + 1, rel);
+        }
+        ri11 = ri11 - 1;
+    }
+    return true;
+}
+
+fn tsBoolRowsEq(a: Array<Bool>, b: Array<Bool>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tsBrErrCatchBb(term: Terminator): Int {
+    switch term {
+        case.BrErr(_, _, catchBb, _, _, _): return catchBb;
+        case.Ret(_): return -1;
+        case.Br(_): return -1;
+        case.BrIf(_, _, _, _): return -1;
+        case.Switch(_, _, _, _): return -1;
+        case.Throw(_, _, _): return -1;
+        case.Rethrow(_, _, _, _): return -1;
+        case.Unreachable(_): return -1;
+    }
+}
+
+fn tsThrowBb(term: Terminator): Int {
+    switch term {
+        case.Throw(_, _, catchB):
+        if catchB != null {
+            let cb = catchB as CatchBinding;
+            return cb.bb;
+        }
+        return -1;
+        case.Ret(_): return -1;
+        case.Br(_): return -1;
+        case.BrIf(_, _, _, _): return -1;
+        case.BrErr(_, _, _, _, _, _): return -1;
+        case.Switch(_, _, _, _): return -1;
+        case.Rethrow(_, _, _, _): return -1;
+        case.Unreachable(_): return -1;
+    }
+}
+
+fn overwriteOwnedTy(func: Function, shared: SweepShared, local: Int): Bool {
+    if local < 0 || local >= func.locals.length() {
+        return false;
+    }
+    let tag = lirTypeTag(func.locals[local]);
+    if tag == TAG_OBJ {
+        return shared.classIndex.get(objNameOf(func.locals[local])) != null;
+    }
+    return tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_CLOSURE;
+}
+
+fn instrDominatesTs(dom: DominatorTree, defB: Int, defI: Int, useB: Int, useI: Int): Bool {
+    if defB == useB {
+        return defI < useI;
+    }
+    return dom.dominates(defB, useB);
+}
+
+fn blockPredsTs(func: Function): Array<Array<Int>> {
+    let preds: Array<Array<Int>> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let row: Array<Int> = [];
+        preds.push(row);
+        bi = bi + 1;
+    }
+    let bj = 0;
+    while bj < func.blocks.length() {
+        let succ = tsTermSuccessors(func.blocks[bj].term);
+        let si = 0;
+        while si < succ.length() {
+            let s = succ[si];
+            if s >= 0 && s < preds.length() {
+                preds[s].push(bj);
+            }
+            si = si + 1;
+        }
+        bj = bj + 1;
+    }
+    return preds;
+}
+
+export class ReachingInfo {
+    let inBits: Array<Array<Bool>>;
+    let siteLocal: Array<Int>;
+    let sitePosB: Array<Int>;
+    let sitePosI: Array<Int>;
+    let blockDsts: Array<Array<Array<Int>>>;
+
+    init(inBits: Array<Array<Bool>>, siteLocal: Array<Int>, sitePosB: Array<Int>, sitePosI: Array<Int>, blockDsts: Array<Array<Array<Int>>>) {
+        this.inBits = inBits;
+        this.siteLocal = siteLocal;
+        this.sitePosB = sitePosB;
+        this.sitePosI = sitePosI;
+        this.blockDsts = blockDsts;
+    }
+}
+
+fn tsCollectDefDsts(ins: Instr, out: Array<Int>): Void {
+    instrDsts(ins, out);
+    if instrTag(ins) == 38 {
+        let call = callDataOf(ins);
+        let ci = 0;
+        while ci < call.dsts.length() {
+            if !tsContains(out, call.dsts[ci]) {
+                out.push(call.dsts[ci]);
+            }
+            ci = ci + 1;
+        }
+        let e = callErrLocal(call);
+        if e >= 0 && !tsContains(out, e) {
+            out.push(e);
+        }
+    }
+}
+
+fn buildReachingInfo(func: Function, preds: Array<Array<Int>>): ReachingInfo {
+    let n = func.blocks.length();
+    let siteLocal: Array<Int> = [];
+    let sitePosB: Array<Int> = [];
+    let sitePosI: Array<Int> = [];
+    let blockDsts: Array<Array<Array<Int>>> = [];
+    let genSites: Array<Array<Int>> = [];
+    let killLocals: Array<Array<Bool>> = [];
+    let bi = 0;
+    while bi < n {
+        let block = func.blocks[bi];
+        let killB: Array<Bool> = [];
+        let row: Array<Array<Int>> = [];
+        let gens: Array<Int> = [];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            let dsts: Array<Int> = [];
+            tsCollectDefDsts(block.instrs[ii], dsts);
+            if dsts.length() > 0 {
+                let sid = sitePosB.length();
+                let first = dsts[0];
+                siteLocal.push(first);
+                sitePosB.push(bi);
+                sitePosI.push(ii);
+                gens.push(sid);
+                let di = 0;
+                while di < dsts.length() {
+                    tsFlagSet(killB, dsts[di], true);
+                    di = di + 1;
+                }
+            }
+            row.push(dsts);
+            ii = ii + 1;
+        }
+        blockDsts.push(row);
+        genSites.push(gens);
+        killLocals.push(killB);
+        bi = bi + 1;
+    }
+    let nsites = sitePosB.length();
+    let genBits: Array<Array<Bool>> = [];
+    let killBits: Array<Array<Bool>> = [];
+    let gi = 0;
+    while gi < n {
+        let grow: Array<Bool> = [];
+        let krow: Array<Bool> = [];
+        let wi = 0;
+        while wi < nsites {
+            grow.push(false);
+            krow.push(false);
+            wi = wi + 1;
+        }
+        let gens2 = genSites[gi];
+        let si = 0;
+        while si < gens2.length() {
+            grow[gens2[si]] = true;
+            si = si + 1;
+        }
+        let sj = 0;
+        while sj < nsites {
+            if tsFlagGet(killLocals[gi], siteLocal[sj]) {
+                krow[sj] = true;
+            }
+            sj = sj + 1;
+        }
+        genBits.push(grow);
+        killBits.push(krow);
+        gi = gi + 1;
+    }
+    let inBits: Array<Array<Bool>> = [];
+    let bi2 = 0;
+    while bi2 < n {
+        let row2: Array<Bool> = [];
+        let wi2 = 0;
+        while wi2 < nsites {
+            row2.push(false);
+            wi2 = wi2 + 1;
+        }
+        inBits.push(row2);
+        bi2 = bi2 + 1;
+    }
+    let changed = true;
+    while changed {
+        changed = false;
+        let bj = 0;
+        while bj < n {
+            let inn: Array<Bool> = [];
+            let wi3 = 0;
+            while wi3 < nsites {
+                inn.push(false);
+                wi3 = wi3 + 1;
+            }
+            let predsB = preds[bj];
+            let pi = 0;
+            while pi < predsB.length() {
+                let p = predsB[pi];
+                if p >= 0 && p < n {
+                    let w4 = 0;
+                    while w4 < nsites {
+                        if genBits[p][w4] || (inBits[p][w4] && !killBits[p][w4]) {
+                            inn[w4] = true;
+                        }
+                        w4 = w4 + 1;
+                    }
+                }
+                pi = pi + 1;
+            }
+            if !tsBoolRowsEq(inn, inBits[bj]) {
+                inBits[bj] = inn;
+                changed = true;
+            }
+            bj = bj + 1;
+        }
+    }
+    return new ReachingInfo(inBits, siteLocal, sitePosB, sitePosI, blockDsts);
+}
+
+fn uniqueReachingDef(reaching: ReachingInfo, local: Int, posB: Int, posI: Int): TsPosRes {
+    if posB < 0 || posB >= reaching.blockDsts.length() {
+        return new TsPosRes(false, -1, -1);
+    }
+    let row = reaching.blockDsts[posB];
+    let upto = posI;
+    if upto > row.length() {
+        upto = row.length();
+    }
+    let lastB = -1;
+    let lastI = -1;
+    let ii = 0;
+    while ii < upto {
+        if tsContains(row[ii], local) {
+            lastB = posB;
+            lastI = ii;
+        }
+        ii = ii + 1;
+    }
+    if lastB >= 0 {
+        return new TsPosRes(true, lastB, lastI);
+    }
+    if posB >= reaching.inBits.length() {
+        return new TsPosRes(false, -1, -1);
+    }
+    let bits = reaching.inBits[posB];
+    let foundB = -1;
+    let foundI = -1;
+    let wi = 0;
+    while wi < bits.length() {
+        if bits[wi] && wi < reaching.siteLocal.length() {
+            if reaching.siteLocal[wi] == local {
+                if foundB >= 0 {
+                    return new TsPosRes(false, -1, -1);
+                }
+                foundB = reaching.sitePosB[wi];
+                foundI = reaching.sitePosI[wi];
+            }
+        }
+        wi = wi + 1;
+    }
+    if foundB >= 0 {
+        return new TsPosRes(true, foundB, foundI);
+    }
+    return new TsPosRes(false, -1, -1);
+}
+
+fn chainFresh(shared: SweepShared, func: Function, reaching: ReachingInfo, dom: DominatorTree, inner: Array<Int>, targetB: Int, targetI: Int): Bool {
+    let curB = targetB;
+    let curI = targetI;
+    let seenB: Array<Int> = [];
+    let seenI: Array<Int> = [];
+    while true {
+        let seenHit = false;
+        let si = 0;
+        while si < seenB.length() {
+            if seenB[si] == curB && seenI[si] == curI {
+                seenHit = true;
+            }
+            si = si + 1;
+        }
+        if seenHit {
+            return false;
+        }
+        seenB.push(curB);
+        seenI.push(curI);
+        if curB != targetB || curI != targetI {
+            if tsIntGet(inner, curB, -1) != tsIntGet(inner, targetB, -1) {
+                return false;
+            }
+            if !instrDominatesTs(dom, curB, curI, targetB, targetI) {
+                return false;
+            }
+        }
+        let ins = func.blocks[curB].instrs[curI];
+        let tag = instrTag(ins);
+        if tag == 20 || tag == 14 || tag == 23 || tag == 37 || tag == 10 || tag == 11 || tag == 16 {
+            return true;
+        }
+        if tag == 38 {
+            return ownDefFresh(shared, func, curB, curI);
+        }
+        if tag == 2 || tag == 3 {
+            let parts = tsInstrParts(ins);
+            if !overwriteOwnedTy(func, shared, parts.a) || !overwriteOwnedTy(func, shared, parts.b) {
+                return false;
+            }
+            let next = uniqueReachingDef(reaching, parts.b, curB, curI);
+            if !next.has {
+                return false;
+            }
+            curB = next.bi;
+            curI = next.ii;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn releaseOverwritesShared(shared: SweepShared, func: Function, slot: CfgSlot): Bool {
+    let anyHeap = false;
+    let hi = 0;
+    while hi < func.locals.length() {
+        let tg = lirTypeTag(func.locals[hi]);
+        if tg == TAG_OBJ || tg == TAG_STR || tg == TAG_ARRAY || tg == TAG_ENUM || tg == TAG_CLOSURE {
+            anyHeap = true;
+        }
+        hi = hi + 1;
+    }
+    if !anyHeap {
+        return false;
+    }
+    let facts = ensureCfgFacts(slot, func);
+    let loops = facts.loops;
+    if loops.length() == 0 {
+        return false;
+    }
+    let inLoop: Array<Bool> = [];
+    let inner: Array<Int> = [];
+    let bi0 = 0;
+    while bi0 < func.blocks.length() {
+        inLoop.push(false);
+        inner.push(-1);
+        bi0 = bi0 + 1;
+    }
+    let li = 0;
+    while li < loops.length() {
+        let members = loops[li].blocks.iterList();
+        let mi = 0;
+        while mi < members.length() {
+            let b = members[mi];
+            if b >= 0 && b < inLoop.length() {
+                inLoop[b] = true;
+                let cur = inner[b];
+                let replace = cur < 0 || loops[cur].blocks.lenB() > loops[li].blocks.lenB();
+                if replace {
+                    inner[b] = li;
+                }
+            }
+            mi = mi + 1;
+        }
+        li = li + 1;
+    }
+    let preds = blockPredsTs(func);
+    let reaching = buildReachingInfo(func, preds);
+    let defs: Array<Array<TsDefSite>> = [];
+    let copySrc: Array<Bool> = [];
+    let managed: Array<Bool> = [];
+    let deferTouched: Array<Bool> = [];
+    let pinned: Array<Bool> = [];
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii = 0;
+        while ii < func.blocks[bi].instrs.length() {
+            let ins = func.blocks[bi].instrs[ii];
+            let dstsRow = reaching.blockDsts[bi][ii];
+            let di = 0;
+            while di < dstsRow.length() {
+                let d = dstsRow[di];
+                if d >= 0 {
+                    tsEnsureSiteRows(defs, d);
+                    defs[d].push(new TsDefSite(bi, ii, false));
+                }
+                di = di + 1;
+            }
+            let tag = instrTag(ins);
+            if tag == 2 || tag == 3 {
+                let parts = tsInstrParts(ins);
+                tsFlagSet(copySrc, parts.b, true);
+            } else if tag == 58 || tag == 59 || tag == 60 {
+                tsFlagSet(managed, tsReleaseObjOf(ins), true);
+            } else if tag == 27 {
+                let parts2 = tsInstrParts(ins);
+                tsFlagSet(pinned, parts2.b, true);
+            } else if tag == 38 {
+                let call = callDataOf(ins);
+                let tgt = tsCallTargetOf(call.target);
+                let pin = tgt.kind == 5;
+                if !pin {
+                    let ci = 0;
+                    while ci < call.dsts.length() {
+                        if deathIntPtrTy(func, call.dsts[ci]) {
+                            pin = true;
+                        }
+                        ci = ci + 1;
+                    }
+                }
+                if pin {
+                    let ai = 0;
+                    while ai < call.args.length() {
+                        tsFlagSet(pinned, call.args[ai], true);
+                        ai = ai + 1;
+                    }
+                }
+            } else if tag == 43 || tag == 46 || tag == 47 {
+                let cl = tsOptClosureOf(ins);
+                if cl.has {
+                    tsFlagSet(pinned, cl.bi, true);
+                }
+                if tag == 46 {
+                    let ag = tsPoolSubmitArgOf(ins);
+                    if ag.has {
+                        tsFlagSet(pinned, ag.bi, true);
+                    }
+                }
+            } else if tag == 9000 {
+                let body = deferBodyOf(ins);
+                let ni = 0;
+                while ni < body.length() {
+                    let nested = body[ni];
+                    let reads: Array<Int> = [];
+                    instrReads(nested, reads);
+                    let ri = 0;
+                    while ri < reads.length() {
+                        tsFlagSet(deferTouched, reads[ri], true);
+                        ri = ri + 1;
+                    }
+                    if instrTag(nested) == 2 || instrTag(nested) == 3 {
+                        let parts3 = tsInstrParts(nested);
+                        tsFlagSet(copySrc, parts3.b, true);
+                        tsFlagSet(deferTouched, parts3.a, true);
+                    } else {
+                        let ndsts: Array<Int> = [];
+                        instrDsts(nested, ndsts);
+                        let ndi = 0;
+                        while ndi < ndsts.length() {
+                            tsFlagSet(deferTouched, ndsts[ndi], true);
+                            ndi = ndi + 1;
+                        }
+                    }
+                    ni = ni + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    let readsOf: Array<Array<TsDefSite>> = [];
+    let rb = 0;
+    while rb < func.blocks.length() {
+        let block = func.blocks[rb];
+        let treads: Array<Int> = [];
+        termReads(block.term, treads);
+        let ti = 0;
+        while ti < treads.length() {
+            let r = treads[ti];
+            if r >= 0 {
+                tsEnsureSiteRows(readsOf, r);
+                readsOf[r].push(new TsDefSite(rb, block.instrs.length(), false));
+            }
+            ti = ti + 1;
+        }
+        let ii2 = 0;
+        while ii2 < block.instrs.length() {
+            let reads2: Array<Int> = [];
+            instrReads(block.instrs[ii2], reads2);
+            let ri2 = 0;
+            while ri2 < reads2.length() {
+                let r2 = reads2[ri2];
+                if r2 >= 0 {
+                    tsEnsureSiteRows(readsOf, r2);
+                    readsOf[r2].push(new TsDefSite(rb, ii2, false));
+                }
+                ri2 = ri2 + 1;
+            }
+            ii2 = ii2 + 1;
+        }
+        rb = rb + 1;
+    }
+    let insert: Array<TsInsert> = [];
+    let dom = facts.dom;
+    let mi2 = 0;
+    while mi2 < defs.length() {
+        let dsites = defs[mi2];
+        if dsites.length() > 0 {
+            let m = mi2;
+            if overwriteOwnedTy(func, shared, m) && m >= func.params.length() && !tsFlagGet(copySrc, m) && !tsFlagGet(managed, m) && !tsFlagGet(pinned, m) && !tsFlagGet(deferTouched, m) {
+                let di2 = 0;
+                while di2 < dsites.length() {
+                    let site = dsites[di2];
+                    if site.bi >= 0 && site.bi < inLoop.length() && inLoop[site.bi] {
+                        let defIns = func.blocks[site.bi].instrs[site.ii];
+                        let dtag = instrTag(defIns);
+                        if dtag == 2 || dtag == 3 {
+                            if chainFresh(shared, func, reaching, dom, inner, site.bi, site.ii) {
+                                let okk = true;
+                                if m < readsOf.length() {
+                                    let rrow = readsOf[m];
+                                    let rri = 0;
+                                    while rri < rrow.length() {
+                                        if !instrDominatesTs(dom, site.bi, site.ii, rrow[rri].bi, rrow[rri].ii) {
+                                            okk = false;
+                                        }
+                                        rri = rri + 1;
+                                    }
+                                }
+                                if okk {
+                                    insert.push(new TsInsert(site.bi, site.ii, m));
+                                }
+                            }
+                        }
+                    }
+                    di2 = di2 + 1;
+                }
+            }
+        }
+        mi2 = mi2 + 1;
+    }
+    if insert.length() == 0 {
+        return false;
+    }
+    tsSortInserts(insert);
+    let deduped = tsDedupInserts(insert);
+    let ri3 = deduped.length() - 1;
+    while ri3 >= 0 {
+        let it = deduped[ri3];
+        tsInsertInstrAt(func.blocks[it.bi], it.ii, Instr.Release(unknownSpan(), it.local, false));
+        ri3 = ri3 - 1;
+    }
+    return true;
+}
+
+fn ownSafe(cat: Int): Bool {
+    return cat == OWN_NULL || cat == OWN_IMMORTAL || cat == OWN_OWNED || cat == OWN_SAFE_MIX;
+}
+
+fn ownMeet(a: Int, b: Int): Int {
+    if a == b {
+        return a;
+    }
+    if a == OWN_TOP {
+        return b;
+    }
+    if b == OWN_TOP {
+        return a;
+    }
+    if ownSafe(a) && ownSafe(b) {
+        return OWN_SAFE_MIX;
+    }
+    return OWN_UNSAFE;
+}
+
+fn ownSet(state: Array<Int>, l: Int, cat: Int): Void {
+    if l >= 0 && l < state.length() {
+        state[l] = cat;
+    }
+}
+
+fn ownForce(state: Array<Int>, forced: Array<Bool>, l: Int): Void {
+    if tsFlagGet(forced, l) {
+        ownSet(state, l, OWN_UNSAFE);
+    }
+}
+
+fn ownTy(func: Function, l: Int, hold: Bool): Bool {
+    let tag = tsTyTagAt(func, l);
+    if tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_CLOSURE {
+        return true;
+    }
+    if tag == TAG_ERROR {
+        return hold;
+    }
+    return false;
+}
+
+fn ownHeapTy(func: Function, l: Int): Bool {
+    let tag = tsTyTagAt(func, l);
+    return tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_ANY || tag == TAG_CLOSURE || tag == TAG_ERROR;
+}
+
+export class TsLaterMap {
+    let bs: Array<Int>;
+    let idxs: Array<Int>;
+    let vals: Array<Bool>;
+
+    init() {
+        this.bs = [];
+        this.idxs = [];
+        this.vals = [];
+    }
+}
+
+fn tsLaterGet(map: TsLaterMap, bi: Int, ii: Int): Bool {
+    let i = 0;
+    while i < map.bs.length() {
+        if map.bs[i] == bi && map.idxs[i] == ii {
+            return map.vals[i];
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tsLaterSet(map: TsLaterMap, bi: Int, ii: Int, v: Bool): Void {
+    map.bs.push(bi);
+    map.idxs.push(ii);
+    map.vals.push(v);
+}
+
+fn ownTransfer(func: Function, fresh: Array<Bool>, inEnumDtor: Bool, stackForced: Array<Bool>, exitSlotFrom: Int, posB: Int, posI: Int, later: TsLaterMap, escaping: Array<Bool>, state: Array<Int>, ins: Instr): Void {
+    let tag = instrTag(ins);
+    if tag == 1 {
+        let dst = instrDst(ins);
+        let lit = tsConstLitOf(ins);
+        let ltag = tsConstKindOf(lit);
+        let cat = OWN_UNSAFE;
+        if ltag == 1 {
+            cat = OWN_IMMORTAL;
+        } else if ltag == 2 {
+            cat = OWN_NULL;
+        } else if tsTyTagAt(func, dst) == TAG_ANY {
+            cat = OWN_OWNED;
+        } else {
+            cat = OWN_UNSAFE;
+        }
+        ownSet(state, dst, cat);
+    } else if tag == 2 {
+        let parts = tsInstrParts(ins);
+        let dst = parts.a;
+        let src = parts.b;
+        if dst != src && dst >= exitSlotFrom {
+            let c = tsIntGet(state, src, OWN_UNSAFE);
+            ownSet(state, dst, c);
+            ownSet(state, src, OWN_UNSAFE);
+        } else if dst != src {
+            let dtTag = tsTyTagAt(func, dst);
+            let stTag = tsTyTagAt(func, src);
+            if dtTag == TAG_ANY {
+                ownSet(state, dst, OWN_SAFE_MIX);
+            } else if ownTy(func, dst, true) && ownTy(func, src, true) {
+                let c0 = tsIntGet(state, src, OWN_UNSAFE);
+                let paramAlias = dst < func.params.length() || (src == 0 && !tsEscapingGet(escaping, dst));
+                let retained = !paramAlias && (c0 == OWN_UNSAFE || tsLaterGet(later, posB, posI));
+                let c2 = OWN_UNSAFE;
+                let cc = c2;
+                if retained {
+                    ownSet(state, dst, OWN_OWNED);
+                } else {
+                    ownSet(state, dst, c0);
+                }
+                if !retained {
+                    let zeroed = ownTy(func, dst, false) && ownTy(func, src, false) && !tsFlagGet(stackForced, dst) && !tsFlagGet(stackForced, src);
+                    if zeroed {
+                        ownSet(state, src, OWN_NULL);
+                    } else {
+                        ownSet(state, src, OWN_UNSAFE);
+                    }
+                }
+            } else if ownTy(func, dst, true) && stTag == TAG_ANY {
+                ownSet(state, dst, OWN_SAFE_MIX);
+            } else if ownTy(func, dst, true) && stTag == TAG_NULL {
+                let c3 = tsIntGet(state, src, OWN_UNSAFE);
+                if c3 == OWN_NULL {
+                    ownSet(state, dst, OWN_NULL);
+                } else {
+                    ownSet(state, dst, OWN_UNSAFE);
+                }
+            } else if ownTy(func, dst, true) {
+                ownSet(state, dst, OWN_UNSAFE);
+            } else {
+                let c4 = tsIntGet(state, src, OWN_UNSAFE);
+                ownSet(state, dst, c4);
+            }
+        }
+    } else if tag == 3 {
+        let partsC = tsInstrParts(ins);
+        let dstC = partsC.a;
+        let srcC = partsC.b;
+        if dstC != srcC {
+            let dtTagC = tsTyTagAt(func, dstC);
+            let stTagC = tsTyTagAt(func, srcC);
+            if ownTy(func, dstC, false) && ownTy(func, srcC, false) {
+                let c0 = tsIntGet(state, srcC, OWN_UNSAFE);
+                let paramAlias = dstC < func.params.length() || (srcC == 0 && !tsEscapingGet(escaping, dstC));
+                let retained = !paramAlias && (c0 == OWN_UNSAFE || tsLaterGet(later, posB, posI));
+                if retained {
+                    ownSet(state, dstC, OWN_OWNED);
+                } else {
+                    ownSet(state, dstC, c0);
+                }
+                if !retained {
+                    let zeroed = !tsFlagGet(stackForced, dstC) && !tsFlagGet(stackForced, srcC);
+                    if zeroed {
+                        ownSet(state, srcC, OWN_NULL);
+                    } else {
+                        ownSet(state, srcC, OWN_UNSAFE);
+                    }
+                }
+            } else if ownTy(func, dstC, false) && stTagC == TAG_ANY {
+                let c0b = tsIntGet(state, srcC, OWN_UNSAFE);
+                let paramAlias2 = dstC < func.params.length() || (srcC == 0 && !tsEscapingGet(escaping, dstC));
+                let retained2 = !paramAlias2 && (c0b == OWN_UNSAFE || tsLaterGet(later, posB, posI));
+                if retained2 {
+                    ownSet(state, dstC, OWN_OWNED);
+                } else {
+                    ownSet(state, dstC, c0b);
+                }
+                if !retained2 {
+                    let zeroed2 = !tsFlagGet(stackForced, dstC) && !tsFlagGet(stackForced, srcC);
+                    if zeroed2 {
+                        ownSet(state, srcC, OWN_NULL);
+                    } else {
+                        ownSet(state, srcC, OWN_UNSAFE);
+                    }
+                }
+            } else if ownTy(func, dstC, false) && stTagC == TAG_NULL {
+                let c5 = tsIntGet(state, srcC, OWN_UNSAFE);
+                if c5 == OWN_NULL {
+                    ownSet(state, dstC, OWN_NULL);
+                } else {
+                    ownSet(state, dstC, OWN_UNSAFE);
+                }
+                ownSet(state, srcC, OWN_UNSAFE);
+            } else if ownTy(func, dstC, true) {
+                ownSet(state, dstC, OWN_UNSAFE);
+                ownSet(state, srcC, OWN_UNSAFE);
+            } else if dtTagC == TAG_ANY {
+                let c6 = tsIntGet(state, srcC, OWN_UNSAFE);
+                if c6 == OWN_NULL {
+                    ownSet(state, dstC, OWN_NULL);
+                } else if c6 == OWN_IMMORTAL {
+                    ownSet(state, dstC, OWN_IMMORTAL);
+                } else {
+                    ownSet(state, dstC, OWN_UNSAFE);
+                }
+            } else {
+                let c7 = tsIntGet(state, srcC, OWN_UNSAFE);
+                ownSet(state, dstC, c7);
+            }
+        }
+    } else if tag == 10 || tag == 11 || tag == 20 || tag == 14 || tag == 23 || tag == 37 {
+        ownSet(state, instrDst(ins), OWN_OWNED);
+    } else if tag == 16 {
+        let dstP = instrDst(ins);
+        if ownHeapTy(func, dstP) {
+            ownSet(state, dstP, OWN_OWNED);
+        } else {
+            ownSet(state, dstP, OWN_UNSAFE);
+        }
+    } else if tag == 33 {
+        let dstG = instrDst(ins);
+        if ownTy(func, dstG, false) || tsTyTagAt(func, dstG) == TAG_ANY {
+            ownSet(state, dstG, OWN_OWNED);
+        } else {
+            ownSet(state, dstG, OWN_UNSAFE);
+        }
+    } else if tag == 34 {
+        let dstG2 = instrDst(ins);
+        if ownTy(func, dstG2, false) {
+            ownSet(state, dstG2, OWN_OWNED);
+        } else {
+            ownSet(state, dstG2, OWN_UNSAFE);
+        }
+    } else if tag == 18 {
+        let dstA = instrDst(ins);
+        if ownTy(func, dstA, false) || tsTyTagAt(func, dstA) == TAG_ANY {
+            ownSet(state, dstA, OWN_OWNED);
+        } else {
+            ownSet(state, dstA, OWN_UNSAFE);
+        }
+    } else if tag == 24 {
+        let dstE = instrDst(ins);
+        let catE = OWN_UNSAFE;
+        if ownTy(func, dstE, false) {
+            catE = OWN_OWNED;
+        } else if tsTyTagAt(func, dstE) == TAG_ANY && !inEnumDtor {
+            catE = OWN_OWNED;
+        }
+        ownSet(state, dstE, catE);
+    } else if tag == 41 {
+        let dstR = instrDst(ins);
+        if tsTyTagAt(func, dstR) == TAG_OBJ {
+            ownSet(state, dstR, OWN_OWNED);
+        } else {
+            ownSet(state, dstR, OWN_UNSAFE);
+        }
+    } else if tag == 40 {
+        ownSet(state, instrDst(ins), OWN_NULL);
+    } else if tag == 38 {
+        let call = callDataOf(ins);
+        let tgt = tsCallTargetOf(call.target);
+        if tgt.kind == 3 && consumingBuiltin(tgt.name) {
+            let ai = 0;
+            while ai < call.args.length() {
+                ownSet(state, call.args[ai], OWN_UNSAFE);
+                ai = ai + 1;
+            }
+        }
+        let di = 0;
+        while di < call.dsts.length() {
+            let d = call.dsts[di];
+            let cat = OWN_UNSAFE;
+            if tgt.kind == 0 || tgt.kind == 1 {
+                if tsFlagGet(fresh, tgt.id) {
+                    cat = OWN_OWNED;
+                } else {
+                    cat = OWN_UNSAFE;
+                }
+            } else if tgt.kind == 3 {
+                if freshBuiltin(tgt.name) {
+                    cat = OWN_OWNED;
+                } else {
+                    cat = OWN_UNSAFE;
+                }
+            } else if tgt.kind == 4 {
+                let dt = tsTyTagAt(func, d);
+                if dt == TAG_OBJ || dt == TAG_STR || dt == TAG_ARRAY || dt == TAG_ENUM || dt == TAG_ANY || dt == TAG_CLOSURE {
+                    cat = OWN_OWNED;
+                } else {
+                    cat = OWN_UNSAFE;
+                }
+            }
+            ownSet(state, d, cat);
+            di = di + 1;
+        }
+        let e = callErrLocal(call);
+        if e >= 0 {
+            if tgt.kind == 3 {
+                ownSet(state, e, OWN_OWNED);
+            } else {
+                ownSet(state, e, OWN_UNSAFE);
+            }
+        }
+    } else if tag == 58 {
+        ownSet(state, tsReleaseObjOf(ins), OWN_SAFE_MIX);
+    } else if tag == 59 || tag == 60 {
+        ownSet(state, tsReleaseObjOf(ins), OWN_NULL);
+    } else if tag == 15 || tag == 19 || tag == 35 || tag == 36 || tag == 65 || tag == 29 || tag == 42 || tag == 57 || tag == 63 || tag == 64 || tag == 9000 || tag == 62 || tag == 47 || tag == 48 || tag == 49 {
+        pass;
+    } else {
+        let dsts: Array<Int> = [];
+        instrDsts(ins, dsts);
+        if tag == 46 {
+            let pd = tsPoolSubmitDst(ins);
+            if pd >= 0 {
+                dsts.push(pd);
+            }
+        }
+        let di2 = 0;
+        while di2 < dsts.length() {
+            ownSet(state, dsts[di2], OWN_UNSAFE);
+            di2 = di2 + 1;
+        }
+    }
+    let forceDsts: Array<Int> = [];
+    instrDsts(ins, forceDsts);
+    if tag == 38 {
+        let e2 = callErrLocal(callDataOf(ins));
+        if e2 >= 0 {
+            forceDsts.push(e2);
+        }
+    }
+    if tag == 46 {
+        let pd2 = tsPoolSubmitDst(ins);
+        if pd2 >= 0 {
+            forceDsts.push(pd2);
+        }
+    }
+    if tag == 58 || tag == 59 || tag == 60 {
+        forceDsts.push(tsReleaseObjOf(ins));
+    }
+    if tag == 2 || tag == 3 {
+        let partsF = tsInstrParts(ins);
+        forceDsts.push(partsF.a);
+        forceDsts.push(partsF.b);
+    }
+    let fi2 = 0;
+    while fi2 < forceDsts.length() {
+        ownForce(state, stackForced, forceDsts[fi2]);
+        fi2 = fi2 + 1;
+    }
+}
+
+fn tsEscapingGet(escaping: Array<Bool>, idx: Int): Bool {
+    if idx < 0 || idx >= escaping.length() {
+        return true;
+    }
+    return escaping[idx];
+}
+
+fn tsConstKindOf(lit: Lit): Int {
+    switch lit {
+        case.Str(_): return 1;
+        case.Null: return 2;
+        case.Int(_): return 3;
+        case.UInt(_): return 3;
+        case.Float(_, _): return 3;
+        case.Bool(_): return 3;
+    }
+}
+
+fn tsPoolSubmitDst(ins: Instr): Int {
+    switch ins {
+        case.PoolSubmit(_, dst, _, _, _, _, _): return dst;
+        case.Const(_, _, _): return -1;
+        case.Copy(_, _, _): return -1;
+        case.Cast(_, _, _): return -1;
+        case.Convert(_, _, _, _): return -1;
+        case.Arith(_, _, _, _, _, _): return -1;
+        case.Fma(_, _, _, _, _): return -1;
+        case.Cmp(_, _, _, _, _, _): return -1;
+        case.Not(_, _, _): return -1;
+        case.Neg(_, _, _, _): return -1;
+        case.Concat(_, _, _, _): return -1;
+        case.ToStr(_, _, _): return -1;
+        case.Range(_, _, _, _, _): return -1;
+        case.Stride(_, _, _, _): return -1;
+        case.ArrayNew(_, _, _, _): return -1;
+        case.ArrayPush(_, _, _, _): return -1;
+        case.ArrayPop(_, _, _): return -1;
+        case.ArrayLen(_, _, _): return -1;
+        case.ArrayGet(_, _, _, _, _, _): return -1;
+        case.ArraySet(_, _, _, _, _, _): return -1;
+        case.ObjNew(_, _, _, _): return -1;
+        case.ObjNewArena(_, _, _, _, _): return -1;
+        case.StackAlloc(_, _, _, _): return -1;
+        case.EnumNew(_, _, _, _, _): return -1;
+        case.EnumPayload(_, _, _, _): return -1;
+        case.EnumTag(_, _, _): return -1;
+        case.Extract(_, _, _, _, _): return -1;
+        case.AddrOf(_, _, _): return -1;
+        case.PtrLoad(_, _, _, _): return -1;
+        case.PtrStore(_, _, _, _): return -1;
+        case.RangeLo(_, _, _): return -1;
+        case.RangeHi(_, _, _): return -1;
+        case.RangeStep(_, _, _): return -1;
+        case.GetField(_, _, _, _): return -1;
+        case.GetFieldByName(_, _, _, _): return -1;
+        case.SetField(_, _, _, _): return -1;
+        case.SetFieldByName(_, _, _, _): return -1;
+        case.ClosureNew(_, _, _, _, _, _): return -1;
+        case.Call(_): return -1;
+        case.GenRefOf(_, _, _): return -1;
+        case.GenRefEmpty(_, _): return -1;
+        case.GenRefGet(_, _, _): return -1;
+        case.GenRefInvalidate(_, _): return -1;
+        case.ThreadSpawn(_, _, _, _, _): return -1;
+        case.ThreadJoin(_, _, _): return -1;
+        case.PoolInit(_, _, _, _): return -1;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return -1;
+        case.PoolJoin(_, _): return -1;
+        case.PoolShutdown(_, _): return -1;
+        case.VecNew(_, _, _, _, _, _, _): return -1;
+        case.VecSplat(_, _, _, _): return -1;
+        case.VecExtract(_, _, _, _): return -1;
+        case.VecInsert(_, _, _, _, _): return -1;
+        case.VecArith(_, _, _, _, _, _): return -1;
+        case.VecUnary(_, _, _, _): return -1;
+        case.VecDot(_, _, _, _): return -1;
+        case.ReleaseField(_, _, _, _): return -1;
+        case.Retain(_, _, _): return -1;
+        case.Release(_, _, _): return -1;
+        case.ReleaseAs(_, _, _, _): return -1;
+        case.Defer(_, _): return -1;
+        case.RunDefers(_, _): return -1;
+        case.Assert(_, _, _): return -1;
+        case.Panic(_, _): return -1;
+        case.StaticLoad(_, _, _): return -1;
+        case.StaticStore(_, _, _): return -1;
+        case.InlineAsm(_): return -1;
+        case.AsmLabel(_, _): return -1;
+    }
+}
+
+fn tsThrowSrc(term: Terminator): Int {
+    switch term {
+        case.Throw(_, src, _): return src;
+        case.Ret(_): return -1;
+        case.Br(_): return -1;
+        case.BrIf(_, _, _, _): return -1;
+        case.BrErr(_, _, _, _, _, _): return -1;
+        case.Switch(_, _, _, _): return -1;
+        case.Rethrow(_, _, _, _): return -1;
+        case.Unreachable(_): return -1;
+    }
+}
+
+fn ownReadBeforeDef(func: Function, fromB: Int, fromI: Int, src: Int): Bool {
+    let nblocks = func.blocks.length();
+    let visited: Array<Array<Int>> = [];
+    let vi = 0;
+    while vi < nblocks {
+        let row: Array<Int> = [];
+        visited.push(row);
+        vi = vi + 1;
+    }
+    let stackB: Array<Int> = [fromB];
+    let stackI: Array<Int> = [fromI + 1];
+    let sp = 1;
+    while sp > 0 {
+        sp = sp - 1;
+        let bi = stackB[sp];
+        let start = stackI[sp];
+        if bi < 0 || bi >= nblocks {
+            continue;
+        }
+        if tsContains(visited[bi], start) {
+            continue;
+        }
+        visited[bi].push(start);
+        let block = func.blocks[bi];
+        let stopped = false;
+        let ii = start;
+        while ii < block.instrs.length() && !stopped {
+            let ins = block.instrs[ii];
+            let reads: Array<Int> = [];
+            instrReads(ins, reads);
+            if tsContains(reads, src) {
+                return true;
+            }
+            let dsts: Array<Int> = [];
+            instrDsts(ins, dsts);
+            if instrTag(ins) == 38 {
+                let e = callErrLocal(callDataOf(ins));
+                if e >= 0 {
+                    dsts.push(e);
+                }
+            }
+            if instrTag(ins) == 46 {
+                let pd = tsPoolSubmitDst(ins);
+                if pd >= 0 {
+                    dsts.push(pd);
+                }
+            }
+            if tsContains(dsts, src) {
+                stopped = true;
+            }
+            ii = ii + 1;
+        }
+        if stopped {
+            continue;
+        }
+        let treads: Array<Int> = [];
+        tsTermReads(block.term, treads);
+        if tsContains(treads, src) {
+            return true;
+        }
+        if tsBrErrBind(block.term) == src {
+            continue;
+        }
+        if tsThrowBind(block.term) == src {
+            continue;
+        }
+        let succs = tsTermSuccessors(block.term);
+        let si = 0;
+        while si < succs.length() {
+            if sp >= stackB.length() {
+                stackB.push(succs[si]);
+                stackI.push(0);
+            } else {
+                stackB[sp] = succs[si];
+                stackI[sp] = 0;
+            }
+            sp = sp + 1;
+            si = si + 1;
+        }
+    }
+    return false;
+}
+
+fn escapingLocalsTs(func: Function, nlocals: Int): Array<Bool> {
+    let escaping: Array<Bool> = [];
+    let ei = 0;
+    while ei < nlocals {
+        escaping.push(false);
+        ei = ei + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let block = func.blocks[bi];
+        if tsIsRet(block.term) {
+            let vals = tsRetVals(block.term);
+            let vi = 0;
+            while vi < vals.length() {
+                if vals[vi] >= 0 && vals[vi] < nlocals {
+                    escaping[vals[vi]] = true;
+                }
+                vi = vi + 1;
+            }
+        }
+        let tsrc = tsThrowSrc(block.term);
+        if tsrc >= 0 && tsrc < nlocals {
+            escaping[tsrc] = true;
+        }
+        let flat = flattenInstrs(block.instrs);
+        let ii = 0;
+        while ii < flat.length() {
+            let ins = flat[ii];
+            let tag = instrTag(ins);
+            if tag == 2 || tag == 3 || tag == 33 || tag == 34 || tag == 57 {
+                pass;
+            } else if tag == 35 || tag == 36 {
+                let parts = tsInstrParts(ins);
+                if parts.b >= 0 && parts.b < nlocals {
+                    escaping[parts.b] = true;
+                }
+            } else if tag == 43 || tag == 46 || tag == 47 {
+                let cl = tsOptClosureOf(ins);
+                if cl.has && cl.bi >= 0 && cl.bi < nlocals {
+                    escaping[cl.bi] = true;
+                }
+            } else {
+                let reads: Array<Int> = [];
+                instrReads(ins, reads);
+                let ri = 0;
+                while ri < reads.length() {
+                    if reads[ri] >= 0 && reads[ri] < nlocals {
+                        escaping[reads[ri]] = true;
+                    }
+                    ri = ri + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return escaping;
+}
+
+export class ReleaseOldRes {
+    let siteB: Array<Int>;
+    let siteI: Array<Int>;
+    let siteL: Array<Int>;
+    let siteSafe: Array<Bool>;
+    let retB: Array<Int>;
+    let retI: Array<Int>;
+    let retV: Array<Bool>;
+    let fresh: Array<Bool>;
+    let anyStr: Array<Bool>;
+    let retSafe: Array<Array<Int>>;
+    let everUnion: Array<Bool>;
+
+    init() {
+        this.siteB = [];
+        this.siteI = [];
+        this.siteL = [];
+        this.siteSafe = [];
+        this.retB = [];
+        this.retI = [];
+        this.retV = [];
+        this.fresh = [];
+        this.anyStr = [];
+        this.retSafe = [];
+        this.everUnion = [];
+    }
+}
+
+fn tsSiteInsert(res: ReleaseOldRes, bi: Int, ii: Int, l: Int, safe: Bool): Void {
+    let i = 0;
+    while i < res.siteB.length() {
+        if res.siteB[i] == bi && res.siteI[i] == ii && res.siteL[i] == l {
+            res.siteSafe[i] = safe;
+            return;
+        }
+        i = i + 1;
+    }
+    res.siteB.push(bi);
+    res.siteI.push(ii);
+    res.siteL.push(l);
+    res.siteSafe.push(safe);
+}
+
+fn tsRetainInsert(res: ReleaseOldRes, bi: Int, ii: Int, v: Bool): Void {
+    let i = 0;
+    while i < res.retB.length() {
+        if res.retB[i] == bi && res.retI[i] == ii {
+            res.retV[i] = v;
+            return;
+        }
+        i = i + 1;
+    }
+    res.retB.push(bi);
+    res.retI.push(ii);
+    res.retV.push(v);
+}
+
+fn tsTransferBlock(func: Function, fresh: Array<Bool>, inEnumDtor: Bool, stackForced: Array<Bool>, exitSlotFrom: Int, later: TsLaterMap, escaping: Array<Bool>, stateIn: Array<Int>, bi: Int): Array<Int> {
+    let state = tsCopyInts(stateIn);
+    let ii = 0;
+    while ii < func.blocks[bi].instrs.length() {
+        ownTransfer(func, fresh, inEnumDtor, stackForced, exitSlotFrom, bi, ii, later, escaping, state, func.blocks[bi].instrs[ii]);
+        ii = ii + 1;
+    }
+    return state;
+}
+
+fn tsEdgeOut(func: Function, forced: Array<Bool>, fromB: Int, toB: Int, out: Array<Int>): Void {
+    let term = func.blocks[fromB].term;
+    let bind = tsBrErrBind(term);
+    if bind >= 0 {
+        let catchBb = tsBrErrCatchBb(term);
+        let nextBb = tsBrErrNextBb(term);
+        if toB == catchBb {
+            ownSet(out, bind, OWN_SAFE_MIX);
+            ownForce(out, forced, bind);
+        } else if toB == nextBb {
+            ownSet(out, bind, OWN_NULL);
+            ownForce(out, forced, bind);
+        }
+    } else {
+        let tbind = tsThrowBind(term);
+        if tbind >= 0 && toB == tsThrowBb(term) {
+            ownSet(out, tbind, OWN_SAFE_MIX);
+            ownForce(out, forced, tbind);
+        }
+    }
+}
+
+fn tsBrErrNextBb(term: Terminator): Int {
+    switch term {
+        case.BrErr(_, _, _, _, nextBb, _): return nextBb;
+        case.Ret(_): return -1;
+        case.Br(_): return -1;
+        case.BrIf(_, _, _, _): return -1;
+        case.Switch(_, _, _, _): return -1;
+        case.Throw(_, _, _): return -1;
+        case.Rethrow(_, _, _, _): return -1;
+        case.Unreachable(_): return -1;
+    }
+}
+
+fn releaseOldSites(mod: Module, func: Function, stack: Array<Bool>, exitSlotFrom: Int): ReleaseOldRes {
+    let empty = new ReleaseOldRes();
+    let nblocks = func.blocks.length();
+    let nlocals = func.locals.length();
+    if nblocks == 0 || nlocals == 0 {
+        return empty;
+    }
+    let forced: Array<Bool> = [];
+    let fi0 = 0;
+    while fi0 < nlocals {
+        forced.push(fi0 < func.params.length() || tsFlagGet(stack, fi0));
+        fi0 = fi0 + 1;
+    }
+    let stackForced: Array<Bool> = [];
+    let si0 = 0;
+    while si0 < forced.length() {
+        stackForced.push(forced[si0]);
+        si0 = si0 + 1;
+    }
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let ii0 = 0;
+        while ii0 < func.blocks[bi].instrs.length() {
+            let ins0 = func.blocks[bi].instrs[ii0];
+            if instrTag(ins0) == 9000 {
+                let collected: Array<Int> = [];
+                let flat = flattenInstrs(deferBodyOf(ins0));
+                let ni = 0;
+                while ni < flat.length() {
+                    let nested = flat[ni];
+                    instrDsts(nested, collected);
+                    let ntag = instrTag(nested);
+                    if ntag == 59 || ntag == 60 {
+                        collected.push(tsReleaseObjOf(nested));
+                    } else if ntag == 38 {
+                        let e = callErrLocal(callDataOf(nested));
+                        if e >= 0 {
+                            collected.push(e);
+                        }
+                    }
+                    ni = ni + 1;
+                }
+                let ci2 = 0;
+                while ci2 < collected.length() {
+                    let l = collected[ci2];
+                    if l >= 0 && l < nlocals {
+                        forced[l] = true;
+                    }
+                    ci2 = ci2 + 1;
+                }
+            }
+            ii0 = ii0 + 1;
+        }
+        bi = bi + 1;
+    }
+    let freshFlags: Array<Bool> = [];
+    let ffi = 0;
+    while ffi < mod.functions.length() {
+        freshFlags.push(false);
+        ffi = ffi + 1;
+    }
+    let memo: Array<Int> = [];
+    let targets: Array<Int> = [];
+    let bj = 0;
+    while bj < func.blocks.length() {
+        let flat2 = flattenInstrs(func.blocks[bj].instrs);
+        let ii2 = 0;
+        while ii2 < flat2.length() {
+            let ins2 = flat2[ii2];
+            if instrTag(ins2) == 38 {
+                let tgt = tsCallTargetOf(callDataOf(ins2).target);
+                if tgt.kind == 0 || tgt.kind == 1 {
+                    if !tsContains(targets, tgt.id) {
+                        targets.push(tgt.id);
+                    }
+                }
+            }
+            ii2 = ii2 + 1;
+        }
+        bj = bj + 1;
+    }
+    let ti2 = 0;
+    while ti2 < targets.length() {
+        let id = targets[ti2];
+        let mk: Array<Int> = [];
+        let kk = 0;
+        while kk < memo.length() {
+            mk.push(memo[kk]);
+            kk = kk + 1;
+        }
+        let v = ownReturnsFreshOrNull(mod.functions, id, mk, newStackArr());
+        memo = mk;
+        if id >= 0 && id < freshFlags.length() {
+            freshFlags[id] = v;
+        }
+        ti2 = ti2 + 1;
+    }
+    let inEnumDtor = startsWithStrTs(func.name, "__enum_dtor_");
+    let entryCat: Array<Int> = [];
+    let ei2 = 0;
+    while ei2 < nlocals {
+        if forced[ei2] || !ownHeapTy(func, ei2) {
+            entryCat.push(OWN_UNSAFE);
+        } else {
+            entryCat.push(OWN_NULL);
+        }
+        ei2 = ei2 + 1;
+    }
+    let preds: Array<Array<Int>> = [];
+    let succs: Array<Array<Int>> = [];
+    let pi2 = 0;
+    while pi2 < nblocks {
+        let prow: Array<Int> = [];
+        preds.push(prow);
+        succs.push(tsTermSuccessors(func.blocks[pi2].term));
+        pi2 = pi2 + 1;
+    }
+    let pj = 0;
+    while pj < nblocks {
+        let si2 = 0;
+        while si2 < succs[pj].length() {
+            let s = succs[pj][si2];
+            if s >= 0 && s < nblocks {
+                preds[s].push(pj);
+            }
+            si2 = si2 + 1;
+        }
+        pj = pj + 1;
+    }
+    let escaping = escapingLocalsTs(func, nlocals);
+    let later = new TsLaterMap();
+    let li2 = 0;
+    while li2 < func.blocks.length() {
+        let ii3 = 0;
+        while ii3 < func.blocks[li2].instrs.length() {
+            let ins3 = func.blocks[li2].instrs[ii3];
+            if instrTag(ins3) == 2 || instrTag(ins3) == 3 {
+                let parts = tsInstrParts(ins3);
+                if parts.a != parts.b {
+                    tsLaterSet(later, li2, ii3, ownReadBeforeDef(func, li2, ii3, parts.b));
+                }
+            }
+            ii3 = ii3 + 1;
+        }
+        li2 = li2 + 1;
+    }
+    let inCats: Array<Array<Int>> = [];
+    let ci3 = 0;
+    while ci3 < nblocks {
+        let row: Array<Int> = [];
+        let wi = 0;
+        while wi < nlocals {
+            row.push(OWN_TOP);
+            wi = wi + 1;
+        }
+        inCats.push(row);
+        ci3 = ci3 + 1;
+    }
+    let order = rpoOrder(func);
+    let oi = 0;
+    while oi < nblocks {
+        if !tsContains(order, oi) {
+            order.push(oi);
+        }
+        oi = oi + 1;
+    }
+    let cap = 2 * nblocks + 16;
+    let converged = false;
+    let sweep = 0;
+    while sweep < cap && !converged {
+        let changed2 = false;
+        let ori = 0;
+        while ori < order.length() {
+            let cbi = order[ori];
+            let newIn: Array<Int> = [];
+            if cbi == 0 {
+                let wi2 = 0;
+                while wi2 < nlocals {
+                    newIn.push(entryCat[wi2]);
+                    wi2 = wi2 + 1;
+                }
+            } else {
+                let wi3 = 0;
+                while wi3 < nlocals {
+                    newIn.push(OWN_TOP);
+                    wi3 = wi3 + 1;
+                }
+            }
+            let prow2 = preds[cbi];
+            let ppi = 0;
+            while ppi < prow2.length() {
+                let p = prow2[ppi];
+                let outState = tsTransferBlock(func, freshFlags, inEnumDtor, stackForced, exitSlotFrom, later, escaping, inCats[p], p);
+                tsEdgeOut(func, forced, p, cbi, outState);
+                let wi4 = 0;
+                while wi4 < nlocals {
+                    newIn[wi4] = ownMeet(newIn[wi4], outState[wi4]);
+                    wi4 = wi4 + 1;
+                }
+                ppi = ppi + 1;
+            }
+            if !tsIntsEq(newIn, inCats[cbi]) {
+                inCats[cbi] = newIn;
+                changed2 = true;
+            }
+            ori = ori + 1;
+        }
+        if !changed2 {
+            converged = true;
+        }
+        sweep = sweep + 1;
+    }
+    if !converged {
+        return empty;
+    }
+    let res = new ReleaseOldRes();
+    res.fresh = freshFlags;
+    let anyStr: Array<Bool> = [];
+    let ai0 = 0;
+    while ai0 < nlocals {
+        anyStr.push(false);
+        ai0 = ai0 + 1;
+    }
+    let bk = 0;
+    while bk < func.blocks.length() {
+        let ii4 = 0;
+        while ii4 < func.blocks[bk].instrs.length() {
+            let ins4 = func.blocks[bk].instrs[ii4];
+            let tag4 = instrTag(ins4);
+            if tag4 == 38 {
+                let call4 = callDataOf(ins4);
+                let tgt4 = tsCallTargetOf(call4.target);
+                if tgt4.kind == 3 && tgt4.name == "__rnx_array_pop" {
+                    if call4.dsts.length() > 0 && call4.args.length() > 0 {
+                        let d4 = call4.dsts[0];
+                        let a4 = call4.args[0];
+                        if tsIsAnyStrPop(func, d4, a4) {
+                            tsFlagSet(anyStr, d4, true);
+                        }
+                    }
+                }
+            } else if tag4 == 16 {
+                let parts4 = tsInstrParts(ins4);
+                let arr4 = tsArrayArrPayload(ins4);
+                if tsIsAnyStrPop(func, parts4.a, arr4) {
+                    tsFlagSet(anyStr, parts4.a, true);
+                }
+            }
+            ii4 = ii4 + 1;
+        }
+        bk = bk + 1;
+    }
+    res.anyStr = anyStr;
+    let retSafe: Array<Array<Int>> = [];
+    let ri0 = 0;
+    while ri0 < nblocks {
+        let rrow: Array<Int> = [];
+        retSafe.push(rrow);
+        ri0 = ri0 + 1;
+    }
+    res.retSafe = retSafe;
+    let everUnion: Array<Bool> = [];
+    let ei3 = 0;
+    while ei3 < nlocals {
+        everUnion.push(false);
+        ei3 = ei3 + 1;
+    }
+    let bl2 = 0;
+    while bl2 < nblocks {
+        let state = tsCopyInts(inCats[bl2]);
+        let ii5 = 0;
+        while ii5 < func.blocks[bl2].instrs.length() {
+            let ins5 = func.blocks[bl2].instrs[ii5];
+            let dsts: Array<Int> = [];
+            instrDsts(ins5, dsts);
+            if instrTag(ins5) == 38 {
+                let e5 = callErrLocal(callDataOf(ins5));
+                if e5 >= 0 {
+                    dsts.push(e5);
+                }
+            }
+            if instrTag(ins5) == 46 {
+                let pd5 = tsPoolSubmitDst(ins5);
+                if pd5 >= 0 {
+                    dsts.push(pd5);
+                }
+            }
+            let di5 = 0;
+            while di5 < dsts.length() {
+                let d5 = dsts[di5];
+                if ownHeapTy(func, d5) {
+                    let cat5 = tsIntGet(state, d5, OWN_UNSAFE);
+                    let safe5 = cat5 == OWN_OWNED || cat5 == OWN_SAFE_MIX;
+                    tsSiteInsert(res, bl2, ii5, d5, safe5);
+                }
+                di5 = di5 + 1;
+            }
+            let tag5 = instrTag(ins5);
+            if tag5 == 2 || tag5 == 3 {
+                let parts5 = tsInstrParts(ins5);
+                let dst5 = parts5.a;
+                let src5 = parts5.b;
+                if tag5 == 2 && dst5 != src5 && dst5 >= exitSlotFrom {
+                    tsRetainInsert(res, bl2, ii5, false);
+                } else if tag5 == 2 && dst5 != src5 {
+                    if ownTy(func, dst5, true) && ownTy(func, src5, true) && !tsFlagGet(stack, src5) && !tsFlagGet(stack, dst5) {
+                        let c5 = tsIntGet(state, src5, OWN_UNSAFE);
+                        let paramAlias = dst5 < func.params.length() || (src5 == 0 && !tsEscapingGet(escaping, dst5));
+                        let retained = !paramAlias && (c5 == OWN_UNSAFE || tsLaterGet(later, bl2, ii5));
+                        tsRetainInsert(res, bl2, ii5, retained);
+                    }
+                } else if tag5 == 3 && dst5 != src5 {
+                    if ownTy(func, dst5, false) && !tsFlagGet(stack, src5) && !tsFlagGet(stack, dst5) {
+                        let c5b = tsIntGet(state, src5, OWN_UNSAFE);
+                        let paramAlias2 = dst5 < func.params.length() || (src5 == 0 && !tsEscapingGet(escaping, dst5));
+                        let retained2 = !paramAlias2 && (c5b == OWN_UNSAFE || tsLaterGet(later, bl2, ii5));
+                        tsRetainInsert(res, bl2, ii5, retained2);
+                    }
+                }
+            }
+            ownTransfer(func, freshFlags, inEnumDtor, stackForced, exitSlotFrom, bl2, ii5, later, escaping, state, ins5);
+            let di6 = 0;
+            while di6 < dsts.length() {
+                let d6 = dsts[di6];
+                if ownHeapTy(func, d6) {
+                    let cat6 = tsIntGet(state, d6, OWN_UNSAFE);
+                    if cat6 == OWN_OWNED || cat6 == OWN_SAFE_MIX {
+                        if d6 >= 0 && d6 < everUnion.length() {
+                            everUnion[d6] = true;
+                        }
+                    }
+                }
+                di6 = di6 + 1;
+            }
+            ii5 = ii5 + 1;
+        }
+        let term5 = func.blocks[bl2].term;
+        let bind5 = tsBrErrBind(term5);
+        if bind5 >= 0 && ownHeapTy(func, bind5) && bind5 < everUnion.length() {
+            everUnion[bind5] = true;
+        }
+        let tbind5 = tsThrowBind(term5);
+        if tbind5 >= 0 && ownHeapTy(func, tbind5) && tbind5 < everUnion.length() {
+            everUnion[tbind5] = true;
+        }
+        if tsIsRet(term5) {
+            let vals5 = tsRetVals(term5);
+            let set5: Array<Int> = [];
+            let li5 = 0;
+            while li5 < nlocals {
+                if ownHeapTy(func, li5) {
+                    let cat7 = tsIntGet(state, li5, OWN_UNSAFE);
+                    if (cat7 == OWN_OWNED || cat7 == OWN_SAFE_MIX) && !tsContains(vals5, li5) {
+                        set5.push(li5);
+                    }
+                }
+                li5 = li5 + 1;
+            }
+            retSafe[bl2] = set5;
+        }
+        bl2 = bl2 + 1;
+    }
+    res.everUnion = everUnion;
+    return res;
+}
+
+fn newStackArr(): Array<Int> {
+    let out: Array<Int> = [];
+    return out;
+}
+
+fn tsIntsEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tsIsAnyStrPop(func: Function, d: Int, a: Int): Bool {
+    if tsTyTagAt(func, d) != TAG_ANY {
+        return false;
+    }
+    if a < 0 || a >= func.locals.length() {
+        return false;
+    }
+    let aty = func.locals[a];
+    if lirTypeTag(aty) != TAG_ARRAY {
+        return false;
+    }
+    return lirTypeTag(innerOf(aty)) == TAG_STR;
+}

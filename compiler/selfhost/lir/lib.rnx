@@ -195,7 +195,8 @@ export {
     CfgFacts,
     CfgSlot,
     computeCfgFacts,
-    ensureCfgFacts
+    ensureCfgFacts,
+    rpoOrder
 } from "./cfg";
 export {
     LicmIntRes,
@@ -370,6 +371,73 @@ export {
     fnHash,
     moduleSalt
 } from "./codegen_hash";
+export {
+    OWN_TOP,
+    OWN_UNSAFE,
+    OWN_NULL,
+    OWN_IMMORTAL,
+    OWN_OWNED,
+    OWN_SAFE_MIX,
+    TsPosRes,
+    TsDefSite,
+    TsInsert,
+    TsCallTarget,
+    SweepShared,
+    TsParts,
+    ReachingInfo,
+    TsLaterMap,
+    ReleaseOldRes,
+    freshBuiltin,
+    consumingBuiltin,
+    aliasRoot,
+    calleeMayConsume,
+    sweepSharedFromParts,
+    sweepTemps,
+    sweepTempsInner,
+    sweepTempsInnerWithFacts,
+    releaseOldSites
+} from "./tempsweep";
+export {
+    OptTimings,
+    OpArithRes,
+    OpConstRes,
+    OpFoldRes,
+    OpCmpRes,
+    ConstWalkRes,
+    OpBrIfRes,
+    OpTermRes,
+    OpInstrRes,
+    CalleeLocalFact,
+    CalleeSummary,
+    optimizeLir,
+    optimizeLirMulti,
+    optimizeLirLib,
+    optimizeLirTimed,
+    optimizeLirTimedWithPerfScan,
+    optimizeLirMultiTimed,
+    optimizeLirLibTimed,
+    fixpointFunction,
+    fmaSynthesis,
+    fmaReassocLoops,
+    dce,
+    foldConsts,
+    constWalk,
+    simplifyBranches,
+    isInlineCandidate,
+    remapInstr,
+    shiftTerm,
+    inlineCallSites,
+    eliminateDeadFunctions,
+    eliminateDeadFunctionsMulti,
+    singleExitInPlace,
+    singleExit
+} from "./optpipe";
+export {
+    optimizeLirParallel,
+    optimizeLirParallelWithPerfScan,
+    optimizeLirLibParallel,
+    lowerParallel
+} from "./parpipe";
 export {
     Simple,
     OptType,

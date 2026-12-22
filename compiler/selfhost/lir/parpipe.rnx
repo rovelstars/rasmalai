@@ -1,0 +1,248 @@
+//! Parallel optimization entry points, ported from the parallel
+//! half of `compiler/lir/src/opt.rs` plus the pool surface of
+//! `compiler/lir/src/parallel.rs` (phase 8k). Rayon is dropped,
+//! following the `verifyParallel` precedent: the parallel Rust
+//! implementation is output-identical to sequential by construction
+//! (its own tests assert equality for every job count), so the
+//! loops here run serially in the parallel implementation's order
+//! and `jobs` is accepted for API parity and ignored. The Rust
+//! `with_pool` closure surface has no rnx equivalent and is not
+//! ported; `lowerParallel` (`lower/parallel.rs`) is the same
+//! serial delegation over `lowerModule`.
+import { Span } from "../diagnostics/lib";
+import {
+    Module as LirModule,
+    ReceiptKind,
+    TransformReceipt,
+    MissedReduction,
+    PerfLint
+} from "./instr";
+import { Module } from "../lexer/lib";
+import {
+    LowerResult,
+    lowerModule
+} from "./lower";
+import {
+    OptTimings,
+    optimizeLirTimed,
+    optimizeLirTimedWithPerfScan,
+    optimizeLirLibTimed,
+    inlineCallSites,
+    fixpointFunction,
+    fmaReassocLoops,
+    dce,
+    eliminateDeadFunctions,
+    retainLiveRecordsOp
+} from "./optpipe";
+import {
+    CfgSlot,
+    ensureCfgFacts
+} from "./cfg";
+import { shakeModule } from "./reach";
+import {
+    blockedClasses,
+    optimizeStackAllocationsWithBlocked,
+    markLocalArc
+} from "./escape";
+import { scalarReplaceAggregates } from "./sroa";
+import {
+    ACCUM_V1,
+    ACCUM_PEEL
+} from "./loopaccum";
+import {
+    accumulateInterchangeTrackedWithDom,
+    lintModuleWithCacheGated
+} from "./perflint";
+import { loopInvariantCodeMotionWithFacts } from "./licm";
+import {
+    versionCountedLoopsTrackedWithFacts,
+    eliminateBoundsChecks
+} from "./loopbce";
+import {
+    analyzeArc,
+    applyArc
+} from "./redundant_arc";
+import { optimizeTailCalls } from "./looptco";
+import {
+    sweepSharedFromParts,
+    sweepTempsInnerWithFacts
+} from "./tempsweep";
+
+fn optimizeLirImplParallel(module: LirModule, optLevel: Int, entry: String, isLibrary: Bool, perfScan: Bool): OptTimings {
+    let t = new OptTimings();
+    shakeModule(module, entry, isLibrary);
+    if optLevel == 0 {
+        return t;
+    }
+    inlineCallSites(module);
+    let escapeBlocked = blockedClasses(module);
+    let fi = 0;
+    while fi < module.functions.length() {
+        optimizeStackAllocationsWithBlocked(module, fi, escapeBlocked);
+        fi = fi + 1;
+    }
+    let fi1 = 0;
+    while fi1 < module.functions.length() {
+        scalarReplaceAggregates(module, fi1);
+        fi1 = fi1 + 1;
+    }
+    let slots: Array<CfgSlot> = [];
+    let si0 = 0;
+    while si0 < module.functions.length() {
+        slots.push(new CfgSlot());
+        si0 = si0 + 1;
+    }
+    let accReceiptHas: Array<Bool> = [];
+    let accReceiptNames: Array<String> = [];
+    let accReceiptKinds: Array<ReceiptKind> = [];
+    let accReceiptSpans: Array<Span> = [];
+    let accMissed: Array<MissedReduction> = [];
+    let accMissedHas: Array<Bool> = [];
+    let fi2 = 0;
+    while fi2 < module.functions.length() {
+        let f = module.functions[fi2];
+        let facts = ensureCfgFacts(slots[fi2], f);
+        let tracked = accumulateInterchangeTrackedWithDom(f, facts.dom);
+        let hasReceipt = false;
+        let kindHere = ReceiptKind.AccumV1;
+        if tracked.action == ACCUM_V1 && tracked.hasSpan {
+            hasReceipt = true;
+            kindHere = ReceiptKind.AccumV1;
+        }
+        if tracked.action == ACCUM_PEEL && tracked.hasSpan {
+            hasReceipt = true;
+            kindHere = ReceiptKind.AccumPeel;
+        }
+        accReceiptHas.push(hasReceipt);
+        accReceiptNames.push(f.name);
+        accReceiptKinds.push(kindHere);
+        accReceiptSpans.push(tracked.span);
+        if tracked.hasMissed {
+            let allocOpt: Span? = null;
+            if tracked.hasAlloc {
+                allocOpt = tracked.allocSpan;
+            }
+            accMissed.push(new MissedReduction(f.name, tracked.missedReason, tracked.missedSpan, tracked.missedInnerTrip, allocOpt));
+            accMissedHas.push(true);
+        } else {
+            let noAlloc: Span? = null;
+            accMissed.push(new MissedReduction(f.name, tracked.missedReason, tracked.missedSpan, tracked.missedInnerTrip, noAlloc));
+            accMissedHas.push(false);
+        }
+        fi2 = fi2 + 1;
+    }
+    let ai2 = 0;
+    while ai2 < accReceiptHas.length() {
+        if accReceiptHas[ai2] {
+            module.transformReceipts.push(new TransformReceipt(accReceiptNames[ai2], accReceiptKinds[ai2], accReceiptSpans[ai2]));
+        }
+        if accMissedHas[ai2] {
+            module.missedReductions.push(accMissed[ai2]);
+        }
+        ai2 = ai2 + 1;
+    }
+    let fi3 = 0;
+    while fi3 < module.functions.length() {
+        loopInvariantCodeMotionWithFacts(module.functions[fi3], slots[fi3]);
+        fi3 = fi3 + 1;
+    }
+    let bceNames: Array<String> = [];
+    let bceSpans: Array<Array<Span>> = [];
+    let bceHas: Array<Bool> = [];
+    let fi4 = 0;
+    while fi4 < module.functions.length() {
+        let f4 = module.functions[fi4];
+        let vres = versionCountedLoopsTrackedWithFacts(f4, slots[fi4]);
+        bceNames.push(f4.name);
+        bceSpans.push(vres.spans);
+        bceHas.push(vres.spans.length() > 0);
+        fi4 = fi4 + 1;
+    }
+    let bi4 = 0;
+    while bi4 < bceHas.length() {
+        if bceHas[bi4] {
+            let spans = bceSpans[bi4];
+            let spi = 0;
+            while spi < spans.length() {
+                module.transformReceipts.push(new TransformReceipt(bceNames[bi4], ReceiptKind.BceVersioned, spans[spi]));
+                spi = spi + 1;
+            }
+        }
+        bi4 = bi4 + 1;
+    }
+    let fi5 = 0;
+    while fi5 < module.functions.length() {
+        let facts5 = ensureCfgFacts(slots[fi5], module.functions[fi5]);
+        eliminateBoundsChecks(module.functions[fi5], facts5.dom, facts5.loops);
+        fi5 = fi5 + 1;
+    }
+    let arcEligible: Array<Array<Bool>> = [];
+    let fi6 = 0;
+    while fi6 < module.functions.length() {
+        arcEligible.push(analyzeArc(module, module.functions[fi6]));
+        fi6 = fi6 + 1;
+    }
+    let fi7 = 0;
+    while fi7 < module.functions.length() {
+        let facts7 = ensureCfgFacts(slots[fi7], module.functions[fi7]);
+        applyArc(module.functions[fi7], facts7.dom, arcEligible[fi7]);
+        fi7 = fi7 + 1;
+    }
+    let fi8 = 0;
+    while fi8 < module.functions.length() {
+        optimizeTailCalls(module.functions[fi8], fi8);
+        fi8 = fi8 + 1;
+    }
+    let fi9 = 0;
+    while fi9 < module.functions.length() {
+        fixpointFunction(module.functions[fi9]);
+        fi9 = fi9 + 1;
+    }
+    let fi10 = 0;
+    while fi10 < module.functions.length() {
+        let f10 = module.functions[fi10];
+        let facts10 = ensureCfgFacts(slots[fi10], f10);
+        let ran = fmaReassocLoops(f10, facts10.loops);
+        if ran {
+            dce(f10);
+        }
+        fi10 = fi10 + 1;
+    }
+    let shared = sweepSharedFromParts(module.classes, module.classIndex, module.functions);
+    let fi11 = 0;
+    while fi11 < module.functions.length() {
+        sweepTempsInnerWithFacts(shared, module.functions[fi11], slots[fi11]);
+        fi11 = fi11 + 1;
+    }
+    markLocalArc(module);
+    eliminateDeadFunctions(module, entry, isLibrary);
+    retainLiveRecordsOp(module);
+    let lints = lintModuleWithCacheGated(module, slots, perfScan);
+    module.perfLints = lints;
+    return t;
+}
+
+fn optimizeLirParallel(module: LirModule, optLevel: Int, entry: String, jobs: Int): OptTimings {
+    if jobs <= 1 {
+        return optimizeLirTimed(module, optLevel, entry);
+    }
+    return optimizeLirImplParallel(module, optLevel, entry, false, true);
+}
+
+fn optimizeLirParallelWithPerfScan(module: LirModule, optLevel: Int, entry: String, jobs: Int, perfScan: Bool): OptTimings {
+    if jobs <= 1 {
+        return optimizeLirTimedWithPerfScan(module, optLevel, entry, perfScan);
+    }
+    return optimizeLirImplParallel(module, optLevel, entry, false, perfScan);
+}
+
+fn optimizeLirLibParallel(module: LirModule, optLevel: Int, jobs: Int): OptTimings {
+    if jobs <= 1 {
+        return optimizeLirLibTimed(module, optLevel);
+    }
+    return optimizeLirImplParallel(module, optLevel, "", true, false);
+}
+
+fn lowerParallel(m: Module, jobs: Int): LowerResult {
+    return lowerModule(m);
+}
