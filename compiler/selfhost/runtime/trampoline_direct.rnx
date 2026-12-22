@@ -1,0 +1,387 @@
+//! Phase 10ap: first Stage B execution wiring, the nine
+//! `direct`-class records from RtTrampolineMap (10ao) as
+//! `export fn` wrappers over `from native "c"` declarations.
+//! Pointer parameters and returns cross as `Int` addresses
+//! (the 10ao convention), the one `*const u8` host parameter
+//! gains its synthetic `_len` sibling, and 32-bit parameters
+//! are masked on entry because export parameters travel in
+//! full 64-bit registers.
+//!
+//! Fidelity limits of this pocket, each also recorded in the
+//! README 10ap section: `rnx_io_winsize` and `rnx_io_read_line`
+//! return raw C buffers, not the rnx array/string pointers the
+//! Rust bodies return; `rnx_io_set_raw` returns 0/1 instead of
+//! the Rust error-string pointer and registers no `atexit`
+//! restore hook; `rnx_process_kill` treats its handle argument
+//! as a pid because the child table Rust consults is not
+//! modeled here; `rnx_net_listener_bind_reuseport` accepts
+//! IPv4 dotted-quad literals only and returns the raw fd, not
+//! a reactor handle. The three identity records (`kill`,
+//! `longjmp`, `_longjmp`) need the `as` alias form because a
+//! native import may not share its local name with an export;
+//! their foreign thunks name the same C symbol the wrapper
+//! defines, so the cli integration slice must keep these three
+//! out of any archive placed ahead of libc (see README).
+import {
+    fn close(fd: Int): Int,
+    fn fcntl(fd: Int, cmd: Int, arg: Int): Int,
+    fn free(p: Int): Void,
+    fn ioctl(fd: Int, req: Int, arg: Int): Int,
+    fn isatty(fd: Int): Int,
+    fn tcgetattr(fd: Int, tp: Int): Int,
+    fn tcsetattr(fd: Int, act: Int, tp: Int): Int,
+    fn listen(fd: Int, backlog: Int): Int,
+    fn malloc(n: Int): Int,
+    fn memset(p: Int, v: Int, n: Int): Int,
+    fn read(fd: Int, buf: Int, n: Int): Int,
+    fn bind(fd: Int, addr: Int, len: Int): Int,
+    fn setsockopt(fd: Int, level: Int, name: Int, val: Int, len: Int): Int,
+    fn socket(domain: Int, ty: Int, proto: Int): Int,
+    fn kill(pid: Int, sig: Int): Int as cKill,
+    fn longjmp(env: Int, val: Int): Void as cLongjmp,
+    fn _longjmp(env: Int, val: Int): Void as cLongjmpU
+} from native "c";
+
+fn directByteAt(addr: Int): Int {
+    unsafe {
+        let p = Pointer.fromAddress<Byte>(addr);
+        let b = p.read();
+        let n: Int = b + 0;
+        return n;
+    }
+}
+
+fn directPutByte(addr: Int, v: Int): Void {
+    unsafe {
+        let p = Pointer.fromAddress<Byte>(addr);
+        p.write(v & 255);
+    }
+}
+
+fn directParseIpv4(host: Int, hostLen: Int, out: Int): Bool {
+    let part: Int = 0;
+    let parts: Int = 0;
+    let digits: Int = 0;
+    let i: Int = 0;
+    let fuel: Int = 0;
+    while fuel < 10000 {
+        fuel = fuel + 1;
+        if i >= hostLen {
+            if digits == 0 {
+                return false;
+            }
+            if part > 255 {
+                return false;
+            }
+            if parts != 3 {
+                return false;
+            }
+            directPutByte(out + 3, part);
+            return true;
+        }
+        let c: Int = directByteAt(host + i);
+        i = i + 1;
+        if c == 46 {
+            if digits == 0 {
+                return false;
+            }
+            if part > 255 {
+                return false;
+            }
+            if parts > 2 {
+                return false;
+            }
+            directPutByte(out + parts, part);
+            parts = parts + 1;
+            part = 0;
+            digits = 0;
+        } else if c >= 48 && c <= 57 {
+            part = (part * 10) + (c - 48);
+            digits = digits + 1;
+            if digits > 3 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+export fn kill(pid: Int, sig: Int): Int {
+    unsafe {
+        return cKill(pid & 4294967295, sig & 4294967295);
+    }
+}
+
+export fn longjmp(env: Int, val: Int): Void {
+    unsafe {
+        cLongjmp(env, val & 4294967295);
+    }
+}
+
+export fn _longjmp(env: Int, val: Int): Void {
+    unsafe {
+        cLongjmpU(env, val & 4294967295);
+    }
+}
+
+export fn rnx_io_is_tty(fd: Int): Bool {
+    if fd < 0 {
+        return false;
+    }
+    if fd > 2147483647 {
+        return false;
+    }
+    unsafe {
+        return isatty(fd) == 1;
+    }
+}
+
+export fn rnx_io_read_line(): Int {
+    let buf: Int = unsafe {
+        malloc(4096)
+    };
+    if buf == 0 {
+        return 0;
+    }
+    unsafe {
+        memset(buf, 0, 4096);
+    }
+    let n: Int = unsafe {
+        read(0, buf, 4095)
+    };
+    if n < 0 {
+        directPutByte(buf, 0);
+        return buf;
+    }
+    directPutByte(buf + n, 0);
+    return buf;
+}
+
+export fn rnx_io_set_raw(fd: Int, enabled: Int): Int {
+    if fd < 0 {
+        return 1;
+    }
+    if fd > 2147483647 {
+        return 1;
+    }
+    let tty: Int = unsafe {
+        isatty(fd)
+    };
+    if tty != 1 {
+        return 1;
+    }
+    let buf: Int = unsafe {
+        malloc(64)
+    };
+    if buf == 0 {
+        return 1;
+    }
+    unsafe {
+        memset(buf, 0, 64);
+    }
+    let got: Int = unsafe {
+        tcgetattr(fd, buf)
+    };
+    if got != 0 {
+        unsafe {
+            free(buf);
+        }
+        return 1;
+    }
+    let lflag: Int = unsafe {
+        let slot = Pointer.fromAddress<Int>(buf + 12);
+        slot.read()
+    };
+    let updated: Int = lflag;
+    if enabled != 0 {
+        updated = lflag & -11;
+        directPutByte(buf + 22, 0);
+        directPutByte(buf + 23, 1);
+    } else {
+        updated = lflag | 10;
+    }
+    unsafe {
+        let slot = Pointer.fromAddress<Int>(buf + 12);
+        slot.write(updated);
+    }
+    let put: Int = unsafe {
+        tcsetattr(fd, 0, buf)
+    };
+    unsafe {
+        free(buf);
+    }
+    if put != 0 {
+        return 1;
+    }
+    return 0;
+}
+
+export fn rnx_io_winsize(): Int {
+    let buf: Int = unsafe {
+        malloc(8)
+    };
+    if buf == 0 {
+        return 0;
+    }
+    unsafe {
+        memset(buf, 0, 8);
+    }
+    let rc: Int = unsafe {
+        ioctl(1, 21523, buf)
+    };
+    let cols: Int = (directByteAt(buf) | (directByteAt(buf + 1) << 8));
+    let rows: Int = (directByteAt(buf + 2) | (directByteAt(buf + 3) << 8));
+    if rc != 0 || cols <= 0 || rows <= 0 {
+        directPutByte(buf, 80);
+        directPutByte(buf + 1, 0);
+        directPutByte(buf + 2, 24);
+        directPutByte(buf + 3, 0);
+    }
+    return buf;
+}
+
+export fn rnx_net_listener_bind_reuseport(host: Int, host_len: Int, port: Int): Int {
+    if host == 0 {
+        return -1;
+    }
+    if host_len <= 0 {
+        return -1;
+    }
+    if port < 0 {
+        return -1;
+    }
+    if port > 65535 {
+        return -1;
+    }
+    let addr: Int = unsafe {
+        malloc(16)
+    };
+    if addr == 0 {
+        return -1;
+    }
+    unsafe {
+        memset(addr, 0, 16);
+    }
+    directPutByte(addr, 2);
+    directPutByte(addr + 2, (port >> 8) & 255);
+    directPutByte(addr + 3, port & 255);
+    let parsed: Bool = directParseIpv4(host, host_len, addr + 4);
+    if !parsed {
+        unsafe {
+            free(addr);
+        }
+        return -1;
+    }
+    let one: Int = unsafe {
+        malloc(4)
+    };
+    if one == 0 {
+        unsafe {
+            free(addr);
+        }
+        return -1;
+    }
+    unsafe {
+        let slot = Pointer.fromAddress<Int>(one);
+        slot.write(1);
+    }
+    let fd: Int = unsafe {
+        socket(2, 1, 0)
+    };
+    if fd < 0 {
+        unsafe {
+            free(addr);
+        }
+        unsafe {
+            free(one);
+        }
+        return -1;
+    }
+    let reuseAddr: Int = unsafe {
+        setsockopt(fd, 1, 2, one, 4)
+    };
+    if reuseAddr != 0 {
+        unsafe {
+            close(fd);
+        }
+        unsafe {
+            free(addr);
+        }
+        unsafe {
+            free(one);
+        }
+        return -1;
+    }
+    let reusePort: Int = unsafe {
+        setsockopt(fd, 1, 15, one, 4)
+    };
+    if reusePort != 0 {
+        unsafe {
+            close(fd);
+        }
+        unsafe {
+            free(addr);
+        }
+        unsafe {
+            free(one);
+        }
+        return -1;
+    }
+    let bound: Int = unsafe {
+        bind(fd, addr, 16)
+    };
+    if bound != 0 {
+        unsafe {
+            close(fd);
+        }
+        unsafe {
+            free(addr);
+        }
+        unsafe {
+            free(one);
+        }
+        return -1;
+    }
+    let listening: Int = unsafe {
+        listen(fd, 128)
+    };
+    if listening != 0 {
+        unsafe {
+            close(fd);
+        }
+        unsafe {
+            free(addr);
+        }
+        unsafe {
+            free(one);
+        }
+        return -1;
+    }
+    let flags: Int = unsafe {
+        fcntl(fd, 3, 0)
+    };
+    if flags >= 0 {
+        unsafe {
+            fcntl(fd, 4, flags | 2048);
+        }
+    }
+    unsafe {
+        free(addr);
+    }
+    unsafe {
+        free(one);
+    }
+    return fd;
+}
+
+export fn rnx_process_kill(handle: Int, sig: Int): Int {
+    let rc: Int = unsafe {
+        cKill(handle & 4294967295, sig & 4294967295)
+    };
+    if rc == 0 {
+        return 1;
+    }
+    return 0;
+}

@@ -10756,3 +10756,207 @@ as `export fn` wrappers over existing `from native "c"`
 declarations in a scratch-verified pocket, with the
 archive-integration question in `cli/` surveyed before
 any of it links.
+
+## Slice 10ap: direct-class trampoline wrappers, first execution wiring (landed)
+
+Landed disposition, top-down from the 10ao decision:
+
+1. `trampoline_direct.rnx` (new, 387 lines after `fmt`): one
+   `export fn` per `direct` record over `from native "c"`
+   declarations, signatures adapted only by the named
+   conventions. Per record: `_longjmp` and `longjmp`
+   (`env: *mut u8` to `Int`, `val: i32` to `Int` masked with
+   `& 4294967295`, noreturn to `Void`); `kill` (`i32` pair to
+   masked `Int`, `i32` return to `Int`); `rnx_io_is_tty`
+   (`i64` fd kept `Int`, `bool` return kept `Bool`, Rust
+   range guard `0..i32::MAX` kept before the `isatty`
+   forward); `rnx_io_read_line`, `rnx_io_winsize` and
+   `rnx_io_set_raw` (`*mut u8` returns to `Int` addresses);
+   `rnx_process_kill` (`i64` pair kept `Int`, signal masked
+   to 32 bits); `rnx_net_listener_bind_reuseport`
+   (`host: *const u8` to `Int` plus the synthetic `host_len`
+   sibling semantic/mod.rs:1335 requires, port kept `Int`).
+   The file is deliberately not imported by `lib.rnx` and
+   not a `Project.config` entry: it is a standalone `--lib`
+   compilation unit, so the runtime test graph and the
+   embedded driver graph do not compile it. It does join
+   the `cli/build.rs` embedding (every `.rnx` under
+   `compiler/selfhost/` is embedded as bytes);
+   `cargo check -p cli --profile ci-test` passes with it
+   present (40.68 s, one pre-existing `parsed_part` warning
+   in untouched cli code). No name collisions: no
+   `export fn` with any of the nine names exists in
+   `lib.rnx` or its tests (only string literals in the
+   declaration records).
+2. Cli archive survey (read-only, no edits): a program
+   link today is user objects, then the single
+   `resolved_runtime.archive_input()` (`cli/src/cmd/mod.rs:50`,
+   pushed at `build.rs:2103` and twins), then foreign libs
+   from the link plan. There is no slot for an rnx trampoline
+   archive. Worse, `rnx build --lib` bundles the Rust
+   `runtime_native` archive into its output, and that
+   archive already defines six of the nine symbols
+   (everything except the identity imports `kill`,
+   `longjmp`, `_longjmp`): the first scratch link failed
+   with multiple-definition errors for exactly those six.
+   The cli integration slice therefore owes: build the
+   wrapper file as a `--lib` unit, take only its `user.o`
+   member (or build with `--emit-obj` and archive that),
+   insert it ahead of the runtime archive input, and drop
+   or let the static linker skip the Rust definitions of
+   the covered symbols (per-member extraction makes order
+   alone insufficient once a Rust member is pulled for a
+   sibling symbol). Until that slice lands, nothing links
+   this archive into a product; the proof below hand-links
+   in scratch only.
+3. The identity-record defect (compiler finding, not
+   worked around): a native import may not share its local
+   name with an export (`duplicate foreign function` E108,
+   lir lower/mod.rs:1465), so `kill`, `longjmp` and
+   `_longjmp` use the `as` alias form
+   (`fn kill(...) as cKill`, symbol stays `kill` per
+   lower/mod.rs:1518-1521). That compiles and emits the
+   exact `T` symbols, but the generated foreign thunk
+   (`__rnx_impl_1_kill` in `user.o`) calls itself with no
+   relocation: when the foreign symbol equals a defined
+   export in the same module, the thunk binds locally
+   instead of staying an external PLT call. `kill`,
+   `longjmp` and `_longjmp` wrappers, and `rnx_process_kill`
+   through its `cKill` forward, therefore recurse at
+   runtime if linked from this archive. Do not link them
+   ahead of libc until the compiler keeps such thunks
+   external, or drop the three identity records from the
+   archive (libc already provides those symbols; a Rust
+   program never defined them). The link proof does not
+   call these four.
+
+Equivalence evidence:
+
+- Symbol emission: `rnx build --lib --cpu-versions
+  baseline` on the wrapper file (scratch copy under
+  `target/10ap-out/`, bounded 4 GiB) produces
+  `libtrampoline_direct.a`; the `user.o` member's global
+  `T` symbols are exactly `_longjmp`, `kill`, `longjmp`,
+  `rnx_io_is_tty`, `rnx_io_read_line`, `rnx_io_set_raw`,
+  `rnx_io_winsize`, `rnx_net_listener_bind_reuseport`,
+  `rnx_process_kill` (9, no extra, no missing). Baseline
+  matters: the default `fat` CPU versions add exported
+  clones of private helpers (`directParseIpv4.b0` etc.).
+- Hand-link proof (scratch only, `cc` in
+  `target/10ap-out/`, extracted `user.o` first with
+  `--allow-multiple-definition` against the bundled
+  runtime archive for the `rnx_ensure_init`/`rnx_export_*`
+  scaffolding): a C program calling five wrappers, stdin
+  from `/dev/null`, exit 0, output `is_tty_devnull=0`,
+  `is_tty_neg=0`, `is_tty_huge=0` (fd `2^32+1` rejected by
+  the Rust range guard, not masked to fd 1),
+  `winsize=80,24` (ioctl default on a pipe),
+  `set_raw_neg=1`, `set_raw_devnull=1`,
+  `read_line_eof=[]`, `reuseport_fd=4` with an ephemeral
+  bound port, `reuseport_badport=-1`,
+  `reuseport_badhost=-1`. The 32-bit masking convention
+  itself is pinned by disassembly of the kill thunk
+  (`mov %edi,%edi` / `mov %esi,%esi`) plus the explicit
+  `& 4294967295` masks in the wrappers; it cannot be
+  exercised at runtime until the identity defect above
+  is fixed.
+- Directed tests `tests/trampoline_direct.rnx` (3):
+  direct count recomputed from `RtTrampolineMap` is 9,
+  every direct target token pinned, and each record
+  signature recomputed from its registry (`RtForeignDecls`,
+  `RtControlForeignDecls`, `RtSignalForeignDecls`,
+  `RtSocketForeignDecls`) asserted verbatim against the
+  adapted wrapper signature table.
+- Regression: bounded `rnx test --project runtime` from
+  `compiler/selfhost` passes 669 tests (666 at HEAD plus
+  the 3 new), observed on the second attempt; the first
+  attempt hit its 180 s bound with no summary under load
+  (exit 124) and is not claimed. Bounded subsets
+  `ForeignDecl` (32) and `trampolineMap` (7) pass, so the
+  gated 10al-10ao corpora are unchanged in behavior.
+  `rnx fmt --check` clean on both new files. No Rust
+  tiers were run beyond the cli check above: no Rust
+  source changed, and the new `.rnx` file is outside the
+  `lib.rnx` graph the driver compiles.
+
+Deviations from the Rust bodies, named plainly (the
+10ao "thin wrapper" expectation does not hold for four
+records; the tokens name the libc calls Rust makes, but
+the surrounding Rust logic is not a forward):
+
+- `rnx_io_winsize` performs the `ioctl(TIOCGWINSZ)` and
+  the 80x24 default, but returns a raw 8-byte winsize
+  buffer address, not the rnx array pointer Rust returns
+  (`rnx_array_new`/`push`, io.rs:1476). A caller compiled
+  against the Rust contract would misread it.
+- `rnx_io_read_line` is one `read(0, buf, 4095)` into a
+  zeroed 4096-byte malloc block, NUL-terminated. Rust
+  loops over chunks, splits lines, and splices the stdin
+  leftover (io.rs:714); this pocket truncates long lines
+  and can return more than one line. The return is a raw
+  C buffer, not Rust's `alloc_str` string pointer.
+- `rnx_io_set_raw` does the `isatty`/`tcgetattr`/
+  `tcsetattr` termios edit (clear or set `ICANON|ECHO` in
+  `c_lflag`, `VMIN`/`VTIME` on enable) and returns 0/1,
+  not Rust's error-string pointer (io.rs:1490). It keeps
+  no saved termios and registers no `atexit` restore
+  hook: that needs a callback export, which would break
+  the nine-symbol archive shape.
+- `rnx_process_kill` treats `handle` as a pid. Rust
+  looks the child up in its table, refuses finished or
+  unknown children, and maps `kill` success to 1
+  (io.rs:1992). The pocket forwards `kill(handle, sig)`
+  directly; with a real Rust child handle it signals
+  the wrong process space. It is also subject to the
+  identity-thunk defect above.
+- `rnx_net_listener_bind_reuseport` parses IPv4
+  dotted-quad literals only (no DNS, no IPv6), then
+  `socket`/`SO_REUSEADDR`/`SO_REUSEPORT`/`bind`/`listen`/
+  nonblocking `fcntl` as in reactor.rs:2085, returning
+  the raw fd. Rust resolves the host, registers the
+  listener with the reactor, and returns its handle
+  (reactor.rs:2175); the pocket's fd is not a reactor
+  handle and no error text is recorded on failure.
+
+Perf: n/a beyond forwarding: each wrapper is one libc
+call (plus a bounded buffer zeroing or a short parse on
+the io records). No call overhead is claimed beyond
+that; the export scaffolding (`rnx_ensure_init`,
+export push/pop per call, visible in the object
+disassembly) is compiler-generated for every `export fn`
+and is the same cost any rnx export pays.
+
+Files: `trampoline_direct.rnx` (387 lines),
+`tests/trampoline_direct.rnx` (111 lines), this README
+section. Scratch evidence under `target/10ap-out/`
+(archive, extracted `user.o` nm listing, proof source,
+binary and output); heavy build dirs there were cleaned
+after the run, the summarized logs are this section.
+The four unstaged `benches/*.rnx` tweaks and the parallel
+`rustdep/` work were not touched.
+
+Deferred, named: the cli archive-integration slice
+(build the wrapper unit in the cli build path, link only
+its object ahead of the runtime archive, retire the six
+covered Rust definitions); the compiler fix for
+foreign thunks whose symbol is defined in the same
+module (or dropping the three identity records from the
+archive); the array/string-pointer fidelity for
+`rnx_io_winsize`/`rnx_io_read_line` and the 0/1-to-error
+string fidelity for `rnx_io_set_raw` (needs the rnx
+allocation substrate in the trampoline archive); the
+child-table and reactor-handle semantics behind
+`rnx_process_kill` and the reuseport record; the
+`stageb-libc` class (mmap family, socket/connect,
+listener bind, accept) as the next wrapper class once
+the integration slice exists to link it.
+
+Recommended next slice: the cli archive-integration
+slice in its minimal form (link the direct `user.o`
+ahead of the runtime archive behind a flag or in the
+runtime crate's own link, with the six covered Rust
+symbols retired from the pulled members), because every
+further wrapper class needs somewhere to link; the
+identity-thunk compiler fix is the alternative first
+step if `kill`/`longjmp` must be covered by the same
+archive.

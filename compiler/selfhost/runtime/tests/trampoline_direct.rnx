@@ -1,0 +1,111 @@
+//! Phase 10ap directed tests: the nine direct-class
+//! trampoline records and the adapted wrapper signatures in
+//! trampoline_direct.rnx. The declaration records stay the
+//! source of truth; each adapted signature below is the
+//! record signature under the 10ao conventions only (Int for
+//! pointer parameters and returns, a synthetic `_len` sibling
+//! for the one pointer parameter, 32-bit parameters carried
+//! as Int and masked on entry, Void for the noreturn
+//! longjmp targets). Symbol emission itself is pinned by
+//! the nm check on the built archive, not by this test.
+import {
+    RtControlForeignDecls,
+    RtForeignDecls,
+    RtSignalForeignDecls,
+    RtSocketForeignDecls,
+    RtTrampolineMap
+} from "../lib";
+
+fn trampolineDirectAdaptedOf(symbol: String): String {
+    if symbol == "_longjmp" {
+        return "export fn _longjmp(env: Int, val: Int): Void";
+    }
+    if symbol == "kill" {
+        return "export fn kill(pid: Int, sig: Int): Int";
+    }
+    if symbol == "longjmp" {
+        return "export fn longjmp(env: Int, val: Int): Void";
+    }
+    if symbol == "rnx_io_is_tty" {
+        return "export fn rnx_io_is_tty(fd: Int): Bool";
+    }
+    if symbol == "rnx_io_read_line" {
+        return "export fn rnx_io_read_line(): Int";
+    }
+    if symbol == "rnx_io_set_raw" {
+        return "export fn rnx_io_set_raw(fd: Int, enabled: Int): Int";
+    }
+    if symbol == "rnx_io_winsize" {
+        return "export fn rnx_io_winsize(): Int";
+    }
+    if symbol == "rnx_net_listener_bind_reuseport" {
+        return "export fn rnx_net_listener_bind_reuseport(host: Int, host_len: Int, port: Int): Int";
+    }
+    if symbol == "rnx_process_kill" {
+        return "export fn rnx_process_kill(handle: Int, sig: Int): Int";
+    }
+    return "";
+}
+
+fn trampolineDirectRecordOf(symbol: String): String {
+    let ioSig = RtForeignDecls.signatureOf(symbol);
+    if ioSig.length() > 0 {
+        return ioSig;
+    }
+    let controlSig = RtControlForeignDecls.signatureOf(symbol);
+    if controlSig.length() > 0 {
+        return controlSig;
+    }
+    let signalSig = RtSignalForeignDecls.signatureOf(symbol);
+    if signalSig.length() > 0 {
+        return signalSig;
+    }
+    return RtSocketForeignDecls.signatureOf(symbol);
+}
+
+test fn trampolineDirectCount(): Void {
+    let decls = RtTrampolineMap.all();
+    let direct: Int = 0;
+    let i: Int = 0;
+    while i < decls.length() {
+        if decls[i].shape == "direct" {
+            direct = direct + 1;
+        }
+        i = i + 1;
+    }
+    assert(direct == 9, "nine direct records");
+}
+
+test fn trampolineDirectTargets(): Void {
+    assert(RtTrampolineMap.targetOf("_longjmp") == "_longjmp", "_longjmp target");
+    assert(RtTrampolineMap.targetOf("kill") == "kill", "kill target");
+    assert(RtTrampolineMap.targetOf("longjmp") == "longjmp", "longjmp target");
+    assert(RtTrampolineMap.targetOf("rnx_io_is_tty") == "isatty", "is_tty target");
+    assert(RtTrampolineMap.targetOf("rnx_io_read_line") == "read", "read_line target");
+    assert(RtTrampolineMap.targetOf("rnx_io_set_raw") == "isatty,tcgetattr,tcsetattr,atexit", "set_raw target");
+    assert(RtTrampolineMap.targetOf("rnx_io_winsize") == "ioctl", "winsize target");
+    assert(RtTrampolineMap.targetOf("rnx_net_listener_bind_reuseport") == "socket,setsockopt,bind,listen,fcntl", "reuseport target");
+    assert(RtTrampolineMap.targetOf("rnx_process_kill") == "kill,std-child-kill", "process_kill target");
+}
+
+test fn trampolineDirectSignatures(): Void {
+    assert(trampolineDirectRecordOf("_longjmp") == "fn _longjmp(env: *mut u8, val: i32) -> !;", "_longjmp record verbatim");
+    assert(trampolineDirectRecordOf("kill") == "fn kill(pid: i32, sig: i32) -> i32;", "kill record verbatim");
+    assert(trampolineDirectRecordOf("longjmp") == "fn longjmp(env: *mut u8, val: i32) -> !;", "longjmp record verbatim");
+    assert(trampolineDirectRecordOf("rnx_io_is_tty") == "pub unsafe extern \"C\" fn rnx_io_is_tty(fd: i64) -> bool", "is_tty record verbatim");
+    assert(trampolineDirectRecordOf("rnx_io_read_line") == "pub unsafe extern \"C\" fn rnx_io_read_line() -> *mut u8", "read_line record verbatim");
+    assert(trampolineDirectRecordOf("rnx_io_set_raw") == "pub unsafe extern \"C\" fn rnx_io_set_raw(fd: i64, enabled: i64) -> *mut u8", "set_raw record verbatim");
+    assert(trampolineDirectRecordOf("rnx_io_winsize") == "pub unsafe extern \"C\" fn rnx_io_winsize() -> *mut u8", "winsize record verbatim");
+    assert(trampolineDirectRecordOf("rnx_net_listener_bind_reuseport") == "pub unsafe extern \"C\" fn rnx_net_listener_bind_reuseport(host: *const u8, port: i64) -> i64", "reuseport record verbatim");
+    assert(trampolineDirectRecordOf("rnx_process_kill") == "pub unsafe extern \"C\" fn rnx_process_kill(handle: i64, sig: i64) -> i64", "process_kill record verbatim");
+    assert(trampolineDirectAdaptedOf("_longjmp") == "export fn _longjmp(env: Int, val: Int): Void", "_longjmp adapted");
+    assert(trampolineDirectAdaptedOf("kill") == "export fn kill(pid: Int, sig: Int): Int", "kill adapted");
+    assert(trampolineDirectAdaptedOf("longjmp") == "export fn longjmp(env: Int, val: Int): Void", "longjmp adapted");
+    assert(trampolineDirectAdaptedOf("rnx_io_is_tty") == "export fn rnx_io_is_tty(fd: Int): Bool", "is_tty adapted");
+    assert(trampolineDirectAdaptedOf("rnx_io_read_line") == "export fn rnx_io_read_line(): Int", "read_line adapted");
+    assert(trampolineDirectAdaptedOf("rnx_io_set_raw") == "export fn rnx_io_set_raw(fd: Int, enabled: Int): Int", "set_raw adapted");
+    assert(trampolineDirectAdaptedOf("rnx_io_winsize") == "export fn rnx_io_winsize(): Int", "winsize adapted");
+    assert(trampolineDirectAdaptedOf("rnx_net_listener_bind_reuseport") == "export fn rnx_net_listener_bind_reuseport(host: Int, host_len: Int, port: Int): Int", "reuseport adapted");
+    assert(trampolineDirectAdaptedOf("rnx_process_kill") == "export fn rnx_process_kill(handle: Int, sig: Int): Int", "process_kill adapted");
+    assert(trampolineDirectAdaptedOf("rnx_sleep_nanos") == "", "non-direct has no adapted wrapper");
+}
