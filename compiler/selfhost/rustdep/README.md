@@ -138,11 +138,22 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   oracle's unconditional sweep in `lower_module`).
   `collectOpaques` returns an `OpaqueCollect` pair: the opaque
   map, the sorted-and-deduped collect unsupported list, and the
-  owner-id-to-key table. Bare-owner and shaped registration
+  owner-id-to-key table keyed as `(item_id, suffix)` tuple keys
+  (the oracle's key shape). Bare-owner and shaped registration
   carries the oracle's conditional gates the narrowed profile
   can compute: the generic-parameter skip and the single-uppercase
   `unbound generic parameter` report, plus the aliased-reexport
-  naming for shaped items that carry an item id. The
+  naming for shaped items that carry an item id. The generic
+  opaque specialization is ported: the `generic_defs` and
+  `external_args` harvests with the substitution fixpoint, the
+  monomorph-driven variant table with `suffix_for_rust_type`
+  naming, adjacent dedup and single-variant suffix collapse,
+  per-variant suffixed registration (key, rnx name, destroy
+  symbol, and `(item_id, suffix)` by-id keys), the `generic
+  opaque type has no monomorph binding` report behind the
+  owner/value-shape/by-value gate, and the owner-class resolution
+  the landed fn-loop gates consume (instance-suffix by-id lookup,
+  def-path hit, and the `owner + suffix` key fallback). The
   `facadeSpecializationUnsupported` stays deferred with the
   rustdoc pipeline. See Deviations for the boundary.
 - `wrapper.rnx` - the legacy C export lowering from
@@ -155,10 +166,12 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   constructor-signature, and opaque-method-signature and
   method-lowering clusters, plus the resolution-chain cluster
   (bound arguments, impl bounds, owner mismatch, hint selection,
-  payload-layout rank preference, assoc constraints) and the
+  payload-layout rank preference, assoc constraints), the
   fn-loop gate cluster (generic-impl monomorphs, trait-method
   drop with def-path and owner-id rescues, callback mixing,
-  method generic parameters).
+  method generic parameters), and the generic opaque
+  specialization cluster (no-monomorph-binding report,
+  duplicate-suffix collapse).
 - `infer.rnx` - `infer.rs`: monomorph inference from rustdoc
   defaults and named implementors (`inferMonomorphs`), call-site
   inference over parsed `.rnx` sources (`inferFromRnxSources*`,
@@ -172,15 +185,17 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
 - `tests/abi_dump_evidence.rnx` - gated equivalence harness.
   With `RNX_ABI_DUMP_DIR` or `RNX_CAT3_DUMP_DIR` set it writes
   per-case BridgeFn dumps plus bridge and wrapper sources for
-  comparison with the Rust oracle. The Cat3 harness mirrors 37
+  comparison with the Rust oracle. The Cat3 harness mirrors 40
   oracle fixtures (adapter, constructor, owner-method, and facade
   class-declaration cases, including the JSON vtable case, which
   feeds the oracle `TRAIT_VTABLE_JSON` through `parseTraitDefs`
   and `parseRustdocJson` before lowering, the opaque method
   case, the two facade cases, the four resolution-chain cases
   for bound-argument, impl-bound, bounds-reject, and hint
-  selection, and the three blanket-impl cases), all
-  byte-identical.
+  selection, the three blanket-impl cases, and the three generic
+  opaque specialization cases: single-monomorph generic owner,
+  two-monomorph suffixed variants, and the no-monomorph-binding
+  report), all byte-identical.
   Without the variables the tests are no-ops. The harness lives
   in a test because the interpreter path (`rnx run`) and the S501
   fuel limit on `rnx build` both reject a program of this size
@@ -584,6 +599,34 @@ the method-generic-parameter report. Perf
 bytes are unchanged at 1186513 (parameter-side 2000-function run)
 and 220521 (adapter 600-item run).
 
+The generic opaque specialization slice extends the probe with
+`genericowner`, `genericsuffix`, and `genericnolmono` (40
+mirrored fixtures, all byte-identical), a copy of the oracle
+probe crate in `target/abi11-out/oracle-probe/`, with dumps in
+`target/abi11-out/evidence-oracle/` and
+`target/abi11-out/evidence-rnx/`; the 37 prior fixture dumps
+regenerate byte-identical on both sides against the untouched
+`target/abi5-out/`, `target/abi9-out/`, and `target/abi10-out/`
+baselines. The three cases pin the specialization end to end:
+`genericowner` registers the single-monomorph generic owner
+opaque under the unsuffixed key with the monomorph rendering in
+the rust path and lowers the impl-trait method as the owner
+class static (`rnx_probe_Line_make` with the turbofish call
+`<crate::probe::Line::<f32> as probe::Maker>::make()`);
+`genericsuffix` registers both
+suffixed variants (`LineF32`, `LineString`) with per-variant
+destroy symbols and lowers two suffixed method instances whose
+owner-class aliases carry the variant suffix
+(`rustLineF32MakeF32`); `genericnolmono` reports `generic opaque
+type has no monomorph binding for its 1 type parameter(s)` for
+the by-value-used generic opaque and drops the caller with the
+marshalling reason. Ported `#[cfg(test)]` cases added to
+`tests/abi.rnx`: the no-monomorph-binding report (1:1 with the
+Rust `generic_opaque_without_monomorph_is_reported`) and the
+duplicate-suffix collapse to the base class (1:1 with
+`duplicate_generic_suffixes_collapse_to_the_base_class`). Perf
+bytes are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -840,25 +883,31 @@ Deferred to later Phase 7 slices, with their tests:
   the narrowed hint alignment named above. The
   infer-to-abi hints bridge stays an out-parameter seam because
   the port's infer surface returns a flat name set.
-- The fn-loop gate family is ported (see the equivalence
-  evidence above). What stays unported around it: the oracle's
-  ref-name harvest in `collect_opaques_with_lookup` (names
-  referenced from struct fields, enum variants, and signatures
-  enter registration and can carry the single-uppercase report;
-  the Rust `unbound_generic_destroy_exports_are_reported_and_skipped`
+- The fn-loop gate family and the generic opaque specialization
+  are ported (see the equivalence evidence above): the
+  `generic_defs`/`external_args` harvest with the substitution
+  fixpoint, the monomorph variant table with suffix naming,
+  dedup and single-variant collapse, suffixed registration with
+  `(item_id, suffix)` by-id keys, the `generic opaque type has
+  no monomorph binding` report, and the owner-class resolution
+  through the landed gates. What stays unported around it: the
+  oracle's ref-name harvest in `collect_opaques_with_lookup`
+  (names referenced from struct fields, enum variants, and
+  signatures enter registration and can carry the
+  single-uppercase report; the Rust
+  `unbound_generic_destroy_exports_are_reported_and_skipped`
   test hits that path and stays unported), the external-type
   gate family (external non-opaque drops, deep/shallow-path
   loud drops, `platform_impl` skips, std wrapper skips, media
-  state rejects, seeded-bitflag skips), the canonical/ambiguous/
-  alias resolution inside registration, and the generic opaque
-  specialization (`LineString`-style owner opaques with per-
-  monomorph suffixed variants, the `generic_defs`/`external_args`
-  machinery, and the `generic opaque type has no monomorph
-  binding` report). A blanket item whose owner opaque is itself
-  generic still reaches that unported specialization, so the
-  byte fixtures keep the owner opaque non-generic. The owner-id
-  table narrows the oracle's `(item_id, suffix)` keys to one key
-  per id, and the method alias uses the resolved opaque class
+  state rejects, seeded-bitflag skips), and the
+  canonical/ambiguous/alias resolution inside registration.
+  Two narrowings stay inside the specialization: an owner-only
+  generic opaque with no local shape item registers under the
+  local key branch instead of the oracle's external
+  `{name}{arg_suffix}` key (no fixture asserts that key), and
+  the report's exempt set covers the well-known wrappers and
+  trait-bound names rather than the oracle's full exempt
+  union. The method alias uses the resolved opaque class
   name but falls back to the raw owner name for struct/enum
   owners whose rnx name differs from the owner segment.
 - Borrowed struct results (`&Named` without a Copy/Clone trait

@@ -4546,7 +4546,753 @@ fn sortedAbiUnsupported(items: Array<AbiUnsupportedItem>): Array<AbiUnsupportedI
     return out;
 }
 
-fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>): OpaqueCollect {
+export class AbiGenericDef {
+    let typeCount: Int;
+    let lifetimes: Int;
+    let doc: String;
+    let entryPath: Array<String>;
+    let params: Array<String>;
+
+    init(typeCount: Int, lifetimes: Int, doc: String, entryPath: Array<String>, params: Array<String>) {
+        this.typeCount = typeCount;
+        this.lifetimes = lifetimes;
+        this.doc = doc;
+        this.entryPath = entryPath;
+        this.params = params;
+    }
+}
+
+fn rustTextOf(ty: RnxTy): String? {
+    switch ty {
+        case.I8: return "i8";
+        case.I16: return "i16";
+        case.I32: return "i32";
+        case.I64: return "i64";
+        case.Isize: return "isize";
+        case.U8: return "u8";
+        case.U16: return "u16";
+        case.U32: return "u32";
+        case.U64: return "u64";
+        case.Usize: return "usize";
+        case.Bool: return "bool";
+        case.Char: return "char";
+        case.F32: return "f32";
+        case.F64: return "f64";
+        case.Str: return "str";
+        case.Unit: return "()";
+        case.Slice(inner):
+        let text = rustTextOf(inner);
+        if text == null {
+            return null;
+        }
+        return "[" + (text as String) + "]";
+        case.Array(inner, len):
+        let text = rustTextOf(inner);
+        if text == null {
+            return null;
+        }
+        return "[" + (text as String) + "; " + len.toString() + "]";
+        case.Vec(inner):
+        let text = rustTextOf(inner);
+        if text == null {
+            return null;
+        }
+        return "Vec<" + (text as String) + ">";
+        case.Option(inner):
+        let text = rustTextOf(inner);
+        if text == null {
+            return null;
+        }
+        return "Option<" + (text as String) + ">";
+        case.Result(okTy, errTy):
+        let okText = rustTextOf(okTy);
+        let errText = rustTextOf(errTy);
+        if okText == null || errText == null {
+            return null;
+        }
+        return "std::result::Result<" + (okText as String) + ", " + (errText as String) + ">";
+        case.Tuple(items):
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < items.length() {
+            let text = rustTextOf(items[i]);
+            if text == null {
+                return null;
+            }
+            parts.push(text as String);
+            i = i + 1;
+        }
+        let comma = parts.length() == 1? ",": "";
+        return "(" + parts.join(", ") + comma + ")";
+        case.Named(path, args):
+        let base = path.join("::");
+        if args.length() == 0 {
+            return base;
+        }
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < args.length() {
+            let text = rustTextOf(args[i]);
+            if text == null {
+                return null;
+            }
+            parts.push(text as String);
+            i = i + 1;
+        }
+        return base + "<" + parts.join(", ") + ">";
+        case.Ref(_, inner):
+        let text = rustTextOf(inner);
+        if text == null {
+            return null;
+        }
+        return "&" + (text as String);
+        case.Ptr(mutable, inner):
+        let text = rustTextOf(inner);
+        if text == null {
+            return null;
+        }
+        let prefix = mutable? "mut ": "const ";
+        return "*" + prefix + (text as String);
+        case.Assoc(selfTy, traitPath, traitArgs, assocName, args):
+        let base = rustTextOf(selfTy);
+        if base == null {
+            return null;
+        }
+        let traitText = "";
+        if traitPath.length() != 0 {
+            let parts: Array<String> = [];
+            let i = 0;
+            while i < traitArgs.length() {
+                let text = rustTextOf(traitArgs[i]);
+                if text == null {
+                    return null;
+                }
+                parts.push(text as String);
+                i = i + 1;
+            }
+            if parts.length() == 0 {
+                traitText = " as " + traitPath.join("::");
+            } else {
+                traitText = " as " + traitPath.join("::") + "<" + parts.join(", ") + ">";
+            }
+        }
+        let argsText = "";
+        if args.length() != 0 {
+            let parts: Array<String> = [];
+            let i = 0;
+            while i < args.length() {
+                let text = rustTextOf(args[i]);
+                if text == null {
+                    return null;
+                }
+                parts.push(text as String);
+                i = i + 1;
+            }
+            argsText = "<" + parts.join(", ") + ">";
+        }
+        return "<" + (base as String) + traitText + "::" + assocName + argsText + ">";
+        default: return null;
+    }
+}
+
+fn collectSigRefNamesInto(ty: RnxTy, out: Set<String>) {
+    switch ty {
+        case.Named(path, _):
+        if path.length() != 0 {
+            out.add(path[path.length() - 1]);
+        }
+        pass;
+        case.Ref(_, inner):
+        collectSigRefNamesInto(inner, out);
+        pass;
+        case.Ptr(_, inner):
+        collectSigRefNamesInto(inner, out);
+        pass;
+        case.Option(inner):
+        collectSigRefNamesInto(inner, out);
+        pass;
+        case.Vec(inner):
+        collectSigRefNamesInto(inner, out);
+        pass;
+        case.Slice(inner):
+        collectSigRefNamesInto(inner, out);
+        pass;
+        case.Future(inner):
+        collectSigRefNamesInto(inner, out);
+        pass;
+        case.Iterator(inner):
+        collectSigRefNamesInto(inner, out);
+        pass;
+        case.Result(okTy, errTy):
+        collectSigRefNamesInto(okTy, out);
+        collectSigRefNamesInto(errTy, out);
+        pass;
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            collectSigRefNamesInto(items[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.ImplTrait(_, _, bounds, _, _, target):
+        let bi = 0;
+        while bi < bounds.length() {
+            let ai = 0;
+            while ai < bounds[bi].args.length() {
+                collectSigRefNamesInto(bounds[bi].args[ai], out);
+                ai = ai + 1;
+            }
+            bi = bi + 1;
+        }
+        collectSigRefNamesInto(target, out);
+        pass;
+        case.Callback(_, inputs, output):
+        let i = 0;
+        while i < inputs.length() {
+            collectSigRefNamesInto(inputs[i], out);
+            i = i + 1;
+        }
+        if output != null {
+            collectSigRefNamesInto(output as RnxTy, out);
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn collectNamedByValueInto(ty: RnxTy, borrowed: Bool, out: Set<String>) {
+    switch ty {
+        case.Named(path, _):
+        if !borrowed && path.length() != 0 {
+            out.add(path[path.length() - 1]);
+        }
+        pass;
+        case.Ref(_, inner):
+        collectNamedByValueInto(inner, true, out);
+        pass;
+        case.Ptr(_, inner):
+        collectNamedByValueInto(inner, true, out);
+        pass;
+        case.Option(inner):
+        collectNamedByValueInto(inner, false, out);
+        pass;
+        case.Vec(inner):
+        collectNamedByValueInto(inner, false, out);
+        pass;
+        case.Slice(inner):
+        collectNamedByValueInto(inner, false, out);
+        pass;
+        case.Array(inner, _):
+        collectNamedByValueInto(inner, false, out);
+        pass;
+        case.Future(inner):
+        collectNamedByValueInto(inner, false, out);
+        pass;
+        case.Iterator(inner):
+        collectNamedByValueInto(inner, false, out);
+        pass;
+        case.Result(okTy, errTy):
+        collectNamedByValueInto(okTy, false, out);
+        collectNamedByValueInto(errTy, false, out);
+        pass;
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            collectNamedByValueInto(items[i], false, out);
+            i = i + 1;
+        }
+        pass;
+        case.Callback(_, inputs, output):
+        let i = 0;
+        while i < inputs.length() {
+            collectNamedByValueInto(inputs[i], false, out);
+            i = i + 1;
+        }
+        if output != null {
+            collectNamedByValueInto(output as RnxTy, false, out);
+        }
+        pass;
+        case.ImplTrait(_, _, bounds, _, _, target):
+        let bi = 0;
+        while bi < bounds.length() {
+            let ai = 0;
+            while ai < bounds[bi].args.length() {
+                collectNamedByValueInto(bounds[bi].args[ai], false, out);
+                ai = ai + 1;
+            }
+            bi = bi + 1;
+        }
+        collectNamedByValueInto(target, false, out);
+        pass;
+        default: pass;
+    }
+}
+
+fn containsText(list: Array<String>, want: String): Bool {
+    let i = 0;
+    while i < list.length() {
+        if list[i] == want {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn containsList(list: Array<Array<String>>, want: Array<String>): Bool {
+    let i = 0;
+    while i < list.length() {
+        if listEquals(list[i], want) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn normalizedArgList(types: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < types.length() {
+        out.push(lastSegOfText(types[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn normalizedArgKey(types: Array<String>): String {
+    return normalizedArgList(types).join("\u{1f}");
+}
+
+fn suffixForRustTypeOf(text: String): String {
+    let trimmed = text.trim();
+    let lt = trimmed.indexOf("<");
+    let base = lt >= 0? trimmed.slice(0, lt): trimmed;
+    let name = lastSegOfText(base);
+    let prim = primitiveTyText(name);
+    let out = prim != null? tySuffix(prim as RnxTy): plainSegment(name);
+    if lt >= 0 {
+        let gt = -1;
+        let i = 0;
+        while i < trimmed.length() {
+            if trimmed.slice(i, i + 1) == ">" {
+                gt = i;
+            }
+            i = i + 1;
+        }
+        let end = gt >= 0? gt: trimmed.length();
+        let parts = splitGenericArgsOf(trimmed.slice(lt + 1, end));
+        let pi = 0;
+        while pi < parts.length() {
+            out = out + suffixForRustTypeOf(parts[pi].trim());
+            pi = pi + 1;
+        }
+    }
+    return out;
+}
+
+fn isValidSeedTyOf(ty: RnxTy, defParams: Array<String>, genericParams: Set<String>, indexes: TypeIndexes): Bool {
+    let tag = tyTag(ty);
+    if tag >= 1 && tag <= 16 {
+        return true;
+    }
+    if tag == 19 || tag == 20 || tag == 21 {
+        return isValidSeedTyOf(innerOf(ty), defParams, genericParams, indexes);
+    }
+    if tag == 23 {
+        let items = tupleItemsOf(ty);
+        let i = 0;
+        while i < items.length() {
+            if !isValidSeedTyOf(items[i], defParams, genericParams, indexes) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if tag == 29 {
+        let path = namedPathOf(ty);
+        let short = path.length() != 0? path[path.length() - 1]: "";
+        if short.length() == 0 {
+            return false;
+        }
+        if containsText(defParams, short) || genericParams.has(short) {
+            return false;
+        }
+        if short.length() == 1 && short.charCodeAt(0) >= 65 && short.charCodeAt(0) <= 90 {
+            return false;
+        }
+        let args = namedArgsOf(ty);
+        let i = 0;
+        while i < args.length() {
+            if !isValidSeedTyOf(args[i], defParams, genericParams, indexes) {
+                return false;
+            }
+            i = i + 1;
+        }
+        let first = path.length() != 0? path[0]: "";
+        if first == "std" || first == "core" || first == "alloc" || first == "crate" {
+            return true;
+        }
+        return indexes.structFor(ty) != null || indexes.enumFor(ty) != null;
+    }
+    return false;
+}
+
+fn concreteArgsOf(args: Array<String>, defParams: Array<String>, genericParams: Set<String>, indexes: TypeIndexes, typeCount: Int): Bool {
+    if args.length() != typeCount {
+        return false;
+    }
+    let i = 0;
+    while i < args.length() {
+        let arg = args[i];
+        if arg.startsWith("'") {
+            return false;
+        }
+        let parsed = parseSubstituteTyText(arg);
+        if parsed == null || !isValidSeedTyOf(parsed as RnxTy, defParams, genericParams, indexes) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn namedArgsInto(ty: RnxTy, out: Map<String, Array<Array<String>>>) {
+    switch ty {
+        case.Named(path, args):
+        if path.length() > 1 {
+            let name = path[path.length() - 1];
+            let rendered: Array<String> = [];
+            let ok = true;
+            let i = 0;
+            while i < args.length() {
+                let text = rustTextOf(args[i]);
+                if text == null {
+                    ok = false;
+                    break;
+                }
+                rendered.push(text as String);
+                i = i + 1;
+            }
+            if ok {
+                let existing = out.get(name);
+                let entry = existing != null? existing as Array<Array<String>>: [];
+                let next: Array<Array<String>> = [];
+                let ei = 0;
+                while ei < entry.length() {
+                    next.push(entry[ei]);
+                    ei = ei + 1;
+                }
+                if !containsList(next, rendered) {
+                    next.push(rendered);
+                    out.set(name, next);
+                }
+            }
+        }
+        let i = 0;
+        while i < args.length() {
+            namedArgsInto(args[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.Ref(_, inner):
+        namedArgsInto(inner, out);
+        pass;
+        case.Ptr(_, inner):
+        namedArgsInto(inner, out);
+        pass;
+        case.Option(inner):
+        namedArgsInto(inner, out);
+        pass;
+        case.Vec(inner):
+        namedArgsInto(inner, out);
+        pass;
+        case.Slice(inner):
+        namedArgsInto(inner, out);
+        pass;
+        case.Array(inner, _):
+        namedArgsInto(inner, out);
+        pass;
+        case.Future(inner):
+        namedArgsInto(inner, out);
+        pass;
+        case.Iterator(inner):
+        namedArgsInto(inner, out);
+        pass;
+        case.Result(okTy, errTy):
+        namedArgsInto(okTy, out);
+        namedArgsInto(errTy, out);
+        pass;
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            namedArgsInto(items[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.ImplTrait(_, _, bounds, _, _, target):
+        let bi = 0;
+        while bi < bounds.length() {
+            let ai = 0;
+            while ai < bounds[bi].args.length() {
+                namedArgsInto(bounds[bi].args[ai], out);
+                ai = ai + 1;
+            }
+            bi = bi + 1;
+        }
+        namedArgsInto(target, out);
+        pass;
+        case.Callback(_, inputs, output):
+        let i = 0;
+        while i < inputs.length() {
+            namedArgsInto(inputs[i], out);
+            i = i + 1;
+        }
+        if output != null {
+            namedArgsInto(output as RnxTy, out);
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn genericDefFor(byId: Map<String, AbiGenericDef>, byName: Map<String, AbiGenericDef>, itemId: String, name: String): AbiGenericDef? {
+    if itemId.length() != 0 {
+        let hit = byId.get(itemId);
+        if hit != null {
+            return hit;
+        }
+    }
+    return byName.get(name);
+}
+
+fn registerOpaqueSpecialization(module: String, name: String, itemId: String, itemPath: Array<String>, doc: String, def: AbiGenericDef, genericParams: Set<String>, traitBoundNames: Set<String>, monomorphs: Array<Array<String>>, externalArgs: Map<String, Array<Array<String>>>, ownerNames: Set<String>, byValueNames: Set<String>, valueShapeNames: Set<String>, exemptNames: Set<String>, indexes: TypeIndexes, definedRustPaths: Map<String, String>, out: Map<String, OpaqueInfo>, opaqueById: Map<String, String>, unsupported: Array<AbiUnsupportedItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>) {
+    let typeCount = def.typeCount;
+    let lifetimes = def.lifetimes;
+    let path = def.entryPath.length() != 0? def.entryPath: itemPath;
+    let variantsTypes: Array<Array<String>> = [];
+    let variantsSuffix: Array<String> = [];
+    if typeCount == 0 {
+        variantsTypes.push([]);
+        variantsSuffix.push("");
+    } else {
+        let mi = 0;
+        while mi < monomorphs.length() {
+            if monomorphs[mi].length() == typeCount {
+                let sfx = "";
+                let ti = 0;
+                while ti < monomorphs[mi].length() {
+                    sfx = sfx + suffixForRustTypeOf(monomorphs[mi][ti]);
+                    ti = ti + 1;
+                }
+                variantsTypes.push(copyList(monomorphs[mi]));
+                variantsSuffix.push(sfx);
+            }
+            mi = mi + 1;
+        }
+        let extSets = externalArgs.get(name);
+        if extSets != null {
+            let sets = extSets as Array<Array<String>>;
+            let concrete: Array<Array<String>> = [];
+            let si = 0;
+            while si < sets.length() {
+                if concreteArgsOf(sets[si], def.params, genericParams, indexes, typeCount) {
+                    concrete.push(sets[si]);
+                }
+                si = si + 1;
+            }
+            if concrete.length() != 0 {
+                let wanted = new Set<String>();
+                let ci = 0;
+                while ci < concrete.length() {
+                    wanted.add(normalizedArgKey(concrete[ci]));
+                    ci = ci + 1;
+                }
+                let keptTypes: Array<Array<String>> = [];
+                let keptSuffix: Array<String> = [];
+                let vi = 0;
+                while vi < variantsTypes.length() {
+                    if wanted.has(normalizedArgKey(variantsTypes[vi])) {
+                        keptTypes.push(variantsTypes[vi]);
+                        keptSuffix.push(variantsSuffix[vi]);
+                    }
+                    vi = vi + 1;
+                }
+                variantsTypes = keptTypes;
+                variantsSuffix = keptSuffix;
+            }
+        }
+        if variantsTypes.length() == 0 {
+            extSets = externalArgs.get(name);
+            if extSets != null {
+                let sets = extSets as Array<Array<String>>;
+                let si = 0;
+                while si < sets.length() {
+                    if concreteArgsOf(sets[si], def.params, genericParams, indexes, typeCount) {
+                        let sfx = "";
+                        let ti = 0;
+                        while ti < sets[si].length() {
+                            sfx = sfx + suffixForRustTypeOf(sets[si][ti]);
+                            ti = ti + 1;
+                        }
+                        let entryTypes = copyList(sets[si]);
+                        let dup = false;
+                        let vi = 0;
+                        while vi < variantsTypes.length() {
+                            if variantsSuffix[vi] == sfx && listEquals(variantsTypes[vi], entryTypes) {
+                                dup = true;
+                            }
+                            vi = vi + 1;
+                        }
+                        if !dup {
+                            variantsTypes.push(entryTypes);
+                            variantsSuffix.push(sfx);
+                        }
+                    }
+                    si = si + 1;
+                }
+            }
+        }
+    }
+    if variantsTypes.length() == 0 && typeCount > 0 {
+        let isOwner = ownerNames.has(name);
+        let hasValueShape = valueShapeNames.has(name);
+        if !isOwner && !hasValueShape && !structs.has(name) && !enums.has(name) {
+            if !exemptNames.has(name) && (ownerNames.has(name) || byValueNames.has(name)) {
+                unsupported.push(new AbiUnsupportedItem([module], name, "generic opaque type has no monomorph binding for its " + typeCount.toString() + " type parameter(s)"));
+            }
+        }
+        return;
+    }
+    let dedupTypes: Array<Array<String>> = [];
+    let dedupSuffix: Array<String> = [];
+    let di = 0;
+    while di < variantsTypes.length() {
+        let prevDup = dedupTypes.length() != 0
+        && dedupSuffix[dedupSuffix.length() - 1] == variantsSuffix[di]
+        && listEquals(normalizedArgList(dedupTypes[dedupTypes.length() - 1]), normalizedArgList(variantsTypes[di]));
+        if !prevDup {
+            dedupTypes.push(variantsTypes[di]);
+            dedupSuffix.push(variantsSuffix[di]);
+        }
+        di = di + 1;
+    }
+    variantsTypes = dedupTypes;
+    variantsSuffix = dedupSuffix;
+    if variantsTypes.length() == 1 {
+        variantsSuffix = [""];
+    }
+    let facadeName = safeRnxName(rnxTypeName(name));
+    let finalDoc = doc.length() != 0? doc: def.doc;
+    let vix = 0;
+    while vix < variantsTypes.length() {
+        let types = variantsTypes[vix];
+        let suffix = variantsSuffix[vix];
+        let generics: Array<String> = [];
+        let li = 0;
+        while li < lifetimes {
+            generics.push("'static");
+            li = li + 1;
+        }
+        let ti = 0;
+        while ti < types.length() {
+            generics.push(types[ti]);
+            ti = ti + 1;
+        }
+        let unboundReason: String? = null;
+        let gi = 0;
+        while gi < generics.length() {
+            let arg = generics[gi];
+            if arg.startsWith("'") && arg != "'static" {
+                unboundReason = "unbound lifetime `" + arg + "`";
+                break;
+            }
+            if genericParams.has(arg) || containsText(def.params, arg) || (arg.length() == 1 && arg.charCodeAt(0) >= 65 && arg.charCodeAt(0) <= 90) {
+                unboundReason = "unbound generic parameter `" + arg + "`";
+                break;
+            }
+            gi = gi + 1;
+        }
+        let reason: String? = null;
+        if !traitBoundNames.has(name) && (genericParams.has(name) || (name.length() == 1 && name.charCodeAt(0) >= 65 && name.charCodeAt(0) <= 90)) {
+            reason = "unbound generic parameter `" + name + "`";
+        } else if unboundReason != null {
+            reason = unboundReason;
+        }
+        if reason != null {
+            unsupported.push(new AbiUnsupportedItem([module], name, "opaque type cannot be named in generated Rust: " + (reason as String)));
+            vix = vix + 1;
+            continue;
+        }
+        let classSuffix = suffix;
+        let qualified: Array<String> = [];
+        let qi = 0;
+        while qi < generics.length() {
+            let arg = generics[qi];
+            let short = lastSegOfText(arg);
+            let hit = definedRustPaths.get(short);
+            if hit == null {
+                let st = structs.get(short);
+                if st != null {
+                    hit = (st as StructInfo).rustPath;
+                }
+            }
+            if hit == null {
+                let en = indexes.enumFor(RnxTy.Named([short], []));
+                if en != null {
+                    hit = (en as EnumInfo).rustPath;
+                }
+            }
+            qualified.push(hit != null? hit as String: arg);
+            qi = qi + 1;
+        }
+        let genericText = qualified.length() == 0? "": "<" + qualified.join(", ") + ">";
+        let cleanParts: Array<String> = [module];
+        let cleaned = cleanPathList(path);
+        let cpi = 0;
+        while cpi < cleaned.length() {
+            cleanParts.push(cleaned[cpi]);
+            cpi = cpi + 1;
+        }
+        if cleanParts[cleanParts.length() - 1] == name {
+            let trimmedParts: Array<String> = [];
+            let tpi = 0;
+            while tpi < cleanParts.length() - 1 {
+                trimmedParts.push(cleanParts[tpi]);
+                tpi = tpi + 1;
+            }
+            cleanParts = trimmedParts;
+        }
+        cleanParts.push(name);
+        let publicLast = name;
+        let stem = symbolStemOf(cleanParts);
+        let rustParts: Array<String> = [];
+        let rpi = 0;
+        while rpi < cleanParts.length() - 1 {
+            rustParts.push(cleanParts[rpi]);
+            rpi = rpi + 1;
+        }
+        rustParts.push(publicLast + genericText);
+        let key = name + suffix;
+        if itemId.length() != 0 {
+            let byIdKey = tupleKey2(itemId, suffix);
+            if !opaqueById.has(byIdKey) {
+                opaqueById.set(byIdKey, key);
+            }
+        }
+        if out.has(key) {
+            vix = vix + 1;
+            continue;
+        }
+        let baseRnxName = safeRnxName(rnxTypeName(publicLast) + classSuffix);
+        let destroyAlias = "rust" + rnxTypeName(publicLast) + classSuffix + "Destroy";
+        out.set(key, new OpaqueInfo(baseRnxName, "crate::" + rustParts.join("::"), cleanParts, "rnx_" + stem + classSuffix + "_destroy", destroyAlias, finalDoc, false, facadeName, null, vix, copyList(types), copyList(def.params), false));
+        vix = vix + 1;
+    }
+}
+
+fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, monomorphs: Array<Array<String>>): OpaqueCollect {
     let out = new Map<String, OpaqueInfo>();
     let unsupported: Array<AbiUnsupportedItem> = [];
     let opaqueById = new Map<String, String>();
@@ -4576,6 +5322,210 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             bki = bki + 1;
         }
     }
+    let genericDefs = new Map<String, AbiGenericDef>();
+    let genericDefsById = new Map<String, AbiGenericDef>();
+    let ownerNames = new Set<String>();
+    let entryNames = new Set<String>();
+    let sigValueUsed = new Set<String>();
+    let valueShapeNames = new Set<String>();
+    let definedRustPaths = new Map<String, String>();
+    let externalArgs = new Map<String, Array<Array<String>>>();
+    let gdi = 0;
+    while gdi < items.length() {
+        let item = items[gdi];
+        gdi = gdi + 1;
+        let external = itemExternalCrate(item) != null;
+        if item.reachable {
+            if item.owner != null {
+                ownerNames.add(item.owner as String);
+                entryNames.add(item.owner as String);
+            }
+            if item.shape != null {
+                let tag = shapeTagOf(item.shape as TypeShape);
+                if (tag == 0 && shapeAllPublicOf(item.shape as TypeShape)) || tag == 2 {
+                    valueShapeNames.add(item.name);
+                }
+                if !external {
+                    let parts = cleanPathList(item.path);
+                    let qualifiedParts: Array<String> = [];
+                    if parts.length() == 0 || parts[0] != module {
+                        qualifiedParts.push(module);
+                    }
+                    let pp = 0;
+                    while pp < parts.length() {
+                        qualifiedParts.push(parts[pp]);
+                        pp = pp + 1;
+                    }
+                    if qualifiedParts[qualifiedParts.length() - 1] == item.name {
+                        let trimmedParts: Array<String> = [];
+                        let tpi = 0;
+                        while tpi < qualifiedParts.length() - 1 {
+                            trimmedParts.push(qualifiedParts[tpi]);
+                            tpi = tpi + 1;
+                        }
+                        qualifiedParts = trimmedParts;
+                    }
+                    qualifiedParts.push(item.name);
+                    definedRustPaths.set(item.name, "crate::" + qualifiedParts.join("::"));
+                }
+            }
+            if item.typedSignature != null {
+                let s = item.typedSignature as FnSig;
+                let pi = 0;
+                while pi < s.params.length() {
+                    collectNamedByValueInto(s.params[pi].ty, false, sigValueUsed);
+                    pi = pi + 1;
+                }
+                if s.result != null {
+                    collectNamedByValueInto(s.result as RnxTy, false, sigValueUsed);
+                }
+            }
+        }
+        if item.typedSignature != null {
+            let s = item.typedSignature as FnSig;
+            let pi = 0;
+            while pi < s.params.length() {
+                namedArgsInto(s.params[pi].ty, externalArgs);
+                collectSigRefNamesInto(s.params[pi].ty, entryNames);
+                pi = pi + 1;
+            }
+            if s.result != null {
+                namedArgsInto(s.result as RnxTy, externalArgs);
+                collectSigRefNamesInto(s.result as RnxTy, entryNames);
+            }
+        }
+        if !item.reachable {
+            continue;
+        }
+        if external {
+            let shapeExtOpaque = item.shape != null && shapeTagOf(item.shape as TypeShape) == 0 && !shapeAllPublicOf(item.shape as TypeShape);
+            if !shapeExtOpaque {
+                continue;
+            }
+        }
+        if item.implTrait != null || (item.owner == null && item.shape == null) {
+            continue;
+        }
+        let defName = item.owner != null? item.owner as String: item.name;
+        let typeCount: Int;
+        let defParams: Array<String>;
+        if item.shape != null {
+            defParams = shapeTypeParamsOf(item.shape as TypeShape);
+            typeCount = defParams.length();
+        } else {
+            defParams = item.typeParams;
+            typeCount = defParams.length();
+        }
+        if typeCount == 0 && item.genericLifetimes == 0 {
+            continue;
+        }
+        let def = new AbiGenericDef(typeCount, item.genericLifetimes, item.doc, copyList(item.path), copyList(defParams));
+        if !genericDefs.has(defName) {
+            genericDefs.set(defName, def);
+        }
+        let defId = item.ownerId != null? item.ownerId as String: item.itemId;
+        if defId.length() != 0 && !genericDefsById.has(defId) {
+            genericDefsById.set(defId, def);
+        }
+    }
+    let byValueNames = new Set<String>();
+    let usedKeys = sigValueUsed.sortedValues();
+    let uki = 0;
+    while uki < usedKeys.length() {
+        if entryNames.has(usedKeys[uki]) {
+            byValueNames.add(usedKeys[uki]);
+        }
+        uki = uki + 1;
+    }
+    let seedIndexes = new TypeIndexes(structs, enums, new Map<String, OpaqueInfo>());
+    let progress = true;
+    while progress {
+        progress = false;
+        let fi = 0;
+        while fi < items.length() {
+            let item = items[fi];
+            fi = fi + 1;
+            if !item.reachable || item.owner == null || item.typedSignature == null {
+                continue;
+            }
+            if item.fnTypeParams.length() != 0 || item.typeParams.length() == 0 {
+                continue;
+            }
+            let owner = item.owner as String;
+            let ownerSets = externalArgs.get(owner);
+            if ownerSets == null {
+                continue;
+            }
+            let sets: Array<Array<String>> = [];
+            let si = 0;
+            while si < (ownerSets as Array<Array<String>>).length() {
+                sets.push((ownerSets as Array<Array<String>>)[si]);
+                si = si + 1;
+            }
+            let s = item.typedSignature as FnSig;
+            let sj = 0;
+            while sj < sets.length() {
+                let args = sets[sj];
+                sj = sj + 1;
+                if !concreteArgsOf(args, item.typeParams, genericParams, seedIndexes, item.typeParams.length()) {
+                    continue;
+                }
+                let probeArgs = new Map<String, Array<Array<String>>>();
+                let pi = 0;
+                while pi < s.params.length() {
+                    let cloned = substituteTyText(s.params[pi].ty, item.typeParams, args);
+                    namedArgsInto(cloned, probeArgs);
+                    pi = pi + 1;
+                }
+                if s.result != null {
+                    let cloned = substituteTyText(s.result as RnxTy, item.typeParams, args);
+                    namedArgsInto(cloned, probeArgs);
+                }
+                let tkeys = probeArgs.sortedKeys();
+                let tki = 0;
+                while tki < tkeys.length() {
+                    let target = tkeys[tki];
+                    let existing = externalArgs.get(target);
+                    let next: Array<Array<String>> = [];
+                    if existing != null {
+                        let ei = 0;
+                        while ei < (existing as Array<Array<String>>).length() {
+                            next.push((existing as Array<Array<String>>)[ei]);
+                            ei = ei + 1;
+                        }
+                    }
+                    let added = false;
+                    let tsets = (probeArgs.get(target) as Array<Array<String>>);
+                    let sti = 0;
+                    while sti < tsets.length() {
+                        if !containsList(next, tsets[sti]) {
+                            next.push(tsets[sti]);
+                            added = true;
+                        }
+                        sti = sti + 1;
+                    }
+                    externalArgs.set(target, next);
+                    if added {
+                        progress = true;
+                    }
+                    tki = tki + 1;
+                }
+            }
+        }
+    }
+    let exemptNames = new Set<String>();
+    let knownWrappers = ["Box", "Arc", "Rc", "Vec", "Option", "Result"];
+    let wki = 0;
+    while wki < knownWrappers.length() {
+        exemptNames.add(knownWrappers[wki]);
+        wki = wki + 1;
+    }
+    let tbKeys = traitBoundNames.sortedValues();
+    let tbk = 0;
+    while tbk < tbKeys.length() {
+        exemptNames.add(tbKeys[tbk]);
+        tbk = tbk + 1;
+    }
     let ii = 0;
     while ii < items.length() {
         let item = items[ii];
@@ -4588,8 +5538,16 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                 unsupported.push(new AbiUnsupportedItem([module], item.name, "opaque type cannot be named in generated Rust: unbound generic parameter `" + item.name + "`"));
                 continue;
             }
+            let def = genericDefFor(genericDefsById, genericDefs, item.itemId, item.name);
+            if def != null && ((def as AbiGenericDef).typeCount != 0 || (def as AbiGenericDef).lifetimes != 0) {
+                registerOpaqueSpecialization(module, item.name, item.itemId, item.path, item.doc, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptNames, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums);
+                continue;
+            }
             if item.itemId.length() != 0 {
-                opaqueById.set(item.itemId, item.name);
+                let byIdKey = tupleKey2(item.itemId, "");
+                if !opaqueById.has(byIdKey) {
+                    opaqueById.set(byIdKey, item.name);
+                }
                 let defLast = item.rustDefPath.length() != 0? item.rustDefPath[item.rustDefPath.length() - 1]: "";
                 if defLast != item.name && item.rustDefPath.length() != 0 {
                     let cleanParts: Array<String> = [module];
@@ -4638,8 +5596,17 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         if knownStruct != null || knownEnum != null {
             continue;
         }
+        let def = genericDefFor(genericDefsById, genericDefs, item.ownerId != null? item.ownerId as String: "", owner);
+        if def != null && ((def as AbiGenericDef).typeCount != 0 || (def as AbiGenericDef).lifetimes != 0) {
+            let oid = item.ownerId != null? item.ownerId as String: "";
+            registerOpaqueSpecialization(module, owner, oid, item.path, "", def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptNames, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums);
+            continue;
+        }
         if item.ownerId != null && (item.ownerId as String).length() != 0 {
-            opaqueById.set(item.ownerId as String, owner);
+            let byIdKey = tupleKey2(item.ownerId as String, "");
+            if !opaqueById.has(byIdKey) {
+                opaqueById.set(byIdKey, owner);
+            }
         }
         if out.has(owner) {
             continue;
@@ -8474,14 +9441,23 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         let ownerStruct = findStructByRnx(structs, safeRnxName(owner));
         let ownerEnum = findEnumByName(enums, owner);
         let ownerOpaque: OpaqueInfo? = null;
-        if item.ownerId != null && opaqueById.has(item.ownerId as String) {
-            ownerOpaque = opaques.get(opaqueById.get(item.ownerId as String) as String);
+        if item.ownerId != null {
+            let byIdKey = opaqueById.get(tupleKey2(item.ownerId as String, displayName));
+            if byIdKey == null {
+                byIdKey = opaqueById.get(tupleKey2(item.ownerId as String, ""));
+            }
+            if byIdKey != null {
+                ownerOpaque = opaques.get(byIdKey as String);
+            }
         }
         if ownerOpaque == null && item.rustDefPath.length() != 0 {
             ownerOpaque = findOpaquePathHit(opaques, item.rustDefPath, []);
         }
         if ownerOpaque == null {
             ownerOpaque = indexes.opaqueFor(RnxTy.Named([owner], []));
+        }
+        if ownerOpaque == null {
+            ownerOpaque = opaques.get(owner + displayName);
         }
         let ownerHasShape = ownerStruct != null || ownerEnum != null || (ownerOpaque != null && (ownerOpaque as OpaqueInfo).modulePath.length() != 0 && indexes.structs.get(owner) != null);
         if ownerStruct != null || ownerEnum != null {
@@ -8633,7 +9609,12 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
         }
     }
     let symbol = "rnx_" + symbolPathParts.join("_") + "_" + item.name + displayName;
-    let rnxName = rnxSuffixedName;
+    let rnxName: String;
+    if ownerName != null {
+        rnxName = item.name == "wrap"? "wrapPtr": rnxFunctionName(item.name);
+    } else {
+        rnxName = rnxSuffixedName;
+    }
     let alias = "";
     if ownerName != null {
         let aliasClass: String? = ownerName;
@@ -8641,6 +9622,9 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             aliasClass = loweredOwner;
         }
         alias = "rust" + (aliasClass as String) + capitalizeWord(rnxName);
+        if displayName.length() != 0 {
+            alias = alias + displayName;
+        }
     } else {
         alias = "rust" + capitalizeWord(rnxName);
     }
@@ -10841,7 +11825,7 @@ export class AbiPromisePair {
 fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, hints: AbiState?, asyncPromise: Bool, emitTrailing: Bool, traits: Array<TraitDef>?, externals: Map<String, String>?, constructors: Map<String, Map<String, String>>?, methods: Map<String, Map<String, String>>?): AbiPromisePair {
     let enums = collectEnums(module, items);
     let structsPair = collectStructs(module, items, monomorphs, enums);
-    let opaqueCollect = collectOpaques(module, items, structsPair.structs, enums);
+    let opaqueCollect = collectOpaques(module, items, structsPair.structs, enums, monomorphs);
     let opaques = opaqueCollect.opaques;
     let fns: Array<BridgeFn> = [];
     let unsupported: Array<AbiUnsupportedItem> = [];
@@ -10984,7 +11968,16 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
             let owner = item.owner as String;
             let idRescue = false;
             if item.ownerId != null {
-                idRescue = opaqueCollect.opaqueById.has(item.ownerId as String);
+                let idPrefix = tupleKey2(item.ownerId as String, "");
+                let idKeys = opaqueCollect.opaqueById.sortedKeys();
+                let iki = 0;
+                while iki < idKeys.length() {
+                    if idKeys[iki].startsWith(idPrefix) {
+                        idRescue = true;
+                        break;
+                    }
+                    iki = iki + 1;
+                }
             }
             let pathRescue = findOpaquePathHit(opaques, item.rustDefPath, []) != null;
             let nameRescue = false;

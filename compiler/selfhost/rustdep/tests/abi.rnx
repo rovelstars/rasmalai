@@ -257,7 +257,7 @@ test fn lowersOpaqueHandles() {
     let pair = lowerItems("probe", [method], []);
     assert(pair.unsupported.length() == 0, "no unsupported");
     assert(pair.fns.length() == 2, "method plus destroy");
-    let opaques = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>()).opaques;
+    let opaques = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), []).opaques;
     assert(opaques.has("StagingBelt"), "opaque registered");
 }
 
@@ -2237,6 +2237,42 @@ test fn blanketOwnerIdRescueKeepsTraitMethodPastTheDropGate() {
     method.typedSignature = sig([], named("String"));
     let pair = lowerItems("probe", [widget, method], [["f32"]]);
     assert(!unsupportedHas(pair, "trait method dropped"), "owner-id rescue: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn genericOpaqueWithoutMonomorphIsReported() {
+    let holder = item("Holder", "", "", RustItemKind.Function);
+    holder.typedSignature = new FnSig([new NamedTy("value", RnxTy.Named(["Box2"], [named("I32")]))], RnxTy.I32);
+    let box2 = item("Box2", "", "", RustItemKind.Struct);
+    box2.path = ["probe"];
+    box2.rustDefPath = ["probe"];
+    box2.shape = TypeShape.Struct(["T"], [new NamedTy("v", named("T"))], false);
+    let pair = lowerItems("probe", [box2, holder], []);
+    let named = false;
+    let i = 0;
+    while i < pair.unsupported.length() {
+        let u = pair.unsupported[i];
+        if u.name == "Box2" && u.reason.contains("no monomorph binding") {
+            named = true;
+        }
+        i = i + 1;
+    }
+    assert(named, "Box2 carries the report: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn duplicateGenericSuffixesCollapseToTheBaseClass() {
+    let ty = item("Style", "", "", RustItemKind.Struct);
+    ty.path = ["Style"];
+    ty.shape = TypeShape.Struct(["S"], [], false);
+    let constructor = item("new", "", "", RustItemKind.Method);
+    constructor.owner = "Style";
+    constructor.path = ["Style"];
+    constructor.typeParams = ["S"];
+    constructor.isGeneric = true;
+    constructor.typedSignature = sig([], named("Self"));
+    let pair = lowerItems("probe", [ty, constructor], [["String"], ["std::string::String"]]);
+    let classes = classDeclarations(pair.opaques, pair.fns, pair.enums, pair.structs);
+    assert(classes.contains("export class Style \{"), "base class: " + classes);
+    assert(!classes.contains("export class StyleString"), "no suffixed class: " + classes);
 }
 
 test fn callbackParamsMixedWithDataParamsNeedMonomorphBinding() {

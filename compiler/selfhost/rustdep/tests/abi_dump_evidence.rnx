@@ -1492,6 +1492,15 @@ fn cat3OpaqueStruct(name: String, path: String, defPath: String, allPublic: Bool
     return it;
 }
 
+fn cat3GenericOpaqueStruct(name: String, path: String, defPath: String, typeParams: Array<String>): RustItem {
+    let it = item(name, "", "", RustItemKind.Struct, null, null);
+    it.path = [path];
+    it.rustDefPath = [defPath];
+    it.shape = TypeShape.Struct(typeParams, [], false);
+    it.reachable = true;
+    return it;
+}
+
 fn cat3StructItem(name: String, module: String, fields: Array<NamedTy>, allPublic: Bool): RustItem {
     let it = item(name, "", "", RustItemKind.Struct, null, null);
     it.path = [module, name];
@@ -1850,6 +1859,28 @@ fn cat3CasesFor(which: String): Array<String> {
         method.implTrait = "probe::Maker";
         method.ownerId = "0:88";
         out.push(cat3ModuleDump("blanketownerid", "probe", [widget, method], [], [["f32"]], null));
+    } else if which == "genericowner" {
+        let line = cat3GenericOpaqueStruct("Line", "probe::Line", "probe::Line", ["T"]);
+        let method = item("make", "", "", RustItemKind.Method, "Line", sig([], named("String")));
+        method.typeParams = ["T"];
+        method.isGeneric = true;
+        method.implTrait = "probe::Maker";
+        out.push(cat3ModuleDump("genericowner", "probe", [line, method], [], [["f32"]], null));
+    } else if which == "genericsuffix" {
+        let line = cat3GenericOpaqueStruct("Line", "probe::Line", "probe::Line", ["T"]);
+        let method = item("make", "", "", RustItemKind.Method, "Line", sig([], named("String")));
+        method.typeParams = ["T"];
+        method.isGeneric = true;
+        method.implTrait = "probe::Maker";
+        out.push(cat3ModuleDump("genericsuffix", "probe", [line, method], [], [["f32"], ["String"]], null));
+    } else if which == "genericnolmono" {
+        let holder = item("Holder", "", "", RustItemKind.Function, null, sig([new NamedTy("value", named("Box2"))], RnxTy.I32));
+        holder.typedSignature = new FnSig([new NamedTy("value", RnxTy.Named(["Box2"], [named("I32")]))], RnxTy.I32);
+        let box2 = item("Box2", "", "", RustItemKind.Struct, null, null);
+        box2.path = ["probe"];
+        box2.rustDefPath = ["probe"];
+        box2.shape = TypeShape.Struct(["T"], [new NamedTy("v", named("T"))], false);
+        out.push(cat3ModuleDump("genericnolmono", "probe", [box2, holder], [], [], null));
     }
     return out;
 }
@@ -1859,7 +1890,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);
