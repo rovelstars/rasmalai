@@ -30193,3 +30193,556 @@ export class RtLoweringFileTable {
         return new RtLoweringFilePlan(2, 2, cache, 1);
     }
 }
+
+// Phase 10bf decision pocket for the net-trio admission layer
+// and rnx_dns_lookup_start (reactor.rs net_connect_start,
+// connect_to_addr, net_listener_bind_inner, bind_reuseport,
+// net_listener_accept_start, dns_lookup_start, resolve_host,
+// port_u16), transcribed branch for branch over RtReactorSim.
+// Substrate outcomes Rust would get from the OS (IpAddr parse,
+// to_socket_addrs scan, TcpStream::connect, mio register,
+// TcpListener::bind, the reuseport libc steps, accept, the DNS
+// worker queue, lock poisoning) arrive as scripted parameters,
+// the 10v shape. The fd ledger models fd ownership: Rust holds
+// each stream/listener in the reactor tables, and a drop on the
+// register-fail, lock-poison, and bind-fail paths closes the fd
+// (ledger why codes: 1 register-fail drop, 2 lock-poison drop,
+// 3 bind-step close, 4 table drop on failed register in the DNS
+// connect job). Execution wrappers are NOT landed: a wrapper
+// over libc would own fds the Rust reactor never registered,
+// so poll_step, try_request, TLS sessions, and cancel_task_on
+// in the same process could not see them (split-brain, the 10be
+// gate). See the README 10bf section.
+export class RtLoweringNetRes {
+    let ok: Bool;
+    let text: String;
+    let ip: String;
+
+    init(okIn: Bool, textIn: String, ipIn: String) {
+        this.ok = okIn;
+        this.text = textIn;
+        this.ip = ipIn;
+    }
+}
+
+export class RtLoweringNet {
+    let sim: RtReactorSim;
+    let fdIds: Array<Int>;
+    let fdKinds: Array<Int>;
+    let fdOwners: Array<Int>;
+    let fdClosed: Array<Bool>;
+    let fdWhys: Array<Int>;
+    let nextFd: Int;
+
+    init(simIn: RtReactorSim) {
+        this.sim = simIn;
+        this.fdIds = [];
+        this.fdKinds = [];
+        this.fdOwners = [];
+        this.fdClosed = [];
+        this.fdWhys = [];
+        this.nextFd = 100;
+    }
+
+    static fn portOk(port: Int): Bool {
+        return port >= 0 && port <= 65535;
+    }
+
+    static fn portText(port: Int): String {
+        return "invalid port `" + port.toString() + "`";
+    }
+
+    static fn addrText(ip: String, port: Int): String {
+        if ip.indexOf(":") >= 0 {
+            return "[" + ip + "]:" + port.toString();
+        }
+        return ip + ":" + port.toString();
+    }
+
+    static fn isIpv4Text(host: String): Bool {
+        let parts: Int = 0;
+        let digits: Int = 0;
+        let val: Int = 0;
+        let leadingZero: Bool = false;
+        let i: Int = 0;
+        while i <= host.length() {
+            if i == host.length() {
+                if digits == 0 || leadingZero || val > 255 || parts != 3 {
+                    return false;
+                }
+                return true;
+            }
+            let c: Int = host.charCodeAt(i);
+            i = i + 1;
+            if c == 46 {
+                if digits == 0 || leadingZero || val > 255 || parts > 2 {
+                    return false;
+                }
+                parts = parts + 1;
+                digits = 0;
+                val = 0;
+                leadingZero = false;
+            } else if c >= 48 && c <= 57 {
+                if digits == 1 && val == 0 {
+                    leadingZero = true;
+                }
+                val = (val * 10) + (c - 48);
+                digits = digits + 1;
+                if digits > 3 {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static fn resolvePlan(host: String, litHas: Bool, litIp: String, scanErrHas: Bool, scanErr: String, firstHas: Bool, firstIp: String, firstV4: Bool, v4Has: Bool, v4Ip: String): RtLoweringNetRes {
+        if litHas {
+            return new RtLoweringNetRes(true, "", litIp);
+        }
+        if scanErrHas {
+            return new RtLoweringNetRes(false, "cannot resolve `" + host + "`: " + scanErr, "");
+        }
+        if v4Has {
+            return new RtLoweringNetRes(true, "", v4Ip);
+        }
+        if firstHas {
+            return new RtLoweringNetRes(true, "", firstIp);
+        }
+        return new RtLoweringNetRes(false, "cannot resolve `" + host + "`", "");
+    }
+
+    fn fdOpen(kind: Int): Int {
+        let fd: Int = this.nextFd;
+        this.nextFd = this.nextFd + 1;
+        this.fdIds.push(fd);
+        this.fdKinds.push(kind);
+        this.fdOwners.push(0 - 1);
+        this.fdClosed.push(false);
+        this.fdWhys.push(0);
+        return fd;
+    }
+
+    fn fdClose(fd: Int, why: Int): Void {
+        let i: Int = 0;
+        while i < this.fdIds.length() {
+            if this.fdIds[i] == fd {
+                this.fdClosed[i] = true;
+                this.fdWhys[i] = why;
+                return;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn fdSetOwner(fd: Int, owner: Int): Void {
+        let i: Int = 0;
+        while i < this.fdIds.length() {
+            if this.fdIds[i] == fd {
+                this.fdOwners[i] = owner;
+                return;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn fdOfHandle(handle: Int): Int {
+        let i: Int = 0;
+        while i < this.fdIds.length() {
+            if this.fdOwners[i] == handle && !this.fdClosed[i] {
+                return this.fdIds[i];
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn fdLiveCount(): Int {
+        let n: Int = 0;
+        let i: Int = 0;
+        while i < this.fdIds.length() {
+            if !this.fdClosed[i] {
+                n = n + 1;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn fdDump(): String {
+        let s: String = "";
+        let i: Int = 0;
+        while i < this.fdIds.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            let cl: Int = 0;
+            if this.fdClosed[i] {
+                cl = 1;
+            }
+            s = s + this.fdIds[i].toString() + ",k" + this.fdKinds[i].toString() + ",o" + this.fdOwners[i].toString() + ",c" + cl.toString() + ",w" + this.fdWhys[i].toString();
+            i = i + 1;
+        }
+        return s;
+    }
+
+    fn markWriteWatch(handle: Int): Void {
+        let at: Int = this.sim.socketIndex(handle);
+        if at >= 0 {
+            this.sim.sockets[at].writeWatch = true;
+        }
+    }
+
+    fn connectIp(ip: String, port: Int, connectOk: Bool, connectErr: String, regOk: Bool, regErr: String): Int {
+        if !RtLoweringNet.portOk(port) {
+            this.sim.lastErr = RtLoweringNet.portText(port);
+            return 0 - 1;
+        }
+        let addr: String = RtLoweringNet.addrText(ip, port);
+        if !connectOk {
+            this.sim.lastErr = "connect `" + addr + "` failed: " + connectErr;
+            return 0 - 1;
+        }
+        let fd: Int = this.fdOpen(1);
+        let handle: Int = this.sim.allocHandle();
+        let token: Int = this.sim.tokenTake();
+        if !regOk {
+            this.sim.tokenRecycle(token);
+            this.sim.lastErr = "reactor register failed: " + regErr;
+            this.fdClose(fd, 1);
+            return 0 - 1;
+        }
+        this.sim.registerSocket(handle, token);
+        this.markWriteWatch(handle);
+        this.fdSetOwner(fd, handle);
+        return handle;
+    }
+
+    fn connectNamedStart(port: Int, submitOk: Bool, submitErr: String): Int {
+        let handle: Int = this.sim.allocHandle();
+        this.sim.pendingDnsInsert(handle);
+        if !submitOk {
+            this.sim.pendingDnsFail(handle, "DNS worker spawn failed: " + submitErr);
+        }
+        return handle;
+    }
+
+    fn connectNamedFail(handle: Int, msg: String): Void {
+        this.sim.pendingDnsFail(handle, msg);
+        this.sim.events.push("wake");
+    }
+
+    fn connectNamedJob(handle: Int, port: Int, resolveOk: Bool, ip: String, reason: String, connectOk: Bool, connectErr: String, regOk: Bool, regErr: String, lockOk: Bool): Void {
+        if !resolveOk {
+            this.connectNamedFail(handle, reason);
+            return;
+        }
+        if !RtLoweringNet.portOk(port) {
+            this.connectNamedFail(handle, RtLoweringNet.portText(port));
+            return;
+        }
+        let addr: String = RtLoweringNet.addrText(ip, port);
+        if !connectOk {
+            this.connectNamedFail(handle, "connect `" + addr + "` failed: " + connectErr);
+            return;
+        }
+        let fd: Int = this.fdOpen(1);
+        let token: Int = this.sim.tokenTake();
+        if !lockOk {
+            this.sim.tokenRecycle(token);
+            this.fdClose(fd, 2);
+            this.connectNamedFail(handle, "connect `" + addr + "` failed: reactor lock poisoned");
+            return;
+        }
+        this.sim.registerSocket(handle, token);
+        this.markWriteWatch(handle);
+        this.fdSetOwner(fd, handle);
+        if !regOk {
+            let at: Int = this.sim.socketIndex(handle);
+            if at >= 0 {
+                this.sim.removeSocketAt(at);
+            }
+            this.sim.tokenClear(token);
+            this.sim.pendingDnsInsert(handle);
+            this.sim.pendingDnsFail(handle, "reactor register failed: " + regErr);
+            this.fdClose(fd, 4);
+            this.sim.events.push("wake");
+            return;
+        }
+        this.sim.pendingDnsRemove(handle);
+        this.sim.events.push("wake");
+    }
+
+    fn listenerBind(reusePort: Bool, resolveOk: Bool, ip: String, reason: String, port: Int, bindOk: Bool, bindErr: String, failStep: Int, regOk: Bool, regErr: String): Int {
+        if !resolveOk {
+            this.sim.lastErr = reason;
+            return 0 - 1;
+        }
+        if !RtLoweringNet.portOk(port) {
+            this.sim.lastErr = RtLoweringNet.portText(port);
+            return 0 - 1;
+        }
+        let addr: String = RtLoweringNet.addrText(ip, port);
+        if !bindOk {
+            if reusePort && failStep > 1 {
+                let fd0: Int = this.fdOpen(2);
+                this.fdClose(fd0, 3);
+            }
+            this.sim.lastErr = "bind `" + addr + "` failed: " + bindErr;
+            return 0 - 1;
+        }
+        let fd: Int = this.fdOpen(2);
+        let handle: Int = this.sim.allocHandle();
+        let token: Int = this.sim.tokenTake();
+        if !regOk {
+            this.sim.tokenRecycle(token);
+            this.sim.lastErr = "reactor register failed: " + regErr;
+            this.fdClose(fd, 1);
+            return 0 - 1;
+        }
+        this.sim.registerListener(handle, token);
+        this.fdSetOwner(fd, handle);
+        return handle;
+    }
+
+    fn acceptStart(handle: Int, pend: Int, acceptErrHas: Bool, acceptErr: String, streamRegOk: Bool, enqueueOk: Bool): Int {
+        let lat: Int = this.sim.listenerIndex(handle);
+        if lat < 0 {
+            return 0 - 1;
+        }
+        if this.sim.listeners[lat].closed {
+            return 0 - 1;
+        }
+        let lis = this.sim.listeners[lat];
+        lis.pend = pend;
+        lis.acceptErrHas = acceptErrHas;
+        lis.acceptErr = acceptErr;
+        lis.regOk = streamRegOk;
+        let created: Bool = pend > 0 && !acceptErrHas;
+        let res = this.sim.tryAccept(handle, this.sim.currentReactorId);
+        if res.has {
+            if created {
+                let fd: Int = this.fdOpen(3);
+                if res.result > 0 {
+                    this.fdSetOwner(fd, res.result);
+                } else {
+                    this.fdClose(fd, 1);
+                }
+            }
+            return res.result;
+        }
+        let slotId: Int = this.sim.allocSlot();
+        let slotIdx: Int = this.sim.newSlot();
+        this.sim.insertParked(slotId, handle, slotIdx);
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_ACCEPT, 0, [], slotIdx, 0, 0, 0, false, 0, this.sim.currentReactorId);
+        this.sim.queuePush(req);
+        if !enqueueOk {
+            return 0 - 1;
+        }
+        this.sim.wakeIfIdle();
+        return 0 - slotId;
+    }
+
+    fn dnsStart(host: String, litHas: Bool, ip: String, submitOk: Bool, submitErr: String, lockOk: Bool): Int {
+        let slotId: Int = this.sim.allocSlot();
+        let slotIdx: Int = this.sim.newSlot();
+        if litHas {
+            this.sim.slotComplete(slotIdx, 0);
+            if lockOk {
+                let rec = new RtReactorDnsRec(slotId, slotIdx, host);
+                rec.ipHas = true;
+                rec.ip = ip;
+                this.sim.dnsRecs.push(rec);
+            }
+            return slotId;
+        }
+        if lockOk {
+            this.sim.dnsRecs.push(new RtReactorDnsRec(slotId, slotIdx, host));
+        }
+        if !submitOk {
+            let at: Int = this.sim.dnsIndexOf(slotId);
+            if at >= 0 {
+                let rec2 = this.sim.dnsRecs[at];
+                rec2.errHas = true;
+                rec2.err = "DNS worker spawn failed: " + submitErr;
+                this.sim.slotComplete(rec2.slotIdx, 0 - 1);
+            }
+        }
+        return slotId;
+    }
+
+    fn dnsJob(slotId: Int, ok: Bool, ip: String, reason: String): Int {
+        return this.sim.dnsComplete(slotId, ok, ip, reason);
+    }
+
+    fn pendText(handle: Int): String {
+        let at: Int = this.sim.pendingDnsIndex(handle);
+        if at < 0 {
+            return "absent";
+        }
+        if this.sim.pdHasMsg[at] {
+            return this.sim.pdMsgs[at];
+        }
+        return "none";
+    }
+
+    fn dnsText(slotId: Int): String {
+        let at: Int = this.sim.dnsIndexOf(slotId);
+        if at < 0 {
+            return "absent";
+        }
+        let rec = this.sim.dnsRecs[at];
+        let ipText: String = "~";
+        if rec.ipHas {
+            ipText = rec.ip;
+        }
+        let errText: String = "~";
+        if rec.errHas {
+            errText = rec.err;
+        }
+        return ipText + "/" + errText + "/r" + this.sim.slotResult(rec.slotIdx).toString();
+    }
+
+    fn line(prefix: String, ret: Int, extra: String): String {
+        return prefix + " ret=" + ret.toString() + " nh=" + this.sim.nextHandle.toString() + " ns=" + this.sim.nextSlot.toString() + " tokN=" + this.sim.tokNext.toString() + " tokF=" + this.sim.tokenFreeCount().toString() + " alive=" + this.fdLiveCount().toString() + " last=" + this.sim.lastErr + " extra=" + extra + " fd=" + this.fdDump() + " ev=" + this.sim.eventDump();
+    }
+
+    static fn dumpTextNext(): String {
+        let parts: Array<String> = [];
+        let ports: Array<Int> = [0, 1, 80, 65535, 65536, 0 - 1, 9223372036854775807];
+        let pi: Int = 0;
+        while pi < ports.length() {
+            let okTxt: String = "bad";
+            if RtLoweringNet.portOk(ports[pi]) {
+                okTxt = "ok";
+            }
+            parts.push("port p=" + ports[pi].toString() + " r=" + okTxt + " t=" + RtLoweringNet.portText(ports[pi]));
+            pi = pi + 1;
+        }
+        let hosts: Array<String> = ["127.0.0.1", "0.0.0.0", "255.255.255.255", "01.2.3.4", "256.1.1.1", "1.2.3", "1.2.3.4.5", "localhost", "127.0.0.1 "];
+        let hi: Int = 0;
+        while hi < hosts.length() {
+            let v4Txt: String = "no";
+            if RtLoweringNet.isIpv4Text(hosts[hi]) {
+                v4Txt = "yes";
+            }
+            parts.push("v4 h=" + hosts[hi] + " r=" + v4Txt);
+            hi = hi + 1;
+        }
+        parts.push("addr4 t=" + RtLoweringNet.addrText("127.0.0.1", 80));
+        parts.push("addr6 t=" + RtLoweringNet.addrText("::1", 443));
+        let r1 = RtLoweringNet.resolvePlan("example.test", true, "93.184.216.34", false, "", false, "", false, false, "");
+        parts.push("resolve lit ok=" + rtReactorBit(r1.ok).toString() + " ip=" + r1.ip + " t=" + r1.text);
+        let r2 = RtLoweringNet.resolvePlan("nope.test", false, "", true, "Name or service not known", false, "", false, false, "");
+        parts.push("resolve err ok=" + rtReactorBit(r2.ok).toString() + " ip=" + r2.ip + " t=" + r2.text);
+        let r3 = RtLoweringNet.resolvePlan("v6only.test", false, "", false, "", true, "2001:db8::1", false, false, "");
+        parts.push("resolve v6first ok=" + rtReactorBit(r3.ok).toString() + " ip=" + r3.ip + " t=" + r3.text);
+        let r4 = RtLoweringNet.resolvePlan("mixed.test", false, "", false, "", true, "2001:db8::1", false, true, "192.0.2.7");
+        parts.push("resolve v4wins ok=" + rtReactorBit(r4.ok).toString() + " ip=" + r4.ip + " t=" + r4.text);
+        let r5 = RtLoweringNet.resolvePlan("empty.test", false, "", false, "", false, "", false, false, "");
+        parts.push("resolve empty ok=" + rtReactorBit(r5.ok).toString() + " ip=" + r5.ip + " t=" + r5.text);
+        let sim = new RtReactorSim(1);
+        let net = new RtLoweringNet(sim);
+        let c1: Int = net.connectIp("127.0.0.1", 8080, true, "", true, "");
+        parts.push(net.line("connip ok", c1, "-"));
+        let c2: Int = net.connectIp("127.0.0.1", 65536, true, "", true, "");
+        parts.push(net.line("connip badport", c2, "-"));
+        let c3: Int = net.connectIp("127.0.0.1", 9, false, "Connection refused (os error 111)", true, "");
+        parts.push(net.line("connip connfail", c3, "-"));
+        let c4: Int = net.connectIp("10.0.0.1", 9, true, "", false, "Too many open files (os error 24)");
+        parts.push(net.line("connip regfail", c4, "-"));
+        let c5: Int = net.connectIp("10.0.0.2", 9, true, "", true, "");
+        parts.push(net.line("connip reuse", c5, "-"));
+        let h1: Int = net.connectNamedStart(80, true, "");
+        parts.push(net.line("connstart ok", h1, "pend=" + net.pendText(h1)));
+        net.connectNamedJob(h1, 80, false, "", "cannot resolve `example.test`: Name or service not known", true, "", true, "", true);
+        parts.push(net.line("connjob resolvefail", 0 - 999, "pend=" + net.pendText(h1)));
+        let h2: Int = net.connectNamedStart(70000, true, "");
+        net.connectNamedJob(h2, 70000, true, "192.0.2.1", "", true, "", true, "", true);
+        parts.push(net.line("connjob badport", h2, "pend=" + net.pendText(h2)));
+        let h3: Int = net.connectNamedStart(9, true, "");
+        net.connectNamedJob(h3, 9, true, "192.0.2.2", "", false, "Connection refused (os error 111)", true, "", true);
+        parts.push(net.line("connjob connfail", h3, "pend=" + net.pendText(h3)));
+        let h4: Int = net.connectNamedStart(9, true, "");
+        net.connectNamedJob(h4, 9, true, "192.0.2.3", "", true, "", true, "", false);
+        parts.push(net.line("connjob lockpoison", h4, "pend=" + net.pendText(h4)));
+        let h5: Int = net.connectNamedStart(9, true, "");
+        net.connectNamedJob(h5, 9, true, "192.0.2.4", "", true, "", false, "Invalid argument (os error 22)", true);
+        parts.push(net.line("connjob regfail", h5, "pend=" + net.pendText(h5)));
+        let h6: Int = net.connectNamedStart(443, true, "");
+        net.connectNamedJob(h6, 443, true, "192.0.2.5", "", true, "", true, "", true);
+        parts.push(net.line("connjob ok", h6, "pend=" + net.pendText(h6)));
+        let h7: Int = net.connectNamedStart(443, false, "Resource temporarily unavailable (os error 11)");
+        parts.push(net.line("connstart submitfail", h7, "pend=" + net.pendText(h7)));
+        let b1: Int = net.listenerBind(false, false, "", "cannot resolve `nope.test`: Name or service not known", 80, true, "", 0, true, "");
+        parts.push(net.line("bind resolvefail", b1, "-"));
+        let b2: Int = net.listenerBind(false, true, "127.0.0.1", "", 0 - 1, true, "", 0, true, "");
+        parts.push(net.line("bind badport", b2, "-"));
+        let b3: Int = net.listenerBind(false, true, "127.0.0.1", "", 8080, false, "Address already in use (os error 98)", 0, true, "");
+        parts.push(net.line("bind miofail", b3, "-"));
+        let b4: Int = net.listenerBind(true, true, "127.0.0.1", "", 8081, false, "Permission denied (os error 13)", 3, true, "");
+        parts.push(net.line("bind reusefail", b4, "-"));
+        let b5: Int = net.listenerBind(true, true, "127.0.0.1", "", 8082, true, "", 0, true, "");
+        parts.push(net.line("bind reuseok", b5, "-"));
+        let b6: Int = net.listenerBind(false, true, "127.0.0.1", "", 8083, true, "", 0, false, "Too many open files (os error 24)");
+        parts.push(net.line("bind regfail", b6, "-"));
+        let b7: Int = net.listenerBind(false, true, "::1", "", 8084, true, "", 0, true, "");
+        parts.push(net.line("bind v6ok", b7, "-"));
+        let a0: Int = net.acceptStart(424242, 1, false, "", true, true);
+        parts.push(net.line("accept missing", a0, "-"));
+        let a1: Int = net.acceptStart(b5, 0, false, "", true, true);
+        parts.push(net.line("accept parked", a1, "-"));
+        let a2: Int = net.acceptStart(b5, 1, false, "", true, true);
+        parts.push(net.line("accept immediate", a2, "fdof=" + net.fdOfHandle(a2).toString()));
+        let a3: Int = net.acceptStart(b5, 1, true, "Too many open files (os error 24)", true, true);
+        parts.push(net.line("accept err", a3, "-"));
+        let a4: Int = net.acceptStart(b5, 1, false, "", false, true);
+        parts.push(net.line("accept regfail", a4, "-"));
+        let a5: Int = net.acceptStart(b5, 0, false, "", true, false);
+        parts.push(net.line("accept enqueuefail", a5, "-"));
+        let s1: Int = net.dnsStart("127.0.0.1", true, "127.0.0.1", true, "", true);
+        parts.push(net.line("dnsstart lit", s1, "dns=" + net.dnsText(s1)));
+        let s2: Int = net.dnsStart("::1", true, "::1", true, "", false);
+        parts.push(net.line("dnsstart litlockfail", s2, "dns=" + net.dnsText(s2) + " get=" + sim.dnsGet(s2)));
+        let s3: Int = net.dnsStart("example.test", false, "", true, "", true);
+        let j3: Int = net.dnsJob(s3, true, "93.184.216.34", "");
+        parts.push(net.line("dnsjob ok", j3, "dns=" + net.dnsText(s3)));
+        let s4: Int = net.dnsStart("nope.test", false, "", true, "", true);
+        let j4: Int = net.dnsJob(s4, false, "", "cannot resolve `nope.test`: Name or service not known");
+        parts.push(net.line("dnsjob err", j4, "dns=" + net.dnsText(s4)));
+        let s5: Int = net.dnsStart("slow.test", false, "", false, "Resource temporarily unavailable (os error 11)", true);
+        parts.push(net.line("dnsstart submitfail", s5, "dns=" + net.dnsText(s5)));
+        let s6: Int = net.dnsStart("race.test", false, "", true, "", true);
+        sim.bindDns(s6, 77);
+        sim.cancelTaskOn(77);
+        let j6: Int = net.dnsJob(s6, true, "192.0.2.9", "");
+        parts.push(net.line("dnsjob cancelrace", j6, "dns=" + net.dnsText(s6) + " get=" + sim.dnsGet(s6)));
+        let s7: Int = net.dnsStart("gone.test", false, "", true, "", true);
+        let g7: String = sim.dnsGet(s7);
+        let j7: Int = net.dnsJob(s7, true, "192.0.2.10", "");
+        parts.push(net.line("dnsjob gonerace", j7, "earlyget=" + g7 + " dns=" + net.dnsText(s7)));
+        sim.nextHandle = 4294967295;
+        let c6: Int = net.connectIp("127.0.0.1", 1, true, "", true, "");
+        parts.push(net.line("connip wrapa", c6, "-"));
+        let c7: Int = net.connectIp("127.0.0.1", 1, true, "", true, "");
+        parts.push(net.line("connip wrapb", c7, "-"));
+        return parts.join("\n") + "\n";
+    }
+}
+
+// Phase 10bf: the DNS-only slice of the net admission pocket,
+// named separately in the README verdict. Its decisions are
+// the dnsStart/dnsJob pair above plus the worker-queue shape
+// (one global FIFO worker thread "rnx-dns", jobs run
+// catch-unwind, cancel lands only through the OpSlot).
+export class RtLoweringDns {
+    static fn workerShape(): String {
+        return "one-global-fifo-worker=rnx-dns queue=vecdeque catchunwind=1 spawnfail=slot-err";
+    }
+
+    static fn parkTimeoutMs(): Int {
+        return 5000;
+    }
+}

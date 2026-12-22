@@ -1,0 +1,199 @@
+//! Phase 10bf directed tests: RtLoweringNet admission
+//! decisions transcribed from reactor.rs (port_u16,
+//! resolve_host, connect_to_addr, the DNS connect job,
+//! net_listener_bind_inner plus bind_reuseport steps,
+//! net_listener_accept_start over try_accept,
+//! dns_lookup_start plus the DNS job), over RtReactorSim
+//! with scripted substrate outcomes and the fd ledger.
+import {
+    RtLoweringNet,
+    RtLoweringDns,
+    RtReactorSim
+} from "../lib";
+
+test fn loweringNetPortAndAddr(): Void {
+    assert(RtLoweringNet.portOk(0) && RtLoweringNet.portOk(65535), "port bounds ok");
+    assert(!RtLoweringNet.portOk(65536) && !RtLoweringNet.portOk(0 - 1), "port bounds bad");
+    assert(RtLoweringNet.portText(65536) == "invalid port `65536`", "port text verbatim");
+    assert(RtLoweringNet.portText(0 - 9223372036854775807 - 1) == "invalid port `-9223372036854775808`", "port text min");
+    assert(RtLoweringNet.addrText("127.0.0.1", 80) == "127.0.0.1:80", "addr v4");
+    assert(RtLoweringNet.addrText("::1", 443) == "[::1]:443", "addr v6 bracketed");
+    assert(RtLoweringNet.addrText("2001:db8::1", 9) == "[2001:db8::1]:9", "addr v6 long");
+}
+
+test fn loweringNetIpv4LiteralRule(): Void {
+    assert(RtLoweringNet.isIpv4Text("127.0.0.1"), "v4 plain");
+    assert(RtLoweringNet.isIpv4Text("0.0.0.0"), "v4 zeros");
+    assert(RtLoweringNet.isIpv4Text("255.255.255.255"), "v4 max");
+    assert(!RtLoweringNet.isIpv4Text("01.2.3.4"), "v4 leading zero rejected");
+    assert(!RtLoweringNet.isIpv4Text("00.0.0.0"), "v4 double zero rejected");
+    assert(!RtLoweringNet.isIpv4Text("256.1.1.1"), "v4 over 255 rejected");
+    assert(!RtLoweringNet.isIpv4Text("1.2.3"), "v4 three parts rejected");
+    assert(!RtLoweringNet.isIpv4Text("1.2.3.4.5"), "v4 five parts rejected");
+    assert(!RtLoweringNet.isIpv4Text("localhost"), "name rejected");
+    assert(!RtLoweringNet.isIpv4Text("127.0.0.1 "), "trailing space rejected");
+    assert(!RtLoweringNet.isIpv4Text("1..2.3"), "empty part rejected");
+    assert(!RtLoweringNet.isIpv4Text(""), "empty rejected");
+}
+
+test fn loweringNetResolvePlanOrder(): Void {
+    let lit = RtLoweringNet.resolvePlan("h", true, "10.0.0.1", true, "ignored", false, "", false, false, "");
+    assert(lit.ok && lit.ip == "10.0.0.1", "literal short circuits scan");
+    let err = RtLoweringNet.resolvePlan("nope.test", false, "", true, "Name or service not known", false, "", false, false, "");
+    assert(!err.ok && err.text == "cannot resolve `nope.test`: Name or service not known", "scan error text");
+    let v6only = RtLoweringNet.resolvePlan("h", false, "", false, "", true, "2001:db8::1", false, false, "");
+    assert(v6only.ok && v6only.ip == "2001:db8::1", "first addr when no v4");
+    let mixed = RtLoweringNet.resolvePlan("h", false, "", false, "", true, "2001:db8::1", false, true, "192.0.2.7");
+    assert(mixed.ok && mixed.ip == "192.0.2.7", "first v4 wins over earlier v6");
+    let empty = RtLoweringNet.resolvePlan("empty.test", false, "", false, "", false, "", false, false, "");
+    assert(!empty.ok && empty.text == "cannot resolve `empty.test`", "empty scan text without colon");
+}
+
+test fn loweringNetConnectIpAllocOrder(): Void {
+    let sim = new RtReactorSim(1);
+    let net = new RtLoweringNet(sim);
+    let badPort: Int = net.connectIp("127.0.0.1", 65536, true, "", true, "");
+    assert(badPort == 0 - 1 && sim.nextHandle == 1 && sim.tokNext == 1, "bad port allocates nothing");
+    assert(sim.lastErr == "invalid port `65536`", "bad port last error");
+    let connFail: Int = net.connectIp("127.0.0.1", 9, false, "Connection refused (os error 111)", true, "");
+    assert(connFail == 0 - 1 && sim.nextHandle == 1 && sim.tokNext == 1, "connect fail allocates nothing");
+    assert(sim.lastErr == "connect `127.0.0.1:9` failed: Connection refused (os error 111)", "connect fail text");
+    let regFail: Int = net.connectIp("10.0.0.1", 9, true, "", false, "Too many open files (os error 24)");
+    assert(regFail == 0 - 1 && sim.nextHandle == 2, "register fail leaks the handle counter");
+    assert(sim.lastErr == "reactor register failed: Too many open files (os error 24)", "register fail text");
+    assert(sim.tokenFreeCount() == 1 && net.fdLiveCount() == 0, "token recycled and fd closed");
+    let ok: Int = net.connectIp("10.0.0.2", 9, true, "", true, "");
+    assert(ok == 4294967298, "next handle after leaked one");
+    assert(sim.tokenFreeCount() == 0 && sim.tokenGetRes(1).has && sim.tokenGetRes(1).handle == ok, "recycled token reused LIFO");
+    assert(net.fdOfHandle(ok) == 101 && net.fdLiveCount() == 1, "fd owned by handle");
+    let at: Int = sim.socketIndex(ok);
+    assert(at >= 0 && sim.sockets[at].writeWatch, "connect socket write watch on");
+}
+
+test fn loweringNetConnectNamedJobPaths(): Void {
+    let sim = new RtReactorSim(1);
+    let net = new RtLoweringNet(sim);
+    let h1: Int = net.connectNamedStart(80, true, "");
+    assert(h1 == 4294967297 && net.pendText(h1) == "none", "named start pends none");
+    net.connectNamedJob(h1, 80, false, "", "cannot resolve `example.test`: Name or service not known", true, "", true, "", true);
+    assert(net.pendText(h1) == "cannot resolve `example.test`: Name or service not known", "resolve fail lands in pending");
+    assert(sim.tokNext == 1 && net.fdLiveCount() == 0, "resolve fail allocates no token or fd");
+    let h2: Int = net.connectNamedStart(70000, true, "");
+    net.connectNamedJob(h2, 70000, true, "192.0.2.1", "", true, "", true, "", true);
+    assert(net.pendText(h2) == "invalid port `70000`", "job port check after resolve");
+    let h3: Int = net.connectNamedStart(9, true, "");
+    net.connectNamedJob(h3, 9, true, "192.0.2.3", "", true, "", true, "", false);
+    assert(net.pendText(h3) == "connect `192.0.2.3:9` failed: reactor lock poisoned", "lock poison text");
+    assert(sim.tokenFreeCount() == 1 && net.fdLiveCount() == 0, "lock poison recycles token closes fd");
+    let h4: Int = net.connectNamedStart(9, true, "");
+    net.connectNamedJob(h4, 9, true, "192.0.2.4", "", true, "", false, "Invalid argument (os error 22)", true);
+    assert(net.pendText(h4) == "reactor register failed: Invalid argument (os error 22)", "job register fail text");
+    assert(sim.socketIndex(h4) < 0 && net.fdLiveCount() == 0, "job register fail drops row and fd");
+    let h5: Int = net.connectNamedStart(443, true, "");
+    net.connectNamedJob(h5, 443, true, "192.0.2.5", "", true, "", true, "", true);
+    assert(net.pendText(h5) == "absent" && sim.socketIndex(h5) >= 0, "job ok clears pending installs row");
+    assert(net.fdOfHandle(h5) >= 0 && net.fdLiveCount() == 1, "job ok fd live");
+    let h6: Int = net.connectNamedStart(443, false, "Resource temporarily unavailable (os error 11)");
+    assert(net.pendText(h6) == "DNS worker spawn failed: Resource temporarily unavailable (os error 11)", "spawn fail text at start");
+    assert(sim.eventDump().split(",").length() == 5, "five wakes from five job completions");
+}
+
+test fn loweringNetListenerBindPaths(): Void {
+    let sim = new RtReactorSim(1);
+    let net = new RtLoweringNet(sim);
+    let r1: Int = net.listenerBind(false, false, "", "cannot resolve `nope.test`: Name or service not known", 80, true, "", 0, true, "");
+    assert(r1 == 0 - 1 && sim.nextHandle == 1 && sim.lastErr == "cannot resolve `nope.test`: Name or service not known", "bind resolve fail first");
+    let r2: Int = net.listenerBind(false, true, "127.0.0.1", "", 0 - 1, true, "", 0, true, "");
+    assert(r2 == 0 - 1 && sim.nextHandle == 1 && sim.lastErr == "invalid port `-1`", "bind port fail second");
+    let r3: Int = net.listenerBind(false, true, "127.0.0.1", "", 8080, false, "Address already in use (os error 98)", 0, true, "");
+    assert(r3 == 0 - 1 && sim.nextHandle == 1 && sim.lastErr == "bind `127.0.0.1:8080` failed: Address already in use (os error 98)", "mio bind fail text");
+    let r4: Int = net.listenerBind(true, true, "127.0.0.1", "", 8081, false, "Permission denied (os error 13)", 1, true, "");
+    assert(r4 == 0 - 1 && net.fdLiveCount() == 0 && net.fdDump() == "", "reuseport socket step fail opens no fd");
+    let r5: Int = net.listenerBind(true, true, "127.0.0.1", "", 8081, false, "Permission denied (os error 13)", 4, true, "");
+    assert(r5 == 0 - 1 && net.fdDump() == "100,k2,o-1,c1,w3", "reuseport bind step closes fd");
+    let ok: Int = net.listenerBind(true, true, "127.0.0.1", "", 8082, true, "", 0, true, "");
+    assert(ok == 4294967297 && sim.listenerIndex(ok) >= 0, "reuse bind installs listener");
+    let regFail: Int = net.listenerBind(false, true, "127.0.0.1", "", 8083, true, "", 0, false, "Too many open files (os error 24)");
+    assert(regFail == 0 - 1 && sim.nextHandle == 3 && sim.tokenFreeCount() == 1, "bind register fail leaks handle recycles token");
+    assert(sim.lastErr == "reactor register failed: Too many open files (os error 24)", "bind register text");
+}
+
+test fn loweringNetAcceptStartPaths(): Void {
+    let sim = new RtReactorSim(1);
+    let net = new RtLoweringNet(sim);
+    let lis: Int = net.listenerBind(false, true, "127.0.0.1", "", 9000, true, "", 0, true, "");
+    let missing: Int = net.acceptStart(424242, 1, false, "", true, true);
+    assert(missing == 0 - 1 && sim.nextSlot == 2, "missing listener allocates no slot");
+    let parked: Int = net.acceptStart(lis, 0, false, "", true, true);
+    assert(parked == 0 - 4294967298, "parked returns negative slot id");
+    assert(sim.parkedWait(0 - parked) == 0 - 1, "parked wait modeled result before completion");
+    let imm: Int = net.acceptStart(lis, 1, false, "", true, true);
+    assert(imm > 0 && sim.socketIndex(imm) >= 0, "immediate accept installs stream");
+    let sat: Int = sim.socketIndex(imm);
+    assert(!sim.sockets[sat].writeWatch, "accepted stream write watch off unlike connect");
+    assert(net.fdOfHandle(imm) >= 0, "accepted fd owned");
+    let errAcc: Int = net.acceptStart(lis, 1, true, "Too many open files (os error 24)", true, true);
+    assert(errAcc == 0 - 1 && sim.lastErr == "accept failed: Too many open files (os error 24)", "accept error is fatal not parked");
+    assert(sim.nextSlot == 3, "accept error allocates no slot");
+    let regAcc: Int = net.acceptStart(lis, 1, false, "", false, true);
+    assert(regAcc == 0 - 1 && sim.lastErr == "reactor register failed", "accept register fail text has no colon");
+    assert(net.fdLiveCount() == 2, "accepted fd closed on register fail");
+    let enqFail: Int = net.acceptStart(lis, 0, false, "", true, false);
+    assert(enqFail == 0 - 1 && sim.nextSlot == 4, "enqueue fail consumes slot id");
+    assert(sim.bindSlotTask(4294967299, 5) == 0, "enqueue fail parked row remains bound");
+}
+
+test fn loweringDnsStartJobAndRaces(): Void {
+    let sim = new RtReactorSim(1);
+    let net = new RtLoweringNet(sim);
+    let lit: Int = net.dnsStart("127.0.0.1", true, "127.0.0.1", true, "", true);
+    assert(lit == 4294967298 && net.dnsText(lit) == "127.0.0.1/~/r0", "literal dns completes inline");
+    assert(sim.dnsGet(lit) == "127.0.0.1" && net.dnsText(lit) == "absent", "dns get removes row");
+    let litLock: Int = net.dnsStart("::1", true, "::1", true, "", false);
+    assert(litLock == 4294967299 && net.dnsText(litLock) == "absent", "literal lock fail consumes slot no row");
+    assert(sim.dnsWait(litLock) == 0 - 1 && sim.dnsError(litLock) == "DNS resolution failed", "missing row wait and error defaults");
+    let named: Int = net.dnsStart("example.test", false, "", true, "", true);
+    let jobOk: Int = net.dnsJob(named, true, "93.184.216.34", "");
+    assert(jobOk == 0 && net.dnsText(named) == "93.184.216.34/~/r0", "dns job ok");
+    let bad: Int = net.dnsStart("nope.test", false, "", true, "", true);
+    let jobErr: Int = net.dnsJob(bad, false, "", "cannot resolve `nope.test`: Name or service not known");
+    assert(jobErr == 0 - 1, "dns job err returns -1");
+    assert(net.dnsText(bad) == "~/DNS resolution failed for host `nope.test`: cannot resolve `nope.test`: Name or service not known/r-1", "dns job err text wraps reason");
+    let spawnFail: Int = net.dnsStart("slow.test", false, "", false, "Resource temporarily unavailable (os error 11)", true);
+    assert(net.dnsText(spawnFail) == "~/DNS worker spawn failed: Resource temporarily unavailable (os error 11)/r-1", "dns spawn fail completes slot");
+    let race: Int = net.dnsStart("race.test", false, "", true, "", true);
+    sim.bindDns(race, 77);
+    let changed: Int = sim.cancelTaskOn(77);
+    assert(changed >= 1, "cancel finds dns slot");
+    let raceJob: Int = net.dnsJob(race, true, "192.0.2.9", "");
+    assert(raceJob == 0 && net.dnsText(race) == "192.0.2.9/~/r-4", "cancelled dns job still lands ip result -4");
+    assert(sim.dnsGet(race) == "192.0.2.9", "cancelled dns ip still readable");
+    let gone: Int = net.dnsStart("gone.test", false, "", true, "", true);
+    assert(sim.dnsGet(gone) == "", "early get returns empty");
+    assert(net.dnsJob(gone, true, "192.0.2.10", "") == 0 - 1, "job after get finds no row");
+    let late: Int = net.dnsStart("late.test", false, "", true, "", true);
+    sim.dnsComplete(late, true, "192.0.2.11", "");
+    assert(sim.bindDns(late, 88) == 0, "bind dns after done");
+    assert(sim.eventDump().indexOf("sig:88:0") >= 0, "late bind signals done slot");
+}
+
+test fn loweringNetHandleWrapEdge(): Void {
+    let sim = new RtReactorSim(1);
+    let net = new RtLoweringNet(sim);
+    sim.nextHandle = 4294967295;
+    let a: Int = net.connectIp("127.0.0.1", 1, true, "", true, "");
+    assert(a == 8589934591, "handle at local max");
+    let b: Int = net.connectIp("127.0.0.1", 1, true, "", true, "");
+    assert(b == 4294967296, "handle local wraps to zero under the 32 bit mask");
+    assert(sim.nextHandle == 4294967297, "counter itself never wraps");
+    sim.nextSlot = 4294967295;
+    let s1: Int = net.dnsStart("127.0.0.1", true, "127.0.0.1", true, "", true);
+    assert(s1 == 8589934591, "slot at local max");
+    let s2: Int = net.dnsStart("127.0.0.1", true, "127.0.0.1", true, "", true);
+    assert(s2 == 4294967296, "slot local wraps mask");
+}
+
+test fn loweringDnsWorkerShape(): Void {
+    assert(RtLoweringDns.workerShape().indexOf("rnx-dns") >= 0, "single named worker");
+    assert(RtLoweringDns.parkTimeoutMs() == 5000, "park timeout five seconds");
+}

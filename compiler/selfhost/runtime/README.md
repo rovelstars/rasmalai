@@ -13117,3 +13117,278 @@ records, the remaining one being dns.
 Recommended next slice: `rnx_dns_lookup_start` and
 the reactor request-table pocket, or the net trio
 binding class behind it.
+
+## Slice 10bf: net-trio and dns admission pocket landed; wrappers deferred on reactor split-brain
+
+Survey of `compiler/runtime/src/reactor.rs` (3,377 lines) and
+`native/net.rs` (165 lines) at HEAD da83b0d0, for the four
+exports `rnx_net_connect_start`, `rnx_net_listener_bind`
+(the plain bind; the reuseport record is the already-landed
+direct wrapper), `rnx_net_listener_accept_start`, and
+`rnx_dns_lookup_start`. The 10v `RtReactorSim` already models
+the request table below this layer (poll batches, queues,
+parked slots, the DNS entry rows); this slice pockets the
+admission layer above it that 10v did not reach.
+
+### Consumer, token, and fd map
+
+Every consumer of reactor tokens and fds, from the Rust text:
+
+- `poll_step` is the only reader of mio readiness. It maps
+  each event token through `token_map` to a handle and calls
+  `retry_handle`, which runs `process_pending` over that
+  handle's queued requests, then expires deadlines. An fd
+  the Rust registry never registered produces no event and
+  no retry, ever.
+- `try_request` consumes the `SocketEntry` behind a handle:
+  Connect reads `take_error` and `peer_addr`, Read and Write
+  move bytes through the stream and the read/write buffers,
+  and `flush_entry_write` plus `set_write_watch` reregister
+  write interest.
+- `try_accept` consumes the `ListenerEntry`: it accepts on
+  the mio listener, allocates the stream handle and token in
+  the target reactor, inserts the row with write watch off
+  and READABLE interest (connect uses watch on and
+  READABLE|WRITABLE), and registers the new stream.
+- `cancel_task_on` scans parked slots, DNS entries, deadline
+  ops, and queued requests for a task match, marks the slot
+  tombstone, and cancels each match. `OpSlot.complete` on a
+  cancelled slot settles to -4 without signaling, and
+  `bind_task` late-signals a done non-cancelled slot.
+- The close paths own the fds. `net_close` removes the table
+  row, flushes, deregisters, completes queued requests -1,
+  then clears the token; the `TcpStream` drops with the last
+  entry clone. `net_listener_close` deregisters the listener,
+  completes queued and parked requests -1, then clears the
+  token. Register failures drop the just-created stream or
+  listener (closing the fd) and either recycle the unused
+  token (connect and bind: `recycle_unused`) or clear it
+  (the DNS connect job and `try_accept`: `token_map.clear`,
+  which also pushes the token onto the free list).
+- TLS sessions sit in the same tables by handle, and
+  `insert_tls_session` rewrites the handle's tokens, so a
+  wrapper-owned handle would also be invisible to TLS.
+- Allocation is unbounded and ordered. Reactor ids start at
+  1; per reactor, handles start at 1, slots at 2, and mio
+  tokens at 1 (`WAKE_TOKEN` 0 is reserved and never
+  allocated). Handles and slots pack as `(id << 32) |
+  (local & 0xFFFFFFFF)`, so the local counter wraps through
+  the mask with no cap and no exhaustion error, while the
+  token counter is a plain `usize` with LIFO free-list reuse
+  bounding it by the peak concurrent count. The order per
+  path matters and is pinned by the pocket: connect
+  allocates handle then token only after a successful
+  connect, and a register failure leaks the handle counter;
+  the DNS connect job allocates the handle at start, then
+  the token only after connect succeeds inside the job, and
+  inserts the row before registering; bind allocates handle
+  then token only after a successful bind; accept allocates
+  the stream handle then the token inside `try_accept`, or
+  a slot only on the WouldBlock park path; dns lookup
+  allocates the slot first on both the literal and the
+  named path.
+- DNS runs on one global lazy worker thread named `rnx-dns`
+  over a FIFO queue, one job at a time, each job wrapped in
+  `catch_unwind`. A spawn failure can only happen when the
+  queue is first built; the lookup then completes its slot
+  -1 with `DNS worker spawn failed: {e}`, and the connect
+  job writes the same text into `pending_dns`. Cancellation
+  of a DNS slot does not stop the job: the job still writes
+  the entry ip or error, and the complete settles to -4.
+  A `dns_lookup_get` or `dns_lookup_error` removes the row,
+  so a job that finishes afterwards finds no entry and
+  changes nothing.
+- The interpreter dispatch in `machine/builtin.rs` calls the
+  same `net_*` and `dns_*` impls directly. That is compiler
+  process state, and handles never cross into a linked
+  product, so it sets the same named limit as 10bb and 10be.
+
+### Per-symbol substrate verdicts
+
+- `rnx_net_connect_start`: deferred. A libc wrapper would
+  create a nonblocking fd the Rust registry cannot see, so
+  `poll_step` retries, `try_request` connect outcomes, TLS
+  connect over the handle, and `cancel_task_on` queue
+  matches would all miss it in a mixed link. The immediate
+  error texts also live in Rust state a wrapper cannot
+  write: the per-reactor last error (`connect \`{addr}\`
+  failed: {e}`, `reactor register failed: {e}`) and, on the
+  DNS path, the `pending_dns` message.
+- `rnx_net_listener_bind`: deferred, same split-brain. The
+  plain bind is mio `TcpListener::bind` plus register with
+  READABLE interest. The reuseport wrapper that already
+  landed is direct-class only: it returns the raw fd, not a
+  reactor handle, and its own header names that divergence,
+  so it is not a precedent for a drop-in lowering wrapper.
+- `rnx_net_listener_accept_start`: deferred, hardest of the
+  four. The listener fd itself lives inside the Rust
+  `ListenerEntry`, so a wrapper cannot even call `accept` on
+  it. The park path registers the slot in Rust parked state
+  and enqueues an Accept request the Rust poll loop retries
+  on listener-token events; a wrapper-owned parked slot
+  would never complete. A fatal accept error returns -1
+  (never parks), and a poisoned queue lock still consumes
+  the slot id and leaves the parked row behind.
+- `rnx_dns_lookup_start`: deferred as a wrapper, landed as
+  decisions. There is no fd coupling, but there is Rust
+  state coupling: the slot counter, the `dns` entry table
+  the cancel scan and the get/error row removals read, and
+  the single FIFO worker whose ordering and thread identity
+  a per-lookup wrapper thread would change.
+
+No substrate export set was landed in this slice. The
+blocker is not one missing entry in the 10at verdict shape;
+it is the set below (the 10bb io_pretty shape: propose the
+exact surface, land it in a parent-decided runtime slice),
+plus freestanding twins and `host_exports.txt` entries per
+name:
+
+- `__rnx_reactor_adopt_fd(fd: i64, kind: i64) -> i64`, kind
+  1 stream (READABLE|WRITABLE, write watch on), 2 listener
+  (READABLE), 3 accepted stream (READABLE, watch off). It
+  allocates the handle and token in the current reactor,
+  registers the fd, inserts the row and token map, and on
+  register failure recycles the token, sets the last error
+  `reactor register failed: {e}` Rust-side, and returns -1.
+  The caller keeps no ownership after a successful adopt.
+- `__rnx_reactor_note_error(msg: *const u8) -> Void`, setting
+  the current reactor last error (the bind resolve and port
+  arms, and the wrapper-side connect and bind failure texts).
+- `__rnx_dns_resolve_ip(host: *const u8) -> *mut u8`, running
+  `resolve_host` and returning `alloc_str` of the ip, or
+  null with the reason left for `__rnx_reactor_note_error`
+  to carry (read once by the caller, since the note is
+  take-on-read state).
+- `__rnx_dns_entry_start() -> i64`, allocating the slot and
+  inserting the empty DNS entry; and
+  `__rnx_dns_entry_complete(slot: i64, ip: *const u8,
+  err: *const u8) -> i64`, writing the fields and completing
+  0 or -1 (-1 when the row is gone). The wrapper job still
+  needs the one global FIFO worker to stay truthful, so
+  either the wrapper submits to a Rust-side queue export or
+  the accepted limit (thread per lookup, no FIFO ordering)
+  is named in that slice.
+
+With the adopt entry alone, connect and bind wrappers over
+libc nonblocking sockets become truthful (mixed-link poll
+retries then see the fd through the Rust registry). Accept
+additionally needs the parked-queue admission above, which
+is the Rust `net_listener_accept_start` body itself, so an
+accept wrapper adds nothing until the listener row and its
+fd are wrapper-owned end to end.
+
+### Landed pocket
+
+`RtLoweringNet` (plus `RtLoweringNetRes` and the `RtLoweringDns`
+shape record) appended to `lib.rnx` (+553 lines): `portOk` and
+`portText` transcribe `port_u16`; `addrText` formats the
+SocketAddr text (v6 bracketed); `isIpv4Text` is the strict
+Rust v4 literal rule (four decimal parts, no leading zeros);
+`resolvePlan` transcribes the `resolve_host` scan order
+(literal first, scan error as `cannot resolve \`{host}\`: {e}`,
+first IPv4 wins over an earlier IPv6, else the first address,
+else `cannot resolve \`{host}\``). Over a `RtReactorSim` the
+instance methods run the admission branches: `connectIp`
+(port, connect, handle, token, register, in that order, with
+the token recycle and fd close on register failure),
+`connectNamedStart` and `connectNamedJob` (pending row at
+start, the fail closure writing the message and waking, the
+lock-poison arm, insert-before-register, the remove-row and
+clear-token register arm, pending removal on success),
+`listenerBind` (resolve, port, bind with the reuseport step
+ladder where a step past socket opens and then closes the
+fd, then handle, token, register), `acceptStart` (missing or
+closed listener -1 with no slot, fatal accept and register
+errors returning -1 without parking, the park path with the
+negative slot id, and the enqueue-failure arm that consumes
+the slot and keeps the parked row), and `dnsStart` plus
+`dnsJob` (slot first, literal inline complete before insert,
+the lock-fail arms that return the slot id with no row, the
+spawn-failure completes, and the job landing fields beside a
+cancelled slot). The fd ledger records each fake fd with its
+kind, owning handle, closed flag, and close reason (1
+register-fail drop, 2 lock-poison drop, 3 bind-step close,
+4 table drop in the DNS job), so close-set parity is part of
+the corpus, not an assertion about real fds.
+
+Equivalence evidence:
+
+- The oracle (`target/10bf-out/oracle/gen.py`, kept out of
+  git) transcribes the reactor.rs branches over abstract
+  counters (handle, slot, and token allocation with the
+  LIFO free list, token map, pending and DNS rows, the fd
+  ledger, last error, and wake events). It generated
+  `tests/loweringnetdns_fixtures/loweringnetdns_decision_corpus.txt`
+  (58 lines: port 7, v4 9, resolve 5, connect-ip 7,
+  connect-start 2, connect-job 6, bind 7, accept 6,
+  dns-start 3, dns-job 4) twice byte-identical (md5
+  `a704d4de1913284b1ecc2c338af6658a` both runs). The gated
+  dump (`RNX_10BF_DUMP_DIR`) diffs byte-identical against
+  the fixture. Counts are asserted in-test, including the
+  handle wrap at the 32-bit local mask (`ret=4294967296`
+  after the max local) and the dns cancel race line.
+- Directed tests (`tests/lowering_netdns_decisions.rnx`, 10
+  tests): port and address text, the v4 literal rule, the
+  resolve scan order, connect-ip allocation order (bad
+  port and connect failure allocate nothing, register
+  failure leaks the handle counter and recycles the token
+  for LIFO reuse), the DNS connect job arms (resolve, port,
+  lock poison, register, success, spawn failure, five wakes),
+  bind paths including the reuseport socket-step no-fd arm,
+  accept paths (parked negative slot, immediate accept with
+  write watch off, fatal errors not parking, the
+  enqueue-fail parked row still binding), the DNS start and
+  job arms with the cancel race (ip lands, result -4), the
+  early-get race, the late-bind signal, and the handle and
+  slot wrap edges.
+- Targeted subsets on the stable binary copy: `loweringNet`
+  10 passed (8 directed plus the corpus driver pair),
+  `loweringDns` 2 passed, `reactor` 38 passed (the 10v
+  suite names unchanged). `rnx fmt --check` clean on every
+  touched `.rnx` file. No full suite run, per the targeted
+  verification policy for this slice. No wrapper was
+  attempted, so no mixed-link probe was required; that gate
+  belongs to the slice that lands the adopt surface.
+
+Accepted limits, named: substrate outcomes are scripted
+parameters (the 10v shape), so real `to_socket_addrs` scan
+results, real connect and bind errno texts, and real poll
+batches are pinned only through the scripted texts the
+corpus carries. `isIpv4Text` covers the literal rule only;
+IPv6 literal acceptance stays with the scripted `litHas`
+input because Rust `IpAddr` compression is not modeled.
+The DNS worker FIFO and the spawn-failure text are modeled
+as outcomes; the thread itself stays Rust. The interpreter
+dispatch keeps the Rust impls (compiler process only).
+
+Deferred, named: execution wrappers for all four symbols and
+the substrate adopt surface proposed above (adopt, note
+error, resolve, DNS entry start and complete, each with its
+freestanding twin); the rest of the `rnx_net_*` family
+behind them (connect wait, recv and send waits and buffers,
+take error, error text, close, listener port and close),
+whose decisions already sit in the 10v pocket; the
+`__rnx_reactor_bind_*` task-binding class (10 hosted binds
+plus cancel); and the TLS class (`rnx_tls_*` and its binds,
+rustls substrate permanently, per 10an). Cli verdict: no
+symbol joins `LOWERING_COVERED` this slice, because no
+wrapper landed. `rnx_net_listener_bind_reuseport` stays in
+the direct `COVERED` set with its named raw-fd limit.
+
+Stage B remaining lowering classes after 10bf:
+`rnx_dns_lookup_start` (reactor, blocked on the DNS entry
+surface) and the reactor classes behind the net trio. The
+direct, stageb, fs one-shot, clock, sleep, env, print,
+io_pretty, and fd-handle file families are covered: 45 of
+the 46 lowering records.
+
+Recommended next slice: the reactor adopt surface above in
+`compiler/runtime` (one small reactor slice in the 10at and
+10bc shape: adopt, note-error, resolve, and the DNS entry
+pair, with freestanding twins and host-export entries),
+then connect and bind wrappers over libc with the
+mixed-link probe as the gate (wrapper-created listener and
+client driven to completion through `poll_step` in the same
+process, fd counts equal on both arms). After that, dns
+with the worker-queue decision, then accept once the
+listener row is wrapper-owned end to end.

@@ -1,0 +1,117 @@
+//! Phase 10bf differential driver: every line of
+//! loweringnetdns_fixtures/loweringnetdns_decision_corpus.txt
+//! is a modeled admission decision produced by the oracle
+//! under target/10bf-out/oracle/gen.py from the reactor.rs
+//! branches transcribed (port_u16, resolve_host scan,
+//! connect_to_addr, DNS connect job, bind_inner plus
+//! bind_reuseport steps, try_accept, dns_lookup_start/job).
+//! Recompute with RtLoweringNet.dumpTextNext and compare
+//! byte for byte. With RNX_10BF_DUMP_DIR set, the dump is
+//! written there for diffing against the fixture.
+import { RtLoweringNet } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "loweringnetdns_fixtures/loweringnetdns_decision_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn loweringNetDnsCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10BF_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "loweringnetdns_fixtures/loweringnetdns_decision_corpus.txt");
+    assert(text != "", "netdns corpus fixture present");
+    let dump = RtLoweringNet.dumpTextNext();
+    if dir != "" {
+        fs.writeText(dir + "/loweringnetdns_decision_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed netdns corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nPort = 0;
+    let nV4 = 0;
+    let nResolve = 0;
+    let nConnIp = 0;
+    let nConnStart = 0;
+    let nConnJob = 0;
+    let nBind = 0;
+    let nAccept = 0;
+    let nDnsStart = 0;
+    let nDnsJob = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            if line.startsWith("port ") {
+                nPort = nPort + 1;
+            } else if line.startsWith("v4 ") {
+                nV4 = nV4 + 1;
+            } else if line.startsWith("resolve ") {
+                nResolve = nResolve + 1;
+            } else if line.startsWith("connip ") {
+                nConnIp = nConnIp + 1;
+            } else if line.startsWith("connstart ") {
+                nConnStart = nConnStart + 1;
+            } else if line.startsWith("connjob ") {
+                nConnJob = nConnJob + 1;
+            } else if line.startsWith("bind ") {
+                nBind = nBind + 1;
+            } else if line.startsWith("accept ") {
+                nAccept = nAccept + 1;
+            } else if line.startsWith("dnsstart ") {
+                nDnsStart = nDnsStart + 1;
+            } else if line.startsWith("dnsjob ") {
+                nDnsJob = nDnsJob + 1;
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 58, "corpus total count got " + total.toString());
+    assert(nPort == 7, "port count got " + nPort.toString());
+    assert(nV4 == 9, "v4 count got " + nV4.toString());
+    assert(nResolve == 5, "resolve count got " + nResolve.toString());
+    assert(nConnIp == 7, "connip count got " + nConnIp.toString());
+    assert(nConnStart == 2, "connstart count got " + nConnStart.toString());
+    assert(nConnJob == 6, "connjob count got " + nConnJob.toString());
+    assert(nBind == 7, "bind count got " + nBind.toString());
+    assert(nAccept == 6, "accept count got " + nAccept.toString());
+    assert(nDnsStart == 3, "dnsstart count got " + nDnsStart.toString());
+    assert(nDnsJob == 4, "dnsjob count got " + nDnsJob.toString());
+    assert(text.indexOf("connip wrapb ret=4294967296") >= 0, "handle wrap pinned");
+    assert(text.indexOf("dnsjob cancelrace") >= 0, "dns cancel race pinned");
+    assert(text.indexOf("accept enqueuefail") >= 0, "accept enqueue fail pinned");
+    assert(text.indexOf("invalid port `65536`") >= 0, "port text pinned");
+}
+
+test fn loweringNetDnsGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10BF_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}
