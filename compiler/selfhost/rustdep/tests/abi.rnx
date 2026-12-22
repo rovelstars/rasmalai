@@ -2429,6 +2429,121 @@ test fn opaqueExternalSameLeafAsPublicExternalIsStillCollected() {
     assert(found, "tiny_skia Color collected: " + collect.opaques.sortedKeys().join(", "));
 }
 
+test fn externalOpaqueBorrowerRootRoutesThroughModulePrefix() {
+    let widget = item("Widget", "", "", RustItemKind.Struct);
+    widget.path = ["Widget"];
+    widget.rustDefPath = ["$external", "ext_crate", "Widget"];
+    widget.shape = TypeShape.Struct([], [], false);
+    let routeOnly = item("RouteOnly", "", "", RustItemKind.Function);
+    routeOnly.routedPath = ["probe", "routemod", "RouteOnly"];
+    let caller = item("poll", "", "", RustItemKind.Function);
+    let widgetTy = RnxTy.Named(["routemod", "Widget"], []);
+    caller.typedSignature = sig([new NamedTy("value", widgetTy)], null);
+    let collect = collectOpaques("probe", [widget, routeOnly, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Widget");
+    assert(info != null, "Widget registered");
+    assert((info as OpaqueInfo).rustPath == "crate::probe::routemod::Widget", "borrower root path: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn externalOpaqueBorrowerDefiningRootRoutesThroughModulePrefix() {
+    let widget = item("Widget", "", "", RustItemKind.Struct);
+    widget.path = ["Widget"];
+    widget.rustDefPath = ["$external", "ext_crate", "Widget"];
+    widget.shape = TypeShape.Struct([], [], false);
+    let routeOnly = item("RouteOnly", "", "", RustItemKind.Function);
+    routeOnly.routedPath = ["probe", "ext_crate", "RouteOnly"];
+    let caller = item("poll", "", "", RustItemKind.Function);
+    let deepTy = RnxTy.Named(["ext_crate", "sub", "Widget"], []);
+    caller.typedSignature = sig([new NamedTy("value", deepTy)], null);
+    let collect = collectOpaques("probe", [widget, routeOnly, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Widget");
+    assert(info != null, "Widget registered");
+    assert((info as OpaqueInfo).rustPath == "crate::probe::ext_crate::sub::Widget", "defining-root borrower path: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn definingRustPathSurvivesRenamedReexportRef() {
+    let renamed = item("ProbeWidget", "", "", RustItemKind.Struct);
+    renamed.path = ["sub", "ProbeWidget"];
+    renamed.rustDefPath = ["alpha", "sub", "Widget"];
+    renamed.itemId = "0:55";
+    renamed.shape = TypeShape.Struct([], [], false);
+    let f = item("use_w", "", "", RustItemKind.Function);
+    f.typedSignature = sig([], named("Widget"));
+    let collect = collectOpaques("probe", [renamed, f], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Widget");
+    assert(info != null, "Widget registered via ref");
+    assert((info as OpaqueInfo).rustPath == "alpha::sub::Widget", "defining path: " + (info as OpaqueInfo).rustPath);
+    assert(collect.opaques.has("ProbeWidget"), "shaped entry kept");
+}
+
+test fn traitOwnerDropUsesBoxableReason() {
+    let driver = item("Driver", "", "", RustItemKind.Trait);
+    driver.path = ["Driver"];
+    driver.rustDefPath = ["probe", "Driver"];
+    let method = item("on_start", "", "", RustItemKind.Method);
+    method.owner = "Driver";
+    method.path = ["Driver"];
+    let collect = collectOpaques("probe", [driver, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    let found = false;
+    let ui = 0;
+    while ui < collect.unsupported.length() {
+        let u = collect.unsupported[ui];
+        if u.name == "Driver" && u.reason == "opaque type cannot be named in generated Rust: trait `Driver` cannot be named as a boxable opaque value" {
+            found = true;
+        }
+        ui = ui + 1;
+    }
+    assert(found, "trait drop: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Driver"), "Driver not registered");
+}
+
+test fn typeAliasDropUsesBoxableReason() {
+    let alias = item("Alias", "", "", RustItemKind.TypeAlias);
+    alias.path = ["Alias"];
+    alias.rustDefPath = ["probe", "Alias"];
+    let caller = item("use_alias", "", "", RustItemKind.Function);
+    caller.typedSignature = sig([new NamedTy("a", named("Alias"))], null);
+    let collect = collectOpaques("probe", [alias, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    let found = false;
+    let ui = 0;
+    while ui < collect.unsupported.length() {
+        let u = collect.unsupported[ui];
+        if u.name == "Alias" && u.reason == "opaque type cannot be named in generated Rust: type alias `Alias` has no boxable opaque value" {
+            found = true;
+        }
+        ui = ui + 1;
+    }
+    assert(found, "alias drop: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Alias"), "Alias not registered");
+}
+
+test fn traitOwnerGenericDropUsesBoxableReason() {
+    let maker = item("Maker", "", "", RustItemKind.Trait);
+    maker.path = ["Maker"];
+    maker.rustDefPath = ["probe", "Maker"];
+    let method = item("build", "", "", RustItemKind.Method);
+    method.owner = "Maker";
+    method.path = ["Maker", "build"];
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    let monos: Array<Array<String>> = [["f32"]];
+    let collect = collectOpaques("probe", [maker, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), monos, null, null, null);
+    let found = false;
+    let ui = 0;
+    while ui < collect.unsupported.length() {
+        let u = collect.unsupported[ui];
+        if u.name == "Maker" && u.reason == "opaque type cannot be named in generated Rust: trait `Maker` cannot be named as a boxable opaque value" {
+            found = true;
+        }
+        ui = ui + 1;
+    }
+    assert(found, "generic trait drop: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Maker"), "Maker not registered");
+}
+
 test fn externalDeepPathDropIsReported() {
     let f = item("use_deep", "", "", RustItemKind.Function);
     f.typedSignature = sig([], RnxTy.Named(["host", "inner", "DeepType"], []));

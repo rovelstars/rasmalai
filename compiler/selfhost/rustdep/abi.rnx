@@ -5916,6 +5916,102 @@ fn externalsLookupPath(externals: Map<String, String>?, name: String): String? {
     return null;
 }
 
+fn isWgpuTypesPrivateModule(segment: String): Bool {
+    let privates = ["adapter", "backend", "binding", "buffer", "counters", "device", "env", "features", "limits", "origin_extent", "ray_tracing", "render", "shader", "surface", "texture", "tokens", "transfers", "vertex", "write_only"];
+    let pi = 0;
+    while pi < privates.length() {
+        if privates[pi] == segment {
+            return true;
+        }
+        pi = pi + 1;
+    }
+    return false;
+}
+
+fn definingExternalRustPath(defPath: Array<String>, module: String, borrowerPathLen: Int): String? {
+    let marked = defPath.length() != 0 && defPath[0] == EXTERNAL_PREFIX;
+    let parts: Array<String> = [];
+    if marked {
+        let di = 1;
+        while di < defPath.length() {
+            parts.push(defPath[di]);
+            di = di + 1;
+        }
+    } else {
+        parts = copyList(defPath);
+    }
+    if parts.length() >= 2 && parts[0] == "wgpu_types" && isWgpuTypesPrivateModule(parts[1]) {
+        let kept: Array<String> = [];
+        let ki = 0;
+        while ki < parts.length() {
+            if ki != 1 {
+                kept.push(parts[ki]);
+            }
+            ki = ki + 1;
+        }
+        parts = kept;
+    }
+    if parts.length() == 0 {
+        return null;
+    }
+    let first = parts[0];
+    let cut = module.length();
+    let mi = 0;
+    while mi < module.length() {
+        let c = module.charCodeAt(mi);
+        if c == 47 || c == 58 {
+            cut = mi;
+            break;
+        }
+        mi = mi + 1;
+    }
+    let moduleRoot = module.slice(0, cut);
+    if parts.length() < 2 || first == moduleRoot || first == "crate" || first == "std" || first == "core" || first == "alloc" || first == "self" {
+        return null;
+    }
+    if !marked && parts.length() <= borrowerPathLen {
+        return null;
+    }
+    return parts.join("::");
+}
+
+fn abiGeneratedRootSet(module: String, hints: AbiState?): Set<String> {
+    let roots = new Set<String>();
+    if hints != null {
+        let state = hints as AbiState;
+        let rkeys = state.generatedRoots.sortedValues();
+        let ri = 0;
+        while ri < rkeys.length() {
+            roots.add(rkeys[ri]);
+            ri = ri + 1;
+        }
+    }
+    roots.add(module);
+    return roots;
+}
+
+fn abiBorrowerArm(module: String, shapeDefPath: Array<String>, borrowerPath: Array<String>, armPathLen: Int, moduleRoutedRoots: Set<String>, roots: Set<String>): String? {
+    let defining = definingExternalRustPath(shapeDefPath, module, armPathLen);
+    if defining == null {
+        return null;
+    }
+    let borrower = cleanPathList(borrowerPath);
+    if borrower.length() == 0 {
+        return defining;
+    }
+    let root = borrower[0];
+    let lt = defining.indexOf("::");
+    let definingRoot = lt < 0? defining: defining.slice(0, lt);
+    let reserved = root == "std" || root == "core" || root == "alloc" || root == "crate" || root == EXTERNAL_PREFIX;
+    if borrower.length() > 1 && root != definingRoot && root != module && moduleRoutedRoots.has(root) && !reserved {
+        return "crate::" + module + "::" + borrower.join("::");
+    }
+    if root == definingRoot && borrower.length() > 2 && !roots.has(root) && moduleRoutedRoots.has(root) && !reserved {
+        return "crate::" + module + "::" + borrower.join("::");
+    }
+    return defining;
+}
+
 fn anyRnxNamePrefixHitStruct(structs: Map<String, StructInfo>, prefix: String): Bool {
     let keys = structs.sortedKeys();
     let i = 0;
@@ -6078,7 +6174,7 @@ fn anyEnumAmbiguousMatch(enums: Map<String, EnumInfo>, cleanJoined: String, path
     return false;
 }
 
-fn registerOpaqueSpecialization(module: String, items: Array<RustItem>, name: String, itemId: String, itemPath: Array<String>, doc: String, external: Bool, def: AbiGenericDef, genericParams: Set<String>, traitBoundNames: Set<String>, monomorphs: Array<Array<String>>, externalArgs: Map<String, Array<Array<String>>>, ownerNames: Set<String>, byValueNames: Set<String>, valueShapeNames: Set<String>, exemptNames: Set<String>, indexes: TypeIndexes, definedRustPaths: Map<String, String>, out: Map<String, OpaqueInfo>, opaqueById: Map<String, String>, unsupported: Array<AbiUnsupportedItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, hints: AbiState?) {
+fn registerOpaqueSpecialization(module: String, items: Array<RustItem>, name: String, itemId: String, itemPath: Array<String>, doc: String, external: Bool, def: AbiGenericDef, genericParams: Set<String>, traitBoundNames: Set<String>, monomorphs: Array<Array<String>>, externalArgs: Map<String, Array<Array<String>>>, ownerNames: Set<String>, byValueNames: Set<String>, valueShapeNames: Set<String>, exemptNames: Set<String>, indexes: TypeIndexes, definedRustPaths: Map<String, String>, out: Map<String, OpaqueInfo>, opaqueById: Map<String, String>, unsupported: Array<AbiUnsupportedItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, traitNames: Set<String>, typeAliasNames: Set<String>, aliasPaths: Map<String, Array<String>>, hints: AbiState?) {
     let typeCount = def.typeCount;
     let lifetimes = def.lifetimes;
     let path = def.entryPath.length() != 0? def.entryPath: itemPath;
@@ -6259,6 +6355,10 @@ fn registerOpaqueSpecialization(module: String, items: Array<RustItem>, name: St
                 reason = "unbound generic parameter `" + name + "`";
             } else if unboundReason != null {
                 reason = unboundReason;
+            } else if traitNames.has(name) {
+                reason = "trait `" + name + "` cannot be named as a boxable opaque value";
+            } else if typeAliasNames.has(name) && !aliasPaths.has(name) {
+                reason = "type alias `" + name + "` has no boxable opaque value";
             }
             if reason != null {
                 unsupported.push(new AbiUnsupportedItem([module], name, "opaque type cannot be named in generated Rust: " + (reason as String)));
@@ -6449,6 +6549,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
     let genericParams = new Set<String>();
     let traitBoundNames = new Set<String>();
     let traitNames = new Set<String>();
+    let typeAliasNames = new Set<String>();
     let gp = 0;
     while gp < items.length() {
         let gitem = items[gp];
@@ -6458,6 +6559,9 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
         if gitem.kind == RustItemKind.Trait {
             traitNames.add(gitem.name);
+        }
+        if gitem.kind == RustItemKind.TypeAlias {
+            typeAliasNames.add(gitem.name);
         }
         let tpi = 0;
         while tpi < gitem.typeParams.length() {
@@ -6875,6 +6979,80 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             xki = xki + 1;
         }
     }
+    let refNames: Array<AbiNameRef> = [];
+    let hi = 0;
+    while hi < items.length() {
+        let item = items[hi];
+        hi = hi + 1;
+        if !item.reachable {
+            continue;
+        }
+        if item.shape != null {
+            let shape = item.shape as TypeShape;
+            let tag = shapeTagOf(shape);
+            if tag == 0 {
+                let fields = shapeFieldsOf(shape);
+                let fi = 0;
+                while fi < fields.length() {
+                    collectNamedRefTriplesInto(fields[fi].ty, refNames);
+                    fi = fi + 1;
+                }
+            } else if tag == 2 {
+                let variantFields = shapeVariantFieldsOf(shape);
+                let vi = 0;
+                while vi < variantFields.length() {
+                    let fields = variantFields[vi];
+                    let fj = 0;
+                    while fj < fields.length() {
+                        collectNamedRefTriplesInto(fields[fj], refNames);
+                        fj = fj + 1;
+                    }
+                    vi = vi + 1;
+                }
+            }
+        }
+        if item.typedSignature == null {
+            continue;
+        }
+        let s = item.typedSignature as FnSig;
+        let pi = 0;
+        while pi < s.params.length() {
+            collectNamedRefTriplesInto(s.params[pi].ty, refNames);
+            pi = pi + 1;
+        }
+        if s.result != null {
+            collectNamedRefTriplesInto(s.result as RnxTy, refNames);
+        }
+    }
+    let refPaths = new Map<String, Array<String>>();
+    let rpi = 0;
+    while rpi < refNames.length() {
+        let entry = refNames[rpi];
+        rpi = rpi + 1;
+        let rawPath = entry.path;
+        if rawPath.length() >= 2 {
+            let parent = rawPath[rawPath.length() - 2];
+            if parent.length() != 0 && parent.charCodeAt(0) >= 65 && parent.charCodeAt(0) <= 90 {
+                continue;
+            }
+        }
+        let recorded = refPaths.get(entry.name);
+        if recorded == null {
+            refPaths.set(entry.name, copyList(rawPath));
+        } else if (recorded as Array<String>).length() <= 1 && rawPath.length() > 1 {
+            refPaths.set(entry.name, copyList(rawPath));
+        }
+    }
+    let moduleRoutedRoots = new Set<String>();
+    let mro = 0;
+    while mro < items.length() {
+        let ritem = items[mro];
+        mro = mro + 1;
+        if ritem.routedPath.length() > 1 && ritem.routedPath[0] == module {
+            moduleRoutedRoots.add(ritem.routedPath[1]);
+        }
+    }
+    let abiRoots = abiGeneratedRootSet(module, hints);
     let ii = 0;
     while ii < items.length() {
         let item = items[ii];
@@ -6890,7 +7068,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             let def = genericDefFor(genericDefsById, genericDefs, item.itemId, item.name);
             if def != null && ((def as AbiGenericDef).typeCount != 0 || (def as AbiGenericDef).lifetimes != 0) {
                 let shapedExternal = definedById.get(item.itemId) == null && !definedNames.has(item.name);
-                registerOpaqueSpecialization(module, items, item.name, item.itemId, item.path, item.doc, shapedExternal, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
+                registerOpaqueSpecialization(module, items, item.name, item.itemId, item.path, item.doc, shapedExternal, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, traitNames, typeAliasNames, aliasPaths, hints);
                 continue;
             }
             let ambiguousShape = ambiguousNames.has(item.name);
@@ -6956,7 +7134,26 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                 }
             }
             if !out.has(key) {
-                let info = new OpaqueInfo(rnxName, paths.rustPath, copyList(paths.parts), "rnx_" + stem + "_destroy", destroyAlias, item.doc, itemHasDefault(item), facade, null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
+                let entryPath: Array<String> = itemExternalCrate(item) != null? paths.parts: item.path;
+                let shapedRec: AbiDefinedRec? = item.itemId.length() != 0? definedById.get(item.itemId): null;
+                let armShapeDef: Array<String>;
+                if shapedRec != null {
+                    armShapeDef = (shapedRec as AbiDefinedRec).rustDefPath;
+                } else {
+                    let idHit = item.itemId.length() != 0? itemShapeDefPaths.get(item.itemId): null;
+                    armShapeDef = idHit != null? idHit as Array<String>: shapeDefPathFor(item.name, shapeDefStrict, shapeDefAny);
+                }
+                let armPath: Array<String> = shapedRec != null && (shapedRec as AbiDefinedRec).path.length() != 0? (shapedRec as AbiDefinedRec).path: entryPath;
+                let armPublicStd = armPath.length() != 0 && (armPath[0] == "std" || armPath[0] == "core" || armPath[0] == "alloc" || armPath[0] == "crate");
+                if !ambiguousShape && armPath.length() <= 2 && !armPublicStd {
+                    let canon = canonicalByName.get(item.name);
+                    if canon != null && (canon as Array<String>).length() != 0 {
+                        armPath = canon as Array<String>;
+                    }
+                }
+                let armBorrower: Array<String> = refPaths.get(item.name) != null? refPaths.get(item.name) as Array<String>: entryPath;
+                let armResult = abiBorrowerArm(module, armShapeDef, armBorrower, armPath.length(), moduleRoutedRoots, abiRoots);
+                let info = new OpaqueInfo(rnxName, armResult != null? armResult as String: paths.rustPath, copyList(paths.parts), "rnx_" + stem + "_destroy", destroyAlias, item.doc, itemHasDefault(item), facade, null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
                 out.set(key, info);
             }
         }
@@ -6985,7 +7182,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         if def != null && ((def as AbiGenericDef).typeCount != 0 || (def as AbiGenericDef).lifetimes != 0) {
             let oid = item.ownerId != null? item.ownerId as String: "";
             let ownerSpecExternal = definedById.get(oid) == null && !definedNames.has(owner);
-            registerOpaqueSpecialization(module, items, owner, oid, item.path, "", ownerSpecExternal, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
+            registerOpaqueSpecialization(module, items, owner, oid, item.path, "", ownerSpecExternal, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, traitNames, typeAliasNames, aliasPaths, hints);
             continue;
         }
         let ownerId = item.ownerId != null? item.ownerId as String: "";
@@ -7018,6 +7215,14 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                 ownerLocalCanonical = true;
                 ownerPath = canonical as Array<String>;
             }
+        }
+        if traitNames.has(owner) {
+            unsupported.push(new AbiUnsupportedItem([module], owner, "opaque type cannot be named in generated Rust: trait `" + owner + "` cannot be named as a boxable opaque value"));
+            continue;
+        }
+        if typeAliasNames.has(owner) && !aliasPaths.has(owner) {
+            unsupported.push(new AbiUnsupportedItem([module], owner, "opaque type cannot be named in generated Rust: type alias `" + owner + "` has no boxable opaque value"));
+            continue;
         }
         let ownerShapeLast = lastOfList(ownerShapeDef);
         let ownerPathLast = lastOfList(ownerPath);
@@ -7116,8 +7321,12 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             destroyAliasOwner = "rust" + rnxTypeName(publicLastOwner) + "Destroy";
             facadeOwner = safeRnxName(rnxTypeName(owner));
         }
+        let armBorrowerOwner: Array<String> = refPaths.get(owner) != null? refPaths.get(owner) as Array<String>: item.path;
+        let armResultOwner = abiBorrowerArm(module, ownerShapeDef, armBorrowerOwner, ownerPath.length(), moduleRoutedRoots, abiRoots);
         let rustPathOwner: String;
-        if ownerExternal && ownerLocalCanonical {
+        if armResultOwner != null {
+            rustPathOwner = armResultOwner as String;
+        } else if ownerExternal && ownerLocalCanonical {
             rustPathOwner = "crate::" + rustParts.join("::");
         } else if ownerExternal && rustParts.length() == 1 {
             let defining = module;
@@ -7144,51 +7353,6 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
     let mediaModel: MediaStateModel? = null;
     if hints != null && (hints as AbiState).mediaModules.has(module) {
         mediaModel = mediaStateFromItems(items);
-    }
-    let refNames: Array<AbiNameRef> = [];
-    let hi = 0;
-    while hi < items.length() {
-        let item = items[hi];
-        hi = hi + 1;
-        if !item.reachable {
-            continue;
-        }
-        if item.shape != null {
-            let shape = item.shape as TypeShape;
-            let tag = shapeTagOf(shape);
-            if tag == 0 {
-                let fields = shapeFieldsOf(shape);
-                let fi = 0;
-                while fi < fields.length() {
-                    collectNamedRefTriplesInto(fields[fi].ty, refNames);
-                    fi = fi + 1;
-                }
-            } else if tag == 2 {
-                let variantFields = shapeVariantFieldsOf(shape);
-                let vi = 0;
-                while vi < variantFields.length() {
-                    let fields = variantFields[vi];
-                    let fj = 0;
-                    while fj < fields.length() {
-                        collectNamedRefTriplesInto(fields[fj], refNames);
-                        fj = fj + 1;
-                    }
-                    vi = vi + 1;
-                }
-            }
-        }
-        if item.typedSignature == null {
-            continue;
-        }
-        let s = item.typedSignature as FnSig;
-        let pi = 0;
-        while pi < s.params.length() {
-            collectNamedRefTriplesInto(s.params[pi].ty, refNames);
-            pi = pi + 1;
-        }
-        if s.result != null {
-            collectNamedRefTriplesInto(s.result as RnxTy, refNames);
-        }
     }
     let ai = 0;
     while ai < refNames.length() {
@@ -7326,7 +7490,15 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             continue;
         }
         if hasDef {
-            registerOpaqueSpecialization(module, items, name, resolvedId, regPath2, "", external, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, hints);
+            registerOpaqueSpecialization(module, items, name, resolvedId, regPath2, "", external, def as AbiGenericDef, genericParams, traitBoundNames, monomorphs, externalArgs, ownerNames, byValueNames, valueShapeNames, exemptUnion, seedIndexes, definedRustPaths, out, opaqueById, unsupported, structs, enums, traitNames, typeAliasNames, aliasPaths, hints);
+            continue;
+        }
+        if traitNames.has(name) {
+            unsupported.push(new AbiUnsupportedItem([module], name, "opaque type cannot be named in generated Rust: trait `" + name + "` cannot be named as a boxable opaque value"));
+            continue;
+        }
+        if typeAliasNames.has(name) && !aliasPaths.has(name) {
+            unsupported.push(new AbiUnsupportedItem([module], name, "opaque type cannot be named in generated Rust: type alias `" + name + "` has no boxable opaque value"));
             continue;
         }
         let pathLast = lastOfList(regPath2);
@@ -7428,8 +7600,12 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             destroyAlias = "rust" + rnxTypeName(publicLast) + "Destroy";
             facade = safeRnxName(rnxTypeName(name));
         }
+        let armBorrowerRef: Array<String> = refPaths.get(name) != null? refPaths.get(name) as Array<String>: rawPath;
+        let armResultRef = abiBorrowerArm(module, shapeDefPath, armBorrowerRef, regPath2.length(), moduleRoutedRoots, abiRoots);
         let rustPath: String;
-        if external && localCanonical {
+        if armResultRef != null {
+            rustPath = armResultRef as String;
+        } else if external && localCanonical {
             rustPath = "crate::" + rustParts.join("::");
         } else if external && rustParts.length() == 1 {
             let defining = module;

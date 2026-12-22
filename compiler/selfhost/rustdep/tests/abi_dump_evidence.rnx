@@ -1973,6 +1973,86 @@ fn cat3CasesFor(which: String): Array<String> {
         let caller = item("use_mode", "", "", RustItemKind.Method, "Widget", sig([new NamedTy("m", named("Mode"))], null));
         caller.rustDefPath = ["beta", "Widget", "use_mode"];
         out.push(cat3ModuleDump("hintenumnohint", "alpha", [widget, sub, other, caller], [], [], null));
+    } else {
+        return cat3BorrowGateCasesFor(which);
+    }
+    return out;
+}
+
+fn cat3BorrowGateCasesFor(which: String): Array<String> {
+    let out: Array<String> = [];
+    if which == "borroot" {
+        let widget = item("Widget", "", "", RustItemKind.Struct, null, null);
+        widget.path = ["Widget"];
+        widget.rustDefPath = ["$external", "ext_crate", "Widget"];
+        widget.shape = TypeShape.Struct([], [], false);
+        widget.reachable = true;
+        let routeOnly = item("RouteOnly", "", "", RustItemKind.Function, null, null);
+        routeOnly.routedPath = ["probe", "routemod", "RouteOnly"];
+        let widgetTy = RnxTy.Named(["routemod", "Widget"], []);
+        let valueParam = new NamedTy("value", widgetTy);
+        let params: Array<NamedTy> = [valueParam];
+        let caller = item("poll", "", "", RustItemKind.Function, null, sig(params, null));
+        let dumpItems: Array<RustItem> = [widget, routeOnly, caller];
+        out.push(cat3ModuleDump("borroot", "probe", dumpItems, [], [], null));
+    } else if which == "borarmb" {
+        let widget = item("Widget", "", "", RustItemKind.Struct, null, null);
+        widget.path = ["Widget"];
+        widget.rustDefPath = ["$external", "ext_crate", "Widget"];
+        widget.shape = TypeShape.Struct([], [], false);
+        widget.reachable = true;
+        let routeOnly = item("RouteOnly", "", "", RustItemKind.Function, null, null);
+        routeOnly.routedPath = ["probe", "ext_crate", "RouteOnly"];
+        let deep = RnxTy.Named(["ext_crate", "sub", "Widget"], []);
+        let valueParam = new NamedTy("value", deep);
+        let params: Array<NamedTy> = [valueParam];
+        let caller = item("poll", "", "", RustItemKind.Function, null, sig(params, null));
+        let dumpItems: Array<RustItem> = [widget, routeOnly, caller];
+        out.push(cat3ModuleDump("borarmb", "probe", dumpItems, [], [], null));
+    } else if which == "bordefref" {
+        let renamed = item("ProbeWidget", "", "", RustItemKind.Struct, null, null);
+        renamed.path = ["sub", "ProbeWidget"];
+        renamed.rustDefPath = ["alpha", "sub", "Widget"];
+        renamed.itemId = "0:55";
+        renamed.shape = TypeShape.Struct([], [], false);
+        renamed.reachable = true;
+        let f = item("use_w", "", "", RustItemKind.Function, null, sig([], named("Widget")));
+        let dumpItems: Array<RustItem> = [renamed, f];
+        out.push(cat3ModuleDump("bordefref", "probe", dumpItems, [], [], null));
+    } else if which == "traitdrop" {
+        let driver = item("Driver", "", "", RustItemKind.Trait, null, null);
+        driver.path = ["Driver"];
+        driver.rustDefPath = ["probe", "Driver"];
+        driver.reachable = true;
+        let method = item("on_start", "", "", RustItemKind.Method, "Driver", null);
+        method.path = ["Driver"];
+        method.reachable = true;
+        let dumpItems: Array<RustItem> = [driver, method];
+        out.push(cat3ModuleDump("traitdrop", "probe", dumpItems, [], [], null));
+    } else if which == "aliasdrop" {
+        let alias = item("Alias", "", "", RustItemKind.TypeAlias, null, null);
+        alias.path = ["Alias"];
+        alias.rustDefPath = ["probe", "Alias"];
+        alias.reachable = true;
+        let aliasTy = named("Alias");
+        let aParam = new NamedTy("a", aliasTy);
+        let params: Array<NamedTy> = [aParam];
+        let caller = item("use_alias", "", "", RustItemKind.Function, null, sig(params, null));
+        let dumpItems: Array<RustItem> = [alias, caller];
+        out.push(cat3ModuleDump("aliasdrop", "probe", dumpItems, [], [], null));
+    } else if which == "traitgen" {
+        let maker = item("Maker", "", "", RustItemKind.Trait, null, null);
+        maker.path = ["Maker"];
+        maker.rustDefPath = ["probe", "Maker"];
+        maker.reachable = true;
+        let method = item("build", "", "", RustItemKind.Method, "Maker", null);
+        method.path = ["Maker", "build"];
+        method.typeParams = ["T"];
+        method.isGeneric = true;
+        method.reachable = true;
+        let monos: Array<Array<String>> = [["f32"]];
+        let dumpItems: Array<RustItem> = [maker, method];
+        out.push(cat3ModuleDump("traitgen", "probe", dumpItems, [], monos, null));
     }
     return out;
 }
@@ -1982,7 +2062,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);
