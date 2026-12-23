@@ -554,8 +554,8 @@ pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 {
     // Same elapsed-since-first-call contract as native: T0 anchors the
     // origin so readings match the documented semantics.
     // NOTE: the direct-rustc archive build (reactor_stub, no third-party
-    // crates) deliberately carries no definition here; the final link
-    // resolves the symbol from the object built with dependencies.
+    // crates) gets its definition from the reactor_wasm twin over
+    // preview1 clock_time_get (10cj); this arm is the non-stub wasm build.
     static T0: std::sync::LazyLock<u64> = std::sync::LazyLock::new(wasm_clock::monotonic_nanos);
     wasm_clock::monotonic_nanos().saturating_sub(*T0)
 }
