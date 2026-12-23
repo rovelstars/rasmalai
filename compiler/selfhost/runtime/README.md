@@ -15311,3 +15311,187 @@ Stage B. Outside it, the named remainders are
 interpreter parity for the trampoline surface and
 freestanding (wasm and stub) net forms, both
 starting from the boundaries surveyed in 10bs.
+
+## Slice 10bu: interpreter parity survey for the trampoline surface (survey only)
+
+Survey only. No code landed: no pocket proved both
+clean and needed, for the process-mixing reason
+below. The covered set was recomputed from
+`compiler/cli/src/cmd/trampoline.rs:1-102` (94 names:
+5 direct, 8 stageb, 81 lowering), and every name was
+matched to its interpreter dispatch arm in
+`compiler/runtime/src/machine/builtin.rs` and its
+wrapper export in `trampoline_direct.rnx`,
+`trampoline_stageb.rnx`, or `trampoline_lowering.rnx`.
+The interpreter never dispatches the C names
+directly: stdlib calls spelled `__rnx_*` resolve
+through the builtin table (`builtin.rs:603-978` calls
+at `exec.rs:1386-1390`), and captured output drains
+at `exec.rs:959`.
+
+### Process mixing: the load-bearing evidence
+
+Three execution modes exist in the tree, and no
+supported process mixes the first with the third:
+
+- Interpreter and JIT run inside the cli process.
+  The embedded driver is interpreter-executed in
+  `run_embedded_driver` (`host_exec.rs:180-188`,
+  `TestBackend::Interpreter`); when it leaves a seam
+  request, stock main runs in the same cli process
+  (`main.rs:274-280`). The Cranelift JIT registers
+  the Rust function pointers directly for these
+  symbols (clock and files `compile.rs:253-289`,
+  net, TLS substrate, and reactor binds
+  `compile.rs:423-478`, pool depth
+  `compile.rs:563`), so interpreter, JIT, and stock
+  host code in one cli process all reach the same
+  Rust impls and tables: one `FILES` registry, one
+  pool-depth cell, one reactor `Inner` per thread,
+  one clock origin. That mixing is single-state by
+  construction.
+- Trampoline wrappers exist only in AOT products.
+  `--trampoline-archive` is accepted for executable
+  builds only (`cmd/build.rs:1136-1137`,
+  `args.rs:208`) and enters the link as link inputs
+  (`cmd/build.rs:2197-2378`); the product is a
+  separate process. No cli code path loads a
+  trampoline object in-process (the trampoline
+  handling in `compiler/cli/src` is the archive
+  build, the weakening filter, and link inputs).
+- Hand-linked mixed probes from earlier slices
+  resolve each symbol once for the whole binary
+  (`--allow-multiple-definition`), so no fork is
+  possible there either.
+
+The fork vector is therefore only the interpreter
+dispatch itself, which calls `*_impl` functions by
+name and bypasses symbol resolution: a process
+containing both a `Machine` and wrapper-linked code
+calling the C symbol would fork state at exactly
+the symbols whose wrappers own a table (pool depth,
+file handles, mmap handles, clock origin, stdin
+leftover). No such process exists in the tree
+today. The pool-depth pocket below is judged
+against that fact.
+
+### Per-family parity map
+
+| Family (count) | Interpreter path today | Product wrapper path | Verdict |
+| --- | --- | --- | --- |
+| direct io: is_tty, winsize, read_line, set_raw (4) | `*_impl` calls, `builtin.rs:1370-1403` | libc wrappers, `trampoline_direct.rnx:129,141,162,221` | equivalent-but-separate; named return-shape limits in the wrapper header (`trampoline_direct.rnx:11-15`) and the stdin leftover split in hand-mixed links (10be) |
+| direct reuseport bind (1) | Rust impl returns a reactor handle (`reactor.rs:2183-2185`, arm `builtin.rs:2355-2360`) | raw fd, IPv4 literals only (`trampoline_direct.rnx:17-19,245`) | divergent-named, pre-existing (10ap, 10bf) |
+| stageb mmap (8) | `fs_mmap_*_impl` calls, `builtin.rs:2060-2121`; body `fs.rs:740` | libc mmap wrappers, own handle table, `trampoline_stageb.rnx:634-721` | equivalent-but-separate-state; consistent within a product because the family weakens together |
+| fs one-shot (33) | `fs_*_impl` calls, `builtin.rs:1813-2059` | libc wrappers, `trampoline_lowering.rnx:1730-1901,3776-3907` | identical-by-construction on the protected path: both sides reach `check_protected_write` (`fs.rs:366` ff.; wrapper substrate `trampoline_lowering.rnx:383,638`) |
+| clock (2) | `rnx_clock_monotonic_nanos` / `rnx_clock_wall_ms` exports, `builtin.rs:1141-1152`; origin `io.rs:563-569` | `lowerTable` origin, `trampoline_lowering.rnx:3953-4002` | equivalent-but-separate-origin; only deltas are observable, and the modes run in different processes |
+| sleep (1) | no builtin arm; a native-declared `rnx_sleep_nanos` call takes `foreign_call` (`exec.rs:1442-1446`) and fails resolution | `nanosleep` wrapper, `trampoline_lowering.rnx:4004` | interpreter-missing for the native-declared shape only; @std sleep paths do not use this symbol interpreted |
+| env get/has (2) | `env_*_impl` calls, `builtin.rs:2138-2145` | getenv wrappers, `trampoline_lowering.rnx:4106,4129` | equivalent; process env is shared state in every mode |
+| print trio (3) | no builtin arms; @std print goes `ioWriteArgs` (`stdlib/src/io/lib.rnx:548-566`) to the stdout file write builtin, captured at `builtin.rs:1786-1804`; native-declared `rnx_print_*` takes the foreign path above | fd writes, `trampoline_lowering.rnx:4319-4345` | equivalent for the @std path; divergent-named capture ordering (interpreted fd 1 is buffered to run end, fd 2 writes at once) and interpreter-missing for the native-declared shape |
+| pool depth (1) | `fs_pool_depth_impl`, `builtin.rs:1854-1857`; cell at `fs.rs:672-687` | TLS slot 910101, `trampoline_lowering.rnx:4403-4415` over `common.rs:1129-1164` | equivalent-but-separate-state; see the pocket verdict below |
+| io_pretty (1) | machine pretty walker, `builtin.rs:3094-3097` | wrapper walker over the 10bc getters, `trampoline_lowering.rnx:6002` | equivalent-but-separate-implementation (interpreter `Value` model vs substrate any-boxes); exotic-value drift is the named risk, no state is shared or forked |
+| file handles (14) | `file_*_impl` calls, `builtin.rs:1321-1409,1721-1804`; Rust `FILES` registry, `io.rs:754` | own malloc-cell table, `trampoline_lowering.rnx:6724` ff. (mutex 910102, 10be) | equivalent-but-separate-state; consistent within each mode (interpreter and JIT share the Rust table in cli; the product weakens all 14 together) |
+| net admission: listener_bind, connect_start, dns_start (3) | reactor impls, `builtin.rs:2182-2184,2329-2331,2349-2354` | adopt and pending substrate, `trampoline_lowering.rnx:7872,7940,8051` | identical-by-construction: adopt inserts into the same Rust reactor tables, pending settles substrate-side (10bh, 10bl probes) |
+| reactor binds (6) | exported bind impls, `builtin.rs:2249-2310` | enqueue substrate, `trampoline_lowering.rnx:8188-8265` | identical-by-construction (substrate calls the internal submit once, 10bo) |
+| reactor waits: connect_wait, recv_or_wait, send_or_wait, send_buf (4) | reactor impls, `builtin.rs:2192-2225` | submit_park substrate, `trampoline_lowering.rnx:8272-8303` | identical-by-construction (10bo) |
+| reactor table reads (9) | reactor impls, `builtin.rs:2188-2248,2339-2378` | table getters, `trampoline_lowering.rnx:8357-8413` | identical-by-construction (getter calls the impl once, 10bq) |
+| parked waits (2) | reactor impls, `builtin.rs:2335-2338,2371-2374` | park substrate, `trampoline_lowering.rnx:8420-8427` | identical-by-construction (10br) |
+
+S301 note, applicable to the fs, file, and mmap
+rows: the interpreter impls run
+`check_protected_write` inside the same `*_impl`
+bodies (for example `file_open_impl` modes 1-5,
+`io.rs:755-757`), and `s301_trap` exits the process
+or traps at an export boundary (`io.rs:1717-1727`).
+Interpreted code has no export boundary, so an
+interpreted protected write ends the cli process
+with the S301 text, matching a plain product call;
+the wrapper sequences replicate the verdict and
+the trap shape (10au, 10be). The stdout capture
+arms (`builtin.rs:1734-1804`) check `stdio_fd_of`
+before any protected check, and handle writes are
+not path operations, so capture does not bypass
+S301 for path opens.
+
+### Pocket verdicts (recorded before any code)
+
+- Pool depth sharing (interpreter arm to TLS slot
+  910101, or the Rust impl to the same slot):
+  mechanically clean (same clamp, fresh slot reads
+  0, freestanding twin shape at
+  `common.rs:1141-1163`), but the acceptance gate
+  for a pocket is a mixed-process probe, and the
+  survey above proves no supported mixed process
+  exists to probe. A synthetic two-storage test
+  would only test the mechanism itself. Deferred,
+  named, with this exact landing shape if an
+  in-process trampoline load ever lands: one arm
+  change at `builtin.rs:1855`, the existing
+  `pool_depth_nests_and_stays_thread_local` Rust
+  test (`fs.rs:1180` ff.), plus a continuity probe.
+- File-handle cross-use: needs the leftover and
+  adoption substrate entries named in 10be, which
+  are not the small-pattern shape and have no
+  consumer today. Deferred, named.
+- Clock origin sharing: no consumer can observe
+  cross-mode absolute values, and origins are
+  per-process by definition. Closed, no action.
+- Reactor families: no pocket exists to land. The
+  wrappers already adopt into or call substrate
+  entries over the same Rust tables and impls the
+  interpreter calls, and both sides are only ever
+  resident in one process at a time.
+
+### Freestanding and wasm boundary
+
+Unchanged from the 10bs survey, recorded here for
+the parity closeout: `reactor_wasm.rs` stubs every
+reactor entry to -1 or null (`reactor_wasm.rs:138-323`
+at the 10bs survey), the freestanding twins answer
+flat values (pool depth 0,
+`freestanding_stub.rs:2237`; clocks 0,
+`freestanding_stub.rs:2027-2029`; print and sleep
+empty, `freestanding_stub.rs:2011,2031`), and the
+machine module is unconditional in the hosted
+runtime crate (`compiler/runtime/src/lib.rs:5`)
+with no wasm or freestanding interpreter entry in
+the tree. The trampoline archive is hosted ELF
+Linux only. Nothing in this boundary has a trivial
+landing; it stays a possible future start point,
+not a parity gap.
+
+### Evidence
+
+- Spot probe (`target/10bu-out/probe/main.rnx`,
+  fs write/read/exists plus print, bounded):
+  interpreter and Cranelift outputs identical
+  (`true`, `hello-parity`, `true`, `12`).
+- Named tests: `builtin_table_resolves_every_builtin_name`
+  and `map_covered_set_matches_cli_covered_set`,
+  2 passed. No pocket was touched, so no selfhost
+  suite ran (tiered verification policy).
+
+### Closeout and remaining list
+
+Stage B was closed in 10bt. Interpreter parity
+for the trampoline surface is now dispositioned:
+57 covered names are identical-by-construction and
+32 more are equivalent within their single
+execution mode; the print trio is equivalent on
+the @std path and interpreter-missing only as a
+native-declared shape. The named divergences are
+the reuseport raw-fd shape, the direct
+return-shape limits, interpreted
+stdout capture ordering, the interpreter-missing
+native-declared print and sleep shapes, and the
+separate-state storages (pool depth, file handles,
+mmap handles, clock origin, io_pretty model) that
+fork only under a mixed process that does not
+exist in the tree. Every one of those is either
+pre-existing on the product side or unreachable
+until in-process trampoline loading exists.
+
+Recommended next slice: none required. If a
+future slice loads trampoline objects in-process,
+the first landable pocket is the pool-depth slot
+sharing above, followed by the file-handle
+leftover substrate from 10be.
