@@ -1774,6 +1774,197 @@ pub unsafe extern "C" fn rnx_fs_read_link_err(path: *const u8) -> *mut u8 {
     }
 }
 
+fn readlink_raw(path: &[u8], size_hint: u64) -> Result<ByteBuf, i32> {
+    let mut cap = (size_hint as usize).saturating_add(4096).max(4096);
+    loop {
+        let raw = unsafe { alloc_bytes(cap, 8) };
+        if raw.is_null() {
+            return Err(28);
+        }
+        let buf = unsafe { core::slice::from_raw_parts_mut(raw, cap) };
+        match wasi::readlink_path(path, buf) {
+            Ok(n) if n < cap || cap >= 1048576 => {
+                let mut out = ByteBuf::new();
+                out.push_slice(&buf[..n]);
+                unsafe { free_bytes(raw, cap) };
+                return Ok(out);
+            }
+            Ok(_) => {
+                unsafe { free_bytes(raw, cap) };
+                cap *= 2;
+            }
+            Err(68) if cap < 1048576 => {
+                unsafe { free_bytes(raw, cap) };
+                cap *= 2;
+            }
+            Err(errno) => {
+                unsafe { free_bytes(raw, cap) };
+                return Err(errno);
+            }
+        }
+    }
+}
+
+fn pop_last_component(buf: &mut ByteBuf) {
+    let slice = buf.as_slice();
+    match slice.iter().rposition(|b| *b == b'/') {
+        Some(at) => buf.len = at,
+        None => buf.len = 0,
+    }
+}
+
+fn fs_canonicalize_impl(path: &[u8]) -> Result<ByteBuf, *mut u8> {
+    if path.is_empty() {
+        return Err(err_for_path_errno(
+            "canonicalize failed for ",
+            path,
+            wasi::ERRNO_NOENT,
+        ));
+    }
+    let trailing_slash = path.len() > 1 && path[path.len() - 1] == b'/';
+    let mut pending = ByteBuf::new();
+    pending.push_slice(path);
+    let mut resolved = ByteBuf::new();
+    let mut expansions = 0usize;
+    let result: Result<(), i32> = loop {
+        if pending.len == 0 {
+            break Ok(());
+        }
+        let mut comp = ByteBuf::new();
+        let mut rest = ByteBuf::new();
+        {
+            let slice = pending.as_slice();
+            let at = slice.iter().position(|b| *b == b'/').unwrap_or(slice.len());
+            comp.push_slice(&slice[..at]);
+            let rest_start = if at < slice.len() { at + 1 } else { slice.len() };
+            if rest_start < slice.len() {
+                rest.push_slice(&slice[rest_start..]);
+            }
+        }
+        pending.free();
+        if comp.as_slice().is_empty() || comp.as_slice() == b"." {
+            comp.free();
+            pending = rest;
+            continue;
+        }
+        if comp.as_slice() == b".." {
+            comp.free();
+            pop_last_component(&mut resolved);
+            pending = rest;
+            continue;
+        }
+        let mut cand = ByteBuf::new();
+        if !resolved.as_slice().is_empty() {
+            cand.push_slice(resolved.as_slice());
+            cand.push_slice(b"/");
+        }
+        cand.push_slice(comp.as_slice());
+        comp.free();
+        let st = match wasi::stat_path(cand.as_slice(), false) {
+            Ok(found) => found,
+            Err(errno) => {
+                cand.free();
+                rest.free();
+                break Err(errno);
+            }
+        };
+        if st.filetype == wasi::FILETYPE_SYMBOLIC_LINK {
+            expansions += 1;
+            if expansions > 40 {
+                cand.free();
+                rest.free();
+                break Err(32);
+            }
+            match readlink_raw(cand.as_slice(), st.size) {
+                Ok(mut target) => {
+                    let absolute = target.as_slice().first() == Some(&b'/');
+                    let mut spliced = ByteBuf::new();
+                    spliced.push_slice(target.as_slice());
+                    if !rest.as_slice().is_empty() {
+                        let ends_slash = target.as_slice().last() == Some(&b'/');
+                        if !target.as_slice().is_empty() && !ends_slash {
+                            spliced.push_slice(b"/");
+                        }
+                        spliced.push_slice(rest.as_slice());
+                    }
+                    if absolute {
+                        resolved.len = 0;
+                    }
+                    target.free();
+                    cand.free();
+                    rest.free();
+                    pending = spliced;
+                    continue;
+                }
+                Err(errno) => {
+                    cand.free();
+                    rest.free();
+                    break Err(errno);
+                }
+            }
+        }
+        let has_more = !rest.as_slice().is_empty();
+        if has_more && st.filetype != wasi::FILETYPE_DIRECTORY {
+            cand.free();
+            rest.free();
+            break Err(54);
+        }
+        pending = rest;
+        resolved.free();
+        resolved = cand;
+    };
+    if let Err(errno) = result {
+        pending.free();
+        resolved.free();
+        return Err(err_for_path_errno("canonicalize failed for ", path, errno));
+    }
+    pending.free();
+    if trailing_slash && !resolved.as_slice().is_empty() {
+        match wasi::stat_path(resolved.as_slice(), false) {
+            Ok(st) if st.filetype != wasi::FILETYPE_DIRECTORY => {
+                resolved.free();
+                return Err(err_for_path_errno("canonicalize failed for ", path, 54));
+            }
+            Ok(_) => {}
+            Err(errno) => {
+                resolved.free();
+                return Err(err_for_path_errno("canonicalize failed for ", path, errno));
+            }
+        }
+    }
+    let mut out = ByteBuf::new();
+    out.push_slice(b"/");
+    out.push_lossy(resolved.as_slice());
+    resolved.free();
+    Ok(out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_canonicalize(path: *const u8) -> *mut u8 {
+    match fs_canonicalize_impl(str_bytes(path)) {
+        Ok(mut buf) => {
+            let out = alloc_str_bytes(buf.as_slice());
+            buf.free();
+            out
+        }
+        Err(err) => {
+            release_str(err);
+            alloc_str_bytes(b"")
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_canonicalize_err(path: *const u8) -> *mut u8 {
+    match fs_canonicalize_impl(str_bytes(path)) {
+        Ok(mut buf) => {
+            buf.free();
+            alloc_str_bytes(b"")
+        }
+        Err(err) => err,
+    }
+}
+
 struct StrVec {
     ptr: *mut *mut u8,
     len: usize,
