@@ -15849,3 +15849,163 @@ runtime slice with the targeted builds above as
 its proof, since they unblock host-side
 freestanding checks and the path A archive that
 every later wasm trampoline question builds on.
+
+## Slice 10ch: depth>=1 symlink creation verified on a second preview1 host
+
+Decision slice, no code change. Context is slice 10cg at HEAD
+59bee891 (depth-aware absolute symlink target re-rooting in
+`compiler/runtime/wasi/src/lib.rs`): absolute targets are stored
+re-rooted at creation (leading slashes stripped, one `../` per
+link-path component), relative targets verbatim, and depth-0
+creation passes on Node. The open question from 10cg was whether
+depth>=1 creation (stored targets that climb, such as
+`../hello.txt`) is impossible on any preview1 host, or only
+rejected by Node/uvwasi. Note there is no 10cg section in this
+README at HEAD 59bee891; the 10cg context used here is the commit
+message and the probe logs under `target/10cg-out/`.
+
+Bounded runs only: every probe run was timeout-wrapped with
+`TMPDIR` under `target/10ch-out/tmp`, scratch builds used
+`CARGO_TARGET_DIR` under `target/10ch-out/`, no downloads.
+
+### Host availability survey
+
+Evidence: `target/10ch-out/logs/survey1.txt`, `survey2.txt`,
+`survey3.txt`, and `cargo-offline-wasmtime2.log`.
+
+| Candidate | Result |
+| --- | --- |
+| `wasmtime`, `wasmer`, `wasm3`, `wasmtime-cli`, `wavm`, `wasmedge` binaries | not found on PATH or in `~/.cargo/bin` |
+| python `wasmtime` module | `ModuleNotFoundError` (existence check only) |
+| cargo registry cache | only `wasi-0.11.1+wasi-snapshot-preview1` (guest bindings), `wasmtime-internal-core 48.0.2`, and `wasmtime-internal-jit-icache-coherence 48.0.2`. No `wasmtime`, `wasmtime-wasi`, `wiggle`, or `cap-std` crates |
+| scratch crate depending on `wasmtime`/`wasmtime-wasi` 48, `cargo build --offline` | exit 101, `no matching package named wasmtime found` |
+| rustup targets installed | includes `wasm32-unknown-unknown` and `wasm32-wasip2` (guest targets; no preview1 host) |
+| Node | v26.14.0, uvwasi 0.0.23, uv 1.53.0 (the 10cg host, unchanged) |
+| Deno | 2.9.9 stable. The `--unstable-wasi` flag no longer exists, but `node:wasi` imports and runs preview1 modules |
+| Bun | 1.3.14. `node:wasi` imports and runs preview1 modules, with a read-through-symlink defect noted below |
+
+So wasmtime itself is not available offline on this box. Deno and
+Bun are available offline preview1 hosts through their `node:wasi`
+compatibility surface, and both were probed. Their verdicts are
+host evidence, not a wasmtime verdict.
+
+### Probe method
+
+The 10cg probe guest was adapted in scratch only
+(`target/10ch-out/test/probe_deno.rs`): the `deferred_arm` cases,
+which asserted the Node ENOTCAPABLE text, became `link_arm` cases
+asserting creation success, the exact stored form, and
+canonicalize equality. It was built the 10cg way (rustc to object
+for `wasm32-unknown-unknown`, then `wasm-ld` with a freshly built
+`libruntime_native.a`); the resulting module imports exactly the
+same ten `wasi_snapshot_preview1` names as the 10cg probe
+(`target/10ch-out/logs/probe_deno-imports.txt`). The same wasm was
+then run under Deno, Node, and Bun with the 10cg `run.mjs`
+harness (preopen at the sandbox root). A second small guest
+(`probe_sub.rs` with `run_sub.mjs`) ran the parent-dirfd
+equivalent: the preopen root is the `sub` subdirectory, so stored
+targets that climb can escape the preopen itself.
+
+### Verdicts per arm
+
+| Arm group | Deno 2.9.9 | Node 26.14.0 + uvwasi 0.0.23 | Bun 1.3.14 |
+| --- | --- | --- | --- |
+| absolute target, link depth 1 (`/hello.txt` at `/sub/abssub`, stored `../hello.txt`) | accepted, stored and canon exact, reads body | rejected, `Capabilities insufficient` (ENOTCAPABLE) | accepted, stored and canon exact |
+| absolute target, link depth 2 (`/a/b/absdeep`, stored `../../hello.txt`) | accepted, exact | rejected, ENOTCAPABLE | accepted, exact |
+| relative link path, `//` link path, `/./` link path, `..` internal to target | accepted, exact | rejected, ENOTCAPABLE | accepted, exact |
+| relative `../hello.txt` target at depth 1 | accepted, exact | rejected, ENOTCAPABLE | accepted, exact |
+| dangling absolute target at depth 1 | created, stored `../no-such.txt`, canonize errors as on Node | rejected, ENOTCAPABLE | created, exact |
+| root target `/` at depth 1 and 2 (stored `..`, `../..`) | accepted, stored and canon (`/`) exact | rejected, ENOTCAPABLE | accepted, exact |
+| double-slash target at depth 1 | accepted, exact | rejected, ENOTCAPABLE | accepted, exact |
+| depth 0 arms, planted twins, EEXIST and S301 arms | pass, as on Node | pass (10cg baseline) | pass except read-through below |
+| sub-preopen trials (5): depth-1 absolute inside, depth-0, relative escape from preopen root, root target from inner dir, depth-2 inner | all accepted; the escape trials read the parent sandbox file and resolve `..` to the guest root, stored forms exact | only the depth-0 trial accepted; every climbing stored form rejected ENOTCAPABLE | all accepted with stored and canon exact; read-through text broken (see below) |
+
+Full logs: `deno-probe_deno2.log` (ALL PASS, exit 0),
+`node-probe_deno.log` (depth arms FAIL with the ENOTCAPABLE text,
+everything else PASS), `bun-probe_deno.log`,
+`deno-probe_sub.log`, `node-probe_sub.log`, `bun-probe_sub.log`,
+and `deno-probe2.log` (the 10cg relative-form trial matrix: all
+14 trials created under Deno).
+
+Two host differences unrelated to depth are recorded for later
+test writers. First, the empty-target errno word differs: Node
+answers `Invalid argument`, Deno and Bun answer
+`No such file or directory`; the caller-original message head is
+the same. Second, Bun fails `read_text` through symlinks with a
+host-side ENOENT against a cwd-joined path (`abs_root_reads`,
+`planted_depth1_reads`, `planted_depth2_reads`). That failure also
+hits depth-0 and host-planted links, so it is a Bun read-path
+defect, not a re-rooting or depth effect. Bun creation evidence
+(accept, stored form, canonicalize) is unaffected.
+
+### Interpretation
+
+The stored forms computed by the 10cg guest re-rooting are
+accepted verbatim by two independent preview1 hosts (Deno and
+Bun), with canonicalize and readback equality where the host read
+path works. Node/uvwasi is the stricter outlier: its
+`path_resolver` requires the normalized target to stay under the
+fd's own path at creation time, so any climbing stored form is
+ENOTCAPABLE there. Preview1 symlink creation semantics themselves
+do not forbid climbing stored targets on the evidence available.
+Wasmtime was not run (unavailable offline, above), so the claim is
+bounded to the hosts actually probed. One Deno observation is
+recorded without a decision attached: in the sub-preopen arm,
+Deno resolved a `../hello.txt` link at the preopen root to the
+parent sandbox file. That is the host's resolution policy for a
+caller-requested relative target, the same stored form a hosted
+or kernel creation would produce; guest re-rooting did not invent
+the climb there.
+
+### Decision
+
+Options priced against the probe evidence:
+
+- (a) Accept the Node/uvwasi limit. Depth>=1 absolute-target and
+  escaping relative symlink creation fails on Node-hosted wasm
+  products with the ENOTCAPABLE text; depth-0 creation works;
+  resolution of host-planted climbing links already works on
+  Node; hosted native and kernel/freestanding products are
+  unaffected because the OS stores the target verbatim. Cost is a
+  documented limitation on the Node-hosted path only.
+- (b) Helper-symlink-hop workaround. Still rejected. It would add
+  guest-visible intermediate links and readlink/canonicalize
+  divergence on every host to work around one host, and the new
+  evidence removes its premise: accepting hosts take the direct
+  stored form exactly as computed.
+- (c) Upstream uvwasi tracking. Recorded shape only (no network
+  here): `path_resolver` rejects a normalized symlink target that
+  climbs above the fd path at creation, where other preview1
+  hosts accept it. Worth an issue when a network window exists;
+  nothing should block on it.
+- (d) Wasmtime CI-only verification. Deferred. It remains the one
+  named host not yet run, and the scratch harness here is shaped
+  to rerun under a wasmtime binary with a `--dir` preopen when CI
+  gains one. It is a confirmation opportunity, not a decision
+  dependency.
+
+Recommendation: (a), with (c) recorded and (d) optional later.
+Rationale: the first-class targets (kernel, freestanding, hosted
+native) never see this limit, and Node-hosted wasm is the
+dev-preview path. The guest computation is host-independent and
+now proven exact on two further hosts, so changing it to satisfy
+uvwasi would trade correctness on accepting hosts for one
+host's creation-time rule.
+
+No code change landed. The re-rooting in
+`compiler/runtime/wasi/src/lib.rs` demanded no fix: accepting
+hosts took the stored forms exactly as computed. Symbol census
+unchanged: the freshly built archive filters to the same 128
+`rnx_*`/`__rnx_*` names as the 10cg baseline with an empty diff
+(`target/10ch-out/logs/census-diff.txt`). Only this README
+section changed in the tree.
+
+### Remaining wasm items and next slice
+
+Unchanged by this slice, as named in the 10cg handoff: the
+`print_val` walker on wasm, the path-A clocks, and chmod
+(permanent, no preview1 import in the crate). Recommended next
+slice: the `print_val` walker decision pocket (survey before
+coding, following the 10bv pattern), since the symlink question
+is now closed and the other two items are already decided rather
+than open.
