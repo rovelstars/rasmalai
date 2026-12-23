@@ -15119,31 +15119,38 @@ since 10bg. Surveyed only; nothing landed.
 ### Stage B reactor closeout
 
 Final disposition of every `RtTrampolineMap` class
-(91 rows, verified against the map in lib.rnx:27892
-and the covered sets in compiler/cli/src/cmd/trampoline.rs):
+(103 rows as amended in 10bt, verified against the
+map in lib.rnx and the covered sets in
+compiler/cli/src/cmd/trampoline.rs; 10bt question
+preceding rows):
 
 | Class | Rows | Covered (weakened) | Permanent substrate |
 | --- | --- | --- | --- |
-| lowering | 46 | 46 | none in-map (the cli lowering set also carries 12 `rnx_file_*` names the map has no rows for) |
-| direct | 9 | 5 weakened, 9 wrappers landed | kill, longjmp, _longjmp, rnx_process_kill: wrappers exist but stay out of the weaken filter by design (identity libc forwards; the cli filter test asserts their absence) |
+| lowering | 58 | 58 | none (10bt added the 12 missing `rnx_file_*` rows; all 14 family rows and all other lowering rows are in LOWERING_COVERED) |
+| direct | 9 | 5 weakened, 9 wrappers landed | kill, longjmp, _longjmp, rnx_process_kill: wrappers exist but stay out of the weaken filter by design (10bt decision record below; the cli filter test asserts their absence) |
 | stageb-libc | 9 | 8 (6 mmap family plus connect_start, listener_bind) | rnx_net_listener_accept_start: the listener fd lives in the Rust `ListenerEntry`; `try_accept` executes accept and register |
 | stageb-handle | 2 | 2 (mmap addr, len) | none |
 | reactor-bind | 10 | 6 (connect, recv, send, recv_buf, send_buf, dns) | bind_accept (`try_accept` execution); bind_handshake, bind_tls_recv, bind_tls_send (rustls `try_tls`) |
 | reactor-table | 9 | 9 | none |
 | reactor-request | 6 | 6 | none |
 
-Counted from the files, not from prior prose: 82 of
-91 map rows are in a weakened covered set (5 direct,
-8 stageb, 69 lowering-set rows), 86 have landed
-wrappers, and 5 rows stay uncovered with permanent
-verdicts (`rnx_net_listener_accept_start`,
+Counted from the files, not from prior prose: 94 of
+103 map rows are in a weakened covered set (5 direct,
+8 stageb, 81 lowering-file; the lowering file set
+breaks down by map shape as 58 lowering plus 2
+stageb-libc plus 6 reactor-bind plus 6
+reactor-request plus 9 reactor-table), 98 have
+landed wrappers (94 weakened plus the 4 direct
+rows below), and 5 rows stay uncovered with
+permanent verdicts (`rnx_net_listener_accept_start`,
 `__rnx_reactor_bind_accept`, `__rnx_reactor_bind_handshake`,
 `__rnx_reactor_bind_tls_recv`, `__rnx_reactor_bind_tls_send`).
-This differs from the 10br prose count of 80: the cli
-lowering set at HEAD holds 81 names, not 80, and
-carries 12 `rnx_file_*` entries with no map rows.
-Flagged here as a bookkeeping discrepancy for a
-later cleanup slice; no cli change was made in 10bs.
+Before 10bt the map held 91 rows (46 lowering) and
+12 `rnx_file_*` names sat in the cli weakening set
+with no map rows; the cli count was already 81, not
+the 80 in the 10br prose. 10bt reconciled the three
+sources (see the 10bt section and the cli
+consistency test).
 
 Permanent substrate, whole list: the poll driver
 (`poll_step`, `process_pending`, `try_request`,
@@ -15156,14 +15163,151 @@ routing, and interpreter dispatch (compiler process
 only). Every other reactor symbol in the map is
 covered.
 
-Stage B reactor verdict: closed. All 91 map rows
+Stage B reactor verdict: closed. All map rows
 carry a final disposition above, and the poll-driver
 survey was the last unnamed surface. Recommended
-next slice: none for the reactor. Optional cleanup,
-in order: reconcile the covered-count prose (80 vs
-the file's 81) and add or retire the 12 unmapped
-`rnx_file_*` lowering rows; decide explicitly whether
-the four direct identity forwards ever join the
-weaken filter (current design says no). Freestanding
+next slice: none for the reactor. The two cleanup
+items named here at 10bs (reconcile the counts and
+add the `rnx_file_*` rows; decide the four direct
+forwards) landed in 10bt below. Freestanding
 net support, if ever wanted, starts from the wasm
 stub boundary surveyed above, not from this driver.
+
+## Slice 10bt: covered-count reconciliation and the direct-4 decision
+
+Convention for counts: each slice section above is
+an as-of-its-slice record and its historical counts
+stand as written for that slice. The canonical
+current counts are the closeout table in the 10bs
+section as amended by this slice, recomputed from
+the files. Where a historical count was already
+wrong when written (the 10br "78 to 80" prose; the
+file held 81 names), this section names it instead
+of rewriting the older section.
+
+Reconciliation, before and after (counted
+mechanically from lib.rnx RtTrampolineMap.all() and
+the three covered lists in trampoline.rs):
+
+| Source | Before | After |
+| --- | --- | --- |
+| Map rows (lowering shape) | 91 (46) | 103 (58) |
+| Map rows by shape | direct 9, stageb-libc 9, stageb-handle 2, lowering 46, reactor-request 6, reactor-table 9, reactor-bind 10 | direct 9, stageb-libc 9, stageb-handle 2, lowering 58, reactor-request 6, reactor-table 9, reactor-bind 10 |
+| CLI weakened names | 94 (COVERED 5, STAGEB_COVERED 8, LOWERING_COVERED 81) | 94 (unchanged; no names added or retired) |
+| Map-only names | 9 (the 5 permanent rows plus kill, longjmp, _longjmp, rnx_process_kill) | 9 (same set) |
+| CLI-only names | 12 `rnx_file_*` | none |
+| Weakened map rows | 82 | 94 |
+| Rows with landed wrappers | 86 in-map (98 wrapper exports counting the 12 unmapped) | 98 (94 weakened plus 4 direct unweakened) |
+
+The 12 added rows (rnx_file_flush, rnx_file_seek,
+rnx_file_tell, rnx_file_lock, rnx_file_unlock,
+rnx_file_lock_err, rnx_file_read_text,
+rnx_file_read_text_err, rnx_file_write_text,
+rnx_file_read_bytes, rnx_file_write_bytes,
+rnx_file_from_handle) are `lowering` shape,
+alphabetical among the existing rnx_file_close and
+rnx_file_open rows. Their target and underlying
+tokens name the Rust bodies in io.rs they replace,
+in the same style as the existing file rows:
+`std-fs-file-flush`, `std-fs-file-seek`,
+`std-fs-file-tell`, `std-fs-file-flock`,
+`std-fs-file-flock-unlock`,
+`std-fs-file-flock-error-text` (the thread-local
+FILE_LOCK_ERR clone), `std-fs-file-read-to-string`
+(shared by the read_text pair, like the
+canonicalize pair), `std-fs-file-read`,
+`std-fs-file-write-all` (shared by the write_text
+and write_bytes pair), and `std-fs-file-from-raw-fd`
+(dup plus from_raw_fd). The wrappers themselves are
+the 10be family: a malloc cell per handle behind
+substrate mutex 910102, stdin serial 910104, and
+the lock-error text in TLS slot 910103; the tokens
+record the replaced Rust operation, not the wrapper
+mechanism, matching every other lowering row. The
+names are live: the cli weakening test already
+asserted all 81 LOWERING_COVERED names weaken in
+the runtime archive, and the embedded lowering
+filter test asserts the exports survive filtering.
+
+A new cli unit test
+(`map_covered_set_matches_cli_covered_set` in
+trampoline.rs) recomputes the map from the embedded
+lib.rnx and asserts both directions: the cli set
+(94) is a subset of the map, the map-only remainder
+is exactly the nine names above, and every
+lowering-shape row (58) sits in LOWERING_COVERED.
+The trampoline corpus fixture was regenerated
+through the oracle gated dump twice byte-identical
+(md5 `c5c9a037a4ce1ba9aed695d69ea0ab9c`, 103 lines)
+and the gated dump diffs identical against it.
+
+### Direct-4 decision: none join the weaken filter
+
+Per symbol, from the current wrapper state in
+trampoline_direct.rnx (all four wrappers landed in
+10ap; the cli filter keeps all four out, and the
+embedded filter test asserts that):
+
+- `kill` (wrapper lines 111-115): identity forward
+  through the `cKill` alias to libc kill. After
+  10aq exhausted the plain-name route, the plain
+  `kill` symbol in a linked product comes from
+  libc; weakening the Rust archive definition would
+  only add a `kill.__rnx_wrap` body that nothing
+  calls, and placing the wrapper archive ahead of
+  libc is what the filter design already excludes.
+  Decision: intentionally unweakened, closed.
+- `longjmp` (117-121) and `_longjmp` (123-127): same
+  shape through `cLongjmp` and `cLongjmpU`. The
+  plain names are libc's in the link; a weakened
+  wrapper body would never be called. Decision:
+  intentionally unweakened, closed.
+- `rnx_process_kill` (379-387): not an identity
+  forward in effect. The wrapper masks both
+  arguments to 32 bits and calls `cKill(handle, sig)`
+  directly, treating the handle as a pid. The Rust
+  body (`process_kill_impl`, io.rs:2201) first
+  resolves the handle in the child table
+  (`child_entry_snapshot`): handles are sequential
+  table ids starting at 1 (io.rs:1941, 2116-2118),
+  never pids, and the impl extracts the stored pid
+  (io.rs:2207-2214) and returns 0 for unknown or
+  reaped handles. Weakening this wrapper would
+  therefore signal whatever process happens to have
+  pid equal to the small table id (or fail where
+  Rust would succeed), silently mis-killing.
+  Decision: DO-NOT-WEAKEN until a child-table
+  substrate exists for the wrapper to resolve
+  handle to pid through. This is a semantics gap,
+  not an ELF naming constraint; the other three
+  are naming constraints only.
+
+No weakening changed in this slice. No direct
+wrapper was touched.
+
+### Final Stage B numbers
+
+| Class | Rows | Weakened | Wrapped, unweakened | Permanent (no wrapper) |
+| --- | --- | --- | --- | --- |
+| lowering | 58 | 58 | 0 | 0 |
+| direct | 9 | 5 | 4 | 0 |
+| stageb-libc | 9 | 8 | 0 | 1 |
+| stageb-handle | 2 | 2 | 0 | 0 |
+| reactor-bind | 10 | 6 | 0 | 4 |
+| reactor-table | 9 | 9 | 0 | 0 |
+| reactor-request | 6 | 6 | 0 | 0 |
+| total | 103 | 94 | 4 | 5 |
+
+Files: lib.rnx (+12 map rows), trampoline_lowering.rnx
+(header closeout paragraph), tests/trampoline_map.rnx
+and tests/trampoline_oracle.rnx (counts and indices),
+tests/trampoline_fixtures/trampoline_corpus.txt
+(regenerated, 103 lines), trampoline.rs (one
+consistency test; no list change), this README
+(closeout table amended, this section). Verification
+and the remaining optional work are recorded in the
+slice report; recommended next slice: none inside
+Stage B. Outside it, the named remainders are
+interpreter parity for the trampoline surface and
+freestanding (wasm and stub) net forms, both
+starting from the boundaries surveyed in 10bs.

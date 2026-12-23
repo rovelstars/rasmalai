@@ -1,7 +1,9 @@
 //! Phase 10ao directed tests: RtTrampolineMap, the
 //! decision data pinning every 10al-10an declaration
-//! record (81) plus the reactor-bind pocket (10) to the
-//! trampoline shape chosen in the 10ao README section:
+//! record (81) plus the reactor-bind pocket (10) and
+//! the 10be fd-handle family rows (12, added 10bt) to
+//! the trampoline shape chosen in the 10ao README
+//! section (counts amended in 10bt):
 //! direct libc wrappers for Rust-named tokens, stageb-libc
 //! targets stripped of their not-rust-named marking,
 //! std lowerings still owed, and reactor driver/table/bind
@@ -9,11 +11,13 @@
 import { RtTrampolineMap } from "../lib";
 
 test fn trampolineMapCountAndOrder(): Void {
-    assert(RtTrampolineMap.count() == 91, "map holds 81 prior plus 10 bind records");
+    assert(RtTrampolineMap.count() == 103, "map holds 81 prior plus 10 bind plus 12 file records");
     assert(RtTrampolineMap.indexOfSymbol("__rnx_reactor_bind_accept") == 0, "bind accept first");
     assert(RtTrampolineMap.indexOfSymbol("kill") == 11, "kill index");
-    assert(RtTrampolineMap.indexOfSymbol("rnx_fs_mmap") == 34, "mmap index");
-    assert(RtTrampolineMap.indexOfSymbol("rnx_sleep_nanos") == 90, "sleep last");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_file_flush") == 22, "file flush index");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_file_write_text") == 34, "file write text index");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_fs_mmap") == 46, "mmap index");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_sleep_nanos") == 102, "sleep last");
     assert(RtTrampolineMap.indexOfSymbol("rnx_not_a_symbol") == -1, "missing symbol index");
 }
 
@@ -49,6 +53,11 @@ test fn trampolineMapShapePins(): Void {
     assert(RtTrampolineMap.shapeOf("__rnx_reactor_bind_recv_buf") == "reactor-bind", "recv_buf bind shape");
     assert(RtTrampolineMap.targetOf("__rnx_reactor_bind_recv_buf") == "reactor-bind-submit-bound-recv-buf", "recv_buf bind target");
     assert(RtTrampolineMap.shapeOf("__rnx_reactor_bind_handshake") == "reactor-bind", "handshake bind shape");
+    assert(RtTrampolineMap.shapeOf("rnx_file_flush") == "lowering", "file flush lowering shape");
+    assert(RtTrampolineMap.targetOf("rnx_file_seek") == "std-fs-file-seek", "file seek target");
+    assert(RtTrampolineMap.targetOf("rnx_file_read_text_err") == "std-fs-file-read-to-string", "file read text err target");
+    assert(RtTrampolineMap.underlyingOf("rnx_file_from_handle") == "std-fs-file-from-raw-fd", "file from handle underlying");
+    assert(RtTrampolineMap.shapeOf("rnx_file_lock_err") == "lowering", "file lock err lowering shape");
 }
 
 test fn trampolineMapMissingArms(): Void {
@@ -69,11 +78,11 @@ test fn trampolineMapDumpShape(): Void {
     assert(dump.length() > 0, "dump non-empty");
     assert(dump.charCodeAt(dump.length() - 1) == 10, "dump ends with newline");
     let lines = dump.split("\n");
-    assert(lines.length() == 92, "91 records plus trailing empty segment");
+    assert(lines.length() == 104, "103 records plus trailing empty segment");
     assert(lines[0].indexOf("__rnx_reactor_bind_accept\t") == 0, "first record symbol");
-    assert(lines[90].indexOf("rnx_sleep_nanos\t") == 0, "last record symbol");
+    assert(lines[102].indexOf("rnx_sleep_nanos\t") == 0, "last record symbol");
     let i = 0;
-    while i < 91 {
+    while i < 103 {
         let parts = lines[i].split("\t");
         assert(parts.length() == 4, "record has 4 fields at " + i.toString());
         assert(parts[1].length() > 0, "shape non-empty at " + i.toString());

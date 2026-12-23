@@ -341,6 +341,20 @@
 //! itself never crosses this boundary as a pointer; the
 //! substrate clone of the Rust Arc<OpSlot> is what the
 //! condvar waiters count parks on.
+//!
+//! Closeout reconciliation (10bt): this file's weakened
+//! exports are the cli LOWERING_COVERED set (81 names:
+//! 58 lowering-shape map rows including the 12
+//! rnx_file_* rows added to RtTrampolineMap in 10bt,
+//! plus 2 stageb-libc net rows, 6 reactor-bind, 6
+//! reactor-request, and 9 reactor-table rows). The
+//! map now holds 103 rows; 94 are weakened (5 direct
+//! in trampoline_direct.rnx, 8 stageb in
+//! trampoline_stageb.rnx, 81 here), 4 direct rows
+//! have wrappers that stay unweakened by design, and
+//! 5 rows stay permanent substrate. The cli
+//! consistency test recomputes this from the map and
+//! the covered sets.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,

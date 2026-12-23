@@ -3,7 +3,8 @@
 //! `<symbol>\t<shape>\t<target>\t<underlying>` produced
 //! by the extractor under target/10ao-out/ from the six
 //! committed 10al-10an corpora (81 records) plus the
-//! hosted reactor-bind signatures (10 records). Shapes
+//! hosted reactor-bind signatures (10 records) plus
+//! the 10be fd-handle rows (12, added 10bt). Shapes
 //! classify each record under the 10ao decision: direct
 //! for Rust-named libc tokens, stageb-libc /
 //! stageb-handle with the not-rust-named marking stripped
@@ -100,15 +101,15 @@ test fn trampolineMapCorpusMatches(): Void {
         }
         i = i + 1;
     }
-    assert(total == 91, "corpus total count got " + total.toString());
+    assert(total == 103, "corpus total count got " + total.toString());
     assert(nDirect == 9, "direct count got " + nDirect.toString());
     assert(nStagebLibc == 9, "stageb-libc count got " + nStagebLibc.toString());
     assert(nStagebHandle == 2, "stageb-handle count got " + nStagebHandle.toString());
-    assert(nLowering == 46, "lowering count got " + nLowering.toString());
+    assert(nLowering == 58, "lowering count got " + nLowering.toString());
     assert(nReactorRequest == 6, "reactor-request count got " + nReactorRequest.toString());
     assert(nReactorTable == 9, "reactor-table count got " + nReactorTable.toString());
     assert(nReactorBind == 10, "reactor-bind count got " + nReactorBind.toString());
-    assert(nDirect + nStagebLibc + nStagebHandle + nLowering + nReactorRequest + nReactorTable == 81, "prior 81 records classified");
+    assert(nDirect + nStagebLibc + nStagebHandle + nLowering + nReactorRequest + nReactorTable == 93, "prior 81 plus 12 file records classified");
 }
 
 test fn trampolineMapGatedDumpAccepted(): Void {

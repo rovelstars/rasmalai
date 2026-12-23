@@ -740,6 +740,67 @@ mod tests {
     }
 
     #[test]
+    fn map_covered_set_matches_cli_covered_set() {
+        let source = cli::host_exec::embedded_source("runtime/lib.rnx").expect("embedded lib.rnx");
+        let start = source
+            .find("export class RtTrampolineMap")
+            .expect("map class present");
+        let rest = &source[start..];
+        let all_start = rest.find("static fn all()").expect("map all present");
+        let all_end = rest.find("static fn count()").expect("map count present");
+        let mut map: Vec<&str> = Vec::new();
+        let mut lowering: Vec<&str> = Vec::new();
+        for line in rest[all_start..all_end].lines() {
+            let Some(tail) = line.split("new RtTrampolineDecl(\"").nth(1) else {
+                continue;
+            };
+            let mut fields = tail.split('"');
+            let symbol = fields.next().expect("symbol field");
+            let _sep = fields.next();
+            let shape = fields.next().expect("shape field");
+            map.push(symbol);
+            if shape == "lowering" {
+                lowering.push(symbol);
+            }
+        }
+        assert_eq!(map.len(), 103, "map row count");
+        assert_eq!(lowering.len(), 58, "lowering row count");
+        let cli: std::collections::BTreeSet<&str> = COVERED
+            .iter()
+            .copied()
+            .chain(STAGEB_COVERED.iter().copied())
+            .chain(LOWERING_COVERED.iter().copied())
+            .collect();
+        assert_eq!(cli.len(), 94, "cli covered count");
+        let map_set: std::collections::BTreeSet<&str> = map.iter().copied().collect();
+        assert_eq!(map_set.len(), 103, "map symbols distinct");
+        let only_cli: Vec<&&str> = cli.difference(&map_set).collect();
+        assert!(only_cli.is_empty(), "cli-only names: {only_cli:?}");
+        let only_map: Vec<&&str> = map_set.difference(&cli).collect();
+        assert_eq!(
+            only_map,
+            vec![
+                &"__rnx_reactor_bind_accept",
+                &"__rnx_reactor_bind_handshake",
+                &"__rnx_reactor_bind_tls_recv",
+                &"__rnx_reactor_bind_tls_send",
+                &"_longjmp",
+                &"kill",
+                &"longjmp",
+                &"rnx_net_listener_accept_start",
+                &"rnx_process_kill"
+            ],
+            "map rows outside the weaken filter"
+        );
+        for name in lowering {
+            assert!(
+                LOWERING_COVERED.contains(&name),
+                "lowering row {name} missing from LOWERING_COVERED"
+            );
+        }
+    }
+
+    #[test]
     fn filter_stageb_rejects_missing_covered_export() {
         let source =
             cli::host_exec::embedded_source(STAGEB_SOURCE_REL).expect("embedded stageb source");
