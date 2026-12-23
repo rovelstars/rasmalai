@@ -189,8 +189,14 @@ pub mod bump {
         }
     }
 
-    #[cfg_attr(all(target_arch = "aarch64", target_os = "none"), unsafe(export_name = "rnx_a64_start"))]
-    #[cfg_attr(not(all(target_arch = "aarch64", target_os = "none")), unsafe(export_name = "_start"))]
+    #[cfg_attr(
+        all(target_arch = "aarch64", target_os = "none"),
+        unsafe(export_name = "rnx_a64_start")
+    )]
+    #[cfg_attr(
+        all(not(all(target_arch = "aarch64", target_os = "none")), not(test)),
+        unsafe(export_name = "_start")
+    )]
     pub extern "C" fn boot_entry() -> ! {
         unsafe {
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -216,7 +222,7 @@ pub mod bump {
         loop {}
     }
 
-    #[cfg(any(target_os = "none", feature = "freestanding"))]
+    #[cfg(any(target_os = "none", all(feature = "freestanding", not(test))))]
     #[panic_handler]
     fn freestanding_panic_handler(_info: &core::panic::PanicInfo) -> ! {
         loop {}
@@ -2233,8 +2239,30 @@ pub unsafe extern "C" fn rnx_fs_read_bytes_err(path: *const u8) -> *mut u8 { cor
 pub unsafe extern "C" fn rnx_fs_write_bytes(path: *const u8, buf: *mut u8, mode: i64) -> i64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_write_bytes_err(path: *const u8, buf: *mut u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+static FS_POOL_DEPTH: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+
+pub(crate) fn fs_pool_depth_apply(current: i64, delta: i64) -> i64 {
+    current.wrapping_add(delta).max(0)
+}
+
+pub fn fs_pool_depth_impl(delta: i64) -> i64 {
+    use core::sync::atomic::Ordering;
+    loop {
+        let current = FS_POOL_DEPTH.load(Ordering::Relaxed);
+        let next = fs_pool_depth_apply(current, delta);
+        if FS_POOL_DEPTH
+            .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return next;
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_pool_depth(delta: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_fs_pool_depth(delta: i64) -> i64 {
+    fs_pool_depth_impl(delta)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_mmap(path: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
 #[unsafe(no_mangle)]
@@ -2251,6 +2279,42 @@ pub unsafe extern "C" fn rnx_fs_mmap_len(handle: *mut u8) -> i64 { 0 }
 pub unsafe extern "C" fn rnx_fs_mmap_flush(handle: *mut u8) {}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_mmap_close(handle: *mut u8) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::Ordering;
+
+    #[test]
+    fn pool_depth_apply_matches_hosted_clamp_and_wrap() {
+        assert_eq!(fs_pool_depth_apply(0, 0), 0);
+        assert_eq!(fs_pool_depth_apply(0, 1), 1);
+        assert_eq!(fs_pool_depth_apply(1, 1), 2);
+        assert_eq!(fs_pool_depth_apply(2, 0), 2);
+        assert_eq!(fs_pool_depth_apply(2, -1), 1);
+        assert_eq!(fs_pool_depth_apply(1, -5), 0);
+        assert_eq!(fs_pool_depth_apply(0, i64::MIN), 0);
+        assert_eq!(fs_pool_depth_apply(5, i64::MIN), 0);
+        assert_eq!(fs_pool_depth_apply(i64::MAX, 1), 0);
+    }
+
+    #[test]
+    fn pool_depth_nests_and_clamps_freestanding() {
+        FS_POOL_DEPTH.store(0, Ordering::Relaxed);
+        unsafe {
+            assert_eq!(rnx_fs_pool_depth(0), 0);
+            assert_eq!(rnx_fs_pool_depth(1), 1);
+            assert_eq!(rnx_fs_pool_depth(1), 2);
+            assert_eq!(rnx_fs_pool_depth(0), 2);
+            assert_eq!(rnx_fs_pool_depth(-1), 1);
+            assert_eq!(rnx_fs_pool_depth(-5), 0);
+            assert_eq!(rnx_fs_pool_depth(i64::MAX), i64::MAX);
+            assert_eq!(rnx_fs_pool_depth(1), 0);
+            assert_eq!(rnx_fs_pool_depth(-1), 0);
+        }
+        FS_POOL_DEPTH.store(0, Ordering::Relaxed);
+    }
+}
 }
 
 #[allow(unused)]

@@ -5,6 +5,8 @@ pub(crate) use std::alloc::{alloc, dealloc, Layout};
 pub(crate) use alloc::alloc::Layout;
 #[cfg(feature = "freestanding")]
 pub(crate) use alloc::vec::Vec;
+#[cfg(feature = "freestanding")]
+use alloc::collections::BTreeMap;
 #[cfg(not(feature = "freestanding"))]
 pub(crate) use std::collections::HashMap;
 #[cfg(not(feature = "freestanding"))]
@@ -1123,7 +1125,7 @@ thread_local! {
 }
 
 #[cfg(feature = "freestanding")]
-static TLS_SLOTS_FS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+static TLS_SLOTS_FS: SpinMutex<BTreeMap<i64, i64>> = SpinMutex::new(BTreeMap::new());
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_tls_load(slot: i64) -> i64 {
@@ -1138,10 +1140,10 @@ pub unsafe extern "C" fn __rnx_tls_load(slot: i64) -> i64 {
     }
     #[cfg(feature = "freestanding")]
     {
-        match usize::try_from(slot).ok().and_then(|index| TLS_SLOTS_FS.get(index)) {
-            Some(cell) => cell.load(Ordering::Relaxed) as i64,
-            None => 0,
+        if slot < 0 {
+            return 0;
         }
+        TLS_SLOTS_FS.with(|slots| slots.get(&slot).copied().unwrap_or(0))
     }
 }
 
@@ -1157,8 +1159,10 @@ pub unsafe extern "C" fn __rnx_tls_store(slot: i64, value: i64) {
     }
     #[cfg(feature = "freestanding")]
     {
-        if let Some(cell) = usize::try_from(slot).ok().and_then(|index| TLS_SLOTS_FS.get(index)) {
-            cell.store(value as usize, Ordering::Relaxed);
+        if slot >= 0 {
+            TLS_SLOTS_FS.with_mut(|slots| {
+                slots.insert(slot, value);
+            });
         }
     }
 }
@@ -1279,7 +1283,7 @@ pub extern "C" fn rnx_freelist_global_reset() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "freestanding")))]
 fn freelist_drain_tls_to_global_for_test() {
     let drained = with_freelist_cache(|cache| {
         let mut chains = [(core::ptr::null_mut(), core::ptr::null_mut(), 0usize); FREELIST_NUM_CLASSES];
@@ -1295,23 +1299,23 @@ fn freelist_drain_tls_to_global_for_test() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "freestanding")))]
 pub(crate) fn reset_freelist_for_test() {
     freelist_drain_tls_to_global_for_test();
     rnx_freelist_global_reset();
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "freestanding")))]
 fn freelist_global_len(at: usize) -> usize {
     freelist_global_lock(at).len
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "freestanding")))]
 fn freelist_tls_len(at: usize) -> usize {
     with_freelist_cache(|cache| cache.counts[at]).unwrap_or(0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "freestanding")))]
 fn freelist_cached_total() -> usize {
     let mut global_total = 0usize;
     for at in 0..FREELIST_NUM_CLASSES {
@@ -2707,6 +2711,25 @@ mod allocator_tests {
             child.join().unwrap();
             assert_eq!(__rnx_tls_load(910_001), 41);
             __rnx_tls_store(910_001, 0);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "freestanding"))]
+mod tls_freestanding_tests {
+    use super::*;
+
+    #[test]
+    fn tls_slots_freestanding_keyed_beyond_slot_array() {
+        unsafe {
+            __rnx_tls_store(910_101, 0);
+            assert_eq!(__rnx_tls_load(910_101), 0);
+            __rnx_tls_store(910_101, 41);
+            assert_eq!(__rnx_tls_load(910_101), 41);
+            assert_eq!(__rnx_tls_load(910_102), 0);
+            __rnx_tls_store(-1, 7);
+            assert_eq!(__rnx_tls_load(-1), 0);
+            __rnx_tls_store(910_101, 0);
         }
     }
 }
