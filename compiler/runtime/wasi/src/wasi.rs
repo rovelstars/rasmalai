@@ -87,6 +87,13 @@ unsafe extern "C" {
     fn fd_sync(fd: i32) -> i32;
     fn fd_prestat_get(fd: i32, buf: *mut Prestat) -> i32;
     fn fd_fdstat_get(fd: i32, buf: *mut Fdstat) -> i32;
+    fn fd_readdir(
+        fd: i32,
+        buf: *mut u8,
+        buf_len: u32,
+        cookie: u64,
+        nread: *mut u32,
+    ) -> i32;
     fn path_open(
         fd: i32,
         dirflags: u32,
@@ -144,6 +151,7 @@ pub const FILETYPE_SYMBOLIC_LINK: u8 = 7;
 pub const WHENCE_SET: i32 = 0;
 pub const LOOKUPFLAGS_SYMLINK_FOLLOW: u32 = 1 << 0;
 pub const OFLAGS_CREAT: u16 = 1 << 0;
+pub const OFLAGS_DIRECTORY: u16 = 1 << 1;
 pub const OFLAGS_EXCL: u16 = 1 << 2;
 pub const OFLAGS_TRUNC: u16 = 1 << 3;
 pub const FDFLAGS_APPEND: u16 = 1 << 0;
@@ -253,6 +261,40 @@ pub fn open_path(path: &[u8], oflags: u16, fdflags: u16) -> Result<i32, i32> {
         return Err(errno);
     }
     Ok(opened)
+}
+
+pub fn open_dir_path(path: &[u8]) -> Result<i32, i32> {
+    let dirfd = preopen_fd().ok_or(8)?;
+    let rights: u64 = 1 << 14; // FD_READDIR only: hosts reject dir opens carrying file rights with EISDIR
+    let mut opened = -1i32;
+    let errno = unsafe {
+        path_open(
+            dirfd,
+            LOOKUPFLAGS_SYMLINK_FOLLOW,
+            path.as_ptr(),
+            path.len() as u32,
+            OFLAGS_DIRECTORY,
+            rights,
+            rights,
+            0,
+            &mut opened,
+        )
+    };
+    if errno != ERRNO_SUCCESS {
+        return Err(errno);
+    }
+    Ok(opened)
+}
+
+pub fn readdir(fd: i32, cookie: u64, buf: &mut [u8]) -> Result<usize, i32> {
+    let mut nread = 0u32;
+    let errno = unsafe {
+        fd_readdir(fd, buf.as_mut_ptr(), buf.len() as u32, cookie, &mut nread)
+    };
+    if errno != ERRNO_SUCCESS {
+        return Err(errno);
+    }
+    Ok((nread as usize).min(buf.len()))
 }
 
 pub fn stat_path(path: &[u8], follow: bool) -> Result<Filestat, i32> {

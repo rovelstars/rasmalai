@@ -1774,6 +1774,710 @@ pub unsafe extern "C" fn rnx_fs_read_link_err(path: *const u8) -> *mut u8 {
     }
 }
 
+struct StrVec {
+    ptr: *mut *mut u8,
+    len: usize,
+    cap: usize,
+}
+
+impl StrVec {
+    fn new() -> StrVec {
+        StrVec {
+            ptr: core::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    fn push(&mut self, value: *mut u8) {
+        if self.len == self.cap {
+            let cap = if self.cap == 0 { 8 } else { self.cap * 2 };
+            let grown = unsafe { alloc_bytes(cap * 8, 8) };
+            if grown.is_null() {
+                fail("out of memory");
+            }
+            if !self.ptr.is_null() && self.len > 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(self.ptr, grown as *mut *mut u8, self.len);
+                    free_bytes(self.ptr as *mut u8, self.cap * 8);
+                }
+            }
+            self.ptr = grown as *mut *mut u8;
+            self.cap = cap;
+        }
+        unsafe {
+            self.ptr.add(self.len).write(value);
+        }
+        self.len += 1;
+    }
+
+    fn slice(&self) -> &[*mut u8] {
+        if self.ptr.is_null() || self.len == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    fn sort(&mut self) {
+        if self.len > 1 {
+            let items =
+                unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) };
+            items.sort_unstable_by(|a, b| str_bytes(*a).cmp(str_bytes(*b)));
+        }
+    }
+
+    fn free_all(&mut self) {
+        for ptr in self.slice() {
+            release_str(*ptr);
+        }
+        self.free_buf_only();
+    }
+
+    fn free_buf_only(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { free_bytes(self.ptr as *mut u8, self.cap * 8) };
+            self.ptr = core::ptr::null_mut();
+            self.len = 0;
+            self.cap = 0;
+        }
+    }
+}
+
+#[repr(C)]
+struct DirEntRec {
+    name: *mut u8,
+    filetype: u8,
+}
+
+struct DirVec {
+    ptr: *mut DirEntRec,
+    len: usize,
+    cap: usize,
+}
+
+impl DirVec {
+    fn new() -> DirVec {
+        DirVec {
+            ptr: core::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    fn push(&mut self, name: *mut u8, filetype: u8) {
+        if self.len == self.cap {
+            let cap = if self.cap == 0 { 8 } else { self.cap * 2 };
+            let grown = unsafe { alloc_bytes(cap * core::mem::size_of::<DirEntRec>(), 8) };
+            if grown.is_null() {
+                fail("out of memory");
+            }
+            if !self.ptr.is_null() && self.len > 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(self.ptr, grown as *mut DirEntRec, self.len);
+                    free_bytes(self.ptr as *mut u8, self.cap * core::mem::size_of::<DirEntRec>());
+                }
+            }
+            self.ptr = grown as *mut DirEntRec;
+            self.cap = cap;
+        }
+        unsafe {
+            self.ptr.add(self.len).write(DirEntRec { name, filetype });
+        }
+        self.len += 1;
+    }
+
+    fn slice(&self) -> &[DirEntRec] {
+        if self.ptr.is_null() || self.len == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    fn sort_by_name(&mut self) {
+        if self.len > 1 {
+            let items =
+                unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) };
+            items.sort_unstable_by(|a, b| str_bytes(a.name).cmp(str_bytes(b.name)));
+        }
+    }
+
+    fn free_all(&mut self) {
+        for rec in self.slice() {
+            release_str(rec.name);
+        }
+        self.free_buf_only();
+    }
+
+    fn free_buf_only(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { free_bytes(self.ptr as *mut u8, self.cap * core::mem::size_of::<DirEntRec>()) };
+            self.ptr = core::ptr::null_mut();
+            self.len = 0;
+            self.cap = 0;
+        }
+    }
+}
+
+fn read_u32le(bytes: &[u8], off: usize) -> usize {
+    let mut value = 0usize;
+    for i in 0..4 {
+        value |= (bytes[off + i] as usize) << (8 * i);
+    }
+    value
+}
+
+fn read_u64le(bytes: &[u8], off: usize) -> u64 {
+    let mut value = 0u64;
+    for i in 0..8 {
+        value |= (bytes[off + i] as u64) << (8 * i);
+    }
+    value
+}
+
+fn read_dir_entries(path: &[u8]) -> Result<DirVec, i32> {
+    let fd = wasi::open_dir_path(path)?;
+    let mut out = DirVec::new();
+    let mut buf_len = 4096usize;
+    let mut raw = unsafe { alloc_bytes(buf_len, 8) };
+    if raw.is_null() {
+        wasi::close_fd(fd);
+        out.free_all();
+        return Err(28);
+    }
+    let mut cookie = 0u64;
+    let result = loop {
+        let buf = unsafe { core::slice::from_raw_parts_mut(raw, buf_len) };
+        let nread = match wasi::readdir(fd, cookie, buf) {
+            Ok(found) => found,
+            Err(errno) => break Err(errno),
+        };
+        if nread == 0 {
+            break Ok(());
+        }
+        let mut offset = 0usize;
+        let mut parsed = false;
+        let mut last_next = cookie;
+        let mut incomplete = false;
+        let mut oom = false;
+        while offset + 24 <= nread {
+            let namlen = read_u32le(buf, offset + 16);
+            if offset + 24 + namlen > nread {
+                incomplete = true;
+                break;
+            }
+            let name_raw = &buf[offset + 24..offset + 24 + namlen];
+            let next = read_u64le(buf, offset);
+            let filetype = buf[offset + 20];
+            if name_raw != b"." && name_raw != b".." {
+                let mut owned = ByteBuf::new();
+                owned.push_lossy(name_raw);
+                let name = alloc_str_bytes(owned.as_slice());
+                owned.free();
+                if name.is_null() {
+                    oom = true;
+                    break;
+                }
+                out.push(name, filetype);
+            }
+            offset += 24 + namlen;
+            parsed = true;
+            last_next = next;
+        }
+        if oom {
+            break Err(28);
+        }
+        if !parsed {
+            if incomplete && nread == buf_len && buf_len < 1048576 {
+                unsafe { free_bytes(raw, buf_len) };
+                buf_len *= 2;
+                raw = unsafe { alloc_bytes(buf_len, 8) };
+                if raw.is_null() {
+                    break Err(28);
+                }
+                continue;
+            }
+            break Ok(());
+        }
+        if incomplete {
+            cookie = last_next;
+            continue;
+        }
+        if nread < buf_len {
+            break Ok(());
+        }
+        cookie = last_next;
+    };
+    unsafe { free_bytes(raw, buf_len) };
+    wasi::close_fd(fd);
+    match result {
+        Ok(()) => Ok(out),
+        Err(errno) => {
+            out.free_all();
+            Err(errno)
+        }
+    }
+}
+
+fn str_array_take(mut items: StrVec) -> *mut u8 {
+    let out = array_new(items.len, 8);
+    if !out.is_null() {
+        for ptr in items.slice() {
+            array_push(out, *ptr as u64, 8);
+        }
+    }
+    items.free_buf_only();
+    out
+}
+
+fn fs_read_dir_impl(path: &[u8]) -> Result<StrVec, *mut u8> {
+    let mut entries = match read_dir_entries(path) {
+        Ok(found) => found,
+        Err(errno) => return Err(err_for_path_errno("readDir failed for ", path, errno)),
+    };
+    entries.sort_by_name();
+    let mut out = StrVec::new();
+    for rec in entries.slice() {
+        out.push(rec.name);
+    }
+    entries.free_buf_only();
+    Ok(out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_dir(path: *const u8) -> *mut u8 {
+    let bytes = str_bytes(path);
+    match fs_read_dir_impl(bytes) {
+        Ok(items) => str_array_take(items),
+        Err(err) => {
+            release_str(err);
+            str_array_take(StrVec::new())
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_dir_err(path: *const u8) -> *mut u8 {
+    let bytes = str_bytes(path);
+    match fs_read_dir_impl(bytes) {
+        Ok(mut items) => {
+            items.free_all();
+            alloc_str_bytes(b"")
+        }
+        Err(err) => err,
+    }
+}
+
+fn fs_glob_match(pat: &[u8], name: &[u8]) -> bool {
+    let (mut px, mut nx) = (0usize, 0usize);
+    let (mut star, mut mark) = (None::<usize>, 0usize);
+    while nx < name.len() {
+        if px < pat.len() && (pat[px] == b'?' || pat[px] == name[nx]) {
+            px += 1;
+            nx += 1;
+        } else if px < pat.len() && pat[px] == b'*' {
+            star = Some(px);
+            mark = nx;
+            px += 1;
+        } else if let Some(s) = star {
+            px = s + 1;
+            mark += 1;
+            nx = mark;
+        } else {
+            return false;
+        }
+    }
+    while px < pat.len() && pat[px] == b'*' {
+        px += 1;
+    }
+    px == pat.len()
+}
+
+fn has_wildcard(comp: &[u8]) -> bool {
+    comp.iter().any(|b| *b == b'*' || *b == b'?')
+}
+
+fn join_literal(base: &[u8], comp: &[u8]) -> ByteBuf {
+    let mut next = ByteBuf::new();
+    if base == b"/" {
+        next.push_slice(b"/");
+        next.push_slice(comp);
+    } else if base.is_empty() {
+        next.push_slice(comp);
+    } else {
+        next.push_slice(base);
+        next.push_slice(b"/");
+        next.push_slice(comp);
+    }
+    next
+}
+
+fn join_slash(base: &[u8], name: &[u8]) -> ByteBuf {
+    let mut next = ByteBuf::new();
+    next.push_slice(base);
+    next.push_slice(b"/");
+    next.push_slice(name);
+    next
+}
+
+fn glob_exists(path: &[u8]) -> bool {
+    !path.contains(&0) && wasi::stat_path(path, false).is_ok()
+}
+
+fn glob_walk(
+    base: &[u8],
+    comps: &[*mut u8],
+    idx: usize,
+    out: &mut StrVec,
+) -> Result<(), *mut u8> {
+    if idx >= comps.len() {
+        if glob_exists(base) {
+            out.push(alloc_str_bytes(base));
+        }
+        return Ok(());
+    }
+    let comp = str_bytes(comps[idx]);
+    if comp == b"**" {
+        glob_walk(base, comps, idx + 1, out)?;
+        let mut entries = match read_dir_entries(base) {
+            Ok(found) => found,
+            Err(errno) => return Err(err_for_path_errno("glob failed for ", base, errno)),
+        };
+        let mut dirs = StrVec::new();
+        for rec in entries.slice() {
+            if rec.filetype == wasi::FILETYPE_DIRECTORY {
+                let name = alloc_str_bytes(str_bytes(rec.name));
+                dirs.push(name);
+            }
+        }
+        entries.free_all();
+        dirs.sort();
+        for dir in dirs.slice() {
+            let mut child = join_slash(base, str_bytes(*dir));
+            let result = glob_walk(child.as_slice(), comps, idx, out);
+            child.free();
+            result?;
+        }
+        dirs.free_all();
+        return Ok(());
+    }
+    if !has_wildcard(comp) {
+        let mut next = join_literal(base, comp);
+        let exists = glob_exists(next.as_slice());
+        let result = if exists {
+            glob_walk(next.as_slice(), comps, idx + 1, out)
+        } else {
+            Ok(())
+        };
+        next.free();
+        return result;
+    }
+    let mut entries = match read_dir_entries(base) {
+        Ok(found) => found,
+        Err(errno) => return Err(err_for_path_errno("glob failed for ", base, errno)),
+    };
+    let mut names = StrVec::new();
+    for rec in entries.slice() {
+        let name = str_bytes(rec.name);
+        if fs_glob_match(comp, name) {
+            names.push(alloc_str_bytes(name));
+        }
+    }
+    entries.free_all();
+    names.sort();
+    for name in names.slice() {
+        let raw = str_bytes(*name);
+        let mut next = if base.is_empty() {
+            let mut own = ByteBuf::new();
+            own.push_slice(raw);
+            own
+        } else {
+            join_slash(base, raw)
+        };
+        let result = glob_walk(next.as_slice(), comps, idx + 1, out);
+        next.free();
+        result?;
+    }
+    names.free_all();
+    Ok(())
+}
+
+fn fs_glob_impl(pattern: &[u8]) -> Result<StrVec, *mut u8> {
+    if pattern.is_empty() {
+        return Err(alloc_str_bytes(b"glob pattern must not be empty"));
+    }
+    let absolute = pattern.first() == Some(&b'/');
+    let mut comps = StrVec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    loop {
+        if i == pattern.len() || pattern[i] == b'/' {
+            let comp = &pattern[start..i];
+            if !comp.is_empty() {
+                comps.push(alloc_str_bytes(comp));
+            }
+            if i == pattern.len() {
+                break;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let comp_slice = comps.slice();
+    let mut literal = 0usize;
+    while literal < comp_slice.len()
+        && !has_wildcard(str_bytes(comp_slice[literal]))
+        && str_bytes(comp_slice[literal]) != b"**"
+    {
+        literal += 1;
+    }
+    let mut base = ByteBuf::new();
+    if absolute {
+        base.push_slice(b"/");
+    }
+    for comp in &comp_slice[..literal] {
+        let raw = str_bytes(*comp);
+        if base.as_slice() == b"/" {
+            base.push_slice(raw);
+        } else if base.as_slice().is_empty() {
+            base.push_slice(raw);
+        } else {
+            base.push_slice(b"/");
+            base.push_slice(raw);
+        }
+    }
+    if base.as_slice().is_empty() {
+        base.push_slice(b".");
+    }
+    if literal == comp_slice.len() {
+        let mut out = StrVec::new();
+        if glob_exists(pattern) {
+            out.push(alloc_str_bytes(pattern));
+        }
+        comps.free_all();
+        base.free();
+        return Ok(out);
+    }
+    if literal > 0 && !glob_exists(base.as_slice()) {
+        comps.free_all();
+        base.free();
+        return Ok(StrVec::new());
+    }
+    let mut out = StrVec::new();
+    let result = glob_walk(base.as_slice(), comps.slice(), literal, &mut out);
+    comps.free_all();
+    base.free();
+    match result {
+        Ok(()) => {
+            out.sort();
+            Ok(out)
+        }
+        Err(err) => {
+            out.free_all();
+            Err(err)
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_glob(pattern: *const u8) -> *mut u8 {
+    let bytes = str_bytes(pattern);
+    match fs_glob_impl(bytes) {
+        Ok(items) => str_array_take(items),
+        Err(err) => {
+            release_str(err);
+            str_array_take(StrVec::new())
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_glob_err(pattern: *const u8) -> *mut u8 {
+    let bytes = str_bytes(pattern);
+    match fs_glob_impl(bytes) {
+        Ok(mut items) => {
+            items.free_all();
+            alloc_str_bytes(b"")
+        }
+        Err(err) => err,
+    }
+}
+
+fn remove_all_dir(dir: &[u8], top: &[u8]) -> Result<(), *mut u8> {
+    let mut entries = match read_dir_entries(dir) {
+        Ok(found) => found,
+        Err(errno) => return Err(err_for_path_errno("removeAll failed for ", top, errno)),
+    };
+    let mut index = 0usize;
+    while index < entries.len {
+        let (name_ptr, filetype) = {
+            let rec = unsafe { entries.ptr.add(index).read() };
+            (rec.name, rec.filetype)
+        };
+        let mut child = join_slash(dir, str_bytes(name_ptr));
+        let child_result: Result<(), *mut u8> = if filetype == wasi::FILETYPE_DIRECTORY {
+            remove_all_dir(child.as_slice(), top)
+        } else {
+            match wasi::unlink_file(child.as_slice()) {
+                Ok(()) => Ok(()),
+                Err(wasi::ERRNO_NOENT) => Ok(()),
+                Err(errno) => Err(err_for_path_errno("removeAll failed for ", top, errno)),
+            }
+        };
+        child.free();
+        release_str(name_ptr);
+        if let Err(err) = child_result {
+            let mut j = index + 1;
+            while j < entries.len {
+                let rec = unsafe { entries.ptr.add(j).read() };
+                release_str(rec.name);
+                j += 1;
+            }
+            entries.free_buf_only();
+            return Err(err);
+        }
+        index += 1;
+    }
+    entries.free_buf_only();
+    match wasi::remove_directory(dir) {
+        Ok(()) => Ok(()),
+        Err(wasi::ERRNO_NOENT) => Ok(()),
+        Err(errno) => Err(err_for_path_errno("removeAll failed for ", top, errno)),
+    }
+}
+
+fn fs_remove_all_impl(path: &[u8]) -> Result<bool, *mut u8> {
+    check_protected_write_bytes(path);
+    let st = match wasi::stat_path(path, false) {
+        Ok(found) => found,
+        Err(wasi::ERRNO_NOENT) => return Ok(false),
+        Err(errno) => return Err(err_for_path_errno("removeAll failed for ", path, errno)),
+    };
+    if st.filetype != wasi::FILETYPE_DIRECTORY {
+        return match wasi::unlink_file(path) {
+            Ok(()) => Ok(true),
+            Err(errno) => Err(err_for_path_errno("removeAll failed for ", path, errno)),
+        };
+    }
+    match remove_all_dir(path, path) {
+        Ok(()) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_remove_all(path: *const u8) -> bool {
+    let bytes = str_bytes(path);
+    match fs_remove_all_impl(bytes) {
+        Ok(done) => done,
+        Err(err) => {
+            release_str(err);
+            false
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_remove_all_err(path: *const u8) -> *mut u8 {
+    let bytes = str_bytes(path);
+    match fs_remove_all_impl(bytes) {
+        Ok(_) => alloc_str_bytes(b""),
+        Err(err) => err,
+    }
+}
+
+fn err_from_to(head: &str, from: &[u8], to: &[u8], errno: i32) -> *mut u8 {
+    let mut msg = ByteBuf::new();
+    msg.push_str(head);
+    msg.push_str("from `");
+    msg.push_lossy(from);
+    msg.push_str("` to `");
+    msg.push_lossy(to);
+    msg.push_str("`: ");
+    msg.push_str(wasi::errno_text(errno));
+    let out = alloc_str_bytes(msg.as_slice());
+    msg.free();
+    out
+}
+
+fn copy_stream_impl(from: &[u8], to: &[u8], head: &str) -> Result<(), *mut u8> {
+    let src = match wasi::open_path(from, 0, 0) {
+        Ok(found) => found,
+        Err(errno) => return Err(err_from_to(head, from, to, errno)),
+    };
+    let dst = match wasi::open_path(to, wasi::OFLAGS_CREAT | wasi::OFLAGS_TRUNC, 0) {
+        Ok(found) => found,
+        Err(errno) => {
+            wasi::close_fd(src);
+            return Err(err_from_to(head, from, to, errno));
+        }
+    };
+    let mut result = Ok(());
+    loop {
+        let mut chunk = [0u8; 4096];
+        match wasi::read_fd(src, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(errno) = wasi::write_fd_all(dst, &chunk[..n]) {
+                    result = Err(err_from_to(head, from, to, errno));
+                    break;
+                }
+            }
+            Err(errno) => {
+                result = Err(err_from_to(head, from, to, errno));
+                break;
+            }
+        }
+    }
+    wasi::close_fd(src);
+    wasi::close_fd(dst);
+    result
+}
+
+fn fs_copy_impl(from: &[u8], to: &[u8], mode: i64) -> Result<(), *mut u8> {
+    check_protected_write_bytes(to);
+    if mode == 1 && wasi::stat_path(to, true).is_ok() {
+        return Ok(());
+    }
+    copy_stream_impl(from, to, "copy failed ")
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_copy_err(from: *const u8, to: *const u8, mode: i64) -> *mut u8 {
+    let from_bytes = str_bytes(from);
+    let to_bytes = str_bytes(to);
+    match fs_copy_impl(from_bytes, to_bytes, mode) {
+        Ok(()) => alloc_str_bytes(b""),
+        Err(err) => err,
+    }
+}
+
+fn fs_move_impl(from: &[u8], to: &[u8]) -> Result<(), *mut u8> {
+    check_protected_write_bytes(from);
+    check_protected_write_bytes(to);
+    match wasi::rename_path(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            copy_stream_impl(from, to, "move failed ")?;
+            match wasi::unlink_file(from) {
+                Ok(()) => Ok(()),
+                Err(errno) => Err(err_from_to("move failed ", from, to, errno)),
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_move_err(from: *const u8, to: *const u8) -> *mut u8 {
+    let from_bytes = str_bytes(from);
+    let to_bytes = str_bytes(to);
+    match fs_move_impl(from_bytes, to_bytes) {
+        Ok(()) => alloc_str_bytes(b""),
+        Err(err) => err,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_truncate_err(path: *const u8, len: i64) -> *mut u8 {
     let bytes = str_bytes(path);
