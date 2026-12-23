@@ -437,6 +437,92 @@ fn enum_inst_of(ptr: usize) -> Option<(u64, u64)> {
     Some((word & !(1u64 << 63), safe_word(ptr, 16)?))
 }
 
+fn fields_position(idx: u64, name: &[u8]) -> Option<usize> {
+    let desc = str_bytes(fields_ptr_of(idx)? as *const u8);
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut at = 0usize;
+    loop {
+        if index == desc.len() || desc[index] == b',' {
+            let part = trim_bytes(&desc[start..index]);
+            if !part.is_empty() {
+                let fname = match split_once_byte(part, b':') {
+                    Some((name, _)) => trim_bytes(name),
+                    None => part,
+                };
+                if fname == name {
+                    return Some(at);
+                }
+                at += 1;
+            }
+            if index == desc.len() {
+                return None;
+            }
+            start = index + 1;
+        }
+        index += 1;
+    }
+}
+
+// Path-B gmap control block: word 0 entries pointer, word 1 slot count
+// (including inactive slots), word 2 capacity, word 3 active count.
+// Entries are 32 bytes: krepr, val, active flag, reserved. No gmap
+// constructors exist on path B yet, so this layout is the snapshot
+// contract; the walker reads it and a future substrate slice writes it.
+const GMAP_ENTRY_SIZE: usize = 32;
+const GMAP_MAX_CAP: u64 = 1 << 20;
+
+fn gmap_snapshot_arr(handle: u64) -> Option<usize> {
+    if handle == 0 {
+        return None;
+    }
+    let entries = safe_word(handle as usize, 0)?;
+    let slots = safe_word(handle as usize, 8)?;
+    let cap = safe_word(handle as usize, 16)?;
+    if slots > cap || cap > GMAP_MAX_CAP {
+        return None;
+    }
+    if slots > 0 {
+        if entries == 0 {
+            return None;
+        }
+        let bytes = slots.checked_mul(GMAP_ENTRY_SIZE as u64)?;
+        let end = entries.checked_add(bytes)?;
+        if end > mem_size() as u64 {
+            return None;
+        }
+    }
+    let mut active = 0u64;
+    let mut i = 0u64;
+    while i < slots {
+        let at = entries as usize + i as usize * GMAP_ENTRY_SIZE;
+        if safe_word(at, 16)? != 0 {
+            active += 1;
+        }
+        i += 1;
+    }
+    let arr = array_new((active * 2) as usize, 8);
+    if arr.is_null() {
+        return None;
+    }
+    let mut i = 0u64;
+    while i < slots {
+        let at = entries as usize + i as usize * GMAP_ENTRY_SIZE;
+        if safe_word(at, 16)? != 0 {
+            let krepr = safe_word(at, 0)?;
+            let val = safe_word(at, 8)?;
+            unsafe {
+                rnx_any_retain(krepr);
+                rnx_any_retain(val);
+            }
+            array_push(arr, krepr, 8);
+            array_push(arr, val, 8);
+        }
+        i += 1;
+    }
+    Some(arr as usize)
+}
+
 fn trim_bytes(mut bytes: &[u8]) -> &[u8] {
     while !bytes.is_empty() && (bytes[0] == b' ' || bytes[0] == b'\t') {
         bytes = &bytes[1..];
@@ -774,6 +860,20 @@ impl PrettyWalk {
             self.pop_key();
             return;
         }
+        let short =
+            type_name_ptr_of(idx).map(|name_ptr| short_name_of(str_bytes(name_ptr as *const u8)));
+        if short == Some(b"Map".as_slice()) {
+            self.push_key(ptr);
+            self.fmt_gmap(out, ptr, depth);
+            self.pop_key();
+            return;
+        }
+        if short == Some(b"Set".as_slice()) {
+            self.push_key(ptr);
+            self.fmt_set(out, ptr, depth);
+            self.pop_key();
+            return;
+        }
         match fields_ptr_of(idx) {
             None => {
                 match type_name_ptr_of(idx) {
@@ -830,6 +930,87 @@ impl PrettyWalk {
                 }
                 out.push_str("}");
                 self.pop_key();
+            }
+        }
+    }
+
+    fn fmt_gmap(&mut self, out: &mut ByteBuf, ptr: usize, depth: usize) {
+        let idx = obj_class_of(ptr as u64);
+        let handle = match fields_position(idx, b"handle") {
+            Some(at) => safe_word(ptr, 16 + at * 8).unwrap_or(0),
+            None => 0,
+        };
+        if handle == 0 {
+            out.push_str("{}");
+            return;
+        }
+        match gmap_snapshot_arr(handle) {
+            None => out.push_str("{}"),
+            Some(arr) => {
+                let len = arr_len(arr as *const u8);
+                out.push_str("{");
+                let mut pair = 0usize;
+                while pair * 2 < len {
+                    if pair > 0 {
+                        out.push_str(", ");
+                    }
+                    let krepr = array_get(arr as *const u8, pair * 2, 8);
+                    let val = array_get(arr as *const u8, pair * 2 + 1, 8);
+                    self.fmt_any(out, krepr, depth + 1);
+                    out.push_str(": ");
+                    self.fmt_any(out, val, depth + 1);
+                    unsafe {
+                        rnx_any_release(krepr);
+                        rnx_any_release(val);
+                    }
+                    pair += 1;
+                }
+                out.push_str("}");
+                release_array(arr as *mut u8, 8, None);
+            }
+        }
+    }
+
+    fn fmt_set(&mut self, out: &mut ByteBuf, ptr: usize, depth: usize) {
+        let idx = obj_class_of(ptr as u64);
+        let inner = match fields_position(idx, b"inner") {
+            Some(at) => safe_word(ptr, 16 + at * 8).unwrap_or(0),
+            None => 0,
+        };
+        if inner == 0 {
+            out.push_str("Set{...}");
+            return;
+        }
+        let midx = obj_class_of(inner);
+        let handle = match fields_position(midx, b"handle") {
+            Some(at) => safe_word(inner as usize, 16 + at * 8).unwrap_or(0),
+            None => 0,
+        };
+        if handle == 0 {
+            out.push_str("Set{...}");
+            return;
+        }
+        match gmap_snapshot_arr(handle) {
+            None => out.push_str("Set{...}"),
+            Some(arr) => {
+                let len = arr_len(arr as *const u8);
+                out.push_str("[");
+                let mut pair = 0usize;
+                while pair * 2 < len {
+                    if pair > 0 {
+                        out.push_str(", ");
+                    }
+                    let krepr = array_get(arr as *const u8, pair * 2, 8);
+                    let val = array_get(arr as *const u8, pair * 2 + 1, 8);
+                    self.fmt_any(out, krepr, depth + 1);
+                    unsafe {
+                        rnx_any_release(krepr);
+                        rnx_any_release(val);
+                    }
+                    pair += 1;
+                }
+                out.push_str("]");
+                release_array(arr as *mut u8, 8, None);
             }
         }
     }
