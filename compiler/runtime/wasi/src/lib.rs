@@ -466,11 +466,19 @@ fn fields_position(idx: u64, name: &[u8]) -> Option<usize> {
 
 // Path-B gmap control block: word 0 entries pointer, word 1 slot count
 // (including inactive slots), word 2 capacity, word 3 active count.
-// Entries are 32 bytes: krepr, val, active flag, reserved. No gmap
-// constructors exist on path B yet, so this layout is the snapshot
-// contract; the walker reads it and a future substrate slice writes it.
+// Entries are 32 bytes: krepr, val, active flag, reserved. The walker
+// above reads this layout; the constructors and mutators below write
+// it, mirroring hosted GenericMapState semantics (collections.rs)
+// over wasm heap words.
 const GMAP_ENTRY_SIZE: usize = 32;
 const GMAP_MAX_CAP: u64 = 1 << 20;
+const GMAP_INITIAL_CAP: u64 = 16;
+const GMAP_KIND_ANY: u64 = 5;
+const GKEYB_INT: u8 = 1;
+const GKEYB_FLOAT: u8 = 2;
+const GKEYB_BOOL: u8 = 3;
+const GKEYB_STR: u8 = 4;
+const GKEYB_OBJ: u8 = 5;
 
 fn gmap_snapshot_arr(handle: u64) -> Option<usize> {
     if handle == 0 {
@@ -521,6 +529,349 @@ fn gmap_snapshot_arr(handle: u64) -> Option<usize> {
         i += 1;
     }
     Some(arr as usize)
+}
+
+// Single-threaded wasm invariant: no reader runs during a mutation, so
+// a growth realloc updates word 0 together with the copy and no
+// snapshot can observe a half-moved entries block. print_val only
+// renders, it cannot callback into a mutation, so walker retention
+// and mutation releases never interleave.
+fn gmap_words(handle: u64) -> Option<(u64, u64, u64, u64)> {
+    if handle == 0 {
+        return None;
+    }
+    let base = handle as usize;
+    let entries = safe_word(base, 0)?;
+    let slots = safe_word(base, 8)?;
+    let cap = safe_word(base, 16)?;
+    let active = safe_word(base, 24)?;
+    if slots > cap || cap > GMAP_MAX_CAP || active > slots {
+        return None;
+    }
+    if slots > 0 {
+        if entries == 0 {
+            return None;
+        }
+        let bytes = slots.checked_mul(GMAP_ENTRY_SIZE as u64)?;
+        if entries.checked_add(bytes)? > mem_size() as u64 {
+            return None;
+        }
+    }
+    Some((entries, slots, cap, active))
+}
+
+fn gmap_require(handle: u64) -> (u64, u64, u64, u64) {
+    match gmap_words(handle) {
+        Some(words) => words,
+        None => {
+            if handle == 0 {
+                fail("null map handle");
+            }
+            fail("invalid map handle");
+        }
+    }
+}
+
+fn gmap_slot_active(at: usize) -> bool {
+    safe_word(at, 16).is_some_and(|word| word != 0)
+}
+
+fn gmap_entry_at(entries: u64, index: u64) -> usize {
+    entries as usize + index as usize * GMAP_ENTRY_SIZE
+}
+
+fn fnv1a_bytes(key: &[u8]) -> u64 {
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    for byte in key {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01B3);
+    }
+    hash
+}
+
+fn gkey_canon_float(bits: u64) -> u64 {
+    if f64::from_bits(bits).is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        bits
+    }
+}
+
+fn gmap_key_of(rep: u64) -> (u8, u64, Option<&'static [u8]>) {
+    if let Some(addr) = any_box_addr(rep) {
+        let payload = box_payload(addr);
+        return match rep & ANY_BOX_MASK {
+            ANY_BOX_INT => (GKEYB_INT, payload, None),
+            ANY_BOX_BOOL => (GKEYB_BOOL, payload & 1, None),
+            ANY_BOX_FLOAT => (GKEYB_FLOAT, gkey_canon_float(payload), None),
+            ANY_BOX_STR => match safe_str_bytes(payload as usize) {
+                Some(text) => (GKEYB_STR, fnv1a_bytes(text), Some(text)),
+                None => (GKEYB_OBJ, rep, None),
+            },
+            _ => (GKEYB_OBJ, rep, None),
+        };
+    }
+    (GKEYB_OBJ, rep, None)
+}
+
+fn gmap_key_eq(left: u64, right: u64) -> bool {
+    let (lkind, lbits, ltext) = gmap_key_of(left);
+    let (rkind, rbits, rtext) = gmap_key_of(right);
+    if lkind != rkind || lbits != rbits {
+        return false;
+    }
+    match (ltext, rtext) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    }
+}
+
+fn gmap_retain_word(word: u64) {
+    unsafe { rnx_any_retain(word) };
+}
+
+fn gmap_release_word(word: u64) {
+    unsafe { rnx_any_release(word) };
+}
+
+fn gmap_find(entries: u64, slots: u64, krepr: u64) -> Option<u64> {
+    let mut index = 0u64;
+    while index < slots {
+        let at = gmap_entry_at(entries, index);
+        if gmap_slot_active(at) {
+            let stored = safe_word(at, 0).unwrap_or(0);
+            if gmap_key_eq(stored, krepr) {
+                return Some(index);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn gmap_grow(handle: u64, entries: u64, slots: u64, cap: u64) -> (u64, u64) {
+    let fresh_cap = if cap == 0 { GMAP_INITIAL_CAP } else { cap * 2 };
+    if fresh_cap > GMAP_MAX_CAP {
+        fail("gmap out of memory");
+    }
+    let fresh = unsafe { alloc_bytes((fresh_cap * GMAP_ENTRY_SIZE as u64) as usize, 8) };
+    if fresh.is_null() {
+        fail("gmap out of memory");
+    }
+    if slots > 0 && entries != 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                entries as *const u8,
+                fresh,
+                (slots * GMAP_ENTRY_SIZE as u64) as usize,
+            );
+        }
+    }
+    if entries != 0 && cap > 0 {
+        unsafe { free_bytes(entries as *mut u8, (cap * GMAP_ENTRY_SIZE as u64) as usize) };
+    }
+    write_u64(handle as *mut u8, 0, fresh as u64);
+    write_u64(handle as *mut u8, 16, fresh_cap);
+    (fresh as u64, fresh_cap)
+}
+
+fn gmap_clear_words(handle: u64, entries: u64, slots: u64) {
+    let mut index = 0u64;
+    while index < slots {
+        let at = gmap_entry_at(entries, index);
+        if gmap_slot_active(at) {
+            gmap_release_word(safe_word(at, 0).unwrap_or(0));
+            gmap_release_word(safe_word(at, 8).unwrap_or(0));
+        }
+        index += 1;
+    }
+    write_u64(handle as *mut u8, 8, 0);
+    write_u64(handle as *mut u8, 24, 0);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_new() -> *mut u8 {
+    let ctrl = unsafe { alloc_bytes(32, 8) };
+    if ctrl.is_null() {
+        return ctrl;
+    }
+    let entries = unsafe { alloc_bytes((GMAP_INITIAL_CAP * GMAP_ENTRY_SIZE as u64) as usize, 8) };
+    if entries.is_null() {
+        unsafe { free_bytes(ctrl, 32) };
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        let mut i = 0usize;
+        while i < (GMAP_INITIAL_CAP * GMAP_ENTRY_SIZE as u64) as usize {
+            entries.add(i).write(0);
+            i += 1;
+        }
+    }
+    write_u64(ctrl, 0, entries as u64);
+    write_u64(ctrl, 8, 0);
+    write_u64(ctrl, 16, GMAP_INITIAL_CAP);
+    write_u64(ctrl, 24, 0);
+    ctrl
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_free(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    let Some((entries, slots, cap, _active)) = gmap_words(handle) else {
+        return;
+    };
+    gmap_clear_words(handle, entries, slots);
+    if entries != 0 && cap > 0 {
+        unsafe { free_bytes(entries as *mut u8, (cap * GMAP_ENTRY_SIZE as u64) as usize) };
+    }
+    unsafe { free_bytes(handle as *mut u8, 32) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_set(handle: u64, krepr: u64, val: u64) {
+    let (mut entries, mut slots, cap, active) = gmap_require(handle);
+    if let Some(index) = gmap_find(entries, slots, krepr) {
+        let at = gmap_entry_at(entries, index);
+        let old_val = safe_word(at, 8).unwrap_or(0);
+        let old_key = safe_word(at, 0).unwrap_or(0);
+        gmap_retain_word(val);
+        gmap_release_word(old_val);
+        write_u64(at as *mut u8, 8, val);
+        if old_key != krepr {
+            gmap_retain_word(krepr);
+            gmap_release_word(old_key);
+            write_u64(at as *mut u8, 0, krepr);
+        }
+        return;
+    }
+    if slots == cap {
+        entries = gmap_grow(handle, entries, slots, cap).0;
+    }
+    let at = gmap_entry_at(entries, slots);
+    gmap_retain_word(krepr);
+    gmap_retain_word(val);
+    write_u64(at as *mut u8, 0, krepr);
+    write_u64(at as *mut u8, 8, val);
+    write_u64(at as *mut u8, 16, 1);
+    write_u64(at as *mut u8, 24, 0);
+    slots += 1;
+    write_u64(handle as *mut u8, 8, slots);
+    write_u64(handle as *mut u8, 24, active + 1);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_get(handle: u64, krepr: u64) -> u64 {
+    let (entries, slots, _cap, _active) = gmap_require(handle);
+    match gmap_find(entries, slots, krepr) {
+        Some(index) => {
+            let val = safe_word(gmap_entry_at(entries, index), 8).unwrap_or(0);
+            gmap_retain_word(val);
+            val
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_has(handle: u64, krepr: u64) -> bool {
+    let (entries, slots, _cap, _active) = gmap_require(handle);
+    gmap_find(entries, slots, krepr).is_some()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_delete(handle: u64, krepr: u64) -> bool {
+    let (entries, slots, _cap, active) = gmap_require(handle);
+    let Some(index) = gmap_find(entries, slots, krepr) else {
+        return false;
+    };
+    let at = gmap_entry_at(entries, index);
+    write_u64(at as *mut u8, 16, 0);
+    gmap_release_word(safe_word(at, 0).unwrap_or(0));
+    gmap_release_word(safe_word(at, 8).unwrap_or(0));
+    write_u64(handle as *mut u8, 24, active - 1);
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_len(handle: u64) -> u64 {
+    gmap_require(handle).3
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_clear(handle: u64) {
+    let (entries, slots, _cap, _active) = gmap_require(handle);
+    gmap_clear_words(handle, entries, slots);
+}
+
+fn gmap_boxed(handle: u64, keys: bool) -> *mut u8 {
+    let (entries, slots, _cap, active) = gmap_require(handle);
+    let arr = array_new(active as usize, 8);
+    if arr.is_null() {
+        return arr;
+    }
+    let mut index = 0u64;
+    while index < slots {
+        let at = gmap_entry_at(entries, index);
+        if gmap_slot_active(at) {
+            let word = safe_word(at, if keys { 0 } else { 8 }).unwrap_or(0);
+            gmap_retain_word(word);
+            array_push(arr, word, 8);
+        }
+        index += 1;
+    }
+    note_array_kind_store(arr as usize, GMAP_KIND_ANY, 0);
+    arr
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_keys(handle: u64) -> *mut u8 {
+    gmap_boxed(handle, true)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_values(handle: u64) -> *mut u8 {
+    gmap_boxed(handle, false)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_next_key(handle: u64, pos: i64) -> i64 {
+    if pos < 0 || handle == 0 {
+        return -1;
+    }
+    let Some((entries, slots, _cap, _active)) = gmap_words(handle) else {
+        return -1;
+    };
+    let mut index = pos as u64;
+    while index < slots {
+        if gmap_slot_active(gmap_entry_at(entries, index)) {
+            return index as i64;
+        }
+        index += 1;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_gmap_key_at(handle: u64, idx: i64) -> u64 {
+    if idx < 0 || handle == 0 {
+        return 0;
+    }
+    let Some((entries, slots, _cap, _active)) = gmap_words(handle) else {
+        return 0;
+    };
+    let index = idx as u64;
+    if index >= slots {
+        return 0;
+    }
+    let at = gmap_entry_at(entries, index);
+    if !gmap_slot_active(at) {
+        return 0;
+    }
+    let krepr = safe_word(at, 0).unwrap_or(0);
+    gmap_retain_word(krepr);
+    krepr
 }
 
 fn trim_bytes(mut bytes: &[u8]) -> &[u8] {
@@ -1288,6 +1639,23 @@ pub unsafe extern "C" fn rnx_retain(ptr: *mut u8) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_release(
+    ptr: *mut u8,
+    instance_size: u64,
+    dtor: Option<unsafe extern "C" fn(u64) -> u64>,
+) {
+    if ptr.is_null() {
+        return;
+    }
+    if release(ptr) {
+        if let Some(run) = dtor {
+            unsafe { run(ptr as u64) };
+        }
+        unsafe { free_bytes(ptr, instance_size as usize) };
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_any_retain(any: u64) {
     if let Some(addr) = any_box_addr(any) {
         unsafe {
@@ -1428,6 +1796,160 @@ pub unsafe extern "C" fn rnx_release_array(
     dtor: Option<unsafe extern "C" fn(*mut u8)>,
 ) {
     release_array(arr, elem_size as usize, dtor)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_array_set(arr: *mut u8, index: u64, elem_val: u64, elem_size: u64) {
+    if arr.is_null() || index as usize >= arr_len(arr) {
+        fail("index out of bounds");
+    }
+    let data = arr_data(arr);
+    let elem_size = elem_size as usize;
+    unsafe {
+        let slot = data.add((index as usize).wrapping_mul(elem_size));
+        if elem_size == 8 {
+            (slot as *mut u64).write_unaligned(elem_val);
+        } else {
+            core::ptr::copy_nonoverlapping(
+                &elem_val as *const u64 as *const u8,
+                slot,
+                elem_size.min(8),
+            );
+        }
+    }
+}
+
+fn lossy_count(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match core::str::from_utf8(rest) {
+            Ok(text) => {
+                count += text.chars().count();
+                return count;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    count += core::str::from_utf8(&rest[..valid])
+                        .unwrap_or_default()
+                        .chars()
+                        .count();
+                }
+                count += 1;
+                let skip = err.error_len().unwrap_or(rest.len() - valid);
+                if skip == 0 {
+                    return count;
+                }
+                rest = &rest[valid + skip..];
+            }
+        }
+    }
+    count
+}
+
+fn lossy_nth(bytes: &[u8], mut target: usize) -> Option<u32> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match core::str::from_utf8(rest) {
+            Ok(text) => return text.chars().nth(target).map(|c| c as u32),
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    let prefix = core::str::from_utf8(&rest[..valid]).unwrap_or_default();
+                    let n = prefix.chars().count();
+                    if target < n {
+                        return prefix.chars().nth(target).map(|c| c as u32);
+                    }
+                    target -= n;
+                }
+                if target == 0 {
+                    return Some(0xFFFD);
+                }
+                target -= 1;
+                let skip = err.error_len().unwrap_or(rest.len() - valid);
+                if skip == 0 {
+                    return None;
+                }
+                rest = &rest[valid + skip..];
+            }
+        }
+    }
+    None
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_string_len(s: *const u8) -> i64 {
+    match safe_str_bytes(s as usize) {
+        Some(bytes) => lossy_count(bytes) as i64,
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_string_eq(a: *const u8, b: *const u8) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    match (safe_str_bytes(a as usize), safe_str_bytes(b as usize)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_string_char_code_at(s: *const u8, index: i64) -> i64 {
+    if index < 0 {
+        return -1;
+    }
+    match safe_str_bytes(s as usize) {
+        Some(bytes) => lossy_nth(bytes, index as usize)
+            .map(|c| c as i64)
+            .unwrap_or(-1),
+        None => -1,
+    }
+}
+
+const CLOSURE_CODE_CAP: usize = 256;
+static mut CLOSURE_CODE: [(u64, u64, bool); CLOSURE_CODE_CAP] = [(0, 0, false); CLOSURE_CODE_CAP];
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_closure_register(fid: u64, addr: u64) {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(CLOSURE_CODE) };
+    let mut free_at = None;
+    for entry in table.iter_mut() {
+        if entry.2 && entry.0 == fid {
+            entry.1 = addr;
+            return;
+        }
+        if !entry.2 && free_at.is_none() {
+            free_at = Some(entry);
+        }
+    }
+    if let Some(entry) = free_at {
+        *entry = (fid, addr, true);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_typeof_any(val: u64) -> u64 {
+    if any_box_addr(val).is_some() {
+        return alloc_str_bytes(match val & ANY_BOX_MASK {
+            ANY_BOX_INT => b"Int",
+            ANY_BOX_BOOL => b"Bool",
+            ANY_BOX_FLOAT => b"Float",
+            _ => b"String",
+        }) as u64;
+    }
+    let idx = obj_class_of(val);
+    if idx == 0 {
+        return alloc_str_bytes(b"Unknown") as u64;
+    }
+    let named = unsafe { rnx_type_name(idx) };
+    named as u64
 }
 
 #[unsafe(no_mangle)]
