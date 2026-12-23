@@ -1,0 +1,4 @@
+fn Main(): Int {
+    let values = [2];
+    return values[-1];
+}

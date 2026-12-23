@@ -170,7 +170,8 @@ landed is a loud `E108` naming the instruction and its class.
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
 | Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots and proven discards, `ReleaseField` for concrete object fields in their registered destructors; general ARC dispatch deferred |
-| ArrayNew/Push/Pop/Len/Get/Set | R | deferred |
+| ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements |
+| ArrayPop | R | deferred; LLVM has no typed instruction lowering |
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
@@ -186,6 +187,29 @@ Function-level gates: `naked` functions, per-function target
 features, Tuple/Range/Vec signatures, and Mach-O/PE section syntax
 are loud defers. `asmExport` renames the emitted symbol; a non-empty
 ELF `section` and power-of-two `align` are honored.
+
+Scalar arrays use the runtime's header and buffer. `ArrayNew` calls
+`rnx_array_new`, tracks the allocation as `HEAP_ARRAY` with no
+element destructor, and records the element kind for printing.
+`ArrayLen` reads the length at byte offset 16 after the LLVM-style
+null trap. Push, checked get/set, and unchecked get/set call the
+runtime helpers in place of LLVM's inline fast paths.
+Checked indexes use unsigned bounds, so negative indexes also trap.
+Unchecked access still relies on the LIR bounds proof.
+
+A fresh literal can move to a non-parameter slot after its same-block
+pushes. The pushes and the copy must be the allocation slot's only
+uses, and `releaseOldSites` must report a non-retaining copy and a
+destination write. Array allocation and move destinations start null.
+Replacing a destination releases its previous share; a move clears the
+source. Explicit swept releases clear the slot, so exit cleanup cannot
+drop it twice. Eight-byte scalar elements never acquire a share; heap
+and `Any` elements, including strings and nested arrays, stay loud
+until their load, replacement, and destructor paths are wired.
+Packed F32 elements, array copies without a fresh move, array calls
+and results, and functions combining arrays with defers stay loud.
+The staged CLI classifier still rejects array locals and array
+instructions before the module reaches the emitter.
 
 ## Tests
 
@@ -203,6 +227,10 @@ ELF `section` and power-of-two `align` are honored.
   `VecArith`. Oracle sources live in `corpus-oracle/` at the package
   root, not under `tests/`, because test discovery elaborates
   `tests/**/*.rnx` as package sources.
+  `array_scalar` covers literal construction, push growth, checked
+  replacement, length, unchecked reads in a bounded loop, and the
+  swept release. `array_get_oob` and `array_set_oob` pin the runtime
+  error and exit status for negative and upper-bound indexes.
   `switches` uses a frame-backed enum tag in the hand-written dump so
   it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
   covers direct catches and checked-call propagation, and
@@ -698,7 +726,7 @@ ELF `section` and power-of-two `align` are honored.
    classification remain deferred. Float remainder is rejected, as
    in LLVM.
 
-General ARC dispatch, closures and dynamic dispatch, arrays, GenRef,
+General ARC dispatch, closures and dynamic dispatch, heap-element arrays, GenRef,
 thread/pool calls, StackAlloc, EnumNew, ObjNewArena, statics init and
 cross-CGU sharing, panic/allocator setters, multi-slot signatures,
 Vec ops, and InlineAsm are still deferred. Asm labels inside defer

@@ -1,0 +1,5 @@
+fn Main(): Int {
+    let values = [2];
+    values[1] = 3;
+    return 0;
+}

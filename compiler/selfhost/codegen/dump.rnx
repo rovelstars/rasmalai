@@ -612,6 +612,24 @@ class DumpParser {
         if text.startsWith("ToStr ") {
             return Instr.ToStr(sp, dst, localNum(fieldAfter(text, "src=")));
         }
+        if text.startsWith("ArrayNew ") {
+            return Instr.ArrayNew(sp, dst, parseIntSigned(fieldAfter(text, "cap=")), parseIntSigned(fieldAfter(text, "elem_size=")));
+        }
+        if text.startsWith("ArrayPush ") {
+            return Instr.ArrayPush(sp, localNum(fieldAfter(text, "arr=")), localNum(fieldAfter(text, "value=")), parseIntSigned(fieldAfter(text, "elem_size=")));
+        }
+        if text.startsWith("ArrayPop ") {
+            return Instr.ArrayPop(sp, dst, localNum(fieldAfter(text, "arr=")));
+        }
+        if text.startsWith("ArrayLen ") {
+            return Instr.ArrayLen(sp, dst, localNum(fieldAfter(text, "arr=")));
+        }
+        if text.startsWith("ArrayGet ") {
+            return Instr.ArrayGet(sp, dst, localNum(fieldAfter(text, "arr=")), localNum(fieldAfter(text, "index=")), parseIntSigned(fieldAfter(text, "elem_size=")), fieldAfter(text, "unchecked=") == "true");
+        }
+        if text.startsWith("ArraySet ") {
+            return Instr.ArraySet(sp, localNum(fieldAfter(text, "arr=")), localNum(fieldAfter(text, "index=")), localNum(fieldAfter(text, "value=")), parseIntSigned(fieldAfter(text, "elem_size=")), fieldAfter(text, "unchecked=") == "true");
+        }
         if text.startsWith("ObjNew ") {
             return Instr.ObjNew(sp, dst, parseIntSigned(fieldAfter(text, "class=")), parseIntSigned(fieldAfter(text, "size=")));
         }

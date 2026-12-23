@@ -11,6 +11,17 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
     let text = fs.readText(corpusDir + "/" + name + ".lir").unwrap();
     let r = emitDumpText(text);
     assert(r.ok, "corpus case " + name + " emits, error: " + r.error);
+    if name == "array_scalar" {
+        assert(r.text.split("    call rnx_array_new\n").length() == 2, "one literal allocation");
+        assert(r.text.split("    call rnx_heap_track\n").length() == 2, "literal is registered for release");
+        assert(!r.text.contains("    call rnx_retain\n"), "fresh array moves; scalar elements do not retain");
+        let liveSource = emitDumpText(text.replace("  term Br 1\n block 1:", "  ArrayLen span=0..0 dst=%7 arr=%0\n  term Br 1\n block 1:"));
+        assert(!liveSource.ok && liveSource.error.contains("array move requires"), "array source cannot be read after the move");
+    }
+    if name == "array_get_oob" {
+        let nested = emitDumpText(text.replace("array<i64>", "array<array<i64>>"));
+        assert(!nested.ok && nested.error.contains("eight-byte scalar elements"), "nested arrays require element ownership: " + nested.error);
+    }
     if name.startsWith("arc_copy_fresh_return") || name == "arc_fresh_source_return_with_copy" {
         let retains = r.text.split("    call rnx_retain\n").length();
         let errorRetains = r.text.split("    and rdi, -2\n    call rnx_retain\n").length();
@@ -350,7 +361,10 @@ test fn corpusEmitsAllCases() {
         "arc_field_load_defer_after",
         "arc_field_load_defer_error",
         "arc_field_load_defer_return",
-        "arc_field_load_discarded_defer"];
+        "arc_field_load_discarded_defer",
+        "array_scalar",
+        "array_get_oob",
+        "array_set_oob"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);
