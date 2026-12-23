@@ -580,12 +580,30 @@ ELF `section` and power-of-two `align` are honored.
    `arc_field_store_loop_checked_fail2` cases cover a failure on the
    first iteration and on the second, after the first value's
    release-old. Both traces match stock exactly. A catch inside the
-   body that rejoins the latch stays loud: its checked-result
-   discard in the cyclic success block traces short of stock from
-   the second iteration. Stock traces for a pure checked discard in
-   a cyclic success block release once per iteration, so the
-   shortfall is in the emitter's store-shape admission, which the
-   re-entry proof above keeps loud; discard planning is unchanged.
+   body may rejoin the latch when one block on the catch path
+   releases the iteration source and every path from the catch to
+   the store block passes through that block: the next iteration
+   then overwrites a cleared source slot, and the receiver release
+   rule still applies on every block that can reach the store
+   block. The swept source release in the latch is that block in
+   the builder layout for this shape. The checked-result move and
+   its release sit in the exclusive success block, so the discard
+   runs on the success edge only, exactly as in the swept LIR.
+   The `arc_field_store_loop_catch_inside` and
+   `arc_field_store_loop_catch_inside_fail2` cases cover a failure
+   on the first iteration and on the second, each continuing the
+   loop. Both traces match stock exactly. A splice that keeps the
+   source release only in the success block stays loud through
+   the same proof, because no block on the catch path releases
+   the source before re-entry. Pure cyclic discards need no store
+   proof: a pre-`BrErr` checked discard and a checked move whose
+   swept release sits in the cyclic success block each release
+   once per iteration in the emitter, which the
+   `arc_cycle_discard_ok` and `arc_cycle_discard_catch_continue`
+   cases pin. The stock JIT prints a leading `0` for those two
+   cases (it releases after the success observe), so their
+   expectations follow the LIR ordering, as
+   `arc_discarded_checked` does.
 
    A checked call before the store also admits when the store sits
    one instruction after the fresh-move `Copy` in an exclusive

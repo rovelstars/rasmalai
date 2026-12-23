@@ -3402,7 +3402,25 @@ class Emitter {
         return true;
     }
 
-    // A BrErr leaving the iteration must not reach the store block again, and its path must release the iteration source or reach a Ret/Throw exit whose cleanup drops the tracked source slot; a receiver release on a block that can still reach the store block would drop the holder mid-loop.
+    fn blockReleasesValue(f: Function, blk: Int, value: Int): Bool {
+        let instrs = f.blocks[blk].instrs;
+        let i = 0;
+        while i < instrs.length() {
+            switch instrs[i] {
+                case.Release(_, relObj, relLocal):
+                if relObj == value && !relLocal {
+                    return true;
+                }
+                pass;
+                default:
+                pass;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    // A BrErr leaving the iteration must not reach the store block again, and its path must release the iteration source or reach a Ret/Throw exit whose cleanup drops the tracked source slot; a receiver release on a block that can still reach the store block would drop the holder mid-loop. A catch inside the body may rejoin the latch only when one block on the catch path releases the iteration source and every path from the catch to the store block passes through that block, so the next iteration overwrites a cleared source slot.
     fn loopErrorEdgeProven(f: Function, bi: Int, obj: Int, value: Int, ancestors: Array<Bool>): Bool {
         let b = 0;
         while b < f.blocks.length() {
@@ -3425,10 +3443,7 @@ class Emitter {
                     while head < queue.length() {
                         let cur = queue[head];
                         head = head + 1;
-                        if cur == bi || seen[cur] {
-                            if cur == bi {
-                                return false;
-                            }
+                        if seen[cur] {
                             continue;
                         }
                         seen[cur] = true;
@@ -3466,6 +3481,45 @@ class Emitter {
                                 queue.push(targets[t]);
                             }
                             t = t + 1;
+                        }
+                    }
+                    if seen[bi] {
+                        let latchOk = false;
+                        let lb = 0;
+                        while lb < f.blocks.length() && !latchOk {
+                            if lb != bi && seen[lb] && this.blockReleasesValue(f, lb, value) {
+                                let avoidSeen: Array<Bool> = [];
+                                let as2 = 0;
+                                while as2 < f.blocks.length() {
+                                    avoidSeen.push(false);
+                                    as2 = as2 + 1;
+                                }
+                                let queue2: Array<Int> = [catch0];
+                                let head2 = 0;
+                                while head2 < queue2.length() {
+                                    let cur2 = queue2[head2];
+                                    head2 = head2 + 1;
+                                    if cur2 == lb || avoidSeen[cur2] {
+                                        continue;
+                                    }
+                                    avoidSeen[cur2] = true;
+                                    let targets2 = termTargets(f.blocks[cur2].term);
+                                    let t2 = 0;
+                                    while t2 < targets2.length() {
+                                        if targets2[t2] >= 0 && targets2[t2] < f.blocks.length() && !avoidSeen[targets2[t2]] {
+                                            queue2.push(targets2[t2]);
+                                        }
+                                        t2 = t2 + 1;
+                                    }
+                                }
+                                if !avoidSeen[bi] {
+                                    latchOk = true;
+                                }
+                            }
+                            lb = lb + 1;
+                        }
+                        if !latchOk {
+                            return false;
                         }
                     }
                     if !srcReleased && !hasExit {

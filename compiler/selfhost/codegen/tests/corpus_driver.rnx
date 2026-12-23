@@ -148,6 +148,10 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         let noRelease = emitDumpText(text.replace("  Release span=0..0 obj=%10 local=false\n", ""));
         assert(!noRelease.ok && noRelease.error.contains("E108"), name + " rejects a cyclic checked-success store with no swept source release");
     }
+    if name == "arc_field_store_loop_catch_inside" {
+        let noLatchRelease = emitDumpText(text.replace("  Release span=0..0 obj=%10 local=false\n", ""));
+        assert(!noLatchRelease.ok && noLatchRelease.error.contains("E108"), name + " rejects a catch-inside-body rejoin with no latch source release");
+    }
     if name == "arc_field_store_checked_success" {
         let shared = emitDumpText(text.replace("  Release span=0..0 obj=%6 local=false\n  term Br 3\n",
             "  Release span=0..0 obj=%6 local=false\n  term Br 1\n"));
@@ -298,6 +302,10 @@ test fn corpusEmitsAllCases() {
         "arc_field_store_loop_checked_before_fail1",
         "arc_field_store_loop_checked_before_fail2",
         "arc_field_store_loop_checked_before_ok2iter",
+        "arc_field_store_loop_catch_inside",
+        "arc_field_store_loop_catch_inside_fail2",
+        "arc_cycle_discard_ok",
+        "arc_cycle_discard_catch_continue",
         "arc_field_load_param",
         "arc_field_load_tracked",
         "arc_field_load_return",
