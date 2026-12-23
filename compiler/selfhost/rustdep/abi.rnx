@@ -7065,36 +7065,36 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             ownerNames.add(item.owner as String);
             entryNames.add(item.owner as String);
         }
-        if item.reachable {
-            if item.shape != null {
-                let tag = shapeTagOf(item.shape as TypeShape);
-                if (tag == 0 && shapeAllPublicOf(item.shape as TypeShape)) || tag == 2 {
-                    valueShapeNames.add(item.name);
-                }
-                if !external {
-                    let parts = cleanPathList(item.path);
-                    let qualifiedParts: Array<String> = [];
-                    if parts.length() == 0 || parts[0] != module {
-                        qualifiedParts.push(module);
-                    }
-                    let pp = 0;
-                    while pp < parts.length() {
-                        qualifiedParts.push(parts[pp]);
-                        pp = pp + 1;
-                    }
-                    if qualifiedParts[qualifiedParts.length() - 1] == item.name {
-                        let trimmedParts: Array<String> = [];
-                        let tpi = 0;
-                        while tpi < qualifiedParts.length() - 1 {
-                            trimmedParts.push(qualifiedParts[tpi]);
-                            tpi = tpi + 1;
-                        }
-                        qualifiedParts = trimmedParts;
-                    }
-                    qualifiedParts.push(item.name);
-                    definedRustPaths.set(item.name, "crate::" + qualifiedParts.join("::"));
-                }
+        if item.shape != null {
+            let tag = shapeTagOf(item.shape as TypeShape);
+            if (tag == 0 && shapeAllPublicOf(item.shape as TypeShape)) || tag == 2 {
+                valueShapeNames.add(item.name);
             }
+            if item.reachable && !external {
+                let parts = cleanPathList(item.path);
+                let qualifiedParts: Array<String> = [];
+                if parts.length() == 0 || parts[0] != module {
+                    qualifiedParts.push(module);
+                }
+                let pp = 0;
+                while pp < parts.length() {
+                    qualifiedParts.push(parts[pp]);
+                    pp = pp + 1;
+                }
+                if qualifiedParts[qualifiedParts.length() - 1] == item.name {
+                    let trimmedParts: Array<String> = [];
+                    let tpi = 0;
+                    while tpi < qualifiedParts.length() - 1 {
+                        trimmedParts.push(qualifiedParts[tpi]);
+                        tpi = tpi + 1;
+                    }
+                    qualifiedParts = trimmedParts;
+                }
+                qualifiedParts.push(item.name);
+                definedRustPaths.set(item.name, "crate::" + qualifiedParts.join("::"));
+            }
+        }
+        if item.reachable {
             if item.typedSignature != null {
                 let s = item.typedSignature as FnSig;
                 let pi = 0;
@@ -7604,6 +7604,21 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             }
         }
     }
+    let mediaModel: MediaStateModel? = null;
+    let queueStateNames = new Set<String>();
+    if hints != null && (hints as AbiState).mediaModules.has(module) {
+        mediaModel = mediaStateFromItems(items);
+        let nks = (mediaModel as MediaStateModel).names();
+        let nki = 0;
+        while nki < nks.length() {
+            let nm = nks[nki];
+            let b = (mediaModel as MediaStateModel).get(nm);
+            if b != null && b == MediaBinding.QueueState {
+                queueStateNames.add(nm);
+            }
+            nki = nki + 1;
+        }
+    }
     let ii = 0;
     while ii < items.length() {
         let item = items[ii];
@@ -7613,6 +7628,13 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
         if item.shape != null && shapeTagOf(item.shape as TypeShape) == 0 && (!shapeAllPublicOf(item.shape as TypeShape) || isExtOpaqueCandidateItem(item, ownerCtorNames, structs, enums) || hasLocalConstructorItem(item, ownerCtorNames, sigUsedAny)) {
             if isGenericItemItem(item) && !extLifetimeOpaqueItem(item) {
+                continue;
+            }
+            if hints != null && seededBitflagsFor(hints as AbiState, [item.name]) != null {
+                continue;
+            }
+            if queueStateNames.has(item.name) {
+                unsupported.push(new AbiUnsupportedItem([module], item.name, "stateful Rust type needs an explicit handle model"));
                 continue;
             }
             let shapedRec: AbiDefinedRec? = item.itemId.length() != 0? definedById.get(item.itemId): null;
@@ -7708,57 +7730,6 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                 continue;
             }
             let ambiguousShape = ambiguousNames.has(item.name);
-            if item.itemId.length() != 0 {
-                let defLast = item.rustDefPath.length() != 0? item.rustDefPath[item.rustDefPath.length() - 1]: "";
-                if defLast != item.name && item.rustDefPath.length() != 0 {
-                    let routedAlias = routedPathFor(items, item.name);
-                    let cleanParts: Array<String>;
-                    if routedAlias != null {
-                        cleanParts = routedAlias as Array<String>;
-                    } else {
-                        cleanParts = [module];
-                        let cpi = 0;
-                        let cleaned = cleanPathList(item.rustDefPath);
-                        while cpi < cleaned.length() {
-                            cleanParts.push(cleaned[cpi]);
-                            cpi = cpi + 1;
-                        }
-                    }
-                    let publicLast = cleanParts[cleanParts.length() - 1];
-                    let stem = symbolStemOf(cleanParts);
-                    let rnxName: String;
-                    let destroyAlias: String;
-                    let facade: String;
-                    let key: String;
-                    if ambiguousShape {
-                        rnxName = safeRnxName(rnxTypeName(publicLast)) + qualifierOf(cleanParts);
-                        destroyAlias = "rust" + rnxName + "Destroy";
-                        facade = rnxName;
-                        key = cleanParts.join("::");
-                    } else {
-                        rnxName = safeRnxName(rnxTypeName(publicLast));
-                        destroyAlias = "rust" + rnxTypeName(publicLast) + "Destroy";
-                        facade = safeRnxName(item.name);
-                        key = item.name;
-                    }
-                    let byIdKey = tupleKey2(item.itemId, "");
-                    if !opaqueById.has(byIdKey) {
-                        opaqueById.set(byIdKey, key);
-                    }
-                    if !out.has(key) {
-                        let aliasRustPath: String;
-                        if routedAlias != null {
-                            aliasRustPath = abiRoutedRustPath(routedAlias as Array<String>, "", module, abiRoots);
-                        } else {
-                            aliasRustPath = "crate::" + cleanParts.join("::");
-                        }
-                        let info = new OpaqueInfo(rnxName, aliasRustPath, copyList(cleanParts), "rnx_" + stem + "_destroy", destroyAlias, item.doc, itemHasDefault(item), facade, null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
-                        out.set(key, info);
-                    }
-                    continue;
-                }
-            }
-            let routedNormal = shapedRouted;
             let shapedArmPath: Array<String> = shapedRec != null && (shapedRec as AbiDefinedRec).path.length() != 0? (shapedRec as AbiDefinedRec).path: shapedEntryPath;
             let shapedArmPublicStd = shapedArmPath.length() != 0 && (shapedArmPath[0] == "std" || shapedArmPath[0] == "core" || shapedArmPath[0] == "alloc" || shapedArmPath[0] == "crate");
             let shapedCanon: Array<String>? = null;
@@ -7769,6 +7740,64 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                     shapedArmPath = shapedCanon;
                 }
             }
+            let shapedShapeDefLast = lastOfList(gateShapeDef);
+            let shapedPathLast = lastOfList(shapedArmPath);
+            let shapedPathEndsAlias = !gateExternal && shapedPathLast.length() != 0 && shapedPathLast != item.name && shapedPathLast.charCodeAt(0) >= 65 && shapedPathLast.charCodeAt(0) <= 90;
+            if shapedPathEndsAlias && shapedRec == null && shapedShapeDefLast != item.name {
+                continue;
+            }
+            let shapedAliasedReexport = shapedRec != null && gateShapeDef.length() != 0 && shapedShapeDefLast != item.name;
+            let shapedUseMisattributed = shapedPathEndsAlias && shapedRec == null && shapedShapeDefLast == item.name;
+            if shapedAliasedReexport || shapedUseMisattributed {
+                let routedAlias = routedPathFor(items, item.name);
+                let cleanParts: Array<String>;
+                if routedAlias != null {
+                    cleanParts = routedAlias as Array<String>;
+                } else {
+                    cleanParts = [module];
+                    let cpi = 0;
+                    let cleaned = cleanPathList(gateShapeDef);
+                    while cpi < cleaned.length() {
+                        cleanParts.push(cleaned[cpi]);
+                        cpi = cpi + 1;
+                    }
+                }
+                let publicLast = cleanParts[cleanParts.length() - 1];
+                let stem = symbolStemOf(cleanParts);
+                let rnxName: String;
+                let destroyAlias: String;
+                let facade: String;
+                let key: String;
+                if ambiguousShape {
+                    rnxName = safeRnxName(rnxTypeName(publicLast)) + qualifierOf(cleanParts);
+                    destroyAlias = "rust" + rnxName + "Destroy";
+                    facade = rnxName;
+                    key = cleanParts.join("::");
+                } else {
+                    rnxName = safeRnxName(rnxTypeName(publicLast));
+                    destroyAlias = "rust" + rnxTypeName(publicLast) + "Destroy";
+                    facade = safeRnxName(item.name);
+                    key = item.name;
+                }
+                if item.itemId.length() != 0 {
+                    let byIdKey = tupleKey2(item.itemId, "");
+                    if !opaqueById.has(byIdKey) {
+                        opaqueById.set(byIdKey, key);
+                    }
+                }
+                if !out.has(key) {
+                    let aliasRustPath: String;
+                    if routedAlias != null {
+                        aliasRustPath = abiRoutedRustPath(routedAlias as Array<String>, "", module, abiRoots);
+                    } else {
+                        aliasRustPath = "crate::" + cleanParts.join("::");
+                    }
+                    let info = new OpaqueInfo(rnxName, aliasRustPath, copyList(cleanParts), "rnx_" + stem + "_destroy", destroyAlias, item.doc, itemHasDefault(item), facade, null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
+                    out.set(key, info);
+                }
+                continue;
+            }
+            let routedNormal = shapedRouted;
             let cleanPartsNormal: Array<String>;
             if routedNormal != null {
                 cleanPartsNormal = routedNormal as Array<String>;
@@ -7835,6 +7864,19 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                     normalRustPath = shapedExtHit as String;
                 } else if shapedCanon != null {
                     normalRustPath = "crate::" + cleanPartsNormal.join("::");
+                } else if gateExternal && cleanPartsNormal.length() == 1 {
+                    let defining = module;
+                    let sri = 0;
+                    while sri < items.length() {
+                        let cand = items[sri];
+                        sri = sri + 1;
+                        if cand.name == item.name && cand.shape != null {
+                            let crateHit = itemExternalCrate(cand);
+                            defining = crateHit != null? crateHit: module;
+                            break;
+                        }
+                    }
+                    normalRustPath = defining + "::" + cleanPartsNormal.join("::");
                 } else if shapedMulti != null {
                     normalRustPath = shapedMulti as String;
                 } else {
@@ -7857,6 +7899,13 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
         let owner = item.owner as String;
         let ownerId = item.ownerId != null? item.ownerId as String: "";
+        if hints != null && seededBitflagsFor(hints as AbiState, [owner]) != null {
+            continue;
+        }
+        if queueStateNames.has(owner) {
+            unsupported.push(new AbiUnsupportedItem([module], owner, "stateful Rust type needs an explicit handle model"));
+            continue;
+        }
         let ownerNonOpaque: Bool;
         if ownerId.length() != 0 {
             ownerNonOpaque = externalTypeIds.has(ownerId);
@@ -8120,10 +8169,6 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         let info = new OpaqueInfo(rnxNameOwner, rustPathOwner, cleanParts, "rnx_" + stem + "_destroy", destroyAliasOwner, "", false, facadeOwner, null, 0, [], [], false);
         out.set(keyOwner, info);
     }
-    let mediaModel: MediaStateModel? = null;
-    if hints != null && (hints as AbiState).mediaModules.has(module) {
-        mediaModel = mediaStateFromItems(items);
-    }
     let ai = 0;
     while ai < refNames.length() {
         let entry = refNames[ai];
@@ -8139,7 +8184,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         if hints != null && seededBitflagsFor(hints as AbiState, [name]) != null {
             continue;
         }
-        if mediaModel != null && (mediaModel as MediaStateModel).get(name) == MediaBinding.QueueState {
+        if queueStateNames.has(name) {
             unsupported.push(new AbiUnsupportedItem([module], name, "stateful Rust type needs an explicit handle model"));
             continue;
         }

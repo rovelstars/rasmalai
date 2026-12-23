@@ -2486,6 +2486,73 @@ fn cat3BorrowGateCasesFor(which: String): Array<String> {
         helper.reachable = true;
         helper.rustDefPath = ["alpha", "Ghost"];
         out.push(cat3CollectDumpWithMonos("extlocalcanon", "probe", [ghost, helper], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "extaliasreexport" {
+        let relay = item("Relay", "", "", RustItemKind.Struct, null, null);
+        relay.path = ["Relay"];
+        relay.rustDefPath = ["$external", "dep", "real", "Widget"];
+        relay.itemId = "0:70";
+        relay.shape = TypeShape.Struct([], [], false);
+        relay.reachable = true;
+        out.push(cat3CollectDumpWithMonos("extaliasreexport", "probe", [relay], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "aliasendskip" {
+        let outer = item("Outer", "", "", RustItemKind.Struct, null, null);
+        outer.path = ["Inner"];
+        outer.rustDefPath = ["probe", "Other"];
+        outer.shape = TypeShape.Struct([], [], false);
+        outer.reachable = true;
+        out.push(cat3CollectDumpWithMonos("aliasendskip", "probe", [outer], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "aliasendsuse" {
+        let outer = item("Outer", "", "", RustItemKind.Struct, null, null);
+        outer.path = ["Inner"];
+        outer.rustDefPath = ["probe", "Outer"];
+        outer.shape = TypeShape.Struct([], [], false);
+        outer.reachable = true;
+        let late = item("Outer", "", "", RustItemKind.Function, null, null);
+        late.reachable = true;
+        late.rustDefPath = ["probe", "Other"];
+        out.push(cat3CollectDumpWithMonos("aliasendsuse", "probe", [outer, late], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "seedskipshaped" {
+        let seedFlags = new Map<String, BitFlagsInfo>();
+        seedFlags.set("Flags", new BitFlagsInfo("probe::Flags", RnxTy.U32, []));
+        let state = new AbiState();
+        installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), [], seedFlags));
+        let flags = item("Flags", "", "", RustItemKind.Struct, null, null);
+        flags.path = ["Flags"];
+        flags.rustDefPath = ["probe", "Flags"];
+        flags.shape = TypeShape.Struct([], [], false);
+        flags.reachable = true;
+        out.push(cat3CollectDumpWithHints("seedskipshaped", "probe", [flags], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, state));
+    } else if which == "mediaskipowner" {
+        let state = new AbiState();
+        installAbiSnapshot(state, new AbiSnapshot(["probe"], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), [], new Map<String, BitFlagsInfo>()));
+        let queue = item("Queue", "", "", RustItemKind.Struct, null, null);
+        queue.path = ["Queue"];
+        queue.rustDefPath = ["probe", "Queue"];
+        queue.shape = TypeShape.Struct([], [new NamedTy("q", named("Mutex"))], true);
+        queue.reachable = true;
+        let ctor = item("new", "", "", RustItemKind.Function, "Queue", null);
+        ctor.reachable = true;
+        out.push(cat3CollectDumpWithHints("mediaskipowner", "probe", [queue, ctor], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, state));
+    } else if which == "segextname" {
+        let relay = item("Relay", "", "", RustItemKind.Struct, null, null);
+        relay.path = [];
+        relay.rustDefPath = ["$external", "Relay"];
+        relay.itemId = "0:90";
+        relay.shape = TypeShape.Struct([], [], false);
+        relay.reachable = true;
+        out.push(cat3CollectDumpWithMonos("segextname", "probe", [relay], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "valshapeu" {
+        let enumItem = item("Widget", "", "", RustItemKind.Enum, null, null);
+        enumItem.reachable = false;
+        enumItem.shape = TypeShape.Enum([], [], new Map<String, Array<String>>());
+        let genericStruct = item("Widget", "", "", RustItemKind.Struct, null, null);
+        genericStruct.path = ["probe"];
+        genericStruct.rustDefPath = ["probe"];
+        genericStruct.shape = TypeShape.Struct(["T"], [], false);
+        genericStruct.reachable = true;
+        let caller = item("use_w", "", "", RustItemKind.Function, null, sig([new NamedTy("t", named("Widget"))], null));
+        caller.reachable = true;
+        out.push(cat3CollectDumpWithMonos("valshapeu", "probe", [enumItem, genericStruct, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
     }
     return out;
 }
@@ -2495,7 +2562,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep", "shapenreach", "ownnonopaque", "ownplatlocal", "ownplatext", "ownstdwrap", "owntwinexempt", "extlife", "ctorreg", "ctorunreach", "extcandreg", "extcandctor", "extstdwrap", "extplatshaped", "shapplatlocal", "shapetwin", "shapecrate", "extstdpre", "shapeskipname", "ownrefdrop", "extlocalcanon"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep", "shapenreach", "ownnonopaque", "ownplatlocal", "ownplatext", "ownstdwrap", "owntwinexempt", "extlife", "ctorreg", "ctorunreach", "extcandreg", "extcandctor", "extstdwrap", "extplatshaped", "shapplatlocal", "shapetwin", "shapecrate", "extstdpre", "shapeskipname", "ownrefdrop", "extlocalcanon", "extaliasreexport", "aliasendskip", "aliasendsuse", "seedskipshaped", "mediaskipowner", "segextname", "valshapeu"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);

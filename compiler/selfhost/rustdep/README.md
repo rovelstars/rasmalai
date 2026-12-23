@@ -1103,6 +1103,49 @@ drop coincides with the oracle and the fixture pins the unfiltered
 set semantics instead. The file now carries 177 tests and the
 rustdep suite 460. Perf bytes are unchanged at 1186513 and 220521.
 
+The shaped alias-branch slice extends the probe with
+`extaliasreexport`, `aliasendskip`, `aliasendsuse`, `segextname`,
+`valshapeu`, `seedskipshaped`, and `mediaskipowner` (108 mirrored
+fixtures, all byte-identical), with dumps in
+`target/abi25-out/evidence-oracle/` (the 7 new cases) and
+`target/abi25-out/evidence-rnx/` (all 108); the 101 prior fixture
+dumps regenerate byte-identical against the untouched
+`target/abi24-out/` baseline. The slice lands the full oracle alias
+chain at the shaped registration site: the `defined_by_id` by-id
+check and the uppercase path-alias chain (the def-last-mismatch
+skip, the misattributed-shape registration) replace the narrowed
+def-last-only condition, so an external re-export shaped item no
+longer misroutes through the alias arm and lands on the
+defining-external path instead. The single-segment external arm
+lands at the shaped site between the local-reexport and
+external-multi arms, in the oracle's order; at the shaped site it
+is observable only for the synthetic crate-name-equals-item-name
+construction (the shaped entry path is always crate-prefixed, so
+`rust_parts.len() == 1` needs the empty clean rest and the crate
+segment to be the name), which `segextname` pins. The
+`value_shape_names` harvest becomes unfiltered like the oracle, so
+an unreachable value-shape item still suppresses the
+no-monomorph-binding report for a same-named generic entry
+(`valshapeu` pins the pre-fix divergence, where the port pushed the
+report and the oracle stayed silent). The seeded-bitflags and
+media-state skips land at the shaped and owner registration sites
+(the ref site already carried them): `seedskipshaped` pins the
+seeded skip, `mediaskipowner` the media `QueueState` drop with the
+deduped stateful reason. Ported `#[cfg(test)]` cases added to
+`tests/abi.rnx`: the by-id alias-arm condition, the path-alias
+skip, the misattributed-shape registration, the single-segment
+defining-crate arm, the unfiltered value-shape harvest, the seeded
+shaped skip, and the media owner skip (the Rust suite has no direct
+test for any of these arms, so these are port-side additions in the
+Rust test shape, the gate-slice precedent). Pre-fix evidence lives
+in `target/abi25-out/scratch/prefix-evidence/` (HEAD `abi.rnx`
+under the new harness): each landed arm shows its pre-fix
+registration or silent divergence there; the media-state fixture
+runs de-stated there because the HEAD ref-site media check crashes
+the JIT worker (see Deviations). The file now carries 184 tests and
+the rustdep suite 467. Perf bytes are unchanged at 1186513 and
+220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1425,10 +1468,10 @@ Deferred to later Phase 7 slices, with their tests:
   shaped pass carries no twin gate (all-public
   ext-candidate items never reach the rnx shaped pass as harvest
   entries, so the twin is unobservable in fixtures there), the
-  shaped site carries no local-canonical, single-segment, or plain
-  join arm for external entries (an external shaped entry that
-  hits none of the lookup and external-multi arms keeps the
-  `itemPubPaths` form instead of the oracle's joined form), the
+  shaped site carries no plain join arm for external entries (an
+  external shaped entry that hits none of the lookup, single-segment,
+  and external-multi arms keeps the `itemPubPaths` form instead of
+  the oracle's joined form), the
   exact-key lookup branch is unreachable through registration
   (the from-config pre-insert registers the same key first), the
   owner-pass known-struct/known-enum skip keeps its name-keyed
@@ -1486,10 +1529,11 @@ Deferred to later Phase 7 slices, with their tests:
   from the same reachable filter that builds `reachable_owner_names`,
   so the gate's `!reachable_owner_names.contains(name)` arm can
   never fire there (the shallow gate is dead the same way). The
-  owner pass still lacks the seeded-bitflags and media-state skips
-  the oracle's registration loop applies to every entry before the
-  non-opaque reject; both are state-driven and stay with the
-  workspace slice. Loop-1 completeness landed at the shaped site:
+  seeded-bitflags and media-state skips now land at the shaped,
+  owner, and ref registration sites; the media check reads a
+  precomputed queue-state name set because the direct read crashes
+  or miscompiles the JIT worker (see the deviation below). Loop-1
+  completeness landed at the shaped site:
   the shaped pass collects the oracle's ext-opaque-candidate
   all-public entries and the `has_local_constructor` entries next
   to `Struct{all_public:false}`, with the unfiltered signature-used
@@ -1510,14 +1554,20 @@ Deferred to later Phase 7 slices, with their tests:
   arms of those gates can never fire for shaped entries. The
   shaped site now carries the local-canonical clean-parts rebuild
   (`module` + canonical path, with the `crate::` rust-path arm
-  behind it); the single-segment external arm stays unobservable
-  at the shaped site because the alias-branch condition there is
-  the narrowed def-last form and the arm needs a def path under two
-  segments, which the narrowing would misroute first. The shaped
-  alias arm keeps its narrowed condition (def-last differs from the
-  name) without the oracle's by-id and uppercase checks. The
-  `value_shape_names` harvest stays reachable-gated in the port
-  while the oracle's is unfiltered; no fixture exercises the delta.
+  behind it), the single-segment external arm (between the
+  local-reexport and external-multi arms, in the oracle's order;
+  at the shaped site it is observable only for the synthetic
+  crate-name-equals-item-name construction, because the shaped
+  entry path is always crate-prefixed), and the full oracle alias
+  chain: the `defined_by_id` by-id condition plus the uppercase
+  path-alias chain (the def-last-mismatch skip and the
+  misattributed-shape registration with the module-plus-clean-def
+  clean parts). The narrowed def-last-only condition misrouted
+  external re-export shaped items through the alias arm; they now
+  land on the defining-external path instead. The `value_shape_names`
+  harvest is unfiltered like the oracle, so an unreachable value-shape
+  item still suppresses the no-monomorph report for a same-named
+  generic entry.
   The ownerNames/entryNames harvests are unfiltered like the oracle
   (owner entries include unreachable owners), which feeds the
   loud-drop owner gate for ref-driven drops.
@@ -1580,6 +1630,18 @@ Deferred to later Phase 7 slices, with their tests:
   passes and matches Rust's `str::split` semantics. Root cause stays
   in the compiler/runtime territory; this is the port-side
   workaround.
+- The media-state check at the registration sites cannot use the
+  oracle's direct read under the JIT: calling `MediaStateModel.get`
+  inside `collectOpaques` aborts the worker (exit code 1 before the
+  test completes), and reading the bindings map field inline makes
+  the `== MediaBinding.QueueState` comparison always evaluate false,
+  so the skip silently fails to fire. The port precomputes the
+  queue-state name set once before the registration loops (walking
+  the model's sorted names at the shallow position) and the shaped,
+  owner, and ref sites test set membership, which passes and matches
+  the oracle byte for byte (`mediaskipowner`). The root cause stays
+  in the compiler/runtime territory; this is the port-side
+  workaround, same family as the two defects above.
 - The generic monomorph lowering builds its call path as
   `crate::<module>[::<owner>]` only; the oracle's `call_path`
   routed-path branch (the `crate::` join of the routed path minus

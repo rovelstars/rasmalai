@@ -9,12 +9,14 @@ import {
     CallbackKind,
     EnumVariant,
     FnSig,
+    MediaBinding,
     NamedTy,
     RustItem,
     RustItemKind,
     RnxTy,
     TypeShape,
     makeRustItem,
+    mediaStateFromItems,
     parseRustdocJson,
     parseTraitDefs
 } from "../lib";
@@ -3383,4 +3385,101 @@ test fn shapedLocalCanonicalRebuildsModuleRootedParts() {
     assert(info.modulePath.join("::") == "probe::alpha::Ghost", "local-canonical module path: " + info.modulePath.join("::"));
     assert(info.destroySymbol == "rnx_probe_alpha_Ghost_destroy", "local-canonical destroy: " + info.destroySymbol);
     assert(info.rustPath == "dep::Ghost", "local-canonical rust path: " + info.rustPath);
+}
+
+test fn shapedAliasArmRequiresTheByIdEntry() {
+    let relay = item("Relay", "", "", RustItemKind.Struct);
+    relay.path = ["Relay"];
+    relay.rustDefPath = ["$external", "dep", "real", "Widget"];
+    relay.itemId = "0:70";
+    relay.shape = TypeShape.Struct([], [], false);
+    let collect = collectOpaques("probe", [relay], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Relay");
+    assert(info != null, "Relay registered");
+    assert((info as OpaqueInfo).rnxName == "Relay", "item name rnx name: " + (info as OpaqueInfo).rnxName);
+    assert((info as OpaqueInfo).rustPath == "dep::real::Widget", "defining external path: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn shapedPathEndsAliasSkipsWithDefLastMismatch() {
+    let outer = item("Outer", "", "", RustItemKind.Struct);
+    outer.path = ["Inner"];
+    outer.rustDefPath = ["probe", "Other"];
+    outer.shape = TypeShape.Struct([], [], false);
+    let collect = collectOpaques("probe", [outer], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(collect.opaques.sortedKeys().length() == 0, "no opaque registered: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn shapedMisattributedShapeRegistersModuleCleanParts() {
+    let outer = item("Outer", "", "", RustItemKind.Struct);
+    outer.path = ["Inner"];
+    outer.rustDefPath = ["probe", "Outer"];
+    outer.shape = TypeShape.Struct([], [], false);
+    let late = item("Outer", "", "", RustItemKind.Function);
+    late.rustDefPath = ["probe", "Other"];
+    let collect = collectOpaques("probe", [outer, late], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Outer");
+    assert(info != null, "Outer registered");
+    assert((info as OpaqueInfo).rustPath == "crate::probe::probe::Outer", "module clean parts: " + (info as OpaqueInfo).rustPath);
+    assert((info as OpaqueInfo).modulePath.join("::") == "probe::probe::Outer", "module path: " + (info as OpaqueInfo).modulePath.join("::"));
+}
+
+test fn singleSegmentExternalArmNamesTheDefiningCrate() {
+    let relay = item("Relay", "", "", RustItemKind.Struct);
+    relay.path = [];
+    relay.rustDefPath = ["$external", "Relay"];
+    relay.itemId = "0:90";
+    relay.shape = TypeShape.Struct([], [], false);
+    let collect = collectOpaques("probe", [relay], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Relay");
+    assert(info != null, "Relay registered");
+    assert((info as OpaqueInfo).rustPath == "Relay::Relay", "defining crate prefix: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn valueShapeNamesHarvestIgnoresReachability() {
+    let enumItem = item("Widget", "", "", RustItemKind.Enum);
+    enumItem.reachable = false;
+    enumItem.shape = TypeShape.Enum([], [], new Map<String, Array<String>>());
+    let genericStruct = item("Widget", "", "", RustItemKind.Struct);
+    genericStruct.path = ["probe"];
+    genericStruct.rustDefPath = ["probe"];
+    genericStruct.shape = TypeShape.Struct(["T"], [], false);
+    let caller = item("use_w", "", "", RustItemKind.Function);
+    caller.typedSignature = sig([new NamedTy("t", named("Widget"))], null);
+    let collect = collectOpaques("probe", [enumItem, genericStruct, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no monomorph report: " + unsupportedTexts(collect.unsupported));
+    assert(collect.opaques.sortedKeys().length() == 0, "no opaque: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn seededBitflagsSkipTheShapedSite() {
+    let flags = new Map<String, BitFlagsInfo>();
+    flags.set("Flags", new BitFlagsInfo("probe::Flags", RnxTy.U32, []));
+    let state = new AbiState();
+    installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), [], flags));
+    let shaped = item("Flags", "", "", RustItemKind.Struct);
+    shaped.path = ["Flags"];
+    shaped.rustDefPath = ["probe", "Flags"];
+    shaped.shape = TypeShape.Struct([], [], false);
+    let collect = collectOpaques("probe", [shaped], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, state, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(collect.opaques.sortedKeys().length() == 0, "seeded shaped item skipped: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn mediaStateSkipsTheOwnerSite() {
+    let state = new AbiState();
+    installAbiSnapshot(state, new AbiSnapshot(["probe"], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), [], new Map<String, BitFlagsInfo>()));
+    let queue = item("Queue", "", "", RustItemKind.Struct);
+    queue.path = ["Queue"];
+    queue.rustDefPath = ["probe", "Queue"];
+    queue.shape = TypeShape.Struct([], [new NamedTy("q", named("Mutex"))], true);
+    let ctor = item("new", "", "", RustItemKind.Function);
+    ctor.owner = "Queue";
+    let collect = collectOpaques("probe", [queue, ctor], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, state, null);
+    assert(collect.unsupported.length() == 1, "one stateful drop: " + unsupportedTexts(collect.unsupported));
+    assert(collect.unsupported[0].name == "Queue", "queue named");
+    assert(collect.unsupported[0].reason == "stateful Rust type needs an explicit handle model", "stateful reason: " + collect.unsupported[0].reason);
+    assert(collect.opaques.sortedKeys().length() == 0, "no opaque: " + collect.opaques.sortedKeys().join(", "));
 }
