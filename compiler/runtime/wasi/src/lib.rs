@@ -63,17 +63,21 @@ fn emit_bytes(bytes: &[u8], err: bool) {
     }
 }
 
-fn write_value(value: u64, err: bool) {
+fn render_value_into(out: &mut ByteBuf, value: u64, err: bool) {
     // Hosted product println renders every argument through
     // __rnx_io_pretty(value, fd) in @std/io, so scalars walk and paint
     // exactly like composites, gated by the destination descriptor.
-    let mut out = ByteBuf::new();
     let mut walk = PrettyWalk {
         stack: [0; 8],
         len: 0,
         color: pretty_color_on_fd(if err { 2 } else { 1 }),
     };
-    walk.fmt_any(&mut out, value, 0);
+    walk.fmt_any(out, value, 0);
+}
+
+fn write_value(value: u64, err: bool) {
+    let mut out = ByteBuf::new();
+    render_value_into(&mut out, value, err);
     emit_bytes(out.as_slice(), err);
     out.free();
 }
@@ -86,15 +90,120 @@ fn write_str_value(ptr: *const u8, err: bool) {
     emit(core::str::from_utf8(str_bytes(ptr)).unwrap_or("?"), err);
 }
 
+fn arg_at(data: *const u8, index: usize) -> u64 {
+    unsafe { (data as *const u64).add(index).read_unaligned() }
+}
+
+fn arg_string_bytes(word: u64) -> Option<&'static [u8]> {
+    if let Some(addr) = any_box_addr(word) {
+        if word & ANY_BOX_MASK == ANY_BOX_STR {
+            return safe_str_bytes(box_payload(addr) as usize);
+        }
+        return None;
+    }
+    if heap_kind(word) == Some(HEAP_STR) {
+        return safe_str_bytes(word as usize);
+    }
+    None
+}
+
+fn fmt_has_pair(fmt: &[u8], open: u8, close: u8) -> bool {
+    fmt.windows(2).any(|pair| pair == [open, close])
+}
+
+static mut FMT_MISSING_WARNED: bool = false;
+
+fn warn_missing_arg_once() {
+    let warned = unsafe { core::ptr::addr_of!(FMT_MISSING_WARNED).read() };
+    if warned {
+        return;
+    }
+    unsafe {
+        core::ptr::addr_of_mut!(FMT_MISSING_WARNED).write(true);
+    }
+    wasi::write_error_str("rnx: format string has more `{}` placeholders than arguments\n");
+}
+
+// Hosted ioFormatFill in @std/io: `{}` placeholders take the next
+// argument rendered through the pretty walker for this descriptor,
+// `{{` and `}}` become literal braces, a placeholder with no argument
+// left stays literal and warns once on stderr, and arguments left
+// over after the last placeholder are appended space-joined.
+fn print_filled(to_stderr: bool, fmt: &[u8], data: *const u8, len: usize) {
+    let mut out = ByteBuf::new();
+    let mut next = 1usize;
+    let mut missing = false;
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < fmt.len() {
+        let c = fmt[i];
+        if c == b'{' {
+            if i + 1 < fmt.len() && fmt[i + 1] == b'{' {
+                out.push_slice(&fmt[run..i]);
+                out.push_slice(b"{");
+                i += 2;
+                run = i;
+                continue;
+            }
+            if i + 1 < fmt.len() && fmt[i + 1] == b'}' {
+                out.push_slice(&fmt[run..i]);
+                if next < len {
+                    render_value_into(&mut out, arg_at(data, next), to_stderr);
+                    next += 1;
+                } else {
+                    out.push_slice(b"{}");
+                    missing = true;
+                }
+                i += 2;
+                run = i;
+                continue;
+            }
+        }
+        if c == b'}' && i + 1 < fmt.len() && fmt[i + 1] == b'}' {
+            out.push_slice(&fmt[run..i]);
+            out.push_slice(b"}");
+            i += 2;
+            run = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_slice(&fmt[run..]);
+    if missing {
+        warn_missing_arg_once();
+    }
+    while next < len {
+        out.push_slice(b" ");
+        render_value_into(&mut out, arg_at(data, next), to_stderr);
+        next += 1;
+    }
+    emit_bytes(out.as_slice(), to_stderr);
+    out.free();
+}
+
 fn print_args(to_stderr: bool, args: *const u8) {
     let len = arr_len(args);
     let data = arr_data(args);
+    if len > 0 {
+        if let Some(fmt) = arg_string_bytes(arg_at(data, 0)) {
+            // Hosted ioFormat gate: a placeholder in the first string
+            // makes it a format string when it holds a substitution,
+            // or when extra arguments follow to fill escaped braces.
+            let has_placeholder = fmt_has_pair(fmt, b'{', b'{')
+                || fmt_has_pair(fmt, b'{', b'}')
+                || fmt_has_pair(fmt, b'}', b'}');
+            if has_placeholder && (fmt_has_pair(fmt, b'{', b'}') || len > 1) {
+                print_filled(to_stderr, fmt, data, len);
+                emit("\n", to_stderr);
+                return;
+            }
+        }
+    }
     for i in 0..len {
         if i > 0 {
             emit(" ", to_stderr);
         }
-        let value = unsafe { (data as *const u64).add(i).read_unaligned() };
-        write_value(value, to_stderr);
+        write_value(arg_at(data, i), to_stderr);
     }
     emit("\n", to_stderr);
 }

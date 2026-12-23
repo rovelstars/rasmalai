@@ -52,8 +52,14 @@ export { Date } from "@std/time";
 
 /** Prints the argument values as one line on standard output.
  *
- * Arguments are joined with a single space and the line ends with `\n`.
- * The bytes leave the module through `fd_write` on descriptor 1.
+ * A first string argument holding `{}` placeholders is a format
+ * string: the placeholders take the following arguments in order,
+ * `{{` and `}}` render as literal braces, a placeholder with no
+ * argument left keeps its `{}` text and warns on stderr, and
+ * arguments left over after the last placeholder are appended
+ * space-joined. Otherwise every argument is rendered and the values
+ * are joined with a single space. The line ends with `\n` and the
+ * bytes leave the module through `fd_write` on descriptor 1.
  * @example
  * println!("hello wasi");
  */
@@ -75,6 +81,9 @@ export fn wasi_println(args: Array<Any>) {
 }
 
 /** Prints the argument values as one line on standard error, descriptor 2.
+ *
+ * Formatting follows `println!`: a first string argument holding
+ * `{}` placeholders is filled from the following arguments.
  * @example
  * eprintln!("warning");
  */
