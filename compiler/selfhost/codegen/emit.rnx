@@ -83,6 +83,7 @@ const ARC_RETAIN_OVERWRITE: Int = 8;
 const ARC_RETURN_TRANSFER: Int = 9;
 const ARC_BORROW_CAST: Int = 10;
 const ARC_CHECKED_ARG_DROP: Int = 11;
+const ARC_FIELD_STORE: Int = 12;
 
 export class EmitOut {
     let ok: Bool;
@@ -554,6 +555,13 @@ class Emitter {
         return null;
     }
 
+    fn classDtorId(d: ClassDesc): Int {
+        if d.dtorSentinel >= 0 {
+            return d.dtorSentinel;
+        }
+        return d.dtorIdx();
+    }
+
     fn emitObjNew(f: Function, dst: Int, klass: Int, size: Int, span: Span): Void {
         if !this.checkLocal(f, dst, "ObjNew dst") {
             return;
@@ -590,10 +598,7 @@ class Emitter {
             let d = desc as ClassDesc;
             this.loadSlot("rdi", dst);
             this.line("    mov esi, " + HEAP_OBJ_KIND.toString());
-            let dtor = d.dtorSentinel;
-            if dtor < 0 {
-                dtor = d.dtorIdx();
-            }
+            let dtor = this.classDtorId(d);
             if dtor >= this.m.functions.length() {
                 this.fail("E108: codegen: ObjNew destructor out of range on class " + d.name);
                 return;
@@ -844,7 +849,7 @@ class Emitter {
             this.emitGetField(f, span, dst, obj, gfi);
             pass;
             case.SetField(span, obj, field, value):
-            this.emitSetField(f, span, obj, field, value);
+            this.emitSetField(f, span, obj, field, value, arc);
             pass;
             case.SetFieldByName(span, obj, fieldName, value):
             if !this.checkLocal(f, obj, "SetFieldByName obj") {
@@ -858,7 +863,7 @@ class Emitter {
             if sfi < 0 {
                 return;
             }
-            this.emitSetField(f, span, obj, sfi, value);
+            this.emitSetField(f, span, obj, sfi, value, arc);
             pass;
             case.ClosureNew(span, dst, func, captures, decay, decayThis):
             this.deferInstr("ClosureNew", "M", "closure boxes are tranche 2");
@@ -921,7 +926,7 @@ class Emitter {
             this.deferInstr("VecDot", "H", "vector values are tranche 2");
             pass;
             case.ReleaseField(span, obj, field, local):
-            this.deferInstr("ReleaseField", "M", "ARC ownership dispatch is tranche 2");
+            this.emitReleaseField(f, obj, field, local);
             pass;
             case.Retain(span, obj, local):
             if arc == ARC_RETURN_RETAIN {
@@ -1563,7 +1568,7 @@ class Emitter {
         this.storeSlot(dst, "rax");
     }
 
-    fn emitSetField(f: Function, span: Span, obj: Int, field: Int, value: Int): Void {
+    fn emitSetField(f: Function, span: Span, obj: Int, field: Int, value: Int, arc: Int): Void {
         if !this.checkLocal(f, obj, "SetField obj") || !this.checkLocal(f, value, "SetField value") {
             return;
         }
@@ -1577,8 +1582,20 @@ class Emitter {
             return;
         }
         let ftag = lirTypeTag(d.fields[field].ty);
+        if arc == ARC_FIELD_STORE {
+            this.loadSlot("rax", obj);
+            this.emitTrapNull(span, "field-set on null");
+            this.retainObjectLocal(value);
+            let at = "QWORD PTR [rax+" + (16 + field * 8).toString() + "]";
+            this.loadSlot("rax", obj);
+            this.loadSlot("rcx", value);
+            this.line("    mov rdi, " + at);
+            this.line("    mov " + at + ", rcx");
+            this.emitFieldObjectRelease(d.fields[field].ty);
+            return;
+        }
         if isHeapTag(ftag) || ftag == TAG_ANY {
-            this.deferInstr("SetField", "M", "old-value release for heap-typed field is tranche 2");
+            this.deferInstr("SetField", "M", "heap store requires a proven first write into an unescaped receiver and a registered field drop");
             return;
         }
         if !this.guardHeapDst(f, value, "SetField") {
@@ -1588,6 +1605,51 @@ class Emitter {
         this.emitTrapNull(span, "field-set on null");
         this.loadSlot("rcx", value);
         this.line("    mov QWORD PTR [rax+" + (16 + field * 8).toString() + "], rcx");
+    }
+
+    fn emitFieldObjectRelease(ty: LirType): Void {
+        let name = objNameOf(ty);
+        if !this.m.classIndex.has(name) {
+            this.deferInstr("ReleaseField", "M", "requires a concrete object field");
+            return;
+        }
+        let desc = this.classDescOf(this.m.classIndex.get(name) as Int);
+        if desc == null {
+            this.fail("E108: codegen: ReleaseField class index out of range");
+            return;
+        }
+        let d = desc as ClassDesc;
+        let dtor = this.classDtorId(d);
+        if dtor >= this.m.functions.length() {
+            this.fail("E108: codegen: ReleaseField destructor out of range on class " + d.name);
+            return;
+        }
+        this.line("    mov esi, " + (16 + d.fields.length() * 8).toString());
+        if dtor < 0 {
+            this.line("    xor edx, edx");
+        } else {
+            this.line("    lea rdx, [rip + " + this.fnSym(this.m.functions[dtor]) + "]");
+        }
+        this.line("    call rnx_release");
+    }
+
+    fn emitReleaseField(f: Function, obj: Int, field: Int, local: Bool): Void {
+        if !this.checkLocal(f, obj, "ReleaseField obj") {
+            return;
+        }
+        let desc = this.classOfLocal(f, obj, "ReleaseField");
+        if desc == null {
+            return;
+        }
+        let d = desc as ClassDesc;
+        if local || this.inDefer || obj != 0 || this.curFn != this.classDtorId(d) || f.params.length() != 1 ||
+        field < 0 || field >= d.fields.length() || lirTypeTag(d.fields[field].ty) != TAG_OBJ {
+            this.deferInstr("ReleaseField", "M", "requires a concrete object field in its registered destructor");
+            return;
+        }
+        this.loadSlot("rax", obj);
+        this.line("    mov rdi, QWORD PTR [rax+" + (16 + field * 8).toString() + "]");
+        this.emitFieldObjectRelease(d.fields[field].ty);
     }
 
     fn emitRunDefers(f: Function, keep: Int): Void {
@@ -2753,6 +2815,133 @@ class Emitter {
         }
     }
 
+    fn fieldDropExists(d: ClassDesc, field: Int): Bool {
+        let id = this.classDtorId(d);
+        if id < 0 || id >= this.m.functions.length() {
+            return false;
+        }
+        let dtor = this.m.functions[id];
+        if dtor.blocks.length() != 1 {
+            return false;
+        }
+        let drops = 0;
+        for ins in dtor.blocks[0].instrs {
+            switch ins {
+                case.ReleaseField(_, obj, index, local):
+                if obj == 0 && index == field && !local {
+                    drops = drops + 1;
+                }
+                pass;
+                default:
+                pass;
+            }
+        }
+        return drops == 1;
+    }
+
+    fn planFreshFieldStore(f: Function, plan: Array<Int>, ii: Int, obj: Int, field: Int, value: Int): Void {
+        if ii < 2 || plan[ii - 1] != ARC_MOVE || plan[ii - 2] != ARC_CALL ||
+        obj < f.params.length() || obj >= f.locals.length() || value < 0 || value >= f.locals.length() ||
+        !this.ownsObjectLocal(value) || !this.hasTempUses(f, obj, 2) {
+            return;
+        }
+        let instrs = f.blocks[0].instrs;
+        switch instrs[ii - 1] {
+            case.Copy(_, dst, _):
+            if dst != value {
+                return;
+            }
+            pass;
+            default:
+            return;
+        }
+        let desc = this.classOfLocal(f, obj, "SetField");
+        if desc == null {
+            return;
+        }
+        let d = desc as ClassDesc;
+        if field < 0 || field >= d.fields.length() || lirTypeTag(d.fields[field].ty) != TAG_OBJ ||
+        lirTypeTag(this.localTy(f, value)) != TAG_OBJ ||
+        objNameOf(d.fields[field].ty) != objNameOf(this.localTy(f, value)) || !this.fieldDropExists(d, field) {
+            return;
+        }
+        let release = false;
+        let j = ii + 1;
+        while j < instrs.length() {
+            switch instrs[j] {
+                case.Release(_, slotId, local):
+                release = release || (slotId == obj && !local);
+                pass;
+                default:
+                pass;
+            }
+            j = j + 1;
+        }
+        if !release {
+            return;
+        }
+        // The store and the later release exhaust the receiver's reads.
+        let ci = this.m.classIndex.get(d.name) as Int;
+        j = 0;
+        while j < ii - 2 {
+            switch instrs[j] {
+                case.ObjNew(_, dst, klass, size):
+                if klass == ci && size == 16 + d.fields.length() * 8 {
+                    if dst == obj {
+                        plan[ii] = ARC_FIELD_STORE;
+                        return;
+                    }
+                    if j + 1 < ii - 2 && plan[j + 1] == ARC_NONE && this.isSingleUseTemp(f, dst) {
+                        switch instrs[j + 1] {
+                            case.Copy(_, receiver, src):
+                            if receiver == obj && src == dst &&
+                            lirTypeTag(this.localTy(f, src)) == TAG_OBJ && objNameOf(this.localTy(f, src)) == d.name &&
+                            this.planObjectMove(f, 0, j + 1, receiver, src, false) == ARC_MOVE {
+                                plan[j + 1] = ARC_MOVE;
+                                this.objectDrops.push(receiver);
+                                plan[ii] = ARC_FIELD_STORE;
+                                return;
+                            }
+                            pass;
+                            default:
+                            pass;
+                        }
+                    }
+                }
+                pass;
+                default:
+                pass;
+            }
+            j = j + 1;
+        }
+    }
+
+    fn planFieldStores(f: Function, plans: Array<Array<Int>>): Void {
+        if f.blocks.length() != 1 || this.deferBodies.length() != 0 {
+            return;
+        }
+        let instrs = f.blocks[0].instrs;
+        let i = 0;
+        while i < instrs.length() && !this.failed {
+            switch instrs[i] {
+                case.SetField(_, obj, field, value):
+                this.planFreshFieldStore(f, plans[0], i, obj, field, value);
+                pass;
+                case.SetFieldByName(_, obj, name, value):
+                if this.checkLocal(f, obj, "SetFieldByName obj") {
+                    let d = this.classOfLocal(f, obj, "SetFieldByName");
+                    if d != null {
+                        this.planFreshFieldStore(f, plans[0], i, obj, this.fieldIndexOf(d as ClassDesc, name, "SetFieldByName"), value);
+                    }
+                }
+                pass;
+                default:
+                pass;
+            }
+            i = i + 1;
+        }
+    }
+
     fn emitFunction(fi: Int): Void {
         let f = this.m.functions[fi];
         this.curFn = fi;
@@ -2828,6 +3017,9 @@ class Emitter {
         }
         if !this.failed {
             this.planObjectLocals(f, arcPlans);
+        }
+        if !this.failed {
+            this.planFieldStores(f, arcPlans);
         }
         let cb = 0;
         while cb < f.blocks.length() && !this.failed {

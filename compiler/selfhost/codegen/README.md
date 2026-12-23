@@ -157,7 +157,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Concat | R | landed (`rnx_string_concat`) |
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
-| GetField/SetField, GetFieldByName/SetFieldByName | T | landed for scalar fields; heap-typed field access deferred (M, ownership) |
+| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields and a first concrete object store into a fresh, unescaped receiver; heap loads and other heap stores deferred |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
 | EnumNew, StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
@@ -169,7 +169,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Call Value, Call Dyn, Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
-| Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots and proven discards; general ARC dispatch deferred |
+| Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots and proven discards, `ReleaseField` for concrete object fields in their registered destructors; general ARC dispatch deferred |
 | ArrayNew/Push/Pop/Len/Get/Set | R | deferred |
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
@@ -356,8 +356,30 @@ ELF `section` and power-of-two `align` are honored.
    table adjustment. Copies without retain or move proof, retaining
    copies of untracked call temporaries, borrowed-source returns without
    a terminal retain, checked arguments directly from casts or unproven
-   sources, consuming arguments, indirect writes and heap field ARC
-   also remain deferred.
+   sources, consuming arguments and indirect writes also remain deferred.
+
+   **Object field ARC:** `arc_field_store_fresh_receiver` stores a
+   fresh call result from a tracked local into a concrete object field.
+   The receiver comes from a same-block `ObjNew`, directly or through a
+   single-use adjacent move. The store and a later explicit release are
+   its only reads. With no initializer call, alias or intervening
+   receiver use, the old field is null. Both stock backends retain the
+   incoming value, publish it, then release the old value. The store
+   leaves the source share in its local. The registered receiver
+   destructor releases the field after `deinit`; the source local's
+   release drops the other share. The fixture observes `0` before
+   cleanup and `92` afterward: receiver marker `9`, then child `2`.
+
+   A parameter can arrive with a null field or a constructor-installed
+   share. A fresh call result proves ownership of the receiver slot
+   without saying what its constructor put in the fields.
+   `releaseOldSites` records slot writes and copy decisions without
+   recording field contents. Parameter and constructor-backed stores,
+   overwrites, field chains, interface fields and checked-edge field
+   access still fail with `E108`. A stock heap load retains in the
+   backend; the following move-copy has a false retain fact. Heap loads
+   need a separate proof and remain deferred.
+
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
 

@@ -69,6 +69,18 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
             "  Call span=0..0 dsts=[] err=- target=Builtin(__rnx_any_release_box) args=[%0]\n  term BrIf span=0..0 cond=%1 then=1 else=2"));
             assert(!consuming.ok && consuming.error.contains("consuming parameters are deferred"), name + " rejects a consuming callee");
     }
+    if name == "arc_field_store_fresh_receiver" {
+        assert(r.text.split("    call rnx_retain\n").length() == 2, name + " retains exactly one field share");
+        let direct = text.replace("  ObjNew span=0..0 dst=%0 class=1 size=24\n  Copy span=0..0 dst=%1 src=%0\n",
+            "  ObjNew span=0..0 dst=%1 class=1 size=24\n");
+            let indexed = emitDumpText(direct.replace("SetFieldByName span=0..0 obj=%1 field=f", "SetField span=0..0 obj=%1 field=0"));
+            assert(indexed.ok, name + " admits the indexed store into the allocation slot");
+            let escaped = emitDumpText(direct.replace("  SetFieldByName span=0..0 obj=%1 field=f value=%4",
+                "  Call span=0..0 dsts=[] err=- target=Fn(4) args=[%1]\n  SetFieldByName span=0..0 obj=%1 field=f value=%4"));
+                assert(!escaped.ok && escaped.error.contains("E108: codegen: deferred instruction SetField"), name + " rejects an escaped receiver");
+                let withoutDrop = emitDumpText(direct.replace("  ReleaseField span=0..0 obj=%0 field=0 local=false\n", ""));
+                assert(!withoutDrop.ok && withoutDrop.error.contains("E108: codegen: deferred instruction SetField"), name + " requires a destructor field drop");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -150,7 +162,8 @@ test fn corpusEmitsAllCases() {
         "arc_checked_arg_fresh_caught",
         "arc_checked_arg_param",
         "arc_checked_arg_combo",
-        "arc_checked_arg_mixed"];
+        "arc_checked_arg_mixed",
+        "arc_field_store_fresh_receiver"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);
