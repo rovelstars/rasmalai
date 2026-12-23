@@ -271,21 +271,33 @@ ELF `section` and power-of-two `align` are honored.
    and that its final release destroys the object once.
 
    A direct object `Copy` into a non-parameter local may retain a borrowed
-   parameter or a tracked fresh slot. `releaseOldSites` must report retain
+   parameter, a tracked fresh slot, or the destination of another
+   admitted retaining copy. `releaseOldSites` must report retain
    at `(block, instruction)` and an overwrite record for the destination.
    If that record says the old value is owned, the emitter retains the
    source before releasing the old value. The new slot is tracked for
    explicit scope drops and exit cleanup; the source slot is unchanged.
-   Writes through defers to either slot and chains of retained copies are
-   deferred. A retained-copy local with a borrowed source still needs
-   a terminal `Retain` of that slot with `local=false`. A local whose
-   retained copies all come from tracked fresh slots can return without
-   that marker. In both cases the copy already acquired its share.
+   Writes through defers to either slot remain deferred. Retaining
+   chains have no depth limit. The planner follows eligible copy writes
+   until no new slot or borrowed provenance is found. Any chain from a
+   borrowed parameter makes the destination require a terminal `Retain`
+   with `local=false` on return. A retained-copy slot with only fresh
+   origins can return without that marker. In both cases the last copy
+   already acquired the share to transfer.
    Exit cleanup skips the returned slot and releases the other tracked
    slots after any `RunDefers`. Returning the fresh source works the
    same way: the source transfers and the copy is released. The corpus
    checks that each fresh-source return case emits exactly one retain
-   and that the caller keeps the object until its own release.
+   and that the caller keeps the object until its own release. The chain
+   cases check three consecutive retaining copies, borrowed and fresh
+   returns, and a fresh overwrite of the middle slot while the last
+   copy is live. The stock swept LIR has a terminal `Retain` for
+   `arc_chain_return_param`. The stock dev backend prints `8`, `0`, `0`:
+   the final owner release leaves a share behind. This emitter prints
+   `8`, `0`, `8`.
+   The surveyed inner-scope assignment into an outer slot has an
+   overwrite record, but the stock LIR has no `Release` of the middle
+   slot on the scope edge. Synthesizing that scope-edge drop is deferred.
 
    The staged CLI classifier still routes heap call results and heap
    copies away from this emitter. Copies without the retain or move

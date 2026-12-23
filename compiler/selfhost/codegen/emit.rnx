@@ -2159,37 +2159,50 @@ class Emitter {
         }
         let anyCopies = false;
         let bi = 0;
-        while bi < f.blocks.length() {
-            let instrs = f.blocks[bi].instrs;
-            let ii = 0;
-            while ii < instrs.length() {
-                switch instrs[ii] {
-                    case.Copy(_, dst, src):
-                    let borrowed = src >= 0 && src < f.params.length() && lirTypeTag(f.params[src]) == TAG_OBJ;
-                    if plans[bi][ii] == ARC_NONE && dst != src && dst >= f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ && (borrowed || this.ownsObjectLocal(src)) {
-                        if this.arcFacts == null {
-                            this.arcFacts = releaseOldSites(this.m, f, [], f.locals.length());
-                        }
-                        let site = this.objectCopySite(bi, ii, dst, true);
-                        if site >= 0 {
-                            let facts = this.arcFacts as ReleaseOldRes;
-                            plans[bi][ii] = ARC_RETAIN_COPY;
-                            if facts.siteSafe[site] {
-                                plans[bi][ii] = ARC_RETAIN_OVERWRITE;
+        // Block order need not follow definitions, and any borrowed write taints the whole slot.
+        let changed = true;
+        while changed {
+            changed = false;
+            bi = 0;
+            while bi < f.blocks.length() {
+                let instrs = f.blocks[bi].instrs;
+                let ii = 0;
+                while ii < instrs.length() {
+                    switch instrs[ii] {
+                        case.Copy(_, dst, src):
+                        if dst != src && dst >= f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ {
+                            let param = src < f.params.length() && lirTypeTag(f.params[src]) == TAG_OBJ;
+                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || this.ownsObjectLocal(src)) {
+                                if this.arcFacts == null {
+                                    this.arcFacts = releaseOldSites(this.m, f, [], f.locals.length());
+                                }
+                                let site = this.objectCopySite(bi, ii, dst, true);
+                                if site >= 0 {
+                                    let facts = this.arcFacts as ReleaseOldRes;
+                                    plans[bi][ii] = ARC_RETAIN_COPY;
+                                    if facts.siteSafe[site] {
+                                        plans[bi][ii] = ARC_RETAIN_OVERWRITE;
+                                    }
+                                    sources[src] = true;
+                                    changed = changed || !copies[dst];
+                                    copies[dst] = true;
+                                    anyCopies = true;
+                                }
                             }
-                            sources[src] = true;
-                            copies[dst] = true;
-                            borrowedCopies[dst] = borrowedCopies[dst] || borrowed;
-                            anyCopies = true;
+                            let arc = plans[bi][ii];
+                            if (arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE) && !borrowedCopies[dst] && (param || borrowedCopies[src]) {
+                                borrowedCopies[dst] = true;
+                                changed = true;
+                            }
                         }
+                        pass;
+                        default:
+                        pass;
                     }
-                    pass;
-                    default:
-                    pass;
+                    ii = ii + 1;
                 }
-                ii = ii + 1;
+                bi = bi + 1;
             }
-            bi = bi + 1;
         }
         if !anyCopies {
             return;
@@ -2244,7 +2257,7 @@ class Emitter {
                             pass;
                         }
                         let copyWrite = arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE;
-                        if dst < f.params.length() || (!freshWrite && !(copyWrite && !sources[dst])) {
+                        if dst < f.params.length() || (!freshWrite && !copyWrite) {
                             this.deferInstr("Copy", "M", "retaining copy requires direct locals with tracked writes");
                             return;
                         }

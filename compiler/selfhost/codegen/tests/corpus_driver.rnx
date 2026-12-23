@@ -16,6 +16,24 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         let errorRetains = r.text.split("    and rdi, -2\n    call rnx_retain\n").length();
         assert(retains - errorRetains == 1, name + " emits exactly one object retain");
     }
+    if name.startsWith("arc_chain_") {
+        let expectedRetains = 2;
+        if name == "arc_chain_fresh" {
+            expectedRetains = 3;
+        }
+        let retains = r.text.split("    call rnx_retain\n").length() - 1;
+        assert(retains == expectedRetains, name + " emits one retain per retaining copy");
+    }
+    if name == "arc_chain_return_param" {
+        let withoutMarker = text.replace("  Retain span=0..0 obj=%2 local=false\n", "");
+        let badReturn = emitDumpText(withoutMarker);
+        assert(!badReturn.ok && badReturn.error.contains("requires a terminal retain"), name + " requires the return marker");
+    }
+    if name == "arc_chain_overwrite_middle" {
+        let withoutUse = text.replace("  Call span=0..0 dsts=[] err=- target=Fn(3) args=[%3]\n  Const", "  Const");
+        let badCopy = emitDumpText(withoutUse);
+        assert(!badCopy.ok && badCopy.error.contains("E108: codegen: deferred instruction Copy"), name + " requires a retain fact at the second copy");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -78,7 +96,12 @@ test fn corpusEmitsAllCases() {
         "arc_copy_fresh_return",
         "arc_fresh_source_return_with_copy",
         "arc_copy_fresh_return_defer",
-        "arc_copy_fresh_return_checked"];
+        "arc_copy_fresh_return_checked",
+        "arc_chain_fresh",
+        "arc_chain_param",
+        "arc_chain_return_fresh",
+        "arc_chain_return_param",
+        "arc_chain_overwrite_middle"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);
