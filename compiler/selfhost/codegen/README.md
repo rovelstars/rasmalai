@@ -323,6 +323,30 @@ ELF `section` and power-of-two `align` are honored.
    `rnx_release on zero count` at the caller's release. This emitter
    prints `9`, `0`, `0`, `9`, with destruction at the final release.
 
+   Direct checked calls borrow concrete object parameters and tracked
+   object slots without retaining or releasing them at the call.
+   A tracked slot still follows its explicit releases and the existing
+   catch and exit rules. The argument must match the concrete parameter
+   type, and a consuming callee is rejected. A borrowed argument can
+   also accompany a checked object result moved on the success edge.
+
+   A fresh argument needs an unchecked direct producer in the same
+   block, a fresh result and empty overwrite site in `releaseOldSites`,
+   and exactly two reads: the checked call and a non-local `Release`
+   before its `BrErr`. The emitter takes the pending error before
+   releasing those arguments in LIR order and before running defers.
+   Both continuations see the destruction, and the temporaries do not
+   enter exit cleanup. Mixed parameter, slot and fresh arguments use
+   the same checks for each argument.
+
+   Stock skips the tracked slot's drop on implicit propagation in
+   `arc_checked_arg_borrow_escaping`: the caller's handler sees `0`;
+   this emitter drops the slot on exit, so the handler sees `3`.
+   The surveyed fresh argument with a same-class checked result has a
+   pre-`BrErr` release in swept LIR, but stock observes no argument
+   destruction until after the result is dropped. Fresh arguments
+   paired with checked object results remain deferred.
+
    The staged CLI classifier still routes heap call results and heap
    copies away from this emitter. Casts to or from interface slots,
    downcasts from untracked sources, casts in checked-call success blocks,
@@ -331,8 +355,9 @@ ELF `section` and power-of-two `align` are honored.
    oracle dispatch on the runtime class tag; the cast itself emits no
    table adjustment. Copies without retain or move proof, retaining
    copies of untracked call temporaries, borrowed-source returns without
-   a terminal retain, checked calls with object arguments,
-   indirect writes and heap field ARC also remain deferred.
+   a terminal retain, checked arguments directly from casts or unproven
+   sources, consuming arguments, indirect writes and heap field ARC
+   also remain deferred.
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
 

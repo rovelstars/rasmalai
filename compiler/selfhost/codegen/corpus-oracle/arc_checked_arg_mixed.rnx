@@ -1,0 +1,48 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+fn make(id: Int): Probe {
+    return new Probe(id);
+}
+fn observe(): Void {
+    println!(counter(0));
+}
+fn checked(p: Probe, fail: Bool): Void throws {
+    println!(p.id);
+    if fail {
+        throw 9;
+    }
+}
+fn mix(p: Probe, q: Probe, r: Probe): Void throws {
+    println!(p.id);
+    println!(q.id);
+    println!(r.id);
+    throw 9;
+}
+fn probe(x: Probe): Void {
+    let y = make(2);
+    try {
+        mix(x, y, make(3));
+    } catch (e) {
+        observe();
+    }
+}
+fn Main(): Int {
+    let x = make(1);
+    probe(x);
+    observe();
+    return 0;
+}

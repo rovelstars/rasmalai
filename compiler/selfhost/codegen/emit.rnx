@@ -66,6 +66,7 @@ import {
     termTargets,
     ReleaseOldRes,
     releaseOldSites,
+    calleeMayConsume,
     prettyFieldDesc,
     prettyNamespaceDesc
 } from "../lir/lib";
@@ -81,6 +82,7 @@ const ARC_RETAIN_COPY: Int = 7;
 const ARC_RETAIN_OVERWRITE: Int = 8;
 const ARC_RETURN_TRANSFER: Int = 9;
 const ARC_BORROW_CAST: Int = 10;
+const ARC_CHECKED_ARG_DROP: Int = 11;
 
 export class EmitOut {
     let ok: Bool;
@@ -449,7 +451,7 @@ class Emitter {
             if !this.checkLocal(f, cd.args[ai], "Call arg") {
                 return;
             }
-            if throwing && !this.checkThrowingCallSlot(f, cd.args[ai]) {
+            if throwing && lirTypeTag(this.localTy(f, cd.args[ai])) != TAG_OBJ && !this.checkThrowingCallSlot(f, cd.args[ai]) {
                 return;
             }
             ai = ai + 1;
@@ -929,7 +931,7 @@ class Emitter {
             }
             pass;
             case.Release(span, obj, local):
-            if arc == ARC_CHECKED_DISCARD {
+            if arc == ARC_CHECKED_DISCARD || arc == ARC_CHECKED_ARG_DROP {
                 return;
             }
             if arc == ARC_DISCARD {
@@ -1942,7 +1944,7 @@ class Emitter {
         }
     }
 
-    fn emitTerm(f: Function, term: Terminator, bi: Int, discard: Int, retained: Bool): Void {
+    fn emitTerm(f: Function, term: Terminator, bi: Int, discard: Int, argDrops: Array<Int>, retained: Bool): Void {
         if this.failed {
             return;
         }
@@ -1998,6 +2000,12 @@ class Emitter {
                 this.line("    jne " + skip);
                 this.releaseObjectLocal(discard);
                 this.line(skip + ":");
+            }
+            // Save the pending error before releasing arguments: a destructor can make checked calls.
+            let ai = 0;
+            while ai < argDrops.length() {
+                this.releaseObjectLocal(argDrops[ai]);
+                ai = ai + 1;
             }
             this.emitRunDefers(f, depth);
             this.line("    add rsp, 8");
@@ -2080,18 +2088,16 @@ class Emitter {
         }
     }
 
-    fn hasFreshObjectResult(f: Function, cd: CallData, checked: Bool): Bool {
-        let callee = -1;
+    fn directCallId(cd: CallData): Int {
         switch cd.target {
-            case.Fn(id):
-            callee = id;
-            pass;
-            case.Method(_, id):
-            callee = id;
-            pass;
-            default:
-            return false;
+            case.Fn(id): return id;
+            case.Method(_, id): return id;
+            default: return -1;
         }
+    }
+
+    fn hasFreshObjectResult(f: Function, cd: CallData, checked: Bool): Bool {
+        let callee = this.directCallId(cd);
         if callee < 0 || callee >= this.m.functions.length() {
             return false;
         }
@@ -2136,16 +2142,18 @@ class Emitter {
         let i = 0;
         while i < facts.retB.length() {
             if facts.retB[i] == bi && facts.retI[i] == ii {
-                if facts.retV[i] != retain {
-                    return -1;
+                if facts.retV[i] == retain {
+                    return this.objectWriteSite(bi, ii, dst);
                 }
-                break;
+                return -1;
             }
             i = i + 1;
         }
-        if i == facts.retB.length() {
-            return -1;
-        }
+        return -1;
+    }
+
+    fn objectWriteSite(bi: Int, ii: Int, dst: Int): Int {
+        let facts = this.arcFacts as ReleaseOldRes;
         let site = 0;
         while site < facts.siteB.length() {
             if facts.siteB[site] == bi && facts.siteI[site] == ii && facts.siteL[site] == dst {
@@ -2530,6 +2538,10 @@ class Emitter {
     }
 
     fn isSingleUseTemp(f: Function, src: Int): Bool {
+        return this.hasTempUses(f, src, 1);
+    }
+
+    fn hasTempUses(f: Function, src: Int, uses: Int): Bool {
         let reads: Array<Int> = [];
         let writes: Array<Int> = [];
         let bi = 0;
@@ -2557,7 +2569,7 @@ class Emitter {
             }
             i = i + 1;
         }
-        if count != 1 {
+        if count != uses {
             return false;
         }
         let defs = 0;
@@ -2569,6 +2581,176 @@ class Emitter {
             w = w + 1;
         }
         return defs == 1;
+    }
+
+    fn isCheckedBorrowArg(f: Function, plans: Array<Array<Int>>, arg: Int): Bool {
+        let param = arg < f.params.length();
+        if (param && lirTypeTag(f.params[arg]) != TAG_OBJ) || (!param && !this.ownsObjectLocal(arg)) {
+            return false;
+        }
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                switch instrs[ii] {
+                    case.AddrOf(_, _, src):
+                    if src == arg {
+                        return false;
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+                let writes: Array<Int> = [];
+                instrDsts(instrs[ii], writes);
+                if containsInt(writes, arg) {
+                    if param {
+                        return false;
+                    }
+                    switch instrs[ii] {
+                        case.ObjNew(_, _, _, _):
+                        pass;
+                        case.Copy(_, _, _):
+                        let arc = plans[bi][ii];
+                        if arc != ARC_MOVE && arc != ARC_OVERWRITE && arc != ARC_RETAIN_COPY && arc != ARC_RETAIN_OVERWRITE {
+                            return false;
+                        }
+                        pass;
+                        default:
+                        return false;
+                    }
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        let writes: Array<Int> = [];
+        let body = 0;
+        while body < this.deferBodies.length() {
+            let instrs = this.deferBodies[body];
+            let ii = 0;
+            while ii < instrs.length() {
+                instrDsts(instrs[ii], writes);
+                switch instrs[ii] {
+                    case.AddrOf(_, _, src):
+                    if src == arg {
+                        return false;
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+                ii = ii + 1;
+            }
+            body = body + 1;
+        }
+        return !containsInt(writes, arg);
+    }
+
+    fn planFreshCheckedArg(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, arg: Int): Bool {
+        if arg < f.params.length() || this.ownsObjectLocal(arg) || !this.hasTempUses(f, arg, 2) {
+            return false;
+        }
+        let instrs = f.blocks[bi].instrs;
+        let drop = -1;
+        let j = ii + 1;
+        while j < instrs.length() {
+            switch instrs[j] {
+                case.Release(_, obj, local):
+                if !local && obj == arg {
+                    drop = j;
+                }
+                pass;
+                default:
+                return false;
+            }
+            j = j + 1;
+        }
+        if drop < 0 {
+            return false;
+        }
+        j = ii - 1;
+        while j >= 0 {
+            switch instrs[j] {
+                case.Call(producer):
+                if producer.dsts.length() == 1 && producer.dsts[0] == arg && callErrLocal(producer) < 0 &&
+                this.hasFreshObjectResult(f, producer, false) {
+                    let site = this.objectWriteSite(bi, j, arg);
+                    let facts = this.arcFacts as ReleaseOldRes;
+                    if site >= 0 && !facts.siteSafe[site] {
+                        plans[bi][j] = ARC_CALL;
+                        plans[bi][drop] = ARC_CHECKED_ARG_DROP;
+                        return true;
+                    }
+                }
+                pass;
+                default:
+                pass;
+            }
+            j = j - 1;
+        }
+        return false;
+    }
+
+    fn planCheckedArgs(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, cd: CallData): Void {
+        let err = callErrLocal(cd);
+        if err < 0 {
+            return;
+        }
+        let id = this.directCallId(cd);
+        let instrs = f.blocks[bi].instrs;
+        let fresh = false;
+        let ai = 0;
+        while ai < cd.args.length() {
+            let arg = cd.args[ai];
+            let ty = this.localTy(f, arg);
+            ai = ai + 1;
+            if lirTypeTag(ty) != TAG_OBJ {
+                continue;
+            }
+            if id < 0 || id >= this.m.functions.length() || this.checkedSuccess(f, f.blocks[bi].term, err) < 0 {
+                this.deferInstr("Call(checked object argument)", "M", "requires a direct target and its matching BrErr");
+                return;
+            }
+            let callee = this.m.functions[id];
+            if !callee.throwsFlag || cd.args.length() != callee.params.length() {
+                this.deferInstr("Call(checked object argument)", "M", "requires a matching throwing signature");
+                return;
+            }
+            let param = callee.params[ai - 1];
+            let name = objNameOf(ty);
+            if lirTypeTag(param) != TAG_OBJ || objNameOf(param) != name || !this.m.classIndex.has(name) {
+                this.deferInstr("Call(checked object argument)", "M", "requires a matching concrete object parameter");
+                return;
+            }
+            if calleeMayConsume(this.m, id) {
+                this.deferInstr("Call(checked object argument)", "M", "consuming parameters are deferred");
+                return;
+            }
+            if this.isCheckedBorrowArg(f, plans, arg) {
+                continue;
+            }
+            if lirTypeTag(callee.ret) == TAG_OBJ {
+                this.deferInstr("Call(checked object argument)", "M", "an object result requires a borrowed argument");
+                return;
+            }
+            if !this.planFreshCheckedArg(f, plans, bi, ii, arg) {
+                this.deferInstr("Call(checked object argument)", "M", "requires a tracked borrow or a fresh temporary with a pre-BrErr release");
+                return;
+            }
+            fresh = true;
+        }
+        if fresh {
+            let j = ii + 1;
+            while j < instrs.length() {
+                if plans[bi][j] != ARC_CHECKED_ARG_DROP {
+                    this.deferInstr("Call(checked object argument)", "M", "pre-BrErr releases must belong to fresh arguments");
+                    return;
+                }
+                j = j + 1;
+            }
+        }
     }
 
     fn emitFunction(fi: Int): Void {
@@ -2646,6 +2828,22 @@ class Emitter {
         }
         if !this.failed {
             this.planObjectLocals(f, arcPlans);
+        }
+        let cb = 0;
+        while cb < f.blocks.length() && !this.failed {
+            let instrs = f.blocks[cb].instrs;
+            let ci = 0;
+            while ci < instrs.length() && !this.failed {
+                switch instrs[ci] {
+                    case.Call(cd):
+                    this.planCheckedArgs(f, arcPlans, cb, ci, cd);
+                    pass;
+                    default:
+                    pass;
+                }
+                ci = ci + 1;
+            }
+            cb = cb + 1;
         }
         if this.failed {
             return;
@@ -2737,13 +2935,18 @@ class Emitter {
             let block: Block = f.blocks[bi];
             this.line(".Lcfn" + fi.toString() + "_b" + bi.toString() + ":");
             let discard = -1;
+            let argDrops: Array<Int> = [];
             let ii = 0;
             while ii < block.instrs.length() {
                 let arc = arcPlans[bi][ii];
-                if arc == ARC_CHECKED_DISCARD {
+                if arc == ARC_CHECKED_DISCARD || arc == ARC_CHECKED_ARG_DROP {
                     switch block.instrs[ii] {
                         case.Release(_, obj, _):
-                        discard = obj;
+                        if arc == ARC_CHECKED_DISCARD {
+                            discard = obj;
+                        } else {
+                            argDrops.push(obj);
+                        }
                         pass;
                         default:
                         pass;
@@ -2756,7 +2959,7 @@ class Emitter {
                 ii = ii + 1;
             }
             let retained = ii > 0 && arcPlans[bi][ii - 1] == ARC_RETURN_RETAIN;
-            this.emitTerm(f, block.term, bi, discard, retained);
+            this.emitTerm(f, block.term, bi, discard, argDrops, retained);
             if this.failed {
                 return;
             }

@@ -57,6 +57,18 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         let badEdge = emitDumpText(checked);
         assert(!badEdge.ok && badEdge.error.contains("E108: codegen: deferred instruction Cast"), name + " does not admit a cast on the checked success edge");
     }
+    if name == "arc_checked_arg_fresh_caught" {
+        let noDrop = emitDumpText(text.replace("  Release span=0..0 obj=%1 local=false\n", ""));
+        assert(!noDrop.ok && noDrop.error.contains("fresh temporary with a pre-BrErr release"), name + " requires the swept argument release");
+        let extraUse = emitDumpText(text.replace("  Release span=0..0 obj=%1 local=false\n",
+            "  GetField span=0..0 dst=%0 obj=%1 field=0\n  Release span=0..0 obj=%1 local=false\n"));
+            assert(!extraUse.ok && extraUse.error.contains("fresh temporary with a pre-BrErr release"), name + " rejects another argument use");
+    }
+    if name == "arc_checked_arg_borrow_ok" {
+        let consuming = emitDumpText(text.replace("  term BrIf span=0..0 cond=%1 then=1 else=2",
+            "  Call span=0..0 dsts=[] err=- target=Builtin(__rnx_any_release_box) args=[%0]\n  term BrIf span=0..0 cond=%1 then=1 else=2"));
+            assert(!consuming.ok && consuming.error.contains("consuming parameters are deferred"), name + " rejects a consuming callee");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -130,7 +142,15 @@ test fn corpusEmitsAllCases() {
         "arc_cast_roundtrip",
         "arc_cast_return",
         "arc_cast_return_param",
-        "arc_cast_call"];
+        "arc_cast_call",
+        "arc_checked_arg_borrow_ok",
+        "arc_checked_arg_borrow_caught",
+        "arc_checked_arg_borrow_escaping",
+        "arc_checked_arg_fresh_ok",
+        "arc_checked_arg_fresh_caught",
+        "arc_checked_arg_param",
+        "arc_checked_arg_combo",
+        "arc_checked_arg_mixed"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);
