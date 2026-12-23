@@ -1,0 +1,75 @@
+module
+class 0 name=Probe struct=false tparams=[] fields=[id:i64:false:Probe] field_index={id=0} methods={} deinit=-1 dtor=0 ifaces=[] parent=-1
+class 1 name=Holder struct=false tparams=[] fields=[f:obj:Probe:false:Holder] field_index={f=0} methods={} deinit=3 dtor=4 ifaces=[] parent=-1
+fn 0 name=dropProbe params=[obj:Probe] sig_params=[obj:Probe] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe,i64,i64,i64]
+ block 0:
+  GetField span=0..0 dst=%1 obj=%0 field=0
+  StaticLoad span=0..0 dst=%2 slot=0
+  Const span=0..0 dst=%3 lit=Int(10)
+  Arith span=0..0 op=Mul kind=Int dst=%2 lhs=%2 rhs=%3
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%2 rhs=%1
+  StaticStore span=0..0 slot=0 src=%2
+  term Ret []
+fn 1 name=make params=[i64] sig_params=[i64] ret=obj:Probe throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,obj:Probe]
+ block 0:
+  ObjNew span=0..0 dst=%1 class=0 size=24
+  SetField span=0..0 obj=%1 field=0 value=%0
+  term Ret [%1]
+fn 2 name=observe params=[] sig_params=[] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,i64,i64]
+ block 0:
+  StaticLoad span=0..0 dst=%0 slot=0
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
+  Const span=0..0 dst=%1 lit=Str("\n")
+  Const span=0..0 dst=%2 lit=Int(32)
+  Const span=0..0 dst=%3 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%1 rhs=%2
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%2,%3]
+  term Ret []
+fn 3 name=markHolder params=[obj:Holder] sig_params=[obj:Holder] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Holder,i64,i64,i64]
+ block 0:
+  StaticLoad span=0..0 dst=%2 slot=0
+  Const span=0..0 dst=%3 lit=Int(10)
+  Arith span=0..0 op=Mul kind=Int dst=%2 lhs=%2 rhs=%3
+  Const span=0..0 dst=%1 lit=Int(9)
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%2 rhs=%1
+  StaticStore span=0..0 slot=0 src=%2
+  term Ret []
+fn 4 name=__dtor_Holder params=[obj:Holder] sig_params=[obj:Holder] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Holder]
+ block 0:
+  Call span=0..0 dsts=[] err=- target=Fn(3) args=[%0]
+  ReleaseField span=0..0 obj=%0 field=0 local=false
+  term Ret []
+fn 5 name=loadF params=[obj:Holder] sig_params=[obj:Holder] ret=obj:Probe throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Holder,obj:Probe]
+ block 0:
+  GetField span=0..0 dst=%1 obj=%0 field=0
+  term Ret [%1]
+fn 6 name=probe params=[] sig_params=[] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Holder,obj:Holder,i64,obj:Probe,obj:Probe,obj:Probe,obj:Probe]
+ block 0:
+  ObjNew span=0..0 dst=%0 class=1 size=24
+  Copy span=0..0 dst=%1 src=%0
+  Const span=0..0 dst=%2 lit=Int(2)
+  Call span=0..0 dsts=[%3] err=- target=Fn(1) args=[%2]
+  Copy span=0..0 dst=%4 src=%3
+  SetFieldByName span=0..0 obj=%1 field=f value=%4
+  Call span=0..0 dsts=[%5] err=- target=Fn(5) args=[%1]
+  Copy span=0..0 dst=%6 src=%5
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[]
+  Release span=0..0 obj=%1 local=false
+  Release span=0..0 obj=%4 local=false
+  Release span=0..0 obj=%6 local=false
+  term Ret []
+fn 7 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64]
+ block 0:
+  Call span=0..0 dsts=[] err=- target=Fn(6) args=[]
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[]
+  Const span=0..0 dst=%0 lit=Int(0)
+  term Ret [%0]
+class_index={Probe=0,Holder=1}
+interface_index={}
+enum_index={}
+fn_index={Main=7}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[i64]
+end

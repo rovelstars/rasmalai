@@ -157,7 +157,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Concat | R | landed (`rnx_string_concat`) |
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
-| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields and a first concrete object store into a fresh, unescaped receiver; heap loads and other heap stores deferred |
+| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, and heap loads from a parameter or tracked fresh receiver into a non-parameter local (or a direct return) followed by a move copy; other heap stores deferred |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
 | EnumNew, StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
@@ -361,9 +361,9 @@ ELF `section` and power-of-two `align` are honored.
    **Object field ARC:** `arc_field_store_fresh_receiver` stores a
    fresh call result from a tracked local into a concrete object field.
    The receiver comes from a same-block `ObjNew`, directly or through a
-   single-use adjacent move. The store and a later explicit release are
-   its only reads. With no initializer call, alias or intervening
-   receiver use, the old field is null. Both stock backends retain the
+   single-use adjacent move. No receiver read precedes the store; a
+   later explicit release is required. With no initializer call, alias
+   or intervening receiver use, the old field is null. Both stock backends retain the
    incoming value, publish it, then release the old value. The store
    leaves the source share in its local. The registered receiver
    destructor releases the field after `deinit`; the source local's
@@ -376,9 +376,33 @@ ELF `section` and power-of-two `align` are honored.
    `releaseOldSites` records slot writes and copy decisions without
    recording field contents. Parameter and constructor-backed stores,
    overwrites, field chains, interface fields and checked-edge field
-   access still fail with `E108`. A stock heap load retains in the
-   backend; the following move-copy has a false retain fact. Heap loads
-   need a separate proof and remain deferred.
+   access still fail with `E108`. The store gate now requires one
+   receiver write and no receiver reads before the store; reads after
+   the store (a later load, or passing the receiver to a call) cannot
+   change the proven-null field, so those shapes admit. The escaped
+   receiver case still fails loud.
+
+   A heap load retains in the backend; the following move-copy has a
+   false retain fact. The emitter replicates that retain on the load
+   temporary, before the copy's overwrite release of the destination.
+   A load admits in a single-block function with no defers when the
+   receiver is a parameter or a tracked fresh slot from a same-block
+   `ObjNew` (directly or through one adjacent move), the field and
+   temporary types are the same concrete object class, the temporary
+   is single-use, and the next instruction is a move `Copy` into a
+   non-parameter local with a provenanced copy site. The destination
+   joins the tracked object slots: explicit releases clear it,
+   overwrites release before replacing, and exit cleanup drops it.
+   Returning the loaded temporary directly admits too. The backend
+   retain at the load is the share the return transfers, so no
+   terminal `Retain` marker appears or is accepted; stock traces for
+   the return shape destroy the object exactly once (make, store and
+   load retains against local, field and caller releases). The sole
+   owner case also traces clean: a loaded local keeps the object
+   alive after the receiver field is overwritten. Discarded loads,
+   loads from field chains or interface-typed receivers or fields,
+   multi-use temporaries and loads on checked edges still fail with
+   `E108`.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.

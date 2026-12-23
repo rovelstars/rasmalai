@@ -81,6 +81,10 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
                 let withoutDrop = emitDumpText(direct.replace("  ReleaseField span=0..0 obj=%0 field=0 local=false\n", ""));
                 assert(!withoutDrop.ok && withoutDrop.error.contains("E108: codegen: deferred instruction SetField"), name + " requires a destructor field drop");
     }
+    if name == "arc_field_load_param" {
+        let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%2 src=%1\n", ""));
+        assert(!noMove.ok && noMove.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects a load temp with no move copy");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -163,7 +167,12 @@ test fn corpusEmitsAllCases() {
         "arc_checked_arg_param",
         "arc_checked_arg_combo",
         "arc_checked_arg_mixed",
-        "arc_field_store_fresh_receiver"];
+        "arc_field_store_fresh_receiver",
+        "arc_field_load_param",
+        "arc_field_load_tracked",
+        "arc_field_load_return",
+        "arc_field_load_overwrite",
+        "arc_field_load_twice"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);
