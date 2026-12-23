@@ -104,6 +104,46 @@ fn llvm_closure_table_stride_matches_pointer_width() {
 }
 
 #[test]
+fn llvm_wasm32_dtor_adapters_emitted() {
+    let lir = lir_of(
+        "class P { let s: String; init(s: String) { this.s = s; } } fn Main(): Int { let a = [\"s\"]; let b = [(y: Int): Int => y]; let c = [new P(\"q\")]; let d: Array<Any> = [1]; return a[0].length() + b[0](2) + c[0].s.length() + 1; }",
+    );
+    let host = sysroot::target::Target::host().unwrap();
+    sysroot::target::set_active_target(host.clone());
+    let host_ir = release_ir(&lir, "dtor_adapter_host", None).unwrap_or_else(|e| panic!("{e}"));
+    let wasm = sysroot::target::Target::parse("wasm32-unknown-wasi").unwrap();
+    sysroot::target::set_active_target(wasm);
+    let wasm_ir = release_ir(&lir, "dtor_adapter_wasm", None).unwrap_or_else(|e| panic!("{e}"));
+    sysroot::target::set_active_target(host);
+    for name in [
+        "@__rnx_dtor_adapter_rnx_release_str",
+        "@__rnx_dtor_adapter_rnx_closure_release",
+        "@__rnx_dtor_adapter_rnx_any_release",
+    ] {
+        assert!(
+            wasm_ir.contains(name),
+            "wasm32 dtor adapter {name} missing:\n{wasm_ir}"
+        );
+        assert!(
+            !host_ir.contains(name),
+            "host dtor adapter {name} leaked:\n{host_ir}"
+        );
+    }
+    assert!(
+        wasm_ir.contains("define internal i64 @__rnx_dtor_adapter_rnx_release_str(i64 "),
+        "wasm32 release_str adapter shape missing:\n{wasm_ir}"
+    );
+    assert!(
+        wasm_ir.contains("__rnx_dtor_adapter_f"),
+        "wasm32 product dtor adapter missing:\n{wasm_ir}"
+    );
+    assert!(
+        !host_ir.contains("__rnx_dtor_adapter_"),
+        "host dtor adapter leaked:\n{host_ir}"
+    );
+}
+
+#[test]
 fn llvm_array_len_call_form() {
     let context = Context::create();
     let lir = lir_of("fn Main(): Int { let xs = [1, 2]; return xs.len(); }");

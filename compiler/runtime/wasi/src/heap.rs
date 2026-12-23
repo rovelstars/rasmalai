@@ -777,7 +777,7 @@ pub fn array_pop(arr: *mut u8, elem_size: usize) -> u64 {
     out
 }
 
-pub fn release_array(arr: *mut u8, elem_size: usize, dtor: Option<unsafe extern "C" fn(*mut u8)>) {
+pub fn release_array(arr: *mut u8, elem_size: usize, dtor: Option<unsafe extern "C" fn(u64) -> u64>) {
     if arr.is_null() {
         return;
     }
@@ -791,7 +791,12 @@ pub fn release_array(arr: *mut u8, elem_size: usize, dtor: Option<unsafe extern 
         for i in 0..len {
             unsafe {
                 let slot = data.add(i.wrapping_mul(elem_size));
-                run((slot as *const *mut u8).read_unaligned());
+                let word = if elem_size >= 8 {
+                    (slot as *const u64).read_unaligned()
+                } else {
+                    (slot as *const u32).read_unaligned() as u64
+                };
+                let _ = run(word);
             }
         }
     }

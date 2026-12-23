@@ -5584,6 +5584,41 @@ fn llvm_array_capturable(inner: &LirType) -> bool {
     )
 }
 
+fn wrap_wasm_dtor<'a>(
+    cx: &FnCx<'a>,
+    key: &str,
+    fv: inkwell::values::PointerValue<'a>,
+) -> inkwell::values::PointerValue<'a> {
+    if sysroot::target::active_target_ref().arch != sysroot::target::Arch::Wasm32 {
+        return fv;
+    }
+    match cx.dtor_adapters.get(key) {
+        Some(adapter) => adapter.as_global_value().as_pointer_value(),
+        None => fv,
+    }
+}
+
+fn product_dtor_ptr<'a>(
+    cx: &FnCx<'a>,
+    lir: &Module,
+    fid: usize,
+    wrap: bool,
+) -> Result<inkwell::values::PointerValue<'a>, Diagnostic> {
+    let fname = &lir.functions[fid].name;
+    let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
+        Diagnostic::new(
+            Code::E108,
+            format!("llvm subset: unknown array dtor `{fname}`"),
+        )
+    })?;
+    let ptr = fv.as_global_value().as_pointer_value();
+    if wrap {
+        Ok(wrap_wasm_dtor(cx, fname, ptr))
+    } else {
+        Ok(ptr)
+    }
+}
+
 fn array_elem_dtor<'a>(
     cx: &FnCx<'a>,
     lir: &Module,
@@ -5591,39 +5626,40 @@ fn array_elem_dtor<'a>(
 ) -> Result<inkwell::values::PointerValue<'a>, Diagnostic> {
     let ptr_t = cx.context.ptr_type(inkwell::AddressSpace::default());
     if let Some(fid) = lir.array_dtors.get(lir::instr::type_key(elem).as_str()) {
-        let fname = &lir.functions[*fid].name;
-        let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
-            Diagnostic::new(
-                Code::E108,
-                format!("llvm subset: unknown array dtor `{fname}`"),
-            )
-        })?;
-        return Ok(fv.as_global_value().as_pointer_value());
+        return product_dtor_ptr(cx, lir, *fid, true);
     }
     match elem {
         LirType::Obj(name) => match lir.class_index.get(&**name) {
             Some(fci) => match lir.classes[*fci].dtor {
-                Some(fid) => {
-                    let fname = &lir.functions[fid].name;
-                    let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
-                        Diagnostic::new(Code::E108, format!("llvm subset: unknown dtor `{fname}`"))
-                    })?;
-                    Ok(fv.as_global_value().as_pointer_value())
-                }
+                Some(fid) => product_dtor_ptr(cx, lir, fid, true),
                 None => Ok(ptr_t.const_null()),
             },
             None => Ok(ptr_t.const_null()),
         },
-        LirType::Str => Ok(cx.release_str.as_global_value().as_pointer_value()),
-        LirType::Closure => Ok(cx.closure_release.as_global_value().as_pointer_value()),
-        LirType::Enum(ei) => enum_dtor_ptr(cx, lir, *ei),
-        // An `Any` value is a 64-bit tagged word, but a dtor is called
-        // through a pointer-sized slot. On wasm32 those mean different
-        // signatures, so the runtime provides a 32-bit entry point that
-        // forwards to the 64-bit one.
+        LirType::Str => Ok(wrap_wasm_dtor(
+            cx,
+            "rnx_release_str",
+            cx.release_str.as_global_value().as_pointer_value(),
+        )),
+        LirType::Closure => Ok(wrap_wasm_dtor(
+            cx,
+            "rnx_closure_release",
+            cx.closure_release.as_global_value().as_pointer_value(),
+        )),
+        LirType::Enum(ei) => match lir.enums.get(*ei).and_then(|e| e.dtor) {
+            Some(fid) => product_dtor_ptr(cx, lir, fid, true),
+            None => Ok(ptr_t.const_null()),
+        },
+        // On wasm32 the substrate calls this slot as (i64) -> i64, so the
+        // 64-bit release runs behind the uniform adapter instead of the
+        // pointer-sized entry point. Other targets keep the direct entry.
         LirType::Any => {
             if sysroot::target::active_target_ref().arch == sysroot::target::Arch::Wasm32 {
-                Ok(cx.any_release_ptr.as_global_value().as_pointer_value())
+                Ok(wrap_wasm_dtor(
+                    cx,
+                    "rnx_any_release",
+                    cx.any_release.as_global_value().as_pointer_value(),
+                ))
             } else {
                 Ok(cx.any_release.as_global_value().as_pointer_value())
             }
@@ -5631,16 +5667,7 @@ fn array_elem_dtor<'a>(
         LirType::Array(_) => {
             let key = lir::instr::type_key(elem);
             match lir.array_dtors.get(key.as_str()) {
-                Some(fid) => {
-                    let fname = &lir.functions[*fid].name;
-                    let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
-                        Diagnostic::new(
-                            Code::E108,
-                            format!("llvm subset: unknown array dtor `{fname}`"),
-                        )
-                    })?;
-                    Ok(fv.as_global_value().as_pointer_value())
-                }
+                Some(fid) => product_dtor_ptr(cx, lir, *fid, true),
                 None => Err(Diagnostic::new(
                     Code::E108,
                     "llvm subset: missing array dtor",

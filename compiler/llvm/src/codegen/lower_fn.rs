@@ -2122,6 +2122,7 @@ pub(super) fn build_module_subset<'ctx>(
     let foreigns = Arc::new(foreigns);
     let symbols = resolve_runtime_symbols(&module)?;
     emit_closure_dispatch(context, &module, lir, &funcs, define)?;
+    let dtor_adapters = emit_dtor_adapters(context, &module, lir, &funcs, define)?;
     let mut tier_decl: Option<FunctionValue<'ctx>> = None;
     for (i, f) in lir.functions.iter().enumerate() {
         if !define.is_none_or(|d| d.contains(&i)) {
@@ -2179,7 +2180,7 @@ pub(super) fn build_module_subset<'ctx>(
                 let vfuncs = Arc::new(vmap.clone());
                 lower_fn(
                     context, &builder, &module, lir, &vfuncs, &foreigns, &shadow, release, loc, &strings,
-                    &cells, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops,
+                    &cells, &bytes_fns, &symbols, &dtor_adapters, &funcs_overlay, &facts.dom, &facts.loops,
                     &facts.exact,
                 )?;
                 targets.push(vfv);
@@ -2187,7 +2188,7 @@ pub(super) fn build_module_subset<'ctx>(
             version::synthesize_dispatch(context, &module, stub, &targets, bundles, features_fn)?;
             continue;
         }
-        lower_fn(context, &builder, &module, lir, &funcs, &foreigns, f, release, loc, &strings, &cells, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact)?;
+        lower_fn(context, &builder, &module, lir, &funcs, &foreigns, f, release, loc, &strings, &cells, &bytes_fns, &symbols, &dtor_adapters, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact)?;
     }
     if let Some(dbg) = active {
         dbg.builder.finalize();
@@ -3795,6 +3796,120 @@ fn resolve_runtime_symbols<'a>(
     })
 }
 
+#[derive(Clone, Copy)]
+enum DtorAdapterKind {
+    Product,
+    PtrVoid,
+    AnyVoid,
+}
+
+fn emit_dtor_adapters<'ctx>(
+    context: &'ctx Context,
+    module: &LlModule<'ctx>,
+    lir: &Module,
+    funcs: &BTreeMap<Arc<str>, FunctionValue<'ctx>>,
+    _define: Option<&BTreeSet<usize>>,
+) -> Result<Arc<BTreeMap<Arc<str>, FunctionValue<'ctx>>>, Diagnostic> {
+    let err = |e: inkwell::builder::BuilderError| {
+        Diagnostic::new(Code::E108, format!("llvm dtor adapter: {e}"))
+    };
+    let mut adapters: BTreeMap<Arc<str>, FunctionValue<'ctx>> = BTreeMap::new();
+    if sysroot::target::active_target_ref().arch != sysroot::target::Arch::Wasm32 {
+        return Ok(Arc::new(adapters));
+    }
+    let mut targets: BTreeMap<Arc<str>, (String, FunctionValue<'ctx>, DtorAdapterKind)> =
+        BTreeMap::new();
+    let add_product =
+        |fid: usize,
+         targets: &mut BTreeMap<Arc<str>, (String, FunctionValue<'ctx>, DtorAdapterKind)>| {
+            let Some(f) = lir.functions.get(fid) else {
+                return;
+            };
+            let Some(fv) = funcs.get(&f.name).copied() else {
+                return;
+            };
+            targets.insert(
+                Arc::clone(&f.name),
+                (
+                    format!("__rnx_dtor_adapter_f{fid}"),
+                    fv,
+                    DtorAdapterKind::Product,
+                ),
+            );
+        };
+    for fid in lir.array_dtors.values() {
+        add_product(*fid, &mut targets);
+    }
+    for c in &lir.classes {
+        if let Some(fid) = c.dtor {
+            add_product(fid, &mut targets);
+        }
+    }
+    for e in &lir.enums {
+        if let Some(fid) = e.dtor {
+            add_product(fid, &mut targets);
+        }
+    }
+    for (name, kind) in [
+        ("rnx_release_str", DtorAdapterKind::PtrVoid),
+        ("rnx_closure_release", DtorAdapterKind::PtrVoid),
+        ("rnx_any_release", DtorAdapterKind::AnyVoid),
+    ] {
+        let fv = module.get_function(name).ok_or_else(|| {
+            Diagnostic::new(Code::E108, format!("llvm dtor adapter: missing `{name}`"))
+        })?;
+        targets.insert(
+            Arc::from(name),
+            (format!("__rnx_dtor_adapter_{name}"), fv, kind),
+        );
+    }
+    let i64t = context.i64_type();
+    let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
+    let adapter_ty = i64t.fn_type(&[i64t.into()], false);
+    for (key, (adapter_name, callee, kind)) in targets {
+        let adapter = module.add_function(&adapter_name, adapter_ty, None);
+        adapter
+            .as_global_value()
+            .set_linkage(inkwell::module::Linkage::Internal);
+        adapters.insert(key, adapter);
+        let tb = context.create_builder();
+        let entry = context.append_basic_block(adapter, "entry");
+        tb.position_at_end(entry);
+        let param = adapter
+            .get_nth_param(0)
+            .ok_or_else(|| Diagnostic::new(Code::E108, "llvm dtor adapter: missing param"))?
+            .into_int_value();
+        match kind {
+            DtorAdapterKind::Product => {
+                let site = tb.build_call(callee, &[param.into()], "res").map_err(err)?;
+                let res = match site.try_as_basic_value() {
+                    ValueKind::Basic(v) => v.into_int_value(),
+                    ValueKind::Instruction(_) => {
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            "llvm dtor adapter: product dtor returned void",
+                        ));
+                    }
+                };
+                tb.build_return(Some(&res)).map_err(err)?;
+            }
+            DtorAdapterKind::PtrVoid => {
+                let trunc = tb
+                    .build_int_truncate(param, context.i32_type(), "ptr")
+                    .map_err(err)?;
+                let p = tb.build_int_to_ptr(trunc, ptr_t, "").map_err(err)?;
+                tb.build_call(callee, &[p.into()], "").map_err(err)?;
+                tb.build_return(Some(&i64t.const_zero())).map_err(err)?;
+            }
+            DtorAdapterKind::AnyVoid => {
+                tb.build_call(callee, &[param.into()], "").map_err(err)?;
+                tb.build_return(Some(&i64t.const_zero())).map_err(err)?;
+            }
+        }
+    }
+    Ok(Arc::new(adapters))
+}
+
 fn emit_closure_dispatch<'ctx>(
     context: &'ctx Context,
     module: &LlModule<'ctx>,
@@ -4001,6 +4116,7 @@ fn lower_fn<'a>(
     cells: &Arc<Vec<inkwell::values::GlobalValue<'a>>>,
     bytes_fns: &Arc<BTreeMap<Arc<str>, FunctionValue<'a>>>,
     symbols: &RuntimeSymbols<'a>,
+    dtor_adapters: &Arc<BTreeMap<Arc<str>, FunctionValue<'a>>>,
     funcs_overlay: &Arc<BTreeMap<Arc<str>, FunctionValue<'a>>>,
     dom: &lir::licm::DominatorTree,
     loops: &[lir::licm::NaturalLoop],
@@ -4153,6 +4269,7 @@ fn lower_fn<'a>(
             .collect(),
         exact_trips,
         closure_table: module.get_global("__rnx_closure_table"),
+        dtor_adapters: Arc::clone(dtor_adapters),
         builder: context.create_builder(),
         funcs: Arc::clone(funcs),
         foreigns: Arc::clone(foreigns),

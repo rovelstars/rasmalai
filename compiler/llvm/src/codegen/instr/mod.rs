@@ -67,6 +67,7 @@ pub(super) struct FnCx<'ctx> {
     pub(super) string_char_code_at: FunctionValue<'ctx>,
     pub(super) string_from_char_code: FunctionValue<'ctx>,
     pub(super) closure_table: Option<inkwell::values::GlobalValue<'ctx>>,
+    pub(super) dtor_adapters: Arc<BTreeMap<Arc<str>, FunctionValue<'ctx>>>,
     pub(super) array_pop_fn: FunctionValue<'ctx>,
     pub(super) any_box: FunctionValue<'ctx>,
     pub(super) any_unbox: FunctionValue<'ctx>,

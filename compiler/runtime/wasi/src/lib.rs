@@ -1924,7 +1924,7 @@ pub unsafe extern "C" fn rnx_array_sync_from_any(
 pub unsafe extern "C" fn rnx_release_array(
     arr: *mut u8,
     elem_size: u64,
-    dtor: Option<unsafe extern "C" fn(*mut u8)>,
+    dtor: Option<unsafe extern "C" fn(u64) -> u64>,
 ) {
     release_array(arr, elem_size as usize, dtor)
 }
@@ -2134,9 +2134,10 @@ pub unsafe extern "C" fn rnx_closure_set(
     }
     if old_tag == CAPTURE_TAG_OBJ || old_tag == CAPTURE_TAG_ARRAY {
         // Hosted releases through the stored descriptor dtor here.
-        // Product dtors do not match this crate's dtor shapes yet
-        // (10cm: uniform (i64)->i64 adapters are a separate slice),
-        // so the generic any release runs, as in rnx_closure_dtor.
+        // Codegen now stores the uniform (i64) -> i64 adapter for
+        // wasm32, but the descriptor-driven release is not wired on
+        // this path yet, so the generic any release runs, as in
+        // rnx_closure_dtor.
         unsafe { rnx_any_release(read_u64(b, base + 8)) };
     }
     write_u64(b, base, tag);
