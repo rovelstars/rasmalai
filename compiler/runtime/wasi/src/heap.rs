@@ -744,6 +744,39 @@ pub fn array_get_unchecked(arr: *const u8, index: usize, elem_size: usize) -> u6
     }
 }
 
+pub fn array_set_unchecked(arr: *mut u8, index: usize, value: u64, elem_size: usize) {
+    let data = arr_data(arr);
+    unsafe {
+        let slot = data.add(index.wrapping_mul(elem_size));
+        if elem_size == 8 {
+            (slot as *mut u64).write_unaligned(value);
+        } else {
+            core::ptr::copy_nonoverlapping(
+                &value as *const u64 as *const u8,
+                slot,
+                elem_size.min(8),
+            );
+        }
+    }
+}
+
+pub fn array_pop(arr: *mut u8, elem_size: usize) -> u64 {
+    if arr.is_null() || elem_size == 0 {
+        return 0;
+    }
+    let len = arr_len(arr);
+    if len == 0 {
+        return 0;
+    }
+    let data = arr_data(arr);
+    if data.is_null() {
+        return 0;
+    }
+    let out = array_get_unchecked(arr, len - 1, elem_size);
+    arr_write(arr, len - 1, arr_cap(arr), data);
+    out
+}
+
 pub fn release_array(arr: *mut u8, elem_size: usize, dtor: Option<unsafe extern "C" fn(*mut u8)>) {
     if arr.is_null() {
         return;

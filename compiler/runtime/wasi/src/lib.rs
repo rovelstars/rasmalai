@@ -1857,6 +1857,70 @@ pub unsafe extern "C" fn rnx_array_get_unchecked(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_array_sync_from_any(
+    dst_addr: u64,
+    src_addr: u64,
+    tag: u64,
+    elem_size: u64,
+) {
+    if dst_addr == 0 || src_addr == 0 || elem_size == 0 {
+        return;
+    }
+    let dst = dst_addr as *mut u8;
+    let src = src_addr as *const u8;
+    let elem_size = elem_size as usize;
+    let is_str = tag == TAG_STR as u64;
+    let narrow = |raw: u64| -> u64 {
+        if tag == TAG_FLOAT as u64 && elem_size == 4 {
+            (f64::from_bits(raw) as f32).to_bits() as u64
+        } else {
+            raw
+        }
+    };
+    let unbox_any = |boxed: u64| -> u64 {
+        if is_str {
+            let raw = unsafe { rnx_any_unbox_heap(boxed) };
+            if raw != 0 && raw % 8 == 0 {
+                retain(raw as *mut u8);
+            }
+            raw
+        } else {
+            unsafe { rnx_any_unbox(boxed) }
+        }
+    };
+    let slen = arr_len(src);
+    let dlen = arr_len(dst);
+    let shared = slen.min(dlen);
+    for i in 0..shared {
+        let boxed = array_get_unchecked(src, i, 8);
+        let raw = unbox_any(boxed);
+        if is_str {
+            let old = array_get_unchecked(dst, i, elem_size);
+            array_set_unchecked(dst, i, narrow(raw), elem_size);
+            if old != 0 {
+                release_str(old as *mut u8);
+            }
+        } else {
+            array_set_unchecked(dst, i, narrow(raw), elem_size);
+        }
+    }
+    if slen > dlen {
+        for i in dlen..slen {
+            let boxed = array_get_unchecked(src, i, 8);
+            let raw = unbox_any(boxed);
+            array_push(dst, narrow(raw), elem_size);
+        }
+    } else if dlen > slen {
+        for _ in slen..dlen {
+            let old = array_pop(dst, elem_size);
+            if is_str && old != 0 {
+                release_str(old as *mut u8);
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_release_array(
     arr: *mut u8,
     elem_size: u64,
