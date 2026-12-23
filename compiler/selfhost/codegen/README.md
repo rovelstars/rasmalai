@@ -165,7 +165,7 @@ landed is a loud `E108` naming the instruction and its class.
 | RangeLo/RangeHi/RangeStep, Range, Stride, Extract | M | deferred (the LLVM path rejects these too) |
 | StaticLoad/StaticStore | T | landed (per-module cells) |
 | Call Fn, Call Method, Call Builtin (plain symbol) | T/R | landed for non-throwing calls with at most one dst; fresh direct object results can move or be discarded |
-| Call throwing Fn/Method | M | landed for plain single-slot values and fresh object results, with `BrErr` routing |
+| Call throwing Fn/Method | M | landed for plain single-slot values and fresh object results, with `BrErr` routing, including escaping `Throw` catch edges |
 | Call Value, Call Dyn, Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
@@ -207,6 +207,10 @@ ELF `section` and power-of-two `align` are honored.
   it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
   covers direct catches and checked-call propagation, and
   `throw_uncaught` checks a void call and the entry error exit.
+  `arc_checked_escape_assigned`, `arc_checked_escape_discarded` and
+  `arc_checked_escape_defer` cover checked fresh moves and discards
+  whose failure escapes through a propagation `Throw` block, with a
+  tracked holder and a pending defer observing the cleanup order.
   `defers` covers LIFO and a nonzero `keep`, and `float_scalar`
   covers exact fused rounding at both widths, signed zero, and
   truncation and saturation at the integer boundary.
@@ -628,9 +632,10 @@ ELF `section` and power-of-two `align` are honored.
    stock exactly. A receiver written inside the loop stays loud:
    the write block is in a cycle, so a holder created per iteration
    does not admit even when its release sits in the success block
-   after the store. A failure that escapes the
-   function through a `Throw` catch block stays loud: the checked
-   object result has no proven move or discard on that edge.
+   after the store. A failure that escapes the function through a
+   `Throw` catch block admits under the same rules: the success
+   exclusivity proof carries over to the escaping edge and the loop
+   error-edge proof accepts the `Throw` exit.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
@@ -645,6 +650,30 @@ ELF `section` and power-of-two `align` are honored.
    checked object call: its handler observed `0` where this emitter's
    handler observed `3`. `arc_checked_escaping` uses a local catch
    followed by an explicit escaping throw; both backends print `3`.
+
+   **Escaping checked results:** a checked call inside a throwing
+   function without a local catch lowers to `BrErr` with the catch
+   targeting a propagation block that ends in `Throw` (the
+   `emitCheckedCall` throwing-function path). The emitter does not
+   inspect the catch target kind: the fresh move and discard proofs
+   are the exclusive-success-block rules, and the escaping edge needs
+   no release of the result because the result temporary is unbound
+   there. The discard shape takes the pending error before its swept
+   release and releases only on success; the move shape binds only in
+   the exclusive success block. Tracked slots still drop through the
+   escaping `Throw` cleanup after its drain, before the caller's
+   handler. The `arc_checked_escape_assigned`,
+   `arc_checked_escape_discarded` and `arc_checked_escape_defer`
+   cases pin that order: the defer drains first (prints `0`), the
+   tracked holder drops next (count becomes `3`), and the caller's
+   handler observes `3`. The stock backend skips the tracked drop on
+   implicit propagation of a failed checked call and prints `0` where
+   these expect `3`, the same missed-drop family as
+   `arc_checked_escaping`. Removing the success move or the swept
+   discard release stays loud through the fresh-result gate. A
+   propagation `Throw` block shared by several `BrErr` terminators
+   admits too: the move binding lives in the exclusive success block
+   and the other error edges never bind the temporary.
 3. Switch dispatch is covered. Arm bodies still defer heap enum payloads
    and narrowing that requires an owning `Any` cast or object retain.
 4. Mixed-width `Copy`/`Cast`, foreign calls and multi-class SysV ABI

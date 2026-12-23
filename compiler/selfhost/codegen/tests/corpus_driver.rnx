@@ -200,6 +200,14 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
             "  Release span=0..0 obj=%5 local=false\n  term Br 1\n"));
             assert(!shared.ok, name + " rejects a non-exclusive success block");
     }
+    if name == "arc_checked_escape_assigned" {
+        let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%7 src=%4\n", ""));
+        assert(!noMove.ok && noMove.error.contains("deferred instruction Call"), name + " rejects the escape edge with no success move");
+    }
+    if name == "arc_checked_escape_discarded" {
+        let noRelease = emitDumpText(text.replace("  Release span=0..0 obj=%4 local=false\n", ""));
+        assert(!noRelease.ok && noRelease.error.contains("deferred instruction Call"), name + " rejects the escape edge with no discard release");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -247,6 +255,9 @@ test fn corpusEmitsAllCases() {
         "arc_checked_ok",
         "arc_checked_caught",
         "arc_checked_escaping",
+        "arc_checked_escape_assigned",
+        "arc_checked_escape_discarded",
+        "arc_checked_escape_defer",
         "arc_checked_overwrite",
         "arc_discarded",
         "arc_discarded_checked",
