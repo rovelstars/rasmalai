@@ -2112,6 +2112,29 @@ pub unsafe extern "C" fn rnx_closure_new(fid: u64, ncaps: u64) -> *mut u8 {
     out
 }
 
+fn capture_desc_fn(addr: u64) -> Option<unsafe extern "C" fn(u64) -> u64> {
+    if addr == 0 {
+        None
+    } else {
+        Some(unsafe {
+            core::mem::transmute::<usize, unsafe extern "C" fn(u64) -> u64>(addr as usize)
+        })
+    }
+}
+
+fn release_capture(tag: u64, val: u64, size: u64, dtor: u64, elem_size: u64, elem_dtor: u64) {
+    if val == 0 {
+        return;
+    }
+    if tag == CAPTURE_TAG_OBJ {
+        unsafe { rnx_release(val as *mut u8, size, capture_desc_fn(dtor)) };
+    } else if tag == CAPTURE_TAG_ARRAY {
+        unsafe { rnx_release_array(val as *mut u8, elem_size, capture_desc_fn(elem_dtor)) };
+    } else if tag == CAPTURE_TAG_CLOSURE {
+        unsafe { rnx_closure_release(val as *mut u8) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_closure_set(
     b: *mut u8,
@@ -2133,12 +2156,19 @@ pub unsafe extern "C" fn rnx_closure_set(
         unsafe { rnx_closure_release(read_u64(b, base + 8) as *mut u8) };
     }
     if old_tag == CAPTURE_TAG_OBJ || old_tag == CAPTURE_TAG_ARRAY {
-        // Hosted releases through the stored descriptor dtor here.
-        // Codegen now stores the uniform (i64) -> i64 adapter for
-        // wasm32, but the descriptor-driven release is not wired on
-        // this path yet, so the generic any release runs, as in
-        // rnx_closure_dtor.
-        unsafe { rnx_any_release(read_u64(b, base + 8)) };
+        let old_val = read_u64(b, base + 8);
+        let ncaps = closure_box_ncaps(b);
+        let dbase = 24usize
+            .wrapping_add(ncaps.wrapping_mul(16))
+            .wrapping_add(idx.wrapping_mul(32));
+        release_capture(
+            old_tag,
+            old_val,
+            read_u64(b, dbase),
+            read_u64(b, dbase + 8),
+            read_u64(b, dbase + 16),
+            read_u64(b, dbase + 24),
+        );
     }
     write_u64(b, base, tag);
     write_u64(b, base + 8, val);
