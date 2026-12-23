@@ -1971,9 +1971,14 @@ Deferred to later Phase 7 slices, with their tests:
 - `pub_use_routes` and the resolved-routes family, and
   `referenced_external_values` (bridge inputs), including their
   tests.
-- The synthetic style/range/grapheme value items
-  (`style_value_items`, `grapheme_value_items`,
-  `range_value_item`, `style_value_exclusions`) and their tests.
+- The synthetic style/range/grapheme value items are ported in
+  `docs.rnx` as `styleValueItems`, `graphemeValueItems`,
+  `rangeValueItem`, and `styleValueExclusions`, with the oracle
+  tests plus a structural dump test. Their pipeline consumption
+  stays deferred with the workspace registry: the narrowed
+  `lowerBridgeWorkspace` still throws at the parley-module and
+  Range-reference gates, worded as deferred injection rather
+  than unported items.
 - The rustdoc value cache and resolved-slot tests. Those cover
   Rust-side caching of a shared serde tree; the convert-once
   design has no cache to test.

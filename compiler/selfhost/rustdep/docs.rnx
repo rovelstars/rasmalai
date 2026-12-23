@@ -3823,3 +3823,108 @@ fn typeParamDefaultsByItem(text: String): Map<String, Map<String, RnxTy>> {
     }
     return out;
 }
+
+fn enumValueItem(name: String, variants: Array<EnumVariant>): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.shape = TypeShape.Enum([], variants, new Map<String, Array<String>>());
+    item.path = ["style"];
+    item.kind = RustItemKind.Enum;
+    return item;
+}
+
+fn styleValueItems(): Array<RustItem> {
+    let genericFamily = enumValueItem("GenericFamily", [
+        new EnumVariant("Serif", []),
+        new EnumVariant("SansSerif", []),
+        new EnumVariant("Monospace", []),
+        new EnumVariant("Cursive", []),
+        new EnumVariant("Fantasy", []),
+        new EnumVariant("SystemUi", []),
+        new EnumVariant("UiSerif", []),
+        new EnumVariant("UiSansSerif", []),
+        new EnumVariant("UiMonospace", []),
+        new EnumVariant("UiRounded", []),
+        new EnumVariant("Emoji", []),
+        new EnumVariant("Math", []),
+        new EnumVariant("FangSong", [])
+    ]);
+    let familyName = enumValueItem("FontFamilyName", [
+        new EnumVariant("Named", [RnxTy.Str]),
+        new EnumVariant("Generic", [namedTy("GenericFamily")])
+    ]);
+    let fontFamily = enumValueItem("FontFamily", [
+        new EnumVariant("Source", [RnxTy.Str]),
+        new EnumVariant("Single", [namedTy("FontFamilyName")])
+    ]);
+    let fontStyle = enumValueItem("FontStyle", [
+        new EnumVariant("Normal", []),
+        new EnumVariant("Italic", [])
+    ]);
+    let styleProperty = enumValueItem("StyleProperty", [
+        new EnumVariant("FontSize", [RnxTy.F32]),
+        new EnumVariant("FontStyle", [namedTy("FontStyle")]),
+        new EnumVariant("LineHeight", [namedTy("LineHeight")]),
+        new EnumVariant("WordSpacing", [RnxTy.F32]),
+        new EnumVariant("LetterSpacing", [RnxTy.F32]),
+        new EnumVariant("FontWeight", [RnxTy.I64]),
+        new EnumVariant("FontFamily", [RnxTy.Str]),
+        new EnumVariant("Underline", [RnxTy.I64]),
+        new EnumVariant("Strikethrough", [RnxTy.I64])
+    ]);
+    return [genericFamily, familyName, fontFamily, fontStyle, styleProperty];
+}
+
+fn graphemeValueItems(): Array<RustItem> {
+    let signature = new FnSig([new NamedTy("text", RnxTy.Str), new NamedTy("at", RnxTy.Usize)], RnxTy.Usize);
+    let names = ["grapheme_next", "grapheme_prev"];
+    let out: Array<RustItem> = [];
+    let i = 0;
+    while i < names.length() {
+        let item = new RustItem();
+        item.name = names[i];
+        item.typedSignature = signature;
+        item.path = ["parley"];
+        item.kind = RustItemKind.Function;
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rangeValueItem(): RustItem {
+    let idx = namedTy("Idx");
+    let item = new RustItem();
+    item.name = "Range";
+    item.shape = TypeShape.Struct(["Idx"], [new NamedTy("start", idx), new NamedTy("end", idx)], true);
+    item.path = ["std", "ops"];
+    item.kind = RustItemKind.Struct;
+    item.isGeneric = true;
+    item.typeParams = ["Idx"];
+    item.rustDefPath = ["std", "ops", "Range"];
+    return item;
+}
+
+fn styleValueExclusions(): Array<Array<String>> {
+    return [
+        ["parley::style::FontFamily::List", "Cow<'a, [FontFamilyName]> has no rnx value shape"],
+        ["parley::font::FontStyle::Oblique", "Option<f32> payload does not lower"],
+        ["parley::style::StyleProperty::FontWidth", "parlance::font::FontWidth has a private tuple field"],
+        ["parley::style::StyleProperty::FontVariations", "parley::style::FontVariations variants use unlowerable payloads"],
+        ["parley::style::StyleProperty::FontFeatures", "parley::style::FontFeatures variants use unlowerable payloads"],
+        ["parley::style::StyleProperty::Locale", "parlance::language::Language has no rnx value shape"],
+        ["parley::style::StyleProperty::Brush", "generic brush type has no concrete value shape"],
+        ["parley::style::StyleProperty::UnderlineBrush", "generic brush type has no concrete value shape"],
+        ["parley::style::StyleProperty::StrikethroughBrush", "generic brush type has no concrete value shape"],
+        ["parley::style::StyleProperty::UnderlineOffset", "Option<f32> payload does not lower"],
+        ["parley::style::StyleProperty::UnderlineSize", "Option<f32> payload does not lower"],
+        ["parley::style::StyleProperty::StrikethroughOffset", "Option<f32> payload does not lower"],
+        ["parley::style::StyleProperty::StrikethroughSize", "Option<f32> payload does not lower"],
+        ["parley::style::StyleProperty::VerticalAlign", "variant payload does not lower"],
+        ["parley::style::StyleProperty::WordBreak", "variant payload does not lower"],
+        ["parley::style::StyleProperty::LineBreak", "variant payload does not lower"],
+        ["parley::style::StyleProperty::OverflowWrap", "variant payload does not lower"],
+        ["parley::style::StyleProperty::TextWrapMode", "variant payload does not lower"],
+        ["parley::style::StyleProperty::WhiteSpaceCollapse", "variant payload does not lower"]
+    ];
+}

@@ -7,9 +7,7 @@
 //! Deferred from the Rust suite, with their features: the
 //! `pub_use_routes` and resolved-routes tests (bridge slice), the
 //! rustdoc value-cache and resolved-slot tests (Rust-side caching
-//! only), `referenced_external_values` tests (bridge slice), and
-//! the synthetic style/range/grapheme item tests (`style_value_items`
-//! and friends are abi-slice data).
+//! only), and `referenced_external_values` tests (bridge slice).
 import {
     CallbackKind,
     DroppedItem,
@@ -27,6 +25,7 @@ import {
     definedTypeNames,
     docsToRnx,
     canonicalSpecializationName,
+    fnSigTyText,
     implTraitTy,
     itemExternalCrate,
     makeRustItem,
@@ -36,6 +35,7 @@ import {
     rnxFunctionName,
     rnxIdent,
     rnxTypeName,
+    rustItemKindName,
     specializationTypeName,
     traitBoundShortName,
     traitSetNames,
@@ -55,10 +55,14 @@ import {
     dropRecord,
     foreignTraitBoundArgs,
     foreignTraitBounds,
+    graphemeValueItems,
     handleShapedTraitImpl,
     opaqueStructOwners,
+    rangeValueItem,
     resolveAlias,
     staticCallbackParams,
+    styleValueExclusions,
+    styleValueItems,
     typeParamDefaultsByItem
 } from "../docs";
 import {
@@ -917,4 +921,163 @@ test fn resolveAliasBareNameAndEmptyMap() {
     assert(tyEquals(ty, RnxTy.U32), "alias resolved");
     let ty2 = resolveAlias(namedTy("Alias"), new Map<String, AliasEntry>());
     assert(tyEquals(ty2, namedTy("Alias")), "empty map unchanged");
+}
+
+test fn syntheticRangeAndGraphemeItemsAreAvailable() {
+    assert(rangeValueItem().name == "Range", "range item name");
+    let items = graphemeValueItems();
+    let names: Array<String> = [];
+    let i = 0;
+    while i < items.length() {
+        names.push(items[i].name);
+        i = i + 1;
+    }
+    assert(strEq(names, ["grapheme_next", "grapheme_prev"]), "grapheme item names");
+}
+
+test fn stylePropertyCarriesWeightFamilyAndDecorations() {
+    let items = styleValueItems();
+    let property: RustItem? = null;
+    let i = 0;
+    while i < items.length() {
+        if items[i].name == "StyleProperty" {
+            property = items[i];
+        }
+        i = i + 1;
+    }
+    assert(property != null, "StyleProperty present");
+    let prop = property as RustItem;
+    assert(prop.shape != null, "StyleProperty has a shape");
+    let variantNames: Array<String> = [];
+    switch prop.shape as TypeShape {
+        case.Enum(_, variants, _):
+        let vi = 0;
+        while vi < variants.length() {
+            variantNames.push(variants[vi].name);
+            vi = vi + 1;
+        }
+        pass;
+        default: assert(false, "StyleProperty must be an enum");
+        pass;
+    }
+    let wants = ["FontWeight", "FontFamily", "Underline", "Strikethrough"];
+    let wi = 0;
+    while wi < wants.length() {
+        assert(namesContains(variantNames, wants[wi]), "missing variant " + wants[wi]);
+        wi = wi + 1;
+    }
+    let exclusions = styleValueExclusions();
+    let ei = 0;
+    while ei < exclusions.length() {
+        let excl = exclusions[ei][0];
+        let wi2 = 0;
+        while wi2 < wants.length() {
+            assert(!excl.endsWith("::" + wants[wi2]), "unexpected exclusion " + excl);
+            wi2 = wi2 + 1;
+        }
+        ei = ei + 1;
+    }
+}
+
+fn syntheticShapeText(shape: TypeShape?): String {
+    if shape == null {
+        return "-";
+    }
+    let out: String = "?";
+    switch shape as TypeShape {
+        case.Enum(_, variants, _):
+        let parts: Array<String> = [];
+        let vi = 0;
+        while vi < variants.length() {
+            let fields: Array<String> = [];
+            let fi = 0;
+            while fi < variants[vi].fields.length() {
+                fields.push(tyText(variants[vi].fields[fi]));
+                fi = fi + 1;
+            }
+            parts.push(variants[vi].name + "(" + fields.join(",") + ")");
+            vi = vi + 1;
+        }
+        out = "Enum[" + parts.join(",") + "]";
+        pass;
+        case.Struct(params, fields, _):
+        let parts2: Array<String> = [];
+        let fi2 = 0;
+        while fi2 < fields.length() {
+            parts2.push(fields[fi2].name + ":" + tyText(fields[fi2].ty));
+            fi2 = fi2 + 1;
+        }
+        out = "Struct[" + params.join(",") + "]\{" + parts2.join(",") + "}";
+        pass;
+        default: pass;
+        pass;
+    }
+    return out;
+}
+
+fn syntheticItemLine(item: RustItem): String {
+    let line = item.name + " | " + rustItemKindName(item.kind) + " | " + item.path.join("::") + " | " + syntheticShapeText(item.shape);
+    if item.typedSignature != null {
+        line = line + " | " + fnSigTyText(item.typedSignature as FnSig);
+    }
+    return line;
+}
+
+test fn syntheticValueItemsMatchOracleDump() {
+    let styleItems = styleValueItems();
+    let graphemeItems = graphemeValueItems();
+    let rangeItem = rangeValueItem();
+    let lines: Array<String> = [];
+    let i = 0;
+    while i < styleItems.length() {
+        lines.push(syntheticItemLine(styleItems[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < graphemeItems.length() {
+        lines.push(syntheticItemLine(graphemeItems[i]));
+        i = i + 1;
+    }
+    lines.push(syntheticItemLine(rangeItem));
+    assert(strEq(lines, [
+        "GenericFamily | Enum | style | Enum[Serif(),SansSerif(),Monospace(),Cursive(),Fantasy(),SystemUi(),UiSerif(),UiSansSerif(),UiMonospace(),UiRounded(),Emoji(),Math(),FangSong()]",
+        "FontFamilyName | Enum | style | Enum[Named(Str),Generic(GenericFamily)]",
+        "FontFamily | Enum | style | Enum[Source(Str),Single(FontFamilyName)]",
+        "FontStyle | Enum | style | Enum[Normal(),Italic()]",
+        "StyleProperty | Enum | style | Enum[FontSize(F32),FontStyle(FontStyle),LineHeight(LineHeight),WordSpacing(F32),LetterSpacing(F32),FontWeight(I64),FontFamily(Str),Underline(I64),Strikethrough(I64)]",
+        "grapheme_next | Function | parley | - | fn(text: Str, at: Usize) -> Usize",
+        "grapheme_prev | Function | parley | - | fn(text: Str, at: Usize) -> Usize",
+        "Range | Struct | std::ops | Struct[Idx]\{start:Idx,end:Idx}"
+    ]), "synthetic item dump");
+    assert(rangeItem.isGeneric, "range is generic");
+    assert(strEq(rangeItem.typeParams, ["Idx"]), "range type params");
+    assert(strEq(rangeItem.rustDefPath, ["std", "ops", "Range"]), "range def path");
+    let exclusions = styleValueExclusions();
+    let exclusionLines: Array<String> = [];
+    let ei = 0;
+    while ei < exclusions.length() {
+        exclusionLines.push(exclusions[ei][0] + " = " + exclusions[ei][1]);
+        ei = ei + 1;
+    }
+    assert(strEq(exclusionLines, [
+        "parley::style::FontFamily::List = Cow<'a, [FontFamilyName]> has no rnx value shape",
+        "parley::font::FontStyle::Oblique = Option<f32> payload does not lower",
+        "parley::style::StyleProperty::FontWidth = parlance::font::FontWidth has a private tuple field",
+        "parley::style::StyleProperty::FontVariations = parley::style::FontVariations variants use unlowerable payloads",
+        "parley::style::StyleProperty::FontFeatures = parley::style::FontFeatures variants use unlowerable payloads",
+        "parley::style::StyleProperty::Locale = parlance::language::Language has no rnx value shape",
+        "parley::style::StyleProperty::Brush = generic brush type has no concrete value shape",
+        "parley::style::StyleProperty::UnderlineBrush = generic brush type has no concrete value shape",
+        "parley::style::StyleProperty::StrikethroughBrush = generic brush type has no concrete value shape",
+        "parley::style::StyleProperty::UnderlineOffset = Option<f32> payload does not lower",
+        "parley::style::StyleProperty::UnderlineSize = Option<f32> payload does not lower",
+        "parley::style::StyleProperty::StrikethroughOffset = Option<f32> payload does not lower",
+        "parley::style::StyleProperty::StrikethroughSize = Option<f32> payload does not lower",
+        "parley::style::StyleProperty::VerticalAlign = variant payload does not lower",
+        "parley::style::StyleProperty::WordBreak = variant payload does not lower",
+        "parley::style::StyleProperty::LineBreak = variant payload does not lower",
+        "parley::style::StyleProperty::OverflowWrap = variant payload does not lower",
+        "parley::style::StyleProperty::TextWrapMode = variant payload does not lower",
+        "parley::style::StyleProperty::WhiteSpaceCollapse = variant payload does not lower"
+    ]), "style exclusion dump");
 }

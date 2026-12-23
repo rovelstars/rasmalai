@@ -2259,7 +2259,7 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
         let module = moduleOrder[di];
         di = di + 1;
         if module == "parley" {
-            throw "unsupported: lowerBridgeWorkspace module parley is deferred (synthetic style/grapheme value items not ported)";
+            throw "unsupported: lowerBridgeWorkspace module parley is deferred (synthetic style/grapheme item injection not ported)";
         }
         let moduleItems = items.get(module) as Array<RustItem>;
         let ii = 0;
@@ -2316,7 +2316,7 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
                 throw "unsupported: lowerBridgeWorkspace cross-module type " + refName + " from " + (ownerModule as String) + " is deferred (workspace registry borrowing not ported)";
             }
             if refName == "Range" && ownerModule == null {
-                throw "unsupported: lowerBridgeWorkspace Range references are deferred (synthetic range value item not ported)";
+                throw "unsupported: lowerBridgeWorkspace Range references are deferred (synthetic range item injection not ported)";
             }
         }
     }
