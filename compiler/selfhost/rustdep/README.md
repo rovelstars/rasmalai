@@ -1378,6 +1378,34 @@ the rebuild from the declared enum restores it. The file now carries
 14 tests and the rustdep suite 487. Perf bytes are unchanged at 11076,
 519560, 1186513, 220521, and 1484010.
 
+The bitflags fn-side slice lands field lowering and accessor bridge
+emission. `StructFieldKind` gains `BitFlagsF(rust_path, bits_rust)`;
+`bitflagsInfoForField` mirrors the oracle's four-step field resolution
+(struct bitflags info on the joined path, joined and leaf hits in the
+bitflags map, the unique-candidate scan through `suffix_prefix_is_known_tag`,
+and the parent-root disambiguation), with the seeded fallback left to the
+seeded-state slice. `lowerStructFields` resolves bitflags before named
+resolution and lowers the field to `Int`, the optional-inner arm maps a
+bitflags inner to `Int`, `structFieldPayload` builds the scalar `PConvert`
+(`from_bits_truncate` in, `.bits()` out), `lowerStructLiteral` emits the
+same conversion, and `bitflagsAccessorFns` mirrors `bitflags_accessor_fns`
+(one static bridge per accessor calling `path::FLAG.bits() as i64`), wired
+into `lowerAbiCore` ahead of the destroy and trait fns like the oracle's
+`out.extend` site, so the rustdoc prune keeps the accessor aliases alive.
+`payloadRnxType` checks the bitflags conversion first and maps bitflags
+payloads to `Int`; the `struct_for_payload` fallback stays out. The
+optional-inner branch gains the oracle kind list (Tuple and PayloadSlice
+join Struct, BorrowedStruct, and Tagged on the inner-rnx-type path), so
+an `Option<(Int, String)>` field takes `Tuple_Int_String` from the tuple
+lowering instead of re-deriving `(Int, String)` through `payloadRnxType`.
+The tuple-name fix swaps the `payloadRnxType` Option arm from the
+character-stripping `tupleTypeName` (removed) to the oracle-faithful
+`tupleTypeFromText`, so an `Option<(Int, String)>` payload renders
+`Tuple_Int_String?` instead of `IntString?`; scalar and named-struct
+Option payloads are unchanged. The dump harness gains `bitflagsfield`
+and `opttuplefield`, and four unit tests pin the field kind, the payload
+mapping, the tuple prefix, and the accessor bridge text.
+
 ## Performance
 
 Conversion wall time on spike_huge (7.9 MB, includes dump

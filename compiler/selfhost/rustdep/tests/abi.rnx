@@ -95,7 +95,9 @@ import {
     findOpaquePathHitHintOf,
     facadeSpecializationUnsupported,
     typeDeclarations,
-    TupleResultInfo
+    TupleResultInfo,
+    fieldKindDebugText,
+    payloadRnxType
 } from "../abi";
 import {
     Map,
@@ -3501,6 +3503,67 @@ test fn collectStructsPopulatesBitflagsInfo() {
     assert(decls.contains("static fn READ(): Int"), "decl READ: " + decls);
     assert(decls.contains("unsafe \{ result = rustProbePermREAD() }"), "decl alias: " + decls);
     assert(decls.contains("static fn default_(): Perm \{"), "decl default: " + decls);
+}
+
+test fn structFieldOfBitflagsTypeLowersToBitFlagsKind() {
+    let perm = item("Perm", "struct Perm", "Permissions.", RustItemKind.Struct);
+    perm.shape = TypeShape.BitFlags([], RnxTy.U32, ["READ", "WRITE"]);
+    perm.path = ["Perm"];
+    let window = item("Window", "struct Window", "", RustItemKind.Struct);
+    window.path = ["Window"];
+    window.shape = TypeShape.Struct([], [new NamedTy("flags", named("Perm"))], true);
+    let pair = collectStructs("probe", [perm, window], [], new Map<String, EnumInfo>());
+    assert(pair.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(pair.unsupported));
+    let winInfo = pair.structs.get("Window");
+    assert(winInfo != null, "window key: " + pair.structs.sortedKeys().join(", "));
+    let info = winInfo as StructInfo;
+    assert(info.fields.length() == 1, "one field: " + info.fields.length().toString());
+    let field = info.fields[0];
+    assert(field.rnxType == "Int", "field rnx type: " + field.rnxType);
+    assert(fieldKindDebugText(field.kind) == "BitFlags \{ rust_path: \"crate::probe::Perm\", bits_rust: \"u32\" }", "field kind: " + fieldKindDebugText(field.kind));
+}
+
+test fn bitflagsPayloadTypeMapsToInt() {
+    let perm = item("Perm", "struct Perm", "Permissions.", RustItemKind.Struct);
+    perm.shape = TypeShape.BitFlags([], RnxTy.U32, ["READ", "WRITE"]);
+    perm.path = ["Perm"];
+    let point = item("Point", "struct Point", "A point.", RustItemKind.Struct);
+    point.path = ["Point"];
+    point.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32)], true);
+    let pair = collectStructs("probe", [perm, point], [], new Map<String, EnumInfo>());
+    let indexes = new TypeIndexes(pair.structs, new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>());
+    let permTy = payloadRnxType(named("Perm"), indexes);
+    assert(permTy != null && (permTy as String) == "Int", "bitflags payload: " + (permTy == null? "null": (permTy as String)));
+    let pointTy = payloadRnxType(named("Point"), indexes);
+    assert(pointTy != null && (pointTy as String) == "Point", "plain struct payload unchanged: " + (pointTy == null? "null": (pointTy as String)));
+}
+
+test fn optionPayloadTupleUsesTuplePrefixedName() {
+    let opt = payloadRnxType(RnxTy.Option(RnxTy.Tuple([RnxTy.I32, RnxTy.Str])), null);
+    assert(opt != null && (opt as String) == "Tuple_Int_String?", "option tuple payload: " + (opt == null? "null": (opt as String)));
+    let plain = payloadRnxType(RnxTy.Option(RnxTy.I32), null);
+    assert(plain != null && (plain as String) == "Int?", "option scalar payload unchanged: " + (plain == null? "null": (plain as String)));
+    let strOpt = payloadRnxType(RnxTy.Option(RnxTy.Str), null);
+    assert(strOpt != null && (strOpt as String) == "String?", "option string payload unchanged: " + (strOpt == null? "null": (strOpt as String)));
+}
+
+test fn bitflagsAccessorBridgeFnsEmit() {
+    let perm = item("Perm", "struct Perm", "Permissions.", RustItemKind.Struct);
+    perm.shape = TypeShape.BitFlags([], RnxTy.U32, ["READ", "WRITE"]);
+    perm.path = ["Perm"];
+    let pair = lowerItems("probe", [perm], []);
+    assert(pair.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(pair.unsupported));
+    assert(pair.fns.length() == 2, "accessor fns: " + pair.fns.length().toString());
+    let first = pair.fns[0];
+    assert(first.symbol == "rnx_probe_Perm_READ", "first symbol: " + first.symbol);
+    assert(first.owner == "Perm", "first owner: " + (first.owner == null? "null": (first.owner as String)));
+    assert(first.isStatic, "first static");
+    assert(first.importLine == "    fn rnx_probe_Perm_READ(): Int as rustProbePermREAD", "first import: " + first.importLine);
+    assert(first.bridgeCode.contains("pub unsafe extern \"C\" fn rnx_probe_Perm_READ() -> i64"), "first bridge head: " + first.bridgeCode);
+    assert(first.bridgeCode.contains("crate::probe::Perm::READ.bits() as i64"), "first bridge body: " + first.bridgeCode);
+    let second = pair.fns[1];
+    assert(second.symbol == "rnx_probe_Perm_WRITE", "second symbol: " + second.symbol);
+    assert(second.importLine == "    fn rnx_probe_Perm_WRITE(): Int as rustProbePermWRITE", "second import: " + second.importLine);
 }
 
 test fn mediaStateSkipsTheOwnerSite() {

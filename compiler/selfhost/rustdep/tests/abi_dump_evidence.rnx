@@ -161,6 +161,20 @@ fn bitflagsPermItem(): RustItem {
     return st;
 }
 
+fn permWindowItem(): RustItem {
+    let st = item("Window", "struct Window", "", RustItemKind.Struct, null, null);
+    st.shape = TypeShape.Struct([], [new NamedTy("flags", named("Perm"))], true);
+    st.path = ["Window"];
+    return st;
+}
+
+fn optTuplePairItem(): RustItem {
+    let st = item("Pair", "struct Pair", "", RustItemKind.Struct, null, null);
+    st.shape = TypeShape.Struct([], [new NamedTy("pair", RnxTy.Option(RnxTy.Tuple([RnxTy.I32, RnxTy.Str])))], true);
+    st.path = ["Pair"];
+    return st;
+}
+
 fn q(s: String): String {
     return "\"" + s.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\n", "\\n").replaceAll("\t", "\\t") + "\"";
 }
@@ -1206,6 +1220,12 @@ fn casesFor(which: String): Array<RustItem> {
     if which == "pborrows" {
         return[pointItem(), asyncItem("borrow", [], RnxTy.Ref(false, named("Point")))];
     }
+    if which == "bitflagsfield" {
+        return[bitflagsPermItem(), permWindowItem()];
+    }
+    if which == "opttuplefield" {
+        return[optTuplePairItem()];
+    }
     return[];
 }
 
@@ -1214,7 +1234,7 @@ test fn abiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["scalar", "string", "slice", "vecret", "result", "callback", "structfn", "enumfn", "handle", "structparam", "enumparam", "ownedstr", "boolchar", "tupleret", "voidfn", "unitret", "structborrow", "optscalar", "resultparam", "enumtag", "resultboth", "resultopt", "enumfloat", "resulttuple", "enumstruct", "enumopaque", "cbstr", "cbvoid", "opaqueparam", "opaquevalue", "optscalarmaybe", "optstructnext", "optenummode", "optstringname", "fixedarraywindow", "fixedarrayfield", "enumsliceret", "enumslicefield", "payloadslicevec", "payloadslicefield", "tupleviewret", "tupleviewfield", "boxparam", "fixedarrayparam", "enumsliceparam", "enumsliceparammut", "payloadsliceparam", "payloadslicefieldslice", "payloadsliceparamopaque", "tupletupleparam", "tuplevecparam", "unitenumvecparam", "taggedsliceparam", "veccharparam", "optfloatparam", "optboolparam", "optopaqueparam", "optstructparam", "structcat2fixed", "structcat2enumslice", "structcat2payloadslice", "structcat2tupleview", "structcat2mixed", "structborrowmutparam", "opaqueptrparam", "cat3combined"];
+    const caseNames: Array<String> = ["scalar", "string", "slice", "vecret", "result", "callback", "structfn", "enumfn", "handle", "structparam", "enumparam", "ownedstr", "boolchar", "tupleret", "voidfn", "unitret", "structborrow", "optscalar", "resultparam", "enumtag", "resultboth", "resultopt", "enumfloat", "resulttuple", "enumstruct", "enumopaque", "cbstr", "cbvoid", "opaqueparam", "opaquevalue", "optscalarmaybe", "optstructnext", "optenummode", "optstringname", "fixedarraywindow", "fixedarrayfield", "enumsliceret", "enumslicefield", "payloadslicevec", "payloadslicefield", "tupleviewret", "tupleviewfield", "boxparam", "fixedarrayparam", "enumsliceparam", "enumsliceparammut", "payloadsliceparam", "payloadslicefieldslice", "payloadsliceparamopaque", "tupletupleparam", "tuplevecparam", "unitenumvecparam", "taggedsliceparam", "veccharparam", "optfloatparam", "optboolparam", "optopaqueparam", "optstructparam", "structcat2fixed", "structcat2enumslice", "structcat2payloadslice", "structcat2tupleview", "structcat2mixed", "structborrowmutparam", "opaqueptrparam", "cat3combined", "bitflagsfield", "opttuplefield"];
     let ci = 0;
     while ci < caseNames.length() {
         let caseName = caseNames[ci];

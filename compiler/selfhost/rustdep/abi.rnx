@@ -186,7 +186,8 @@ export enum StructFieldKind {
     TupleF(Array<StructField>),
     EnumSliceF(String, String, String, String, String, String, Bool),
     TupleViewF(String, Int, Array<String>, Array<String>),
-    PayloadSliceF(String, StructFieldKind, Int)
+    PayloadSliceF(String, StructFieldKind, Int),
+    BitFlagsF(String, String)
 }
 
 export class StructInfo {
@@ -3504,8 +3505,15 @@ fn payloadRnxType(ty: RnxTy, indexes: TypeIndexes?): String? {
     if indexes != null {
         let ix = indexes as TypeIndexes;
         let st = ix.structFor(ty);
-        if st != null && tyTag(ty) == 29 {
-            return (st as StructInfo).rnxName;
+        if st != null {
+            let sinfo = st as StructInfo;
+            let bf = sinfo.bitflags;
+            if bf != null && rustScalar((bf as BitFlagsInfo).bits) != null {
+                return "Int";
+            }
+            if tyTag(ty) == 29 {
+                return sinfo.rnxName;
+            }
         }
     }
     let sc = rustScalar(ty);
@@ -3538,7 +3546,7 @@ fn payloadRnxType(ty: RnxTy, indexes: TypeIndexes?): String? {
         if innerName == null {
             return null;
         }
-        return tupleTypeName(innerName as String) + "?";
+        return tupleTypeFromText(innerName as String) + "?";
     }
     if tag == 22 {
         let parts = resultPartsOf(ty) as OkErr;
@@ -3572,21 +3580,6 @@ fn payloadRnxType(ty: RnxTy, indexes: TypeIndexes?): String? {
     return null;
 }
 
-fn tupleTypeName(name: String): String {
-    let out = "";
-    let i = 0;
-    while i < name.length() {
-        let c = name.slice(i, i + 1);
-        if c == "(" || c == ")" || c == "," || c == " " {
-            i = i + 1;
-            continue;
-        }
-        out = out + c;
-        i = i + 1;
-    }
-    return out;
-}
-
 fn isStringTy(ty: RnxTy): Bool {
     let tag = tyTag(ty);
     if tag == 15 {
@@ -3601,6 +3594,20 @@ fn isStringTy(ty: RnxTy): Bool {
 fn fkScalarRust(kind: StructFieldKind): String {
     switch kind {
         case.ScalarF(r): return r;
+        default: return "";
+    }
+}
+
+fn fkBitFlagsPath(kind: StructFieldKind): String {
+    switch kind {
+        case.BitFlagsF(r, _): return r;
+        default: return "";
+    }
+}
+
+fn fkBitFlagsBits(kind: StructFieldKind): String {
+    switch kind {
+        case.BitFlagsF(_, b): return b;
         default: return "";
     }
 }
@@ -3844,6 +3851,10 @@ fn structFieldPayload(field: StructField): PayloadLayout {
         let elemLayout = new PayloadLayout(structFieldPayload(elemField).kind, elemRnx);
         return new PayloadLayout(PayloadKind.PPayloadSlice(elemLayout, fkPayloadSliceStorage(kind)), field.rnxType);
     }
+    if tag == 15 {
+        let toRust = fkBitFlagsPath(kind) + "::from_bits_truncate((\{value}) as _)";
+        return new PayloadLayout(PayloadKind.PConvert(PayloadKind.PScalar(fkBitFlagsBits(kind), false), toRust, "(\{value}).bits()", ""), field.rnxType);
+    }
     let fields = fieldsOfFieldKind(kind);
     let named: Array<NamedLayout> = [];
     let i = 0;
@@ -3871,6 +3882,7 @@ fn fieldKindTag(kind: StructFieldKind): Int {
         case.EnumSliceF(_, _, _, _, _, _, _): return 12;
         case.TupleViewF(_, _, _, _): return 13;
         case.PayloadSliceF(_, _, _): return 14;
+        case.BitFlagsF(_, _): return 15;
         default: return -1;
     }
 }
@@ -4958,7 +4970,7 @@ fn resultLayoutOf(ty: RnxTy, indexes: TypeIndexes, enums: Map<String, EnumInfo>)
     return payloadLayout(ty, indexes, 0);
 }
 
-fn tryLowerPayloadSliceField(name: String, ty: RnxTy, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, prefix: Array<String>, depth: Int): StructField? {
+fn tryLowerPayloadSliceField(name: String, ty: RnxTy, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>, depth: Int): StructField? {
     if depth >= 4 {
         return null;
     }
@@ -4967,7 +4979,7 @@ fn tryLowerPayloadSliceField(name: String, ty: RnxTy, shapes: Map<String, ShapeE
         return null;
     }
     let s = shape as SliceShape;
-    let elemResult = lowerStructFields([new NamedTy("elem", s.elemTy)], shapes, structsSoFar, enums, opaques, prefix, depth + 1);
+    let elemResult = lowerStructFields([new NamedTy("elem", s.elemTy)], shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1);
     if elemResult.failReason != null || elemResult.fields.length() == 0 {
         return null;
     }
@@ -5201,7 +5213,7 @@ class FieldsResult {
     }
 }
 
-fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, prefix: Array<String>, depth: Int): FieldsResult {
+fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>, depth: Int): FieldsResult {
     let mapped: Array<StructField> = [];
     let fi = 0;
     while fi < fieldsIn.length() {
@@ -5228,14 +5240,16 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
             if tyTag(innerOf(ty)) == 21 {
                 return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
             }
-            let innerResult = lowerStructFields([new NamedTy("value", innerOf(ty))], shapes, structsSoFar, enums, opaques, prefix, depth + 1);
+            let innerResult = lowerStructFields([new NamedTy("value", innerOf(ty))], shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1);
             if innerResult.failReason != null || innerResult.fields.length() == 0 {
                 return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
             }
             let innerField = innerResult.fields[0];
             let innerKindTag = fieldKindTag(innerField.kind);
             let innerRnx = innerField.rnxType;
-            if innerKindTag == 7 || innerKindTag == 8 || innerKindTag == 9 {
+            if innerKindTag == 15 {
+                innerRnx = "Int";
+            } else if innerKindTag == 7 || innerKindTag == 8 || innerKindTag == 9 || innerKindTag == 11 || innerKindTag == 14 {
                 innerRnx = innerField.rnxType;
             } else {
                 let pr = payloadRnxType(innerOf(ty), null);
@@ -5295,7 +5309,7 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
                     mapped.push(new StructField(name, oinfo.rnxName, AbiSlot.Int, StructFieldKind.BorrowedOpaqueF(oinfo.rustPath)));
                     continue;
                 }
-                let fieldResult = lowerNamedStructField(inner, name, shapes, structsSoFar, enums, opaques, prefix, depth);
+                let fieldResult = lowerNamedStructField(inner, name, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth);
                 if fieldResult.failReason != null {
                     return fieldResult;
                 }
@@ -5307,7 +5321,7 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
                 }
                 continue;
             }
-            let psRef = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, prefix, depth);
+            let psRef = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth);
             if psRef != null {
                 mapped.push(psRef);
                 continue;
@@ -5323,7 +5337,7 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
                     tupleFields.push(new NamedTy(ti.toString(), items[ti]));
                     ti = ti + 1;
                 }
-                let innerResult2 = lowerStructFields(tupleFields, shapes, structsSoFar, enums, opaques, prefix, depth + 1);
+                let innerResult2 = lowerStructFields(tupleFields, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1);
                 if innerResult2.failReason != null {
                     return innerResult2;
                 }
@@ -5354,7 +5368,7 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
             }
             return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
         }
-        let psField = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, prefix, depth);
+        let psField = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth);
         if psField != null {
             mapped.push(psField);
             continue;
@@ -5363,7 +5377,15 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
             return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
         }
         if tyTag(ty) == 29 {
-            let fieldResult2 = lowerNamedStructField(ty, name, shapes, structsSoFar, enums, opaques, prefix, depth);
+            let bfInfo = bitflagsInfoForField(ty, structsSoFar, bitflags, prefix);
+            if bfInfo != null {
+                let bsc = rustScalar((bfInfo as BitFlagsInfo).bits);
+                if bsc != null {
+                    mapped.push(new StructField(name, "Int", AbiSlot.Int, StructFieldKind.BitFlagsF((bfInfo as BitFlagsInfo).rustPath, (bsc as ScalarInfo).rustTy)));
+                    continue;
+                }
+            }
+            let fieldResult2 = lowerNamedStructField(ty, name, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth);
             if fieldResult2.failReason != null {
                 return fieldResult2;
             }
@@ -5373,6 +5395,110 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
         return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
     }
     return new FieldsResult(mapped, null);
+}
+
+fn suffixPrefixIsKnownTag(last: String, key: String, pool: Set<String>): Bool {
+    if !last.endsWith(key) {
+        return false;
+    }
+    let prefixText = last.slice(0, last.length() - key.length());
+    if prefixText.length() == 0 || key.length() * 2 >= last.length() {
+        return true;
+    }
+    let members = pool.sortedValues();
+    let i = 0;
+    while i < members.length() {
+        if canonicalTag(members[i]) == prefixText {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bitflagsInfoForField(ty: RnxTy, structsSoFar: Map<String, StructInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>): BitFlagsInfo? {
+    let path = namedPathOf(ty);
+    let joined = path.join("::");
+    let leaf = namedLeaf(ty);
+    let stHit = structsSoFar.get(joined);
+    if stHit != null {
+        let info = stHit as StructInfo;
+        if info.bitflags != null {
+            return info.bitflags as BitFlagsInfo;
+        }
+    }
+    let joinHit = bitflags.get(joined);
+    if joinHit != null {
+        return joinHit as BitFlagsInfo;
+    }
+    let leafHit = bitflags.get(leaf);
+    if leafHit != null {
+        return leafHit as BitFlagsInfo;
+    }
+    let keys = bitflags.sortedKeys();
+    let pool = new Set<String>();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = bitflags.get(keys[ki]) as BitFlagsInfo;
+        let segs = info.rustPath.split("::");
+        let si = 0;
+        while si < segs.length() {
+            pool.add(segs[si]);
+            si = si + 1;
+        }
+        ki = ki + 1;
+    }
+    let candidates: Array<BitFlagsInfo> = [];
+    ki = 0;
+    while ki < keys.length() {
+        let info = bitflags.get(keys[ki]) as BitFlagsInfo;
+        let segs = info.rustPath.split("::");
+        let segment = segs[segs.length() - 1];
+        let dup = false;
+        let ci = 0;
+        while ci < candidates.length() {
+            if (candidates[ci] as BitFlagsInfo).rustPath == info.rustPath {
+                dup = true;
+            }
+            ci = ci + 1;
+        }
+        if (segment == leaf || suffixPrefixIsKnownTag(leaf, segment, pool)) && !dup {
+            candidates.push(info);
+        }
+        ki = ki + 1;
+    }
+    if candidates.length() == 1 {
+        return candidates[0];
+    }
+    let parentRoot: String? = null;
+    let pi = 0;
+    while pi < prefix.length() {
+        if prefix[pi] != EXTERNAL_PREFIX {
+            parentRoot = prefix[pi];
+            break;
+        }
+    }
+    if parentRoot == null {
+        return null;
+    }
+    let rooted: Array<BitFlagsInfo> = [];
+    let ci2 = 0;
+    while ci2 < candidates.length() {
+        let info = candidates[ci2] as BitFlagsInfo;
+        let base = info.rustPath;
+        if base.startsWith("crate::") {
+            base = base.slice(7, base.length());
+        }
+        let rootSegs = base.split("::");
+        if (parentRoot as String) == rootSegs[0] {
+            rooted.push(info);
+        }
+        ci2 = ci2 + 1;
+    }
+    if rooted.length() == 1 {
+        return rooted[0];
+    }
+    return null;
 }
 
 fn fieldRustPathOf(kind: StructFieldKind): String {
@@ -5409,7 +5535,7 @@ fn findOpaqueInMap(opaques: Map<String, OpaqueInfo>, ty: RnxTy): OpaqueInfo? {
     return null;
 }
 
-fn lowerNamedStructField(ty: RnxTy, name: String, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, prefix: Array<String>, depth: Int): FieldsResult {
+fn lowerNamedStructField(ty: RnxTy, name: String, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>, depth: Int): FieldsResult {
     let path = namedPathOf(ty);
     let joined = path.join("::");
     let leaf = namedLeaf(ty);
@@ -5435,7 +5561,7 @@ fn lowerNamedStructField(ty: RnxTy, name: String, shapes: Map<String, ShapeEntry
     if shapeHit != null {
         let entry = shapeHit as ShapeEntry;
         if entry.typeParams.length() == 0 && depth < 4 {
-            let innerResult = lowerStructFields(entry.fields, shapes, structsSoFar, enums, opaques, prefix, depth + 1);
+            let innerResult = lowerStructFields(entry.fields, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1);
             if innerResult.failReason != null {
                 return innerResult;
             }
@@ -5609,6 +5735,37 @@ fn collectBitflagsEntries(module: String, items: Array<RustItem>): BitFlagsColle
     return new BitFlagsCollect(map, entries);
 }
 
+fn bitflagsAccessorFns(module: String, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>): Array<BridgeFn> {
+    let out: Array<BridgeFn> = [];
+    let emittedStructs = new Set<String>();
+    let keys = structs.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = structs.get(keys[ki]) as StructInfo;
+        ki = ki + 1;
+        if emittedStructs.has(info.rnxName) {
+            continue;
+        }
+        emittedStructs.add(info.rnxName);
+        let bf = info.bitflags;
+        if bf == null {
+            continue;
+        }
+        if enums.has(info.rnxName) || opaques.has(info.rnxName) {
+            continue;
+        }
+        let accessors = (bf as BitFlagsInfo).accessors;
+        let ai = 0;
+        while ai < accessors.length() {
+            let acc = accessors[ai];
+            ai = ai + 1;
+            let bridgeCode = "#[no_mangle]\npub unsafe extern \"C\" fn " + acc.symbol + "() -> i64 \{\n    " + (bf as BitFlagsInfo).rustPath + "::" + acc.rustName + ".bits() as i64\n}\n\n";
+            out.push(new BridgeFn(acc.symbol, acc.name, [module], info.rnxName, "", bridgeCode, "    fn " + acc.symbol + "(): Int as " + acc.alias, "", [acc.rustName], [], false, false, true, [], new Map<String, Int>(), 0, false, "Int", acc.alias, [], [], null, false));
+        }
+    }
+    return out;
+}
+
 fn collectStructs(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, enums: Map<String, EnumInfo>): StructsPair {
     let out = new Map<String, StructInfo>();
     let unsupported: Array<AbiUnsupportedItem> = [];
@@ -5742,7 +5899,7 @@ fn collectStructs(module: String, items: Array<RustItem>, monomorphs: Array<Arra
                 fi = fi + 1;
                 substituted.push(new NamedTy(entry.name, substituteTyText(entry.ty, typeParams, argTexts)));
             }
-            let result = lowerStructFields(substituted, shapes, out, enums, new Map<String, OpaqueInfo>(), prefix, 0);
+            let result = lowerStructFields(substituted, shapes, out, enums, new Map<String, OpaqueInfo>(), bitflagsCollect.map, prefix, 0);
             if result.failReason != null {
                 if !anySuccess && !recordedFailure {
                     unsupported.push(new AbiUnsupportedItem([], item.name, "struct field does not lower: " + (result.failReason as String)));
@@ -9676,6 +9833,16 @@ fn lowerStructLiteral(access: String, slotPrefix: String, rustPath: String, fiel
             state.slots.push(slotEntryOf(slotName, field.slot));
             state.nativeArgs.push(arg);
             let lift = scalarExpr(slotName, rustTy);
+            pairs.push(field.name + ": " + lift);
+            values.push(lift);
+            continue;
+        }
+        if fieldTag == 15 {
+            let rustPath = fkBitFlagsPath(field.kind);
+            let bitsRust = fkBitFlagsBits(field.kind);
+            state.slots.push(slotEntryOf(slotName, field.slot));
+            state.nativeArgs.push(source);
+            let lift = rustPath + "::from_bits_truncate((" + scalarExpr(slotName, bitsRust) + ") as _)";
             pairs.push(field.name + ": " + lift);
             values.push(lift);
             continue;
@@ -15202,6 +15369,12 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
         unsupported.push(opaqueCollect.unsupported[uci]);
         uci = uci + 1;
     }
+    let accFns = bitflagsAccessorFns(module, structsPair.structs, enums, opaques);
+    let afi = 0;
+    while afi < accFns.length() {
+        fns.push(accFns[afi]);
+        afi = afi + 1;
+    }
     let asyncShim = false;
     let traitImplUnion = new Set<String>();
     let ui = 0;
@@ -16046,6 +16219,9 @@ fn fieldKindDebugText(kind: StructFieldKind): String {
             storageText = "Cow";
         }
         return "PayloadSlice \{ elem_rnx: " + abiQuote(fkPayloadSliceElemRnx(kind)) + ", elem: " + fieldKindDebugText(fkPayloadSliceElemKind(kind)) + ", storage: " + storageText + " }";
+    }
+    if tag == 15 {
+        return "BitFlags \{ rust_path: " + abiQuote(fkBitFlagsPath(kind)) + ", bits_rust: " + abiQuote(fkBitFlagsBits(kind)) + " }";
     }
     return "Other";
 }
