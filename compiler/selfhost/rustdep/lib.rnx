@@ -407,6 +407,8 @@ export {
     LoweredModuleCore,
     BridgeLowering,
     lowerBridgeWorkspace,
+    abiItemsForModule,
+    styleExclusionsForModule,
     reconcileModuleItems,
     CExportsResult,
     cExportsFromLowering,

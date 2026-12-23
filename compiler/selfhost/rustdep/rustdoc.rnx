@@ -124,6 +124,12 @@ import {
     lowerItemsWithConfig
 } from "./abi";
 import {
+    graphemeValueItems,
+    rangeValueItem,
+    styleValueExclusions,
+    styleValueItems
+} from "./docs";
+import {
     CExport,
     UnsupportedItemW,
     bridgeCExports,
@@ -2225,6 +2231,62 @@ fn lowerModuleWithTables(module: String, items: Array<RustItem>, monomorphs: Arr
     return lowerItemsWithConfig(module, items, extMap, ctorMap, moduleMethods);
 }
 
+const SYNTHETIC_RANGE_NAME: String = "Range";
+
+fn abiItemsForModule(module: String, items: Array<RustItem>): Array<RustItem> {
+    let out: Array<RustItem> = [];
+    let ii = 0;
+    while ii < items.length() {
+        let item = items[ii];
+        ii = ii + 1;
+        if module == "parley" && item.name == "StyleProperty" && item.shape != null {
+            continue;
+        }
+        out.push(item);
+    }
+    if module == "parley" {
+        let styleItems = styleValueItems();
+        let si = 0;
+        while si < styleItems.length() {
+            out.push(styleItems[si]);
+            si = si + 1;
+        }
+        let graphemeItems = graphemeValueItems();
+        let gi = 0;
+        while gi < graphemeItems.length() {
+            out.push(graphemeItems[gi]);
+            gi = gi + 1;
+        }
+    }
+    out.push(rangeValueItem());
+    return out;
+}
+
+fn syntheticNameDefined(module: String, name: String): Bool {
+    if name == SYNTHETIC_RANGE_NAME {
+        return true;
+    }
+    if module == "parley" && (name == "GenericFamily" || name == "FontFamilyName" || name == "FontFamily" || name == "FontStyle" || name == "StyleProperty") {
+        return true;
+    }
+    return false;
+}
+
+fn styleExclusionsForModule(module: String): Array<AbiUnsupportedItem> {
+    let out: Array<AbiUnsupportedItem> = [];
+    if module != "parley" {
+        return out;
+    }
+    let exclusions = styleValueExclusions();
+    let ei = 0;
+    while ei < exclusions.length() {
+        let entry = exclusions[ei];
+        ei = ei + 1;
+        out.push(new AbiUnsupportedItem([], entry[0], "enum variant does not lower: " + entry[1]));
+    }
+    return out;
+}
+
 fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, monomorphs: Map<String, Array<Array<String>>>, asyncPromise: Bool, nativeTrace: Bool, mainClass: String?, externals: Map<String, Map<String, String>>, constructors: Map<String, Map<String, Map<String, String>>>, methods: Map<String, Map<String, Map<String, String>>>, mediaModules: Array<String>, moduleCrates: Map<String, String>, jobs: Int): BridgeLowering throws {
     if mediaModules.length() != 0 {
         throw "unsupported: lowerBridgeWorkspace media modules are deferred (media abi profile not ported)";
@@ -2241,9 +2303,6 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
     while di < moduleOrder.length() {
         let module = moduleOrder[di];
         di = di + 1;
-        if module == "parley" {
-            throw "unsupported: lowerBridgeWorkspace module parley is deferred (synthetic style/grapheme item injection not ported)";
-        }
         let moduleItems = items.get(module) as Array<RustItem>;
         let ii = 0;
         while ii < moduleItems.length() {
@@ -2294,12 +2353,12 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
         while ri < refNames.length() {
             let refName = refNames[ri];
             ri = ri + 1;
+            if syntheticNameDefined(module2, refName) {
+                continue;
+            }
             let ownerModule = definedIn.get(refName);
             if ownerModule != null && (ownerModule as String) != module2 {
                 throw "unsupported: lowerBridgeWorkspace cross-module type " + refName + " from " + (ownerModule as String) + " is deferred (workspace registry borrowing not ported)";
-            }
-            if refName == "Range" && ownerModule == null {
-                throw "unsupported: lowerBridgeWorkspace Range references are deferred (synthetic range item injection not ported)";
             }
         }
     }
@@ -2309,17 +2368,18 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
         let module3 = moduleOrder[mi];
         mi = mi + 1;
         let moduleItems3 = items.get(module3) as Array<RustItem>;
+        let abiItems3 = abiItemsForModule(module3, moduleItems3);
         let moduleMonos: Array<Array<String>> = [];
         let gotMono: Array<Array<String>>? = monomorphs.get(module3);
         if gotMono != null {
             moduleMonos = gotMono as Array<Array<String>>;
         }
-        let enums3 = collectEnums(module3, moduleItems3);
-        let structsPair = collectStructs(module3, moduleItems3, moduleMonos, enums3, null);
+        let enums3 = collectEnums(module3, abiItems3);
+        let structsPair = collectStructs(module3, abiItems3, moduleMonos, enums3, null);
         let moduleExt = externals.get(module3);
-        let opaqueCollect3 = collectOpaques(module3, moduleItems3, structsPair.structs, enums3, moduleMonos, moduleExt, null, null);
+        let opaqueCollect3 = collectOpaques(module3, abiItems3, structsPair.structs, enums3, moduleMonos, moduleExt, null, null);
         let opaques3 = opaqueCollect3.opaques;
-        let lowered3 = lowerModuleWithTables(module3, moduleItems3, moduleMonos, moduleExt, constructors.get(module3), methods.get(module3));
+        let lowered3 = lowerModuleWithTables(module3, abiItems3, moduleMonos, moduleExt, constructors.get(module3), methods.get(module3));
         let untyped: Array<RustItem> = [];
         let ui = 0;
         while ui < moduleItems3.length() {
@@ -2334,6 +2394,12 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
         while uni < lowered3.unsupported.length() {
             unsupported3.push(lowered3.unsupported[uni]);
             uni = uni + 1;
+        }
+        let exclusions3 = styleExclusionsForModule(module3);
+        let ei3 = 0;
+        while ei3 < exclusions3.length() {
+            unsupported3.push(exclusions3[ei3]);
+            ei3 = ei3 + 1;
         }
         let fnNames: Array<String> = [];
         let fi = 0;

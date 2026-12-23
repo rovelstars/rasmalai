@@ -1949,13 +1949,18 @@ Deferred to later Phase 7 slices, with their tests:
   core. Ported: `lowerBridgeWorkspace` under an
   identity-prepare gate (single-owner types, no external
   items, no media modules, no main class, no native trace,
-  no cross-module type references, no `parley`, no `Range`
-  references; each condition throws an unsupported error
-  naming it, because the workspace registry canonicalization
-  that handles those cases is not ported; config opaque path,
-  constructor, and method tables are the exception and flow
-  per module into `collectOpaques` and `lowerItemsWithConfig`
-  instead of throwing), `generateWrappers` only for modules
+  no cross-module type references; each condition throws an
+  unsupported error naming it, because the workspace registry
+  canonicalization that handles those cases is not ported;
+  config opaque path, constructor, and method tables are one
+  exception and flow per module into `collectOpaques` and
+  `lowerItemsWithConfig` instead of throwing, and the
+  synthetic style/grapheme/Range items are the other:
+  `abiItemsForModule` (oracle `rustdoc.rs:2962`) injects
+  them per module at the lowering call site, so `parley`
+  modules lower, `Range` references resolve locally, and the
+  gates read the raw user items only, with the synthetic
+  names kept out of `definedIn`), `generateWrappers` only for modules
   whose lowered type maps are empty (non-empty maps throw; the workspace
   emission wiring that calls the ported `classDeclarations`
   per module is not ported, and the workspace call site of the
@@ -1991,11 +1996,18 @@ Deferred to later Phase 7 slices, with their tests:
 - The synthetic style/range/grapheme value items are ported in
   `docs.rnx` as `styleValueItems`, `graphemeValueItems`,
   `rangeValueItem`, and `styleValueExclusions`, with the oracle
-  tests plus a structural dump test. Their pipeline consumption
-  stays deferred with the workspace registry: the narrowed
-  `lowerBridgeWorkspace` still throws at the parley-module and
-  Range-reference gates, worded as deferred injection rather
-  than unported items.
+  tests plus a structural dump test. They are consumed by the
+  narrowed `lowerBridgeWorkspace`: `abiItemsForModule`
+  (oracle `rustdoc.rs:2962`) drops shaped `StyleProperty` and
+  appends the style and grapheme items for `parley`, and
+  `rangeValueItem` lands last in every module; the lowering
+  loop feeds the injected items into the collect and lower
+  calls, and `styleExclusionsForModule` (oracle
+  `rustdoc.rs:3013`) appends the style exclusion entries after
+  lowering (oracle `rustdoc.rs:4154`). The emit-side call site
+  (oracle `rustdoc.rs:4224`) stays deferred with the emit
+  assembly, since the selfhost emit has no `all_items` harvest
+  yet.
 - The rustdoc value cache and resolved-slot tests. Those cover
   Rust-side caching of a shared serde tree; the convert-once
   design has no cache to test.
@@ -2148,8 +2160,12 @@ Phase 7f deviations, in addition to the deferred list above:
   per-module externals into `collectOpaques`. The gate that
   keeps this byte-identical throws an unsupported error for
   external items, duplicate or cross-module type names, media
-  modules, a main class, native trace, `parley`, `Range`
-  references, and async-promise mode with async items.
+  modules, a main class, native trace, and async-promise mode
+  with async items. The gate reads the raw user items only:
+  the synthetic `Range` and parley style/grapheme names are
+  injected at the lowering call site and resolved through a
+  separate synthetic-name set, so they never enter `definedIn`
+  and cannot trip the duplicate or cross-module branches.
   Within the gate the module order is the sorted map order,
   which is what the Rust registry order reduces to when no
   cross-module edges exist.
