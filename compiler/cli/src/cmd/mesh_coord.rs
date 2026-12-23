@@ -4,7 +4,7 @@ use cli::mesh_proto::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, IsTerminal, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -23,6 +23,7 @@ const INIT_WORKER_SPEED: f64 = 1.5;
 const SKIP_BELOW_LOCAL_MS: u64 = 300;
 const DISPATCH_RATIO: f64 = 0.8;
 const EWMA_ALPHA: f64 = 0.3;
+const MAX_IN_FLIGHT_CANDIDATES: usize = 4;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StatEntry {
@@ -33,7 +34,6 @@ struct StatEntry {
 
 type Stats = BTreeMap<String, StatEntry>;
 
-#[derive(Clone)]
 struct Candidate {
     pkg: String,
     action: Action,
@@ -47,6 +47,13 @@ enum Conn {
 }
 
 impl Conn {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Conn::Plain(s) => s,
+            Conn::Tls(s) => s.get_ref(),
+        }
+    }
+
     fn set_timeouts(&mut self, read: Duration, write: Duration) {
         match self {
             Conn::Plain(s) => {
@@ -405,11 +412,16 @@ struct ClosureItem {
     strict: bool,
 }
 
+struct PackageClosure {
+    packages: Vec<(String, PathBuf, String)>,
+    prerequisites: HashSet<String>,
+}
+
 fn closure_pkgs(
     top_pkg: &str,
     root: &Path,
     top_spec: Option<frontend::project::DependencySpec>,
-) -> Option<Vec<(String, PathBuf, String)>> {
+) -> Option<PackageClosure> {
     // Declared dependencies are not enough: std packages import each
     // other without declaring it (fs imports bytes and sync), and the
     // ambient prelude is implicit. The closure follows declared deps,
@@ -423,6 +435,7 @@ fn closure_pkgs(
         .flatten();
     let mut order: Vec<(String, PathBuf, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut imports = HashMap::new();
     let mut queue: Vec<ClosureItem> = vec![ClosureItem {
         pkg: top_pkg.to_string(),
         spec: top_spec,
@@ -521,13 +534,31 @@ fn closure_pkgs(
         }
         next.sort_by(|a, b| a.pkg.cmp(&b.pkg).then_with(|| b.strict.cmp(&a.strict)));
         next.dedup_by(|a, b| a.pkg == b.pkg);
+        imports.insert(
+            pkg,
+            next.iter().map(|dep| dep.pkg.clone()).collect::<Vec<_>>(),
+        );
         for dep in next {
             if !seen.contains(&dep.pkg) && !queue.iter().any(|q| q.pkg == dep.pkg) {
                 queue.push(dep);
             }
         }
     }
-    Some(order)
+    // The ambient prelude ships as source; only explicit edges order product actions.
+    let mut prerequisites = HashSet::new();
+    let mut stack = vec![top_pkg];
+    while let Some(pkg) = stack.pop() {
+        if prerequisites.insert(pkg.to_string())
+            && let Some(deps) = imports.get(pkg)
+        {
+            stack.extend(deps.iter().map(String::as_str));
+        }
+    }
+    prerequisites.remove(top_pkg);
+    Some(PackageClosure {
+        packages: order,
+        prerequisites,
+    })
 }
 
 fn json_escape(text: &str) -> String {
@@ -537,13 +568,10 @@ fn json_escape(text: &str) -> String {
 fn build_candidate(
     pkg: &str,
     version: &str,
-    root: &Path,
     target_triple: &str,
     action_id: u64,
-    top_spec: Option<frontend::project::DependencySpec>,
+    pkgs: &[(String, PathBuf, String)],
 ) -> Result<Candidate, String> {
-    let pkgs = closure_pkgs(pkg, root, top_spec)
-        .ok_or_else(|| format!("no source dir for `{pkg}` closure"))?;
     let version = pkgs
         .iter()
         .find(|(name, _, _)| name == pkg)
@@ -558,7 +586,7 @@ fn build_candidate(
     // served over the mesh connection on PUT. The frontend store CAS caps
     // blobs at 1 MiB chunks, so it cannot hold whole files by whole-file
     // digest; mesh transfers do not go through it.
-    for (dep, dir, _) in &pkgs {
+    for (dep, dir, _) in pkgs {
         let mut walked = Vec::new();
         walk_files(dir, dir, &mut walked);
         for (rel, path) in walked {
@@ -801,7 +829,8 @@ fn connect_node(seen: &SeenNode, token: Option<&str>, insecure: bool) -> Result<
         .map_err(|e| e.to_string())?
         .next()
         .ok_or_else(|| "unresolvable node address".to_string())?;
-    let sock = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    let sock =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
     sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
     sock.set_write_timeout(Some(Duration::from_secs(5))).ok();
     let mut conn: Conn = if insecure {
@@ -861,13 +890,25 @@ fn write_output_atomic(products_root: &Path, rel: &str, bytes: &[u8]) -> Result<
             .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
     }
     let tmp = dest.with_extension(format!("tmp-mesh-{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write `{}`: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &dest)
-        .map_err(|e| format!("cannot install `{}`: {e}", dest.display()))?;
+    let result = std::fs::write(&tmp, bytes)
+        .map_err(|e| format!("cannot write `{}`: {e}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, &dest)
+                .map_err(|e| format!("cannot install `{}`: {e}", dest.display()))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn publish_outputs(products_root: &Path, outputs: &[(String, Vec<u8>)]) -> Result<(), String> {
+    for (rel, bytes) in outputs {
+        write_output_atomic(products_root, rel, bytes)?;
+    }
     Ok(())
 }
 
-#[derive(Clone)]
 struct AttemptOk {
     duration_ms: u64,
     observed_ms: u64,
@@ -1117,7 +1158,7 @@ pub(super) fn run_mesh_phase(
     let token = mesh_token();
     let insecure = env_flag("RNX_MESH_INSECURE");
     let products_root = frontend::products::products_root();
-    let mut pool: HashMap<String, Conn> = HashMap::new();
+    let peers = DispatchPeers::default();
     let mut strikes: BTreeMap<String, u32> = BTreeMap::new();
     let mut banned: HashSet<String> = HashSet::new();
     let mut speeds: HashMap<String, f64> = HashMap::new();
@@ -1130,106 +1171,177 @@ pub(super) fn run_mesh_phase(
 
     let live = LiveSegment::start(live_segment_enabled());
 
-    for (index, (pkg, version, spec)) in candidates.iter().enumerate() {
-        let candidate = match build_candidate(
-            pkg,
-            version,
-            root,
-            &target_triple,
-            base_id.wrapping_add(index as u64),
-            spec.clone(),
-        ) {
-            Ok(c) => c,
-            Err(_) => {
-                local += 1;
-                continue;
+    let mut pending = BTreeMap::new();
+    let mut pending_pkgs = HashSet::new();
+    for (index, (pkg, version, spec)) in candidates.into_iter().enumerate() {
+        match closure_pkgs(&pkg, root, spec) {
+            Some(closure) => {
+                pending_pkgs.insert(pkg.clone());
+                pending.insert(index, (pkg, version, closure));
             }
-        };
-        let est_local = estimate_local_ms(&stats, pkg, &target_triple, candidate.input_bytes);
-        if est_local < SKIP_BELOW_LOCAL_MS {
-            local += 1;
-            continue;
+            None => {
+                local += 1;
+            }
         }
+    }
+
+    'dispatch: while !pending.is_empty() {
         let nodes = eligible_nodes(&cache, &target_triple)
             .into_iter()
             .filter(|seen| !banned.contains(&seen.beacon.node_id))
             .collect::<Vec<_>>();
-        let outcome = dispatch_candidate(
-            &nodes,
-            &Arc::new(candidate.clone()),
-            est_local,
-            &speeds,
-            bw,
-            token.as_deref(),
-            insecure,
-            &products_root,
-            &mut pool,
-            Some(&live.shared),
-        );
-        for (failed, soft) in &outcome.failures {
-            if *soft {
-                continue;
-            }
-            let node_id = failed.beacon.node_id.clone();
-            pool.remove(&node_id);
-            let count = strikes.entry(node_id.clone()).or_insert(0);
-            *count += 1;
-            let count = *count;
-            if let Ok(mut guard) = cache.lock() {
-                guard.strike(&node_id);
-            }
-            if count >= MAX_STRIKES {
-                banned.insert(node_id.clone());
-                eprintln!(
-                    "warning: mesh node {} ({}) unreachable, strike {count}/{MAX_STRIKES}.",
-                    failed.beacon.name,
-                    node_ip(failed)
-                );
-            }
+        let capacity = nodes.len().min(MAX_IN_FLIGHT_CANDIDATES);
+        let mut ready = pending
+            .iter()
+            .filter(|(_, (_, _, closure))| closure.prerequisites.is_disjoint(&pending_pkgs));
+        let first = ready.next();
+        let pinned = first.is_some_and(|(_, (pkg, _, _))| pkg.starts_with("@std/"));
+        let batch: Vec<_> = first
+            .into_iter()
+            .chain(ready)
+            .take_while(|(_, (pkg, _, _))| !pinned || pkg.starts_with("@std/"))
+            .take(capacity)
+            .map(|(&index, _)| index)
+            .collect();
+        if batch.is_empty() {
+            local += pending.len() as u64;
+            break;
         }
-        let done = outcome.win.as_ref().map(|w| w.ok.clone());
-        let done_node = outcome.win.as_ref().map(|w| w.node.clone());
-        if let Some(win) = &outcome.win
-            && win.measured_bw > 0.0
-        {
-            bw = (1.0 - EWMA_ALPHA) * bw + EWMA_ALPHA * win.measured_bw;
-        }
-        match (done, done_node) {
-            (Some(outcome), Some(seen)) => {
-                remote += 1;
-                transferred += outcome.transferred;
-                nodes_used.insert(seen.beacon.node_id.clone());
-                let key = format!("{pkg}|{target_triple}");
-                let entry = stats.entry(key).or_insert(StatEntry {
-                    last_ms: 0,
-                    median_ms: 0,
-                    runs: 0,
-                });
-                entry.last_ms = outcome.observed_ms;
-                entry.median_ms = if entry.runs == 0 {
-                    outcome.observed_ms
-                } else {
-                    ((1.0 - EWMA_ALPHA) * entry.median_ms as f64
-                        + EWMA_ALPHA * outcome.observed_ms as f64) as u64
+        let completed = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for index in batch {
+                let Some((pkg, version, closure)) = pending.remove(&index) else {
+                    continue;
                 };
-                entry.runs = entry.runs.saturating_add(1);
-                let ratio = (est_local as f64 / outcome.observed_ms.max(1) as f64).clamp(0.2, 5.0);
-                let speed = speeds
-                    .entry(seen.beacon.node_id.clone())
-                    .or_insert(INIT_WORKER_SPEED);
-                *speed = (1.0 - EWMA_ALPHA) * *speed + EWMA_ALPHA * ratio;
-                if verbose {
+                pending_pkgs.remove(&pkg);
+                let Ok(candidate) = build_candidate(
+                    &pkg,
+                    &version,
+                    &target_triple,
+                    base_id.wrapping_add(index as u64),
+                    &closure.packages,
+                ) else {
+                    local += 1;
+                    continue;
+                };
+                let est_local =
+                    estimate_local_ms(&stats, &pkg, &target_triple, candidate.input_bytes);
+                if est_local < SKIP_BELOW_LOCAL_MS {
+                    local += 1;
+                    continue;
+                }
+                let (nodes, speeds, token, peers, live) =
+                    (&nodes, &speeds, token.as_deref(), &peers, &live.shared);
+                handles.push((
+                    pkg,
+                    est_local,
+                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                        dispatch_candidate(
+                            nodes,
+                            &Arc::new(candidate),
+                            est_local,
+                            speeds,
+                            bw,
+                            token,
+                            insecure,
+                            peers,
+                            Some(live),
+                        )
+                    }),
+                ));
+            }
+            handles
+                .into_iter()
+                .map(|(pkg, est_local, handle)| {
+                    (
+                        pkg,
+                        est_local,
+                        handle.ok().and_then(|handle| handle.join().ok()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+
+        // Drain the bounded batch before publishing in candidate order. A terminal
+        // failure leaves the rest of the batch and all undispatched actions local.
+        let mut completed = completed.into_iter();
+        while let Some((pkg, est_local, outcome)) = completed.next() {
+            let Some(outcome) = outcome else {
+                local += 1 + (completed.len() + pending.len()) as u64;
+                break 'dispatch;
+            };
+            for (failed, soft) in &outcome.failures {
+                if *soft {
+                    continue;
+                }
+                let node_id = failed.beacon.node_id.clone();
+                let count = strikes.entry(node_id.clone()).or_insert(0);
+                *count += 1;
+                let count = *count;
+                if let Ok(mut guard) = cache.lock() {
+                    guard.strike(&node_id);
+                }
+                if count >= MAX_STRIKES {
+                    banned.insert(node_id.clone());
                     eprintln!(
-                        "\u{2713} {} product \u{00b7} {} \u{00b7} {:.1}s \u{00b7} {}",
-                        candidate.pkg,
-                        seen.beacon.name,
-                        outcome.duration_ms as f64 / 1000.0,
-                        fmt_bytes(outcome.transferred)
+                        "warning: mesh node {} ({}) unreachable, strike {count}/{MAX_STRIKES}.",
+                        failed.beacon.name,
+                        node_ip(failed)
                     );
                 }
             }
-            _ => {
-                local += 1;
+            match outcome.win {
+                Some(win) => {
+                    if let Err(error) = publish_outputs(&products_root, &win.outputs) {
+                        eprintln!("warning: mesh could not install `{pkg}`: {error}");
+                        local += 1 + (completed.len() + pending.len()) as u64;
+                        break 'dispatch;
+                    }
+                    if win.measured_bw > 0.0 {
+                        bw = (1.0 - EWMA_ALPHA) * bw + EWMA_ALPHA * win.measured_bw;
+                    }
+                    let (outcome, seen) = (win.ok, win.node);
+                    remote += 1;
+                    transferred += outcome.transferred;
+                    nodes_used.insert(seen.beacon.node_id.clone());
+                    let key = format!("{pkg}|{target_triple}");
+                    let entry = stats.entry(key).or_insert(StatEntry {
+                        last_ms: 0,
+                        median_ms: 0,
+                        runs: 0,
+                    });
+                    entry.last_ms = outcome.observed_ms;
+                    entry.median_ms = if entry.runs == 0 {
+                        outcome.observed_ms
+                    } else {
+                        ((1.0 - EWMA_ALPHA) * entry.median_ms as f64
+                            + EWMA_ALPHA * outcome.observed_ms as f64)
+                            as u64
+                    };
+                    entry.runs = entry.runs.saturating_add(1);
+                    let ratio =
+                        (est_local as f64 / outcome.observed_ms.max(1) as f64).clamp(0.2, 5.0);
+                    let speed = speeds
+                        .entry(seen.beacon.node_id.clone())
+                        .or_insert(INIT_WORKER_SPEED);
+                    *speed = (1.0 - EWMA_ALPHA) * *speed + EWMA_ALPHA * ratio;
+                    if verbose {
+                        eprintln!(
+                            "\u{2713} {} product \u{00b7} {} \u{00b7} {:.1}s \u{00b7} {}",
+                            pkg,
+                            seen.beacon.name,
+                            outcome.duration_ms as f64 / 1000.0,
+                            fmt_bytes(outcome.transferred)
+                        );
+                    }
+                }
+                None => {
+                    local += 1;
+                    if outcome.failures.iter().any(|(_, soft)| !soft) {
+                        local += (completed.len() + pending.len()) as u64;
+                        break 'dispatch;
+                    }
+                }
             }
         }
     }
@@ -1280,6 +1392,46 @@ struct Negotiated {
     missing: Vec<String>,
 }
 
+#[derive(Default)]
+struct DispatchPeers {
+    pool: Mutex<HashMap<String, Conn>>,
+    active: Mutex<HashSet<String>>,
+}
+
+struct PeerSlot<'a> {
+    peers: &'a DispatchPeers,
+    node_id: &'a str,
+}
+
+impl DispatchPeers {
+    fn reserve<'a>(&'a self, node: &'a SeenNode) -> Option<PeerSlot<'a>> {
+        let node_id = node.beacon.node_id.as_str();
+        let mut active = self.active.lock().ok()?;
+        // The worker serializes product builds around its process-wide build environment.
+        if node.beacon.slots_free == 0 || !active.insert(node_id.to_string()) {
+            return None;
+        }
+        Some(PeerSlot {
+            peers: self,
+            node_id,
+        })
+    }
+
+    fn recycle(&self, node_id: String, conn: Conn) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.insert(node_id, conn);
+        }
+    }
+}
+
+impl Drop for PeerSlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.peers.active.lock() {
+            active.remove(self.node_id);
+        }
+    }
+}
+
 fn negotiate(
     seen: &SeenNode,
     candidate: &Candidate,
@@ -1288,10 +1440,15 @@ fn negotiate(
     bw_bytes_per_sec: f64,
     token: Option<&str>,
     insecure: bool,
-    pool: &mut HashMap<String, Conn>,
+    peers: &DispatchPeers,
 ) -> Result<Negotiated, DispatchError> {
     let node_id = seen.beacon.node_id.clone();
-    let mut conn = match pool.remove(&node_id) {
+    let pooled = peers
+        .pool
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.remove(&node_id));
+    let mut conn = match pooled {
         Some(conn) => conn,
         None => connect_node(seen, token, insecure).map_err(DispatchError::hard)?,
     };
@@ -1323,7 +1480,7 @@ fn negotiate(
         + est_local_ms as f64 / speed.max(0.01)
         + out_est as f64 / bw * 1000.0;
     if est_remote_ms >= DISPATCH_RATIO * est_local_ms as f64 {
-        pool.insert(node_id, conn);
+        peers.recycle(node_id, conn);
         return Err(DispatchError::soft(format!(
             "remote estimate {est_remote_ms:.0}ms not worthwhile vs local {est_local_ms}ms"
         )));
@@ -1446,6 +1603,14 @@ fn execute_negotiated(
         Frame::Error { message } => hard!(message),
         other => hard!(format!("unexpected frame {other:?}")),
     };
+    let mut paths = HashSet::new();
+    if outputs.is_empty()
+        || outputs
+            .iter()
+            .any(|output| !safe_rel(&output.rel_path) || !paths.insert(output.rel_path.as_str()))
+    {
+        hard!("empty, unsafe or duplicate product outputs".to_string());
+    }
     let observed_ms = run_started.elapsed().as_millis() as u64;
     conn.set_timeouts(Duration::from_secs(30), Duration::from_secs(10));
 
@@ -1517,8 +1682,9 @@ fn spawn_execute(
     negotiated: Negotiated,
     candidate: Arc<Candidate>,
     tx: mpsc::Sender<ExecMessage>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+) -> io::Result<(TcpStream, std::thread::JoinHandle<()>)> {
+    let socket = negotiated.conn.socket().try_clone()?;
+    let handle = std::thread::Builder::new().spawn(move || {
         let result = execute_negotiated(
             negotiated.conn,
             &candidate,
@@ -1526,7 +1692,8 @@ fn spawn_execute(
             negotiated.est_remote_ms,
         );
         let _ = tx.send(ExecMessage { node_id, result });
-    })
+    })?;
+    Ok((socket, handle))
 }
 
 fn send_cancel(seen: &SeenNode, action_id: u64, token: Option<&str>, insecure: bool) {
@@ -1540,6 +1707,7 @@ struct DispatchWin {
     node: SeenNode,
     ok: AttemptOk,
     measured_bw: f64,
+    outputs: Vec<(String, Vec<u8>)>,
 }
 
 struct DispatchOutcome {
@@ -1555,8 +1723,7 @@ fn dispatch_candidate(
     bw: f64,
     token: Option<&str>,
     insecure: bool,
-    products_root: &Path,
-    pool: &mut HashMap<String, Conn>,
+    peers: &DispatchPeers,
     live: Option<&LiveShared>,
 ) -> DispatchOutcome {
     let mut failures: Vec<(SeenNode, bool)> = Vec::new();
@@ -1565,9 +1732,13 @@ fn dispatch_candidate(
 
     for primary in nodes {
         let primary_id = primary.beacon.node_id.clone();
-        if !tried.insert(primary_id.clone()) {
+        if tried.contains(&primary_id) {
             continue;
         }
+        let Some(_primary_slot) = peers.reserve(primary) else {
+            continue;
+        };
+        tried.insert(primary_id.clone());
         let speed = speeds
             .get(&primary_id)
             .copied()
@@ -1580,7 +1751,7 @@ fn dispatch_candidate(
             bw,
             token,
             insecure,
-            pool,
+            peers,
         ) {
             Ok(n) => n,
             Err(e) => {
@@ -1593,6 +1764,15 @@ fn dispatch_candidate(
             Instant::now() + Duration::from_millis(deadline_ms(negotiated.est_remote_ms) + 10_000);
         let (tx, rx) = mpsc::channel::<ExecMessage>();
         let run_started = Instant::now();
+        let Ok((primary_socket, primary_thread)) = spawn_execute(
+            primary_id.clone(),
+            negotiated,
+            candidate.clone(),
+            tx.clone(),
+        ) else {
+            failures.push((primary.clone(), false));
+            continue;
+        };
         if let Some(shared) = live {
             live_register(
                 shared,
@@ -1604,14 +1784,10 @@ fn dispatch_candidate(
                 },
             );
         }
-        let _ = spawn_execute(
-            primary_id.clone(),
-            negotiated,
-            candidate.clone(),
-            tx.clone(),
-        );
         let mut primary_done = false;
         let mut hedge_seen: Option<SeenNode> = None;
+        let mut hedge_execution: Option<(PeerSlot<'_>, TcpStream, std::thread::JoinHandle<()>)> =
+            None;
         let mut hedge_done = false;
         let mut hedge_attempted = false;
         let mut next_primary = false;
@@ -1648,35 +1824,46 @@ fn dispatch_candidate(
                                 None
                             };
                             if let Some(loser_seen) = &loser {
+                                let socket = if is_primary {
+                                    hedge_execution.as_ref().map(|(_, socket, _)| socket)
+                                } else {
+                                    Some(&primary_socket)
+                                };
+                                if let Some(socket) = socket {
+                                    let _ = socket.shutdown(Shutdown::Both);
+                                }
                                 send_cancel(loser_seen, action_id, token, insecure);
                             }
+                            let _ = primary_thread.join();
+                            if let Some((_, _, thread)) = hedge_execution {
+                                let _ = thread.join();
+                            }
+                            if let Some(shared) = live
+                                && let Some(loser) = loser
+                            {
+                                live_clear(
+                                    shared,
+                                    &candidate.pkg,
+                                    &format!("build {}", candidate.pkg),
+                                    &loser.beacon.name,
+                                );
+                            }
                             if let Some(conn) = exec.conn {
-                                pool.insert(msg.node_id.clone(), conn);
-                            }
-                            let mut install_err: Option<String> = None;
-                            for (rel, bytes) in &exec.outputs {
-                                if let Err(e) = write_output_atomic(products_root, rel, bytes) {
-                                    install_err = Some(e);
-                                    break;
-                                }
-                            }
-                            if install_err.is_some() {
-                                failures.push((msg_seen, false));
-                                next_primary = true;
-                                continue;
+                                peers.recycle(msg.node_id, conn);
                             }
                             return DispatchOutcome {
                                 win: Some(DispatchWin {
                                     node: msg_seen,
                                     ok: exec.attempt,
                                     measured_bw: exec.measured_bw,
+                                    outputs: exec.outputs,
                                 }),
                                 failures,
                             };
                         }
                         Err(exec_err) => {
                             if let Some(conn) = exec_err.conn {
-                                pool.insert(msg.node_id.clone(), conn);
+                                peers.recycle(msg.node_id.clone(), conn);
                             }
                             failures.push((msg_seen.clone(), exec_err.error.not_worthwhile));
                             if is_primary {
@@ -1685,7 +1872,7 @@ fn dispatch_candidate(
                                 hedge_done = true;
                                 tried.insert(msg.node_id.clone());
                             }
-                            if primary_done && (!hedge_attempted || hedge_done) {
+                            if primary_done && (hedge_seen.is_none() || hedge_done) {
                                 next_primary = true;
                             }
                         }
@@ -1702,6 +1889,9 @@ fn dispatch_candidate(
                             if hedge_id == primary_id || tried.contains(&hedge_id) {
                                 continue;
                             }
+                            let Some(slot) = peers.reserve(hedge) else {
+                                continue;
+                            };
                             tried.insert(hedge_id.clone());
                             let hspeed =
                                 speeds.get(&hedge_id).copied().unwrap_or(INIT_WORKER_SPEED);
@@ -1713,7 +1903,7 @@ fn dispatch_candidate(
                                 bw,
                                 token,
                                 insecure,
-                                pool,
+                                peers,
                             ) {
                                 Ok(n) => n,
                                 Err(e) => {
@@ -1726,6 +1916,12 @@ fn dispatch_candidate(
                             if hdeadline > overall_deadline {
                                 overall_deadline = hdeadline;
                             }
+                            let Ok((socket, thread)) =
+                                spawn_execute(hedge_id, hneg, candidate.clone(), tx.clone())
+                            else {
+                                failures.push((hedge.clone(), false));
+                                continue;
+                            };
                             if let Some(shared) = live {
                                 live_register(
                                     shared,
@@ -1737,12 +1933,7 @@ fn dispatch_candidate(
                                     },
                                 );
                             }
-                            let _ = spawn_execute(
-                                hedge_id.clone(),
-                                hneg,
-                                candidate.clone(),
-                                tx.clone(),
-                            );
+                            hedge_execution = Some((slot, socket, thread));
                             hedge_seen = Some(hedge.clone());
                             break;
                         }
@@ -1769,9 +1960,13 @@ fn dispatch_candidate(
                         }
                         if !hedge_done && let Some(h) = &hedge_seen {
                             failures.push((h.clone(), false));
+                            if let Some((_, socket, _)) = &hedge_execution {
+                                let _ = socket.shutdown(Shutdown::Both);
+                            }
                             send_cancel(h, action_id, token, insecure);
                         }
                         if !primary_done {
+                            let _ = primary_socket.shutdown(Shutdown::Both);
                             send_cancel(primary, action_id, token, insecure);
                         }
                         next_primary = true;
@@ -1781,6 +1976,10 @@ fn dispatch_candidate(
                     next_primary = true;
                 }
             }
+        }
+        let _ = primary_thread.join();
+        if let Some((_, _, thread)) = hedge_execution {
+            let _ = thread.join();
         }
         if let Some(shared) = live {
             live_clear(
@@ -2035,7 +2234,7 @@ mod tests {
         let nodes = vec![stall.seen.clone(), fast.seen.clone()];
         let candidate = Arc::new(test_candidate());
         let products_root = temp_root("hedge-products");
-        let mut pool: HashMap<String, Conn> = HashMap::new();
+        let peers = DispatchPeers::default();
         let outcome = dispatch_candidate(
             &nodes,
             &candidate,
@@ -2044,12 +2243,12 @@ mod tests {
             INIT_BW_BYTES_PER_SEC,
             None,
             true,
-            &products_root,
-            &mut pool,
+            &peers,
             None,
         );
         let win = outcome.win.expect("hedge winner");
         assert_eq!(win.node.beacon.node_id, "b-fast");
+        publish_outputs(&products_root, &win.outputs).expect("publish winner");
         let installed = std::fs::read(products_root.join("fake/widget/product.bin"))
             .expect("winner output installed");
         assert_eq!(installed, b"fast-bytes");
