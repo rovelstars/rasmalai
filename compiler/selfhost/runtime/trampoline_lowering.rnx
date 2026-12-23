@@ -282,6 +282,34 @@
 //! connect, succeed, and fail calls of the inline job
 //! are deleted; literal paths are unchanged and never
 //! mint a pending row.
+//!
+//! Phase 10bo adds the reactor bind and wait wrappers
+//! over the landed enqueue substrate
+//! (__rnx_reactor_enqueue_bound, __rnx_reactor_submit_park,
+//! __rnx_reactor_direct_send_buf,
+//! __rnx_reactor_bind_existing): the bind entries
+//! __rnx_reactor_bind_connect/recv/send/recv_buf/send_buf
+//! and the four park wait entries rnx_net_connect_wait,
+//! rnx_net_recv_or_wait, rnx_net_send_or_wait, and
+//! rnx_net_send_buf, with the 10bm marshaling verbatim
+//! (op codes 0/1/2, payload copied substrate-side at
+//! enqueue, timeout_ms deadline substrate-side). The
+//! send_buf bind runs the bounds pre-check wrapper-side
+//! (note_error, no signal on failure), then the direct
+//! arm, then the queued arm; its signal arm boxes the
+//! direct code with rnx_any_box TAG_INT 0 and signals
+//! through __rnx_sched_signal, mirroring the Rust
+//! signal_int plus drain delivery. The send_buf wait
+//! repacks the Array<Int> slots into a packed scratch
+//! buffer before submit_park, because the substrate
+//! copies payload bytes packed. Accept, handshake, and
+//! the TLS binds stay substrate per 10bm; the parked
+//! bind_slot_task has no C symbol to cover and reaches
+//! the substrate through bind_existing kind 1. The
+//! __rnx_reactor_bind_dns wrapper below is NOT covered:
+//! substrate bind_existing kind 0 calls the exported
+//! bind_dns name, so a covered wrapper would recurse
+//! through itself (probe-proven, stack exhausted).
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -361,6 +389,12 @@ import {
     fn __rnx_reactor_pending_start(): Int,
     fn __rnx_reactor_perform_pending_connect(handle: Int, host: Int, port: Int): Int,
     fn __rnx_dns_submit(slot: Int, host: Int): Int,
+    fn __rnx_reactor_enqueue_bound(op: Int, handle: Int, max: Int, payload: Int, payloadLen: Int, recvBuf: Int, bufOff: Int, bufLen: Int, timeoutMs: Int, task: Int): Int,
+    fn __rnx_reactor_submit_park(op: Int, handle: Int, max: Int, payload: Int, payloadLen: Int): Int,
+    fn __rnx_reactor_direct_send_buf(handle: Int, buf: Int, off: Int, len: Int): Int,
+    fn __rnx_reactor_bind_existing(kind: Int, id: Int, task: Int): Int,
+    fn __rnx_sched_signal(task: Int, value: Int, err: Int): Int,
+    fn rnx_any_box(tag: Int, payload: Int): Int,
     fn rnx_net_error_text(handle: Int): Int,
     fn rnx_mutex_lock(id: Int): Void,
     fn rnx_mutex_unlock(id: Int): Void,
@@ -8025,4 +8059,228 @@ export fn rnx_dns_lookup_start(host: Int): Int {
     }
     lowerFreeNorm(norm);
     return slot;
+}
+
+fn lowerReactorNoteBounds(): Void {
+    let scratch: Int = lowerScratch(38);
+    if scratch == 0 {
+        return;
+    }
+    let buf: Int = scratch + 32;
+    let p: Int = 0;
+    p = lowerPut(buf, p, 115);
+    p = lowerPut(buf, p, 101);
+    p = lowerPut(buf, p, 110);
+    p = lowerPut(buf, p, 100);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 102);
+    p = lowerPut(buf, p, 97);
+    p = lowerPut(buf, p, 105);
+    p = lowerPut(buf, p, 108);
+    p = lowerPut(buf, p, 101);
+    p = lowerPut(buf, p, 100);
+    p = lowerPut(buf, p, 58);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 98);
+    p = lowerPut(buf, p, 121);
+    p = lowerPut(buf, p, 116);
+    p = lowerPut(buf, p, 101);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 98);
+    p = lowerPut(buf, p, 117);
+    p = lowerPut(buf, p, 102);
+    p = lowerPut(buf, p, 102);
+    p = lowerPut(buf, p, 101);
+    p = lowerPut(buf, p, 114);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 111);
+    p = lowerPut(buf, p, 117);
+    p = lowerPut(buf, p, 116);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 111);
+    p = lowerPut(buf, p, 102);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 98);
+    p = lowerPut(buf, p, 111);
+    p = lowerPut(buf, p, 117);
+    p = lowerPut(buf, p, 110);
+    p = lowerPut(buf, p, 100);
+    p = lowerPut(buf, p, 115);
+    let made: Int = unsafe {
+        rnx_string_from_utf8(buf, p)
+    };
+    unsafe {
+        free(scratch);
+    }
+    if made != 0 {
+        lowerNetNoteText(made);
+        unsafe {
+            lowerStrFree(made);
+        }
+    }
+}
+
+fn lowerReactorSignalInt(task: Int, value: Int): Void {
+    let boxed: Int = unsafe {
+        rnx_any_box(0, value)
+    };
+    let ignored: Int = unsafe {
+        __rnx_sched_signal(task, boxed, 0)
+    };
+    let ignored2: Int = ignored;
+}
+
+export fn __rnx_reactor_bind_connect(handle: Int, task: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_enqueue_bound(0, handle, 0, 0, 0, 0, 0, 0, 0 - 1, task)
+    };
+    return rc;
+}
+
+export fn __rnx_reactor_bind_recv(handle: Int, max: Int, task: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_enqueue_bound(1, handle, max, 0, 0, 0, 0, 0, 0 - 1, task)
+    };
+    return rc;
+}
+
+export fn __rnx_reactor_bind_send(handle: Int, byte: Int, task: Int): Int {
+    let cell: Int = unsafe {
+        malloc(1)
+    };
+    if cell == 0 {
+        return 0 - 1;
+    }
+    lowerPutByte(cell, byte);
+    let rc: Int = unsafe {
+        __rnx_reactor_enqueue_bound(2, handle, 0, cell, 1, 0, 0, 0, 0 - 1, task)
+    };
+    unsafe {
+        free(cell);
+    }
+    return rc;
+}
+
+// recv_buf is borrowed by the substrate until the op settles (signaled
+// for bound ops, returned for park ops); this wrapper never frees,
+// moves, or reallocates it, so the caller contract of the Rust
+// __rnx_reactor_bind_recv_buf holds unchanged.
+export fn __rnx_reactor_bind_recv_buf(handle: Int, buf: Int, off: Int, len: Int, task: Int, timeoutMs: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_enqueue_bound(1, handle, len, 0, 0, buf, off, len, timeoutMs, task)
+    };
+    return rc;
+}
+
+export fn __rnx_reactor_bind_send_buf(handle: Int, buf: Int, off: Int, len: Int, task: Int, timeoutMs: Int): Int {
+    if buf == 0 || off < 0 || len < 0 {
+        lowerReactorNoteBounds();
+        return 0 - 1;
+    }
+    let total: Int = unsafe {
+        lowerBytesLen(buf)
+    };
+    if off > total {
+        lowerReactorNoteBounds();
+        return 0 - 1;
+    }
+    if len > total - off {
+        lowerReactorNoteBounds();
+        return 0 - 1;
+    }
+    let direct: Int = unsafe {
+        __rnx_reactor_direct_send_buf(handle, buf, off, len)
+    };
+    if task == 0 {
+        return direct;
+    }
+    if direct != 0 - 2 {
+        lowerReactorSignalInt(task, direct);
+        return 0;
+    }
+    let data: Int = unsafe {
+        lowerBytesData(buf)
+    };
+    let rc: Int = unsafe {
+        __rnx_reactor_enqueue_bound(2, handle, 0, data + off, len, 0, 0, 0, timeoutMs, task)
+    };
+    return rc;
+}
+
+export fn __rnx_reactor_bind_dns(slot: Int, task: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_bind_existing(0, slot, task)
+    };
+    return rc;
+}
+
+export fn rnx_net_connect_wait(handle: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_submit_park(0, handle, 0, 0, 0)
+    };
+    return rc;
+}
+
+export fn rnx_net_recv_or_wait(handle: Int, max: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_submit_park(1, handle, max, 0, 0)
+    };
+    return rc;
+}
+
+export fn rnx_net_send_or_wait(handle: Int, byte: Int): Int {
+    let cell: Int = unsafe {
+        malloc(1)
+    };
+    if cell == 0 {
+        return 0 - 1;
+    }
+    lowerPutByte(cell, byte);
+    let rc: Int = unsafe {
+        __rnx_reactor_submit_park(2, handle, 0, cell, 1)
+    };
+    unsafe {
+        free(cell);
+    }
+    return rc;
+}
+
+export fn rnx_net_send_buf(handle: Int, arr: Int): Int {
+    let len: Int = unsafe {
+        lowerArrayLen(arr)
+    };
+    if len <= 0 {
+        let rcEmpty: Int = unsafe {
+            __rnx_reactor_submit_park(2, handle, 0, 0, 0)
+        };
+        return rcEmpty;
+    }
+    let data: Int = lowerSlotAt(arr + 32);
+    if data == 0 {
+        let rcNull: Int = unsafe {
+            __rnx_reactor_submit_park(2, handle, 0, 0, 0)
+        };
+        return rcNull;
+    }
+    let packed: Int = unsafe {
+        malloc(len)
+    };
+    if packed == 0 {
+        let rcOom: Int = unsafe {
+            __rnx_reactor_submit_park(2, handle, 0, 0, 0)
+        };
+        return rcOom;
+    }
+    let i: Int = 0;
+    while i < len {
+        lowerPutByte(packed + i, lowerSlotAt(data + i * 8));
+        i = i + 1;
+    }
+    let rc: Int = unsafe {
+        __rnx_reactor_submit_park(2, handle, 0, packed, len)
+    };
+    unsafe {
+        free(packed);
+    }
+    return rc;
 }

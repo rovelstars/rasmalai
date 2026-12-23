@@ -78,6 +78,15 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_net_listener_bind",
     "rnx_net_connect_start",
     "rnx_dns_lookup_start",
+    "__rnx_reactor_bind_connect",
+    "__rnx_reactor_bind_recv",
+    "__rnx_reactor_bind_send",
+    "__rnx_reactor_bind_recv_buf",
+    "__rnx_reactor_bind_send_buf",
+    "rnx_net_connect_wait",
+    "rnx_net_recv_or_wait",
+    "rnx_net_send_or_wait",
+    "rnx_net_send_buf",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";
@@ -625,6 +634,29 @@ mod tests {
                 "{name} import must stay filtered out"
             );
         }
+        for name in [
+            "__rnx_reactor_enqueue_bound",
+            "__rnx_reactor_submit_park",
+            "__rnx_reactor_direct_send_buf",
+            "__rnx_sched_signal",
+            "rnx_any_box",
+        ] {
+            assert!(
+                out.contains(&format!("fn {name}(")),
+                "{name} import must survive filtering"
+            );
+        }
+        // bind_dns is not covered (substrate bind_existing
+        // routes through the exported bind_dns name), so
+        // its wrapper and the bind_existing import drop out.
+        assert!(
+            !out.contains("fn __rnx_reactor_bind_existing("),
+            "__rnx_reactor_bind_existing import must stay filtered out"
+        );
+        assert!(
+            !out.contains("export fn __rnx_reactor_bind_dns("),
+            "__rnx_reactor_bind_dns must stay filtered out"
+        );
         for name in [
             "dup",
             "lseek",

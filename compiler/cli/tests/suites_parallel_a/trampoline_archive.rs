@@ -385,6 +385,75 @@ fn trampoline_archive_named_net_matches_stock_and_defines_once() {
 }
 
 #[test]
+fn trampoline_archive_reactor_bind_matches_stock_and_defines_once() {
+    // bind_connect/bind_recv/bind_send and the bounds arm
+    // of bind_send_buf run on the wrapper entries in a
+    // trampoline-archive product; the async writeBuf arm
+    // drives the direct-signal path through the chunked
+    // sender. Stock and trampoline builds print identical
+    // lines. __rnx_reactor_bind_dns stays substrate: the
+    // substrate bind_existing entry routes through the
+    // exported bind_dns name, so covering it recurses.
+    let source = "import { TcpStream, TcpListener } from \"@std/net\";\nimport { ByteBuffer } from \"@std/bytes\";\nimport {\n    fn rnx_net_listener_bind(host: Int, port: Int): Int,\n    fn rnx_net_listener_port(handle: Int): Int,\n    fn rnx_net_listener_close(handle: Int): Int,\n    fn rnx_net_listener_accept_start(handle: Int): Int,\n    fn rnx_net_listener_accept_wait(slot: Int): Int,\n    fn rnx_net_connect_start(host: Int, port: Int): Int,\n    fn rnx_net_connect_wait(handle: Int): Int,\n    fn rnx_net_recv_or_wait(handle: Int, max: Int): Int,\n    fn rnx_net_recv_get(handle: Int, idx: Int): Int,\n    fn rnx_net_send_or_wait(handle: Int, byte: Int): Int,\n    fn rnx_net_close(handle: Int): Int,\n    fn rnx_net_error_text(handle: Int): Pointer<Byte>,\n    fn __rnx_reactor_bind_connect(handle: Int, task: Int): Int as bindConnectRaw,\n    fn __rnx_reactor_bind_recv(handle: Int, max: Int, task: Int): Int as bindRecvRaw,\n    fn __rnx_reactor_bind_send(handle: Int, byte: Int, task: Int): Int as bindSendRaw,\n    fn __rnx_reactor_bind_send_buf(handle: Int, buf: Int, off: Int, len: Int, task: Int, timeoutMs: Int): Int as bindSendBufRaw,\n    fn __rnx_sched_wait_activity(timeoutMs: Int): Int as schedWaitRaw,\n    fn malloc(n: Int): Int\n} from native \"c\";\n\nfn putByteAt(addr: Int, v: Int): Void {\n    unsafe {\n        let p = Pointer.fromAddress<Byte>(addr);\n        p.write(v & 255);\n    }\n}\n\nfn putSlotAt(addr: Int, v: Int): Void {\n    unsafe {\n        let p = Pointer.fromAddress<Int>(addr);\n        p.write(v);\n    }\n}\n\nfn mkStr(codes: Array<Int>): Int {\n    let len: Int = codes.length();\n    let buf: Int = unsafe { malloc(42) };\n    let i: Int = 0;\n    while i < 42 {\n        putByteAt(buf + i, 0);\n        i = i + 1;\n    }\n    putSlotAt(buf + 16, len);\n    let j: Int = 0;\n    while j < len {\n        putByteAt(buf + 32 + j, codes[j]);\n        j = j + 1;\n    }\n    return buf;\n}\n\nfn textLen(ptr: Pointer<Byte>): Int {\n    let ip: Pointer<Int> = ptr;\n    let n: Int = unsafe { (ip + 16).read() };\n    return n;\n}\n\nfn waitRecvEq(handle: Int, idx: Int, want: Int): Bool {\n    let fuel: Int = 0;\n    while fuel < 4000 {\n        let got: Int = unsafe { rnx_net_recv_get(handle, idx) };\n        if got == want {\n            return true;\n        }\n        let waited: Int = unsafe { schedWaitRaw(25) };\n        let ignoredWaited: Int = waited;\n        fuel = fuel + 1;\n    }\n    return false;\n}\n\nasync fn Main(): Int {\n    let fail: Int = 0;\n    let host: Int = mkStr([108, 111, 99, 97, 108, 104, 111, 115, 116]);\n    let lh: Int = unsafe { rnx_net_listener_bind(host, 0) };\n    let port: Int = unsafe { rnx_net_listener_port(lh) };\n    let ch: Int = unsafe { rnx_net_connect_start(host, port) };\n    let rcA: Int = unsafe { bindConnectRaw(ch, 0) };\n    let cwA: Int = unsafe { rnx_net_connect_wait(ch) };\n    let ahRaw: Int = unsafe { rnx_net_listener_accept_start(lh) };\n    let ah: Int = ahRaw;\n    if ahRaw < 0 {\n        ah = unsafe { rnx_net_listener_accept_wait(0 - ahRaw) };\n    }\n    let rcB: Int = unsafe { bindSendRaw(ch, 65, 0) };\n    let rB: Int = unsafe { rnx_net_recv_or_wait(ah, 16) };\n    let bB: Int = unsafe { rnx_net_recv_get(ah, 0) };\n    let swD: Int = unsafe { rnx_net_send_or_wait(ah, 66) };\n    let rcC: Int = unsafe { bindRecvRaw(ch, 16, 0) };\n    let latchC: Bool = waitRecvEq(ch, 0, 66);\n    let bufS = ByteBuffer.allocate(5);\n    bufS.writeUInt8(0, 119);\n    let rcG1: Int = unsafe { bindSendBufRaw(ch, 0, 0, 1, 0, 0 - 1) };\n    let rcG2: Int = unsafe { bindSendBufRaw(ch, bufS.handle, 9223372036854775807, 9223372036854775807, 0, 0 - 1) };\n    let errG: Pointer<Byte> = unsafe { rnx_net_error_text(0 - 1) };\n    let errGLen: Int = textLen(errG);\n    println!(\"bind:\", rcA, cwA, ah > 0, rcB, rB, bB, swD, rcC, latchC, rcG1, rcG2, errGLen);\n    if rcA != 0 || cwA != 0 || ah <= 0 || rcB != 0 || rB != 1 || bB != 65 || swD != 1 || rcC != 0 || !latchC || rcG1 != 0 - 1 || rcG2 != 0 - 1 || errGLen != 38 {\n        fail = fail + 1;\n    }\n    let listenerA = TcpListener.bind(\"127.0.0.1\", 0);\n    let clientA: TcpStream = await TcpStream.connect(\"127.0.0.1\", listenerA.port());\n    let serverA: TcpStream = await listenerA.accept();\n    let wantP: Int = 70000;\n    let bufP = ByteBuffer.allocate(wantP);\n    let fillP: Int = 0;\n    while fillP < wantP {\n        bufP.writeUInt8(fillP, fillP % 251);\n        fillP = fillP + 1;\n    }\n    let sentP: Int = await clientA.writeBuf(bufP, 0, wantP);\n    let gotP = ByteBuffer.allocate(wantP);\n    let totalP: Int = 0;\n    while totalP < wantP {\n        let nP: Int = await serverA.readInto(gotP, totalP, wantP - totalP);\n        if nP == 0 {\n            totalP = wantP;\n        } else {\n            totalP = totalP + nP;\n        }\n    }\n    let okP: Bool = true;\n    let checkP: Int = 0;\n    while checkP < wantP {\n        if gotP.readUInt8(checkP) != checkP % 251 {\n            okP = false;\n        }\n        checkP = checkP + 1;\n    }\n    clientA.close();\n    serverA.close();\n    listenerA.close();\n    println!(\"signal:\", sentP, okP);\n    if sentP != wantP || totalP != wantP || !okP {\n        fail = fail + 1;\n    }\n    let close1: Int = unsafe { rnx_net_close(ch) };\n    let close2: Int = unsafe { rnx_net_close(ah) };\n    let close3: Int = unsafe { rnx_net_listener_close(lh) };\n    println!(\"closes:\", close1, close2, close3, bufS.length());\n    if close1 != 0 || close2 != 0 || close3 != 0 {\n        fail = fail + 1;\n    }\n    if fail == 0 {\n        return 42;\n    }\n    return 1;\n}\n";
+    let (bin, _dir) = build_with_trampoline("reactorbind", source, true);
+    let stock_dir = crate::scratch::dir("trampoline-reactorbind-stock");
+    let stock_src = stock_dir.join("main.rnx");
+    std::fs::write(&stock_src, source).unwrap();
+    let rnx = env!("CARGO_BIN_EXE_rnx");
+    let stock_build = std::process::Command::new(rnx)
+        .arg("build")
+        .arg("--debug")
+        .arg(&stock_src)
+        .output()
+        .unwrap();
+    assert!(
+        stock_build.status.success(),
+        "stock build failed: {} {}",
+        String::from_utf8_lossy(&stock_build.stdout),
+        String::from_utf8_lossy(&stock_build.stderr)
+    );
+    let stock_bin = String::from_utf8_lossy(&stock_build.stdout)
+        .lines()
+        .rev()
+        .find_map(|l| {
+            l.strip_prefix("artifact: ")
+                .map(|s| s.trim().trim_end_matches(" (fresh)").to_string())
+        })
+        .expect("stock build prints artifact path");
+    let stock_bin = std::path::PathBuf::from(stock_bin);
+    let tramp = std::process::Command::new(&bin).output().unwrap();
+    let stock = std::process::Command::new(&stock_bin).output().unwrap();
+    assert_eq!(tramp.status.code().unwrap(), 42);
+    assert_eq!(stock.status.code().unwrap(), 42);
+    assert_eq!(
+        tramp.stdout,
+        stock.stdout,
+        "trampoline bytes differ from stock: {}",
+        String::from_utf8_lossy(&tramp.stdout)
+    );
+    let text = String::from_utf8(tramp.stdout).unwrap();
+    assert!(
+        text.contains("bind: 0 0 true 0 1 65 1 0 true -1 -1 38"),
+        "bind landed: {text}"
+    );
+    assert!(text.contains("signal: 70000 true"), "signal landed: {text}");
+    let nm = nm_defined(&bin);
+    for symbol in [
+        "__rnx_reactor_bind_connect",
+        "__rnx_reactor_bind_recv",
+        "__rnx_reactor_bind_send",
+        "__rnx_reactor_bind_recv_buf",
+        "__rnx_reactor_bind_send_buf",
+        "rnx_net_connect_wait",
+        "rnx_net_recv_or_wait",
+        "rnx_net_send_or_wait",
+        "rnx_net_send_buf",
+    ] {
+        assert_eq!(defined_once(&nm, symbol), 1, "{symbol} defined once");
+    }
+}
+
+#[test]
 fn trampoline_archive_mmap_read_runs_and_protected_write_traps() {
     let dir = crate::scratch::dir("trampoline-mmap");
     let normal = dir.path().join("normal.bin");

@@ -14267,3 +14267,218 @@ and texts byte-identical, cancel windows, slot reuse,
 fd counts equal), then the send_buf direct arm and the
 park-shape request wrappers. Accept and TLS stay
 deferred as named above.
+
+## Slice 10bo: reactor bind and wait wrappers over the enqueue substrate
+
+The enqueue substrate named in 10bm has landed in
+`compiler/runtime` (`__rnx_reactor_enqueue_bound`,
+`__rnx_reactor_submit_park`,
+`__rnx_reactor_direct_send_buf`,
+`__rnx_reactor_bind_existing`, with freestanding twins
+and host-export entries; op codes 0 connect, 1 read,
+2 write; payload copied substrate-side before return;
+`recv_buf` borrowed until settle; deadline built
+substrate-side from `timeout_ms`, negative for none).
+This slice lands the execution wrappers over it in
+`compiler/selfhost/runtime/trampoline_lowering.rnx`
+(+258 lines), marshaling per 10bm verbatim:
+`__rnx_reactor_bind_connect` enqueue_bound(0,h,0,null,0,
+0,0,0,-1,task); `bind_recv` (1,h,max,null,...);
+`bind_send` one stack byte (2,h,0,&b,1,...);
+`bind_recv_buf` (1,h,len,null,0,buf,off,len,timeout,task)
+with the borrow invariant noted at the export (the
+wrapper never frees, moves, or reallocates the buffer;
+bound forms rely on the caller's settle contract, park
+forms return only after settle);
+`rnx_net_connect_wait` submit_park(0,h,0,null,0),
+`rnx_net_recv_or_wait` (1,h,max,null,0),
+`rnx_net_send_or_wait` (2,h,0,&byte,1). The wait-form
+`rnx_net_send_buf` takes the substrate Array<Int>
+(arr_len at +16, data pointer slot at +32, i64 slots)
+and repacks the low bytes into a packed scratch buffer
+before submit_park(2,h,0,packed,len), because the
+substrate copies payload bytes packed; the scratch is
+freed after submit_park returns (the copy already
+happened at submit).
+
+`__rnx_reactor_bind_send_buf` runs the 10bm sequence:
+bounds pre-check wrapper-side (null buffer, negative
+off/len, off or len past `rnx_bytes_len`, computed as
+off>total then len>total-off so off+len overflow never
+forms) -> `__rnx_reactor_note_error` with "send failed:
+byte buffer out of bounds", return -1, no signal; then
+direct = `__rnx_reactor_direct_send_buf`; task 0 returns
+direct; direct != -2 signals the task and returns 0;
+else enqueue_bound(2,h,0,bytes_data+off,len,0,0,0,
+timeout_ms,task) with the substrate copy. The signal
+arm is the one place the wrapper cannot call the Rust
+`signal_int` (crate-private): it boxes the direct code
+with `rnx_any_box` TAG_INT 0 and calls the exported
+`__rnx_sched_signal(task, boxed, 0)`, which mirrors
+signal_int plus drain delivery exactly (drain boxes
+raw_int values with the same call, then releases;
+sched_signal retains, drain releases). Direct codes
+(success counts and -1) are never inline-word shaped,
+so the box passthrough in rnx_any_box cannot misfire.
+
+One symbol does not land covered:
+`__rnx_reactor_bind_dns`. Its wrapper over
+bind_existing kind 0 is in the source, but the substrate
+`__rnx_reactor_bind_existing` kind-0 arm calls the
+exported `__rnx_reactor_bind_dns` name, so a covered
+wrapper recurses through itself (probe-proven: call
+stack exhausted at the bind_dns arm in the trampoline
+build, stock green). The wrapper and its bind_existing
+import stay filtered out; bind_dns remains the Rust
+export. The parked `bind_slot_task` has no C symbol to
+cover (internal Rust fn, reached only through
+bind_existing kind 1); kind 1 is exercised in the probe
+over a parked accept slot. No other wrapper has this
+defect: the enqueue/park/direct substrate entries call
+crate-internal mangled fns (submit_op_bound, submit_op,
+direct_send_buf_code), never the exported bind/wait
+names the wrappers define (probe-proven by the green
+trampoline arms below).
+
+### Probe and per-arm verdicts
+
+Mixed-link probe (`target/10bo-out/probe/main.rnx`,
+one raw native-import product plus a closing async
+writeBuf arm, loopback only, stock and
+`--trampoline-archive` builds from the rebuilt stable
+binary, `--debug` both sides). Outputs are
+byte-identical (18 lines, no ephemeral ports printed):
+
+- A connect: bind_connect rc 0, connect_wait 0.
+- B accept substrate over the adopted listener: true.
+- C bind_send: rc 0, peer recv 1 byte 65.
+- D bind_recv: send_or_wait 1, bind_recv rc 0, latched
+  byte 66 in the read buffer.
+- E recv_buf: rc 0, byte-exact "hello" at offset 4 with
+  the 0xAA prefix intact (sends precede the bind so the
+  read lands whole).
+- F send_buf task 0: direct 5, peer receives 5 ending
+  'd'.
+- G bounds: null, i64::MAX off+len, and negative off
+  all return -1 with the entry text 38 bytes
+  "send failed: byte buffer out of bounds" (first/last
+  's'), second read empty. No-signal is by construction
+  (the bounds arm returns before the signal call) plus
+  the async arm below: a phantom signal would corrupt
+  the chunked sender's task accounting, and the 70000
+  byte writeBuf resolves exact in both builds.
+- I cancel window: bind_recv_buf task, cancel_task 0,
+  fresh bind_recv_buf after peer bytes lands "x" with
+  the cancelled buffer's 0xAA sentinel intact (cancelled
+  op never executed; fresh settle proves FIFO passed
+  it); leftover second byte drained explicitly before J.
+- J deadline: bind_recv_buf timeout 50ms expires to the
+  entry text "recv failed: timed out" (22 bytes, first
+  'r', last 't'), second read empty, fresh recv after
+  peer byte lands (expired op consumed nothing). The
+  poll is clock-bounded (monotonic >300ms) because
+  wait_activity returns instantly on the async owner.
+- K backpressure and mutation: adopted socket with
+  SO_SNDBUF 4096 filled by task-0 direct sends to the
+  WouldBlock latch, then bind_send_buf queues "ABCDE";
+  the source buffer is overwritten with X bytes after
+  the enqueue returns and the peer still receives the
+  original ABCDE tail after the pattern filler (byte
+  exact over the whole stream), proving the substrate
+  payload copy at submit.
+- L send_buf wait form over a hand-built substrate
+  array (malloc header slots, no array constructor):
+  rc 5, peer receives 5 ending 'd'.
+- M bind_dns (substrate, uncovered per above): rc 0,
+  wait 0, get length 9, identical in both builds.
+- N parked bind: bind_existing kind 1 over a parked
+  accept slot rc 0, client connects, accept_wait lands
+  a handle (task signal is to an unregistered fake id,
+  a no-op in both builds).
+- P async signal arm: TcpStream.writeBuf of 70000
+  pattern bytes resolves 70000 and reads back exact
+  (two chunks: the second chunk binds with a task and
+  its direct success travels the wrapper signal arm;
+  a wrong box would reject or hang, neither happens).
+- O fd counts: start 4, end 8, delta 4 in both builds
+  (reactor fds stay resident after close, as in 10bl);
+  all closes 0. PROBE fail=0, exit 42 both builds.
+
+The probe initially hung at J for a probe-side reason
+(the I arm leftover byte was consumed by the deadline
+op, so nothing expired); the drain in I and the clock
+bound in J are probe fixes, not wrapper changes.
+
+### Cli verdicts
+
+Nine symbols join `LOWERING_COVERED` (60 to 69): the
+five bind entries connect/recv/send/recv_buf/send_buf
+and the four waits connect_wait/recv_or_wait/
+send_or_wait/send_buf. `__rnx_reactor_bind_dns` does
+not join (recursion above); accept, handshake, and the
+TLS binds stay substrate. Filter-survival asserts add
+enqueue_bound, submit_park, direct_send_buf,
+sched_signal, and rnx_any_box imports, and pin
+bind_existing plus the bind_dns export as filtered out.
+No new trampoline source joins the embedding, so no
+cache-key change (the existing key already hashes the
+lowering source bytes, build.rs trampoline-archive
+arm). The integration test
+`trampoline_archive_reactor_bind_matches_stock_and_defines_once`
+drives bind_connect+bind_recv round-trip, the bounds
+arm (rc -1, text length 38), and the 70000-byte
+writeBuf signal arm in stock and trampoline builds
+with identical stdout, asserting the nine symbols
+defined once. The cli trampoline tier passes 22/22
+(10 unit + 12 integration after the new test).
+Targeted runtime subsets on the stable binary:
+`reactorBind` 18 passed, `loweringNet` 10 passed,
+`loweringDns` 2 passed. `rnx fmt --check` clean on the
+wrapper file; the rustfmt diffs in the two touched cli
+files are the two pre-existing HEAD hunks. nm on the
+trampoline product: all 69 LOWERING_COVERED symbols
+defined exactly once (T), the enqueue family resolves
+T from the substrate archive, bind_dns and bind_accept
+stay substrate T. The 10bm gated decision corpus is
+unchanged (md5 `0c6939bb225531064074e1f4ec84d731`).
+
+Accepted limits, named: plain (non-@std) programs
+cannot register scheduler tasks directly (runtime
+`__rnx_sched_*` imports are registry-verified @std-only
+and native closure arguments are rejected), so bound-op
+settle signals are observed through wait-form latches,
+buffer contents, and the stdlib async arms rather than
+raw task callbacks, except the send_buf direct arm,
+which the 70000-byte writeBuf drives through real
+registered tasks internally; the bounds-arm no-signal
+property is by construction plus that flow, not a raw
+callback count. The send_buf bounds pre-check reads
+`rnx_bytes_len` on a non-null buffer exactly like the
+Rust body (a bogus non-null pointer is caller-side UB
+in both). Wrapper note_error writes the current
+reactor's last error where Rust writes the handle
+reactor's; same shape as the landed net wrappers.
+Enqueue lock failure and other substrate outcomes stay
+substrate-side. JIT and interpreter dispatch keep the
+Rust bind impls (linked products only, as before).
+
+Stage B remaining after 10bo: reactor-request records
+left are listener_accept_wait and dns_lookup_wait
+(parked/DNS waits over existing slots, no substrate
+entry; substrate stays), reactor-table 9 reads stay
+deferred (each a direct Rust table read/removal),
+bind_dns waits on a substrate bind_existing that calls
+the internal impl instead of the exported name, and
+accept/handshake/TLS binds are permanently substrate
+(try_accept/try_tls execution, rustls). Everything
+else classified before this slice keeps its verdict.
+
+Recommended next slice: the reactor-table 9 reads
+(recv_get/recv_array/close/error_text/take_error/
+listener_port/listener_close/dns_get/dns_error)
+against a small accessor substrate in the 10bg shape,
+with the net_recv_take no-drain and DNS row-removal
+arms as the probe gate; or, if the parent prefers
+closing the bind class first, the one-line substrate
+bind_dns internalization (bind_existing kind 0 calling
+the impl directly) followed by covering bind_dns here.
