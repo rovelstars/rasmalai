@@ -79,6 +79,31 @@ fn llvm_closure_pure_and_capturing() {
 }
 
 #[test]
+fn llvm_closure_table_stride_matches_pointer_width() {
+    let lir = lir_of("fn Main(): Int { let a = 10; let inner = (x: Int): Int => x + a; let f = (): Int => 42; return f() + inner(1); }");
+    let host = sysroot::target::Target::host().unwrap();
+    sysroot::target::set_active_target(host.clone());
+    let host_ir = release_ir(&lir, "clo_stride_host", None).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        host_ir.contains("mul i64 %fidlo, 8"),
+        "host closure table stride missing:\n{host_ir}"
+    );
+    let wasm = sysroot::target::Target::parse("wasm32-unknown-wasi").unwrap();
+    assert_eq!(wasm.pointer_width, 32);
+    sysroot::target::set_active_target(wasm);
+    let wasm_ir = release_ir(&lir, "clo_stride_wasm", None).unwrap_or_else(|e| panic!("{e}"));
+    sysroot::target::set_active_target(host);
+    assert!(
+        wasm_ir.contains("mul i64 %fidlo, 4"),
+        "wasm32 closure table stride missing:\n{wasm_ir}"
+    );
+    assert!(
+        !wasm_ir.contains("mul i64 %fidlo, 8"),
+        "wasm32 closure table still uses the 64-bit stride:\n{wasm_ir}"
+    );
+}
+
+#[test]
 fn llvm_array_len_call_form() {
     let context = Context::create();
     let lir = lir_of("fn Main(): Int { let xs = [1, 2]; return xs.len(); }");

@@ -49,6 +49,13 @@ pub(super) fn global_allocator_fn_names(lir: &Module) -> Option<(Arc<str>, Arc<s
     Some((names[0].clone(), names[1].clone()))
 }
 
+// The module data layout is only set after build_module lowers the
+// functions, so the active target is the pointer-size source at lowering
+// time (the same source as the Wasm32 Any-dtor arm below).
+pub(super) fn closure_table_stride_bytes() -> u64 {
+    u64::from(sysroot::target::active_target_ref().pointer_width / 8)
+}
+
 pub(super) fn panic_handler_fn_name(lir: &Module) -> Option<Arc<str>> {
     let init = lir.functions.iter().find(|f| &*f.name == "__rnx_panic_handler_init")?;
     let mut names: Vec<Arc<str>> = Vec::new();

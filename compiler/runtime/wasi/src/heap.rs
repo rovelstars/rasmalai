@@ -726,6 +726,10 @@ pub fn array_get(arr: *const u8, index: usize, elem_size: usize) -> u64 {
     if arr.is_null() || index >= arr_len(arr) {
         crate::fail("index out of bounds");
     }
+    array_get_unchecked(arr, index, elem_size)
+}
+
+pub fn array_get_unchecked(arr: *const u8, index: usize, elem_size: usize) -> u64 {
     let data = arr_data(arr);
     unsafe {
         let slot = data.add(index.wrapping_mul(elem_size));

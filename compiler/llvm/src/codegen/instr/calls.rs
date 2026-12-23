@@ -4490,7 +4490,11 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     let offset = cx
                         .builder
-                        .build_int_mul(fid_lo, i64t.const_int(8, false), "clo_off")
+                        .build_int_mul(
+                            fid_lo,
+                            i64t.const_int(closure_table_stride_bytes(), false),
+                            "clo_off",
+                        )
                         .map_err(err)?;
                     let addr = cx.builder.build_int_add(tbl_base, offset, "clo_addr").map_err(err)?;
                     let elem = cx.builder.build_int_to_ptr(addr, ptr_t, "clo_ent").map_err(err)?;

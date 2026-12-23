@@ -1848,6 +1848,15 @@ pub unsafe extern "C" fn rnx_array_get(arr: *const u8, index: u64, elem_size: u6
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_array_get_unchecked(
+    arr: *const u8,
+    index: u64,
+    elem_size: u64,
+) -> u64 {
+    array_get_unchecked(arr, index as usize, elem_size as usize)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_release_array(
     arr: *mut u8,
     elem_size: u64,
