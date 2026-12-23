@@ -2752,3 +2752,82 @@ test fn namedParamWithOpaqueClassTwinEncodesAsHandleNotTagged() {
         pi = pi + 1;
     }
 }
+
+fn routedOrigin3dStructs(): Map<String, StructInfo> {
+    let structInfo = new StructInfo("WgpuOrigin3d", "crate::wgpu::Origin3d", ["wgpu", "Origin3d"], [], null, null, "", [], true);
+    let structs = new Map<String, StructInfo>();
+    structs.set("Origin3d", structInfo);
+    structs.set("crate::wgpu::Origin3d", structInfo);
+    return structs;
+}
+
+fn routedOrigin3dItems(extra: Array<RustItem>): Array<RustItem> {
+    let originFields: Array<NamedTy> = [new NamedTy("x", RnxTy.U32), new NamedTy("y", RnxTy.U32), new NamedTy("z", RnxTy.U32)];
+    let routed = item("Origin3d", "", "", RustItemKind.Struct);
+    routed.path = ["Origin3d"];
+    routed.rustDefPath = ["$external", "wgpu_types", "Origin3d"];
+    routed.routedPath = ["wgpu", "Origin3d"];
+    routed.itemId = "wgpu_types:0:1";
+    routed.shape = TypeShape.Struct([], originFields, true);
+    let defining = item("Origin3d", "", "", RustItemKind.Struct);
+    defining.path = ["wgpu_types", "Origin3d"];
+    defining.rustDefPath = ["$external", "wgpu_types", "geometry", "Origin3d"];
+    defining.itemId = "wgpu:0:2";
+    defining.shape = TypeShape.Struct([], originFields, true);
+    let defaultFn = item("default", "", "", RustItemKind.Function);
+    defaultFn.owner = "Origin3d";
+    defaultFn.path = ["wgpu_types", "Origin3d", "default"];
+    defaultFn.rustDefPath = ["$external", "wgpu_types", "Origin3d", "default"];
+    defaultFn.typedSignature = sig([], RnxTy.Named(["wgpu_types", "Origin3d"], []));
+    let items: Array<RustItem> = [routed, defining, defaultFn];
+    let ei = 0;
+    while ei < extra.length() {
+        items.push(extra[ei]);
+        ei = ei + 1;
+    }
+    return items;
+}
+
+test fn routedStructDoesNotAlsoRegisterDefiningPathOpaqueTwin() {
+    let collect = collectOpaques("wgpu", routedOrigin3dItems([]), routedOrigin3dStructs(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(collect.opaques.sortedKeys().length() == 0, "twin skipped all entries: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn routedStructTwinSkippedWithDefiningExternalsEntry() {
+    let externals = new Map<String, String>();
+    externals.set("Origin3d", "crate::wgpu_types::geometry::Origin3d");
+    let collect = collectOpaques("wgpu", routedOrigin3dItems([]), routedOrigin3dStructs(), new Map<String, EnumInfo>(), [], externals, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(collect.opaques.sortedKeys().length() == 0, "defining externals entry collapsed: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn routedStructTwinSkippedWithRoutedExternalsEntry() {
+    let externals = new Map<String, String>();
+    externals.set("Origin3d", "crate::wgpu::Origin3d");
+    let collect = collectOpaques("wgpu", routedOrigin3dItems([]), routedOrigin3dStructs(), new Map<String, EnumInfo>(), [], externals, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(collect.opaques.sortedKeys().length() == 0, "routed externals entry collapsed: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn routedStructTwinKeptWhenAppliedStaticsExist() {
+    let create = item("create", "", "", RustItemKind.Function);
+    create.owner = "Origin3d";
+    create.path = ["wgpu_types", "Origin3d", "create"];
+    create.typedSignature = sig([new NamedTy("x", RnxTy.U32)], RnxTy.Named(["wgpu_types", "Origin3d"], []));
+    let externals = new Map<String, String>();
+    externals.set("Origin3d", "crate::wgpu_types::geometry::Origin3d");
+    let collect = collectOpaques("wgpu", routedOrigin3dItems([create]), routedOrigin3dStructs(), new Map<String, EnumInfo>(), [], externals, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let found = false;
+    let keys = collect.opaques.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = collect.opaques.get(keys[ki]) as OpaqueInfo;
+        if info.rustPath == "crate::wgpu::Origin3d" {
+            found = true;
+        }
+        ki = ki + 1;
+    }
+    assert(found, "routed twin kept: " + collect.opaques.sortedKeys().join(", "));
+}

@@ -220,10 +220,12 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   payload-layout rank preference, assoc constraints), the
   fn-loop gate cluster (generic-impl monomorphs, trait-method
   drop with def-path and owner-id rescues, callback mixing,
-  method generic parameters), and the generic opaque
+  method generic parameters), the generic opaque
   specialization cluster (no-monomorph-binding report,
   duplicate-suffix collapse, and the unbound-generic destroy export
-  report and skip).
+  report and skip), and the routed-twin cluster (defining-path
+  twin skip, defining and routed externals entries, and
+  applied-statics retention).
 - `infer.rnx` - `infer.rs`: monomorph inference from rustdoc
   defaults and named implementors (`inferMonomorphs`), call-site
   inference over parsed `.rnx` sources (`inferFromRnxSources*`,
@@ -839,6 +841,67 @@ hit beyond the map-key chain, so
 (the test drives `lowerParam` directly through the exported
 `ParamState`). Perf bytes are unchanged at 1186513 and 220521.
 
+The routed and twin slice extends the probe with `routeshaped`,
+`routeref`, `routedtwin`, `routedtwinext`, `routedtwinroute`, and
+`routedtwinkeep` (66 mirrored fixtures, all byte-identical), a
+copy of the oracle probe crate in `target/abi19-out/oracle-probe/`,
+with dumps in `target/abi19-out/evidence-oracle/` and
+`target/abi19-out/evidence-rnx/`; the 60 prior fixture dumps
+regenerate byte-identical on both sides against the untouched
+`target/abi18-out/` baseline. The slice lands the routed rust_path
+arm and the routed-twin machinery from the oracle's collect loop.
+`routedPathFor` finds the routed path by item name, and
+`abiRoutedRustPath` renders the oracle's three forms: the
+generated-root `crate::` join, the module-prefixed
+`crate::<module>::` join for deeper routes, and the bare join. The
+arm takes precedence over the borrower arm at every landed site:
+the shaped alias and normal branches, the owner and ref clean-parts
+and rust_path arms, and the specialization rust_path arm. The twin
+machinery ports `applied_static_owners` (owners whose items are
+`new` or carry a first non-self parameter stay exempt from the
+twin skip), the twin candidate set (`abiTwinCandidatesOf`: the
+identity path, the joined path with two or more normalized
+segments, the `crate::`-prefixed routed and defining paths, and
+the alias join, sorted and deduplicated), the bucket-ordered first
+match (`firstTwinRustPathOf` over the additive
+`structNormLastOrd`, `structModuleLastOrd`, and `enumModuleLastOrd`
+buckets on `TypeIndexes`, mirroring the oracle's
+`first_normalized_path_match`), the lenient
+`sameRustTypePathOf` comparison (which strips the `_types`
+first-segment suffix, so `crate::wgpu_types::geometry::Origin3d`
+matches `crate::wgpu::Origin3d`), and `retainTwinExternals`, which
+drops from-config entries whose rust path matches the twin. The
+from-config externals pre-insert moves from `lowerAbiCore` into
+`collectOpaques` before the registration loop, matching the
+oracle's ordering that the retain and contains-key checks depend
+on; `rustdoc.rnx` calls `collectOpaques` with null externals and
+is unaffected. The twin gate lands in the owner pass (before the
+known-struct/known-enum skip) and the ref pass (after the
+struct-or-enum match, before the skip), and the
+`externals_match_is_twin` exemption lands at the ref-pass gate.
+The fixtures pin the behavior end to end: `routeshaped` registers
+the shaped non-public external under the generated-root form
+(`crate::wgpu::hal::FenceValue`); `routeref` registers the routed
+reference under the module-prefixed form
+(`crate::probe::wgpu::routemod::Handle`); `routedtwin` drops both
+the routed and the owner registration when the routed struct twin
+matches; `routedtwinext` shows the twin gate's retain dropping the
+from-config entry whose rust path matches the twin modulo `_types`
+normalization; `routedtwinroute` points the externals entry at the
+twin path itself and the retain drops it; `routedtwinkeep` adds a
+static `create`, so the owner joins `applied_static_owners`, the
+twin gate stays inert, the externals exemption waives the
+struct-or-enum skip, and both the from-config entry and the routed
+registration (`wgpu::Origin3d`) survive. Ported `#[cfg(test)]`
+cases added to `tests/abi.rnx`:
+`routedStructDoesNotAlsoRegisterDefiningPathOpaqueTwin`,
+`routedStructTwinSkippedWithDefiningExternalsEntry`,
+`routedStructTwinSkippedWithRoutedExternalsEntry`, and
+`routedStructTwinKeptWhenAppliedStaticsExist` (1:1 with the
+oracle tests over the shared routed Origin3d fixture builders).
+The file now carries 140 tests and the rustdep suite 423. Perf
+bytes are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1140,18 +1203,32 @@ Deferred to later Phase 7 slices, with their tests:
   pass covers every reachable owned item, so the harvest loop's owner
   push registers non-method owners too (associated functions and
   consts), deduped against the earlier registrations exactly as the
-  oracle's `out.contains_key` does. What stays unported around it:
-  the routed clean-parts arm and the routed-twin machinery (routing
-  stays with the workspace slice), the borrower-path and
-  defining-external rust_path arms (the plain branch uses the
-  clean-path join and the crate-rooted single-segment form), the
-  externals-lookup rust_path arm and the `externals_match_is_twin`
-  exemption (a struct or enum match skips without the twin
-  exemption), the trait and type-alias reason gates in the variant
-  loop, and the local-canonical rewrite
-  inside the specialization body (it stays module-plus-clean-path
-  there). The canonical/ambiguous/alias resolution, the
-  `defined_by_id` and `alias_reexports` plumbing, the `local_canonical`
+  oracle's `out.contains_key` does. The routed clean-parts and
+  rust_path arms are ported at the shaped alias and normal
+  branches, the owner and ref clean-parts and rust_path arms, and
+  the specialization rust_path arm, taking precedence over the
+  borrower arm at every site. The routed-twin machinery is ported
+  too (see the equivalence evidence above), with the twin gate in
+  the owner and ref passes and the `externals_match_is_twin`
+  exemption at the ref-pass gate. The borrower-path and
+  defining-external rust_path arms land at the shaped, owner, and
+  ref sites, and the trait and type-alias reason gates land at the
+  owner, ref, and specialization sites. What stays unported around
+  it: the externals-lookup rust_path arm (the registration chain
+  runs from the borrower arm straight to the local-canonical and
+  single-segment forms), the borrower multi-arm c/d forms, the
+  local-canonical rewrite inside the specialization body (it stays
+  module-plus-clean-path there), and narrowings around the landed
+  arms: the shaped pass carries no twin gate (all-public
+  ext-candidate items never reach the rnx shaped pass as harvest
+  entries, so the twin is unobservable in fixtures there), the
+  owner-pass known-struct/known-enum skip keeps its name-keyed
+  approximation without the twin exemption, ref-pass registrations
+  do not record the oracle's `(item_id, suffix)` by-id value, and
+  the bare-join routed form (routed root outside the generated
+  roots with two or fewer segments) stays unexercised in fixtures.
+  The canonical/ambiguous/alias resolution, the `defined_by_id`
+  and `alias_reexports` plumbing, the `local_canonical`
   rewrite (replacing the no-shape gate's name-keyed approximation),
   the `std_predefined_name` skip, and the item-id-keyed
   `external_type_ids` arm are ported; for harvested references the
@@ -1172,12 +1249,13 @@ Deferred to later Phase 7 slices, with their tests:
   and the `(item_id, suffix)` by-id value follows the same key. The
   external clean-parts and rust_path arms mirror the owner pass
   (module-free clean path, defining-crate single-segment form, plain
-  join). Remaining narrowing inside the specialization: the routed,
-  externals-lookup, defining-external, and borrower rust_path arms,
-  the local-canonical rewrite (stays module-plus-clean-path there),
-  the ambiguous-name qualified key, and the bitflags class-suffix
-  form. The method alias uses the resolved opaque class name but
-  falls back to the raw owner name for struct/enum owners whose rnx
+  join). Remaining narrowing inside the specialization: the
+  externals-lookup, defining-external, and borrower rust_path arms
+  (the routed arm landed with the twin slice), the local-canonical
+  rewrite (stays module-plus-clean-path there), the ambiguous-name
+  qualified key, and the bitflags class-suffix form. The method
+  alias uses the resolved opaque class name but falls back to the
+  raw owner name for struct/enum owners whose rnx
   name differs from the owner segment.
 - Borrowed struct results (`&Named` without a Copy/Clone trait
   record) are rejected with the generic marshalling reason,
@@ -1211,6 +1289,27 @@ Deferred to later Phase 7 slices, with their tests:
   oracle dump stays as structural evidence while the harness
   excludes the case; the unit test for the shape is skipped for
   the same reason.
+- The ref-pass externals lookup ships as an inline read over a
+  pre-built sorted key list instead of a helper function call:
+  calling `externalsLookupPath(externals, name)` as a function at
+  the deep harvest-loop site crashes the JIT with an
+  `rnx_free` size mismatch or hangs, on both the abi18 stable
+  binary and a fresh release build, while the interpreter passes
+  the same code in about two seconds. The inline shape
+  (`extKeyList` plus a direct `get` with a unique-suffix fallback)
+  passes in sub-millisecond time and keeps the oracle's
+  direct-or-unique-suffix lookup semantics, so the twin and gate
+  logic is unaffected. Like the two defects above, this is a
+  runtime/JIT issue in the parallel agent's territory, not a port
+  bug, and it is outside this package's edit scope.
+- The generic monomorph lowering builds its call path as
+  `crate::<module>[::<owner>]` only; the oracle's `call_path`
+  routed-path branch (the `crate::` join of the routed path minus
+  the trailing name) and its external-crate branch (the crate name
+  plus the definition path outside `$external`) stay unported,
+  along with the three `call_path` oracle tests. A routed generic
+  monomorph would lower a different call path than the oracle on
+  this narrowing.
 - The shim-import merge inside `requests_from_config` (`shim.rs`
   is a separate module outside the three 7b files) and the three
   `graph.rs` shim signature tests. Measurable effect: descriptor
