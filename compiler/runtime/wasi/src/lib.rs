@@ -1695,12 +1695,91 @@ pub unsafe extern "C" fn rnx_fs_rename_err(from: *const u8, to: *const u8) -> *m
     }
 }
 
+fn symlink_link_depth(link: &[u8]) -> usize {
+    let mut start = 0usize;
+    while start < link.len() && link[start] == b'/' {
+        start += 1;
+    }
+    let stripped = &link[start..];
+    let mut end = stripped.len();
+    while end > 0 && stripped[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end == 0 {
+        return 0;
+    }
+    let trimmed = &stripped[..end];
+    let dir_end = match trimmed.iter().rposition(|b| *b == b'/') {
+        Some(at) => at,
+        None => return 0,
+    };
+    let mut depth = 0usize;
+    let mut comp_start = 0usize;
+    while comp_start < dir_end {
+        let mut comp_end = comp_start;
+        while comp_end < dir_end && trimmed[comp_end] != b'/' {
+            comp_end += 1;
+        }
+        let comp = &trimmed[comp_start..comp_end];
+        if comp.is_empty() || comp == b"." {
+        } else if comp == b".." {
+            depth = depth.saturating_sub(1);
+        } else {
+            depth += 1;
+        }
+        comp_start = comp_end + 1;
+    }
+    depth
+}
+
+// Node preview1 rejects absolute symlink targets with EPERM. Re-root an
+// absolute target relative to the link directory so resolution matches the
+// hosted verbatim form; readlink then returns the stored relative form.
+fn stored_symlink_target(target: &[u8], link: &[u8]) -> Option<ByteBuf> {
+    if target.first() != Some(&b'/') {
+        return None;
+    }
+    let mut rest_start = 0usize;
+    while rest_start < target.len() && target[rest_start] == b'/' {
+        rest_start += 1;
+    }
+    let rest = &target[rest_start..];
+    let depth = symlink_link_depth(link);
+    let mut out = ByteBuf::new();
+    if rest.is_empty() {
+        if depth == 0 {
+            out.push_str(".");
+        } else {
+            for i in 0..depth {
+                if i > 0 {
+                    out.push_slice(b"/");
+                }
+                out.push_str("..");
+            }
+        }
+    } else {
+        for _ in 0..depth {
+            out.push_str("../");
+        }
+        out.push_slice(rest);
+    }
+    Some(out)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_symlink_err(target: *const u8, link: *const u8) -> *mut u8 {
     let target_bytes = str_bytes(target);
     let link_bytes = str_bytes(link);
     check_protected_write_bytes(link_bytes);
-    match wasi::symlink_path(target_bytes, link_bytes) {
+    let stored = stored_symlink_target(target_bytes, link_bytes);
+    let symlink_result = match &stored {
+        Some(buf) => wasi::symlink_path(buf.as_slice(), link_bytes),
+        None => wasi::symlink_path(target_bytes, link_bytes),
+    };
+    if let Some(mut buf) = stored {
+        buf.free();
+    }
+    match symlink_result {
         Ok(()) => alloc_str_bytes(b""),
         Err(errno) => {
             let mut msg = ByteBuf::new();
