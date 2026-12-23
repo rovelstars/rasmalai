@@ -1,15 +1,32 @@
 import fs from "@std/fs";
 import { Env } from "@std/env";
 import { Process } from "@std/process";
+import { sha256Hex } from "@std/crypto";
 import {
     CliInput,
     makeInput,
     runCli,
-    renderPlanForTest
+    renderPlanForTest,
+    runtimeArchivePath,
+    runtimeArchiveError,
+    archivePlanLines,
+    resolveScratchDir,
+    scratchDirError,
+    PublishPlan,
+    planPublish,
+    publishStaged
 } from "../lib";
 
 fn inputEnv(argv: Array<String>, envNames: Array<String>, envVals: Array<String>): CliInput {
     return new CliInput(argv, Env.cwd(), false, envNames, envVals, "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+}
+
+fn inputEnvCwd(argv: Array<String>, cwd: String, envNames: Array<String>, envVals: Array<String>): CliInput {
+    return new CliInput(argv, cwd, false, envNames, envVals, "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+}
+
+fn archiveEnvNames(): Array<String> {
+    return["RNX_SELFHOST_RUNTIME_ARCHIVE", "RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256"];
 }
 
 fn writeProtected(path: String, content: String): Void {
@@ -211,4 +228,107 @@ test fn colorAlwaysBogusStyledAndPlainUnstyled() {
     let help = runCli(makeInput(["rnx", "--color=always", "--help"], "."));
     assert(help.code == 0 && help.stdout.indexOf(esc + "[1m" + esc + "[95mUsage:" + esc + "[0m " + esc + "[36mrnx" + esc + "[0m " + esc + "[35m[OPTIONS]" + esc + "[0m") >= 0, "color help usage styled");
     assert(help.stdout.indexOf(esc + "[1m" + esc + "[95mCommands:" + esc + "[0m") >= 0, "color help commands header styled");
+}
+
+test fn runtimeArchiveUnsetAndPairingGate() {
+    let unset = makeInput(["rnx", "build"], ".");
+    assert(runtimeArchivePath(unset) == "" && runtimeArchiveError(unset) == "", "archive unset is a no-op");
+    assert(archivePlanLines(unset).length() == 0, "no plan lines when archive unset");
+    let hex64 = "0000000000000000000000000000000000000000000000000000000000000000";
+    let pathOnly = inputEnv(["rnx", "build"], ["RNX_SELFHOST_RUNTIME_ARCHIVE"], ["/tmp/libruntime_native.a"]);
+    assert(runtimeArchiveError(pathOnly).indexOf("must be set together") >= 0, "path without digest rejected: " + runtimeArchiveError(pathOnly));
+    let digestOnly = inputEnv(["rnx", "build"], ["RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256"], [hex64]);
+    assert(runtimeArchiveError(digestOnly).indexOf("must be set together") >= 0, "digest without path rejected");
+    let badDigest = inputEnv(["rnx", "build"], archiveEnvNames(), ["/tmp/libruntime_native.a", "xyz"]);
+    assert(runtimeArchiveError(badDigest).indexOf("64 hex") >= 0, "malformed digest rejected: " + runtimeArchiveError(badDigest));
+}
+
+test fn runtimeArchivePathValidationMatrix() {
+    let dir = scratchDir("archproj");
+    writeProtected(dir + "/Project.config", demoConfig());
+    let hex64 = "0000000000000000000000000000000000000000000000000000000000000000";
+    let relative = inputEnvCwd(["rnx", "build"], dir, archiveEnvNames(), ["rel/libruntime.a", hex64]);
+    assert(runtimeArchiveError(relative).indexOf("absolute path") >= 0, "relative archive rejected: " + runtimeArchiveError(relative));
+    let missing = inputEnvCwd(["rnx", "build"], dir, archiveEnvNames(), [dir + "/nope/libruntime.a", hex64]);
+    assert(runtimeArchiveError(missing).indexOf("is not a file") >= 0, "missing archive rejected: " + runtimeArchiveError(missing));
+    let rnxDest = inputEnvCwd(["rnx", "build"], dir, archiveEnvNames(), [dir + "/.rnx/libruntime.a", hex64]);
+    assert(runtimeArchiveError(rnxDest).indexOf("protected path") >= 0, ".rnx archive rejected: " + runtimeArchiveError(rnxDest));
+    let targetDest = inputEnvCwd(["rnx", "build"], dir, archiveEnvNames(), [dir + "/target/libruntime.a", hex64]);
+    assert(runtimeArchiveError(targetDest).indexOf("protected path") >= 0, "project target archive rejected: " + runtimeArchiveError(targetDest));
+    let manifestDest = inputEnvCwd(["rnx", "build"], dir, archiveEnvNames(), [dir + "/Project.config", hex64]);
+    assert(runtimeArchiveError(manifestDest).indexOf("protected path") >= 0, "manifest archive rejected");
+}
+
+test fn runtimeArchiveDigestVerifyAndHostBuild() {
+    let dir = scratchDir("archhost");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    return 0;\n}\n");
+    let archivePath = dir + "/libruntime_native.a";
+    writeText(archivePath, "fake-runtime-archive-bytes");
+    let digest = sha256Hex(fs.readBytes(archivePath).unwrap());
+    let names = ["RNX_SELFHOST_DRIVER", "RNX_SEAM_REQUEST_OUT", "RNX_SELFHOST_RUNTIME_ARCHIVE", "RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256"];
+    let reqPath = dir + "/request.txt";
+    let good = inputEnvCwd(["rnx", "build"], dir, names, ["1", reqPath, archivePath, digest]);
+    assert(runtimeArchiveError(good) == "", "valid archive passes: " + runtimeArchiveError(good));
+    let out = runCli(good);
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "host build with archive sentinel: " + out.code.toString() + " " + out.stderr);
+    let text = fs.readText(reqPath).unwrap();
+    assert(text.indexOf("runtime-archive=" + archivePath) >= 0, "request carries archive path: " + text);
+    assert(text.indexOf("runtime-archive-sha256=" + digest) >= 0, "request carries archive digest: " + text);
+    let flipped = (digest.slice(0, 1) == "0"? "1": "0") + digest.slice(1, digest.length());
+    let badReq = dir + "/bad-request.txt";
+    let bad = inputEnvCwd(["rnx", "build"], dir, names, ["1", badReq, archivePath, flipped]);
+    assert(runtimeArchiveError(bad).indexOf("hashes to " + digest) >= 0, "digest mismatch rejected: " + runtimeArchiveError(bad));
+    let badOut = runCli(bad);
+    assert(badOut.code == 2 && badOut.stderr.indexOf("hashes to") >= 0, "host build rejects bad digest: " + badOut.code.toString());
+    assert(!fs.exists(badReq), "rejected build emits no request");
+    let relReq = dir + "/rel-request.txt";
+    let rel = inputEnvCwd(["rnx", "build"], dir, names, ["1", relReq, "rel/libruntime.a", digest]);
+    let relOut = runCli(rel);
+    assert(relOut.code == 2 && relOut.stderr.indexOf("absolute path") >= 0, "host build rejects relative archive");
+    assert(!fs.exists(relReq), "relative archive emits no request");
+}
+
+test fn runtimeArchiveStageParity() {
+    let dir = scratchDir("archparity");
+    writeProtected(dir + "/Project.config", demoConfig());
+    let archivePath = dir + "/libruntime_native.a";
+    writeText(archivePath, "parity-archive");
+    let digest = sha256Hex(fs.readBytes(archivePath).unwrap());
+    let stage1Style = inputEnvCwd(["rnx", "build"], dir, ["RNX_SELFHOST_RUNTIME_ARCHIVE", "RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256", "TMPDIR"], [archivePath, digest, "/tmp"]);
+    let stage2Style = inputEnvCwd(["rnx", "build"], dir, ["TMPDIR", "RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256", "RNX_SELFHOST_RUNTIME_ARCHIVE"], ["/tmp", digest, archivePath]);
+    assert(runtimeArchiveError(stage1Style) == "" && runtimeArchiveError(stage2Style) == "", "both lanes validate identically");
+    assert(runtimeArchivePath(stage1Style) == runtimeArchivePath(stage2Style), "both lanes resolve the same archive path");
+    let planA = renderPlanForTest(stage1Style);
+    let planB = renderPlanForTest(stage2Style);
+    assert(planA == planB, "both lanes render the same plan: " + planA + " vs " + planB);
+    assert(planA.indexOf("runtime-archive=" + archivePath) >= 0, "parity plan carries archive");
+}
+
+test fn scratchDirResolutionAndPublish() {
+    let dir = scratchDir("archscratch");
+    writeProtected(dir + "/Project.config", demoConfig());
+    let unset = inputEnvCwd(["rnx", "build"], dir, [], []);
+    assert(resolveScratchDir(unset, "t1") == "/tmp/rnx-selfhost-t1", "default scratch base: " + resolveScratchDir(unset, "t1"));
+    assert(scratchDirError(unset, "t1") == "", "default scratch ok");
+    let relative = inputEnvCwd(["rnx", "build"], dir, ["TMPDIR"], ["rel-tmp"]);
+    assert(resolveScratchDir(relative, "t1") == "" && scratchDirError(relative, "t1").indexOf("absolute") >= 0, "relative TMPDIR rejected");
+    let inTarget = inputEnvCwd(["rnx", "build"], dir, ["TMPDIR"], [dir + "/target"]);
+    assert(resolveScratchDir(inTarget, "t1") == "" && scratchDirError(inTarget, "t1").indexOf("protected") >= 0, "TMPDIR under project target rejected: " + scratchDirError(inTarget, "t1"));
+    let inProject = inputEnvCwd(["rnx", "build"], dir, ["TMPDIR"], [dir]);
+    assert(resolveScratchDir(inProject, "t1") == "" && scratchDirError(inProject, "t1").indexOf("outside the project") >= 0, "TMPDIR inside project rejected: " + scratchDirError(inProject, "t1"));
+    let dotTag = inputEnvCwd(["rnx", "build"], dir, ["TMPDIR"], ["/tmp"]);
+    assert(resolveScratchDir(dotTag, "../escape") == "", "traversal tag rejected");
+    let scratch = resolveScratchDir(dotTag, "pub1");
+    fs.mkdirAll(scratch);
+    let staged = scratch + "/out.bin";
+    writeText(staged, "built-bytes");
+    assert(planPublish(staged, dir + "/target/out.bin", dir) == null, "protected publish destination refused");
+    assert(planPublish(staged, dir + "/.rnx/out.bin", dir) == null, ".rnx publish destination refused");
+    let dest = scratch + "/published.bin";
+    let plan = planPublish(staged, dest, dir);
+    assert(plan != null, "valid publish plan accepted");
+    assert(publishStaged(plan as PublishPlan), "publish succeeds");
+    assert(fs.readText(dest).unwrap() == "built-bytes", "published content");
+    assert(!fs.exists(staged), "staged file moved");
 }

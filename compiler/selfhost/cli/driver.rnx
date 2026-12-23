@@ -12,6 +12,7 @@ import {
     OptSpec
 } from "./spec";
 import fs from "@std/fs";
+import { sha256Hex } from "@std/crypto";
 import { findProjectRoot } from "../modules/lib";
 import {
     CliOutcome,
@@ -118,6 +119,216 @@ fn hasEnvInput(input: CliInput, key: String): Bool {
 fn hostMode(input: CliInput): Bool {
     let v = envOfInput(input, "RNX_SELFHOST_DRIVER");
     return v == "1" || v == "true";
+}
+
+fn runtimeArchivePath(input: CliInput): String {
+    return envOfInput(input, "RNX_SELFHOST_RUNTIME_ARCHIVE");
+}
+
+fn runtimeArchiveDigest(input: CliInput): String {
+    return envOfInput(input, "RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256");
+}
+
+fn foldCodeAscii(c: Int): Int {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+fn eqFoldAscii(a: String, b: String): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if foldCodeAscii(a.charCodeAt(i)) != foldCodeAscii(b.charCodeAt(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn isHex64(text: String): Bool {
+    if text.length() != 64 {
+        return false;
+    }
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pathSegmentsOf(path: String): Array<String> {
+    let parts = path.split("/");
+    let segs: Array<String> = [];
+    let i = 0;
+    while i < parts.length {
+        if parts[i].length() > 0 && parts[i] != "." {
+            segs.push(parts[i]);
+        }
+        i = i + 1;
+    }
+    return segs;
+}
+
+fn isProtectedDestination(path: String, cwd: String): Bool {
+    let abs = path;
+    if !abs.startsWith("/") {
+        abs = cwd + "/" + path;
+    }
+    let segs = pathSegmentsOf(abs);
+    if segs.length() > 0 {
+        let last = segs[segs.length() - 1];
+        if eqFoldAscii(last, "Project.config") || eqFoldAscii(last, "Project.deplock") {
+            return true;
+        }
+    }
+    let i = 0;
+    while i < segs.length() {
+        let seg = segs[i];
+        if eqFoldAscii(seg, ".git") || eqFoldAscii(seg, ".rnx") {
+            return true;
+        }
+        if eqFoldAscii(seg, "target") {
+            let prefix = "";
+            let j = 0;
+            while j < i {
+                prefix = prefix + "/" + segs[j];
+                j = j + 1;
+            }
+            if prefix.length() == 0 {
+                prefix = "/";
+            }
+            if findProjectRoot(prefix) != null {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn runtimeArchiveError(input: CliInput): String {
+    let path = runtimeArchivePath(input);
+    let digest = runtimeArchiveDigest(input);
+    if path.length() == 0 && digest.length() == 0 {
+        return "";
+    }
+    if path.length() == 0 || digest.length() == 0 {
+        return "error: RNX_SELFHOST_RUNTIME_ARCHIVE and RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256 must be set together; the explicit dev-lane runtime archive is never an embedded-default substitute\n";
+    }
+    if !isHex64(digest) {
+        return "error: RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256 must be 64 hex characters: `" + digest + "`\n";
+    }
+    if !path.startsWith("/") {
+        return "error: RNX_SELFHOST_RUNTIME_ARCHIVE must be an absolute path: `" + path + "`\n";
+    }
+    if isProtectedDestination(path, input.cwd) {
+        return "error: RNX_SELFHOST_RUNTIME_ARCHIVE names a protected path: `" + path + "`\n";
+    }
+    if !fs.isFile(path) {
+        return "error: RNX_SELFHOST_RUNTIME_ARCHIVE is not a file: `" + path + "`\n";
+    }
+    let bytes = fs.readBytes(path);
+    if bytes.isErr() {
+        return "error: cannot read RNX_SELFHOST_RUNTIME_ARCHIVE `" + path + "`\n";
+    }
+    let actual = sha256Hex(bytes.unwrap());
+    if !eqFoldAscii(actual, digest) {
+        return "error: RNX_SELFHOST_RUNTIME_ARCHIVE `" + path + "` hashes to " + actual + ", expected " + digest + " (RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256)\n";
+    }
+    return "";
+}
+
+fn archivePlanLines(input: CliInput): Array<String> {
+    let path = runtimeArchivePath(input);
+    if path.length() == 0 {
+        return[];
+    }
+    return["runtime-archive=" + path, "runtime-archive-sha256=" + runtimeArchiveDigest(input)];
+}
+
+fn scratchDirError(input: CliInput, tag: String): String {
+    if tag.length() == 0 || tag.indexOf("/") >= 0 || tag.indexOf("..") >= 0 {
+        return "error: invalid selfhost scratch tag: `" + tag + "`\n";
+    }
+    let base = envOfInput(input, "TMPDIR");
+    if base.length() == 0 {
+        base = "/tmp";
+    }
+    if !base.startsWith("/") {
+        return "error: TMPDIR must be an absolute path for selfhost scratch staging: `" + base + "`\n";
+    }
+    let dir = joinRootPath(base, "rnx-selfhost-" + tag);
+    if isProtectedDestination(dir, input.cwd) {
+        return "error: selfhost scratch directory is a protected path: `" + dir + "`\n";
+    }
+    if input.cwd.startsWith("/") {
+        let cwdAbs = input.cwd;
+        if dir == cwdAbs || dir.startsWith(cwdAbs + "/") {
+            return "error: selfhost scratch directory must be outside the project directory: `" + dir + "`\n";
+        }
+    }
+    return "";
+}
+
+fn resolveScratchDir(input: CliInput, tag: String): String {
+    if scratchDirError(input, tag).length() > 0 {
+        return "";
+    }
+    let base = envOfInput(input, "TMPDIR");
+    if base.length() == 0 {
+        base = "/tmp";
+    }
+    return joinRootPath(base, "rnx-selfhost-" + tag);
+}
+
+export class PublishPlan {
+    let stagedPath: String;
+    let destPath: String;
+
+    init(stagedPath: String, destPath: String) {
+        this.stagedPath = stagedPath;
+        this.destPath = destPath;
+    }
+}
+
+fn planPublish(stagedPath: String, destPath: String, cwd: String): PublishPlan? {
+    if stagedPath.length() == 0 || destPath.length() == 0 {
+        return null;
+    }
+    if stagedPath == destPath {
+        return null;
+    }
+    if isProtectedDestination(destPath, cwd) {
+        return null;
+    }
+    if !fs.isFile(stagedPath) {
+        return null;
+    }
+    return new PublishPlan(stagedPath, destPath);
+}
+
+// Rename is the atomic publish; the copy fallback crosses filesystems and is not atomic.
+fn publishStaged(plan: PublishPlan): Bool {
+    let renamed = fs.rename(plan.stagedPath, plan.destPath);
+    if renamed.isOk() {
+        return true;
+    }
+    let copied = fs.copy(plan.stagedPath, plan.destPath, .Overwrite);
+    if copied.isErr() {
+        return false;
+    }
+    let removed = fs.remove(plan.stagedPath);
+    return removed.isOk();
 }
 
 fn emitHostRequest(input: CliInput, req: HostRequest): CliOutcome {
@@ -248,8 +459,18 @@ fn planBuild(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
     if resolveNoProject(parsed, input.cwd, "path") {
         return noProjectOutcome();
     }
+    let archErr = runtimeArchiveError(input);
+    if archErr.length() > 0 {
+        return new CliOutcome(2, "", archErr);
+    }
     let mode = modeOf("build", hasOpt(parsed, "debug"));
     let lines = ["mode=" + mode, "profile=" + mode, "entry=" + optWithDefault(parsed, "entry", "Main")];
+    let archLines = archivePlanLines(input);
+    let ai = 0;
+    while ai < archLines.length() {
+        lines.push(archLines[ai]);
+        ai = ai + 1;
+    }
     let rest = planLines(parsed, leaf);
     let i = 0;
     while i < rest.length() {
@@ -279,7 +500,17 @@ fn planRun(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
     if resolveNoProject(parsed, input.cwd, "path") {
         return noProjectOutcome();
     }
+    let archErr = runtimeArchiveError(input);
+    if archErr.length() > 0 {
+        return new CliOutcome(2, "", archErr);
+    }
     let lines = ["mode=run", "profile=run", "backend=" + backend, "opt-level=" + optLevel];
+    let archLines = archivePlanLines(input);
+    let ai = 0;
+    while ai < archLines.length() {
+        lines.push(archLines[ai]);
+        ai = ai + 1;
+    }
     let rest = planLines(parsed, leaf);
     let i = 0;
     while i < rest.length() {
@@ -475,6 +706,12 @@ fn renderPlanForTest(input: CliInput): String {
     let leaf = result.leaf as CmdSpec;
     let mode = modeOf(leaf.path, hasOpt(parsed, "debug"));
     let lines = ["mode=" + mode, "profile=" + mode];
+    let archLines = archivePlanLines(input);
+    let ai = 0;
+    while ai < archLines.length() {
+        lines.push(archLines[ai]);
+        ai = ai + 1;
+    }
     let rest = planLines(parsed, leaf);
     let i = 0;
     while i < rest.length() {

@@ -30,6 +30,9 @@ fn Main(): Int {
         "RNX_MESH",
         "RNX_SELFHOST_DRIVER",
         "RNX_SEAM_REQUEST_OUT",
+        "RNX_SELFHOST_RUNTIME_ARCHIVE",
+        "RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256",
+        "TMPDIR",
         "NO_COLOR",
         "TERM",
         "CLICOLOR"];

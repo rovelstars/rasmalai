@@ -10,7 +10,16 @@ export {
     CliInput,
     makeInput,
     runCli,
-    renderPlanForTest
+    renderPlanForTest,
+    runtimeArchivePath,
+    runtimeArchiveError,
+    archivePlanLines,
+    isProtectedDestination,
+    resolveScratchDir,
+    scratchDirError,
+    PublishPlan,
+    planPublish,
+    publishStaged
 } from "./driver";
 export {
     CliOutcome,
