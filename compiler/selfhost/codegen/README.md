@@ -81,8 +81,9 @@ escaping throw sets the pending slot and returns zero. Catch bindings
 own their payloads: the emitter clears them after explicit release,
 releases overwritten bindings, and drops remaining bindings on
 function exit. Object throws retain the pointer before tagging it.
-Tracked `ObjNew` object slots release the source reference on explicit
-`Release` or function exit. Local catch edges keep those slots live
+Tracked object slots release their reference on explicit `Release` or
+function exit, except when the reference is returned to the caller.
+Local catch edges keep those slots live
 until a LIR release or exit; releasing all of them on a local catch
 edge would drop values the handler can still read. The entry path
 releases an uncaught object after reporting it. The runtime report
@@ -145,7 +146,7 @@ landed is a loud `E108` naming the instruction and its class.
 | --- | --- | --- |
 | Const Int/UInt/Bool/Null/Str | T | landed |
 | Const Float | M | landed for F32/F64 bits |
-| Copy, Cast (scalar, same-width) | T | landed; heap/Any/float-width copies deferred (M) |
+| Copy, Cast (scalar, same-width) | T | landed; object `Copy` supported for proven fresh call moves; other heap/Any/float-width copies deferred (M) |
 | Arith int Add/Sub/Mul/BitAnd/BitOr/BitXor/Shl/Shr/Zshr | T | landed |
 | Arith Div/Mod int + unsigned | T | landed with LLVM zero/overflow semantics |
 | Fma, Convert | M | landed for scalar float widths and signed/unsigned 64-bit integer conversions |
@@ -167,7 +168,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Call Value, Call Dyn, Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
-| Retain/Release/ReleaseAs/ReleaseField | M | `Release` for owned catch bindings and tracked `ObjNew` object slots; general ARC dispatch deferred |
+| Retain/Release/ReleaseAs/ReleaseField | M | `Release` for owned catch bindings and tracked object slots; general ARC dispatch deferred |
 | ArrayNew/Push/Pop/Len/Get/Set | R | deferred |
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
@@ -247,23 +248,25 @@ ELF `section` and power-of-two `align` are honored.
   leave a detached `BrErr` with an invalid target. Supporting abnormal
   exit from a defer needs a control-flow representation and a rule for
   which exit wins when a defer interrupts an active return or throw.
-2. General ARC needs ownership analysis before emission. The current
-   slot list can drop zero or one owned reference per slot because
-   only `ObjNew` writes those slots. Copies need a per-site decision
-   to transfer or retain, plus release of the overwritten reference
-   where the destination owns it. A slot that can contain a borrow
-   on one path and an owned reference on another needs path-specific
-   cleanup or a runtime ownership bit. Call results need a fresh vs.
-   borrowed summary across functions, including when discarded;
-   checked calls also need ownership to follow the success edge.
-   Indirect writes need alias provenance before replacing or clearing
-   an owned value. LLVM gets per-site overwrite and copy decisions
-   and callee freshness from `lir::temp_sweep::release_old_sites`.
-   Port or export that analysis before expanding the slot list. No
-   broader ARC subset is enabled; direct object results fail with
-   `Call(object result)`. Other throwing targets and heap call slots
-   still need dispatch or ABI work. Source-level bare `throw;`
-   currently lowers as `Throw` of the catch binding.
+2. The emitter runs `lir.releaseOldSites` on the final module when a
+   direct, unchecked object-returning call is followed by a `Copy`.
+   It admits the pair when the callee is fresh and the copy moves a
+   single-use temporary into a non-parameter slot. The overwrite fact
+   calls for releasing the old reference before replacing it. Functions
+   with defers also release before replacing because deferred writes
+   are outside the per-site state. The staged CLI classifier still
+   routes heap call results and heap copies away from this emitter.
+   Checked or discarded object results, retaining and alias copies,
+   borrowed object returns, indirect writes and heap field ARC remain
+   deferred. Source-level bare `throw;` currently lowers as `Throw` of
+   the catch binding.
+
+   **Local `Throw` cleanup timing:** like `BrErr`, local `Throw`
+   preserves tracked slots through the handler. The stock backend
+   drops try-local objects before the direct `Throw` handler.
+   `arc_local_throw` expects `0`, then `8` from this emitter; the stock
+   backend prints `8`, then `8`. Both destroy the object once. Escaping
+   throws clean up before the caller's handler.
 3. Switch dispatch is covered. Arm bodies still defer heap enum payloads
    and narrowing that requires an owning `Any` cast or object retain.
 4. Mixed-width `Copy`/`Cast`, foreign calls and multi-class SysV ABI
