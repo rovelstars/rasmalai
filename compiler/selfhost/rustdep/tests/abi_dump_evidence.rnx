@@ -34,6 +34,7 @@ import {
     AbiSnapshot,
     AbiState,
     AbiUnsupportedItem,
+    BitFlagsAccessor,
     BitFlagsInfo,
     BridgeFn,
     EnumInfo,
@@ -139,6 +140,13 @@ fn genericBoxItem(): RustItem {
     en.shape = TypeShape.Enum(["T"], [new EnumVariant("Empty", []), new EnumVariant("Value", [named("T")])], new Map<String, Array<String>>());
     en.path = ["Box"];
     return en;
+}
+
+fn bitflagsPermItem(): RustItem {
+    let st = item("Perm", "struct Perm", "Permissions.", RustItemKind.Struct, null, null);
+    st.shape = TypeShape.BitFlags([], RnxTy.U32, ["READ", "WRITE"]);
+    st.path = ["Perm"];
+    return st;
 }
 
 fn q(s: String): String {
@@ -583,7 +591,7 @@ fn flagsDumpLines(map: Map<String, BitFlagsInfo>): Array<String> {
         parts.push("F " + q(keys[i]) + " rust_path=" + q(v.rustPath) + " bits=" + bitsDebug(v.bits) + " accessors=" + v.accessors.length().toString() + "\n");
         let ai = 0;
         while ai < v.accessors.length() {
-            parts.push("FA " + q(v.accessors[ai]) + "\n");
+            parts.push("FA " + q(v.accessors[ai].name) + "\n");
             ai = ai + 1;
         }
         i = i + 1;
@@ -629,7 +637,7 @@ fn stateFlagsText(): String {
     parts.push("=== stateflags ===\n");
     let state = new AbiState();
     let map = new Map<String, BitFlagsInfo>();
-    let accessors: Array<String> = ["read"];
+    let accessors: Array<BitFlagsAccessor> = [new BitFlagsAccessor("read", "read", "rnx_probe_read", "rustProbeRead")];
     map.set("crate::probe::Flags", new BitFlagsInfo("crate::probe::Flags", RnxTy.U32, accessors));
     setSeededBitflags(state, map);
     let l1 = flagsDumpLines(seededBitflagsSnapshot(state));
@@ -1230,6 +1238,9 @@ fn declCasesFor(which: String): Array<RustItem> {
     if which == "declgeneric" {
         return[genericBoxItem()];
     }
+    if which == "declbitflags" {
+        return[bitflagsPermItem()];
+    }
     return[];
 }
 
@@ -1246,7 +1257,7 @@ test fn abiDeclEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["declstruct", "declenum", "decldefault", "decltuple", "declgeneric", "declshape", "declharvest", "declcat2mixed"];
+    const caseNames: Array<String> = ["declstruct", "declenum", "decldefault", "decltuple", "declgeneric", "declshape", "declharvest", "declcat2mixed", "declbitflags"];
     let ci = 0;
     while ci < caseNames.length() {
         let caseName = caseNames[ci];

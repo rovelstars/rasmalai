@@ -219,6 +219,7 @@ export {
 export {
     AbiSlot,
     AbiUnsupportedItem,
+    BitFlagsAccessor,
     BitFlagsInfo,
     StructConversion,
     TaggedVariant,

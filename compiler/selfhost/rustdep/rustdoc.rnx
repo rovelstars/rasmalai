@@ -108,6 +108,7 @@ import {
 } from "./types";
 import {
     AbiUnsupportedItem,
+    BitFlagsAccessor,
     BitFlagsInfo,
     BridgeFn,
     EnumInfo,
@@ -2939,11 +2940,11 @@ fn filterLoweringExports(lowering: BridgeLowering, symbols: Array<String>): Void
                 info2.hasDefaultCtor = false;
             }
             if info2.bitflags != null {
-                let keptAccessors: Array<String> = [];
+                let keptAccessors: Array<BitFlagsAccessor> = [];
                 let accs = (info2.bitflags as BitFlagsInfo).accessors;
                 let ai = 0;
                 while ai < accs.length() {
-                    if keepAliases.has(accs[ai]) {
+                    if keepAliases.has(accs[ai].alias) {
                         keptAccessors.push(accs[ai]);
                     }
                     ai = ai + 1;

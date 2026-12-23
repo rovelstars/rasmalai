@@ -24,6 +24,7 @@ import {
     AbiSnapshot,
     AbiSlot,
     AbiState,
+    BitFlagsAccessor,
     BitFlagsInfo,
     BridgeFn,
     TypeIdentity,
@@ -93,6 +94,7 @@ import {
     structLeafIsAmbiguousOf,
     findOpaquePathHitHintOf,
     facadeSpecializationUnsupported,
+    typeDeclarations,
     TupleResultInfo
 } from "../abi";
 import {
@@ -107,7 +109,8 @@ import {
     ImplBound,
     implTraitTy,
     tupleKey2,
-    tupleKey3
+    tupleKey3,
+    tyText
 } from "../types";
 import {
     tupleResultDeclarationsOf
@@ -848,7 +851,7 @@ test fn callSiteHintsSnapshotSequence() {
 test fn seededBitflagsForLookupPaths() {
     let state = new AbiState();
     let map = new Map<String, BitFlagsInfo>();
-    map.set("crate::probe::Flags", new BitFlagsInfo("crate::probe::Flags", RnxTy.U32, ["read"]));
+    map.set("crate::probe::Flags", new BitFlagsInfo("crate::probe::Flags", RnxTy.U32, [new BitFlagsAccessor("read", "read", "rnx_probe_read", "rustProbeRead")]));
     map.set("Short", new BitFlagsInfo("crate::short::Short", RnxTy.U8, []));
     map.set("vendor::Long", new BitFlagsInfo("vendor::Long", RnxTy.U16, []));
     setSeededBitflags(state, map);
@@ -3472,6 +3475,32 @@ test fn seededBitflagsSkipTheShapedSite() {
     let collect = collectOpaques("probe", [shaped], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, state, null);
     assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
     assert(collect.opaques.sortedKeys().length() == 0, "seeded shaped item skipped: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn collectStructsPopulatesBitflagsInfo() {
+    let perm = item("Perm", "struct Perm", "Permissions.", RustItemKind.Struct);
+    perm.shape = TypeShape.BitFlags([], RnxTy.U32, ["READ", "WRITE"]);
+    perm.path = ["Perm"];
+    let pair = collectStructs("probe", [perm], [], new Map<String, EnumInfo>());
+    assert(pair.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(pair.unsupported));
+    let permInfo = pair.structs.get("Perm");
+    assert(permInfo != null, "Perm key: " + pair.structs.sortedKeys().join(", "));
+    let info = permInfo as StructInfo;
+    assert(info.bitflags != null, "bitflags info present");
+    let bf = info.bitflags as BitFlagsInfo;
+    assert(bf.rustPath == "crate::probe::Perm", "rust path: " + bf.rustPath);
+    assert(tyText(bf.bits) == "U32", "bits: " + tyText(bf.bits));
+    assert(bf.accessors.length() == 2, "accessor count: " + bf.accessors.length().toString());
+    let first = bf.accessors[0];
+    assert(first.name == "READ" && first.rustName == "READ" && first.symbol == "rnx_probe_Perm_READ" && first.alias == "rustProbePermREAD", "first accessor: " + first.name + " " + first.symbol + " " + first.alias);
+    let second = bf.accessors[1];
+    assert(second.name == "WRITE" && second.symbol == "rnx_probe_Perm_WRITE" && second.alias == "rustProbePermWRITE", "second accessor: " + second.name + " " + second.symbol + " " + second.alias);
+    assert(pair.structs.has("crate::probe::Perm"), "rust path key: " + pair.structs.sortedKeys().join(", "));
+    let decls = typeDeclarations(pair.structs, new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>(), []);
+    assert(decls.contains("export struct Perm \{"), "decl struct: " + decls);
+    assert(decls.contains("static fn READ(): Int"), "decl READ: " + decls);
+    assert(decls.contains("unsafe \{ result = rustProbePermREAD() }"), "decl alias: " + decls);
+    assert(decls.contains("static fn default_(): Perm \{"), "decl default: " + decls);
 }
 
 test fn mediaStateSkipsTheOwnerSite() {

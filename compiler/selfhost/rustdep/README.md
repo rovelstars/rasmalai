@@ -221,11 +221,14 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   body: the Option header, the struct loop with the default-ctor
   decode branch, the Tuple_ struct harvest, the declared enum
   groups with generic-variant field types, and the harvested
-  enum emission) with its harvest and known-set helpers. The
+  enum emission) with its harvest and known-set helpers, plus the
+  bitflags struct branch: the collect-side population
+  (`collectBitflagsEntries` with the accessor records and the
+  bitflags `StructInfo` entries in `collectStructs`) and the decl
+  emission behind the enum/opaque guard. The
   collision-disambiguation and opaque-field-upgrade pre-passes
-  and the bitflags struct branch stay deferred (see
-  Deviations); the fixtures are collision-free, so the
-  pre-passes are no-ops there.
+  stay deferred (see Deviations); the fixtures are collision-free,
+  so the pre-passes are no-ops there.
 - `wrapper.rnx` - the legacy C export lowering from
   `wrapper.rs`: signature-string classification, `CExport`
   records, `bridgeCExports`, and `wrapperRnxSource` text
@@ -1304,6 +1307,25 @@ branch stays deferred with the collect side never populating it. The file
 now carries 200 tests and the rustdep suite 484. Perf bytes are unchanged
 at 11076, 519560, 1186513, 220521, and 1484010.
 
+The bitflags declaration slice lands the collect-side population and
+the struct decl branch. `BitFlagsInfo.accessors` become four-field
+records (name, rust name, symbol, alias) mirroring the oracle
+`BitFlagsAccessor`; `collectBitflagsEntries` mirrors the oracle
+`collect_bitflags_entries` (path dedup, name-collision counts, the
+two-segment qualifier, and the `rnx_` symbol and `rust` alias
+forms); `collectStructs` installs the empty-field bitflags
+`StructInfo` entries under the oracle key set; and
+`typeDeclarations` emits the accessor `static fn` bodies and the
+`default_` member behind the enum/opaque guard. The rustdoc
+pruning site retains accessors by alias like the oracle
+`prune_unkept_declarations`. The probe gains `declbitflags` (132
+mirrored fixtures; the 123 prior cat3 and 8 decl dumps regenerate
+byte-identical). The pre-fix state shows the bitflags item absent
+from the struct map entirely. A port-side unit test pins the
+collect population and the decl text. The file now carries 201
+tests and the rustdep suite 485. Perf bytes are unchanged at
+11076, 519560, 1186513, 220521, and 1484010.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1522,8 +1544,7 @@ Deferred to later Phase 7 slices, with their tests:
   the workspace-registry canonicalization and routing
   that the selfhost config model does not carry, the
   `type_declarations` collision-disambiguation and opaque-field-upgrade
-  pre-passes, and the bitflags struct declaration branch
-  (`facadeSpecializationUnsupported` is ported as a validation
+  pre-passes (`facadeSpecializationUnsupported` is ported as a validation
   function; its rustdoc pipeline call site stays deferred). One narrowing
   stays inside the landed adapter path: for a generic function
   whose parameters are also callback-bound, hint tuples align

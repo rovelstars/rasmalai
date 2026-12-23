@@ -95,12 +95,26 @@ export class AbiUnsupportedItem {
     }
 }
 
+export class BitFlagsAccessor {
+    let name: String;
+    let rustName: String;
+    let symbol: String;
+    let alias: String;
+
+    init(name: String, rustName: String, symbol: String, alias: String) {
+        this.name = name;
+        this.rustName = rustName;
+        this.symbol = symbol;
+        this.alias = alias;
+    }
+}
+
 export class BitFlagsInfo {
     let rustPath: String;
     let bits: RnxTy;
-    let accessors: Array<String>;
+    let accessors: Array<BitFlagsAccessor>;
 
-    init(rustPath: String, bits: RnxTy, accessors: Array<String>) {
+    init(rustPath: String, bits: RnxTy, accessors: Array<BitFlagsAccessor>) {
         this.rustPath = rustPath;
         this.bits = bits;
         this.accessors = accessors;
@@ -5477,6 +5491,118 @@ export class StructsPair {
     }
 }
 
+fn bitFlagsBitsOf(shape: TypeShape): RnxTy? {
+    switch shape {
+        case.BitFlags(_, bits, _): return bits;
+        default: return null;
+    }
+}
+
+fn bitFlagsFlagsOf(shape: TypeShape): Array<String> {
+    switch shape {
+        case.BitFlags(_, _, flags): return flags;
+        default: return[];
+    }
+}
+
+export class BitFlagsEntry {
+    let item: RustItem;
+    let rnxName: String;
+    let pathParts: Array<String>;
+    let info: BitFlagsInfo;
+
+    init(item: RustItem, rnxName: String, pathParts: Array<String>, info: BitFlagsInfo) {
+        this.item = item;
+        this.rnxName = rnxName;
+        this.pathParts = pathParts;
+        this.info = info;
+    }
+}
+
+export class BitFlagsCollect {
+    let map: Map<String, BitFlagsInfo>;
+    let entries: Array<BitFlagsEntry>;
+
+    init(map: Map<String, BitFlagsInfo>, entries: Array<BitFlagsEntry>) {
+        this.map = map;
+        this.entries = entries;
+    }
+}
+
+fn collectBitflagsEntries(module: String, items: Array<RustItem>): BitFlagsCollect {
+    let stem = module.replaceAll("::", "_");
+    let nameCounts = new Map<String, Set<String>>();
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        i = i + 1;
+        if !item.reachable || hasPlatformImpl(item) {
+            continue;
+        }
+        if item.shape != null && shapeTagOf(item.shape as TypeShape) == 1 {
+            let paths = itemPubPaths(module, item);
+            let set = nameCounts.get(item.name);
+            if set == null {
+                set = new Set<String>();
+                nameCounts.set(item.name, set);
+            }
+            (set as Set<String>).add(paths.rustPath);
+        }
+    }
+    let map = new Map<String, BitFlagsInfo>();
+    let entries: Array<BitFlagsEntry> = [];
+    let seenPaths = new Set<String>();
+    let j = 0;
+    while j < items.length() {
+        let item = items[j];
+        j = j + 1;
+        if !item.reachable || hasPlatformImpl(item) {
+            continue;
+        }
+        if item.shape == null || shapeTagOf(item.shape as TypeShape) != 1 {
+            continue;
+        }
+        let shape = item.shape as TypeShape;
+        let bits = bitFlagsBitsOf(shape);
+        if bits == null {
+            continue;
+        }
+        let flags = bitFlagsFlagsOf(shape);
+        let paths = itemPubPaths(module, item);
+        let basePath = paths.rustPath;
+        let trailing = "::" + item.name;
+        let rustPath = basePath.endsWith(trailing) || basePath == item.name? basePath: basePath + trailing;
+        if seenPaths.has(rustPath) {
+            continue;
+        }
+        seenPaths.add(rustPath);
+        let nameSet = nameCounts.get(item.name);
+        let ambiguous = nameSet != null && (nameSet as Set<String>).len() > 1;
+        let qualifier = qualifierOf(paths.parts);
+        let rnxName = ambiguous && qualifier.length() != 0? safeRnxName(item.name) + qualifier: safeRnxName(item.name);
+        let accessors: Array<BitFlagsAccessor> = [];
+        let fi = 0;
+        while fi < flags.length() {
+            let rustName = flags[fi];
+            accessors.push(new BitFlagsAccessor(rnxIdent(rustName), rustName, "rnx_" + stem + "_" + rnxName + "_" + rustName, "rust" + rnxTypeName(stem) + rnxTypeName(rnxName) + rnxTypeName(rustName)));
+            fi = fi + 1;
+        }
+        let info = new BitFlagsInfo(rustPath, bits as RnxTy, accessors);
+        if !ambiguous {
+            map.set(item.name, info);
+        }
+        map.set(rustPath, info);
+        map.set(rnxName, info);
+        let joined = paths.parts.join("::");
+        if joined.contains("::") {
+            map.set(joined, info);
+            map.set("crate::" + joined, info);
+        }
+        entries.push(new BitFlagsEntry(item, rnxName, paths.parts, info));
+    }
+    return new BitFlagsCollect(map, entries);
+}
+
 fn collectStructs(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, enums: Map<String, EnumInfo>): StructsPair {
     let out = new Map<String, StructInfo>();
     let unsupported: Array<AbiUnsupportedItem> = [];
@@ -5509,6 +5635,23 @@ fn collectStructs(module: String, items: Array<RustItem>, monomorphs: Array<Arra
             structPathsSeen.add(seenKey);
             let count = structCounts.get(item.name) ?? 0;
             structCounts.set(item.name, count + 1);
+        }
+    }
+    let bitflagsCollect = collectBitflagsEntries(module, items);
+    let ei = 0;
+    while ei < bitflagsCollect.entries.length() {
+        let entry = bitflagsCollect.entries[ei];
+        ei = ei + 1;
+        let structInfo = new StructInfo(entry.rnxName, entry.info.rustPath, copyList(entry.pathParts), [], null, entry.info, entry.item.doc, [], itemHasDefault(entry.item));
+        if !out.has(entry.item.name) && bitflagsCollect.map.has(entry.item.name) {
+            out.set(entry.item.name, structInfo);
+        }
+        let joined = entry.pathParts.join("::");
+        out.set(entry.rnxName, structInfo);
+        out.set(structInfo.rustPath, structInfo);
+        if joined.contains("::") {
+            out.set(joined, structInfo);
+            out.set("crate::" + joined, structInfo);
         }
     }
     let loweredVariants = new Set<String>();
@@ -23778,6 +23921,27 @@ fn typeDeclarations(structs: Map<String, StructInfo>, enums: Map<String, EnumInf
             continue;
         }
         emittedStructs.add(info.rnxName);
+        if info.bitflags != null {
+            if enums.has(info.rnxName) || opaques.has(info.rnxName) {
+                ki = ki + 1;
+                continue;
+            }
+            if info.doc.length() != 0 {
+                out = out + docsToRnx(info.doc);
+            }
+            out = out + "export struct " + info.rnxName + " \{\n";
+            let bf = info.bitflags as BitFlagsInfo;
+            let ai = 0;
+            while ai < bf.accessors.length() {
+                let acc = bf.accessors[ai];
+                out = out + "    static fn " + acc.name + "(): Int \{\n        let result = 0\n        unsafe \{ result = " + acc.alias + "() }\n        return result\n    }\n";
+                ai = ai + 1;
+            }
+            out = out + "    static fn default_(): " + info.rnxName + " \{\n        return " + info.rnxName + "()\n    }\n";
+            out = out + "}\n\n";
+            ki = ki + 1;
+            continue;
+        }
         if info.doc.length() != 0 {
             out = out + docsToRnx(info.doc);
         }
