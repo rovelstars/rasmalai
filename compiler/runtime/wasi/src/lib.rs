@@ -2082,8 +2082,8 @@ pub unsafe extern "C" fn __rnx_sync_evict(id: i64) {
 const SCHED_TASK_CAP: usize = 1024;
 const SCHED_READY_CAP: usize = 1024;
 static mut SCHED_TASKS: [(i64, u64, bool, bool); SCHED_TASK_CAP] = [(0, 0, false, false); SCHED_TASK_CAP];
-static mut SCHED_READY: [(i64, u64, u64, i64, i64, bool); SCHED_READY_CAP] =
-    [(0, 0, 0, 0, 0, false); SCHED_READY_CAP];
+static mut SCHED_READY: [(i64, u64, u64, i64, i64, bool, i64, i64, u64); SCHED_READY_CAP] =
+    [(0, 0, 0, 0, 0, false, 0, 0, 0); SCHED_READY_CAP];
 static mut SCHED_READY_LEN: usize = 0;
 static mut NEXT_SCHED_ID: i64 = 1;
 
@@ -2136,13 +2136,23 @@ fn sched_task_pending(task: i64) -> bool {
     table.iter().any(|entry| entry.3 && entry.0 == task)
 }
 
-fn sched_ready_push(task: i64, box_ptr: u64, value: u64, err: i64, error: i64, arity3: bool) {
+fn sched_ready_push(
+    task: i64,
+    box_ptr: u64,
+    value: u64,
+    err: i64,
+    error: i64,
+    arity3: bool,
+    pool_id: i64,
+    pool_handle: i64,
+    ret_tag: u64,
+) {
     let len = sched_ready_len();
     if len >= SCHED_READY_CAP {
         fail("scheduler ready table full");
     }
     let ready = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_READY) };
-    ready[len] = (task, box_ptr, value, err, error, arity3);
+    ready[len] = (task, box_ptr, value, err, error, arity3, pool_id, pool_handle, ret_tag);
     unsafe { core::ptr::addr_of_mut!(SCHED_READY_LEN).write(len + 1) };
 }
 
@@ -2151,7 +2161,7 @@ fn sched_signal_task(task: i64, value: u64, err: i64, error: i64) -> i64 {
         return -1;
     };
     sched_retain_value(value);
-    sched_ready_push(task, box_ptr, value, err, error, arity3);
+    sched_ready_push(task, box_ptr, value, err, error, arity3, 0, 0, 0);
     0
 }
 
@@ -2262,7 +2272,7 @@ fn sched_timer_take_due() -> Option<(i64, u64, i64, u64)> {
 fn sched_promote_due() {
     while let Some((task, value, err, _)) = sched_timer_take_due() {
         match sched_task_take(task) {
-            Some((box_ptr, _)) => sched_ready_push(task, box_ptr, value, err, 0, false),
+            Some((box_ptr, _)) => sched_ready_push(task, box_ptr, value, err, 0, false, 0, 0, 0),
             None => sched_release_value(value),
         }
     }
@@ -2356,7 +2366,7 @@ pub unsafe extern "C" fn __rnx_sched_poke() -> i64 {
     1
 }
 
-fn sched_ready_pop() -> Option<(u64, u64, i64, i64, bool)> {
+fn sched_ready_pop() -> Option<(u64, u64, i64, i64, bool, i64, u64)> {
     let len = sched_ready_len();
     if len == 0 {
         return None;
@@ -2369,7 +2379,7 @@ fn sched_ready_pop() -> Option<(u64, u64, i64, i64, bool)> {
         i += 1;
     }
     unsafe { core::ptr::addr_of_mut!(SCHED_READY_LEN).write(len - 1) };
-    Some((head.1, head.2, head.3, head.4, head.5))
+    Some((head.1, head.2, head.3, head.4, head.5, head.7, head.8))
 }
 
 #[unsafe(no_mangle)]
@@ -2377,9 +2387,22 @@ pub unsafe extern "C" fn __rnx_sched_drain(max: i64) -> i64 {
     let mut count = 0i64;
     while count < max {
         sched_promote_due();
-        let Some((box_ptr, value, err, error, with_error)) = sched_ready_pop() else {
+        let Some((box_ptr, value, err, error, with_error, pool_handle, ret_tag)) = sched_ready_pop()
+        else {
             break;
         };
+        if pool_handle != 0 {
+            let argv = [value];
+            let argc = if err != 0 { 1 } else { 0 };
+            sched_retain_value(value);
+            let out = sched_closure_invoke_many(box_ptr as *mut u8, argv.as_ptr(), argc);
+            unsafe { rnx_closure_release(box_ptr as *mut u8) };
+            sched_release_value(value);
+            let boxed = unsafe { rnx_any_box(ret_tag, out) };
+            pool_store_result(pool_handle, boxed);
+            count += 1;
+            continue;
+        }
         let argv = [value, err as u64, error as u64];
         let argc = if with_error { 3 } else { 2 };
         // Callbacks borrow the delivered word and may store it (a
@@ -2444,6 +2467,192 @@ pub unsafe extern "C" fn __rnx_sched_wait_activity(timeout_ms: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_future_cancel(_id: i64) -> i64 {
     -1
+}
+
+const POOL_CAP: usize = 64;
+static mut POOLS: [(i64, i64, bool); POOL_CAP] = [(0, 0, false); POOL_CAP];
+const POOL_RESULT_CAP: usize = 512;
+static mut POOL_RESULTS: [(i64, u64, bool); POOL_RESULT_CAP] = [(0, 0, false); POOL_RESULT_CAP];
+
+fn pool_store_result(handle: i64, boxed: u64) {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(POOL_RESULTS) };
+    for entry in table.iter_mut() {
+        if !entry.2 {
+            *entry = (handle, boxed, true);
+            return;
+        }
+    }
+    let mut i = 1usize;
+    while i < POOL_RESULT_CAP {
+        table[i - 1] = table[i];
+        i += 1;
+    }
+    table[POOL_RESULT_CAP - 1] = (handle, boxed, true);
+}
+
+fn pool_drop_queued(id: i64) {
+    let len = sched_ready_len();
+    let ready = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_READY) };
+    let mut write_at = 0usize;
+    let mut read_at = 0usize;
+    while read_at < len {
+        let entry = ready[read_at];
+        if entry.7 != 0 && entry.6 == id {
+            unsafe {
+                rnx_closure_release(entry.1 as *mut u8);
+            }
+            sched_release_value(entry.2);
+        } else {
+            ready[write_at] = entry;
+            write_at += 1;
+        }
+        read_at += 1;
+    }
+    unsafe { core::ptr::addr_of_mut!(SCHED_READY_LEN).write(write_at) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_init(id: i64, workers: i64) {
+    let want = workers.max(1);
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(POOLS) };
+    for entry in table.iter_mut() {
+        if entry.2 && entry.0 == id {
+            if entry.1 != want {
+                entry.1 = want;
+                pool_drop_queued(id);
+            }
+            return;
+        }
+    }
+    for entry in table.iter_mut() {
+        if !entry.2 {
+            *entry = (id, want, true);
+            return;
+        }
+    }
+    fail("thread pool table full");
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_submit_closure(
+    id: i64,
+    bbox: u64,
+    arg: i64,
+    has_arg: i64,
+    ret_tag: u64,
+) -> u32 {
+    if bbox == 0 {
+        return 0;
+    }
+    unsafe { rnx_retain(bbox as *mut u8) };
+    let handle = sched_next_id();
+    sched_retain_value(arg as u64);
+    sched_ready_push(handle, bbox, arg as u64, has_arg, 0, false, id, handle, ret_tag);
+    handle as u32
+}
+
+const CHANNEL_ITEM_CAP: usize = 4096;
+static mut CHANNEL_ITEMS: [(i64, u64, bool); CHANNEL_ITEM_CAP] = [(0, 0, false); CHANNEL_ITEM_CAP];
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_send_obj(id: i64, ptr: *mut u8, _size: i64, _dtor: u32) {
+    if !ptr.is_null() {
+        unsafe { rnx_retain(ptr) };
+    }
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(CHANNEL_ITEMS) };
+    for entry in table.iter_mut() {
+        if !entry.2 {
+            *entry = (id, ptr as u64, true);
+            return;
+        }
+    }
+    fail("sync channel table full");
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_recv(id: i64) -> i64 {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(CHANNEL_ITEMS) };
+    for index in 0..CHANNEL_ITEM_CAP {
+        if table[index].2 && table[index].0 == id {
+            let word = table[index].1;
+            let mut i = index + 1;
+            while i < CHANNEL_ITEM_CAP {
+                table[i - 1] = table[i];
+                i += 1;
+            }
+            table[CHANNEL_ITEM_CAP - 1] = (0, 0, false);
+            return word as i64;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_os_cpu_count() -> i64 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_string_slice(s: *const u8, start: i64, end: i64) -> *mut u8 {
+    let text = unsafe { core::str::from_utf8_unchecked(str_bytes(s)) };
+    let total = text.chars().count() as i64;
+    let lo = start.clamp(0, total) as usize;
+    let hi = end.clamp(0, total) as usize;
+    if lo >= hi {
+        return alloc_str_bytes(b"");
+    }
+    let mut start_b = text.len();
+    let mut end_b = text.len();
+    let mut ci = 0usize;
+    for (b, _) in text.char_indices() {
+        if ci == lo {
+            start_b = b;
+        }
+        if ci == hi {
+            end_b = b;
+            break;
+        }
+        ci += 1;
+    }
+    if ci < hi {
+        end_b = text.len();
+    }
+    if start_b > end_b {
+        start_b = end_b;
+    }
+    alloc_str_bytes(&text.as_bytes()[start_b..end_b])
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_string_split(s: *const u8, needle: *const u8) -> *mut u8 {
+    let text = unsafe { core::str::from_utf8_unchecked(str_bytes(s)) };
+    let nd = unsafe { core::str::from_utf8_unchecked(str_bytes(needle)) };
+    let out = array_new(0, 8);
+    if out.is_null() {
+        return out;
+    }
+    if nd.is_empty() {
+        let mut buf = [0u8; 4];
+        for c in text.chars() {
+            let part = alloc_str_bytes(c.encode_utf8(&mut buf).as_bytes());
+            array_push(out, part as u64, 8);
+        }
+        return out;
+    }
+    let mut start = 0usize;
+    for (i, _) in text.match_indices(nd) {
+        let part = alloc_str_bytes(&text.as_bytes()[start..i]);
+        array_push(out, part as u64, 8);
+        start = i + nd.len();
+    }
+    let part = alloc_str_bytes(&text.as_bytes()[start..]);
+    array_push(out, part as u64, 8);
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_array_pop(arr: *mut u8, elem_size: i64) -> i64 {
+    array_pop(arr, elem_size.max(0) as usize) as i64
 }
 
 const TAG_GENREF: u64 = 9;
@@ -3835,8 +4044,67 @@ fn err_for_path(head: &str, path: &[u8], tail: &str) -> *mut u8 {
     out
 }
 
+fn push_errno_text(msg: &mut ByteBuf, errno: i32) {
+    msg.push_str(wasi::errno_text(errno));
+    let host = match errno {
+        1 => 7,
+        2 => 13,
+        6 => 11,
+        8 => 9,
+        20 => 17,
+        21 => 14,
+        22 => 27,
+        28 => 22,
+        29 => 5,
+        31 => 21,
+        32 => 40,
+        33 => 24,
+        37 => 36,
+        44 => 2,
+        48 => 12,
+        51 => 28,
+        52 => 38,
+        54 => 20,
+        55 => 39,
+        58 => 95,
+        63 => 1,
+        64 => 32,
+        68 => 34,
+        69 => 30,
+        70 => 29,
+        75 => 18,
+        other => other,
+    };
+    msg.push_str(" (os error ");
+    let neg = host < 0;
+    let mut num = host.unsigned_abs();
+    let mut digits = [0u8; 10];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (num % 10) as u8;
+        num /= 10;
+        if num == 0 {
+            break;
+        }
+    }
+    if neg {
+        msg.push_str("-");
+    }
+    msg.push_slice(&digits[at..]);
+    msg.push_str(")");
+}
+
 fn err_for_path_errno(head: &str, path: &[u8], errno: i32) -> *mut u8 {
-    err_for_path(head, path, wasi::errno_text(errno))
+    let mut msg = ByteBuf::new();
+    msg.push_str(head);
+    msg.push_slice(b"`");
+    msg.push_lossy(path);
+    msg.push_slice(b"`: ");
+    push_errno_text(&mut msg, errno);
+    let out = alloc_str_bytes(msg.as_slice());
+    msg.free();
+    out
 }
 
 fn read_all_fd(fd: i32) -> Result<ByteBuf, i32> {
@@ -4558,7 +4826,7 @@ pub unsafe extern "C" fn rnx_fs_rename_err(from: *const u8, to: *const u8) -> *m
             msg.push_str("` to `");
             msg.push_lossy(to_bytes);
             msg.push_str("`: ");
-            msg.push_str(wasi::errno_text(errno));
+            push_errno_text(&mut msg, errno);
             let out = alloc_str_bytes(msg.as_slice());
             msg.free();
             out
@@ -4659,7 +4927,7 @@ pub unsafe extern "C" fn rnx_fs_symlink_err(target: *const u8, link: *const u8) 
             msg.push_str("` to `");
             msg.push_lossy(link_bytes);
             msg.push_str("`: ");
-            msg.push_str(wasi::errno_text(errno));
+            push_errno_text(&mut msg, errno);
             let out = alloc_str_bytes(msg.as_slice());
             msg.free();
             out
@@ -5538,7 +5806,7 @@ fn err_from_to(head: &str, from: &[u8], to: &[u8], errno: i32) -> *mut u8 {
     msg.push_str("` to `");
     msg.push_lossy(to);
     msg.push_str("`: ");
-    msg.push_str(wasi::errno_text(errno));
+    push_errno_text(&mut msg, errno);
     let out = alloc_str_bytes(msg.as_slice());
     msg.free();
     out
