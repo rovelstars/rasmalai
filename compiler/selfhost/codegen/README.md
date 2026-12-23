@@ -157,7 +157,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Concat | R | landed (`rnx_string_concat`) |
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
-| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; other heap stores deferred |
+| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; heap stores admit in defer functions under the same fresh receiver rules when no defer body reads or writes the receiver or the incoming source; other heap stores deferred |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
 | EnumNew, StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
@@ -461,6 +461,28 @@ ELF `section` and power-of-two `align` are honored.
   parameter return); the corpus expectations follow the LIR ordering,
   as in the other documented deviations. Loads inside defer bodies
   remain loud: body emission carries no load plan.
+
+   A concrete object store also admits in a function with defers, under
+   the same fresh receiver rules (entry-block `ObjNew` receiver, direct
+   or through one adjacent move, proven-null field, destructor field
+   drop), when no defer body reads or writes the receiver slot or the
+   incoming source slot. A defer body that reads the receiver field
+   reads the receiver slot, so it stays loud, as does a body that
+   passes the receiver or the source to a call. The store still plans
+   only in block 0; a defer function may span blocks through a `BrErr`
+   or `Throw` edge with the receiver written in block 0. Lowered return
+   and throw paths carry no swept receiver `Release`: the drain runs
+   first (`Ret` cleanup, or `Throw` cleanup after its drain) and that
+   cleanup is the release, as for a defer-function load destination
+   with no swept release. The `arc_field_store_defer_before`,
+   `arc_field_store_defer_error` and `arc_field_store_defer_throw`
+   cases cover registration before the store, a checked failure
+   draining to depth zero before the catch handler with the field
+   already published, and an explicit throw after the store. Stock
+   traces show the same premature holder marker family (the throw
+   case also skips the drain), so the expectations follow the LIR
+   ordering. Stores inside defer bodies remain loud: body emission
+   carries no store plan.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.

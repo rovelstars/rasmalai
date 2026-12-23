@@ -81,6 +81,24 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
                 let withoutDrop = emitDumpText(direct.replace("  ReleaseField span=0..0 obj=%0 field=0 local=false\n", ""));
                 assert(!withoutDrop.ok && withoutDrop.error.contains("E108: codegen: deferred instruction SetField"), name + " requires a destructor field drop");
     }
+    if name == "arc_field_store_defer_before" {
+        let bodyRead = emitDumpText(text.replace("body=[Call span=0..0 dsts=[] err=- target=Fn(2) args=[]]",
+            "body=[Call span=0..0 dsts=[] err=- target=Fn(4) args=[%1]]"));
+            assert(!bodyRead.ok && bodyRead.error.contains("E108: codegen: deferred instruction"), name + " rejects a defer body reading the receiver");
+            let bodyWrite = emitDumpText(text.replace("body=[Call span=0..0 dsts=[] err=- target=Fn(2) args=[]]",
+                "body=[Const span=0..0 dst=%4 lit=Null]"));
+                assert(!bodyWrite.ok && bodyWrite.error.contains("E108: codegen: deferred instruction"), name + " rejects a defer body writing the source");
+    }
+    if name == "arc_field_store_defer_error" {
+        let bodyRead = emitDumpText(text.replace("Call span=0..0 dsts=[] err=- target=Fn(2) args=[]]",
+            "Call span=0..0 dsts=[] err=- target=Fn(4) args=[%1]]"));
+            assert(!bodyRead.ok && bodyRead.error.contains("E108: codegen: deferred instruction"), name + " rejects a defer body reading the receiver");
+    }
+    if name == "arc_field_store_defer_throw" {
+        let bodyRead = emitDumpText(text.replace("body=[Call span=0..0 dsts=[] err=- target=Fn(2) args=[]]",
+            "body=[Call span=0..0 dsts=[] err=- target=Fn(4) args=[%1]]"));
+            assert(!bodyRead.ok && bodyRead.error.contains("E108: codegen: deferred instruction"), name + " rejects a defer body reading the receiver");
+    }
     if name == "arc_field_load_param" {
         let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%2 src=%1\n", ""));
         assert(!noMove.ok && noMove.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects a load temp with no move copy");
@@ -197,6 +215,9 @@ test fn corpusEmitsAllCases() {
         "arc_checked_arg_combo",
         "arc_checked_arg_mixed",
         "arc_field_store_fresh_receiver",
+        "arc_field_store_defer_before",
+        "arc_field_store_defer_error",
+        "arc_field_store_defer_throw",
         "arc_field_load_param",
         "arc_field_load_tracked",
         "arc_field_load_return",

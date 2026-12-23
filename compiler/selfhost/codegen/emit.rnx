@@ -3180,6 +3180,35 @@ class Emitter {
         objNameOf(d.fields[field].ty) != objNameOf(this.localTy(f, value)) || !this.fieldDropExists(d, field) {
             return;
         }
+        if this.deferBodies.length() != 0 {
+            let db = 0;
+            while db < this.deferBodies.length() {
+                let flat = flattenInstrs(this.deferBodies[db]);
+                let reads: Array<Int> = [];
+                let writes: Array<Int> = [];
+                let fi = 0;
+                while fi < flat.length() {
+                    instrReads(flat[fi], reads);
+                    instrDsts(flat[fi], writes);
+                    fi = fi + 1;
+                }
+                let r = 0;
+                while r < reads.length() {
+                    if reads[r] == obj || reads[r] == value {
+                        return;
+                    }
+                    r = r + 1;
+                }
+                let w = 0;
+                while w < writes.length() {
+                    if writes[w] == obj || writes[w] == value {
+                        return;
+                    }
+                    w = w + 1;
+                }
+                db = db + 1;
+            }
+        }
         let release = false;
         let j = ii + 1;
         while j < instrs.length() {
@@ -3192,7 +3221,8 @@ class Emitter {
             }
             j = j + 1;
         }
-        if !release {
+        // With defers the exit cleanup after the drain is the receiver release; lowered return and throw paths carry no swept Release.
+        if !release && this.deferBodies.length() == 0 {
             return;
         }
         // A read before the store could escape a filled receiver; reads after it cannot change the proven-null field.
@@ -3203,6 +3233,9 @@ class Emitter {
                 case.ObjNew(_, dst, klass, size):
                 if klass == ci && size == 16 + d.fields.length() * 8 {
                     if dst == obj {
+                        if !this.ownsObjectLocal(obj) {
+                            this.objectDrops.push(obj);
+                        }
                         plan[ii] = ARC_FIELD_STORE;
                         return;
                     }
@@ -3234,7 +3267,8 @@ class Emitter {
     }
 
     fn planFieldStores(f: Function, plans: Array<Array<Int>>): Void {
-        if f.blocks.length() != 1 || this.deferBodies.length() != 0 {
+        // Stores plan only in block 0; a defer function may span blocks (BrErr and Throw edges) with the receiver still written in block 0.
+        if f.blocks.length() == 0 || (f.blocks.length() != 1 && this.deferBodies.length() == 0) {
             return;
         }
         let instrs = f.blocks[0].instrs;
