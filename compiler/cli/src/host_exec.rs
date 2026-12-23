@@ -59,6 +59,21 @@ pub fn driver_selected() -> bool {
     driver_selected_from(std::env::var(SELECT_ENV).ok().as_deref())
 }
 
+pub const RUNTIME_ARCHIVE_ENV: &str = "RNX_SELFHOST_RUNTIME_ARCHIVE";
+pub const RUNTIME_ARCHIVE_SHA256_ENV: &str = "RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256";
+
+pub fn runtime_archive_lane_from(archive: Option<&str>, digest: Option<&str>) -> bool {
+    matches!(archive, Some(value) if !value.is_empty())
+        && matches!(digest, Some(value) if !value.is_empty())
+}
+
+fn runtime_archive_lane() -> bool {
+    runtime_archive_lane_from(
+        std::env::var(RUNTIME_ARCHIVE_ENV).ok().as_deref(),
+        std::env::var(RUNTIME_ARCHIVE_SHA256_ENV).ok().as_deref(),
+    )
+}
+
 pub struct DriverFacts {
     pub binary_path: String,
     pub stdlib_kind: String,
@@ -123,6 +138,31 @@ fn restore_env(key: &str, previous: Option<String>) {
     }
 }
 
+// The spawn allowlist is process-global; this window runs pre-gate on the
+// stock main path, so clearing on drop restores the unrestricted default
+// and the stock locked gate re-decides user code afterwards.
+struct SpawnGrantGuard {
+    active: bool,
+}
+
+impl SpawnGrantGuard {
+    fn new(active: bool) -> Self {
+        if active {
+            let csv = b"cc";
+            runtime::native::rnx_set_spawn_allowlist(csv.as_ptr(), csv.len());
+        }
+        Self { active }
+    }
+}
+
+impl Drop for SpawnGrantGuard {
+    fn drop(&mut self) {
+        if self.active {
+            runtime::native::rnx_clear_spawn_restriction();
+        }
+    }
+}
+
 pub fn run_embedded_driver(
     entry_override: Option<&Path>,
     argv: &[String],
@@ -177,6 +217,7 @@ pub fn run_embedded_driver(
     let cfg = CompileConfig::default();
     let prefer = frontend::native::NativePrefer::from_env();
     frontend::fetch::suppress_local_override_warnings(true);
+    let spawn_grant = SpawnGrantGuard::new(runtime_archive_lane());
     let result = run_files_cfg(
         &entry.to_string_lossy(),
         "Main",
@@ -187,6 +228,7 @@ pub fn run_embedded_driver(
         prefer,
     );
     frontend::fetch::suppress_local_override_warnings(false);
+    drop(spawn_grant);
     restore_env(SELECT_ENV, previous_select);
     restore_env(REQUEST_ENV, previous_request);
     if pin_vendor.is_some() {
@@ -257,6 +299,17 @@ mod tests {
                 ("--entry".to_string(), "<x>".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn runtime_archive_lane_requires_both_envs() {
+        assert!(runtime_archive_lane_from(Some("/tmp/libruntime.a"), Some("abc123")));
+        assert!(!runtime_archive_lane_from(Some("/tmp/libruntime.a"), None));
+        assert!(!runtime_archive_lane_from(None, Some("abc123")));
+        assert!(!runtime_archive_lane_from(None, None));
+        assert!(!runtime_archive_lane_from(Some(""), Some("abc123")));
+        assert!(!runtime_archive_lane_from(Some("/tmp/libruntime.a"), Some("")));
+        assert!(!runtime_archive_lane_from(Some(""), Some("")));
     }
 
     #[test]
