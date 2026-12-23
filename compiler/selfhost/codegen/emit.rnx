@@ -3339,7 +3339,7 @@ class Emitter {
     }
 
     // A loop-body store block may sit in a cycle only behind a dominating header entered from outside the cycle, with no receiver release in the body or any ancestor; the first execution then releases a null old field and later executions release the previous iteration's share.
-    fn loopStoreProven(f: Function, bi: Int, obj: Int, dom: DominatorTree): Bool {
+    fn loopStoreProven(f: Function, bi: Int, obj: Int, value: Int, dom: DominatorTree): Bool {
         let header = -1;
         let b = 0;
         while b < f.blocks.length() {
@@ -3393,11 +3393,93 @@ class Emitter {
             }
             b = b + 1;
         }
+        if !this.loopErrorEdgeProven(f, bi, obj, value, ancestors) {
+            return false;
+        }
+        return true;
+    }
+
+    // A BrErr leaving the iteration must not reach the store block again, and its path must release the iteration source or reach a Ret/Throw exit whose cleanup drops the tracked source slot; a receiver release on a block that can still reach the store block would drop the holder mid-loop.
+    fn loopErrorEdgeProven(f: Function, bi: Int, obj: Int, value: Int, ancestors: Array<Bool>): Bool {
+        let b = 0;
+        while b < f.blocks.length() {
+            if b == bi || ancestors[b] {
+                switch f.blocks[b].term {
+                    case.BrErr(_, _, catch0, _, _, _):
+                    if catch0 < 0 || catch0 >= f.blocks.length() {
+                        return false;
+                    }
+                    let seen: Array<Bool> = [];
+                    let s = 0;
+                    while s < f.blocks.length() {
+                        seen.push(false);
+                        s = s + 1;
+                    }
+                    let srcReleased = false;
+                    let hasExit = false;
+                    let queue: Array<Int> = [catch0];
+                    let head = 0;
+                    while head < queue.length() {
+                        let cur = queue[head];
+                        head = head + 1;
+                        if cur == bi || seen[cur] {
+                            if cur == bi {
+                                return false;
+                            }
+                            continue;
+                        }
+                        seen[cur] = true;
+                        let instrs = f.blocks[cur].instrs;
+                        let i = 0;
+                        while i < instrs.length() {
+                            switch instrs[i] {
+                                case.Release(_, relObj, _):
+                                if relObj == value {
+                                    srcReleased = true;
+                                }
+                                if relObj == obj && ancestors[cur] {
+                                    return false;
+                                }
+                                pass;
+                                default:
+                                pass;
+                            }
+                            i = i + 1;
+                        }
+                        switch f.blocks[cur].term {
+                            case.Ret(_):
+                            hasExit = true;
+                            pass;
+                            case.Throw(_, _, _):
+                            hasExit = true;
+                            pass;
+                            default:
+                            pass;
+                        }
+                        let targets = termTargets(f.blocks[cur].term);
+                        let t = 0;
+                        while t < targets.length() {
+                            if targets[t] >= 0 && targets[t] < f.blocks.length() && !seen[targets[t]] {
+                                queue.push(targets[t]);
+                            }
+                            t = t + 1;
+                        }
+                    }
+                    if !srcReleased && !hasExit {
+                        return false;
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+            }
+            b = b + 1;
+        }
         return true;
     }
 
     // A later store block must be entered once, with one receiver write whose block dominates the store block, one same-field store site, and no receiver read outside the store and non-local releases; a second site would rewrite a non-null field.
-    fn laterStoreProven(f: Function, bi: Int, ii: Int, obj: Int, field: Int, d: ClassDesc): Int {
+    fn laterStoreProven(f: Function, bi: Int, ii: Int, obj: Int, field: Int, value: Int, d: ClassDesc): Int {
         if !this.hasSingleIncomingEdge(f, bi) {
             return -1;
         }
@@ -3475,7 +3557,7 @@ class Emitter {
         if !dom.dominates(writeBlock, bi) {
             return -1;
         }
-        if inCycle && !this.loopStoreProven(f, bi, obj, dom) {
+        if inCycle && !this.loopStoreProven(f, bi, obj, value, dom) {
             return -1;
         }
         return writeBlock;
@@ -3552,7 +3634,7 @@ class Emitter {
         }
         let writeBlock = 0;
         if bi > 0 {
-            writeBlock = this.laterStoreProven(f, bi, ii, obj, field, d);
+            writeBlock = this.laterStoreProven(f, bi, ii, obj, field, value, d);
             if writeBlock < 0 {
                 return;
             }

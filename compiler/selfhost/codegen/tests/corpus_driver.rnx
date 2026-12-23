@@ -289,6 +289,8 @@ test fn corpusEmitsAllCases() {
         "arc_field_store_loop_0iter",
         "arc_field_store_loop_2iter",
         "arc_field_store_loop_return",
+        "arc_field_store_loop_checked_fail1",
+        "arc_field_store_loop_checked_fail2",
         "arc_field_load_param",
         "arc_field_load_tracked",
         "arc_field_load_return",

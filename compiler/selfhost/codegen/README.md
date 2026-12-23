@@ -565,8 +565,29 @@ ELF `section` and power-of-two `align` are honored.
    `arc_field_store_loop_0iter`, `arc_field_store_loop_2iter` and
    `arc_field_store_loop_return` cases cover a loop that never runs,
    a two-iteration loop, and an early return inside the body.
-   Nested loop bodies, multi-incoming store blocks, and a checked
-   call in the body that can fail before the loop exits stay loud.
+   Nested loop bodies and multi-incoming store blocks stay loud.
+
+   A checked call in the body after the store also admits when its
+   error edge leaves the iteration. The `BrErr` catch path must not
+   reach the store block again, must not release the receiver in a
+   block that can still reach the store block, and must release the
+   iteration source or reach a `Ret` or `Throw` exit whose cleanup
+   drops the tracked source slot. Stock lowering places the source
+   release in the checked-success block, so the error path relies on
+   the exit cleanup in the shared join block; the receiver release
+   sits in that join block on both the normal and error edges. The
+   `arc_field_store_loop_checked_fail1` and
+   `arc_field_store_loop_checked_fail2` cases cover a failure on the
+   first iteration and on the second, after the first value's
+   release-old. Both traces match stock exactly. A catch inside the
+   body that rejoins the latch stays loud: its checked-result
+   discard in the cyclic success block traces short of stock from
+   the second iteration. A checked call before the store stays loud
+   too: the store block is then the checked-success block, whose
+   predecessor has no acyclic entry to the loop, and its
+   checked-move copy stays unplanned. A failure that escapes the
+   function through a `Throw` catch block stays loud: the checked
+   object result has no proven move or discard on that edge.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
