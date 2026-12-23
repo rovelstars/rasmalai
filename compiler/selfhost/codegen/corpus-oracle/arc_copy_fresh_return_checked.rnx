@@ -1,0 +1,54 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+fn make(id: Int): Probe {
+    return new Probe(id);
+}
+fn observe(): Void {
+    println!(counter(0));
+}
+fn use(x: Probe): Void {
+    if x.id < 0 {
+        observe();
+    }
+}
+fn checked(id: Int, fail: Bool): Probe throws {
+    if fail {
+        throw 9;
+    }
+    return new Probe(id);
+}
+fn alias(): Probe throws {
+    let x = checked(8, false);
+    let y = x;
+    use(x);
+    use(y);
+    return y;
+}
+fn probe(): Void throws {
+    let p = alias();
+    println!(p.id);
+    observe();
+}
+fn Main(): Int {
+    try {
+        probe();
+    } catch (e) {
+        return 1;
+    }
+    observe();
+    return 0;
+}

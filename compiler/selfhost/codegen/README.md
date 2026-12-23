@@ -277,18 +277,21 @@ ELF `section` and power-of-two `align` are honored.
    source before releasing the old value. The new slot is tracked for
    explicit scope drops and exit cleanup; the source slot is unchanged.
    Writes through defers to either slot and chains of retained copies are
-   deferred. A retained-copy local may return if its block ends with
-   `Retain` of that same slot with `local=false`. The copy already
-   acquired the share, so this return transfers it without another
-   runtime retain. The `arc_copy_*` cases cover borrowed and fresh
-   sources, inner-block release, both overwrite forms, and return
-   through a local.
+   deferred. A retained-copy local with a borrowed source still needs
+   a terminal `Retain` of that slot with `local=false`. A local whose
+   retained copies all come from tracked fresh slots can return without
+   that marker. In both cases the copy already acquired its share.
+   Exit cleanup skips the returned slot and releases the other tracked
+   slots after any `RunDefers`. Returning the fresh source works the
+   same way: the source transfers and the copy is released. The corpus
+   checks that each fresh-source return case emits exactly one retain
+   and that the caller keeps the object until its own release.
 
    The staged CLI classifier still routes heap call results and heap
    copies away from this emitter. Copies without the retain or move
    proof, object casts, retaining copies of untracked call temporaries,
-   retained-copy returns without a terminal retain (including the
-   surveyed fresh-source return), checked calls with object arguments,
+   borrowed-source copy returns without a terminal retain,
+   checked calls with object arguments,
    indirect writes and heap field ARC remain deferred.
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.

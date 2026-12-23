@@ -11,6 +11,11 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
     let text = fs.readText(corpusDir + "/" + name + ".lir").unwrap();
     let r = emitDumpText(text);
     assert(r.ok, "corpus case " + name + " emits, error: " + r.error);
+    if name.startsWith("arc_copy_fresh_return") || name == "arc_fresh_source_return_with_copy" {
+        let retains = r.text.split("    call rnx_retain\n").length();
+        let errorRetains = r.text.split("    and rdi, -2\n    call rnx_retain\n").length();
+        assert(retains - errorRetains == 1, name + " emits exactly one object retain");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -69,7 +74,11 @@ test fn corpusEmitsAllCases() {
         "arc_copy_fresh",
         "arc_copy_overwrite",
         "arc_copy_overwrite_copy",
-        "arc_copy_return"];
+        "arc_copy_return",
+        "arc_copy_fresh_return",
+        "arc_fresh_source_return_with_copy",
+        "arc_copy_fresh_return_defer",
+        "arc_copy_fresh_return_checked"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

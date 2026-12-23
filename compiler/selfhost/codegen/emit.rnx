@@ -2149,10 +2149,12 @@ class Emitter {
     fn planRetainingCopies(f: Function, plans: Array<Array<Int>>): Void {
         let sources: Array<Bool> = [];
         let copies: Array<Bool> = [];
+        let borrowedCopies: Array<Bool> = [];
         let li = 0;
         while li < f.locals.length() {
             sources.push(false);
             copies.push(false);
+            borrowedCopies.push(false);
             li = li + 1;
         }
         let anyCopies = false;
@@ -2177,6 +2179,7 @@ class Emitter {
                             }
                             sources[src] = true;
                             copies[dst] = true;
+                            borrowedCopies[dst] = borrowedCopies[dst] || borrowed;
                             anyCopies = true;
                         }
                     }
@@ -2252,12 +2255,13 @@ class Emitter {
             }
             let result = this.returnedObject(f, block.term);
             if result >= 0 && copies[result] {
-                if !this.hasTerminalRetain(block, result) {
+                if this.hasTerminalRetain(block, result) {
+                    // The copy already owns the share that Ret transfers to the caller.
+                    plans[bi][ii - 1] = ARC_RETURN_TRANSFER;
+                } else if borrowedCopies[result] {
                     this.deferInstr("Ret(object result)", "M", "returning a retained copy requires a terminal retain of that local");
                     return;
                 }
-                // The copy already owns the share that Ret transfers to the caller.
-                plans[bi][ii - 1] = ARC_RETURN_TRANSFER;
             }
             bi = bi + 1;
         }
