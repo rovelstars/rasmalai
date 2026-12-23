@@ -2707,6 +2707,27 @@ fn cat3TupleResultCasesFor(which: String): Array<String> {
         let fetch = item("fetch", "", "", RustItemKind.Method, "Builder", sig([new NamedTy("self", RnxTy.Ref(false, named("Self")))], named("Row")));
         fetch.path = ["Builder"];
         out.push(cat3ModuleDump("taggedtuple", "probe", [builder, row, fetch], [], [], null));
+    } else if which == "sweepconfig" {
+        let externals = new Map<String, String>();
+        externals.set("Fence", "$external::wgpu::hal::Fence");
+        externals.set("Origin3d", "wgpu_types::device::Origin3d");
+        externals.set("TryFromIntError", "core::num::error::TryFromIntError");
+        out.push(cat3CollectDump("sweepconfig", "probe", [], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), externals));
+    } else if which == "reprefixconfig" {
+        let state = new AbiState();
+        installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), ["genroot"], new Map<String, BitFlagsInfo>()));
+        let externals = new Map<String, String>();
+        externals.set("Fence", "crate::wgpu::hal::FenceValue");
+        externals.set("Gen", "crate::genroot::x::y::Gen");
+        externals.set("Std", "crate::std::x::y::S");
+        externals.set("TwoSeg", "crate::wgpu::Fence2");
+        out.push(cat3CollectDumpWithHints("reprefixconfig", "probe", [], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), externals, state));
+    } else if which == "reprefixorder" {
+        let state = new AbiState();
+        installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), ["genroot"], new Map<String, BitFlagsInfo>()));
+        let externals = new Map<String, String>();
+        externals.set("Fence", "crate::$external::wgpu::hal::Fence");
+        out.push(cat3CollectDumpWithHints("reprefixorder", "probe", [], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), externals, state));
     }
     return out;
 }
@@ -2716,7 +2737,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep", "shapenreach", "ownnonopaque", "ownplatlocal", "ownplatext", "ownstdwrap", "owntwinexempt", "extlife", "ctorreg", "ctorunreach", "extcandreg", "extcandctor", "extstdwrap", "extplatshaped", "shapplatlocal", "shapetwin", "shapecrate", "extstdpre", "shapeskipname", "ownrefdrop", "extlocalcanon", "extaliasreexport", "aliasendskip", "aliasendsuse", "seedskipshaped", "mediaskipowner", "segextname", "valshapeu", "callrouted", "callexternal", "callcanon", "shapejoinext", "ownemptydef", "rowsvec", "buildtuple", "asyncbuild", "pairplain", "rowsnontuple", "nestedtuple", "taggedtuple"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep", "shapenreach", "ownnonopaque", "ownplatlocal", "ownplatext", "ownstdwrap", "owntwinexempt", "extlife", "ctorreg", "ctorunreach", "extcandreg", "extcandctor", "extstdwrap", "extplatshaped", "shapplatlocal", "shapetwin", "shapecrate", "extstdpre", "shapeskipname", "ownrefdrop", "extlocalcanon", "extaliasreexport", "aliasendskip", "aliasendsuse", "seedskipshaped", "mediaskipowner", "segextname", "valshapeu", "callrouted", "callexternal", "callcanon", "shapejoinext", "ownemptydef", "rowsvec", "buildtuple", "asyncbuild", "pairplain", "rowsnontuple", "nestedtuple", "taggedtuple", "sweepconfig", "reprefixconfig", "reprefixorder"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);

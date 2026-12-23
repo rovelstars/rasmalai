@@ -1236,6 +1236,42 @@ their pre-fix plain tuple and `Tuple_` element shapes there. The
 file now carries 197 tests and the rustdep suite 480. Perf bytes
 are unchanged at 1186513 and 220521.
 
+The tail normalization slice extends the probe with `sweepconfig`,
+`reprefixconfig`, and `reprefixorder` (123 mirrored fixtures, all
+byte-identical), a copy of the oracle probe crate in
+`target/abi28-out/oracle-probe/`, with dumps in
+`target/abi28-out/evidence-oracle/` (the 3 new cases) and
+`target/abi28-out/evidence-rnx/` (all 123); the 120 prior fixture
+dumps regenerate byte-identical against the untouched
+`target/abi27-out/` baseline. The slice lands the oracle
+`collect_opaques` tail pair: the whole-map `public_rust_path` sweep
+runs over every collected entry after the ref pass, so a
+config-externals value carrying the `$external::` prefix, a
+`wgpu_types` private module, or the `core::num::error` module is
+rewritten like every other class (the per-entry applications at the
+owner and ref sites stay as idempotent redundancy, and the shaped
+site already registers the public form); then the generated-roots
+re-prefix loop re-roots a `crate::` path whose first segment is
+outside the installed roots and the module and is not `std`, `core`,
+or `alloc`, with more than two segments, gated on installed roots
+being non-empty. `reprefixorder` pins the pair order: the sweep
+produces the `crate::`-rooted form that the re-prefix loop then
+rewrites, so reversing the order would keep the marker in the path.
+Ported test-shape cases added to `tests/abi.rnx`: the
+config-externals sweep across the three rewrite kinds, the
+re-prefix unknown-root reroute with its installed-root, std-root,
+and two-segment controls, and the sweep-before-re-prefix order (the
+Rust suite has no direct test for the tail pair, so these are
+port-side additions in the Rust test shape, the gate-slice
+precedent). Pre-fix evidence lives in
+`target/abi28-out/scratch/prefix-evidence/` (HEAD `abi.rnx` under
+the new harness): all three cases show their pre-fix unwrapped or
+un-re-prefixed paths there. The dead `qualifiedRustPath` helper is
+removed with the slice (grep-verified zero callers at edit time).
+The file now carries 200 tests and the rustdep suite 483. Perf
+bytes are unchanged at 11076, 519560, 1186513, 220521, and
+1484010.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1572,9 +1608,11 @@ Deferred to later Phase 7 slices, with their tests:
   `external_type_ids` arm are ported; for harvested references the
   resolved id always names a local defined item, so the external-id
   branch stays effectively unreachable there as in the oracle. The
-  oracle's final `public_rust_path` sweep over the whole map stays a
-  per-entry application at the ref and owner registrations; the
-  shaped and config entries keep the unwrapped path form as before.
+  oracle's final `public_rust_path` sweep over the whole map is
+  ported as a tail loop after the ref pass, followed by the
+  generated-roots re-prefix loop gated on installed roots; the
+  per-entry applications at the owner and ref sites stay as
+  idempotent redundancy.
   The shallow-path loud-drop push is dead in the oracle: its
   `!entry_names` condition contradicts the loud_drop owner/by-value
   gate, because `owner_names` and `by_value_names` are subsets of

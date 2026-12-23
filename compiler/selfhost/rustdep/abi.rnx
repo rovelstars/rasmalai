@@ -512,8 +512,19 @@ fn copyList(xs: Array<String>): Array<String> {
 
 fn publicRustPath(pathIn: String): String {
     let path = pathIn;
-    if path.startsWith("$external::") {
-        path = path.slice(11, path.length());
+    if path.contains("$external::") {
+        let ext1 = "";
+        let rest1 = path;
+        while true {
+            let idx1 = rest1.indexOf("$external::");
+            if idx1 < 0 {
+                ext1 = ext1 + rest1;
+                break;
+            }
+            ext1 = ext1 + rest1.slice(0, idx1);
+            rest1 = rest1.slice(idx1 + 11, rest1.length());
+        }
+        path = ext1;
     }
     if path.contains("$external") {
         let replaced = "";
@@ -1167,10 +1178,6 @@ fn turbofishPath(rustPath: String): String {
         return rustPath.slice(0, lt);
     }
     return rustPath;
-}
-
-fn qualifiedRustPath(modulePath: Array<String>, name: String): String {
-    return "crate::" + modulePath.join("::") + "::" + name;
 }
 
 fn callPathOf(module: String, item: RustItem): String {
@@ -8846,6 +8853,40 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
         rustPath = publicRustPath(rustPath);
         out.set(key, new OpaqueInfo(rnxName, rustPath, cleanParts, "rnx_" + stem + "_destroy", destroyAlias, "", false, facade, null, 0, [], [], false));
+    }
+    let sweepKeys = out.sortedKeys();
+    let ski = 0;
+    while ski < sweepKeys.length() {
+        let sinfo = out.get(sweepKeys[ski]) as OpaqueInfo;
+        ski = ski + 1;
+        sinfo.rustPath = publicRustPath(sinfo.rustPath);
+    }
+    if rawRootsInstalled {
+        let prefixKeys = out.sortedKeys();
+        let pri = 0;
+        while pri < prefixKeys.length() {
+            let pinfo = out.get(prefixKeys[pri]) as OpaqueInfo;
+            pri = pri + 1;
+            let ppath = pinfo.rustPath;
+            if ppath.startsWith("crate::") {
+                let prest = ppath.slice(7, ppath.length());
+                let pwork = prest;
+                let pcount = 1;
+                while true {
+                    let pidx = pwork.indexOf("::");
+                    if pidx < 0 {
+                        break;
+                    }
+                    pcount = pcount + 1;
+                    pwork = pwork.slice(pidx + 2, pwork.length());
+                }
+                let pltx = prest.indexOf("::");
+                let proot = pltx < 0? prest: prest.slice(0, pltx);
+                if pcount > 2 && proot.length() != 0 && !abiRoots.has(proot) && proot != "std" && proot != "core" && proot != "alloc" {
+                    pinfo.rustPath = "crate::" + module + "::" + prest;
+                }
+            }
+        }
     }
     if unsupported.length() != 0 {
         return new OpaqueCollect(out, sortedAbiUnsupported(unsupported), opaqueById);

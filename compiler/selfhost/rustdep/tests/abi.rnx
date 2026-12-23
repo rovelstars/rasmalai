@@ -3737,3 +3737,57 @@ test fn integerMonomorphsSelectDistinctSpecializedClasses() {
     assert(classes.contains("export class CountingInt32"), "int32 class: " + classes);
     assert(classes.contains("export class CountingInt64"), "int64 class: " + classes);
 }
+
+test fn configExternalsRustPathIsPublicSwept() {
+    let externals = new Map<String, String>();
+    externals.set("Fence", "$external::wgpu::hal::Fence");
+    externals.set("Origin3d", "wgpu_types::device::Origin3d");
+    externals.set("TryFromIntError", "core::num::error::TryFromIntError");
+    let collect = collectOpaques("probe", [], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], externals, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let fence = collect.opaques.get("Fence");
+    assert(fence != null, "Fence registered");
+    assert((fence as OpaqueInfo).rustPath == "wgpu::hal::Fence", "external prefix swept: " + (fence as OpaqueInfo).rustPath);
+    let origin = collect.opaques.get("Origin3d");
+    assert(origin != null, "Origin3d registered");
+    assert((origin as OpaqueInfo).rustPath == "wgpu_types::Origin3d", "wgpu private module swept: " + (origin as OpaqueInfo).rustPath);
+    let tried = collect.opaques.get("TryFromIntError");
+    assert(tried != null, "TryFromIntError registered");
+    assert((tried as OpaqueInfo).rustPath == "core::num::TryFromIntError", "num error module swept: " + (tried as OpaqueInfo).rustPath);
+}
+
+test fn generatedRootReprefixReroutesUnknownRootsOnly() {
+    let state = new AbiState();
+    installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), ["genroot"], new Map<String, BitFlagsInfo>()));
+    let externals = new Map<String, String>();
+    externals.set("Fence", "crate::wgpu::hal::FenceValue");
+    externals.set("Gen", "crate::genroot::x::y::Gen");
+    externals.set("Std", "crate::std::x::y::S");
+    externals.set("TwoSeg", "crate::wgpu::Fence2");
+    let collect = collectOpaques("probe", [], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], externals, state, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let fence = collect.opaques.get("Fence");
+    assert(fence != null, "Fence registered");
+    assert((fence as OpaqueInfo).rustPath == "crate::probe::wgpu::hal::FenceValue", "unknown root re-prefixed: " + (fence as OpaqueInfo).rustPath);
+    let gen = collect.opaques.get("Gen");
+    assert(gen != null, "Gen registered");
+    assert((gen as OpaqueInfo).rustPath == "crate::genroot::x::y::Gen", "installed root kept: " + (gen as OpaqueInfo).rustPath);
+    let std = collect.opaques.get("Std");
+    assert(std != null, "Std registered");
+    assert((std as OpaqueInfo).rustPath == "crate::std::x::y::S", "std root kept: " + (std as OpaqueInfo).rustPath);
+    let two = collect.opaques.get("TwoSeg");
+    assert(two != null, "TwoSeg registered");
+    assert((two as OpaqueInfo).rustPath == "crate::wgpu::Fence2", "two-segment path kept: " + (two as OpaqueInfo).rustPath);
+}
+
+test fn publicSweepRunsBeforeGeneratedRootReprefix() {
+    let state = new AbiState();
+    installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), ["genroot"], new Map<String, BitFlagsInfo>()));
+    let externals = new Map<String, String>();
+    externals.set("Fence", "crate::$external::wgpu::hal::Fence");
+    let collect = collectOpaques("probe", [], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], externals, state, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let fence = collect.opaques.get("Fence");
+    assert(fence != null, "Fence registered");
+    assert((fence as OpaqueInfo).rustPath == "crate::probe::wgpu::hal::Fence", "swept form re-prefixed: " + (fence as OpaqueInfo).rustPath);
+}
