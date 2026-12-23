@@ -90,6 +90,19 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
             "  Call span=0..0 dsts=[] err=- target=Fn(2) args=[]\n  Release span=0..0 obj=%1 local=false\n"));
             assert(!lateRelease.ok && lateRelease.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects a non-adjacent discard release");
     }
+    if name == "arc_field_load_catch_param" {
+        let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%8 src=%7\n", ""));
+        assert(!noMove.ok && noMove.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects a catch load temp with no move copy");
+    }
+    if name == "arc_field_load_inner" {
+        let noRelease = emitDumpText(text.replace("  Release span=0..0 obj=%2 local=false\n", ""));
+        assert(!noRelease.ok && noRelease.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects an inner dest with no swept release");
+    }
+    if name == "arc_field_load_checked_success" {
+        let shared = emitDumpText(text.replace("  Release span=0..0 obj=%5 local=false\n  term Br 3\n",
+            "  Release span=0..0 obj=%5 local=false\n  term Br 1\n"));
+            assert(!shared.ok, name + " rejects a non-exclusive success block");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -180,7 +193,13 @@ test fn corpusEmitsAllCases() {
         "arc_field_load_twice",
         "arc_field_load_discarded_param",
         "arc_field_load_discarded_tracked",
-        "arc_field_load_discarded_sole"];
+        "arc_field_load_discarded_sole",
+        "arc_field_load_catch_param",
+        "arc_field_load_catch_tracked",
+        "arc_field_load_inner",
+        "arc_field_load_discarded_inner",
+        "arc_field_load_checked_success",
+        "arc_field_load_outer_dest"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

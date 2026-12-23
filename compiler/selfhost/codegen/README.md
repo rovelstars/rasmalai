@@ -157,7 +157,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Concat | R | landed (`rnx_string_concat`) |
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
-| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads from a parameter or tracked fresh receiver into a non-parameter local (or a direct return) followed by a move copy, and discarded heap loads whose swept `Release` is adjacent; other heap stores deferred |
+| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks; other heap stores deferred |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
 | EnumNew, StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
@@ -385,15 +385,33 @@ ELF `section` and power-of-two `align` are honored.
    A heap load retains in the backend; the following move-copy has a
    false retain fact. The emitter replicates that retain on the load
    temporary, before the copy's overwrite release of the destination.
-   A load admits in a single-block function with no defers when the
-   receiver is a parameter or a tracked fresh slot from a same-block
-   `ObjNew` (directly or through one adjacent move), the field and
-   temporary types are the same concrete object class, the temporary
-   is single-use, and the next instruction is a move `Copy` into a
-   non-parameter local with a provenanced copy site. The destination
-   joins the tracked object slots: explicit releases clear it,
-   overwrites release before replacing, and exit cleanup drops it.
-   Returning the loaded temporary directly admits too. The backend
+   A load admits in a function with no defers when the temporary is
+   consumed in the same block as the load (a move `Copy` into a
+   non-parameter local with a provenanced copy site, an adjacent
+   discard `Release`, or a direct return from that block), the
+   temporary is single-use across the whole function, and the field
+   and temporary types are the same concrete object class. The
+   receiver is a parameter in any block, or a non-parameter slot with
+   exactly one write in the entry block: a same-block `ObjNew`
+   directly or through one adjacent move, or a slot an earlier planner
+   already tracks (a retaining copy, a fresh move or a cast result).
+   The receiver must not be addressed and must not be released before
+   the load. There is no dominance information in the planner inputs,
+   so a tracked receiver written outside the entry block stays loud.
+   A move-copy destination must already be tracked or carry an
+   explicit swept `Release` somewhere in the function. That swept
+   release is the scope-edge evidence: stock traces for a catch-block
+   or inner-block destination whose field share is dropped inside the
+   block show the destination destroyed before the first observe after
+   the block, and the swept `Release` sits at the end of that block.
+   A destination with neither a tracked slot nor a swept release keeps
+   the load loud, because this emitter has no block-exit cleanup to
+   synthesize. It joins the tracked object slots otherwise: explicit
+   releases clear it, overwrites release before replacing (including
+   an outer destination assigned from an inner block), and exit
+   cleanup drops it. In a checked-call success block the load admits
+   only when the block has a single incoming edge. Returning the
+   loaded temporary directly admits too, from any block. The backend
    retain at the load is the share the return transfers, so no
    terminal `Retain` marker appears or is accepted; stock traces for
    the return shape destroy the object exactly once (make, store and
@@ -401,9 +419,9 @@ ELF `section` and power-of-two `align` are honored.
    owner case also traces clean: a loaded local keeps the object
    alive after the receiver field is overwritten.
 
-   A discarded load admits under the same receiver, field and
-   single-block rules when the next instruction is the swept
-   non-local `Release` of the single-use temporary. The emitter
+   A discarded load admits under the same receiver and field rules
+   when the next instruction in the same block is the swept non-local
+   `Release` of the single-use temporary, in any block. The emitter
    retains on the load and releases at that adjacent instruction,
    before the next statement; the temporary never joins the tracked
    slots or exit cleanup, mirroring the discarded fresh call. The
@@ -411,8 +429,9 @@ ELF `section` and power-of-two `align` are honored.
    share at the load, the retain-and-release pair leaves it intact,
    and the object is destroyed once by the later field drop. Loads
    from field chains or interface-typed receivers or fields,
-   multi-use temporaries, non-adjacent discard releases and loads
-   on checked edges still fail with `E108`.
+   multi-use or cross-block temporaries, non-adjacent discard
+   releases, destinations with no swept release, and loads in
+   non-exclusive checked-success blocks still fail with `E108`.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.

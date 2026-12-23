@@ -2479,6 +2479,20 @@ class Emitter {
                             case.ObjNew(_, _, _, _):
                             freshWrite = true;
                             pass;
+                            case.Copy(_, _, csrc):
+                            if ii > 0 {
+                                switch block.instrs[ii - 1] {
+                                    case.GetField(_, gdst, _, _):
+                                    freshWrite = freshWrite || gdst == csrc;
+                                    pass;
+                                    case.GetFieldByName(_, gdst2, _, _):
+                                    freshWrite = freshWrite || gdst2 == csrc;
+                                    pass;
+                                    default:
+                                    pass;
+                                }
+                            }
+                            pass;
                             default:
                             pass;
                         }
@@ -2845,37 +2859,50 @@ class Emitter {
         return drops == 1;
     }
 
-    fn loadReceiverProven(f: Function, plan: Array<Int>, obj: Int): Bool {
+    fn loadReceiverProven(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int): Bool {
         if obj < f.params.length() {
             return lirTypeTag(f.params[obj]) == TAG_OBJ;
         }
-        let instrs = f.blocks[0].instrs;
         let writes = 0;
-        let i = 0;
-        while i < instrs.length() {
-            let dsts: Array<Int> = [];
-            instrDsts(instrs[i], dsts);
-            let di = 0;
-            while di < dsts.length() {
-                if dsts[di] == obj {
-                    writes = writes + 1;
+        let writeBlock = -1;
+        let b = 0;
+        while b < f.blocks.length() {
+            let instrs = f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() {
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[i], dsts);
+                let di = 0;
+                while di < dsts.length() {
+                    if dsts[di] == obj {
+                        writes = writes + 1;
+                        writeBlock = b;
+                    }
+                    di = di + 1;
                 }
-                di = di + 1;
-            }
-            switch instrs[i] {
-                case.AddrOf(_, _, src):
-                if src == obj {
-                    return false;
+                switch instrs[i] {
+                    case.AddrOf(_, _, src):
+                    if src == obj {
+                        return false;
+                    }
+                    pass;
+                    case.Release(_, relObj, relLocal):
+                    if relObj == obj && !relLocal && (b < bi || (b == bi && i < ii)) {
+                        return false;
+                    }
+                    pass;
+                    default:
+                    pass;
                 }
-                pass;
-                default:
-                pass;
+                i = i + 1;
             }
-            i = i + 1;
+            b = b + 1;
         }
-        if writes != 1 {
+        if writes != 1 || writeBlock != 0 {
             return false;
         }
+        let instrs = f.blocks[0].instrs;
+        let plan = plans[0];
         let desc = this.classOfLocal(f, obj, "GetField");
         if desc == null {
             return false;
@@ -2914,11 +2941,40 @@ class Emitter {
             }
             j = j + 1;
         }
+        if this.ownsObjectLocal(obj) {
+            return true;
+        }
         return false;
     }
 
-    fn planFieldLoad(f: Function, plan: Array<Int>, ii: Int, obj: Int, field: Int, temp: Int): Void {
+    fn hasExplicitRelease(f: Function, localId: Int): Bool {
+        let b = 0;
+        while b < f.blocks.length() {
+            let instrs = f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() {
+                switch instrs[i] {
+                    case.Release(_, relObj, relLocal):
+                    if relObj == localId && !relLocal {
+                        return true;
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        return false;
+    }
+
+    fn planFieldLoad(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int, field: Int, temp: Int): Void {
+        let plan = plans[bi];
         if temp < f.params.length() || lirTypeTag(this.localTy(f, temp)) != TAG_OBJ {
+            return;
+        }
+        if this.isCheckedSuccessBlock(f, bi) && !this.hasSingleIncomingEdge(f, bi) {
             return;
         }
         let desc = this.classOfLocal(f, obj, "GetField");
@@ -2934,7 +2990,7 @@ class Emitter {
         !this.isSingleUseTemp(f, temp) {
             return;
         }
-        let instrs = f.blocks[0].instrs;
+        let instrs = f.blocks[bi].instrs;
         let dest = -1;
         let move = ARC_NONE;
         let isReturn = false;
@@ -2945,7 +3001,7 @@ class Emitter {
                 if src == temp && dst >= f.params.length() && dst != obj &&
                 lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && objNameOf(this.localTy(f, dst)) == fname {
                     dest = dst;
-                    move = this.planObjectMove(f, 0, ii + 1, dst, temp, true);
+                    move = this.planObjectMove(f, bi, ii + 1, dst, temp, true);
                 }
                 pass;
                 case.Release(_, relObj, relLocal):
@@ -2956,7 +3012,7 @@ class Emitter {
                 default:
                 pass;
             }
-        } else if this.returnedObject(f, f.blocks[0].term) == temp && objNameOf(f.ret) == fname {
+        } else if this.returnedObject(f, f.blocks[bi].term) == temp && objNameOf(f.ret) == fname {
             isReturn = true;
             dest = temp;
         }
@@ -2966,7 +3022,10 @@ class Emitter {
         if !isReturn && !discard && move == ARC_NONE {
             return;
         }
-        if !this.loadReceiverProven(f, plan, obj) {
+        if !isReturn && !discard && !this.ownsObjectLocal(dest) && !this.hasExplicitRelease(f, dest) {
+            return;
+        }
+        if !this.loadReceiverProven(f, plans, bi, ii, obj) {
             return;
         }
         plan[ii] = ARC_FIELD_LOAD;
@@ -2986,28 +3045,32 @@ class Emitter {
     }
 
     fn planFieldLoads(f: Function, plans: Array<Array<Int>>): Void {
-        if f.blocks.length() != 1 || this.deferBodies.length() != 0 {
+        if this.deferBodies.length() != 0 {
             return;
         }
-        let instrs = f.blocks[0].instrs;
-        let i = 0;
-        while i < instrs.length() && !this.failed {
-            switch instrs[i] {
-                case.GetField(_, dst, obj, field):
-                this.planFieldLoad(f, plans[0], i, obj, field, dst);
-                pass;
-                case.GetFieldByName(_, dst, obj, name):
-                if this.checkLocal(f, obj, "GetFieldByName obj") {
-                    let d = this.classOfLocal(f, obj, "GetFieldByName");
-                    if d != null {
-                        this.planFieldLoad(f, plans[0], i, obj, this.fieldIndexOf(d as ClassDesc, name, "GetFieldByName"), dst);
+        let b = 0;
+        while b < f.blocks.length() && !this.failed {
+            let instrs = f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() && !this.failed {
+                switch instrs[i] {
+                    case.GetField(_, dst, obj, field):
+                    this.planFieldLoad(f, plans, b, i, obj, field, dst);
+                    pass;
+                    case.GetFieldByName(_, dst, obj, name):
+                    if this.checkLocal(f, obj, "GetFieldByName obj") {
+                        let d = this.classOfLocal(f, obj, "GetFieldByName");
+                        if d != null {
+                            this.planFieldLoad(f, plans, b, i, obj, this.fieldIndexOf(d as ClassDesc, name, "GetFieldByName"), dst);
+                        }
                     }
+                    pass;
+                    default:
+                    pass;
                 }
-                pass;
-                default:
-                pass;
+                i = i + 1;
             }
-            i = i + 1;
+            b = b + 1;
         }
     }
 
