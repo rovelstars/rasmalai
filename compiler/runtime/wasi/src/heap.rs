@@ -496,12 +496,12 @@ impl Boxes {
 }
 
 struct Kinds {
-    entries: *mut (usize, u64),
+    entries: *mut (usize, u64, u64, u64),
     cap: usize,
     len: usize,
 }
 
-const KIND_ENTRY: usize = core::mem::size_of::<(usize, u64)>();
+const KIND_ENTRY: usize = core::mem::size_of::<(usize, u64, u64, u64)>();
 
 impl Kinds {
     const fn new() -> Kinds {
@@ -512,7 +512,7 @@ impl Kinds {
         }
     }
 
-    fn entry(&self, at: usize) -> (usize, u64) {
+    fn entry(&self, at: usize) -> (usize, u64, u64, u64) {
         unsafe { self.entries.add(at).read() }
     }
 
@@ -523,7 +523,7 @@ impl Kinds {
         let mask = self.cap - 1;
         let mut at = registry_hash(ptr) & mask;
         loop {
-            let (key, _) = self.entry(at);
+            let (key, _, _, _) = self.entry(at);
             if key == 0 {
                 return None;
             }
@@ -540,15 +540,15 @@ impl Kinds {
             return false;
         }
         let mut grown = Kinds {
-            entries: raw as *mut (usize, u64),
+            entries: raw as *mut (usize, u64, u64, u64),
             cap: new_cap,
             len: 0,
         };
         let mut i = 0;
         while i < self.cap {
-            let (key, kind) = self.entry(i);
+            let (key, kind, aux1, aux2) = self.entry(i);
             if key != 0 {
-                grown.set(key, kind);
+                grown.set(key, kind, aux1, aux2);
             }
             i += 1;
         }
@@ -559,13 +559,13 @@ impl Kinds {
         true
     }
 
-    fn set(&mut self, ptr: usize, kind: u64) {
+    fn set(&mut self, ptr: usize, kind: u64, aux1: u64, aux2: u64) {
         if ptr == 0 {
             return;
         }
         if let Some(at) = self.find_slot(ptr) {
             unsafe {
-                self.entries.add(at).write((ptr, kind));
+                self.entries.add(at).write((ptr, kind, aux1, aux2));
             }
             return;
         }
@@ -585,17 +585,17 @@ impl Kinds {
         let mask = self.cap - 1;
         let mut at = registry_hash(ptr) & mask;
         loop {
-            let (key, _) = self.entry(at);
+            let (key, _, _, _) = self.entry(at);
             if key == 0 {
                 unsafe {
-                    self.entries.add(at).write((ptr, kind));
+                    self.entries.add(at).write((ptr, kind, aux1, aux2));
                 }
                 self.len += 1;
                 return;
             }
             if key == ptr {
                 unsafe {
-                    self.entries.add(at).write((ptr, kind));
+                    self.entries.add(at).write((ptr, kind, aux1, aux2));
                 }
                 return;
             }
@@ -605,6 +605,71 @@ impl Kinds {
 
     fn kind(&self, ptr: usize) -> Option<u64> {
         self.find_slot(ptr).map(|at| self.entry(at).1)
+    }
+
+    fn tracked(&self, ptr: usize) -> Option<(u64, u64, u64)> {
+        self.find_slot(ptr).map(|at| {
+            let (_, kind, aux1, aux2) = self.entry(at);
+            (kind, aux1, aux2)
+        })
+    }
+
+    fn insert_raw(&mut self, ptr: usize, kind: u64, aux1: u64, aux2: u64) {
+        let mask = self.cap - 1;
+        let mut at = registry_hash(ptr) & mask;
+        loop {
+            let (key, _, _, _) = self.entry(at);
+            if key == 0 {
+                unsafe {
+                    self.entries.add(at).write((ptr, kind, aux1, aux2));
+                }
+                self.len += 1;
+                return;
+            }
+            if key == ptr {
+                unsafe {
+                    self.entries.add(at).write((ptr, kind, aux1, aux2));
+                }
+                return;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn remove(&mut self, ptr: usize) -> bool {
+        if self.cap == 0 || ptr == 0 {
+            return false;
+        }
+        let mask = self.cap - 1;
+        let mut at = registry_hash(ptr) & mask;
+        let found = loop {
+            let (key, _, _, _) = self.entry(at);
+            if key == 0 {
+                return false;
+            }
+            if key == ptr {
+                break true;
+            }
+            at = (at + 1) & mask;
+        };
+        if !found {
+            return false;
+        }
+        unsafe {
+            self.entries.add(at).write((0, 0, 0, 0));
+        }
+        self.len -= 1;
+        let mut next = (at + 1) & mask;
+        while self.entry(next).0 != 0 {
+            let (key, kind, aux1, aux2) = self.entry(next);
+            unsafe {
+                self.entries.add(next).write((0, 0, 0, 0));
+            }
+            self.len -= 1;
+            self.insert_raw(key, kind, aux1, aux2);
+            next = (next + 1) & mask;
+        }
+        true
     }
 }
 
@@ -654,8 +719,15 @@ pub fn note_heap(ptr: *mut u8, kind: u64, aux1: u64, aux2: u64) {
     if ptr.is_null() || kind == 0 {
         return;
     }
-    kinds().set(ptr as usize, kind);
-    let _ = (aux1, aux2);
+    kinds().set(ptr as usize, kind, aux1, aux2);
+}
+
+pub fn heap_tracked(ptr: usize) -> Option<(u64, u64, u64)> {
+    kinds().tracked(ptr)
+}
+
+pub fn heap_forget(ptr: usize) -> bool {
+    kinds().remove(ptr)
 }
 
 pub fn mem_size() -> usize {
@@ -800,6 +872,7 @@ pub fn release_array(arr: *mut u8, elem_size: usize, dtor: Option<unsafe extern 
             }
         }
     }
+    heap_forget(arr as usize);
     if !data.is_null() {
         unsafe { free_bytes(data, cap.wrapping_mul(elem_size)) };
     }
@@ -812,6 +885,7 @@ pub fn release_str(ptr: *mut u8) {
     }
     let len = str_len(ptr);
     if release(ptr) {
+        heap_forget(ptr as usize);
         unsafe { free_bytes(ptr, str_body_size(len)) };
     }
 }

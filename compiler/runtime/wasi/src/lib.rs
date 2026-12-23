@@ -1604,6 +1604,9 @@ pub unsafe extern "C" fn rnx_alloc(size: u64, align: u64) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_free(ptr: *mut u8, size: u64) {
+    if !ptr.is_null() {
+        heap_forget(ptr as usize);
+    }
     unsafe { free_bytes(ptr, size as usize) }
 }
 
@@ -1700,6 +1703,7 @@ pub unsafe extern "C" fn rnx_release(
         if let Some(run) = dtor {
             unsafe { run(ptr as u64) };
         }
+        heap_forget(ptr as usize);
         unsafe { free_bytes(ptr, instance_size as usize) };
     }
 }
@@ -1716,6 +1720,30 @@ pub unsafe extern "C" fn rnx_any_retain(any: u64) {
     if heap_kind(any).is_some() {
         retain(any as *mut u8);
     }
+}
+
+fn destroy_tracked_array(ptr: *mut u8, elem_size: u64, aux2: u64) {
+    let elem_size = elem_size as usize;
+    let len = arr_len(ptr);
+    let cap = arr_cap(ptr);
+    let data = arr_data(ptr);
+    if !data.is_null() {
+        if let Some(run) = capture_desc_fn(aux2) {
+            for i in 0..len {
+                unsafe {
+                    let slot = data.add(i.wrapping_mul(elem_size));
+                    let word = if elem_size >= 8 {
+                        (slot as *const u64).read_unaligned()
+                    } else {
+                        (slot as *const u32).read_unaligned() as u64
+                    };
+                    let _ = run(word);
+                }
+            }
+        }
+        unsafe { free_bytes(data, cap.wrapping_mul(elem_size)) };
+    }
+    unsafe { free_bytes(ptr, ARR_HEADER) };
 }
 
 #[unsafe(no_mangle)]
@@ -1739,16 +1767,34 @@ pub unsafe extern "C" fn rnx_any_release(any: u64) {
     }
     if let Some(kind) = heap_kind(any) {
         let ptr = any as *mut u8;
+        let tracked = heap_tracked(any as usize);
         match kind {
-            HEAP_ARRAY => release_array(ptr, 8, None),
+            HEAP_ARRAY => {
+                if release(ptr) {
+                    heap_forget(any as usize);
+                    let (_, aux1, aux2) = tracked.unwrap_or((kind, 8, 0));
+                    destroy_tracked_array(ptr, aux1, aux2);
+                }
+            }
             HEAP_STR => release_str(ptr),
             HEAP_BOX => {
                 if release(ptr) {
+                    heap_forget(any as usize);
                     let ncaps = closure_box_ncaps(ptr);
                     unsafe {
                         closure_dtor(ptr as u64);
                         free_bytes(ptr, closure_box_size(ncaps));
                     }
+                }
+            }
+            HEAP_OBJ | HEAP_ENUM => {
+                if release(ptr) {
+                    heap_forget(any as usize);
+                    let (_, aux1, aux2) = tracked.unwrap_or((kind, 0, 0));
+                    if let Some(run) = capture_desc_fn(aux1) {
+                        unsafe { run(any) };
+                    }
+                    unsafe { free_bytes(ptr, aux2 as usize) };
                 }
             }
             _ => {
