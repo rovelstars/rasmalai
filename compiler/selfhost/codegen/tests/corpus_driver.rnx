@@ -54,7 +54,13 @@ test fn corpusEmitsAllCases() {
         "arc_overwrite",
         "arc_return_escape",
         "arc_borrow_arg",
-        "arc_local_throw"];
+        "arc_local_throw",
+        "arc_checked_ok",
+        "arc_checked_caught",
+        "arc_checked_escaping",
+        "arc_checked_overwrite",
+        "arc_discarded",
+        "arc_discarded_checked"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

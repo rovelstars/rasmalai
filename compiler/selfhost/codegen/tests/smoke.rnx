@@ -148,8 +148,26 @@ test fn objectCallResultNeedsOwnership() {
     m.functions.push(callee);
     m.fnIndex.set("Main", 0);
     let r = emitModule(m);
-    assert(!r.ok, "discarded object results still need ownership");
+    assert(!r.ok, "object results need a materialized temporary");
     assert(containsText(r.error, "Call(object result)"), r.error);
+}
+
+test fn checkedObjectMoveNeedsExclusiveSuccessBlock() {
+    let m = new Module();
+    let ty = LirType.Obj("Pt");
+    let cd = CallData.withErr(sp(), [0], 1, CallTarget.Fn(1), []);
+    let blocks: Array<Block> = [];
+    blocks.push(new Block([Instr.Call(cd)], Terminator.BrErr(sp(), 1, 1, 2, 2, 0)));
+    blocks.push(new Block([], Terminator.Br(2)));
+    blocks.push(new Block([Instr.Copy(sp(), 3, 0)], Terminator.Ret([])));
+    let caller = new Function("Main", [], [], LirType.Void, false, false, false, true, false, [], false, "", 0, null, [ty, LirType.Error, LirType.Error, ty], blocks);
+    let callee = new Function("getPt", [], [], ty, true, false, false, false, false, [], false, "", 0, null, [ty], [new Block([Instr.Const(sp(), 0, Lit.Null)], Terminator.Ret([0]))]);
+    m.functions.push(caller);
+    m.functions.push(callee);
+    m.fnIndex.set("Main", 0);
+    let r = emitModule(m);
+    assert(!r.ok, "the catch path must not reach the move");
+    assert(containsText(r.error, "Call(throwing)"), r.error);
 }
 
 test fn throwingDeferBodyNeedsErrorEdge() {
