@@ -2923,3 +2923,128 @@ test fn routedStructTwinKeptWhenAppliedStaticsExist() {
     }
     assert(found, "routed twin kept: " + collect.opaques.sortedKeys().join(", "));
 }
+
+test fn specializationRoutedArmRendersModulePrefixedPath() {
+    let routeFn = item("Handle", "", "", RustItemKind.Function);
+    routeFn.reachable = true;
+    routeFn.routedPath = ["wgpu", "routemod", "Handle"];
+    let method = item("make", "", "", RustItemKind.Method);
+    method.reachable = true;
+    method.owner = "Handle";
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    method.ownerId = "0:90";
+    let collect = collectOpaques("probe", [routeFn, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [["String"]], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("HandleString");
+    assert(info != null, "suffixed owner key registered: " + collect.opaques.sortedKeys().join(", "));
+    assert((info as OpaqueInfo).rustPath == "crate::probe::wgpu::routemod::Handle<String>", "routed specialization path: " + (info as OpaqueInfo).rustPath);
+    assert((info as OpaqueInfo).destroySymbol == "rnx_wgpu_routemod_Handle_destroy", "routed stem: " + (info as OpaqueInfo).destroySymbol);
+}
+
+test fn specializationExternalsLookupCarriesGenericText() {
+    let user = item("use_box", "", "", RustItemKind.Function);
+    user.reachable = true;
+    user.typedSignature = sig([], RnxTy.Named(["host", "Box2"], [named("String")]));
+    let method = item("make", "", "", RustItemKind.Method);
+    method.reachable = true;
+    method.owner = "Box2";
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    method.ownerId = "0:91";
+    let externals = new Map<String, String>();
+    externals.set("HostBox2", "ext_crate::Box2");
+    let collect = collectOpaques("probe", [user, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [["String"]], externals, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Box2String");
+    assert(info != null, "suffixed owner key registered: " + collect.opaques.sortedKeys().join(", "));
+    assert((info as OpaqueInfo).rustPath == "ext_crate::Box2<String>", "externals-lookup path with generic text: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn specializationBorrowerZipDivergenceCarriesGenericText() {
+    let alias = item("Widget", "", "", RustItemKind.TypeAlias);
+    alias.reachable = true;
+    alias.path = ["Widget"];
+    alias.aliasTarget = "other::Widget";
+    let method = item("make", "", "", RustItemKind.Method);
+    method.reachable = true;
+    method.owner = "Widget";
+    method.path = ["other", "Widget"];
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    method.ownerId = "0:92";
+    let routeOnly = item("RouteOnly", "", "", RustItemKind.Function);
+    routeOnly.reachable = true;
+    routeOnly.routedPath = ["probe", "routemod", "RouteOnly"];
+    let caller = item("poll", "", "", RustItemKind.Function);
+    caller.reachable = true;
+    caller.typedSignature = sig([new NamedTy("value", RnxTy.Named(["routemod", "Widget"], [named("String")]))], null);
+    let collect = collectOpaques("probe", [alias, method, routeOnly, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [["String"]], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("WidgetString");
+    assert(info != null, "suffixed owner key registered: " + collect.opaques.sortedKeys().join(", "));
+    assert((info as OpaqueInfo).rustPath == "crate::probe::routemod::Widget<String>", "zip-divergent borrower path with generic text: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn specializationLocalCanonicalRewritesToModuleRootedPath() {
+    let helper = item("Holder", "", "", RustItemKind.Function);
+    helper.reachable = true;
+    helper.rustDefPath = ["alpha", "Holder"];
+    let method = item("make", "", "", RustItemKind.Method);
+    method.reachable = true;
+    method.owner = "Holder";
+    method.path = ["Holder", "make"];
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    method.ownerId = "0:93";
+    let collect = collectOpaques("probe", [helper, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [["String"]], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("HolderString");
+    assert(info != null, "suffixed owner key registered: " + collect.opaques.sortedKeys().join(", "));
+    assert((info as OpaqueInfo).rustPath == "crate::probe::alpha::Holder<String>", "local-canonical rewrite path: " + (info as OpaqueInfo).rustPath);
+    assert((info as OpaqueInfo).modulePath.join("::") == "probe::alpha::Holder", "module-rooted clean parts: " + (info as OpaqueInfo).modulePath.join("::"));
+}
+
+test fn specializationAmbiguousNameUsesQualifiedKey() {
+    let w1 = item("Widget", "", "", RustItemKind.Struct);
+    w1.reachable = true;
+    w1.path = ["alpha", "Widget"];
+    w1.rustDefPath = ["alpha", "Widget"];
+    w1.itemId = "0:94";
+    w1.shape = TypeShape.Struct(["T"], [], true);
+    let w2 = item("Widget", "", "", RustItemKind.Struct);
+    w2.reachable = true;
+    w2.path = ["beta", "Widget"];
+    w2.rustDefPath = ["beta", "Widget"];
+    w2.itemId = "0:95";
+    w2.shape = TypeShape.Struct(["T"], [], true);
+    let caller = item("use_widgets", "", "", RustItemKind.Function);
+    caller.reachable = true;
+    caller.typedSignature = sig([new NamedTy("a", RnxTy.Named(["alpha", "Widget"], [named("String")])), new NamedTy("b", RnxTy.Named(["beta", "Widget"], [named("String")]))], null);
+    let collect = collectOpaques("probe", [w1, w2, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [["String"]], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("probe::alpha::Widget");
+    assert(info != null, "qualified key registered: " + collect.opaques.sortedKeys().join(", "));
+    assert((info as OpaqueInfo).rnxName == "WidgetProbeAlpha", "module-qualified rnx name: " + (info as OpaqueInfo).rnxName);
+    assert((info as OpaqueInfo).rustPath == "crate::probe::alpha::Widget<String>", "specialization path: " + (info as OpaqueInfo).rustPath);
+    assert((info as OpaqueInfo).destroyAlias == "rustWidgetProbeAlphaDestroy", "qualified destroy alias: " + (info as OpaqueInfo).destroyAlias);
+}
+
+test fn specializationBitflagsIterUsesGenericClassSuffix() {
+    let method = item("iterator", "", "", RustItemKind.Method);
+    method.reachable = true;
+    method.owner = "Iter";
+    method.path = ["bitflags", "iter"];
+    method.typeParams = ["T"];
+    method.isGeneric = true;
+    method.ownerId = "0:96";
+    let collect = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [["String"]], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("IterString");
+    assert(info != null, "bitflags class-suffix key registered: " + collect.opaques.sortedKeys().join(", "));
+    assert((info as OpaqueInfo).rnxName == "IterString", "class-suffix rnx name: " + (info as OpaqueInfo).rnxName);
+    assert((info as OpaqueInfo).rustPath == "bitflags::iter::Iter<String>", "bitflags joined path: " + (info as OpaqueInfo).rustPath);
+    assert((info as OpaqueInfo).destroySymbol == "rnx_bitflags_iter_IterString_destroy", "class-suffix destroy: " + (info as OpaqueInfo).destroySymbol);
+    let overrideSuffix = (info as OpaqueInfo).facadeSuffixOverride;
+    assert(overrideSuffix != null && overrideSuffix == "String", "facade suffix override: " + overrideSuffix);
+}

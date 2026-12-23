@@ -940,6 +940,44 @@ the std-rooted join, not the core special), so these seven are
 port-side additions in the Rust test shape (the gate-slice
 precedent). Perf bytes are unchanged at 1186513 and 220521.
 
+The specialization rust_path arm slice extends the probe with
+`specrouted`, `specexlook`, `specborzip`, `speclocal`, `specambig`,
+and `specbitflags` (78 mirrored fixtures, all byte-identical), a
+copy of the oracle probe crate in `target/abi21-out/oracle-probe/`,
+with dumps in `target/abi21-out/evidence-oracle/` (the 6 new cases)
+and `target/abi21-out/evidence-rnx/` (all 78); the 72 prior fixture
+dumps regenerate byte-identical against the untouched
+`target/abi20-out/` baseline. The slice lands the remaining
+specialization rust_path arms in the oracle's order: the
+defining-external arm with its two borrower forms (gated on empty
+generic text, which generic entries almost never satisfy,
+transcribed for fidelity), the externals-lookup arm (the inline
+direct-or-unique-suffix read over the pre-built key list; the
+generic text is real inside specialization and appends to the
+looked-up path), the local-canonical re-export arm (module plus
+canonical clean parts, `crate::` join, and the canonical rewrite now
+runs inside the specialization body instead of only at the call
+sites), and the external-multi arm with the core-rooted `Error`
+special plus the borrower zip-divergence and synthetic-roots forms
+(the synthetic form keeps its empty-generic-text gate; the zip form
+appends the generic text). The specialization body also lands the
+aliased-reexport and misattributed-shape clean-parts branches with
+their skip gate, the shape-def-path root form, the ambiguous-name
+qualified key with the module-qualified rnx name, facade, and
+destroy alias, the bitflags `Iter`/`IterNames` class-suffix form
+(the suffix over the generics list, the facade-suffix override, and
+the generic-types carry; the form is path-based, so no
+seeded-bitflags state is needed), and the `routed_arg_paths` first
+lookup in the qualified-generics chain. `abiExternalMultiRustPath`
+takes the generic text as a parameter; the three non-specialization
+sites pass the empty string. Ported `#[cfg(test)]` cases added to
+`tests/abi.rnx`: the six arm pins. The Rust suite has no direct test
+for any of these specialization arms (the externals-lookup and
+borrower arms never had one), so these are port-side additions in
+the Rust test shape (the gate-slice precedent). The file now carries
+153 tests and the rustdep suite 436. Perf bytes are unchanged at
+1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1255,10 +1293,11 @@ Deferred to later Phase 7 slices, with their tests:
   rust_path arm and the external-multi arm (the core-rooted
   `Error` special plus the borrower zip-divergence and
   synthetic-roots forms) land at the shaped, owner, and ref sites
-  too, in the oracle's precedence order. What stays unported
-  around it: the local-canonical rewrite inside the specialization
-  body (it stays module-plus-clean-path there), and narrowings
-  around the landed arms: the shaped pass carries no twin gate (all-public
+  too, in the oracle's precedence order. The specialization body
+  carries the same arm set now (see the specialization rust_path
+  arm slice in the evidence section and the narrowing list at the
+  end of this bullet). Narrowings around the landed arms: the
+  shaped pass carries no twin gate (all-public
   ext-candidate items never reach the rnx shaped pass as harvest
   entries, so the twin is unobservable in fixtures there), the
   shaped site carries no local-canonical, single-segment, or plain
@@ -1294,13 +1333,31 @@ Deferred to later Phase 7 slices, with their tests:
   and the `(item_id, suffix)` by-id value follows the same key. The
   external clean-parts and rust_path arms mirror the owner pass
   (module-free clean path, defining-crate single-segment form, plain
-  join). Remaining narrowing inside the specialization: the
-  externals-lookup, defining-external, and borrower rust_path arms
-  (the routed arm landed with the twin slice), the local-canonical
-  rewrite (stays module-plus-clean-path there), the ambiguous-name
-  qualified key, and the bitflags class-suffix form. The method
-  alias uses the resolved opaque class name but falls back to the
-  raw owner name for struct/enum owners whose rnx
+  join). The specialization now carries the remaining rust_path
+  arms in the oracle's order (the defining-external arm with its two
+  borrower forms, the externals-lookup arm, the local-canonical
+  re-export arm, and the external-multi arm with the core-rooted
+  Error special and both borrower forms), the canonical rewrite
+  inside the body, the ambiguous-name qualified key with the
+  module-qualified rnx name, facade, and destroy alias, the bitflags
+  `Iter`/`IterNames` class-suffix form (path-based, so no
+  seeded-bitflags state is needed), and the `routed_arg_paths`
+  first lookup in the qualified-generics chain. Narrowing that
+  stays: the qualified-generics enum lookup reads the last segment
+  only (the oracle passes the full path split, which matters only
+  for multi-segment generic args that hit an enum by leaf); the
+  generic def entry path for external items uses the item path
+  instead of the oracle's pub-path or external-crate-prefixed form;
+  and the shaped pass delegates standalone generic shaped items to
+  specialization while the oracle's names harvest skips generic
+  items (only ext-lifetime opaque entries and owner/ref-reached
+  generics enter), a divergence the fixtures avoid by keeping
+  generic shapes all-public and reference-driven. The shaped site
+  still carries no local-canonical, single-segment, or plain-join
+  arm for external entries (abi20 deviation 2, unchanged: not the
+  same code site, and the fallback swap risks prior-fixture drift).
+  The method alias uses the resolved opaque class name but falls
+  back to the raw owner name for struct/enum owners whose rnx
   name differs from the owner segment.
 - Borrowed struct results (`&Named` without a Copy/Clone trait
   record) are rejected with the generic marshalling reason,
