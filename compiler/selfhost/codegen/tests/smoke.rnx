@@ -123,19 +123,16 @@ test fn deferredInstructionsFailLoud() {
     assert(containsText(r.error, "H"), "error names class H: " + r.error);
 }
 
-test fn throwingCallFailsLoud() {
+test fn throwingBuiltinCallFailsLoud() {
     let m = new Module();
-    let callee = mkFn("callee", 1, [new Block([], Terminator.Ret([]))]);
-    let cd = CallData.withErr(sp(), [0], 1, CallTarget.Fn(0), []);
+    let cd = CallData.withErr(sp(), [0], 1, CallTarget.Builtin("unsupportedThrowingBuiltin"), []);
     let callerInstrs: Array<Instr> = [Instr.Call(cd)];
-    let caller = mkFn("Main", 1, [new Block(callerInstrs, Terminator.Ret([0]))]);
-    m.functions.push(callee);
+    let caller = mkFn("Main", 2, [new Block(callerInstrs, Terminator.Ret([0]))]);
     m.functions.push(caller);
-    m.fnIndex.set("Main", 1);
-    m.fnIndex.set("callee", 0);
+    m.fnIndex.set("Main", 0);
     let r = emitModule(m);
-    assert(!r.ok, "throwing call must be rejected in tranche 1");
-    assert(containsText(r.error, "Call(throwing)"), "error names throwing call: " + r.error);
+    assert(!r.ok, "throwing builtin must be rejected");
+    assert(containsText(r.error, "Call(throwing builtin)"), "error names throwing builtin call: " + r.error);
 }
 
 test fn dumpTextEmitsAndDefers() {

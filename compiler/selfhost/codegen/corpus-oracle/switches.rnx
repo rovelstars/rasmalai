@@ -1,0 +1,26 @@
+enum Choice {
+    First,
+    Second,
+    Third
+}
+
+fn pick(x: Int): Int {
+    switch x {
+        case 7: return 1;
+        case 4294967297: return 2;
+        default: return 3;
+    }
+}
+
+fn pickTag(choice: Choice): Int {
+    switch choice {
+        case.First: return 4;
+        case.Second: return 5;
+        default: return 6;
+    }
+}
+
+fn Main(): Int {
+    println!(pick(7) * 100000 + pick(4294967297) * 10000 + pick(1) * 1000 + pickTag(First) * 100 + pickTag(Second) * 10 + pickTag(Third));
+    return 0;
+}

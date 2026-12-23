@@ -1,0 +1,12 @@
+fn Main(): Int {
+    println!(Int(Float.fma(134217729.0, 134217729.0, -18014398777917440.0)));
+    println!(Int(Float32.fma(Float32(4097.0), Float32(4097.0), Float32(-16785408.0))));
+    println!(Float32(-0.0).toBits());
+    println!((-0.0).toBits());
+    println!(Int(Float(Float32(Float(-7)))));
+    println!(Int(Float32(-7.75)));
+    println!(Int(Float.nan()));
+    println!(Int(Float.fromBits(9218868437227405312)));
+    println!(Int(Float.fromBits(-4503599627370496)));
+    return 0;
+}

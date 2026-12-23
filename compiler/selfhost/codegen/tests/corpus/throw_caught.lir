@@ -1,0 +1,61 @@
+module
+fn 0 name=checked params=[i64] sig_params=[i64] ret=i64 throws=true unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,bool]
+ block 0:
+  Const span=0..0 dst=%1 lit=Int(0)
+  Cmp span=0..0 op=Lt kind=Int dst=%2 lhs=%0 rhs=%1
+  term BrIf span=0..0 cond=%2 then=1 else=2
+ block 1:
+  term Throw span=0..0 src=%0 catch=-
+ block 2:
+  term Ret [%0]
+fn 1 name=forward params=[i64] sig_params=[i64] ret=i64 throws=true unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,error,error]
+ block 0:
+  Call span=0..0 dsts=[%1] err=%2 target=Fn(0) args=[%0]
+  term BrErr span=0..0 err=%2 catch=1 bind=%3 next=2 depth=0
+ block 1:
+  term Throw span=0..0 src=%3 catch=-
+ block 2:
+  term Ret [%1]
+fn 2 name=direct params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[str,error,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Str("local")
+  term Throw span=0..0 src=%0 catch=(1,%1,0)
+ block 1:
+  Release span=0..0 obj=%1 local=false
+  Const span=0..0 dst=%2 lit=Int(20)
+  term Ret [%2]
+fn 3 name=recover params=[i64] sig_params=[i64] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,error,error]
+ block 0:
+  Call span=0..0 dsts=[%1] err=%2 target=Fn(1) args=[%0]
+  term BrErr span=0..0 err=%2 catch=1 bind=%3 next=2 depth=0
+ block 1:
+  Const span=0..0 dst=%1 lit=Int(30)
+  term Ret [%1]
+ block 2:
+  term Ret [%1]
+fn 4 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Int(4)
+  Call span=0..0 dsts=[%1] err=- target=Fn(3) args=[%0]
+  Call span=0..0 dsts=[%2] err=- target=Fn(2) args=[]
+  Arith span=0..0 op=Add kind=Int dst=%1 lhs=%1 rhs=%2
+  Const span=0..0 dst=%0 lit=Int(-7)
+  Call span=0..0 dsts=[%2] err=- target=Fn(3) args=[%0]
+  Arith span=0..0 op=Add kind=Int dst=%1 lhs=%1 rhs=%2
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%1]
+  Const span=0..0 dst=%3 lit=Str("\n")
+  Const span=0..0 dst=%5 lit=Int(32)
+  Const span=0..0 dst=%6 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%4 lhs=%3 rhs=%5
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%4,%6]
+  Const span=0..0 dst=%0 lit=Int(0)
+  term Ret [%0]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

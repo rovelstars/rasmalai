@@ -1,0 +1,8 @@
+fn fail(): Void throws {
+    throw "codegen uncaught";
+}
+
+fn Main(): Int {
+    fail();
+    return 0;
+}

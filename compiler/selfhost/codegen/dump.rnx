@@ -1,5 +1,5 @@
 //! Dump-text frontend: parses the canonical LIR dump format (the
-//! `compiler/selfhost/lir/dump.rnx` output) for the tranche-1
+//! `compiler/selfhost/lir/dump.rnx` output) for the supported
 //! instruction subset into the lir `Module` IR, then runs the IR
 //! emitter. Production consumption is the IR itself (`emitModule`);
 //! this parser exists for corpus inputs and for driving the emitter
@@ -16,6 +16,9 @@ import {
     Block,
     Instr,
     Terminator,
+    SwitchPat,
+    SwitchCase,
+    CatchBinding,
     LirType,
     Lit,
     ArithOp,
@@ -124,13 +127,24 @@ fn splitTopLevel(s: String, sep: Int): Array<String> {
     }
     let depth = 0;
     let cur = "";
+    let quoted = false;
+    let escaped = false;
     let i = 0;
     while i < s.length() {
         let c = s.charCodeAt(i);
+        if quoted || c == 34 {
+            if c == 34 && !escaped {
+                quoted = !quoted;
+            }
+            escaped = c == 92 && !escaped;
+            cur = cur + s.slice(i, i + 1);
+            i = i + 1;
+            continue;
+        }
         if c == 40 || c == 91 || c == 123 || c == 60 {
             depth = depth + 1;
         }
-        if c == 41 || c == 93 || c == 125 || c == 62 {
+        if c == 41 || c == 93 || c == 125 || (c == 62 && (i == 0 || s.charCodeAt(i - 1) != 45)) {
             depth = depth - 1;
         }
         if c == sep && depth == 0 {
@@ -579,6 +593,9 @@ class DumpParser {
         if text.startsWith("Arith ") {
             return Instr.Arith(sp, parseArithOp(fieldAfter(text, "op=")), parseNumKind(fieldAfter(text, "kind=")), dst, localNum(fieldAfter(text, "lhs=")), localNum(fieldAfter(text, "rhs=")));
         }
+        if text.startsWith("Fma ") {
+            return Instr.Fma(sp, dst, localNum(fieldAfter(text, "a=")), localNum(fieldAfter(text, "b=")), localNum(fieldAfter(text, "c=")));
+        }
         if text.startsWith("Cmp ") {
             return Instr.Cmp(sp, parseCmpOp(fieldAfter(text, "op=")), parseNumKind(fieldAfter(text, "kind=")), dst, localNum(fieldAfter(text, "lhs=")), localNum(fieldAfter(text, "rhs=")));
         }
@@ -633,6 +650,27 @@ class DumpParser {
         if text.startsWith("AsmLabel ") {
             return Instr.AsmLabel(sp, fieldAfter(text, "name="));
         }
+        if text.startsWith("Defer ") {
+            let inner = restAfter(text, "body=[");
+            let body: Array<Instr> = [];
+            if inner.length() == 0 || !inner.endsWith("]") {
+                this.fail("E108: codegen dump parse: invalid Defer body");
+                return Instr.Defer(sp, body);
+            }
+            let parts = splitTopLevel(inner.slice(0, inner.length() - 1), 124);
+            let i = 0;
+            while i < parts.length() {
+                body.push(this.parseInstr(parts[i].trim()));
+                i = i + 1;
+            }
+            return Instr.Defer(sp, body);
+        }
+        if text.startsWith("RunDefers ") {
+            return Instr.RunDefers(sp, parseIntSigned(fieldAfter(text, "keep=")));
+        }
+        if text.startsWith("Release ") {
+            return Instr.Release(sp, localNum(fieldAfter(text, "obj=")), fieldAfter(text, "local=") == "true");
+        }
         if text.startsWith("Call ") {
             let dsts = this.parseLocalList(bracketContent(text, "dsts="));
             let args = this.parseLocalList(bracketContent(text, "args="));
@@ -649,8 +687,38 @@ class DumpParser {
         if cut >= 0 {
             head = text.slice(0, cut);
         }
-        this.fail("E108: codegen dump parse: deferred instruction " + head + " (dump frontend subset is tranche 1): " + text);
+        this.fail("E108: codegen dump parse: deferred instruction " + head + ": " + text);
         return Instr.Const(sp, dst, Lit.Null);
+    }
+
+    fn parseSwitch(text: String): Terminator {
+        let arms = splitTopLevel(bracketContent(text, "cases="), 44);
+        let cases: Array<SwitchCase> = [];
+        let i = 0;
+        while i < arms.length() {
+            let arm = arms[i];
+            let arrow = indexOfSub(arm, ")->");
+            if arrow < 0 {
+                this.fail("E108: codegen dump parse: invalid Switch arm " + arm);
+                break;
+            }
+            let target = parseIntSigned(arm.slice(arrow + 3, arm.length()));
+            if arm.startsWith("Int(") {
+                cases.push(new SwitchCase(SwitchPat.Int(parseIntSigned(arm.slice(4, arrow))), target));
+            } else if arm.startsWith("Enum(") {
+                let parts = splitTopLevel(arm.slice(5, arrow), 44);
+                if parts.length() != 2 {
+                    this.fail("E108: codegen dump parse: invalid Switch enum arm " + arm);
+                    break;
+                }
+                cases.push(new SwitchCase(SwitchPat.Enum(parseIntSigned(parts[0]), parseIntSigned(parts[1])), target));
+            } else {
+                this.fail("E108: codegen dump parse: deferred Switch pattern " + arm);
+                break;
+            }
+            i = i + 1;
+        }
+        return Terminator.Switch(parseSpan(text), localNum(fieldAfter(text, "scrut=")), cases, parseIntSigned(fieldAfter(text, "default=")));
     }
 
     fn parseTerm(text: String): Terminator {
@@ -677,6 +745,28 @@ class DumpParser {
         if t.startsWith("Br ") {
             return Terminator.Br(parseIntSigned(t.slice(3, t.length())));
         }
+        if t.startsWith("Switch ") {
+            return this.parseSwitch(t);
+        }
+        if t.startsWith("BrErr ") {
+            return Terminator.BrErr(parseSpan(t), localNum(fieldAfter(t, "err=")), parseIntSigned(fieldAfter(t, "catch=")), localNum(fieldAfter(t, "bind=")), parseIntSigned(fieldAfter(t, "next=")), parseIntSigned(fieldAfter(t, "depth=")));
+        }
+        if t.startsWith("Throw ") {
+            let span = parseSpan(t);
+            let src = localNum(fieldAfter(t, "src="));
+            let bind = fieldAfter(t, "catch=");
+            if bind == "-" {
+                return Terminator.Throw(span, src, null);
+            }
+            if bind.startsWith("(") && bind.endsWith(")") {
+                let parts = splitTopLevel(bind.slice(1, bind.length() - 1), 44);
+                if parts.length() == 3 {
+                    return Terminator.Throw(span, src, new CatchBinding(parseIntSigned(parts[0]), localNum(parts[1]), parseIntSigned(parts[2])));
+                }
+            }
+            this.fail("E108: codegen dump parse: invalid Throw catch binding " + bind);
+            return Terminator.Unreachable(span);
+        }
         if t.startsWith("Unreachable") {
             return Terminator.Unreachable(parseSpan(t));
         }
@@ -685,7 +775,7 @@ class DumpParser {
         if cut >= 0 {
             head = t.slice(0, cut);
         }
-        this.fail("E108: codegen dump parse: deferred terminator " + head + " (dump frontend subset is tranche 1): " + t);
+        this.fail("E108: codegen dump parse: deferred terminator " + head + ": " + t);
         return Terminator.Unreachable(Span(0, 0));
     }
 

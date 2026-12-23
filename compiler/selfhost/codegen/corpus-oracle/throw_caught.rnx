@@ -1,0 +1,31 @@
+fn checked(x: Int): Int throws {
+    if x < 0 {
+        throw x;
+    }
+    return x;
+}
+
+fn forward(x: Int): Int throws {
+    return checked(x);
+}
+
+fn direct(): Int {
+    try {
+        throw "local";
+    } catch (e) {
+        return 20;
+    }
+}
+
+fn recover(x: Int): Int {
+    try {
+        return forward(x);
+    } catch (e) {
+        return 30;
+    }
+}
+
+fn Main(): Int {
+    println!(recover(4) + direct() + recover(-7));
+    return 0;
+}

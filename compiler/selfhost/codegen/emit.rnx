@@ -1,4 +1,4 @@
-//! x86_64 SysV asm-text emitter (CORE-2a tranche 1): consumes the lir
+//! x86_64 SysV asm-text emitter (CORE-2a): consumes the lir
 //! package `Module` IR and emits GAS intel-syntax text. Slot machine:
 //! every local is an 8-byte stack slot at `[rbp-8*(n+1)]`, params are
 //! spilled from the SysV GP registers or the stack-arg area, calls use
@@ -8,7 +8,7 @@
 //! one i64 GP slot. Globals are runtime string structs (the
 //! `declare_strings` layout), static cells, and the entry glue from
 //! `synthesize_glue` (minus the panic-handler/allocator setters).
-//! Tranche-1 coverage and the loud-defer ledger are in `README.md`;
+//! Coverage and the loud-defer ledger are in `README.md`;
 //! anything outside the subset is an error naming the instruction,
 //! never silently wrong code.
 import {
@@ -19,11 +19,14 @@ import {
     Block,
     Instr,
     Terminator,
+    SwitchCase,
+    CatchBinding,
     LirType,
     Lit,
     ArithOp,
     CmpOp,
     NumKind,
+    ConvertKind,
     CallTarget,
     CallData,
     Span,
@@ -145,6 +148,10 @@ fn isHeapTag(tag: Int): Bool {
     return tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_CLOSURE;
 }
 
+fn mixedFloatWidths(a: Int, b: Int): Bool {
+    return (a == TAG_F32 && b == TAG_F64) || (a == TAG_F64 && b == TAG_F32);
+}
+
 fn log2Of(n: Int): Int {
     let r = 0;
     let v = n;
@@ -239,6 +246,11 @@ class Emitter {
     let trapStarts: Array<Int>;
     let trapEnds: Array<Int>;
     let trapN: Int;
+    let deferBodies: Array<Array<Instr>>;
+    let deferId: Int;
+    let deferRun: Int;
+    let inDefer: Bool;
+    let errorBinds: Array<Int>;
 
     init(m: Module) {
         this.m = m;
@@ -252,6 +264,11 @@ class Emitter {
         this.trapStarts = [];
         this.trapEnds = [];
         this.trapN = 0;
+        this.deferBodies = [];
+        this.deferId = 0;
+        this.deferRun = 0;
+        this.inDefer = false;
+        this.errorBinds = [];
     }
 
     fn line(s: String): Void {
@@ -361,8 +378,9 @@ class Emitter {
     }
 
     fn emitCall(f: Function, cd: CallData): Void {
-        if cd.err != null || cd.errSentinel >= 0 {
-            this.deferInstr("Call(throwing)", "M", "error-slot check after throwing calls is tranche 2");
+        let throwing = cd.err != null || cd.errSentinel >= 0;
+        if throwing && this.inDefer {
+            this.deferInstr("Call(throwing defer body)", "M", "defer bodies have no error branch terminator");
             return;
         }
         if cd.dsts.length() > 1 {
@@ -381,7 +399,13 @@ class Emitter {
             if !this.checkLocal(f, cd.args[ai], "Call arg") {
                 return;
             }
+            if throwing && !this.checkThrowingCallSlot(f, cd.args[ai]) {
+                return;
+            }
             ai = ai + 1;
+        }
+        if throwing && dst >= 0 && !this.checkThrowingCallSlot(f, dst) {
+            return;
         }
         switch cd.target {
             case.Fn(id):
@@ -390,7 +414,7 @@ class Emitter {
                 return;
             }
             let callee = this.m.functions[id];
-            if !this.checkCallable(callee, cd) {
+            if !this.checkCallable(f, callee, cd, dst) {
                 return;
             }
             this.emitCalleeCall(this.fnSym(callee), cd.args, dst);
@@ -401,12 +425,16 @@ class Emitter {
                 return;
             }
             let mcallee = this.m.functions[mid];
-            if !this.checkCallable(mcallee, cd) {
+            if !this.checkCallable(f, mcallee, cd, dst) {
                 return;
             }
             this.emitCalleeCall(this.fnSym(mcallee), cd.args, dst);
             pass;
             case.Builtin(name):
+            if throwing {
+                this.deferInstr("Call(throwing builtin)", "M", "checked calls require a direct function target");
+                return;
+            }
             if !validSymbol(name) {
                 this.fail("E108: codegen: Builtin target `" + name + "` is not a plain symbol (intrinsic mapping is tranche 2)");
                 return;
@@ -425,11 +453,31 @@ class Emitter {
         }
     }
 
-    fn checkCallable(callee: Function, cd: CallData): Bool {
+    fn checkThrowingCallSlot(f: Function, n: Int): Bool {
+        let ty = this.localTy(f, n);
+        let tag = lirTypeTag(ty);
+        if tag == TAG_ERROR || tag == TAG_GENREF || this.multiSlotTy(ty) {
+            this.deferInstr("Call(throwing)", "M", "checked calls support plain single-slot arguments and results");
+            return false;
+        }
+        return this.guardHeapDst(f, n, "Call(throwing)");
+    }
+
+    fn checkCallable(caller: Function, callee: Function, cd: CallData, dst: Int): Bool {
+        if cd.args.length() != callee.params.length() {
+            this.fail("E108: codegen: call to " + callee.name + " passes " + cd.args.length().toString() + " args, signature takes " + callee.params.length().toString());
+            return false;
+        }
         let pi = 0;
         while pi < callee.params.length() {
             if this.multiSlotTy(callee.params[pi]) {
                 this.deferInstr("Call(multi-slot param)", "H", "fn " + callee.name + " has a Tuple/Range/Vec parameter");
+                return false;
+            }
+            let have = lirTypeTag(this.localTy(caller, cd.args[pi]));
+            let want = lirTypeTag(callee.params[pi]);
+            if mixedFloatWidths(have, want) {
+                this.deferInstr("Call(float-width param)", "M", "implicit float-width adaptation at calls is not implemented");
                 return false;
             }
             pi = pi + 1;
@@ -438,13 +486,17 @@ class Emitter {
             this.deferInstr("Call(multi-slot ret)", "H", "fn " + callee.name + " has a Tuple/Range/Vec return");
             return false;
         }
-        if cd.args.length() != callee.params.length() {
-            this.fail("E108: codegen: call to " + callee.name + " passes " + cd.args.length().toString() + " args, signature takes " + callee.params.length().toString());
-            return false;
-        }
-        if cd.dsts.length() == 1 && lirTypeTag(callee.ret) == TAG_VOID {
-            this.fail("E108: codegen: call to void fn " + callee.name + " has a dst");
-            return false;
+        if dst >= 0 {
+            let have = lirTypeTag(callee.ret);
+            let want = lirTypeTag(this.localTy(caller, dst));
+            if have == TAG_VOID {
+                this.fail("E108: codegen: call to void fn " + callee.name + " has a dst");
+                return false;
+            }
+            if mixedFloatWidths(have, want) {
+                this.deferInstr("Call(float-width ret)", "M", "implicit float-width adaptation at calls is not implemented");
+                return false;
+            }
         }
         return true;
     }
@@ -585,7 +637,12 @@ class Emitter {
                 this.storeSlot(dst, "rax");
                 pass;
                 case.Float(v, kind):
-                this.deferInstr("Const(Float)", "M", "float literals are tranche 2 (float class)");
+                let bits = v.toBits();
+                if lirTypeTag(this.localTy(f, dst)) == TAG_F32 {
+                    bits = Float32(v).toBits();
+                }
+                this.line("    movabs rax, " + bits.toString());
+                this.storeSlot(dst, "rax");
                 pass;
             }
             pass;
@@ -596,13 +653,13 @@ class Emitter {
             this.emitCopyLike(f, dst, src, "Cast");
             pass;
             case.Convert(span, dst, src, kind):
-            this.deferInstr("Convert", "M", "numeric conversion semantics are tranche 2");
+            this.emitConvert(f, dst, src, kind);
             pass;
             case.Arith(span, op, kind, dst, lhs, rhs):
             this.emitArith(f, span, op, kind, dst, lhs, rhs);
             pass;
             case.Fma(span, dst, a, b, c):
-            this.deferInstr("Fma", "M", "float fused multiply-add is tranche 2");
+            this.emitFma(f, dst, a, b, c);
             pass;
             case.Cmp(span, op, kind, dst, lhs, rhs):
             this.emitCmp(f, op, kind, dst, lhs, rhs);
@@ -809,16 +866,26 @@ class Emitter {
             this.deferInstr("Retain", "M", "ARC ownership dispatch is tranche 2");
             pass;
             case.Release(span, obj, local):
-            this.deferInstr("Release", "M", "ARC ownership dispatch is tranche 2");
+            if this.ownsErrorBind(obj) {
+                this.releaseErrorBind(obj);
+            } else {
+                this.deferInstr("Release", "M", "ARC ownership dispatch is tranche 2");
+            }
             pass;
             case.ReleaseAs(span, obj, klass, local):
             this.deferInstr("ReleaseAs", "M", "ARC ownership dispatch is tranche 2");
             pass;
             case.Defer(span, body):
-            this.deferInstr("Defer", "M", "defer machinery is tranche 2");
+            if this.inDefer {
+                this.deferInstr("Defer(nested body)", "M", "nested defer registration is not implemented");
+                return;
+            }
+            this.line("    mov rdi, " + this.deferId.toString());
+            this.line("    call rnx_defer_push");
+            this.deferId = this.deferId + 1;
             pass;
             case.RunDefers(span, keep):
-            this.deferInstr("RunDefers", "M", "defer machinery is tranche 2");
+            this.emitRunDefers(f, keep);
             pass;
             case.Assert(span, cond, message):
             this.deferInstr("Assert", "R", "assert lowering is tranche 2 (LLVM path routes it through builtins)");
@@ -852,6 +919,10 @@ class Emitter {
             this.deferInstr("InlineAsm", "H", "inline asm templates are tranche 2");
             pass;
             case.AsmLabel(span, name):
+            if this.inDefer {
+                this.deferInstr("AsmLabel(defer body)", "H", "inlined defer bodies would duplicate the label");
+                return;
+            }
             this.line(".Lcfn" + this.curFn.toString() + "_asm_" + sanitizeLabel(name) + ":");
             pass;
         }
@@ -879,6 +950,132 @@ class Emitter {
         }
         this.loadSlot("rax", src);
         this.storeSlot(dst, "rax");
+    }
+
+    fn loadFloat(f: Function, src: Int, reg: String, narrow: Bool): Void {
+        let tag = lirTypeTag(this.localTy(f, src));
+        if tag == TAG_F32 {
+            this.loadSlot("rax", src);
+            this.line("    movd " + reg + ", eax");
+            if !narrow {
+                this.line("    cvtss2sd " + reg + ", " + reg);
+            }
+            return;
+        }
+        if tag == TAG_F64 {
+            this.line("    movsd " + reg + ", " + slot(src));
+            if narrow {
+                this.line("    cvtsd2ss " + reg + ", " + reg);
+            }
+            return;
+        }
+        if tag == TAG_I64 || tag == TAG_I8 {
+            if narrow {
+                this.line("    cvtsi2ss " + reg + ", " + slot(src));
+            } else {
+                this.line("    cvtsi2sd " + reg + ", " + slot(src));
+            }
+            return;
+        }
+        this.deferInstr("Convert/Fma operand", "M", "expected a float or signed integer local");
+    }
+
+    fn storeFloat(dst: Int, narrow: Bool): Void {
+        if narrow {
+            this.line("    movd eax, xmm0");
+        } else {
+            this.line("    movq rax, xmm0");
+        }
+        this.storeSlot(dst, "rax");
+    }
+
+    fn emitConvert(f: Function, dst: Int, src: Int, kind: ConvertKind): Void {
+        if !this.checkLocal(f, dst, "Convert dst") || !this.checkLocal(f, src, "Convert src") {
+            return;
+        }
+        let dt = lirTypeTag(this.localTy(f, dst));
+        let st = lirTypeTag(this.localTy(f, src));
+        switch kind {
+            case.FloatToInt:
+            if dt != TAG_I64 || (st != TAG_F32 && st != TAG_F64) {
+                this.deferInstr("Convert(FloatToInt)", "M", "expected a float to I64 conversion");
+                return;
+            }
+            this.loadFloat(f, src, "xmm0", false);
+            let label = ".Lcfn" + this.curFn.toString() + "_ftoi" + this.trapN.toString();
+            this.trapN = this.trapN + 1;
+            this.line("    xor eax, eax");
+            this.line("    ucomisd xmm0, xmm0");
+            this.line("    jp " + label);
+            this.line("    movabs rcx, 0x43e0000000000000");
+            this.line("    movq xmm1, rcx");
+            this.line("    movabs rax, 9223372036854775807");
+            this.line("    ucomisd xmm0, xmm1");
+            this.line("    jae " + label);
+            this.line("    movabs rcx, 0xc3e0000000000000");
+            this.line("    movq xmm1, rcx");
+            this.line("    movabs rax, -9223372036854775808");
+            this.line("    ucomisd xmm0, xmm1");
+            this.line("    jb " + label);
+            this.line("    cvttsd2si rax, xmm0");
+            this.line(label + ":");
+            this.storeSlot(dst, "rax");
+            return;
+            case.IntToFloat(_):
+            if st != TAG_I64 && st != TAG_I8 {
+                this.deferInstr("Convert(IntToFloat)", "M", "only signed integer input is supported");
+                return;
+            }
+            pass;
+            case.F32ToF64:
+            if st != TAG_F32 || dt != TAG_F64 {
+                this.deferInstr("Convert(F32ToF64)", "M", "expected matching scalar float widths");
+                return;
+            }
+            pass;
+            case.F64ToF32:
+            if st != TAG_F64 || dt != TAG_F32 {
+                this.deferInstr("Convert(F64ToF32)", "M", "expected matching scalar float widths");
+                return;
+            }
+            pass;
+        }
+        if dt != TAG_F32 && dt != TAG_F64 {
+            this.deferInstr("Convert(dst)", "M", "expected a scalar float destination");
+            return;
+        }
+        let narrow = dt == TAG_F32;
+        this.loadFloat(f, src, "xmm0", narrow);
+        this.storeFloat(dst, narrow);
+    }
+
+    fn emitFma(f: Function, dst: Int, a: Int, b: Int, c: Int): Void {
+        if !this.checkLocal(f, dst, "Fma dst") || !this.checkLocal(f, a, "Fma a") || !this.checkLocal(f, b, "Fma b") || !this.checkLocal(f, c, "Fma c") {
+            return;
+        }
+        let dt = lirTypeTag(this.localTy(f, dst));
+        if dt != TAG_F32 && dt != TAG_F64 {
+            this.deferInstr("Fma(dst)", "M", "expected a scalar float destination");
+            return;
+        }
+        let narrow = dt == TAG_F32;
+        let sym = "fma";
+        if narrow {
+            sym = "fmaf";
+        }
+        let i = 0;
+        while i < this.m.functions.length() {
+            if this.fnSym(this.m.functions[i]) == sym {
+                this.deferInstr("Fma", "M", "function symbol " + sym + " conflicts with libm");
+                return;
+            }
+            i = i + 1;
+        }
+        this.loadFloat(f, a, "xmm0", narrow);
+        this.loadFloat(f, b, "xmm1", narrow);
+        this.loadFloat(f, c, "xmm2", narrow);
+        this.line("    call " + sym + "@PLT");
+        this.storeFloat(dst, narrow);
     }
 
     fn emitArith(f: Function, span: Span, op: ArithOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): Void {
@@ -1158,6 +1355,165 @@ class Emitter {
         this.line("    mov QWORD PTR [rax+" + (16 + field * 8).toString() + "], rcx");
     }
 
+    fn emitRunDefers(f: Function, keep: Int): Void {
+        if this.inDefer {
+            this.deferInstr("RunDefers(nested body)", "M", "recursive defer drains are not implemented");
+            return;
+        }
+        if this.deferBodies.length() == 0 {
+            return;
+        }
+        let prefix = ".Lcfn" + this.curFn.toString() + "_dr" + this.deferRun.toString();
+        let done = prefix + "_done";
+        this.deferRun = this.deferRun + 1;
+        this.line(prefix + ":");
+        this.line("    call rnx_defer_len");
+        this.loadSlot("rcx", f.locals.length());
+        this.line("    movabs rdx, " + keep.toString());
+        this.line("    add rcx, rdx");
+        this.line("    cmp rax, rcx");
+        this.line("    jbe " + done);
+        this.line("    call rnx_defer_pop");
+        let i = 0;
+        while i < this.deferBodies.length() {
+            this.line("    cmp rax, " + i.toString());
+            this.line("    je " + prefix + "_do" + i.toString());
+            i = i + 1;
+        }
+        this.line("    jmp " + done);
+        this.inDefer = true;
+        i = 0;
+        while i < this.deferBodies.length() {
+            this.line(prefix + "_do" + i.toString() + ":");
+            let body = this.deferBodies[i];
+            let j = 0;
+            while j < body.length() {
+                this.emitInstr(f, body[j]);
+                if this.failed {
+                    this.inDefer = false;
+                    return;
+                }
+                j = j + 1;
+            }
+            this.line("    jmp " + prefix);
+            i = i + 1;
+        }
+        this.inDefer = false;
+        this.line(done + ":");
+    }
+
+    fn releaseErrorBind(localId: Int): Void {
+        this.loadSlot("rdi", localId);
+        this.line("    call rnx_error_release");
+        this.line("    mov " + slot(localId) + ", 0");
+    }
+
+    fn ownsErrorBind(localId: Int): Bool {
+        let i = 0;
+        while i < this.errorBinds.length() {
+            if this.errorBinds[i] == localId {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn replaceErrorBind(localId: Int): Void {
+        this.line("    push rax");
+        this.line("    sub rsp, 8");
+        this.releaseErrorBind(localId);
+        this.line("    add rsp, 8");
+        this.line("    pop rax");
+        this.storeSlot(localId, "rax");
+    }
+
+    fn emitThrow(f: Function, src: Int, binding: CatchBinding?): Void {
+        if !this.checkLocal(f, src, "Throw src") {
+            return;
+        }
+        let tag = lirTypeTag(this.localTy(f, src));
+        if tag == TAG_STR || tag == TAG_ERROR {
+            this.loadSlot("rdi", src);
+            if tag == TAG_ERROR {
+                this.line("    and rdi, -2");
+            }
+            this.line("    call rnx_retain");
+            this.loadSlot("rax", src);
+        } else {
+            let sym = "";
+            if tag == TAG_I64 || tag == TAG_I8 {
+                sym = "rnx_int_to_str";
+            } else if tag == TAG_U64 {
+                sym = "rnx_uint_to_str";
+            } else if tag == TAG_BOOL {
+                sym = "rnx_bool_to_str";
+            } else {
+                this.deferInstr("Throw(payload)", "M", "only integer, bool, string, and existing error payloads are supported");
+                return;
+            }
+            this.loadSlot("rdi", src);
+            this.line("    call " + sym);
+        }
+        let prefix = ".Lcfn" + this.curFn.toString();
+        if binding != null {
+            let cb = binding as CatchBinding;
+            this.replaceErrorBind(cb.local);
+            this.line("    jmp " + prefix + "_b" + cb.bb.toString());
+            return;
+        }
+        if this.errorBinds.length() > 0 {
+            this.line("    push rax");
+            this.line("    sub rsp, 8");
+            let i = 0;
+            while i < this.errorBinds.length() {
+                this.releaseErrorBind(this.errorBinds[i]);
+                i = i + 1;
+            }
+            this.line("    add rsp, 8");
+            this.line("    pop rax");
+        }
+        this.line("    mov rdi, rax");
+        this.line("    call rnx_error_set");
+        this.line("    xor eax, eax");
+        this.line("    jmp " + prefix + "_ret");
+    }
+
+    fn emitSwitch(f: Function, scrut: Int, cases: Array<SwitchCase>, defBb: Int): Void {
+        if !this.checkLocal(f, scrut, "Switch scrutinee") {
+            return;
+        }
+        let prefix = ".Lcfn" + this.curFn.toString() + "_b";
+        this.loadSlot("rax", scrut);
+        if lirTypeTag(this.localTy(f, scrut)) == TAG_ENUM {
+            this.line("    mov rax, QWORD PTR [rax+16]");
+        }
+        let i = 0;
+        while i < cases.length() {
+            let arm = cases[i];
+            let value = 0;
+            switch arm.pat {
+                case.Int(n):
+                value = n;
+                pass;
+                case.Enum(_, variant):
+                value = variant;
+                pass;
+                case.Is(_, _, _):
+                this.deferInstr("Switch(Is)", "M", "runtime type and hierarchy checks are not implemented");
+                return;
+                case.Range(_, _, _):
+                this.deferInstr("Switch(Range)", "M", "range comparisons are not implemented");
+                return;
+            }
+            this.line("    movabs rcx, " + value.toString());
+            this.line("    cmp rax, rcx");
+            this.line("    je " + prefix + arm.bb.toString());
+            i = i + 1;
+        }
+        this.line("    jmp " + prefix + defBb.toString());
+    }
+
     fn emitTerm(f: Function, term: Terminator): Void {
         if this.failed {
             return;
@@ -1168,8 +1524,20 @@ class Emitter {
                 this.deferInstr("Ret(multi-slot)", "H", "multi-slot returns need SysV classification");
                 return;
             }
+            let i = 0;
+            while i < this.errorBinds.length() {
+                let bind = this.errorBinds[i];
+                if vals.length() == 0 || vals[0] != bind {
+                    this.releaseErrorBind(bind);
+                }
+                i = i + 1;
+            }
             if vals.length == 1 {
                 if !this.checkLocal(f, vals[0], "Ret value") {
+                    return;
+                }
+                if mixedFloatWidths(lirTypeTag(this.localTy(f, vals[0])), lirTypeTag(f.ret)) {
+                    this.deferInstr("Ret(float-width)", "M", "implicit float-width adaptation at returns is not implemented");
                     return;
                 }
                 this.loadSlot("rax", vals[0]);
@@ -1191,20 +1559,39 @@ class Emitter {
             this.line("    jmp .Lcfn" + this.curFn.toString() + "_b" + thenBb.toString());
             pass;
             case.BrErr(span, err, catchBb, catchBind, nextBb, depth):
-            this.deferInstr("BrErr", "M", "error-bind branching is tranche 2");
+            this.emitRunDefers(f, depth);
+            this.line("    call rnx_error_take");
+            this.replaceErrorBind(catchBind);
+            this.line("    test rax, rax");
+            let prefix = ".Lcfn" + this.curFn.toString() + "_b";
+            this.line("    jne " + prefix + catchBb.toString());
+            this.line("    jmp " + prefix + nextBb.toString());
             pass;
             case.Switch(span, scrut, cases, defBb):
-            this.deferInstr("Switch", "M", "switch lowering is tranche 2");
+            this.emitSwitch(f, scrut, cases, defBb);
             pass;
             case.Throw(span, src, catchBind):
-            this.deferInstr("Throw", "M", "throw conversion and catch branching are tranche 2");
+            this.emitThrow(f, src, catchBind);
             pass;
             case.Rethrow(span, catchBb, err, depth):
-            this.deferInstr("Rethrow", "M", "error depth walking is tranche 2");
+            this.deferInstr("Rethrow", "M", "explicit catch-depth forwarding is not implemented");
             pass;
             case.Unreachable(span):
             this.line("    ud2");
             pass;
+        }
+    }
+
+    fn noteErrorBind(f: Function, bind: Int): Void {
+        if !this.checkLocal(f, bind, "catch bind") {
+            return;
+        }
+        if bind < f.params.length() || lirTypeTag(this.localTy(f, bind)) != TAG_ERROR {
+            this.deferInstr("catch bind", "M", "the error binding must be a non-parameter Error local");
+            return;
+        }
+        if !this.ownsErrorBind(bind) {
+            this.errorBinds.push(bind);
         }
     }
 
@@ -1216,6 +1603,43 @@ class Emitter {
         this.trapStarts = [];
         this.trapEnds = [];
         this.trapN = 0;
+        this.deferBodies = [];
+        this.deferId = 0;
+        this.deferRun = 0;
+        this.errorBinds = [];
+        let scan = 0;
+        while scan < f.blocks.length() {
+            let block = f.blocks[scan];
+            switch block.term {
+                case.BrErr(_, _, _, bind, _, _):
+                this.noteErrorBind(f, bind);
+                pass;
+                case.Throw(_, _, binding):
+                if binding != null {
+                    let cb = binding as CatchBinding;
+                    this.noteErrorBind(f, cb.local);
+                }
+                pass;
+                default:
+                pass;
+            }
+            if this.failed {
+                return;
+            }
+            let instrs = block.instrs;
+            let item = 0;
+            while item < instrs.length() {
+                switch instrs[item] {
+                    case.Defer(_, body):
+                    this.deferBodies.push(body);
+                    pass;
+                    default:
+                    pass;
+                }
+                item = item + 1;
+            }
+            scan = scan + 1;
+        }
         let pi = 0;
         while pi < f.params.length() {
             if this.multiSlotTy(f.params[pi]) {
@@ -1264,11 +1688,19 @@ class Emitter {
         this.line("    .cfi_def_cfa_register rbp");
         let nlocals = f.locals.length();
         let frame = nlocals * 8;
+        if this.deferBodies.length() > 0 {
+            frame = frame + 8;
+        }
         frame = ((frame + 15) / 16) * 16;
         if frame < 16 {
             frame = 16;
         }
         this.line("    sub rsp, " + frame.toString());
+        let ei = 0;
+        while ei < this.errorBinds.length() {
+            this.line("    mov " + slot(this.errorBinds[ei]) + ", 0");
+            ei = ei + 1;
+        }
         let np = f.params.length();
         let p = 0;
         while p < np && p < 6 {
@@ -1280,6 +1712,10 @@ class Emitter {
             this.line("    mov rax, QWORD PTR [rbp+" + (16 + (sp - 6) * 8).toString() + "]");
             this.line("    mov " + slot(sp) + ", rax");
             sp = sp + 1;
+        }
+        if this.deferBodies.length() > 0 {
+            this.line("    call rnx_defer_len");
+            this.storeSlot(nlocals, "rax");
         }
         let bi = 0;
         while bi < f.blocks.length() {
@@ -1610,7 +2046,6 @@ class Emitter {
         this.line("    je .Lmain_ok");
         this.line("    mov rdi, rax");
         this.line("    call rnx_report_uncaught");
-        this.line("    mov ebx, eax");
         this.line("    jmp .Lmain_done");
         this.line(".Lmain_ok:");
         this.line("    mov eax, ebx");

@@ -1,0 +1,10 @@
+fn Main(): Int {
+    defer {
+        println!("last");
+    }
+    defer {
+        println!("first | nested");
+    }
+    println!("between");
+    return 0;
+}

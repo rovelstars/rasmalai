@@ -1,6 +1,6 @@
 # codegen
 
-The x86_64 SysV asm-text emitter (CORE-2a tranche 1). It turns a
+The x86_64 SysV asm-text emitter (CORE-2a tranche 2). It turns a
 selfhost-lir `Module` into GAS intel-syntax assembly text that `cc -c`
 assembles and the runtime archive links, with no LLVM or Cranelift
 involvement. This package is a library plus a differential corpus; it
@@ -18,7 +18,7 @@ production path.
 
 `dump.rnx` is a frontend for corpus work: it parses the canonical
 dump text produced by `compiler/selfhost/lir/dump.rnx` (`dumpModule`)
-into a `Module` for the tranche-1 instruction subset and runs the
+into a `Module` for the supported instruction subset and runs the
 same emitter. The dump parser pads sparse block ids with unreachable
 placeholder blocks so array indices keep matching branch targets.
 Dump `Str("...")` literals are unescaped (`\n`, `\t`, `\\`, `\"`) by
@@ -65,20 +65,53 @@ dtor_ptr_or_0, size)` when the class descriptor exists,
 `rnx_note_fields(class+1, prettyFieldDesc)`, and
 `rnx_note_namespace` when a namespace descriptor exists.
 
-## Coverage (tranche 1)
+Integer and enum switches compare full-width values in arm order and
+jump to the default when none match. A scrutinee of enum type uses the
+tag at byte offset 16. LLVM can use a switch table for these arms; the
+asm emitter uses a comparison chain.
+
+Checked direct calls return in the normal GP slots. The LIR `BrErr`
+terminator drains defers to its recorded depth, consumes
+`rnx_error_take`, stores the payload in the catch binding and chooses
+the catch or success block. It does not branch on the LIR error
+temporary or use `rnx_error_take_last` (which returns a runtime error
+record handle). A local `Throw` can branch directly to the catch; an
+escaping throw sets the pending slot and returns zero. Catch bindings
+own their payloads: the emitter clears them after explicit release,
+releases overwritten bindings, and drops remaining bindings on
+function exit. Forwarding an existing tagged error retains the
+aligned pointer and preserves its tag. The LLVM `Throw(Error)` path
+passes the raw tagged word to its retain helper and does not drain
+the remaining catch bindings on that exit.
+
+Functions with defers save the runtime stack length in the frame.
+`Defer` registers a body ID and `RunDefers` pops and dispatches bodies
+in LIFO order until the stack reaches the saved depth plus `keep`.
+The emitter assigns IDs per registration site; LLVM deduplicates
+identical bodies. Bodies run inline with access to the enclosing
+function's slots.
+
+Float constants occupy GP slots as bit patterns. Narrow values are
+zero-extended. Scalar conversions use SSE2 and `FloatToInt`
+truncates toward zero, saturates out of range, and returns zero for
+NaN. Scalar `Fma` calls `fma` or `fmaf` from libm, so it works without
+an FMA CPU feature. Internal scalar calls still use GP slots.
+
+## Coverage
 
 Classes follow the CORE-2 survey classification (`T` trivial slot
 machine, `R` runtime call, `M` medium, `H` hard). Anything not
 landed is a loud `E108` naming the instruction and its class.
 
-| Instruction | Class | Tranche 1 |
+| Instruction | Class | Status |
 | --- | --- | --- |
 | Const Int/UInt/Bool/Null/Str | T | landed |
-| Const Float | M | deferred (float class) |
+| Const Float | M | landed for F32/F64 bits |
 | Copy, Cast (scalar, same-width) | T | landed; heap/Any/float-width copies deferred (M) |
 | Arith int Add/Sub/Mul/BitAnd/BitOr/BitXor/Shl/Shr/Zshr | T | landed |
 | Arith Div/Mod int + unsigned | T | landed with LLVM zero/overflow semantics |
-| Arith/Cmp/Neg float, Fma, Convert | M | deferred |
+| Fma, Convert | M | landed for scalar float widths and signed-integer conversions |
+| Arith/Cmp/Neg float | M | deferred |
 | Cmp int (6 ops, signed + unsigned) | T | landed |
 | Not, Neg int | T | landed |
 | Concat | R | landed (`rnx_string_concat`) |
@@ -92,18 +125,21 @@ landed is a loud `E108` naming the instruction and its class.
 | RangeLo/RangeHi/RangeStep, Range, Stride, Extract | M | deferred (the LLVM path rejects these too) |
 | StaticLoad/StaticStore | T | landed (per-module cells) |
 | Call Fn, Call Method, Call Builtin (plain symbol) | T/R | landed, non-throwing, at most one dst |
-| Call throwing, Call Value, Call Dyn, Call Foreign | M/H | deferred |
+| Call throwing Fn/Method | M | landed for plain single-slot values, with `BrErr` routing |
+| Call Value, Call Dyn, Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
-| Retain/Release/ReleaseAs/ReleaseField | M | deferred (ARC dispatch) |
+| Retain/Release/ReleaseAs/ReleaseField | M | only `Release` for owned catch bindings; general ARC dispatch deferred |
 | ArrayNew/Push/Pop/Len/Get/Set | R | deferred |
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
 | ClosureNew | M | deferred |
-| Defer, RunDefers | M | deferred |
+| Defer, RunDefers | M | landed for inline bodies using supported instructions |
 | Assert, Panic | R | deferred (LLVM routes these through builtins) |
-| Switch, Throw, BrErr, Rethrow | M | deferred |
+| Switch | M | landed for integer arms and enum tags; `Is` and `Range` deferred |
+| Throw, BrErr | M | landed for integer, bool, string, and existing error payloads |
+| Rethrow | M | deferred |
 | InlineAsm | H | deferred |
 
 Function-level gates: `naked` functions, per-function target
@@ -127,21 +163,40 @@ ELF `section` and power-of-two `align` are honored.
   `VecArith`. Oracle sources live in `corpus-oracle/` at the package
   root, not under `tests/`, because test discovery elaborates
   `tests/**/*.rnx` as package sources.
+  `switches` uses a frame-backed enum tag in the hand-written dump so
+  it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
+  covers direct catches and checked-call propagation, and
+  `throw_uncaught` checks a void call and the entry error exit.
+  `defers` covers LIFO and a nonzero `keep`, and `float_scalar`
+  covers exact fused rounding at both widths, signed zero, and
+  truncation and saturation at the integer boundary.
 - `tests/run_corpus.sh`: emits via `tests/corpus_driver.rnx`, then
   `cc -c`, links `libruntime_native.a`, runs, compares, checks
   `.eh_frame` presence with `readelf`, and reports assemble time for
   the largest case. Paths come from `RNX_BIN` / `RNX_RUNTIME_LIB`
   (defaults under `target/core2-out/`).
 
-## Tranche 2 needs
+## Remaining tranche 2 work
 
-The M/H classes above, in roughly survey order: ARC ownership
-dispatch (retain/release at copy/cast/call/field sites), closure
-boxes + dispatch table + thunks, Dyn/Foreign/throwing calls, Switch
-and throw/catch terminators, Defer/RunDefers, arrays and GenRef
-substrate calls, StackAlloc/EnumNew/ObjNewArena, statics init and
-cross-CGU sharing, float scalar ops + Convert + Fma, string-global
-and entry-glue completion (panic/allocator setters), multi-slot
-signatures with SysV classification, Vec ops, InlineAsm, and the
-Builtin intrinsic-name mapping table. CGU splitting and the `cc -c`
-driver land with the cli wiring slice.
+1. Finish error handling: object throws need ARC ownership rules;
+   float throws need payload formatting; other throwing targets and
+   heap-typed call slots need dispatch or ABI work. The explicit
+   `Rethrow` terminator needs catch-depth routing. Source-level bare
+   `throw;` currently lowers as `Throw` of the catch binding.
+2. Finish switch patterns: `Is` needs runtime tag, class, and interface
+   checks. `Range` needs signed/unsigned and inclusive/exclusive
+   comparisons; the LLVM switch arm lowering also rejects `Range`.
+3. Finish defer bodies: nested registration and nested drains need
+   recursive body planning; throwing calls need an error branch in
+   the body representation. Inline asm is still deferred, and its
+   labels would need per-expansion names.
+4. Finish scalar floats: arithmetic, comparison, negation and
+   formatting remain deferred, as do unsigned conversions and
+   implicit call/return width adaptation. Foreign and multi-class
+   SysV ABI classification stays outside this slice.
+
+General ARC dispatch, closures and dynamic dispatch, arrays, GenRef,
+thread/pool calls, StackAlloc, EnumNew, ObjNewArena, statics init and
+cross-CGU sharing, panic/allocator setters, multi-slot signatures,
+Vec ops, and InlineAsm are still deferred. Builtin name mapping and
+CGU/`cc -c` wiring belong to later slices.
