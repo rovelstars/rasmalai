@@ -4976,7 +4976,7 @@ fn resultLayoutOf(ty: RnxTy, indexes: TypeIndexes, enums: Map<String, EnumInfo>)
     return payloadLayout(ty, indexes, 0);
 }
 
-fn tryLowerPayloadSliceField(name: String, ty: RnxTy, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>, depth: Int, hints: AbiState?): StructField? {
+fn tryLowerPayloadSliceField(name: String, ty: RnxTy, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>, depth: Int, hints: AbiState?, module: String, opaqueShapes: Set<String>, externalOpaques: Set<String>): StructField? {
     if depth >= 4 {
         return null;
     }
@@ -4985,7 +4985,7 @@ fn tryLowerPayloadSliceField(name: String, ty: RnxTy, shapes: Map<String, ShapeE
         return null;
     }
     let s = shape as SliceShape;
-    let elemResult = lowerStructFields([new NamedTy("elem", s.elemTy)], shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1, hints);
+    let elemResult = lowerStructFields([new NamedTy("elem", s.elemTy)], shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1, hints, module, opaqueShapes, externalOpaques);
     if elemResult.failReason != null || elemResult.fields.length() == 0 {
         return null;
     }
@@ -5219,7 +5219,7 @@ class FieldsResult {
     }
 }
 
-fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>, depth: Int, hints: AbiState?): FieldsResult {
+fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>, depth: Int, hints: AbiState?, module: String, opaqueShapes: Set<String>, externalOpaques: Set<String>): FieldsResult {
     let mapped: Array<StructField> = [];
     let fi = 0;
     while fi < fieldsIn.length() {
@@ -5246,7 +5246,7 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
             if tyTag(innerOf(ty)) == 21 {
                 return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
             }
-            let innerResult = lowerStructFields([new NamedTy("value", innerOf(ty))], shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1, hints);
+            let innerResult = lowerStructFields([new NamedTy("value", innerOf(ty))], shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1, hints, module, opaqueShapes, externalOpaques);
             if innerResult.failReason != null || innerResult.fields.length() == 0 {
                 return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
             }
@@ -5308,14 +5308,20 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
                 continue;
             }
             if tyTag(inner) == 29 {
-                let leaf = namedLeaf(inner);
-                let opaqueHit = findOpaqueInMap(opaques, inner);
+                let refPath = namedPathOf(inner);
+                let refArgs = namedArgsOf(inner);
+                let opaqueHit = findOpaquePathOf(opaques, refPath, refArgs);
                 if opaqueHit != null {
                     let oinfo = opaqueHit as OpaqueInfo;
                     mapped.push(new StructField(name, oinfo.rnxName, AbiSlot.Int, StructFieldKind.BorrowedOpaqueF(oinfo.rustPath)));
                     continue;
                 }
-                let fieldResult = lowerNamedStructField(inner, name, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth, hints);
+                let last = namedLeaf(inner);
+                if opaqueShapes.has(last) || externalOpaques.has(last) {
+                    mapped.push(new StructField(name, safeRnxName(rnxTypeName(last)), AbiSlot.Int, StructFieldKind.BorrowedOpaqueF(borrowedOpaqueFieldRustPathOf(prefix, module, last, refPath, refArgs, structsSoFar, externalOpaques))));
+                    continue;
+                }
+                let fieldResult = lowerNamedStructField(inner, name, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth, hints, module, opaqueShapes, externalOpaques);
                 if fieldResult.failReason != null {
                     return fieldResult;
                 }
@@ -5327,7 +5333,7 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
                 }
                 continue;
             }
-            let psRef = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth, hints);
+            let psRef = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth, hints, module, opaqueShapes, externalOpaques);
             if psRef != null {
                 mapped.push(psRef);
                 continue;
@@ -5343,7 +5349,7 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
                     tupleFields.push(new NamedTy(ti.toString(), items[ti]));
                     ti = ti + 1;
                 }
-                let innerResult2 = lowerStructFields(tupleFields, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1, hints);
+                let innerResult2 = lowerStructFields(tupleFields, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1, hints, module, opaqueShapes, externalOpaques);
                 if innerResult2.failReason != null {
                     return innerResult2;
                 }
@@ -5374,7 +5380,7 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
             }
             return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
         }
-        let psField = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth, hints);
+        let psField = tryLowerPayloadSliceField(name, ty, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth, hints, module, opaqueShapes, externalOpaques);
         if psField != null {
             mapped.push(psField);
             continue;
@@ -5391,7 +5397,7 @@ fn lowerStructFields(fieldsIn: Array<NamedTy>, shapes: Map<String, ShapeEntry>, 
                     continue;
                 }
             }
-            let fieldResult2 = lowerNamedStructField(ty, name, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth, hints);
+            let fieldResult2 = lowerNamedStructField(ty, name, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth, hints, module, opaqueShapes, externalOpaques);
             if fieldResult2.failReason != null {
                 return fieldResult2;
             }
@@ -5532,6 +5538,290 @@ fn fieldsOfFieldKind(kind: StructFieldKind): Array<StructField> {
     }
 }
 
+fn segListEndsWith(list: Array<String>, tail: Array<String>): Bool {
+    if tail.length() > list.length() {
+        return false;
+    }
+    let start = list.length() - tail.length();
+    let i = 0;
+    while i < tail.length() {
+        if list[start + i] != tail[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn findOpaquePathOf(opaques: Map<String, OpaqueInfo>, path: Array<String>, args: Array<RnxTy>): OpaqueInfo? {
+    if path.length() == 0 {
+        return null;
+    }
+    let name = path[path.length() - 1];
+    if path.length() > 1 {
+        let suffix = "";
+        let ai = 0;
+        while ai < args.length() {
+            suffix = suffix + tySuffix(args[ai]);
+            ai = ai + 1;
+        }
+        let clean = cleanPathList(path);
+        let joined = clean.join("::");
+        let targetSuffix = "::" + joined;
+        let ok = opaques.sortedKeys();
+        let matched: Array<OpaqueInfo> = [];
+        let ki = 0;
+        while ki < ok.length() {
+            let info = opaques.get(ok[ki]) as OpaqueInfo;
+            let argsMatch = false;
+            if info.fromConfig && info.genericTypes.length() == 0 {
+                argsMatch = true;
+            } else if args.length() == 0 {
+                argsMatch = info.genericTypes.length() == 0;
+            } else {
+                argsMatch = info.genericTypes.length() == args.length() && info.rnxName.endsWith(suffix);
+            }
+            let lt = info.rustPath.indexOf("<");
+            let baseRust = lt >= 0? info.rustPath.slice(0, lt): info.rustPath;
+            if argsMatch && (segListEndsWith(info.modulePath, clean) || baseRust == joined || baseRust.endsWith(targetSuffix)) {
+                matched.push(info);
+            }
+            ki = ki + 1;
+        }
+        if matched.length() == 1 {
+            return matched[0];
+        }
+        let exact: Array<OpaqueInfo> = [];
+        let mi = 0;
+        while mi < matched.length() {
+            let info = matched[mi];
+            if stringArraysEqualOf(info.modulePath, clean) || info.modulePath.length() == clean.length() + 1 {
+                exact.push(info);
+            }
+            mi = mi + 1;
+        }
+        if exact.length() == 1 {
+            return exact[0];
+        }
+        let paths = new Set<String>();
+        mi = 0;
+        while mi < matched.length() {
+            let lt = matched[mi].rustPath.indexOf("<");
+            paths.add(lt >= 0? matched[mi].rustPath.slice(0, lt): matched[mi].rustPath);
+            mi = mi + 1;
+        }
+        if paths.len() > 1 {
+            return null;
+        }
+        if paths.len() == 1 {
+            return matched[0];
+        }
+    }
+    let hit = opaques.get(name);
+    if hit != null {
+        let info = hit as OpaqueInfo;
+        if args.length() == 0 || info.genericTypes.length() == args.length() {
+            return info;
+        }
+    }
+    if args.length() == 0 && name.length() != 0 {
+        let byLast: Array<OpaqueInfo> = [];
+        let ok = opaques.sortedKeys();
+        let ki = 0;
+        while ki < ok.length() {
+            let info = opaques.get(ok[ki]) as OpaqueInfo;
+            if info.genericTypes.length() == 0 && info.modulePath.length() != 0 && info.modulePath[info.modulePath.length() - 1] == name {
+                byLast.push(info);
+            }
+            ki = ki + 1;
+        }
+        if byLast.length() == 1 {
+            return byLast[0];
+        }
+    }
+    return null;
+}
+
+fn borrowedOpaqueFieldRustPathOf(prefix: Array<String>, module: String, last: String, path: Array<String>, args: Array<RnxTy>, structsSoFar: Map<String, StructInfo>, externalOpaques: Set<String>): String {
+    if prefix.length() != 0 && prefix[0] == EXTERNAL_PREFIX && externalOpaques.has(last) && prefix.length() > 1 {
+        let tailParts: Array<String> = [];
+        let pi = 1;
+        while pi < prefix.length() {
+            tailParts.push(prefix[pi]);
+            pi = pi + 1;
+        }
+        let tag = rnxTypeName(prefix[1]);
+        let stripped = last.startsWith(tag)? last.slice(tag.length(), last.length()): last;
+        return tailParts.join("::") + "::" + stripped;
+    }
+    if prefix.length() != 0 && prefix[0] == EXTERNAL_PREFIX && externalOpaques.has(last) {
+        return "crate::" + module + "::" + last;
+    }
+    let keyHit = structsSoFar.get(typeKeyOf(last, args));
+    if keyHit != null {
+        return (keyHit as StructInfo).rustPath;
+    }
+    return namedRustPathOf(path, prefix);
+}
+
+fn isPrimitiveNameOf(name: String): Bool {
+    let names: Array<String> = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "bool", "char", "f32", "f64", "str", "()"];
+    let i = 0;
+    while i < names.length() {
+        if name == names[i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn stdPredefinedNameOf(name: String): Bool {
+    let names: Array<String> = ["Instant", "Duration", "SystemTime", "NonNullCVoid", "PathBuf", "Path", "OsString", "OsStr", "Wrapping", "Cow", "RangeInclusive"];
+    let i = 0;
+    while i < names.length() {
+        if name == names[i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return name.startsWith("NonZero");
+}
+
+fn externalOpaquePathOf(name: String, path: Array<String>): Bool {
+    let stdPath = path.length() != 0 && (path[0] == "core" || path[0] == "std" || path[0] == "alloc");
+    let bitflagsIter = (name == "Iter" || name == "IterNames") && path.length() > 1 && path[0] == "bitflags" && path[1] == "iter";
+    return path.length() <= 2 || bitflagsIter || stdPath;
+}
+
+fn collectNamedRefPairsOf(ty: RnxTy, out: Array<Array<String>>) {
+    switch ty {
+        case.Named(path, _):
+        let name = path.length() != 0? path[path.length() - 1]: "";
+        out.push([name, path.join("::"), path.length() != 0? path[0]: ""]);
+        return;
+        case.Ref(_, inner):
+        collectNamedRefPairsOf(inner, out);
+        return;
+        case.Ptr(_, inner):
+        collectNamedRefPairsOf(inner, out);
+        return;
+        case.Option(inner):
+        collectNamedRefPairsOf(inner, out);
+        return;
+        case.Vec(inner):
+        collectNamedRefPairsOf(inner, out);
+        return;
+        case.Slice(inner):
+        collectNamedRefPairsOf(inner, out);
+        return;
+        case.Future(inner):
+        collectNamedRefPairsOf(inner, out);
+        return;
+        case.Iterator(inner):
+        collectNamedRefPairsOf(inner, out);
+        return;
+        case.Result(ok, err):
+        collectNamedRefPairsOf(ok, out);
+        collectNamedRefPairsOf(err, out);
+        return;
+        case.Tuple(items):
+        let ti = 0;
+        while ti < items.length() {
+            collectNamedRefPairsOf(items[ti], out);
+            ti = ti + 1;
+        }
+        return;
+        case.ImplTrait(_, _, traits, _, _, target):
+        let bi = 0;
+        while bi < traits.length() {
+            let bound = traits[bi];
+            let ai = 0;
+            while ai < bound.args.length() {
+                collectNamedRefPairsOf(bound.args[ai], out);
+                ai = ai + 1;
+            }
+            bi = bi + 1;
+        }
+        collectNamedRefPairsOf(target, out);
+        return;
+        case.Callback(_, inputs, output):
+        let ci = 0;
+        while ci < inputs.length() {
+            collectNamedRefPairsOf(inputs[ci], out);
+            ci = ci + 1;
+        }
+        if output != null {
+            collectNamedRefPairsOf(output as RnxTy, out);
+        }
+        return;
+        default: return;
+    }
+}
+
+fn externalOpaqueNamesOf(items: Array<RustItem>): Set<String> {
+    let pairs: Array<Array<String>> = [];
+    let ii = 0;
+    while ii < items.length() {
+        let item = items[ii];
+        let sig = item.typedSignature;
+        if sig != null {
+            let s = sig as FnSig;
+            let pi = 0;
+            while pi < s.params.length() {
+                collectNamedRefPairsOf(s.params[pi].ty, pairs);
+                pi = pi + 1;
+            }
+            if s.result != null {
+                collectNamedRefPairsOf(s.result as RnxTy, pairs);
+            }
+        }
+        let shape = item.shape;
+        if shape != null {
+            let sv = shape as TypeShape;
+            switch sv {
+                case.Struct(_, fields, _):
+                let fi = 0;
+                while fi < fields.length() {
+                    collectNamedRefPairsOf(fields[fi].ty, pairs);
+                    fi = fi + 1;
+                }
+                pass;
+                case.Enum(_, variants, _):
+                let vi = 0;
+                while vi < variants.length() {
+                    let fi = 0;
+                    while fi < variants[vi].fields.length() {
+                        collectNamedRefPairsOf(variants[vi].fields[fi], pairs);
+                        fi = fi + 1;
+                    }
+                    vi = vi + 1;
+                }
+                pass;
+                default: pass;
+            }
+        }
+        ii = ii + 1;
+    }
+    let out = new Set<String>();
+    let pi = 0;
+    while pi < pairs.length() {
+        let name = pairs[pi][0];
+        let pathText = pairs[pi][1];
+        let first = pairs[pi][2];
+        let stdPath = first == "core" || first == "std" || first == "alloc";
+        let pathSegs: Array<String> = [];
+        if pathText.length() != 0 {
+            pathSegs = pathText.split("::");
+        }
+        if externalOpaquePathOf(name, pathSegs) && !(stdPath && stdPredefinedNameOf(name)) && name != "String" && name != "Result" && name != "Option" && name != "Self" && !isPrimitiveNameOf(name) {
+            out.add(name);
+        }
+        pi = pi + 1;
+    }
+    return out;
+}
+
 fn findOpaqueInMap(opaques: Map<String, OpaqueInfo>, ty: RnxTy): OpaqueInfo? {
     let path = namedPathOf(ty);
     let joined = path.join("::");
@@ -5547,7 +5837,7 @@ fn findOpaqueInMap(opaques: Map<String, OpaqueInfo>, ty: RnxTy): OpaqueInfo? {
     return null;
 }
 
-fn lowerNamedStructField(ty: RnxTy, name: String, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>, depth: Int, hints: AbiState?): FieldsResult {
+fn lowerNamedStructField(ty: RnxTy, name: String, shapes: Map<String, ShapeEntry>, structsSoFar: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, bitflags: Map<String, BitFlagsInfo>, prefix: Array<String>, depth: Int, hints: AbiState?, module: String, opaqueShapes: Set<String>, externalOpaques: Set<String>): FieldsResult {
     let path = namedPathOf(ty);
     let joined = path.join("::");
     let leaf = namedLeaf(ty);
@@ -5573,7 +5863,7 @@ fn lowerNamedStructField(ty: RnxTy, name: String, shapes: Map<String, ShapeEntry
     if shapeHit != null {
         let entry = shapeHit as ShapeEntry;
         if entry.typeParams.length() == 0 && depth < 4 {
-            let innerResult = lowerStructFields(entry.fields, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1, hints);
+            let innerResult = lowerStructFields(entry.fields, shapes, structsSoFar, enums, opaques, bitflags, prefix, depth + 1, hints, module, opaqueShapes, externalOpaques);
             if innerResult.failReason != null {
                 return innerResult;
             }
@@ -5586,6 +5876,12 @@ fn lowerNamedStructField(ty: RnxTy, name: String, shapes: Map<String, ShapeEntry
     if opaqueHit != null {
         let oinfo = opaqueHit as OpaqueInfo;
         return new FieldsResult([new StructField(name, oinfo.rnxName, AbiSlot.Int, StructFieldKind.OpaqueF(oinfo.rustPath))], null);
+    }
+    if opaqueShapes.has(leaf) || externalOpaques.has(leaf) {
+        let refPath = namedPathOf(ty);
+        let refArgs = namedArgsOf(ty);
+        let rustPath = borrowedOpaqueFieldRustPathOf(prefix, module, leaf, refPath, refArgs, structsSoFar, externalOpaques);
+        return new FieldsResult([new StructField(name, safeRnxName(rnxTypeName(leaf)), AbiSlot.Int, StructFieldKind.OpaqueF(rustPath))], null);
     }
     return new FieldsResult([], "field `" + name + "` has type " + tyText(ty));
 }
@@ -6038,10 +6334,10 @@ fn mergeSharedBitflags(state: AbiState, sharedStructs: Map<String, StructInfo>, 
 }
 
 fn collectStructs(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, enums: Map<String, EnumInfo>, hints: AbiState?): StructsPair {
-    return collectStructsWithSharedArgs(module, items, monomorphs, enums, hints, null);
+    return collectStructsWithSharedArgs(module, items, monomorphs, enums, hints, null, null);
 }
 
-fn collectStructsWithSharedArgs(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, enums: Map<String, EnumInfo>, hints: AbiState?, sharedArgs: Map<String, Array<Array<RnxTy>>>?): StructsPair {
+fn collectStructsWithSharedArgs(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, enums: Map<String, EnumInfo>, hints: AbiState?, sharedArgs: Map<String, Array<Array<RnxTy>>>?, opaquesIn: Map<String, OpaqueInfo>?): StructsPair {
     let out = new Map<String, StructInfo>();
     let unsupported: Array<AbiUnsupportedItem> = [];
     let useArgs = new Map<String, Array<Array<RnxTy>>>();
@@ -6104,6 +6400,42 @@ fn collectStructsWithSharedArgs(module: String, items: Array<RustItem>, monomorp
             if !shapes.has(item.name) {
                 shapes.set(item.name, new ShapeEntry(shapeTypeParamsOf(item.shape as TypeShape), shapeFieldsOf(item.shape as TypeShape)));
             }
+        }
+    }
+    let opaqueShapes = new Set<String>();
+    let leafVisibility = new Map<String, Set<String>>();
+    let ovi = 0;
+    while ovi < items.length() {
+        let oitem = items[ovi];
+        ovi = ovi + 1;
+        if oitem.shape != null && shapeTagOf(oitem.shape as TypeShape) == 0 {
+            let existing = leafVisibility.get(oitem.name);
+            if existing == null {
+                leafVisibility.set(oitem.name, new Set<String>());
+            }
+            (leafVisibility.get(oitem.name) as Set<String>).add(shapeAllPublicOf(oitem.shape as TypeShape)? "pub": "priv");
+            if !shapeAllPublicOf(oitem.shape as TypeShape) {
+                opaqueShapes.add(oitem.name);
+            }
+        }
+    }
+    let lvKeys = leafVisibility.sortedKeys();
+    let lvi = 0;
+    while lvi < lvKeys.length() {
+        if (leafVisibility.get(lvKeys[lvi]) as Set<String>).len() > 1 {
+            opaqueShapes.add(lvKeys[lvi]);
+        }
+        lvi = lvi + 1;
+    }
+    let externalOpaques = new Set<String>();
+    let extCandidates = externalOpaqueNamesOf(items);
+    let ecValues = extCandidates.sortedValues();
+    let eci = 0;
+    while eci < ecValues.length() {
+        let name = ecValues[eci];
+        eci = eci + 1;
+        if !enums.has(name) && !shapes.has(name) {
+            externalOpaques.add(name);
         }
     }
     let structCounts = new Map<String, Int>();
@@ -6243,7 +6575,11 @@ fn collectStructsWithSharedArgs(module: String, items: Array<RustItem>, monomorp
                 fi = fi + 1;
                 substituted.push(new NamedTy(entry.name, substituteTyText(entry.ty, typeParams, argTexts)));
             }
-            let result = lowerStructFields(substituted, shapes, out, enums, new Map<String, OpaqueInfo>(), bitflagsCollect.map, prefix, 0, hints);
+            let opaqueMap = new Map<String, OpaqueInfo>();
+            if opaquesIn != null {
+                opaqueMap = opaquesIn as Map<String, OpaqueInfo>;
+            }
+            let result = lowerStructFields(substituted, shapes, out, enums, opaqueMap, bitflagsCollect.map, prefix, 0, hints, module, opaqueShapes, externalOpaques);
             if result.failReason != null {
                 if !anySuccess && !recordedFailure {
                     unsupported.push(new AbiUnsupportedItem([], item.name, "struct field does not lower: " + (result.failReason as String)));
@@ -24402,6 +24738,162 @@ fn emittedTypeNamesOf(structs: Map<String, StructInfo>, enums: Map<String, EnumI
     return emitted;
 }
 
+fn specializedClassNameOf(name: String, opaques: Map<String, OpaqueInfo>): String? {
+    let hit = opaques.get(name);
+    if hit == null {
+        return null;
+    }
+    let info = hit as OpaqueInfo;
+    if info.facadeName == info.rnxName || info.genericTypes.length() == 0 {
+        return null;
+    }
+    let facadeCount = 0;
+    let ok = opaques.sortedKeys();
+    let ki = 0;
+    while ki < ok.length() {
+        if (opaques.get(ok[ki]) as OpaqueInfo).facadeName == info.facadeName {
+            facadeCount = facadeCount + 1;
+        }
+        ki = ki + 1;
+    }
+    if facadeCount < 2 {
+        return null;
+    }
+    let suffix = facadeSuffixOf(info);
+    if suffix == null {
+        return null;
+    }
+    return info.facadeName + (suffix as String);
+}
+
+fn missingHandleKnownOf(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>): Set<String> {
+    let known = new Set<String>();
+    let builtins: Array<String> = ["Int", "Float", "Bool", "String", "Char", "Void", "Null", "Any", "Array", "Map", "Set", "Result", "Option", "ByteBuffer", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"];
+    let bi = 0;
+    while bi < builtins.length() {
+        known.add(builtins[bi]);
+        bi = bi + 1;
+    }
+    let sk = structs.sortedKeys();
+    let ki = 0;
+    while ki < sk.length() {
+        let info = structs.get(sk[ki]) as StructInfo;
+        known.add(info.rnxName);
+        let fi = 0;
+        while fi < info.fields.length() {
+            collectFieldCanonicalNames(info.fields[fi], known);
+            fi = fi + 1;
+        }
+        ki = ki + 1;
+    }
+    let ek = enums.sortedKeys();
+    let ei = 0;
+    while ei < ek.length() {
+        known.add((enums.get(ek[ei]) as EnumInfo).rnxName);
+        ei = ei + 1;
+    }
+    let harvested = harvestedFieldEnums(structs);
+    let hk = harvested.sortedKeys();
+    let hi = 0;
+    while hi < hk.length() {
+        known.add(hk[hi]);
+        hi = hi + 1;
+    }
+    let ok = opaques.sortedKeys();
+    let oi = 0;
+    while oi < ok.length() {
+        let info = opaques.get(ok[oi]) as OpaqueInfo;
+        known.add(info.rnxName);
+        known.add(info.facadeName);
+        let specialized = specializedClassNameOf(info.rnxName, opaques);
+        if specialized != null {
+            known.add(specialized as String);
+        }
+        let canonical = canonicalTypeNameFromRustPath(info.rustPath);
+        if canonical != null {
+            known.add(canonical as String);
+        }
+        oi = oi + 1;
+    }
+    return known;
+}
+
+fn collectUpperTokensAbi(text: String, out: Set<String>) {
+    let n = text.length();
+    let i = 0;
+    while i < n {
+        let c = text.charCodeAt(i);
+        let isTok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        if isTok {
+            let start = i;
+            while i < n {
+                let c2 = text.charCodeAt(i);
+                let ok = (c2 >= 48 && c2 <= 57) || (c2 >= 65 && c <= 90) || (c2 >= 97 && c <= 122) || c2 == 95;
+                if !ok {
+                    break;
+                }
+                i = i + 1;
+            }
+            let token = text.slice(start, i);
+            let fc = token.charCodeAt(0);
+            if fc >= 65 && fc <= 90 {
+                out.add(token);
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+fn missingHandleFieldReferencesOf(structs: Map<String, StructInfo>): Set<String> {
+    let referenced = new Set<String>();
+    let sk = structs.sortedKeys();
+    let ki = 0;
+    while ki < sk.length() {
+        let info = structs.get(sk[ki]) as StructInfo;
+        let fi = 0;
+        while fi < info.fields.length() {
+            collectUpperTokensAbi(info.fields[fi].rnxType, referenced);
+            fi = fi + 1;
+        }
+        ki = ki + 1;
+    }
+    return referenced;
+}
+
+fn missingHandleDeclarationsPrecomputedOf(known: Set<String>, fieldReferenced: Set<String>, fns: Array<BridgeFn>): String {
+    let referenced = new Set<String>();
+    let fr = fieldReferenced.sortedValues();
+    let fi = 0;
+    while fi < fr.length() {
+        referenced.add(fr[fi]);
+        fi = fi + 1;
+    }
+    let xi = 0;
+    while xi < fns.length() {
+        let f = fns[xi];
+        xi = xi + 1;
+        let pi = 0;
+        while pi < f.facadeParams.length() {
+            collectUpperTokensAbi(f.facadeParams[pi].rnxType, referenced);
+            pi = pi + 1;
+        }
+        collectUpperTokensAbi(f.facadeResultType, referenced);
+    }
+    let parts: Array<String> = [];
+    let names = referenced.sortedValues();
+    let ni = 0;
+    while ni < names.length() {
+        let name = names[ni];
+        ni = ni + 1;
+        if known.has(name) || name.startsWith("Tuple_") {
+            continue;
+        }
+        parts.push("export class " + name + " \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): " + name + " \{ return new " + name + "(handle) }}\n\n");
+    }
+    return parts.join("");
+}
+
 fn registeredNameForRustPathOf(rustPath: String, registered: Array<Array<String>>): String? {
     let names = new Set<String>();
     let i = 0;
@@ -24450,6 +24942,127 @@ fn structCollisionQualifierOf(rustPath: String): String {
         return "";
     }
     return canonicalTag(segs[0]);
+}
+
+fn collisionPairContains(pairs: Array<Array<String>>, name: String, rustPath: String): Bool {
+    let i = 0;
+    while i < pairs.length() {
+        if pairs[i][0] == name && pairs[i][1] == rustPath {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn structCollisionNameFreeOf(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, candidate: String, rustPath: String): String {
+    let ek = enums.sortedKeys();
+    let sk = structs.sortedKeys();
+    let taken = true;
+    while taken {
+        taken = false;
+        let ei = 0;
+        while ei < ek.length() && !taken {
+            if (enums.get(ek[ei]) as EnumInfo).rnxName == candidate {
+                taken = true;
+            }
+            ei = ei + 1;
+        }
+        let ki = 0;
+        while ki < sk.length() && !taken {
+            let info = structs.get(sk[ki]) as StructInfo;
+            if info.rnxName == candidate && !sameRustTypePathStrictOf(info.rustPath, rustPath) {
+                taken = true;
+            }
+            ki = ki + 1;
+        }
+        if taken {
+            candidate = candidate + "Struct";
+        }
+    }
+    return candidate;
+}
+
+fn renameCollidingStructEntries(structs: Map<String, StructInfo>, oldName: String, rustPath: String, newName: String) {
+    let sk = structs.sortedKeys();
+    let ki = 0;
+    while ki < sk.length() {
+        let info = structs.get(sk[ki]) as StructInfo;
+        if info.rnxName == oldName && sameRustTypePathStrictOf(info.rustPath, rustPath) {
+            info.rnxName = newName;
+        }
+        ki = ki + 1;
+    }
+}
+
+fn disambiguateStructEnumCollisions(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>) {
+    let collisions: Array<Array<String>> = [];
+    let sk = structs.sortedKeys();
+    let ki = 0;
+    while ki < sk.length() {
+        let info = structs.get(sk[ki]) as StructInfo;
+        let collides = false;
+        let ek = enums.sortedKeys();
+        let ei = 0;
+        while ei < ek.length() && !collides {
+            let einfo = enums.get(ek[ei]) as EnumInfo;
+            if einfo.rnxName == info.rnxName && !sameRustTypePathStrictOf(einfo.rustPath, info.rustPath) {
+                collides = true;
+            }
+            ei = ei + 1;
+        }
+        if collides && !collisionPairContains(collisions, info.rnxName, info.rustPath) {
+            collisions.push([info.rnxName, info.rustPath]);
+        }
+        ki = ki + 1;
+    }
+    let ci = 0;
+    while ci < collisions.length() {
+        let oldName = collisions[ci][0];
+        let rustPath = collisions[ci][1];
+        let qualified = oldName + structCollisionQualifierOf(rustPath);
+        let newName = structCollisionNameFreeOf(structs, enums, qualified, rustPath);
+        renameCollidingStructEntries(structs, oldName, rustPath, newName);
+        ci = ci + 1;
+    }
+    let byName = new Map<String, Set<String>>();
+    ki = 0;
+    while ki < sk.length() {
+        let info = structs.get(sk[ki]) as StructInfo;
+        recordLeafPathOf(byName, info.rnxName, info.rustPath);
+        ki = ki + 1;
+    }
+    let names = byName.sortedKeys();
+    let ni = 0;
+    while ni < names.length() {
+        let oldName = names[ni];
+        let paths = (byName.get(oldName) as Set<String>).sortedValues();
+        let distinct: Array<String> = [];
+        let pi = 0;
+        while pi < paths.length() {
+            let dup = false;
+            let di = 0;
+            while di < distinct.length() && !dup {
+                if sameRustTypePathStrictOf(distinct[di], paths[pi]) {
+                    dup = true;
+                }
+                di = di + 1;
+            }
+            if !dup {
+                distinct.push(paths[pi]);
+            }
+            pi = pi + 1;
+        }
+        let di2 = 1;
+        while di2 < distinct.length() {
+            let rustPath = distinct[di2];
+            let qualified = oldName + structCollisionQualifierOf(rustPath);
+            let newName = structCollisionNameFreeOf(structs, enums, qualified, rustPath);
+            renameCollidingStructEntries(structs, oldName, rustPath, newName);
+            di2 = di2 + 1;
+        }
+        ni = ni + 1;
+    }
 }
 
 fn enumCollisionCanonicalOf(base: String, rustPath: String, pathsByName: Map<String, Set<String>>, enumPathsByName: Map<String, Set<String>>): String? {

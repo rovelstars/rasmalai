@@ -27,6 +27,7 @@ import {
 import {
     AbiState,
     EnumInfo,
+    StructInfo,
     TypeIdentity
 } from "../abi";
 import {
@@ -529,4 +530,26 @@ test fn workspaceEnumsCarryCanonicalNamesAndValueEnumBorrowsResolve() {
     assert(entry != null && (entry as BorrowedType).isEnum && (entry as BorrowedType).isValue, "value enum borrow");
     let betaExt = prepared.resolvedExternals.get("beta");
     assert(betaExt == null || (betaExt as Map<String, String>).len() == 0, "value enum borrow is not an external");
+}
+
+test fn valueAliasesPopulateCanonicalStructsAndNeeded() {
+    let settings = valueStruct("Settings", "alpha", [new NamedTy("count", RnxTy.I64)]);
+    let event = valueEnum("Event", "alpha", [new EnumVariant("Quit", []), new EnumVariant("Rgb", [namedPath(["Settings"])])]);
+    let raw = fnItem("raw", [], namedPath(["alpha", "Event"]));
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [settings, event]);
+    items.set("beta", [raw]);
+    let state = new AbiState();
+    let prepared = prepareWorkspace(items, emptyTraits(), emptyExternals(), crateMapAlphaBeta(), state);
+    assert(prepared.needed.has("AlphaEvent"), "borrowed canonical enum is needed");
+    assert(prepared.needed.has("AlphaSettings"), "borrowed enum payload struct is needed");
+    assert(prepared.canonicalStructs.len() == 1, "canonical struct count: " + prepared.canonicalStructs.sortedKeys().join(", "));
+    let hit = prepared.canonicalStructs.get("AlphaSettings");
+    assert(hit != null, "canonical struct present");
+    let info = hit as StructInfo;
+    assert(info.rnxName == "AlphaSettings", "aliased rnx name: " + info.rnxName);
+    assert(info.rustPath == "crate::alpha::Settings", "owner rust path: " + info.rustPath);
+    let local = prepared.workspaceStructs.get("Settings");
+    assert(local != null, "workspace struct untouched");
+    assert((local as StructInfo).rnxName == "Settings", "workspace struct keeps local name: " + (local as StructInfo).rnxName);
 }

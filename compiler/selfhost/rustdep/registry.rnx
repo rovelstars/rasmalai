@@ -36,6 +36,7 @@ import {
 import {
     AbiState,
     EnumInfo,
+    StructField,
     StructInfo,
     TypeIdentity,
     bitflagsRegistry,
@@ -44,6 +45,7 @@ import {
     collectImplTraitNamesOf,
     collectNamedArgs,
     collectStructsWithSharedArgs,
+    fieldKindDebugText,
     mergeSharedBitflags,
     setSeededBitflags,
     setTypeIdentitys
@@ -2076,6 +2078,21 @@ export class PreparedWorkspace {
     }
 }
 
+fn structShapeFingerprintOf(info: StructInfo): String {
+    let out = "";
+    let fi = 0;
+    while fi < info.fields.length() {
+        let field = info.fields[fi];
+        out = out + field.name + ":" + field.rnxType + ":" + fieldKindDebugText(field.kind);
+        fi = fi + 1;
+    }
+    return out + "|" + info.genericArgs.join(",");
+}
+
+fn aliasedStructCopyOf(info: StructInfo, newName: String): StructInfo {
+    return new StructInfo(newName, info.rustPath, info.modulePath, info.fields, info.convert, info.bitflags, info.doc, info.genericArgs, info.hasDefaultCtor);
+}
+
 fn prepareWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, externals: Map<String, Map<String, String>>, moduleCrates: Map<String, String>, state: AbiState): PreparedWorkspace {
     let registry = buildRegistry(items, traits, moduleCrates);
     setTypeIdentitys(state, registry.typeIdentities());
@@ -2344,7 +2361,7 @@ fn prepareWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String, Arr
         pm = pm + 1;
         let moduleItems = resolvedItems.get(module) as Array<RustItem>;
         let enums = collectEnums(module, moduleItems);
-        let pair = collectStructsWithSharedArgs(module, moduleItems, [], enums, state, sharedArgs);
+        let pair = collectStructsWithSharedArgs(module, moduleItems, [], enums, state, sharedArgs, null);
         perModuleStructs.push(pair.structs);
     }
     let pathsByBase = new Map<String, Set<String>>();
@@ -2407,5 +2424,179 @@ fn prepareWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String, Arr
         }
     }
     mergeSharedBitflags(state, workspaceStructs, new Map<String, StructInfo>());
-    return new PreparedWorkspace(moduleOrder, resolvedItems, resolvedExternals, sharedArgs, workspaceStructs, workspaceEnums, new Map<String, StructInfo>(), new Set<String>(), localNames, registry, preserved);
+    let borrowedCanonicals = new Set<String>();
+    let borrowedAll11 = registry.borrowed();
+    let baKeys = borrowedAll11.sortedKeys();
+    let bai = 0;
+    while bai < baKeys.length() {
+        let ownerModule = baKeys[bai];
+        let entries11 = borrowedAll11.get(ownerModule) as Map<String, BorrowedType>;
+        let ekeys11 = entries11.sortedKeys();
+        let eei = 0;
+        while eei < ekeys11.length() {
+            let entry = entries11.get(ekeys11[eei]) as BorrowedType;
+            eei = eei + 1;
+            if entry.ownerModule != ownerModule {
+                borrowedCanonicals.add(entry.name);
+            }
+        }
+        bai = bai + 1;
+    }
+    let allStructAliases = new Map<String, StructInfo>();
+    let aliases11 = registry.valueAliases();
+    let ali = 0;
+    while ali < aliases11.length() {
+        let alias = aliases11[ali];
+        ali = ali + 1;
+        let canonical = (alias as ValueAlias).canonical;
+        let local = (alias as ValueAlias).local;
+        let handled = false;
+        if ambiguousBases.has(local) {
+            let roots = new Map<String, StructInfo>();
+            let sameShape = new Map<String, StructInfo>();
+            let shapeContents = new Set<String>();
+            let wkeys = workspaceStructs.sortedKeys();
+            let wki = 0;
+            while wki < wkeys.length() {
+                let info = workspaceStructs.get(wkeys[wki]) as StructInfo;
+                wki = wki + 1;
+                let basePair = structPathCrateAndBase(info.rustPath);
+                if basePair == null {
+                    continue;
+                }
+                let base = (basePair as Array<String>)[1];
+                if base != local {
+                    continue;
+                }
+                shapeContents.add(structShapeFingerprintOf(info));
+                let identity = normalizedStructIdentity(info.rustPath);
+                if !sameShape.has(identity) {
+                    sameShape.set(identity, info);
+                }
+                let canonicalForPath = canonicalNameForStructPath(info.rustPath);
+                if canonicalForPath != null && canonicalForPath == canonical && !roots.has(identity) {
+                    roots.set(identity, info);
+                }
+            }
+            let root: StructInfo? = null;
+            let rootCount = roots.len();
+            if rootCount == 1 {
+                let rkeys = roots.sortedKeys();
+                root = roots.get(rkeys[0]);
+            } else if rootCount == 0 && shapeContents.len() == 1 {
+                let tag = canonical.endsWith(local)? canonical.slice(0, canonical.length() - local.length()): canonical;
+                let tagged: Array<StructInfo> = [];
+                let skeys = sameShape.sortedKeys();
+                let ski = 0;
+                while ski < skeys.length() {
+                    let info = sameShape.get(skeys[ski]) as StructInfo;
+                    ski = ski + 1;
+                    let segs = skeys[ski - 1].split("::");
+                    let si = 0;
+                    while si < segs.length() {
+                        if rnxTypeName(segs[si]) == tag {
+                            tagged.push(info);
+                            break;
+                        }
+                        si = si + 1;
+                    }
+                }
+                if tagged.length() == 1 {
+                    root = tagged[0];
+                } else if sameShape.len() == 1 {
+                    let skeys2 = sameShape.sortedKeys();
+                    root = sameShape.get(skeys2[0]);
+                }
+            }
+            if root != null {
+                allStructAliases.set(canonical, aliasedStructCopyOf(root as StructInfo, canonical));
+                handled = true;
+            }
+        }
+        if !handled {
+            let localHit = workspaceStructs.get(local);
+            if localHit != null {
+                allStructAliases.set(canonical, aliasedStructCopyOf(localHit as StructInfo, canonical));
+                handled = true;
+            }
+        }
+        if !handled {
+            let wkeys2 = workspaceStructs.sortedKeys();
+            let wki2 = 0;
+            while wki2 < wkeys2.length() {
+                let key = wkeys2[wki2];
+                wki2 = wki2 + 1;
+                if !key.startsWith(local) {
+                    continue;
+                }
+                let suffix = key.slice(local.length(), key.length());
+                if suffix.length() == 0 {
+                    continue;
+                }
+                let fc = suffix.charCodeAt(0);
+                if fc < 65 || fc > 90 {
+                    continue;
+                }
+                let aliasedName = canonical + suffix;
+                if !allStructAliases.has(aliasedName) {
+                    allStructAliases.set(aliasedName, aliasedStructCopyOf(workspaceStructs.get(key) as StructInfo, aliasedName));
+                }
+            }
+        }
+    }
+    let needed11 = new Set<String>();
+    let bcValues = borrowedCanonicals.sortedValues();
+    let bci = 0;
+    while bci < bcValues.length() {
+        needed11.add(bcValues[bci]);
+        bci = bci + 1;
+    }
+    let bci2 = 0;
+    while bci2 < bcValues.length() {
+        let enumName = bcValues[bci2];
+        bci2 = bci2 + 1;
+        let enumHit = workspaceEnums.get(enumName);
+        if enumHit == null {
+            continue;
+        }
+        let names = new Set<String>();
+        let einfo = enumHit as EnumInfo;
+        let vi = 0;
+        while vi < einfo.variants.length() {
+            let fi = 0;
+            while fi < einfo.variants[vi].fields.length() {
+                collectTyLocalNames(einfo.variants[vi].fields[fi], names);
+                fi = fi + 1;
+            }
+            vi = vi + 1;
+        }
+        let nameList = names.sortedValues();
+        let nli = 0;
+        while nli < nameList.length() {
+            let name = nameList[nli];
+            nli = nli + 1;
+            if allStructAliases.has(name) {
+                needed11.add(name);
+            } else {
+                let akeys = allStructAliases.sortedKeys();
+                let aki = 0;
+                while aki < akeys.length() {
+                    if akeys[aki].startsWith(name) {
+                        needed11.add(akeys[aki]);
+                    }
+                    aki = aki + 1;
+                }
+            }
+        }
+    }
+    let canonicalStructs = new Map<String, StructInfo>();
+    let ckeys = allStructAliases.sortedKeys();
+    let cki = 0;
+    while cki < ckeys.length() {
+        if needed11.has(ckeys[cki]) {
+            canonicalStructs.set(ckeys[cki], allStructAliases.get(ckeys[cki]) as StructInfo);
+        }
+        cki = cki + 1;
+    }
+    return new PreparedWorkspace(moduleOrder, resolvedItems, resolvedExternals, sharedArgs, workspaceStructs, workspaceEnums, canonicalStructs, needed11, localNames, registry, preserved);
 }

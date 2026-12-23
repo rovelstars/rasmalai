@@ -12,6 +12,7 @@ import {
     CExportsResult,
     EnumInfo,
     EnumVariant,
+    EXTERNAL_PREFIX,
     GeneratedFile,
     LtoMode,
     LoweredModuleCore,
@@ -21,6 +22,7 @@ import {
     RnxTy,
     FnSig,
     StructInfo,
+    StructFieldKind,
     TraitDef,
     DroppedItem,
     TypeShape,
@@ -1005,4 +1007,121 @@ test fn bridgeLoweringPreservedCarriesBorrowedValueEnums() {
     let crates = wsCrates([["alpha", "alpha"], ["beta", "beta"]]);
     let lowering = lowerWs(items, crates);
     assert(listHasValue(lowering.preserved, "AlphaEvent"), "preserved carries the borrowed value enum: " + lowering.preserved.join(", "));
+}
+
+fn wsExternalStruct(name: String, crateName: String, fields: Array<NamedTy>, allPublic: Bool): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Struct;
+    item.reachable = true;
+    item.path = [name];
+    item.rustDefPath = [EXTERNAL_PREFIX, crateName, name];
+    item.shape = TypeShape.Struct([], fields, allPublic);
+    return item;
+}
+
+fn enumWithVariantOf(enums: Map<String, EnumInfo>, variant: String): EnumInfo? {
+    let keys = enums.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let info = enums.get(keys[i]) as EnumInfo;
+        let vi = 0;
+        while vi < info.variants.length() {
+            if info.variants[vi].name == variant {
+                return info;
+            }
+            vi = vi + 1;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn structWithRustSuffixOf(structs: Map<String, StructInfo>, suffix: String): StructInfo? {
+    let keys = structs.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let info = structs.get(keys[i]) as StructInfo;
+        if info.rustPath.endsWith(suffix) {
+            return info;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn opaqueFieldRustPathOf(kind: StructFieldKind): String? {
+    switch kind {
+        case.OpaqueF(rustPath):
+        return rustPath;
+        case.BorrowedOpaqueF(rustPath):
+        return rustPath;
+        default: return null;
+    }
+}
+
+test fn workspaceCollectQualifiesCollidingEnumKeepsStructName() {
+    let sizeStruct = wsExternalStruct("Size", "kurbo", [new NamedTy("width", RnxTy.F64), new NamedTy("height", RnxTy.F64)], true);
+    let sizeEnum = wsEnum("Size", "winit", [new EnumVariant("Physical", [RnxTy.U32]), new EnumVariant("Logical", [RnxTy.F64])]);
+    let consume = wsFn("consumeSize", [new NamedTy("size", RnxTy.Named(["winit", "Size"], []))], null);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [sizeStruct, sizeEnum, consume]);
+    let crates = wsCrates([["winit", "winit"]]);
+    let lowering = lowerWs(items, crates);
+    let core = lowering.modules.get("winit") as LoweredModuleCore;
+    let enumInfo = enumWithVariantOf(core.enums, "Physical");
+    assert(enumInfo != null, "enum lowered: " + core.enums.sortedKeys().join(", "));
+    assert((enumInfo as EnumInfo).rnxName == "SizeWinit", "enum qualified against the struct twin: " + (enumInfo as EnumInfo).rnxName);
+    let structInfo = structWithRustSuffixOf(core.structs, "kurbo::Size");
+    assert(structInfo != null, "struct lowered: " + core.structs.sortedKeys().join(", "));
+    assert((structInfo as StructInfo).rnxName == "Size", "struct keeps its name once the enum is qualified: " + (structInfo as StructInfo).rnxName);
+    let fi = 0;
+    let consumeFn: BridgeFn? = null;
+    while fi < core.fns.length() {
+        if core.fns[fi].rnxName == "consumeSize" {
+            consumeFn = core.fns[fi];
+        }
+        fi = fi + 1;
+    }
+    assert(consumeFn != null, "consume fn lowered");
+    assert((consumeFn as BridgeFn).wrapperBody.contains(".Physical("), "wrapper tags the enum variant: " + (consumeFn as BridgeFn).wrapperBody);
+    assert(!(consumeFn as BridgeFn).wrapperBody.contains("SizeKurbo"), "no misfired struct qualifier in the wrapper: " + (consumeFn as BridgeFn).wrapperBody);
+}
+
+test fn borrowedOpaqueRefFieldLowersToBorrowedOpaqueAtCollect() {
+    let settings = wsStruct("Settings", "alpha", [new NamedTy("level", RnxTy.Ref(false, RnxTy.Named(["third", "Level"], []))), new NamedTy("count", RnxTy.I64)], true);
+    let level = wsEnum("Level", "beta", [new EnumVariant("Quiet", [])]);
+    let useSettings = wsFn("use_settings", [new NamedTy("settings", RnxTy.Named(["alpha", "Settings"], []))], null);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [settings]);
+    items.set("beta", [level, useSettings]);
+    let crates = wsCrates([["alpha", "alpha"], ["beta", "beta"]]);
+    let lowering = lowerWs(items, crates);
+    let betaCore = lowering.modules.get("beta") as LoweredModuleCore;
+    let settingsInfo = betaCore.structs.get("AlphaSettings");
+    assert(settingsInfo != null, "borrowed struct collected in beta: " + betaCore.structs.sortedKeys().join(", "));
+    let info = settingsInfo as StructInfo;
+    assert(info.fields.length() == 2, "two fields: " + info.fields.length().toString());
+    let field = info.fields[0];
+    let rustPath = opaqueFieldRustPathOf(field.kind);
+    assert(rustPath == "crate::third::Level", "level field is a borrowed opaque: " + field.rnxType + " " + (rustPath ?? ""));
+    assert(field.rnxType == "ThirdLevel", "field type names the seeded opaque: " + field.rnxType);
+}
+
+test fn generatedWrapperDeclaresLoweredTypes() {
+    let root = scratchDir("wrapper-lowered-types");
+    Env.set("RNX_CACHE_HOME", root + "/global-cache");
+    let window = wsStruct("Window", "probe", [new NamedTy("width", RnxTy.F64)], true);
+    let mode = wsEnum("Mode", "probe", [new EnumVariant("On", []), new EnumVariant("Off", [])]);
+    let useMode = wsFn("use_mode", [new NamedTy("mode", RnxTy.Named(["probe", "Mode"], []))], null);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [window, mode, useMode]);
+    let paths = generateForTest(root, "emit-types", items);
+    let probePath = paths.get("probe") as String;
+    let res = fs.readText(probePath);
+    assert(res.isOk(), "root wrapper written");
+    let source = res.unwrap();
+    assert(source.contains("export struct Window"), "struct declared: " + source);
+    assert(source.contains("export enum Mode"), "enum declared: " + source);
+    assert(countText(source, "export enum Option") == 1, "Option declared exactly once: " + source);
 }

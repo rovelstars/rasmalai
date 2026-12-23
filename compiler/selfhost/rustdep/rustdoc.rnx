@@ -95,6 +95,7 @@ import {
     ToolchainInfo
 } from "./toolchain";
 import {
+    EXTERNAL_PREFIX,
     FnSig,
     NamedTy,
     RustItem,
@@ -117,14 +118,27 @@ import {
     OpaqueInfo,
     StructInfo,
     TupleResultInfo,
+    classDeclarations,
     collectEnums,
     collectOpaques,
     collectStructsWithSharedArgs,
+    disambiguateCollidingFieldTypes,
+    disambiguateStructEnumCollisions,
+    emittedTypeNamesOf,
+    facadeSpecializationUnsupported,
+    facadeSuffixOf,
     lowerItemsWithConfig,
-    lowerItemsWithHints
+    lowerItemsWithHints,
+    missingHandleDeclarationsPrecomputedOf,
+    missingHandleFieldReferencesOf,
+    missingHandleKnownOf,
+    normalizedPathSegments,
+    refreshClassTwinNames,
+    typeDeclarations
 } from "./abi";
 import {
     BorrowedType,
+    canonicalTag,
     prepareWorkspace
 } from "./registry";
 import {
@@ -1983,11 +1997,13 @@ export class BridgeLowering {
     let moduleOrder: Array<String>;
     let modules: Map<String, LoweredModuleCore>;
     let preserved: Array<String>;
+    let resolvedItems: Map<String, Array<RustItem>>;
 
-    init(moduleOrder: Array<String>, modules: Map<String, LoweredModuleCore>, preserved: Array<String>) {
+    init(moduleOrder: Array<String>, modules: Map<String, LoweredModuleCore>, preserved: Array<String>, resolvedItems: Map<String, Array<RustItem>>) {
         this.moduleOrder = moduleOrder;
         this.modules = modules;
         this.preserved = preserved;
+        this.resolvedItems = resolvedItems;
     }
 }
 
@@ -2000,121 +2016,6 @@ fn strListContains(values: Array<String>, needle: String): Bool {
         i = i + 1;
     }
     return false;
-}
-
-fn namedLeafOf(tyIn: RnxTy, out: Set<String>): Void {
-    let ty: RnxTy = tyIn;
-    switch ty {
-        case.Named(path, args):
-        if path.length() != 0 {
-            out.add(path[path.length() - 1]);
-        }
-        let ai = 0;
-        while ai < args.length() {
-            namedLeafOf(args[ai], out);
-            ai = ai + 1;
-        }
-        return;
-        case.Slice(inner):
-        namedLeafOf(inner, out);
-        return;
-        case.Array(inner, _n):
-        namedLeafOf(inner, out);
-        return;
-        case.Vec(inner):
-        namedLeafOf(inner, out);
-        return;
-        case.Option(inner):
-        namedLeafOf(inner, out);
-        return;
-        case.Result(ok2, err2):
-        namedLeafOf(ok2, out);
-        namedLeafOf(err2, out);
-        return;
-        case.Tuple(items):
-        let ti = 0;
-        while ti < items.length() {
-            namedLeafOf(items[ti], out);
-            ti = ti + 1;
-        }
-        return;
-        case.Ref(_m, inner):
-        namedLeafOf(inner, out);
-        return;
-        case.Ptr(_m, inner):
-        namedLeafOf(inner, out);
-        return;
-        case.Future(inner):
-        namedLeafOf(inner, out);
-        return;
-        case.Iterator(inner):
-        namedLeafOf(inner, out);
-        return;
-        case.Callback(_k, inputs, output):
-        let ci = 0;
-        while ci < inputs.length() {
-            namedLeafOf(inputs[ci], out);
-            ci = ci + 1;
-        }
-        if output != null {
-            namedLeafOf(output as RnxTy, out);
-        }
-        return;
-        case.Assoc(selfTy, _tp, traitArgs, _nm, args):
-        namedLeafOf(selfTy, out);
-        let tai = 0;
-        while tai < traitArgs.length() {
-            namedLeafOf(traitArgs[tai], out);
-            tai = tai + 1;
-        }
-        let aai = 0;
-        while aai < args.length() {
-            namedLeafOf(args[aai], out);
-            aai = aai + 1;
-        }
-        return;
-        case.ImplTrait(_k2, _tn, traits, _at, _lt, target):
-        let bi = 0;
-        while bi < traits.length() {
-            let bai = 0;
-            while bai < traits[bi].args.length() {
-                namedLeafOf(traits[bi].args[bai], out);
-                bai = bai + 1;
-            }
-            bi = bi + 1;
-        }
-        namedLeafOf(target, out);
-        return;
-        default: return;
-    }
-}
-
-fn shapeNamedLeaves(shapeIn: TypeShape, out: Set<String>): Void {
-    let shape: TypeShape = shapeIn;
-    switch shape {
-        case.Struct(_tp, fields, _ap):
-        let fi = 0;
-        while fi < fields.length() {
-            namedLeafOf(fields[fi].ty, out);
-            fi = fi + 1;
-        }
-        return;
-        case.BitFlags(_tp, bits, _flags):
-        namedLeafOf(bits, out);
-        return;
-        case.Enum(_tp, variants, _fnames):
-        let vi = 0;
-        while vi < variants.length() {
-            let vfi = 0;
-            while vfi < variants[vi].fields.length() {
-                namedLeafOf(variants[vi].fields[vfi], out);
-                vfi = vfi + 1;
-            }
-            vi = vi + 1;
-        }
-        return;
-        default: return;
-    }
 }
 
 fn simpleLowerableTyLocal(ty: RnxTy): Bool {
@@ -2235,8 +2136,6 @@ fn lowerModuleWithTables(module: String, items: Array<RustItem>, monomorphs: Arr
     return lowerItemsWithConfig(module, items, extMap, ctorMap, moduleMethods, state);
 }
 
-const SYNTHETIC_RANGE_NAME: String = "Range";
-
 fn abiItemsForModule(module: String, items: Array<RustItem>): Array<RustItem> {
     let out: Array<RustItem> = [];
     let ii = 0;
@@ -2264,16 +2163,6 @@ fn abiItemsForModule(module: String, items: Array<RustItem>): Array<RustItem> {
     }
     out.push(rangeValueItem());
     return out;
-}
-
-fn syntheticNameDefined(module: String, name: String): Bool {
-    if name == SYNTHETIC_RANGE_NAME {
-        return true;
-    }
-    if module == "parley" && (name == "GenericFamily" || name == "FontFamilyName" || name == "FontFamily" || name == "FontStyle" || name == "StyleProperty") {
-        return true;
-    }
-    return false;
 }
 
 fn styleExclusionsForModule(module: String): Array<AbiUnsupportedItem> {
@@ -2344,11 +2233,30 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
                 enums3.set(entry.name, sharedInfo as EnumInfo);
             }
         }
-        let structsPair = collectStructsWithSharedArgs(module3, abiItems3, moduleMonos, enums3, state, prepared.sharedArgs);
+        let structsPair = collectStructsWithSharedArgs(module3, abiItems3, moduleMonos, enums3, state, prepared.sharedArgs, null);
         let moduleExt = prepared.resolvedExternals.get(module3);
         let opaqueCollect3 = collectOpaques(module3, abiItems3, structsPair.structs, enums3, moduleMonos, moduleExt, state, null);
         let opaques3 = opaqueCollect3.opaques;
+        let structsPair2 = collectStructsWithSharedArgs(module3, abiItems3, moduleMonos, enums3, state, prepared.sharedArgs, opaques3);
         let lowered3 = lowerModuleWithTables(module3, abiItems3, moduleMonos, moduleExt, constructors.get(module3), methods.get(module3), state);
+        disambiguateStructEnumCollisions(structsPair2.structs, enums3);
+        let emittedExtra = new Set<String>();
+        if moduleExt != null {
+            let meKeys = (moduleExt as Map<String, String>).sortedKeys();
+            let mki = 0;
+            while mki < meKeys.length() {
+                emittedExtra.add(meKeys[mki]);
+                mki = mki + 1;
+            }
+        }
+        let lcKeys = prepared.localCanonical.sortedKeys();
+        let lci = 0;
+        while lci < lcKeys.length() {
+            emittedExtra.add(prepared.localCanonical.get(lcKeys[lci]) as String);
+            lci = lci + 1;
+        }
+        let emitted3 = emittedTypeNamesOf(structsPair2.structs, enums3, opaques3, emittedExtra);
+        disambiguateCollidingFieldTypes(structsPair2.structs, enums3, opaques3, emitted3);
         let untyped: Array<RustItem> = [];
         let ui = 0;
         while ui < moduleItems3.length() {
@@ -2363,6 +2271,11 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
         while uni < lowered3.unsupported.length() {
             unsupported3.push(lowered3.unsupported[uni]);
             uni = uni + 1;
+        }
+        let sui = 0;
+        while sui < structsPair2.unsupported.length() {
+            unsupported3.push(structsPair2.unsupported[sui]);
+            sui = sui + 1;
         }
         let exclusions3 = styleExclusionsForModule(module3);
         let ei3 = 0;
@@ -2382,7 +2295,7 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
             exi = exi + 1;
         }
         reconcileModuleItems(module3, moduleItems3, fnNames, unsupported3, legacyPair.unsupported);
-        loweredModules.set(module3, new LoweredModuleCore(lowered3.fns, legacyPair.exports, legacyPair.unsupported, unsupported3, moduleAsyncShim(moduleItems3), structsPair.structs, enums3, opaques3));
+        loweredModules.set(module3, new LoweredModuleCore(lowered3.fns, legacyPair.exports, legacyPair.unsupported, unsupported3, moduleAsyncShim(moduleItems3), structsPair2.structs, enums3, opaques3));
     }
     let preservedNames = new Set<String>();
     let borrowedAll = prepared.registry.borrowed();
@@ -2401,7 +2314,7 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
         }
         bki = bki + 1;
     }
-    return new BridgeLowering(moduleOrder, loweredModules, preservedNames.sortedValues());
+    return new BridgeLowering(moduleOrder, loweredModules, preservedNames.sortedValues(), prepared.resolvedItems);
 }
 
 fn importAliasOf(line: String): String {
@@ -3234,7 +3147,292 @@ fn groupKeyOf(path: Array<String>): String {
 
 const KEY_SEP_LOCAL: String = "\u{1f}";
 
-fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, reexports: Map<String, Map<String, Array<String>>>, module: String, core: LoweredModuleCore, allFnsOriginal: Array<BridgeFn>): EmitModuleResult throws {
+fn copyOpaqueInfoOf(info: OpaqueInfo): OpaqueInfo {
+    return new OpaqueInfo(info.rnxName, info.rustPath, info.modulePath, info.destroySymbol, info.destroyAlias, info.doc, info.hasDefaultCtor, info.facadeName, info.facadeSuffixOverride, info.variantIndex, info.genericTypes, info.typeParams, info.fromConfig);
+}
+
+fn copyOpaqueMapOf(opaques: Map<String, OpaqueInfo>): Map<String, OpaqueInfo> {
+    let out = new Map<String, OpaqueInfo>();
+    let keys = opaques.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        out.set(keys[ki], copyOpaqueInfoOf(opaques.get(keys[ki]) as OpaqueInfo));
+        ki = ki + 1;
+    }
+    return out;
+}
+
+fn suppressedStructNamesOf(structs: Map<String, StructInfo>): Set<String> {
+    let out = new Set<String>();
+    let keys = structs.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = structs.get(keys[ki]) as StructInfo;
+        ki = ki + 1;
+        if info.genericArgs.length() == 0 {
+            continue;
+        }
+        let tail = "";
+        let ai = 0;
+        while ai < info.genericArgs.length() {
+            let arg = info.genericArgs[ai];
+            let at = lastIndexOfText(arg, "::");
+            tail = tail + (at >= 0? arg.slice(at + 2, arg.length()): arg);
+            ai = ai + 1;
+        }
+        if !info.rnxName.endsWith(tail) {
+            out.add(info.rnxName);
+        }
+    }
+    return out;
+}
+
+fn classOpaqueEmittedPrecomputedOf(info: OpaqueInfo, facades: Set<String>, referenced: Set<String>, suppressedStructs: Set<String>, globalReferenced: Set<String>): Bool {
+    if info.fromConfig {
+        return true;
+    }
+    if !facades.has(info.facadeName) && !referenced.has(info.rnxName) {
+        return false;
+    }
+    if !suppressedStructs.has(info.rnxName) {
+        return true;
+    }
+    if info.facadeName == info.rnxName || info.genericTypes.length() == 0 {
+        return false;
+    }
+    let suffix = facadeSuffixOf(info);
+    if suffix == null {
+        return false;
+    }
+    let specialized = info.facadeName + (suffix as String);
+    return referenced.has(specialized) || globalReferenced.has(specialized);
+}
+
+fn joinTailLocal(segs: Array<String>, start: Int): String {
+    let out: Array<String> = [];
+    let i = start;
+    while i < segs.length() {
+        out.push(segs[i]);
+        i = i + 1;
+    }
+    return out.join(KEY_SEP_LOCAL);
+}
+
+fn insertSuffixKeys(index: Map<String, Set<String>>, exact: Map<String, Set<String>>, key: String, segs: Array<String>, rawModule: Array<String>) {
+    let si = 0;
+    while si < segs.length() {
+        let suffixKey = joinTailLocal(segs, si);
+        let existing = index.get(suffixKey);
+        if existing == null {
+            index.set(suffixKey, new Set<String>());
+        }
+        (index.get(suffixKey) as Set<String>).add(key);
+        si = si + 1;
+    }
+    let exactKey = rawModule.join(KEY_SEP_LOCAL);
+    let ex = exact.get(exactKey);
+    if ex == null {
+        exact.set(exactKey, new Set<String>());
+    }
+    (exact.get(exactKey) as Set<String>).add(key);
+}
+
+fn matchedKeysOf(index: Map<String, Set<String>>, exact: Map<String, Set<String>>, candSegs: Array<Array<String>>, pubParts: Array<String>): Set<String> {
+    let keys = new Set<String>();
+    let ci = 0;
+    while ci < candSegs.length() {
+        let cand = candSegs[ci];
+        let start = 0;
+        while start < cand.length() {
+            let hit = index.get(joinTailLocal(cand, start));
+            if hit != null {
+                let values = (hit as Set<String>).sortedValues();
+                let vi = 0;
+                while vi < values.length() {
+                    keys.add(values[vi]);
+                    vi = vi + 1;
+                }
+            }
+            start = start + 1;
+        }
+        ci = ci + 1;
+    }
+    let hit = exact.get(pubParts.join(KEY_SEP_LOCAL));
+    if hit != null {
+        let values = (hit as Set<String>).sortedValues();
+        let vi = 0;
+        while vi < values.length() {
+            keys.add(values[vi]);
+            vi = vi + 1;
+        }
+    }
+    return keys;
+}
+
+class ItemDeclaredRec {
+    let candidates: Array<String>;
+    let canonicalStr: String?;
+    let canonicalFromOpaque: String?;
+    let routedLast: String?;
+    let routedIsDefLast: Bool;
+
+    init(candidates: Array<String>, canonicalStr: String?, canonicalFromOpaque: String?, routedLast: String?, routedIsDefLast: Bool) {
+        this.candidates = candidates;
+        this.canonicalStr = canonicalStr;
+        this.canonicalFromOpaque = canonicalFromOpaque;
+        this.routedLast = routedLast;
+        this.routedIsDefLast = routedIsDefLast;
+    }
+}
+
+fn itemDeclaredForItemOf(item: RustItem, structIndex: Map<String, Set<String>>, structExact: Map<String, Set<String>>, structs: Map<String, StructInfo>, enumIndex: Map<String, Set<String>>, enumExact: Map<String, Set<String>>, enums: Map<String, EnumInfo>, opaqueIndex: Map<String, Set<String>>, opaqueExact: Map<String, Set<String>>, opaques: Map<String, OpaqueInfo>, opaqueEmittedByName: Map<String, String>, opaquesByRnx: Map<String, Array<OpaqueInfo>>): ItemDeclaredRec {
+    let defSegs: Array<String> = [];
+    let di = 0;
+    while di < item.rustDefPath.length() {
+        if item.rustDefPath[di] != EXTERNAL_PREFIX {
+            defSegs.push(item.rustDefPath[di]);
+        }
+        di = di + 1;
+    }
+    let defLast: String? = defSegs.length() != 0? defSegs[defSegs.length() - 1]: null;
+    let pubParts: Array<String> = [];
+    let pi = 0;
+    while pi < item.routedPath.length() {
+        pubParts.push(item.routedPath[pi]);
+        pi = pi + 1;
+    }
+    if pubParts.length() != 0 {
+        let last = pubParts[pubParts.length() - 1];
+        let sameAsDef = defLast != null && defLast == last;
+        if !sameAsDef && last != item.name {
+            pubParts.push(item.name);
+        }
+    }
+    let candidateStrs: Array<String> = ["crate::" + pubParts.join("::"), pubParts.join("::")];
+    if defSegs.length() != 0 {
+        candidateStrs.push("crate::" + defSegs.join("::"));
+        candidateStrs.push(defSegs.join("::"));
+    }
+    let candSegs: Array<Array<String>> = [];
+    let csi = 0;
+    while csi < candidateStrs.length() {
+        candSegs.push(normalizedPathSegments(candidateStrs[csi]));
+        csi = csi + 1;
+    }
+    let candidates: Array<String> = [];
+    let structKeys = matchedKeysOf(structIndex, structExact, candSegs, pubParts).sortedValues();
+    let ski = 0;
+    while ski < structKeys.length() {
+        let name = (structs.get(structKeys[ski]) as StructInfo).rnxName;
+        if !strListContains(candidates, name) {
+            candidates.push(name);
+        }
+        ski = ski + 1;
+    }
+    let enumKeys = matchedKeysOf(enumIndex, enumExact, candSegs, pubParts).sortedValues();
+    let eki = 0;
+    while eki < enumKeys.length() {
+        let name = (enums.get(enumKeys[eki]) as EnumInfo).rnxName;
+        if !strListContains(candidates, name) {
+            candidates.push(name);
+        }
+        eki = eki + 1;
+    }
+    let opaqueKeys = matchedKeysOf(opaqueIndex, opaqueExact, candSegs, pubParts).sortedValues();
+    let oki = 0;
+    while oki < opaqueKeys.length() {
+        let info = opaques.get(opaqueKeys[oki]) as OpaqueInfo;
+        if info.rnxName.length() != 0 && !strListContains(candidates, info.rnxName) {
+            candidates.push(info.rnxName);
+        }
+        if info.facadeName.length() != 0 && !strListContains(candidates, info.facadeName) {
+            candidates.push(info.facadeName);
+        }
+        oki = oki + 1;
+    }
+    let canonicalStr: String? = null;
+    let canonicalFromOpaque: String? = null;
+    if defSegs.length() != 0 {
+        let first = defSegs[0];
+        let last = defSegs[defSegs.length() - 1];
+        let tag = canonicalTag(first);
+        let canonical = tag + rnxTypeName(last);
+        canonicalStr = canonical;
+        let emitted = opaqueEmittedByName.get(canonical);
+        if emitted != null {
+            canonicalFromOpaque = emitted;
+        } else {
+            let byRnx = opaquesByRnx.get(last);
+            if byRnx != null {
+                let bi = 0;
+                while bi < (byRnx as Array<OpaqueInfo>).length() && canonicalFromOpaque == null {
+                    let info = (byRnx as Array<OpaqueInfo>)[bi];
+                    if info.facadeName.startsWith(tag) {
+                        canonicalFromOpaque = info.facadeName.length() == 0? info.rnxName: info.facadeName;
+                    }
+                    bi = bi + 1;
+                }
+            }
+        }
+    }
+    let routedLast: String? = item.routedPath.length() != 0? item.routedPath[item.routedPath.length() - 1]: null;
+    let routedIsDefLast = routedLast != null && defLast != null && defLast == routedLast;
+    return new ItemDeclaredRec(candidates, canonicalStr, canonicalFromOpaque, routedLast, routedIsDefLast);
+}
+
+fn sortIntsLocal(xs: Array<Int>) {
+    let a = 1;
+    while a < xs.length() {
+        let value = xs[a];
+        let mutJ = a;
+        while mutJ > 0 && xs[mutJ - 1] > value {
+            xs[mutJ] = xs[mutJ - 1];
+            mutJ = mutJ - 1;
+        }
+        xs[mutJ] = value;
+        a = a + 1;
+    }
+}
+
+fn segListStartsWith(list: Array<String>, prefix: Array<String>): Bool {
+    if prefix.length() > list.length() {
+        return false;
+    }
+    let i = 0;
+    while i < prefix.length() {
+        if list[i] != prefix[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn stringArraysEqualLocal(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn addTypeGroup(groups: Map<String, Array<BridgeFn>>, groupPathMap: Map<String, Array<String>>, module: String, modulePath: Array<String>) {
+    if modulePath.length() > 1 && modulePath[0] == module {
+        let key = groupKeyOf(modulePath);
+        if !groups.has(key) {
+            groups.set(key, []);
+            groupPathMap.set(key, modulePath);
+        }
+    }
+}
+
+fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, reexports: Map<String, Map<String, Array<String>>>, module: String, core: LoweredModuleCore, allFnsOriginal: Array<BridgeFn>, allItems: Array<RustItem>, twinNames: Set<String>): EmitModuleResult throws {
     let allFns: Array<BridgeFn> = [];
     let afi = 0;
     while afi < allFnsOriginal.length() {
@@ -3248,7 +3446,7 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
         let function = allFns[rfi];
         rfi = rfi + 1;
         let alias = importAliasOf(function.importLine);
-        if alias.length == 0 {
+        if alias.length() == 0 {
             continue;
         }
         let owners: Array<String>? = aliasModules.get(alias);
@@ -3262,14 +3460,48 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
             }
         }
     }
+    let opaquesE = copyOpaqueMapOf(core.opaques);
+    let okeys = opaquesE.sortedKeys();
+    let OKi = 0;
+    while OKi < okeys.length() {
+        let info = opaquesE.get(okeys[OKi]) as OpaqueInfo;
+        OKi = OKi + 1;
+        let fnHit: BridgeFn? = null;
+        let fi = 0;
+        while fi < allFns.length() && fnHit == null {
+            if allFns[fi].rnxName == info.destroyAlias && allFns[fi].nativeAlias.length() != 0 {
+                fnHit = allFns[fi];
+            }
+            fi = fi + 1;
+        }
+        if fnHit != null {
+            info.destroyAlias = (fnHit as BridgeFn).nativeAlias;
+        } else {
+            let renamed = renamedAliases.get(info.destroyAlias);
+            if renamed != null {
+                info.destroyAlias = renamed as String;
+            } else {
+                let owners: Array<String>? = aliasModules.get(info.destroyAlias);
+                if owners != null && (owners as Array<String>).length() > 1 {
+                    info.destroyAlias = info.destroyAlias + tag;
+                }
+            }
+        }
+    }
     let unsupported: Array<AbiUnsupportedItem> = [];
     let uni = 0;
     while uni < core.unsupported.length() {
         unsupported.push(core.unsupported[uni]);
         uni = uni + 1;
     }
+    let specUnsupported = facadeSpecializationUnsupported(opaquesE);
+    let spui = 0;
+    while spui < specUnsupported.length() {
+        unsupported.push(specUnsupported[spui]);
+        spui = spui + 1;
+    }
     let groups = new Map<String, Array<BridgeFn>>();
-    let groupPaths = new Map<String, Array<String>>();
+    let groupPathMap = new Map<String, Array<String>>();
     let gfi = 0;
     while gfi < allFns.length() {
         let item = allFns[gfi];
@@ -3278,7 +3510,7 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
         let existing: Array<BridgeFn>? = groups.get(key);
         if existing == null {
             groups.set(key, [item]);
-            groupPaths.set(key, item.modulePath);
+            groupPathMap.set(key, item.modulePath);
         } else {
             (existing as Array<BridgeFn>).push(item);
         }
@@ -3286,42 +3518,213 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
     let rootKey = groupKeyOf([module]);
     if !groups.has(rootKey) {
         groups.set(rootKey, []);
-        groupPaths.set(rootKey, [module]);
+        groupPathMap.set(rootKey, [module]);
     }
-    let declarationsBase = "export enum Option<T> \{\n    None,\n    Some(T),\n}\n\n";
+    let sk = core.structs.sortedKeys();
+    let ski = 0;
+    while ski < sk.length() {
+        let info = core.structs.get(sk[ski]) as StructInfo;
+        ski = ski + 1;
+        addTypeGroup(groups, groupPathMap, module, info.modulePath);
+    }
+    let ek = core.enums.sortedKeys();
+    let eki = 0;
+    while eki < ek.length() {
+        let info = core.enums.get(ek[eki]) as EnumInfo;
+        eki = eki + 1;
+        addTypeGroup(groups, groupPathMap, module, info.modulePath);
+    }
+    let ok = opaquesE.sortedKeys();
+    let oi2 = 0;
+    while oi2 < ok.length() {
+        let info = opaquesE.get(ok[oi2]) as OpaqueInfo;
+        oi2 = oi2 + 1;
+        addTypeGroup(groups, groupPathMap, module, info.modulePath);
+    }
+    let sortedKeys = groups.sortedKeys();
+    let sortedGroups: Array<Array<String>> = [];
+    let sgi = 0;
+    while sgi < sortedKeys.length() {
+        sortedGroups.push(groupPathMap.get(sortedKeys[sgi]) as Array<String>);
+        sgi = sgi + 1;
+    }
+    sortStringLists(sortedGroups);
+    let declarationsFull = typeDeclarations(core.structs, core.enums, opaquesE, [], twinNames);
+    let baseViewTypes = viewTypesInText(declarationsFull);
+    let headerText = "// Generated by rnx from rustdoc JSON. Do not edit.\n";
+    let declarationsBase = declarationsFull.startsWith(headerText)? declarationsFull.slice(headerText.length(), declarationsFull.length()): declarationsFull;
     let destroyImports = new Map<String, String>();
     let loweredAliasesAll = new Map<String, String>();
+    let ownerIndex = new Map<String, Array<Int>>();
+    let createTokens = new Set<String>();
     let dfi = 0;
     while dfi < allFns.length() {
         let function2 = allFns[dfi];
+        let index = dfi;
         dfi = dfi + 1;
         if function2.symbol.endsWith("_destroy") {
             destroyImports.set(function2.symbol, function2.importLine);
             let alias2 = importAliasOf(function2.importLine);
-            if alias2.length != 0 {
+            if alias2.length() != 0 {
                 loweredAliasesAll.set(function2.rnxName, alias2);
             }
         }
+        if function2.owner != null {
+            let owner = function2.owner as String;
+            let existing = ownerIndex.get(owner);
+            if existing == null {
+                ownerIndex.set(owner, [index]);
+            } else {
+                (ownerIndex.get(owner) as Array<Int>).push(index);
+            }
+        }
+        if function2.rnxName == "create" && function2.owner != null && (function2.owner as String).endsWith("Impl") {
+            let tokens = tokensOfSource(function2.wrapperBody).sortedValues();
+            let ti = 0;
+            while ti < tokens.length() {
+                createTokens.add(tokens[ti]);
+                ti = ti + 1;
+            }
+        }
+    }
+    let opaquesByName = new Map<String, Array<Array<String>>>();
+    let obk = 0;
+    while obk < ok.length() {
+        let info = opaquesE.get(ok[obk]) as OpaqueInfo;
+        obk = obk + 1;
+        let pair: Array<String> = [info.rnxName, info.facadeName];
+        let rEntry = opaquesByName.get(info.rnxName);
+        if rEntry == null {
+            opaquesByName.set(info.rnxName, [pair]);
+        } else {
+            (opaquesByName.get(info.rnxName) as Array<Array<String>>).push(pair);
+        }
+        if info.facadeName.length() != 0 && info.facadeName != info.rnxName {
+            let fEntry = opaquesByName.get(info.facadeName);
+            if fEntry == null {
+                opaquesByName.set(info.facadeName, [pair]);
+            } else {
+                (opaquesByName.get(info.facadeName) as Array<Array<String>>).push(pair);
+            }
+        }
+    }
+    let emittedConfigFacades = new Set<String>();
+    let claimedFnSymbols = new Set<String>();
+    let emittedClassNames = new Set<String>();
+    let declarationTokens = tokensOfSource(declarationsFull);
+    let globalReferenced = new Set<String>();
+    let gtv = declarationTokens.sortedValues();
+    let gti = 0;
+    while gti < gtv.length() {
+        globalReferenced.add(gtv[gti]);
+        gti = gti + 1;
+    }
+    let wfi0 = 0;
+    while wfi0 < allFns.length() {
+        let tokens = tokensOfSource(allFns[wfi0].wrapperBody).sortedValues();
+        let ti = 0;
+        while ti < tokens.length() {
+            globalReferenced.add(tokens[ti]);
+            ti = ti + 1;
+        }
+        wfi0 = wfi0 + 1;
+    }
+    let suppressedStructs = suppressedStructNamesOf(core.structs);
+    let missingKnown = missingHandleKnownOf(core.structs, core.enums, opaquesE);
+    let missingFieldRefs = missingHandleFieldReferencesOf(core.structs);
+    let opaqueTwo = new Set<String>();
+    let opaqueBest = new Map<String, Array<String>>();
+    let ogi = 0;
+    while ogi < ok.length() {
+        let key = ok[ogi];
+        let info = opaquesE.get(key) as OpaqueInfo;
+        ogi = ogi + 1;
+        if info.modulePath.length() == 2 {
+            opaqueTwo.add(key);
+        }
+        let best: Array<String>? = null;
+        let bpi = 0;
+        while bpi < sortedGroups.length() {
+            let path = sortedGroups[bpi];
+            if segListStartsWith(info.modulePath, path) {
+                if best == null || path.length() > (best as Array<String>).length() {
+                    best = path;
+                }
+            }
+            bpi = bpi + 1;
+        }
+        if best != null {
+            opaqueBest.set(key, best);
+        }
+    }
+    let structIndex = new Map<String, Set<String>>();
+    let structExact = new Map<String, Set<String>>();
+    let si2 = 0;
+    while si2 < sk.length() {
+        let key = sk[si2];
+        let info = core.structs.get(key) as StructInfo;
+        si2 = si2 + 1;
+        insertSuffixKeys(structIndex, structExact, key, normalizedPathSegments(info.rustPath), info.modulePath);
+        insertSuffixKeys(structIndex, structExact, key, normalizedPathSegments(info.modulePath.join("::")), info.modulePath);
+    }
+    let enumIndex = new Map<String, Set<String>>();
+    let enumExact = new Map<String, Set<String>>();
+    let ei2 = 0;
+    while ei2 < ek.length() {
+        let key = ek[ei2];
+        let info = core.enums.get(key) as EnumInfo;
+        ei2 = ei2 + 1;
+        insertSuffixKeys(enumIndex, enumExact, key, normalizedPathSegments(info.rustPath), info.modulePath);
+        insertSuffixKeys(enumIndex, enumExact, key, normalizedPathSegments(info.modulePath.join("::")), info.modulePath);
+    }
+    let opaqueIndex = new Map<String, Set<String>>();
+    let opaqueExact = new Map<String, Set<String>>();
+    let oi3 = 0;
+    while oi3 < ok.length() {
+        let key = ok[oi3];
+        let info = opaquesE.get(key) as OpaqueInfo;
+        oi3 = oi3 + 1;
+        insertSuffixKeys(opaqueIndex, opaqueExact, key, normalizedPathSegments(info.rustPath), info.modulePath);
+        insertSuffixKeys(opaqueIndex, opaqueExact, key, normalizedPathSegments(info.modulePath.join("::")), info.modulePath);
+    }
+    let opaqueEmittedByName = new Map<String, String>();
+    let opaquesByRnx = new Map<String, Array<OpaqueInfo>>();
+    let obr = 0;
+    while obr < ok.length() {
+        let info = opaquesE.get(ok[obr]) as OpaqueInfo;
+        obr = obr + 1;
+        let emitted = info.facadeName.length() == 0? info.rnxName: info.facadeName;
+        if !opaqueEmittedByName.has(info.rnxName) {
+            opaqueEmittedByName.set(info.rnxName, emitted);
+        }
+        if info.facadeName.length() != 0 && !opaqueEmittedByName.has(info.facadeName) {
+            opaqueEmittedByName.set(info.facadeName, emitted);
+        }
+        let byRnx = opaquesByRnx.get(info.rnxName);
+        if byRnx == null {
+            opaquesByRnx.set(info.rnxName, [info]);
+        } else {
+            (opaquesByRnx.get(info.rnxName) as Array<OpaqueInfo>).push(info);
+        }
+    }
+    let itemDeclared: Array<ItemDeclaredRec> = [];
+    let idi = 0;
+    while idi < allItems.length() {
+        itemDeclared.push(itemDeclaredForItemOf(allItems[idi], structIndex, structExact, core.structs, enumIndex, enumExact, core.enums, opaqueIndex, opaqueExact, opaquesE, opaqueEmittedByName, opaquesByRnx));
+        idi = idi + 1;
     }
     let generated: Array<GeneratedFile> = [];
     let pathsLocal = new Map<String, String>();
     let manifestKeysOut: Array<String> = [];
     let manifestOwnersOut: Array<String> = [];
     let manifestTypesListOut: Array<Array<String>> = [];
-    let sortedKeys = groups.sortedKeys();
-    let sortedGroups: Array<Array<String>> = [];
-    let sgi = 0;
-    while sgi < sortedKeys.length() {
-        sortedGroups.push(groupPaths.get(sortedKeys[sgi]) as Array<String>);
-        sgi = sgi + 1;
-    }
-    sortStringLists(sortedGroups);
     let gi = 0;
     while gi < sortedGroups.length() {
         let group = sortedGroups[gi];
         gi = gi + 1;
+        let groupKey = groupKeyOf(group);
         let groupFns: Array<BridgeFn> = [];
-        let gotGroup: Array<BridgeFn>? = groups.get(groupKeyOf(group));
+        let gotGroup: Array<BridgeFn>? = groups.get(groupKey);
         if gotGroup != null {
             groupFns = gotGroup as Array<BridgeFn>;
         }
@@ -3329,17 +3732,157 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
         if group.length() != 1 {
             declaredFns = groupFns;
         }
+        let facades = new Set<String>();
+        let fci = 0;
+        while fci < ok.length() {
+            let key = ok[fci];
+            let info = opaquesE.get(key) as OpaqueInfo;
+            fci = fci + 1;
+            let two = opaqueTwo.has(key);
+            let best: Array<String>? = opaqueBest.get(key);
+            let belongs = (two && group.length() == 1) || (best != null && stringArraysEqualLocal(best as Array<String>, group));
+            if belongs {
+                facades.add(info.facadeName);
+            }
+        }
+        if group.length() == 1 {
+            let fci2 = 0;
+            while fci2 < ok.length() {
+                let info = opaquesE.get(ok[fci2]) as OpaqueInfo;
+                fci2 = fci2 + 1;
+                if globalReferenced.has(info.rnxName) || globalReferenced.has(info.facadeName) {
+                    facades.add(info.facadeName);
+                }
+            }
+        }
+        let referenced = new Set<String>();
+        let cv = createTokens.sortedValues();
+        let cvi = 0;
+        while cvi < cv.length() {
+            referenced.add(cv[cvi]);
+            cvi = cvi + 1;
+        }
+        let rfi2 = 0;
+        while rfi2 < groupFns.length() {
+            let tokens = tokensOfSource(groupFns[rfi2].wrapperBody).sortedValues();
+            let ti = 0;
+            while ti < tokens.length() {
+                referenced.add(tokens[ti]);
+                ti = ti + 1;
+            }
+            rfi2 = rfi2 + 1;
+        }
+        let dtv = declarationTokens.sortedValues();
+        let dti = 0;
+        while dti < dtv.length() {
+            referenced.add(dtv[dti]);
+            dti = dti + 1;
+        }
+        let classOpaques = new Map<String, OpaqueInfo>();
+        let coi = 0;
+        while coi < ok.length() {
+            let key = ok[coi];
+            let info = opaquesE.get(key) as OpaqueInfo;
+            coi = coi + 1;
+            if classOpaqueEmittedPrecomputedOf(info, facades, referenced, suppressedStructs, globalReferenced) {
+                classOpaques.set(key, info);
+            }
+        }
+        let cck = classOpaques.sortedKeys();
+        let cci = 0;
+        while cci < cck.length() {
+            let info = classOpaques.get(cck[cci]) as OpaqueInfo;
+            cci = cci + 1;
+            if info.fromConfig {
+                emittedConfigFacades.add(info.facadeName);
+            }
+        }
+        let classNames = new Set<String>();
+        let cni = 0;
+        while cni < cck.length() {
+            let info = classOpaques.get(cck[cni]) as OpaqueInfo;
+            cni = cni + 1;
+            classNames.add(info.rnxName);
+            classNames.add(info.facadeName);
+        }
+        let seenMethods = new Set<String>();
+        let candidateIdx: Array<Int> = [];
+        let cnValues = classNames.sortedValues();
+        let cnI = 0;
+        while cnI < cnValues.length() {
+            let indices = ownerIndex.get(cnValues[cnI]);
+            cnI = cnI + 1;
+            if indices == null {
+                continue;
+            }
+            let ii = 0;
+            while ii < (indices as Array<Int>).length() {
+                candidateIdx.push((indices as Array<Int>)[ii]);
+                ii = ii + 1;
+            }
+        }
+        sortIntsLocal(candidateIdx);
+        let classFns: Array<BridgeFn> = [];
+        let cdi = 0;
+        while cdi < candidateIdx.length() {
+            let item = allFns[candidateIdx[cdi]];
+            cdi = cdi + 1;
+            let ownerKey = item.owner == null? "": item.owner as String;
+            let methodKey = ownerKey + KEY_SEP_LOCAL + item.rnxName;
+            if seenMethods.has(methodKey) {
+                continue;
+            }
+            seenMethods.add(methodKey);
+            classFns.push(item);
+        }
+        let cfi = 0;
+        while cfi < classFns.length() {
+            claimedFnSymbols.add(classFns[cfi].symbol);
+            cfi = cfi + 1;
+        }
+        let cnAdd = classNames.sortedValues();
+        let cna = 0;
+        while cna < cnAdd.length() {
+            emittedClassNames.add(cnAdd[cna]);
+            cna = cna + 1;
+        }
+        let classes = classDeclarations(classOpaques, classFns, core.enums, core.structs);
         let imports = new Map<String, String>();
-        let impI = 0;
-        while impI < declaredFns.length() {
-            imports.set(declaredFns[impI].symbol, declaredFns[impI].importLine);
-            impI = impI + 1;
+        let dif = 0;
+        while dif < declaredFns.length() {
+            imports.set(declaredFns[dif].symbol, declaredFns[dif].importLine);
+            dif = dif + 1;
+        }
+        let cif = 0;
+        while cif < classFns.length() {
+            imports.set(classFns[cif].symbol, classFns[cif].importLine);
+            cif = cif + 1;
         }
         let destroyKeys = destroyImports.sortedKeys();
         let dki = 0;
         while dki < destroyKeys.length() {
             imports.set(destroyKeys[dki], destroyImports.get(destroyKeys[dki]) as String);
             dki = dki + 1;
+        }
+        let dsi = 0;
+        while dsi < cck.length() {
+            let info = classOpaques.get(cck[dsi]) as OpaqueInfo;
+            dsi = dsi + 1;
+            if info.destroySymbol.length() == 0 || info.destroyAlias.length() == 0 || imports.has(info.destroySymbol) || !classes.contains(info.destroyAlias + "(") {
+                continue;
+            }
+            let defined = false;
+            let iv = imports.sortedKeys();
+            let ivi = 0;
+            while ivi < iv.length() && !defined {
+                if importAliasOf(imports.get(iv[ivi]) as String) == info.destroyAlias {
+                    defined = true;
+                }
+                ivi = ivi + 1;
+            }
+            if !defined {
+                imports.set(info.destroySymbol, "    fn " + info.destroySymbol + "(handle: Int): Void as " + info.destroyAlias);
+            }
         }
         let rootGroup = group.length() == 1 && group[0] == module;
         let relative: Array<String> = [];
@@ -3364,6 +3907,17 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
                 bti = bti + 1;
             }
             bfi = bfi + 1;
+        }
+        let bvi = 0;
+        while bvi < baseViewTypes.length() {
+            bufferSet.add(baseViewTypes[bvi]);
+            bvi = bvi + 1;
+        }
+        let classViews = viewTypesInText(classes);
+        let cvi2 = 0;
+        while cvi2 < classViews.length() {
+            bufferSet.add(classViews[cvi2]);
+            cvi2 = cvi2 + 1;
         }
         let bufferNames = bufferSet.sortedValues();
         if bufferNames.length() != 0 {
@@ -3397,7 +3951,8 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
         }
         sourceParts.push(declarationsBase);
         sourceParts.push(tupleResultDeclarationsOf(declaredFns));
-        sourceParts.push(missingHandleDeclarationsOf(declaredFns));
+        sourceParts.push(missingHandleDeclarationsPrecomputedOf(missingKnown, missingFieldRefs, declaredFns));
+        sourceParts.push(classes);
         let wfi = 0;
         while wfi < groupFns.length() {
             let wf = groupFns[wfi];
@@ -3421,7 +3976,7 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
         }
         let moduleReexports: Map<String, Array<String>>? = reexports.get(module);
         if moduleReexports != null {
-            let reNames: Array<String>? = (moduleReexports as Map<String, Array<String>>).get(groupKeyOf(group));
+            let reNames: Array<String>? = (moduleReexports as Map<String, Array<String>>).get(groupKey);
             if reNames != null {
                 sourceParts.push("export \{ " + (reNames as Array<String>).join(", ") + " }\n\n");
             }
@@ -3438,16 +3993,83 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
             moduleKey = relative.join("/");
         }
         let sourceText = sourceParts.join("");
-        let typeSet = new Set<String>();
+        let types = new Set<String>();
         let declaredNames = declaredTypeNames(sourceText);
         let dni = 0;
         while dni < declaredNames.length() {
-            typeSet.add(declaredNames[dni]);
+            types.add(declaredNames[dni]);
             dni = dni + 1;
+        }
+        let slashAt = lastIndexOfText(moduleKey, "/");
+        let ownerName = slashAt >= 0? moduleKey.slice(slashAt + 1, moduleKey.length()): moduleKey;
+        let ownerInfos = opaquesByName.get(ownerName);
+        if ownerInfos != null {
+            let ofi = 0;
+            while ofi < (ownerInfos as Array<Array<String>>).length() {
+                types.add((ownerInfos as Array<Array<String>>)[ofi][0]);
+                types.add((ownerInfos as Array<Array<String>>)[ofi][1]);
+                ofi = ofi + 1;
+            }
+        }
+        let sourceTypes = new Set<String>();
+        let stv = types.sortedValues();
+        let sti = 0;
+        while sti < stv.length() {
+            sourceTypes.add(stv[sti]);
+            sti = sti + 1;
+        }
+        let ali2 = 0;
+        while ali2 < allItems.length() {
+            let idx = ali2;
+            ali2 = ali2 + 1;
+            let item = allItems[idx];
+            if !item.reachable || item.owner != null || item.routedPath.length() == 0 {
+                continue;
+            }
+            let pre = itemDeclared[idx];
+            let canonicalDeclared: String? = pre.canonicalFromOpaque;
+            if canonicalDeclared == null && pre.canonicalStr != null && sourceTypes.has(pre.canonicalStr as String) {
+                canonicalDeclared = pre.canonicalStr;
+            }
+            let declaredCandidates: Array<String> = [];
+            let dci2 = 0;
+            while dci2 < pre.candidates.length() {
+                declaredCandidates.push(pre.candidates[dci2]);
+                dci2 = dci2 + 1;
+            }
+            if canonicalDeclared != null && !strListContains(declaredCandidates, canonicalDeclared as String) {
+                declaredCandidates.push(canonicalDeclared as String);
+            }
+            let declared: String? = null;
+            let ddi = 0;
+            while ddi < declaredCandidates.length() && declared == null {
+                if sourceTypes.has(declaredCandidates[ddi]) {
+                    declared = declaredCandidates[ddi];
+                }
+                ddi = ddi + 1;
+            }
+            if declared == null && declaredCandidates.length() != 0 {
+                declared = declaredCandidates[0];
+            }
+            if declared != null {
+                let declaredName = declared as String;
+                let locals: Array<String> = [item.name];
+                if pre.routedLast != null && declaredName != pre.routedLast && pre.routedIsDefLast {
+                    locals.push(pre.routedLast as String);
+                }
+                let lli = 0;
+                while lli < locals.length() {
+                    let local = locals[lli];
+                    lli = lli + 1;
+                    if local != declaredName {
+                        types.add(local + "=" + declaredName);
+                    }
+                }
+            }
         }
         manifestKeysOut.push(moduleKey);
         manifestOwnersOut.push(module);
-        manifestTypesListOut.push(typeSet.sortedValues());
+        manifestTypesListOut.push(types.sortedValues());
         let combinedAliases = new Map<String, String>();
         let lak = loweredAliasesAll.sortedKeys();
         let lai = 0;
@@ -3491,6 +4113,9 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
             continue;
         }
         let ownerName = function3.owner as String;
+        if claimedFnSymbols.has(function3.symbol) || emittedClassNames.has(ownerName) {
+            continue;
+        }
         let alreadyReported = false;
         let uri = 0;
         while uri < unsupported.length() {
@@ -3503,6 +4128,15 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
             continue;
         }
         unsupported.push(new AbiUnsupportedItem([module], function3.rnxName, "owner class `" + ownerName + "` was not emitted for method `" + function3.rnxName + "`"));
+    }
+    let cfgKeys = opaquesE.sortedKeys();
+    let cfi3 = 0;
+    while cfi3 < cfgKeys.length() {
+        let info = opaquesE.get(cfgKeys[cfi3]) as OpaqueInfo;
+        cfi3 = cfi3 + 1;
+        if info.fromConfig && !emittedConfigFacades.has(info.facadeName) {
+            unsupported.push(new AbiUnsupportedItem([module], info.rnxName, "config-declared opaque class was suppressed during wrapper emission"));
+        }
     }
     if unsupported.length() != 0 || core.legacyMissing.length() != 0 {
         let textParts: Array<String> = ["Exported Rust items that rnx cannot wrap yet:\n\n"];
@@ -3522,7 +4156,6 @@ fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, 
     }
     return new EmitModuleResult(generated, pathsLocal, manifestKeysOut, manifestOwnersOut, manifestTypesListOut);
 }
-
 fn sortStringLists(lists: Array<Array<String>>): Void {
     let compareCount = lists.length();
     let a = 1;
@@ -3574,9 +4207,6 @@ fn generateWrappersWithLowering(root: String, key: String, lowering: BridgeLower
         let module = lowering.moduleOrder[mi];
         mi = mi + 1;
         let core = lowering.modules.get(module) as LoweredModuleCore;
-        if core.structs.keys().length() != 0 || core.enums.keys().length() != 0 || core.opaques.keys().length() != 0 {
-            throw "unsupported: generateWrappersWithLowering module " + module + " has lowered type declarations (structs/enums/opaques) which are deferred (abi type_declarations/class_declarations not ported)";
-        }
         let combined: Array<BridgeFn> = [];
         let fi = 0;
         while fi < core.fns.length() {
@@ -3696,7 +4326,22 @@ fn generateWrappersWithLowering(root: String, key: String, lowering: BridgeLower
         emi2 = emi2 + 1;
         let core5 = lowering.modules.get(module5) as LoweredModuleCore;
         let fns5 = allFnsByModule.get(module5) as Array<BridgeFn>;
-        let emitted = emitOneModuleNarrowed(dir, aliasModules, reexports, module5, core5, fns5);
+        let resolvedGot5: Array<RustItem>? = lowering.resolvedItems.get(module5);
+        let moduleItems5: Array<RustItem> = [];
+        if resolvedGot5 != null {
+            moduleItems5 = resolvedGot5 as Array<RustItem>;
+        }
+        let twinItems5 = abiItemsForModule(module5, moduleItems5);
+        let twins5 = refreshClassTwinNames(module5, twinItems5, core5.opaques);
+        let routedItems5: Array<RustItem> = [];
+        let rii = 0;
+        while rii < twinItems5.length() {
+            if twinItems5[rii].routedPath.length() != 0 {
+                routedItems5.push(twinItems5[rii]);
+            }
+            rii = rii + 1;
+        }
+        let emitted = emitOneModuleNarrowed(dir, aliasModules, reexports, module5, core5, fns5, routedItems5, twins5);
         let gi2 = 0;
         while gi2 < emitted.generated.length() {
             generatedAll.push(emitted.generated[gi2]);
