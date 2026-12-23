@@ -1,0 +1,215 @@
+import {
+    CHUNK_BYTES,
+    SYSROOT_PACK_KEY_PREFIX,
+    SYSROOT_PACK_MANIFEST_FORMAT,
+    MISSING_PACK_PREFIX,
+    sha256Hex,
+    chunkDigests,
+    sysrootPackKey,
+    parseSysrootPackKey,
+    isSysrootPackKey,
+    missingPackError,
+    localHostTriple,
+    RamCas,
+    seedSysrootPack,
+    SysrootPackParts,
+    PackChunk,
+    parseMemAvailableMb
+} from "../lib";
+
+fn bytesOf(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bytesEqual(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn strListEqual(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn zeros(count: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < count {
+        out.push(0);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn digestA(): String {
+    return "ab".repeat(32);
+}
+
+fn bytesOrEmpty(bytes: Array<Int>?): Array<Int> {
+    let empty: Array<Int> = [];
+    return bytes ?? empty;
+}
+
+test fn packConstants() {
+    assert(CHUNK_BYTES == 1048576, "chunk bytes");
+    assert(SYSROOT_PACK_KEY_PREFIX == "sysroot-pack/", "key prefix");
+    assert(SYSROOT_PACK_MANIFEST_FORMAT == 1, "manifest format");
+    assert(MISSING_PACK_PREFIX == "missing sysroot pack", "missing prefix");
+    assert(sysrootPackKey("x86_64-unknown-linux-gnu", digestA()) == "sysroot-pack/x86_64-unknown-linux-gnu/" + digestA(), "key join");
+}
+
+test fn sysrootPackKeyRoundtripsAndRejectsBadShapes() {
+    let digest = digestA();
+    let key = sysrootPackKey("aarch64-unknown-linux-gnu", digest);
+    assert(key == "sysroot-pack/aarch64-unknown-linux-gnu/" + digest, "key shape");
+    assert(isSysrootPackKey(key), "key recognized");
+    let parts = parseSysrootPackKey(key);
+    assert(parts != null, "parse ok");
+    assert(((parts?.target) ?? "") == "aarch64-unknown-linux-gnu", "target part");
+    assert(((parts?.digest) ?? "") == digest, "digest part");
+    let bads: Array<String> = [
+        "sysroot-pack/aarch64-unknown-linux-gnu/not-hex",
+        "sysroot-pack/aarch64-unknown-linux-gnu/ab/cd",
+        "sysroot-pack/../evil/ab" + "c".repeat(62),
+        "sysroot-pack//ab" + "c".repeat(62),
+        "other/aarch64-unknown-linux-gnu/ab"];
+        let i = 0;
+        while i < bads.length() {
+            assert(!isSysrootPackKey(bads[i]), "rejected: " + bads[i]);
+            i = i + 1;
+        }
+    assert(!isSysrootPackKey(digestA()), "bare digest rejected");
+}
+
+test fn missingPackErrorNamesTargetKeyAndToolchain() {
+    let digest = digestA();
+    let err = missingPackError("aarch64-unknown-linux-gnu", digest);
+    assert(err.startsWith(MISSING_PACK_PREFIX), "prefix");
+    assert(err.contains("aarch64-unknown-linux-gnu"), "names target");
+    assert(err.contains(sysrootPackKey("aarch64-unknown-linux-gnu", digest)), "names key");
+}
+
+test fn ramCasStoresPackManifestUnderItsKey() {
+    let cas = new RamCas(1024 * 1024);
+    let key = sysrootPackKey("x86_64-unknown-linux-musl", "cd".repeat(32));
+    let manifest = bytesOf("\{\"format\":1,\"target\":\"x86_64-unknown-linux-musl\"}");
+    assert(!cas.have(key), "absent before put");
+    assert(cas.put(key, manifest).isOk(), "pack manifest put");
+    assert(cas.have(key), "present after put");
+    assert(cas.missing([key]).length() == 0, "missing empty");
+    let got = cas.get(key);
+    assert(got != null, "get ok");
+    assert(bytesEqual(bytesOrEmpty(got), manifest), "bytes round trip");
+    let bad = sha256Hex(bytesOf("different bytes"));
+    assert(cas.put(bad, bytesOf("chunk bytes")).isErr(), "integrity check rejects mismatch");
+}
+
+test fn ramCasPutGetMissingOverwrite() {
+    let cas = new RamCas(1024);
+    let d1 = sha256Hex(bytesOf("one"));
+    let d2 = sha256Hex(bytesOf("two"));
+    let miss = sha256Hex(bytesOf("three"));
+    assert(!cas.have(d1), "absent before put");
+    assert(cas.put(d1, bytesOf("one")).isOk(), "put one");
+    assert(cas.put(d2, bytesOf("two")).isOk(), "put two");
+    assert(strListEqual(cas.missing([d1, d2, miss]), [miss]), "missing list");
+    let got = cas.get(d1);
+    assert(got != null, "get one");
+    assert(bytesEqual(bytesOrEmpty(got), bytesOf("one")), "get bytes");
+    assert(cas.get(miss) == null, "missing get is null");
+    let key = sysrootPackKey("x86_64-unknown-linux-gnu", "cd".repeat(32));
+    assert(cas.put(key, bytesOf("\{\"format\":1}")).isOk(), "manifest put");
+    assert(cas.put(key, bytesOf("\{\"format\":2}")).isOk(), "overwrite");
+    let again = cas.get(key);
+    assert(bytesEqual(bytesOrEmpty(again), bytesOf("\{\"format\":2}")), "overwrite bytes");
+    let stats = cas.stats();
+    assert(stats.chunks == 3, "stats chunk count");
+    assert(stats.bytes == 18, "stats bytes after overwrite");
+}
+
+test fn ramCasEvictsOldestPastBudget() {
+    let cas = new RamCas(8);
+    let d1 = sha256Hex(bytesOf("one"));
+    let d2 = sha256Hex(bytesOf("two"));
+    let d3 = sha256Hex(bytesOf("three"));
+    assert(cas.put(d1, bytesOf("one")).isOk(), "put one");
+    assert(cas.put(d2, bytesOf("two")).isOk(), "put two");
+    assert(cas.get(d1) != null, "touch one");
+    assert(cas.put(d3, bytesOf("three")).isOk(), "put three");
+    assert(!cas.have(d2), "oldest untouched entry evicted");
+    assert(cas.have(d1), "touched entry kept");
+    assert(cas.have(d3), "new entry kept");
+    let stats = cas.stats();
+    assert(stats.chunks == 2 && stats.bytes == 8, "stats after eviction");
+    cas.prune(0);
+    assert(cas.have(d1) && cas.have(d3), "prune keeps within budget");
+}
+
+test fn chunkDigestsBoundaries() {
+    assert(chunkDigests([]).length() == 0, "empty input");
+    let one = chunkDigests(zeros(CHUNK_BYTES));
+    assert(one.length() == 1, "exactly one chunk");
+    assert(one[0] == "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58", "one MiB golden");
+    let big = chunkDigests(zeros(CHUNK_BYTES + 1));
+    assert(big.length() == 2, "one MiB plus one byte splits");
+    assert(big[0] == one[0], "first chunk stable");
+    assert(big[1] == "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d", "tail golden");
+    assert(sha256Hex(bytesOf("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc vector");
+    assert(sha256Hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty vector");
+}
+
+test fn seedSysrootPackStoresChunksAndManifest() {
+    let cas = new RamCas(1024 * 1024);
+    let chunkDigest = sha256Hex(bytesOf("chunk-bytes"));
+    let manifest = bytesOf("\{\"format\":1}");
+    let parts = new SysrootPackParts(
+        "sysroot-pack/x86_64-unknown-linux-gnu/" + digestA(),
+        manifest,
+        [new PackChunk(chunkDigest, bytesOf("chunk-bytes"))]);
+        assert(seedSysrootPack(cas, parts).isOk(), "seed ok");
+        assert(cas.have(parts.key), "manifest under key");
+        assert(cas.have(chunkDigest), "chunk under digest");
+        assert(bytesEqual(bytesOrEmpty(cas.get(parts.key)), parts.manifest), "manifest bytes");
+        assert(bytesEqual(bytesOrEmpty(cas.get(chunkDigest)), bytesOf("chunk-bytes")), "chunk bytes");
+        assert(cas.put(sha256Hex(bytesOf("x")), bytesOf("y")).isErr(), "integrity check");
+}
+
+test fn parseMemAvailableMbReadsProcFormat() {
+    let text = "MemTotal:       16384000 kB\nMemFree:         8388608 kB\nMemAvailable:    12345678 kB\nSwapTotal:             0 kB\n";
+    assert(parseMemAvailableMb(text) == 12056, "available megabytes");
+    assert(parseMemAvailableMb("MemTotal: 1 kB\n") == 0, "missing line");
+    assert(parseMemAvailableMb("MemAvailable: not-a-number kB\n") == 0, "garbage number");
+    assert(parseMemAvailableMb("") == 0, "empty text");
+    assert(parseMemAvailableMb("MemAvailable:    2048 kB extra\n") == 2, "small value");
+}
+
+test fn localHostTripleResolvesOnSupportedHost() {
+    let triple = localHostTriple();
+    if triple.isOk() {
+        assert(triple.unwrap().length() > 0, "host triple nonempty");
+    }
+}

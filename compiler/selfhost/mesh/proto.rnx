@@ -1,0 +1,658 @@
+import { JSON } from "@std/json";
+import { Map } from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+
+export const PROTO_VERSION: Int = 1;
+export const DISCOVERY_PORT: Int = 49711;
+export const MAX_FRAME_BYTES: Int = 268435456;
+
+export class FileInput {
+    let relPath: String;
+    let digest: String;
+
+    init(relPath: String, digest: String) {
+        this.relPath = relPath;
+        this.digest = digest;
+    }
+}
+
+export class Action {
+    let id: Int;
+    let toolchainDigest: String;
+    let targetTriple: String;
+    let manifest: String;
+    let entryRel: String;
+    let vendorRel: String?;
+    let targetPkg: String;
+    let files: Array<FileInput>;
+
+    init(id: Int, toolchainDigest: String, targetTriple: String, manifest: String, entryRel: String, vendorRel: String?, targetPkg: String, files: Array<FileInput>) {
+        this.id = id;
+        this.toolchainDigest = toolchainDigest;
+        this.targetTriple = targetTriple;
+        this.manifest = manifest;
+        this.entryRel = entryRel;
+        this.vendorRel = vendorRel;
+        this.targetPkg = targetPkg;
+        this.files = files;
+    }
+}
+
+export class OutputFile {
+    let relPath: String;
+    let chunks: Array<String>;
+    let size: Int;
+
+    init(relPath: String, chunks: Array<String>, size: Int) {
+        this.relPath = relPath;
+        this.chunks = chunks;
+        this.size = size;
+    }
+}
+
+export enum Frame {
+    Hello(String?),
+    HelloAck(String, String, Int, String),
+    Have(Array<String>),
+    HaveAck(Array<String>),
+    Put(String),
+    PutAck(Bool, String?),
+    Get(String),
+    GetAck(String),
+    Run(Action),
+    RunAck(Bool, String?),
+    Result(Int, String, Array<OutputFile>, Int, String),
+    Cancel(Int),
+    Ping,
+    Pong(Int, Int, Int, Int),
+    Error(String)
+}
+
+fn hexDigit(i: Int): String {
+    return "0123456789abcdef".slice(i, i + 1);
+}
+
+fn jsonEscape(text: String): String {
+    let out = "";
+    let i = 0;
+    let n = text.length();
+    while i < n {
+        let c = text.charCodeAt(i);
+        if c == 34 {
+            out = out + "\\\"";
+        } else if c == 92 {
+            out = out + "\\\\";
+        } else if c == 8 {
+            out = out + "\\b";
+        } else if c == 9 {
+            out = out + "\\t";
+        } else if c == 10 {
+            out = out + "\\n";
+        } else if c == 12 {
+            out = out + "\\f";
+        } else if c == 13 {
+            out = out + "\\r";
+        } else if c < 32 {
+            out = out + "\\u00" + hexDigit((c >> 4) & 15) + hexDigit(c & 15);
+        } else {
+            out = out + text.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jsonQuote(text: String): String {
+    return "\"" + jsonEscape(text) + "\"";
+}
+
+fn jsonOptStr(value: String?): String {
+    if value == null {
+        return "null";
+    }
+    return jsonQuote(value ?? "");
+}
+
+fn jsonInt(value: Int): String {
+    return "" + value;
+}
+
+fn jsonBool(value: Bool): String {
+    if value {
+        return "true";
+    }
+    return "false";
+}
+
+fn jsonStrList(items: Array<String>): String {
+    let out = "[";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + jsonQuote(items[i]);
+        i = i + 1;
+    }
+    return out + "]";
+}
+
+fn fileInputListJson(items: Array<FileInput>): String {
+    let out = "[";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + "\{\"rel_path\":" + jsonQuote(items[i].relPath) + ",\"digest\":" + jsonQuote(items[i].digest) + "}";
+        i = i + 1;
+    }
+    return out + "]";
+}
+
+fn actionJson(action: Action): String {
+    let out = "\{\"id\":" + jsonInt(action.id);
+    out = out + ",\"toolchain_digest\":" + jsonQuote(action.toolchainDigest);
+    out = out + ",\"target_triple\":" + jsonQuote(action.targetTriple);
+    out = out + ",\"manifest\":" + jsonQuote(action.manifest);
+    out = out + ",\"entry_rel\":" + jsonQuote(action.entryRel);
+    out = out + ",\"vendor_rel\":" + jsonOptStr(action.vendorRel);
+    out = out + ",\"target_pkg\":" + jsonQuote(action.targetPkg);
+    out = out + ",\"files\":" + fileInputListJson(action.files);
+    return out + "}";
+}
+
+fn outputListJson(items: Array<OutputFile>): String {
+    let out = "[";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + "\{\"rel_path\":" + jsonQuote(items[i].relPath) + ",\"chunks\":" + jsonStrList(items[i].chunks) + ",\"size\":" + jsonInt(items[i].size) + "}";
+        i = i + 1;
+    }
+    return out + "]";
+}
+
+fn frameBody(frame: Frame): String {
+    switch frame {
+        case.Hello(token):
+        return "\"op\":\"hello\",\"token\":" + jsonOptStr(token);
+        case.HelloAck(nodeId, toolchainDigest, slotsTotal, storage):
+        return "\"op\":\"hello_ack\",\"node_id\":" + jsonQuote(nodeId) + ",\"toolchain_digest\":" + jsonQuote(toolchainDigest) + ",\"slots_total\":" + jsonInt(slotsTotal) + ",\"storage\":" + jsonQuote(storage);
+        case.Have(digests):
+        return "\"op\":\"have\",\"digests\":" + jsonStrList(digests);
+        case.HaveAck(missing):
+        return "\"op\":\"have_ack\",\"missing\":" + jsonStrList(missing);
+        case.Put(digest):
+        return "\"op\":\"put\",\"digest\":" + jsonQuote(digest);
+        case.PutAck(ok, error):
+        return "\"op\":\"put_ack\",\"ok\":" + jsonBool(ok) + ",\"error\":" + jsonOptStr(error);
+        case.Get(digest):
+        return "\"op\":\"get\",\"digest\":" + jsonQuote(digest);
+        case.GetAck(digest):
+        return "\"op\":\"get_ack\",\"digest\":" + jsonQuote(digest);
+        case.Run(action):
+        return "\"op\":\"run\",\"action\":" + actionJson(action);
+        case.RunAck(accepted, reason):
+        return "\"op\":\"run_ack\",\"accepted\":" + jsonBool(accepted) + ",\"reason\":" + jsonOptStr(reason);
+        case.Result(actionId, status, outputs, durationMs, stderrTail):
+        return "\"op\":\"result\",\"action_id\":" + jsonInt(actionId) + ",\"status\":" + jsonQuote(status) + ",\"outputs\":" + outputListJson(outputs) + ",\"duration_ms\":" + jsonInt(durationMs) + ",\"stderr_tail\":" + jsonQuote(stderrTail);
+        case.Cancel(actionId):
+        return "\"op\":\"cancel\",\"action_id\":" + jsonInt(actionId);
+        case.Ping:
+        return "\"op\":\"ping\"";
+        case.Pong(slotsFree, ramFreeMb, cacheBytes, cacheChunks):
+        return "\"op\":\"pong\",\"slots_free\":" + jsonInt(slotsFree) + ",\"ram_free_mb\":" + jsonInt(ramFreeMb) + ",\"cache_bytes\":" + jsonInt(cacheBytes) + ",\"cache_chunks\":" + jsonInt(cacheChunks);
+        case.Error(message):
+        return "\"op\":\"error\",\"message\":" + jsonQuote(message);
+    }
+}
+
+fn frameHeadJson(frame: Frame, payloadLen: Int): String {
+    return "\{" + frameBody(frame) + ",\"payload_len\":" + jsonInt(payloadLen) + "}";
+}
+
+fn encodeFrameHead(frame: Frame, payloadLen: Int): Array<Int> {
+    return ByteBuffer.fromString(frameHeadJson(frame, payloadLen)).toArray();
+}
+
+fn encodeFrame(frame: Frame, payload: Array<Int>): Array<Int> {
+    let head = encodeFrameHead(frame, payload.length());
+    let n = head.length();
+    let out: Array<Int> = [];
+    out.push((n >> 24) & 255);
+    out.push((n >> 16) & 255);
+    out.push((n >> 8) & 255);
+    out.push(n & 255);
+    let i = 0;
+    while i < n {
+        out.push(head[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < payload.length() {
+        out.push(payload[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn kindOf(value: Any): String {
+    let tag = typeOf(value);
+    if tag == "String" {
+        return "string";
+    }
+    if tag == "Int" {
+        return "int";
+    }
+    if tag == "Float" {
+        return "float";
+    }
+    if tag == "Bool" {
+        return "bool";
+    }
+    let text = JSON.stringify(value);
+    if text == "null" {
+        return "null";
+    }
+    if text.length() == 0 {
+        return "other";
+    }
+    let first = text.charCodeAt(0);
+    if first == 91 {
+        return "array";
+    }
+    if first == 123 {
+        return "object";
+    }
+    return "other";
+}
+
+fn requireStr(m: Map<String, Any>, key: String): String throws {
+    if !m.has(key) {
+        throw "missing field `" + key + "`";
+    }
+    let value: Any = m.get(key) ?? null;
+    if typeOf(value) != "String" {
+        throw "field `" + key + "` must be a string";
+    }
+    return value as String;
+}
+
+fn requireInt(m: Map<String, Any>, key: String): Int throws {
+    if !m.has(key) {
+        throw "missing field `" + key + "`";
+    }
+    let value: Any = m.get(key) ?? null;
+    if typeOf(value) != "Int" {
+        throw "field `" + key + "` must be an integer";
+    }
+    return value as Int;
+}
+
+fn requireBool(m: Map<String, Any>, key: String): Bool throws {
+    if !m.has(key) {
+        throw "missing field `" + key + "`";
+    }
+    let value: Any = m.get(key) ?? null;
+    if typeOf(value) != "Bool" {
+        throw "field `" + key + "` must be a bool";
+    }
+    return value as Bool;
+}
+
+fn requireStrList(m: Map<String, Any>, key: String): Array < String > throws {
+    if !m.has(key) {
+        throw "missing field `" + key + "`";
+    }
+    let value: Any = m.get(key) ?? null;
+    if kindOf(value) != "array" {
+        throw "field `" + key + "` must be an array";
+    }
+    let items = value as Array<Any>;
+    let out: Array<String> = [];
+    let i = 0;
+    while i < items.length() {
+        if typeOf(items[i]) != "String" {
+            throw "field `" + key + "` must hold strings";
+        }
+        out.push(items[i] as String);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn optionalFieldStr(m: Map<String, Any>, key: String): String? throws {
+    if !m.has(key) {
+        throw "missing field `" + key + "`";
+    }
+    let value: Any = m.get(key) ?? null;
+    if value == null {
+        return null;
+    }
+    if typeOf(value) != "String" {
+        throw "field `" + key + "` must be a string or null";
+    }
+    return value as String;
+}
+
+fn defaultStr(m: Map<String, Any>, key: String): String throws {
+    if !m.has(key) {
+        return "";
+    }
+    return requireStr(m, key);
+}
+
+fn defaultStrList(m: Map<String, Any>, key: String): Array < String > throws {
+    if !m.has(key) {
+        return[];
+    }
+    return requireStrList(m, key);
+}
+
+fn requireObject(m: Map<String, Any>, key: String): Map < String, Any > throws {
+    if !m.has(key) {
+        throw "missing field `" + key + "`";
+    }
+    let value: Any = m.get(key) ?? null;
+    if kindOf(value) != "object" {
+        throw "field `" + key + "` must be an object";
+    }
+    return JSON.asMap(value);
+}
+
+fn requireArray(m: Map<String, Any>, key: String): Array < Any > throws {
+    if !m.has(key) {
+        throw "missing field `" + key + "`";
+    }
+    let value: Any = m.get(key) ?? null;
+    if kindOf(value) != "array" {
+        throw "field `" + key + "` must be an array";
+    }
+    return value as Array<Any>;
+}
+
+fn actionFromMap(m: Map<String, Any>): Action throws {
+    let am = requireObject(m, "action");
+    let files: Array<FileInput> = [];
+    let items = requireArray(am, "files");
+    let i = 0;
+    while i < items.length() {
+        let fm = JSON.asMap(items[i]);
+        files.push(new FileInput(requireStr(fm, "rel_path"), requireStr(fm, "digest")));
+        i = i + 1;
+    }
+    return new Action(
+        requireInt(am, "id"),
+        requireStr(am, "toolchain_digest"),
+        requireStr(am, "target_triple"),
+        requireStr(am, "manifest"),
+        requireStr(am, "entry_rel"),
+        optionalFieldStr(am, "vendor_rel"),
+        requireStr(am, "target_pkg"),
+        files);
+}
+
+fn outputListFromMap(m: Map<String, Any>): Array < OutputFile > throws {
+    let items = requireArray(m, "outputs");
+    let out: Array<OutputFile> = [];
+    let i = 0;
+    while i < items.length() {
+        let fm = JSON.asMap(items[i]);
+        out.push(new OutputFile(requireStr(fm, "rel_path"), requireStrList(fm, "chunks"), requireInt(fm, "size")));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn frameFromMap(m: Map<String, Any>): Frame throws {
+    let op = requireStr(m, "op");
+    if op == "hello" {
+        return Frame.Hello(optionalFieldStr(m, "token"));
+    }
+    if op == "hello_ack" {
+        return Frame.HelloAck(requireStr(m, "node_id"), requireStr(m, "toolchain_digest"), requireInt(m, "slots_total"), requireStr(m, "storage"));
+    }
+    if op == "have" {
+        return Frame.Have(requireStrList(m, "digests"));
+    }
+    if op == "have_ack" {
+        return Frame.HaveAck(requireStrList(m, "missing"));
+    }
+    if op == "put" {
+        return Frame.Put(requireStr(m, "digest"));
+    }
+    if op == "put_ack" {
+        return Frame.PutAck(requireBool(m, "ok"), optionalFieldStr(m, "error"));
+    }
+    if op == "get" {
+        return Frame.Get(requireStr(m, "digest"));
+    }
+    if op == "get_ack" {
+        return Frame.GetAck(requireStr(m, "digest"));
+    }
+    if op == "run" {
+        return Frame.Run(actionFromMap(m));
+    }
+    if op == "run_ack" {
+        return Frame.RunAck(requireBool(m, "accepted"), optionalFieldStr(m, "reason"));
+    }
+    if op == "result" {
+        return Frame.Result(requireInt(m, "action_id"), requireStr(m, "status"), outputListFromMap(m), requireInt(m, "duration_ms"), requireStr(m, "stderr_tail"));
+    }
+    if op == "cancel" {
+        return Frame.Cancel(requireInt(m, "action_id"));
+    }
+    if op == "ping" {
+        return Frame.Ping;
+    }
+    if op == "pong" {
+        return Frame.Pong(requireInt(m, "slots_free"), requireInt(m, "ram_free_mb"), requireInt(m, "cache_bytes"), requireInt(m, "cache_chunks"));
+    }
+    if op == "error" {
+        return Frame.Error(requireStr(m, "message"));
+    }
+    throw "unknown variant `" + op + "`, expected one of `hello`, `hello_ack`, `have`, `have_ack`, `put`, `put_ack`, `get`, `get_ack`, `run`, `run_ack`, `result`, `cancel`, `ping`, `pong`, `error`";
+}
+
+export class FrameHead {
+    let frame: Frame;
+    let payloadLen: Int;
+
+    init(frame: Frame, payloadLen: Int) {
+        this.frame = frame;
+        this.payloadLen = payloadLen;
+    }
+}
+
+export class DecodedFrame {
+    let frame: Frame;
+    let payload: Array<Int>;
+
+    init(frame: Frame, payload: Array<Int>) {
+        this.frame = frame;
+        this.payload = payload;
+    }
+}
+
+fn objectMapOrThrow(text: String): Map < String, Any > throws {
+    let parsed = JSON.tryParse(text)?;
+    if kindOf(parsed) != "object" {
+        throw "json object expected";
+    }
+    return JSON.asMap(parsed);
+}
+
+fn decodeFrameHeadOrThrow(text: String): FrameHead throws {
+    let m = objectMapOrThrow(text);
+    let frame = frameFromMap(m);
+    let payloadLen = requireInt(m, "payload_len");
+    return new FrameHead(frame, payloadLen);
+}
+
+fn decodeFrameHead(text: String): Result<FrameHead, String> {
+    try {
+        return Result.Ok<FrameHead, String>(decodeFrameHeadOrThrow(text));
+    } catch (err) {
+        return Result.Err<FrameHead, String>(err as String);
+    }
+}
+
+fn decodeFrameOrThrow(bytes: Array<Int>): DecodedFrame throws {
+    if bytes.length() < 4 {
+        throw "mesh frame truncated";
+    }
+    let headLen = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+    if headLen > MAX_FRAME_BYTES {
+        throw "mesh frame header too large";
+    }
+    if bytes.length() < 4 + headLen {
+        throw "mesh frame truncated";
+    }
+    let head: Array<Int> = [];
+    let i = 4;
+    while i < 4 + headLen {
+        head.push(bytes[i]);
+        i = i + 1;
+    }
+    let text = ByteBuffer.fromArray(head).readString(0, headLen);
+    let head0 = decodeFrameHeadOrThrow(text);
+    if head0.payloadLen > MAX_FRAME_BYTES {
+        throw "mesh frame payload too large";
+    }
+    let need = 4 + headLen + head0.payloadLen;
+    if bytes.length() < need {
+        throw "mesh frame truncated";
+    }
+    let payload: Array<Int> = [];
+    let j = 4 + headLen;
+    while j < need {
+        payload.push(bytes[j]);
+        j = j + 1;
+    }
+    return new DecodedFrame(head0.frame, payload);
+}
+
+fn decodeFrame(bytes: Array<Int>): Result<DecodedFrame, String> {
+    try {
+        return Result.Ok<DecodedFrame, String>(decodeFrameOrThrow(bytes));
+    } catch (err) {
+        return Result.Err<DecodedFrame, String>(err as String);
+    }
+}
+
+export class Beacon {
+    let proto: Int;
+    let nodeId: String;
+    let name: String;
+    let tcpPort: Int;
+    let certFp: String;
+    let toolchainDigest: String;
+    let slotsTotal: Int;
+    let slotsFree: Int;
+    let ramFreeMb: Int;
+    let cacheBytes: Int;
+    let cacheChunks: Int;
+    let host: String;
+    let targets: Array<String>;
+    let storage: String;
+    let tsMs: Int;
+    let hmac: String?;
+
+    init(proto: Int, nodeId: String, name: String, tcpPort: Int, certFp: String, toolchainDigest: String, slotsTotal: Int, slotsFree: Int, ramFreeMb: Int, cacheBytes: Int, cacheChunks: Int, host: String, targets: Array<String>, storage: String, tsMs: Int, hmac: String?) {
+        this.proto = proto;
+        this.nodeId = nodeId;
+        this.name = name;
+        this.tcpPort = tcpPort;
+        this.certFp = certFp;
+        this.toolchainDigest = toolchainDigest;
+        this.slotsTotal = slotsTotal;
+        this.slotsFree = slotsFree;
+        this.ramFreeMb = ramFreeMb;
+        this.cacheBytes = cacheBytes;
+        this.cacheChunks = cacheChunks;
+        this.host = host;
+        this.targets = targets;
+        this.storage = storage;
+        this.tsMs = tsMs;
+        this.hmac = hmac;
+    }
+}
+
+fn beaconJson(beacon: Beacon): String {
+    let out = "\{\"proto\":" + jsonInt(beacon.proto);
+    out = out + ",\"node_id\":" + jsonQuote(beacon.nodeId);
+    out = out + ",\"name\":" + jsonQuote(beacon.name);
+    out = out + ",\"tcp_port\":" + jsonInt(beacon.tcpPort);
+    out = out + ",\"cert_fp\":" + jsonQuote(beacon.certFp);
+    out = out + ",\"toolchain_digest\":" + jsonQuote(beacon.toolchainDigest);
+    out = out + ",\"slots_total\":" + jsonInt(beacon.slotsTotal);
+    out = out + ",\"slots_free\":" + jsonInt(beacon.slotsFree);
+    out = out + ",\"ram_free_mb\":" + jsonInt(beacon.ramFreeMb);
+    out = out + ",\"cache_bytes\":" + jsonInt(beacon.cacheBytes);
+    out = out + ",\"cache_chunks\":" + jsonInt(beacon.cacheChunks);
+    out = out + ",\"host\":" + jsonQuote(beacon.host);
+    out = out + ",\"targets\":" + jsonStrList(beacon.targets);
+    out = out + ",\"storage\":" + jsonQuote(beacon.storage);
+    out = out + ",\"ts_ms\":" + jsonInt(beacon.tsMs);
+    out = out + ",\"hmac\":" + jsonOptStr(beacon.hmac);
+    return out + "}";
+}
+
+fn beaconFromTextOrThrow(text: String): Beacon throws {
+    let m = objectMapOrThrow(text);
+    return new Beacon(
+        requireInt(m, "proto"),
+        requireStr(m, "node_id"),
+        requireStr(m, "name"),
+        requireInt(m, "tcp_port"),
+        requireStr(m, "cert_fp"),
+        requireStr(m, "toolchain_digest"),
+        requireInt(m, "slots_total"),
+        requireInt(m, "slots_free"),
+        requireInt(m, "ram_free_mb"),
+        requireInt(m, "cache_bytes"),
+        requireInt(m, "cache_chunks"),
+        defaultStr(m, "host"),
+        defaultStrList(m, "targets"),
+        requireStr(m, "storage"),
+        requireInt(m, "ts_ms"),
+        optionalFieldStr(m, "hmac"));
+}
+
+fn beaconFromJson(text: String): Result<Beacon, String> {
+    try {
+        return Result.Ok<Beacon, String>(beaconFromTextOrThrow(text));
+    } catch (err) {
+        return Result.Err<Beacon, String>(err as String);
+    }
+}
+
+export class ProbeQuery {
+    let probe: Int;
+    let nonce: String;
+
+    init(probe: Int, nonce: String) {
+        this.probe = probe;
+        this.nonce = nonce;
+    }
+}
+
+fn probeJson(probe: ProbeQuery): String {
+    return "\{\"probe\":" + jsonInt(probe.probe) + ",\"nonce\":" + jsonQuote(probe.nonce) + "}";
+}
+
+fn probeFromTextOrThrow(text: String): ProbeQuery throws {
+    let m = objectMapOrThrow(text);
+    return new ProbeQuery(requireInt(m, "probe"), requireStr(m, "nonce"));
+}
+
+fn probeFromJson(text: String): Result<ProbeQuery, String> {
+    try {
+        return Result.Ok<ProbeQuery, String>(probeFromTextOrThrow(text));
+    } catch (err) {
+        return Result.Err<ProbeQuery, String>(err as String);
+    }
+}

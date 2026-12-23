@@ -1,0 +1,346 @@
+import { Sha256 } from "../checksum/lib";
+import { targetHost } from "../sysroot/lib";
+
+export const CHUNK_BYTES: Int = 1048576;
+export const SYSROOT_PACK_KEY_PREFIX: String = "sysroot-pack/";
+export const SYSROOT_PACK_MANIFEST_FORMAT: Int = 1;
+export const MISSING_PACK_PREFIX: String = "missing sysroot pack";
+
+fn sha256Hex(bytes: Array<Int>): String {
+    return Sha256.hexdigest(bytes);
+}
+
+fn sliceBytes(bytes: Array<Int>, start: Int, end: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = start;
+    while i < end {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn chunkDigests(data: Array<Int>): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let n = data.length();
+    while start < n {
+        let end = start + CHUNK_BYTES;
+        if end > n {
+            end = n;
+        }
+        out.push(Sha256.hexdigest(sliceBytes(data, start, end)));
+        start = end;
+    }
+    return out;
+}
+
+fn sysrootPackKey(targetTriple: String, toolchainDigest: String): String {
+    return SYSROOT_PACK_KEY_PREFIX + targetTriple + "/" + toolchainDigest;
+}
+
+export class SysrootPackKeyParts {
+    let target: String;
+    let digest: String;
+
+    init(target: String, digest: String) {
+        this.target = target;
+        this.digest = digest;
+    }
+}
+
+fn isTripleChar(c: Int): Bool {
+    return (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 45 || c == 95;
+}
+
+fn isHexChar(c: Int): Bool {
+    return (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70);
+}
+
+fn firstSlash(text: String): Int {
+    let i = 0;
+    let n = text.length();
+    while i < n {
+        if text.charCodeAt(i) == 47 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn containsSlash(text: String): Bool {
+    return firstSlash(text) >= 0;
+}
+
+fn parseSysrootPackKey(key: String): SysrootPackKeyParts? {
+    if !key.startsWith(SYSROOT_PACK_KEY_PREFIX) {
+        return null;
+    }
+    let rest = key.slice(SYSROOT_PACK_KEY_PREFIX.length(), key.length());
+    let slash = firstSlash(rest);
+    if slash < 0 {
+        return null;
+    }
+    let target = rest.slice(0, slash);
+    let digest = rest.slice(slash + 1, rest.length());
+    if containsSlash(digest) {
+        return null;
+    }
+    if target.length() == 0 {
+        return null;
+    }
+    let i = 0;
+    while i < target.length() {
+        if !isTripleChar(target.charCodeAt(i)) {
+            return null;
+        }
+        i = i + 1;
+    }
+    if digest.length() != 64 {
+        return null;
+    }
+    let j = 0;
+    while j < 64 {
+        if !isHexChar(digest.charCodeAt(j)) {
+            return null;
+        }
+        j = j + 1;
+    }
+    return new SysrootPackKeyParts(target, digest);
+}
+
+fn isSysrootPackKey(key: String): Bool {
+    return parseSysrootPackKey(key) != null;
+}
+
+fn missingPackError(targetTriple: String, toolchainDigest: String): String {
+    let prefix = toolchainDigest.slice(0, 16);
+    return MISSING_PACK_PREFIX + " for target `" + targetTriple + "`: no pack manifest at `" + sysrootPackKey(targetTriple, toolchainDigest) + "` in the chunk store (toolchain " + prefix + ")";
+}
+
+fn localHostTripleOrThrow(): String throws {
+    let host = targetHost();
+    if host.isErr() {
+        throw "no built-in host target descriptor for this host";
+    }
+    return host.unwrap().triple;
+}
+
+fn localHostTriple(): Result<String, String> {
+    try {
+        return Result.Ok<String, String>(localHostTripleOrThrow());
+    } catch (err) {
+        return Result.Err<String, String>(err as String);
+    }
+}
+
+export class RamEntry {
+    let key: String;
+    let bytes: Array<Int>;
+    let touched: Int;
+
+    init(key: String, bytes: Array<Int>, touched: Int) {
+        this.key = key;
+        this.bytes = bytes;
+        this.touched = touched;
+    }
+}
+
+export class RamCasStats {
+    let chunks: Int;
+    let bytes: Int;
+
+    init(chunks: Int, bytes: Int) {
+        this.chunks = chunks;
+        this.bytes = bytes;
+    }
+}
+
+export class RamCas {
+    let entries: Array<RamEntry>;
+    let totalBytes: Int;
+    let budgetBytes: Int;
+    let seq: Int;
+
+    init(budgetBytes: Int) {
+        this.entries = [];
+        this.totalBytes = 0;
+        this.budgetBytes = budgetBytes;
+        this.seq = 0;
+    }
+
+    fn evict() {
+        while this.totalBytes > this.budgetBytes && this.entries.length() > 0 {
+            let oldest = -1;
+            let i = 0;
+            while i < this.entries.length() {
+                if oldest < 0 || this.entries[i].touched < this.entries[oldest].touched {
+                    oldest = i;
+                }
+                i = i + 1;
+            }
+            if oldest < 0 {
+                break;
+            }
+            this.totalBytes = this.totalBytes - this.entries[oldest].bytes.length();
+            let kept: Array<RamEntry> = [];
+            let j = 0;
+            while j < this.entries.length() {
+                if j != oldest {
+                    kept.push(this.entries[j]);
+                }
+                j = j + 1;
+            }
+            this.entries = kept;
+        }
+    }
+
+    fn have(digest: String): Bool {
+        let i = 0;
+        while i < this.entries.length() {
+            if this.entries[i].key == digest {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn get(digest: String): Array<Int>? {
+        this.seq = this.seq + 1;
+        let i = 0;
+        while i < this.entries.length() {
+            if this.entries[i].key == digest {
+                this.entries[i].touched = this.seq;
+                return sliceBytes(this.entries[i].bytes, 0, this.entries[i].bytes.length());
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn put(digest: String, bytes: Array<Int>): Result<Void, String> {
+        if !isSysrootPackKey(digest) && sha256Hex(bytes) != digest {
+            return Result.Err<Void, String>("chunk " + digest + " failed its integrity check");
+        }
+        this.seq = this.seq + 1;
+        let i = 0;
+        while i < this.entries.length() {
+            if this.entries[i].key == digest {
+                this.totalBytes = this.totalBytes - this.entries[i].bytes.length();
+                this.entries[i] = new RamEntry(digest, bytes, this.seq);
+                this.totalBytes = this.totalBytes + bytes.length();
+                this.evict();
+                return Result.Ok<Void, String>(null);
+            }
+            i = i + 1;
+        }
+        this.entries.push(new RamEntry(digest, bytes, this.seq));
+        this.totalBytes = this.totalBytes + bytes.length();
+        this.evict();
+        return Result.Ok<Void, String>(null);
+    }
+
+    fn missing(digests: Array<String>): Array<String> {
+        let out: Array<String> = [];
+        let i = 0;
+        while i < digests.length() {
+            if !this.have(digests[i]) {
+                out.push(digests[i]);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn stats(): RamCasStats {
+        return new RamCasStats(this.entries.length(), this.totalBytes);
+    }
+
+    fn prune(nowSecs: Int) {
+        this.evict();
+    }
+}
+
+export class PackChunk {
+    let digest: String;
+    let bytes: Array<Int>;
+
+    init(digest: String, bytes: Array<Int>) {
+        this.digest = digest;
+        this.bytes = bytes;
+    }
+}
+
+export class SysrootPackParts {
+    let key: String;
+    let manifest: Array<Int>;
+    let chunks: Array<PackChunk>;
+
+    init(key: String, manifest: Array<Int>, chunks: Array<PackChunk>) {
+        this.key = key;
+        this.manifest = manifest;
+        this.chunks = chunks;
+    }
+}
+
+fn seedSysrootPack(cas: RamCas, parts: SysrootPackParts): Result<Void, String> {
+    let i = 0;
+    while i < parts.chunks.length() {
+        let placed = cas.put(parts.chunks[i].digest, parts.chunks[i].bytes);
+        if placed.isErr() {
+            return placed;
+        }
+        i = i + 1;
+    }
+    return cas.put(parts.key, parts.manifest);
+}
+
+fn parseU64OrZero(text: String): Int {
+    if text.length() == 0 {
+        return 0;
+    }
+    let value = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        value = value * 10 + (c - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+fn isSpaceChar(c: Int): Bool {
+    return c == 32 || c == 9;
+}
+
+fn parseMemAvailableMb(text: String): Int {
+    let i = 0;
+    let n = text.length();
+    while i < n {
+        let lineEnd = i;
+        while lineEnd < n && text.charCodeAt(lineEnd) != 10 {
+            lineEnd = lineEnd + 1;
+        }
+        let line = text.slice(i, lineEnd);
+        if line.startsWith("MemAvailable:") {
+            let rest = line.slice(13, line.length());
+            let j = 0;
+            while j < rest.length() && isSpaceChar(rest.charCodeAt(j)) {
+                j = j + 1;
+            }
+            let start = j;
+            while j < rest.length() && !isSpaceChar(rest.charCodeAt(j)) {
+                j = j + 1;
+            }
+            let token = rest.slice(start, j);
+            return parseU64OrZero(token) / 1024;
+        }
+        i = lineEnd + 1;
+    }
+    return 0;
+}

@@ -1,0 +1,55 @@
+//! Mesh wire protocol, ported from `compiler/cli/src/mesh_proto.rs`.
+//!
+//! This is the inert proto slice: frame codec, beacon and probe documents,
+//! chunk addressing, the in-memory CAS, and the pure host helpers. Disk CAS,
+//! sysroot pack install, toolchain digests, and the socket transport land
+//! with the mesh2 wiring; see `target/mesh1-out/PLAN.md` for the item map.
+//!
+//! Frame documents are hand-encoded to match `serde_json` compact output
+//! byte for byte: field order follows declaration order, the `op` tag comes
+//! first, and `payload_len` closes the envelope. `@std/json` stringify
+//! byte-sorts keys, so it cannot produce the serde order and is used only
+//! for decoding.
+export {
+    PROTO_VERSION,
+    DISCOVERY_PORT,
+    MAX_FRAME_BYTES,
+    FileInput,
+    Action,
+    OutputFile,
+    Frame,
+    FrameHead,
+    DecodedFrame,
+    encodeFrameHead,
+    encodeFrame,
+    decodeFrameHead,
+    decodeFrameHeadOrThrow,
+    decodeFrame,
+    decodeFrameOrThrow,
+    Beacon,
+    ProbeQuery,
+    beaconJson,
+    beaconFromJson,
+    probeJson,
+    probeFromJson
+} from "./proto";
+export {
+    CHUNK_BYTES,
+    SYSROOT_PACK_KEY_PREFIX,
+    SYSROOT_PACK_MANIFEST_FORMAT,
+    MISSING_PACK_PREFIX,
+    sha256Hex,
+    chunkDigests,
+    sysrootPackKey,
+    SysrootPackKeyParts,
+    parseSysrootPackKey,
+    isSysrootPackKey,
+    missingPackError,
+    localHostTriple,
+    RamCasStats,
+    RamCas,
+    PackChunk,
+    SysrootPackParts,
+    seedSysrootPack,
+    parseMemAvailableMb
+} from "./cas";

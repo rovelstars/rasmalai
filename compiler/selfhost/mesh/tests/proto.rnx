@@ -1,0 +1,290 @@
+import {
+    Frame,
+    FileInput,
+    Action,
+    OutputFile,
+    Beacon,
+    ProbeQuery,
+    PROTO_VERSION,
+    DISCOVERY_PORT,
+    MAX_FRAME_BYTES,
+    encodeFrameHead,
+    encodeFrame,
+    decodeFrameHead,
+    decodeFrameHeadOrThrow,
+    decodeFrame,
+    decodeFrameOrThrow,
+    beaconJson,
+    beaconFromJson,
+    probeJson,
+    probeFromJson
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn bytesOf(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn textOf(bytes: Array<Int>): String {
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn sliceBytes(bytes: Array<Int>, start: Int, end: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = start;
+    while i < end {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bytesEqual(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn strListEqual(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn digestA(): String {
+    return "ab".repeat(32);
+}
+
+fn beFrame(head: Array<Int>): Array<Int> {
+    let n = head.length();
+    let out: Array<Int> = [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255];
+    let i = 0;
+    while i < n {
+        out.push(head[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn captureFrameError(bytes: Array<Int>): String {
+    let msg = "";
+    try {
+        decodeFrameOrThrow(bytes);
+    } catch (err) {
+        msg = err as String;
+    }
+    return msg;
+}
+
+test fn protocolConstants() {
+    assert(PROTO_VERSION == 1, "proto version");
+    assert(DISCOVERY_PORT == 49711, "discovery port");
+    assert(MAX_FRAME_BYTES == 268435456, "max frame bytes");
+}
+
+test fn frameGoldensMatchSerde() {
+    let hello = textOf(encodeFrameHead(Frame.Hello(null), 0));
+    assert(hello == "\{\"op\":\"hello\",\"token\":null,\"payload_len\":0}", "hello golden");
+
+    let putAck = textOf(encodeFrameHead(Frame.PutAck(false, "disk full"), 0));
+    assert(putAck == "\{\"op\":\"put_ack\",\"ok\":false,\"error\":\"disk full\",\"payload_len\":0}", "put_ack golden");
+
+    let act = new Action(7, digestA(), "x86_64-unknown-linux-gnu", "manifest.json", "src/main.rnx", "vendor", "app", [new FileInput("src/main.rnx", "cd".repeat(32))]);
+    let run = textOf(encodeFrameHead(Frame.Run(act), 0));
+    let runWant = "\{\"op\":\"run\",\"action\":\{\"id\":7,\"toolchain_digest\":\"" + digestA() + "\",\"target_triple\":\"x86_64-unknown-linux-gnu\",\"manifest\":\"manifest.json\",\"entry_rel\":\"src/main.rnx\",\"vendor_rel\":\"vendor\",\"target_pkg\":\"app\",\"files\":[\{\"rel_path\":\"src/main.rnx\",\"digest\":\"" + "cd".repeat(32) + "\"}]},\"payload_len\":0}";
+    assert(run == runWant, "run golden");
+
+    let pong = textOf(encodeFrameHead(Frame.Pong(2, 1024, 4096, 3), 0));
+    assert(pong == "\{\"op\":\"pong\",\"slots_free\":2,\"ram_free_mb\":1024,\"cache_bytes\":4096,\"cache_chunks\":3,\"payload_len\":0}", "pong golden");
+
+    let error = textOf(encodeFrameHead(Frame.Error("boom"), 0));
+    assert(error == "\{\"op\":\"error\",\"message\":\"boom\",\"payload_len\":0}", "error golden");
+}
+
+test fn frameFramingMatchesSerde() {
+    let frame = encodeFrame(Frame.Ping, bytesOf("payload"));
+    let headLen = (frame[0] << 24) | (frame[1] << 16) | (frame[2] << 8) | frame[3];
+    assert(headLen == 29, "head length big-endian");
+    assert(textOf(sliceBytes(frame, 4, 4 + headLen)) == "\{\"op\":\"ping\",\"payload_len\":7}", "ping head golden");
+    assert(frame.length() == 4 + 29 + 7, "framed total length");
+    assert(textOf(sliceBytes(frame, 4 + headLen, frame.length())) == "payload", "payload tail");
+    let decoded = decodeFrame(frame);
+    assert(decoded.isOk(), "framed round trip");
+    assert(bytesEqual(decoded.unwrap().payload, bytesOf("payload")), "framed payload");
+}
+
+test fn frameRoundTripAllVariants() {
+    let payload = bytesOf("payload-data");
+    let act = new Action(7, digestA(), "x86_64-unknown-linux-gnu", "manifest.json", "src/main.rnx", "vendor", "app", [new FileInput("src/main.rnx", "cd".repeat(32))]);
+    let cases: Array<Frame> = [
+        Frame.Hello("tok"),
+        Frame.HelloAck("node-1", digestA(), 4, "ram"),
+        Frame.Have([digestA(), "cd".repeat(32)]),
+        Frame.HaveAck(["cd".repeat(32)]),
+        Frame.Put(digestA()),
+        Frame.PutAck(true, null),
+        Frame.Get("ef".repeat(32)),
+        Frame.GetAck("ef".repeat(32)),
+        Frame.Run(act),
+        Frame.RunAck(false, "busy"),
+        Frame.Result(7, "ok", [new OutputFile("out/app", [digestA()], 4)], 12, ""),
+        Frame.Cancel(7),
+        Frame.Ping,
+        Frame.Pong(2, 1024, 4096, 3),
+        Frame.Error("boom")];
+        let i = 0;
+        while i < cases.length() {
+            let original = cases[i];
+            let decoded = decodeFrame(encodeFrame(original, payload));
+            assert(decoded.isOk(), "round trip case " + i);
+            let df = decoded.unwrap();
+            assert(bytesEqual(df.payload, payload), "payload case " + i);
+            let before = textOf(encodeFrameHead(original, payload.length()));
+            let after = textOf(encodeFrameHead(df.frame, payload.length()));
+            assert(before == after, "head round trip case " + i);
+            i = i + 1;
+        }
+}
+
+test fn decodesHandWrittenFrames() {
+    let ping = decodeFrameHead("\{\"op\":\"ping\",\"payload_len\":0}");
+    assert(ping.isOk(), "hand-written ping");
+    assert(ping.unwrap().payloadLen == 0, "ping payload len");
+
+    let putAckRes = decodeFrameHead("\{\"op\":\"put_ack\",\"ok\":true,\"error\":null,\"payload_len\":3}");
+    assert(putAckRes.isOk(), "hand-written put_ack");
+    let putAck = putAckRes.unwrap();
+    assert(putAck.payloadLen == 3, "hand-written payload len");
+    switch putAck.frame {
+        case.PutAck(ok, error):
+        assert(ok && error == null, "hand-written put_ack fields");
+        pass;
+        default:
+        assert(false, "put_ack variant");
+    }
+
+    let runRes = decodeFrameHead("\{\"op\":\"run\",\"action\":\{\"id\":9,\"toolchain_digest\":\"" + digestA() + "\",\"target_triple\":\"x86_64-unknown-linux-gnu\",\"manifest\":\"manifest.json\",\"entry_rel\":\"src/main.rnx\",\"vendor_rel\":null,\"target_pkg\":\"app\",\"files\":[]},\"payload_len\":0}");
+    assert(runRes.isOk(), "hand-written run");
+    let run = runRes.unwrap();
+    switch run.frame {
+        case.Run(action):
+        assert(action.id == 9 && action.vendorRel == null && action.files.length() == 0, "hand-written run fields");
+        pass;
+        default:
+        assert(false, "run variant");
+    }
+
+    let resultRes = decodeFrameHead("\{\"op\":\"result\",\"action_id\":9,\"status\":\"ok\",\"outputs\":[\{\"rel_path\":\"out/app\",\"chunks\":[\"" + digestA() + "\"],\"size\":4}],\"duration_ms\":12,\"stderr_tail\":\"\",\"payload_len\":0}");
+    assert(resultRes.isOk(), "hand-written result");
+    let result = resultRes.unwrap();
+    switch result.frame {
+        case.Result(actionId, status, outputs, durationMs, stderrTail):
+        assert(actionId == 9 && status == "ok" && outputs.length() == 1 && durationMs == 12 && stderrTail == "", "hand-written result fields");
+        assert(outputs[0].relPath == "out/app" && outputs[0].size == 4 && strListEqual(outputs[0].chunks, [digestA()]), "hand-written output fields");
+        pass;
+        default:
+        assert(false, "result variant");
+    }
+
+    let unknown = decodeFrameHead("\{\"op\":\"nope\",\"payload_len\":0}");
+    assert(unknown.isErr(), "unknown op rejected");
+    let unknownMsg = "";
+    try {
+        decodeFrameHeadOrThrow("\{\"op\":\"nope\",\"payload_len\":0}");
+    } catch (err) {
+        unknownMsg = err as String;
+    }
+    assert(unknownMsg.startsWith("unknown variant `nope`"), "unknown op message");
+}
+
+test fn frameSizeGuards() {
+    let headerMsg = captureFrameError([255, 255, 255, 255]);
+    assert(headerMsg == "mesh frame header too large", "header guard message");
+
+    let payloadMsg = captureFrameError(beFrame(encodeFrameHead(Frame.Ping, MAX_FRAME_BYTES + 1)));
+    assert(payloadMsg == "mesh frame payload too large", "payload guard message");
+
+    let truncatedMsg = captureFrameError([0, 0, 0, 10, 1, 2, 3]);
+    assert(truncatedMsg == "mesh frame truncated", "truncated message");
+
+    let malformedMsg = captureFrameError(beFrame(bytesOf("not json")));
+    assert(malformedMsg.startsWith("json parse error"), "malformed head message");
+
+    let missingOpMsg = captureFrameError(beFrame(bytesOf("\{}")));
+    assert(missingOpMsg == "missing field `op`", "missing op message");
+}
+
+test fn stringEscapesMatchSerde() {
+    let msg = "\u{00}\u{01}\u{02}\u{03}\u{04}\u{05}\u{06}\u{07}\u{08}\u{09}\u{0a}\u{0b}\u{0c}\u{0d}\u{0e}\u{0f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f}\"\\\u{e9}\u{1f600}";
+    let head = textOf(encodeFrameHead(Frame.Error(msg), 0));
+    let want = "\{\"op\":\"error\",\"message\":\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\\"\\\\\u{e9}\u{1f600}\",\"payload_len\":0}";
+    assert(head == want, "escape golden");
+
+    let decoded = decodeFrame(encodeFrame(Frame.Error(msg), bytesOf("x")));
+    assert(decoded.isOk(), "escape round trip");
+    let df = decoded.unwrap();
+    switch df.frame {
+        case.Error(roundTripped):
+        assert(roundTripped == msg, "escape round trip message");
+        pass;
+        default:
+        assert(false, "escape variant");
+    }
+}
+
+test fn beaconGoldensAndDefaults() {
+    let beacon = new Beacon(1, "node-1", "worker-a", 49711, "aa".repeat(32), digestA(), 4, 2, 1024, 4096, 3, "10.0.0.5", ["x86_64-unknown-linux-gnu"], "ram", 1700000000000, "bb".repeat(32));
+    let text = beaconJson(beacon);
+    let want = "\{\"proto\":1,\"node_id\":\"node-1\",\"name\":\"worker-a\",\"tcp_port\":49711,\"cert_fp\":\"" + "aa".repeat(32) + "\",\"toolchain_digest\":\"" + digestA() + "\",\"slots_total\":4,\"slots_free\":2,\"ram_free_mb\":1024,\"cache_bytes\":4096,\"cache_chunks\":3,\"host\":\"10.0.0.5\",\"targets\":[\"x86_64-unknown-linux-gnu\"],\"storage\":\"ram\",\"ts_ms\":1700000000000,\"hmac\":\"" + "bb".repeat(32) + "\"}";
+    assert(text == want, "beacon golden");
+
+    let back = beaconFromJson(text);
+    assert(back.isOk(), "beacon round trip");
+    let b = back.unwrap();
+    assert(b.proto == 1 && b.nodeId == "node-1" && b.name == "worker-a" && b.tcpPort == 49711, "beacon head fields");
+    assert(b.certFp == "aa".repeat(32) && b.toolchainDigest == digestA(), "beacon digests");
+    assert(b.slotsTotal == 4 && b.slotsFree == 2 && b.ramFreeMb == 1024 && b.cacheBytes == 4096 && b.cacheChunks == 3, "beacon counters");
+    assert(b.host == "10.0.0.5" && strListEqual(b.targets, ["x86_64-unknown-linux-gnu"]), "beacon host");
+    assert(b.storage == "ram" && b.tsMs == 1700000000000, "beacon tail");
+    assert((b.hmac ?? "") == "bb".repeat(32), "beacon hmac");
+
+    let noHost = "\{\"proto\":1,\"node_id\":\"node-1\",\"name\":\"worker-a\",\"tcp_port\":49711,\"cert_fp\":\"" + "aa".repeat(32) + "\",\"toolchain_digest\":\"" + digestA() + "\",\"slots_total\":4,\"slots_free\":2,\"ram_free_mb\":1024,\"cache_bytes\":4096,\"cache_chunks\":3,\"storage\":\"ram\",\"ts_ms\":1700000000000,\"hmac\":null}";
+    let defaulted = beaconFromJson(noHost);
+    assert(defaulted.isOk(), "beacon defaults decode");
+    let d = defaulted.unwrap();
+    assert(d.host == "", "host default");
+    assert(d.targets.length() == 0, "targets default");
+    assert(d.hmac == null, "hmac null");
+}
+
+test fn probeRoundTrip() {
+    let probe = new ProbeQuery(3, "nonce-abc");
+    let text = probeJson(probe);
+    assert(text == "\{\"probe\":3,\"nonce\":\"nonce-abc\"}", "probe golden");
+    let back = probeFromJson(text);
+    assert(back.isOk(), "probe decode");
+    let p = back.unwrap();
+    assert(p.probe == 3 && p.nonce == "nonce-abc", "probe fields");
+}
