@@ -644,6 +644,314 @@ fn alloc_str_bytes(bytes: &[u8]) -> *mut u8 {
     out
 }
 
+// Wasm-local ByteBuffer header: len at 0, block_total at 8, data at 16. The
+// hosted enum layout is not a C ABI; len, block_total dispatch, and data
+// relative to the handle are the observable parts and mirror it.
+const BYTES_HEADER: usize = 16;
+
+fn bytes_len_of(buf: *mut u8) -> usize {
+    if buf.is_null() {
+        fail("null byte buffer");
+    }
+    read_u64(buf, 0) as usize
+}
+
+fn bytes_range_of(buf: *mut u8, off: i64, size: i64) -> (usize, usize) {
+    let len = bytes_len_of(buf);
+    if off < 0 || size < 0 {
+        fail("byte buffer out of bounds");
+    }
+    let start = off as usize;
+    let end = match start.checked_add(size as usize) {
+        Some(found) => found,
+        None => fail("byte buffer out of bounds"),
+    };
+    if end > len {
+        fail("byte buffer out of bounds");
+    }
+    (start, end)
+}
+
+fn bytes_slice_of<'a>(buf: *mut u8) -> &'a [u8] {
+    let len = bytes_len_of(buf);
+    if len == 0 {
+        b""
+    } else {
+        unsafe { core::slice::from_raw_parts(buf.add(BYTES_HEADER), len) }
+    }
+}
+
+fn bytes_slice_mut_of<'a>(buf: *mut u8) -> &'a mut [u8] {
+    let len = bytes_len_of(buf);
+    if len == 0 {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(buf.add(BYTES_HEADER), len) }
+    }
+}
+
+fn bytes_read_le(buf: *mut u8, off: i64, size: i64) -> u64 {
+    let (start, end) = bytes_range_of(buf, off, size);
+    let data = bytes_slice_of(buf);
+    let mut value = 0u64;
+    let mut i = start;
+    while i < end {
+        value |= (data[i] as u64) << (8 * (i - start));
+        i += 1;
+    }
+    value
+}
+
+fn bytes_read_be(buf: *mut u8, off: i64, size: i64) -> u64 {
+    let (start, end) = bytes_range_of(buf, off, size);
+    let data = bytes_slice_of(buf);
+    let mut value = 0u64;
+    let mut i = start;
+    while i < end {
+        value = (value << 8) | (data[i] as u64);
+        i += 1;
+    }
+    value
+}
+
+fn bytes_write_le(buf: *mut u8, off: i64, size: i64, val: u64) {
+    let (start, end) = bytes_range_of(buf, off, size);
+    let data = bytes_slice_mut_of(buf);
+    let mut i = start;
+    while i < end {
+        data[i] = ((val >> (8 * (i - start))) & 0xFF) as u8;
+        i += 1;
+    }
+}
+
+fn bytes_write_be(buf: *mut u8, off: i64, size: i64, val: u64) {
+    let (start, end) = bytes_range_of(buf, off, size);
+    let data = bytes_slice_mut_of(buf);
+    let n = end - start;
+    let mut i = start;
+    while i < end {
+        data[i] = ((val >> (8 * (n - 1 - (i - start)))) & 0xFF) as u8;
+        i += 1;
+    }
+}
+
+fn bytes_sign_extend(value: u64, size: i64) -> i64 {
+    let shift = 64 - 8 * (size as u64);
+    ((value << shift) as i64) >> shift
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_alloc(cap: i64) -> *mut u8 {
+    if cap < 0 {
+        fail("negative byte buffer capacity");
+    }
+    let cap = match usize::try_from(cap) {
+        Ok(found) => found,
+        Err(_) => fail("byte buffer out of memory"),
+    };
+    let total = match BYTES_HEADER.checked_add(cap) {
+        Some(found) => found,
+        None => fail("byte buffer out of memory"),
+    };
+    let out = unsafe { alloc_bytes(total, 8) };
+    if out.is_null() {
+        fail("byte buffer out of memory");
+    }
+    write_u64(out, 0, cap as u64);
+    write_u64(out, 8, total as u64);
+    if cap > 0 {
+        unsafe { core::ptr::write_bytes(out.add(BYTES_HEADER), 0, cap) };
+    }
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_free(buf: *mut u8) {
+    if buf.is_null() {
+        return;
+    }
+    let total = read_u64(buf, 8) as usize;
+    unsafe { free_bytes(buf, total) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_len(buf: *mut u8) -> i64 {
+    bytes_len_of(buf) as i64
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_cap(buf: *mut u8) -> i64 {
+    bytes_len_of(buf) as i64
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_data(buf: *mut u8) -> *mut u8 {
+    let _ = bytes_len_of(buf);
+    unsafe { buf.add(BYTES_HEADER) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_copy_within(buf: *mut u8, target: i64, start: i64, end: i64) {
+    let span = match end.checked_sub(start) {
+        Some(found) => found,
+        None => fail("byte buffer out of bounds"),
+    };
+    let (from, to) = bytes_range_of(buf, start, span);
+    let len = to - from;
+    let _ = bytes_range_of(buf, target, len as i64);
+    bytes_slice_mut_of(buf).copy_within(from..to, target as usize);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_to_array(buf: *mut u8) -> *mut u8 {
+    let len = bytes_len_of(buf);
+    let out = array_new(len, 8);
+    if out.is_null() {
+        return out;
+    }
+    let data = arr_data(out);
+    if !data.is_null() {
+        let bytes = bytes_slice_of(buf);
+        for (i, byte) in bytes.iter().enumerate() {
+            unsafe { (data.add(i * 8) as *mut i64).write_unaligned(*byte as i64) };
+        }
+    }
+    arr_write(out, len, len, data);
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_from_array(arr: *const u8) -> *mut u8 {
+    let len = arr_len(arr);
+    let out = unsafe { rnx_bytes_alloc(len as i64) };
+    let data = arr_data(arr);
+    if !data.is_null() {
+        for i in 0..len {
+            let value = unsafe { (data.add(i * 8) as *const i64).read_unaligned() };
+            unsafe { out.add(BYTES_HEADER + i).write(value as u8) };
+        }
+    }
+    out
+}
+
+macro_rules! bytes_read_int {
+    ($name:ident, $be:ident, $size:expr, $signed:ident) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(buf: *mut u8, off: i64) -> i64 {
+            $signed(bytes_read_le(buf, off, $size), $size)
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $be(buf: *mut u8, off: i64) -> i64 {
+            $signed(bytes_read_be(buf, off, $size), $size)
+        }
+    };
+}
+
+fn bytes_zero_extend(value: u64, _size: i64) -> i64 {
+    value as i64
+}
+
+bytes_read_int!(rnx_bytes_read_u16le, rnx_bytes_read_u16be, 2, bytes_zero_extend);
+bytes_read_int!(rnx_bytes_read_i16le, rnx_bytes_read_i16be, 2, bytes_sign_extend);
+bytes_read_int!(rnx_bytes_read_u32le, rnx_bytes_read_u32be, 4, bytes_zero_extend);
+bytes_read_int!(rnx_bytes_read_i32le, rnx_bytes_read_i32be, 4, bytes_sign_extend);
+bytes_read_int!(rnx_bytes_read_i64le, rnx_bytes_read_i64be, 8, bytes_sign_extend);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_read_u8(buf: *mut u8, off: i64) -> i64 {
+    bytes_read_le(buf, off, 1) as i64
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_read_i8(buf: *mut u8, off: i64) -> i64 {
+    bytes_sign_extend(bytes_read_le(buf, off, 1), 1)
+}
+
+macro_rules! bytes_write_int {
+    ($le:ident, $be:ident, $size:expr) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $le(buf: *mut u8, off: i64, val: i64) {
+            bytes_write_le(buf, off, $size, val as u64);
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $be(buf: *mut u8, off: i64, val: i64) {
+            bytes_write_be(buf, off, $size, val as u64);
+        }
+    };
+}
+
+bytes_write_int!(rnx_bytes_write_u16le, rnx_bytes_write_u16be, 2);
+bytes_write_int!(rnx_bytes_write_u32le, rnx_bytes_write_u32be, 4);
+bytes_write_int!(rnx_bytes_write_u64le, rnx_bytes_write_u64be, 8);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_write_u8(buf: *mut u8, off: i64, val: i64) {
+    bytes_write_le(buf, off, 1, val as u64);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_read_f32le(buf: *mut u8, off: i64) -> u64 {
+    let bits = bytes_read_le(buf, off, 4) as u32;
+    (f32::from_bits(bits) as f64).to_bits()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_read_f32be(buf: *mut u8, off: i64) -> u64 {
+    let bits = bytes_read_be(buf, off, 4) as u32;
+    (f32::from_bits(bits) as f64).to_bits()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_read_f64le(buf: *mut u8, off: i64) -> u64 {
+    bytes_read_le(buf, off, 8)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_read_f64be(buf: *mut u8, off: i64) -> u64 {
+    bytes_read_be(buf, off, 8)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_write_f32le(buf: *mut u8, off: i64, bits: u64) {
+    let value = f64::from_bits(bits) as f32;
+    bytes_write_le(buf, off, 4, value.to_bits() as u64);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_write_f32be(buf: *mut u8, off: i64, bits: u64) {
+    let value = f64::from_bits(bits) as f32;
+    bytes_write_be(buf, off, 4, value.to_bits() as u64);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_write_f64le(buf: *mut u8, off: i64, bits: u64) {
+    bytes_write_le(buf, off, 8, bits);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_write_f64be(buf: *mut u8, off: i64, bits: u64) {
+    bytes_write_be(buf, off, 8, bits);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_read_string(buf: *mut u8, off: i64, len: i64) -> *mut u8 {
+    let (start, end) = bytes_range_of(buf, off, len);
+    let mut owned = ByteBuf::new();
+    owned.push_lossy(&bytes_slice_of(buf)[start..end]);
+    let out = alloc_str_bytes(owned.as_slice());
+    owned.free();
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_write_string(buf: *mut u8, off: i64, s: *const u8) -> i64 {
+    let text = str_bytes(s);
+    let (start, _end) = bytes_range_of(buf, off, text.len() as i64);
+    let data = bytes_slice_mut_of(buf);
+    data[start..start + text.len()].copy_from_slice(text);
+    text.len() as i64
+}
+
 fn err_for_path(head: &str, path: &[u8], tail: &str) -> *mut u8 {
     let mut msg = ByteBuf::new();
     msg.push_str(head);
@@ -1104,7 +1412,7 @@ pub unsafe extern "C" fn rnx_fs_read_text_err(path: *const u8) -> *mut u8 {
     }
 }
 
-fn fs_write_all_impl(path: &[u8], bytes: &[u8], mode: i64) -> Result<i64, *mut u8> {
+fn fs_write_all_impl(path: &[u8], bytes: &[u8], mode: i64, head: &str) -> Result<i64, *mut u8> {
     check_protected_write_bytes(path);
     let (oflags, fdflags) = match mode {
         0 => (wasi::OFLAGS_CREAT | wasi::OFLAGS_EXCL, 0),
@@ -1114,19 +1422,19 @@ fn fs_write_all_impl(path: &[u8], bytes: &[u8], mode: i64) -> Result<i64, *mut u
     };
     let fd = match wasi::open_path(path, oflags, fdflags) {
         Ok(fd) => fd,
-        Err(errno) => return Err(err_for_path_errno("writeText failed for ", path, errno)),
+        Err(errno) => return Err(err_for_path_errno(head, path, errno)),
     };
     let result = wasi::write_fd_all(fd, bytes);
     wasi::close_fd(fd);
     match result {
         Ok(()) => Ok(bytes.len() as i64),
-        Err(errno) => Err(err_for_path_errno("writeText failed for ", path, errno)),
+        Err(errno) => Err(err_for_path_errno(head, path, errno)),
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_write_text(path: *const u8, text: *const u8, mode: i64) -> i64 {
-    match fs_write_all_impl(str_bytes(path), str_bytes(text), mode) {
+    match fs_write_all_impl(str_bytes(path), str_bytes(text), mode, "writeText failed for ") {
         Ok(n) => n,
         Err(err) => {
             release_str(err);
@@ -1141,9 +1449,141 @@ pub unsafe extern "C" fn rnx_fs_write_text_err(
     text: *const u8,
     mode: i64,
 ) -> *mut u8 {
-    match fs_write_all_impl(str_bytes(path), str_bytes(text), mode) {
+    match fs_write_all_impl(str_bytes(path), str_bytes(text), mode, "writeText failed for ") {
         Ok(_) => alloc_str_bytes(b""),
         Err(err) => err,
+    }
+}
+
+fn fs_read_bytes_impl(path: &[u8]) -> Result<ByteBuf, *mut u8> {
+    let fd = match wasi::open_path(path, 0, 0) {
+        Ok(fd) => fd,
+        Err(errno) => return Err(err_for_path_errno("readBytes failed for ", path, errno)),
+    };
+    let result = read_all_fd(fd);
+    wasi::close_fd(fd);
+    match result {
+        Ok(buf) => Ok(buf),
+        Err(errno) => Err(err_for_path_errno("readBytes failed for ", path, errno)),
+    }
+}
+
+fn bytes_from_bytebuf(mut buf: ByteBuf) -> *mut u8 {
+    let out = unsafe { rnx_bytes_alloc(buf.len as i64) };
+    if !buf.as_slice().is_empty() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                buf.as_slice().as_ptr(),
+                out.add(BYTES_HEADER),
+                buf.len,
+            );
+        }
+    }
+    buf.free();
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_bytes(path: *const u8) -> *mut u8 {
+    match fs_read_bytes_impl(str_bytes(path)) {
+        Ok(buf) => bytes_from_bytebuf(buf),
+        Err(err) => {
+            release_str(err);
+            core::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_bytes_err(path: *const u8) -> *mut u8 {
+    match fs_read_bytes_impl(str_bytes(path)) {
+        Ok(mut buf) => {
+            buf.free();
+            alloc_str_bytes(b"")
+        }
+        Err(err) => err,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_write_bytes(path: *const u8, buf: *mut u8, mode: i64) -> i64 {
+    let data = bytes_slice_of(buf);
+    match fs_write_all_impl(str_bytes(path), data, mode, "writeBytes failed for ") {
+        Ok(n) => n,
+        Err(err) => {
+            release_str(err);
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_write_bytes_err(
+    path: *const u8,
+    buf: *mut u8,
+    mode: i64,
+) -> *mut u8 {
+    let data = bytes_slice_of(buf);
+    match fs_write_all_impl(str_bytes(path), data, mode, "writeBytes failed for ") {
+        Ok(_) => alloc_str_bytes(b""),
+        Err(err) => err,
+    }
+}
+
+fn file_bytes_want(buf: *mut u8, off: i64, len: i64) -> (usize, usize) {
+    let cap = bytes_len_of(buf) as i64;
+    if off < 0 || off > cap {
+        fail("byte buffer out of bounds");
+    }
+    let want = if len == -1 { cap - off } else { len };
+    if want < 0 {
+        fail("byte buffer out of bounds");
+    }
+    match off.checked_add(want) {
+        Some(end) if end <= cap => (off as usize, want as usize),
+        _ => fail("byte buffer out of bounds"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_read_bytes(
+    fhandle: *mut u8,
+    buf: *mut u8,
+    off: i64,
+    len: i64,
+) -> i64 {
+    let Some((fd, _flags)) = file_lookup(fhandle) else {
+        return -1;
+    };
+    let (start, want) = file_bytes_want(buf, off, len);
+    if want == 0 {
+        return 0;
+    }
+    let data = bytes_slice_mut_of(buf);
+    match wasi::read_fd(fd, &mut data[start..start + want]) {
+        Ok(n) => n as i64,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_write_bytes(
+    fhandle: *mut u8,
+    buf: *mut u8,
+    off: i64,
+    len: i64,
+) -> i64 {
+    let Some((fd, _flags)) = file_lookup(fhandle) else {
+        return -1;
+    };
+    let (start, want) = file_bytes_want(buf, off, len);
+    if want == 0 {
+        return 0;
+    }
+    let data = bytes_slice_of(buf);
+    match wasi::write_fd_all(fd, &data[start..start + want]) {
+        Ok(()) => want as i64,
+        Err(_) => -1,
     }
 }
 
