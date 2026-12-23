@@ -76,6 +76,7 @@ const ARC_MOVE: Int = 2;
 const ARC_OVERWRITE: Int = 3;
 const ARC_DISCARD: Int = 4;
 const ARC_CHECKED_DISCARD: Int = 5;
+const ARC_RETURN_RETAIN: Int = 6;
 
 export class EmitOut {
     let ok: Bool;
@@ -927,7 +928,12 @@ class Emitter {
             this.deferInstr("ReleaseField", "M", "ARC ownership dispatch is tranche 2");
             pass;
             case.Retain(span, obj, local):
-            this.deferInstr("Retain", "M", "ARC ownership dispatch is tranche 2");
+            if arc == ARC_RETURN_RETAIN {
+                this.loadSlot("rdi", obj);
+                this.line("    call rnx_retain");
+            } else {
+                this.deferInstr("Retain", "M", "requires a terminal retain of a returned object parameter");
+            }
             pass;
             case.Release(span, obj, local):
             if arc == ARC_CHECKED_DISCARD {
@@ -1898,7 +1904,30 @@ class Emitter {
         this.line("    jmp " + prefix + defBb.toString());
     }
 
-    fn emitTerm(f: Function, term: Terminator, bi: Int, discard: Int): Void {
+    fn retainsBorrowedParam(f: Function, block: Block): Bool {
+        if lirTypeTag(f.ret) != TAG_OBJ || block.instrs.length() == 0 {
+            return false;
+        }
+        let param = -1;
+        switch block.term {
+            case.Ret(vals):
+            if vals.length != 1 {
+                return false;
+            }
+            param = vals[0];
+            pass;
+            default: return false;
+        }
+        if param < 0 || param >= f.params.length() || lirTypeTag(f.params[param]) != TAG_OBJ || lirTypeTag(this.localTy(f, param)) != TAG_OBJ {
+            return false;
+        }
+        switch block.instrs[block.instrs.length() - 1] {
+            case.Retain(_, obj, local): return obj == param && !local;
+            default: return false;
+        }
+    }
+
+    fn emitTerm(f: Function, term: Terminator, bi: Int, discard: Int, retained: Bool): Void {
         if this.failed {
             return;
         }
@@ -1914,8 +1943,8 @@ class Emitter {
                 if !this.checkLocal(f, vals[0], "Ret value") {
                     return;
                 }
-                if lirTypeTag(f.ret) == TAG_OBJ && !this.ownsObjectLocal(keepLocal) {
-                    this.deferInstr("Ret(object result)", "M", "returning a borrowed object requires a retain");
+                if lirTypeTag(f.ret) == TAG_OBJ && !retained && !this.ownsObjectLocal(keepLocal) {
+                    this.deferInstr("Ret(object result)", "M", "returning a borrowed object requires a terminal retain of the parameter");
                     return;
                 }
             }
@@ -2251,7 +2280,8 @@ class Emitter {
         }
         let ab = 0;
         while ab < f.blocks.length() {
-            let instrs = f.blocks[ab].instrs;
+            let block = f.blocks[ab];
+            let instrs = block.instrs;
             let ai = 0;
             while ai < instrs.length() {
                 switch instrs[ai] {
@@ -2262,6 +2292,9 @@ class Emitter {
                     pass;
                 }
                 ai = ai + 1;
+            }
+            if this.retainsBorrowedParam(f, block) {
+                arcPlans[ab][instrs.length() - 1] = ARC_RETURN_RETAIN;
             }
             ab = ab + 1;
         }
@@ -2398,7 +2431,8 @@ class Emitter {
                 }
                 ii = ii + 1;
             }
-            this.emitTerm(f, block.term, bi, discard);
+            let retained = ii > 0 && arcPlans[bi][ii - 1] == ARC_RETURN_RETAIN;
+            this.emitTerm(f, block.term, bi, discard, retained);
             if this.failed {
                 return;
             }

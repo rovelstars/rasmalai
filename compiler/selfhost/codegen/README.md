@@ -168,7 +168,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Call Value, Call Dyn, Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
-| Retain/Release/ReleaseAs/ReleaseField | M | `Release` for owned catch bindings and tracked object slots; general ARC dispatch deferred |
+| Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter, `Release` for owned catch bindings, tracked object slots and proven discards; general ARC dispatch deferred |
 | ArrayNew/Push/Pop/Len/Get/Set | R | deferred |
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
@@ -259,9 +259,21 @@ ELF `section` and power-of-two `align` are honored.
    adjacent `Release`. For a checked discard, temp sweep places that
    instruction before `BrErr`; the emitter tests the pending error
    first and releases only on success, before draining defers.
+   A borrowed object parameter can return when its block ends with the
+   temp-sweep `Retain` of that same parameter immediately before `Ret`.
+   `releaseOldSites` records copy decisions, so the explicit instruction
+   is the return-site proof. It runs after any preceding `RunDefers`;
+   function-exit cleanup leaves the borrowed parameter slot alone.
+   The retained result is an owned share: the same call freshness facts
+   allow one move or an adjacent discard `Release`. The
+   `arc_borrowed_return`, `arc_borrowed_twice` and `arc_borrowed_discarded`
+   cases observe that the original owner survives the caller's releases
+   and that its final release destroys the object once.
+
    The staged CLI classifier still routes heap call results and heap
-   copies away from this emitter. Retaining and alias copies, borrowed
-   returns, indirect writes and heap field ARC remain deferred.
+   copies away from this emitter. Retaining and alias copies, checked
+   calls with object arguments, indirect writes and heap field ARC
+   remain deferred.
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
 

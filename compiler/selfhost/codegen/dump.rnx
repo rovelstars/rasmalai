@@ -669,6 +669,9 @@ class DumpParser {
         if text.startsWith("RunDefers ") {
             return Instr.RunDefers(sp, parseIntSigned(fieldAfter(text, "keep=")));
         }
+        if text.startsWith("Retain ") {
+            return Instr.Retain(sp, localNum(fieldAfter(text, "obj=")), fieldAfter(text, "local=") == "true");
+        }
         if text.startsWith("Release ") {
             return Instr.Release(sp, localNum(fieldAfter(text, "obj=")), fieldAfter(text, "local=") == "true");
         }
