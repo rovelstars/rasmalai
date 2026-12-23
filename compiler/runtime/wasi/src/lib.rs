@@ -1878,17 +1878,105 @@ pub unsafe extern "C" fn rnx_error_take_last() -> i64 {
     0
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_error_take() -> u64 {
-    0
+static mut PENDING_ERROR: u64 = 0;
+
+static mut ERROR_NAMES: [(u64, usize, bool); NOTE_CAP] = [(0, 0, false); NOTE_CAP];
+
+fn error_is_object(w: u64) -> bool {
+    w & 1 == 1
+}
+
+fn error_names_table() -> &'static mut [(u64, usize, bool); NOTE_CAP] {
+    unsafe { &mut *core::ptr::addr_of_mut!(ERROR_NAMES) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_report_uncaught(error: u64) -> i32 {
-    if error == 0 {
+pub unsafe extern "C" fn rnx_error_set(payload: u64) {
+    unsafe {
+        PENDING_ERROR = payload;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_take() -> u64 {
+    unsafe { core::ptr::replace(core::ptr::addr_of_mut!(PENDING_ERROR), 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_class(w: u64) -> u64 {
+    if !error_is_object(w) {
         return 0;
     }
-    wasi::write_error_str("rnx: uncaught error\n");
+    obj_class_of(w ^ 1)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_unbox(w: u64) -> u64 {
+    if error_is_object(w) {
+        w ^ 1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_str(w: u64) -> u64 {
+    if error_is_object(w) {
+        let id = obj_class_of(w ^ 1);
+        if id == 0 {
+            return alloc_str_bytes(b"<object>") as u64;
+        }
+        if let Some(p) = note_lookup(error_names_table(), id) {
+            return p as u64;
+        }
+        let p = match type_name_ptr_of(id) {
+            Some(name) => alloc_str_bytes(str_bytes(name as *const u8)) as u64,
+            None => alloc_str_bytes(b"<object>") as u64,
+        };
+        note_insert(error_names_table(), id, p as usize);
+        return p;
+    }
+    if w == 0 {
+        return alloc_str_bytes(b"") as u64;
+    }
+    w
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_release(w: u64) {
+    if w == 0 {
+        return;
+    }
+    if error_is_object(w) {
+        unsafe { rnx_any_release(w ^ 1) };
+    } else {
+        release_str(w as *mut u8);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_report_uncaught(w: u64) -> i32 {
+    if w == 0 {
+        return 0;
+    }
+    wasi::write_error_str("Uncaught exception: ");
+    if error_is_object(w) {
+        let id = obj_class_of(w ^ 1);
+        if id == 0 {
+            wasi::write_error_str("<object>");
+        } else {
+            match type_name_ptr_of(id) {
+                Some(name) => wasi::write_error_bytes(str_bytes(name as *const u8)),
+                None => wasi::write_error_str("<object>"),
+            }
+        }
+    } else {
+        wasi::write_error_bytes(str_bytes(w as *const u8));
+    }
+    wasi::write_error_str("\n");
+    if !error_is_object(w) {
+        release_str(w as *mut u8);
+    }
     1
 }
 
