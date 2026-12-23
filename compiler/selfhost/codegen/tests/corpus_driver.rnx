@@ -85,6 +85,11 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%2 src=%1\n", ""));
         assert(!noMove.ok && noMove.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects a load temp with no move copy");
     }
+    if name == "arc_field_load_discarded_param" {
+        let lateRelease = emitDumpText(text.replace("  Release span=0..0 obj=%1 local=false\n  Call span=0..0 dsts=[] err=- target=Fn(2) args=[]\n",
+            "  Call span=0..0 dsts=[] err=- target=Fn(2) args=[]\n  Release span=0..0 obj=%1 local=false\n"));
+            assert(!lateRelease.ok && lateRelease.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects a non-adjacent discard release");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -172,7 +177,10 @@ test fn corpusEmitsAllCases() {
         "arc_field_load_tracked",
         "arc_field_load_return",
         "arc_field_load_overwrite",
-        "arc_field_load_twice"];
+        "arc_field_load_twice",
+        "arc_field_load_discarded_param",
+        "arc_field_load_discarded_tracked",
+        "arc_field_load_discarded_sole"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

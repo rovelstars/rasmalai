@@ -157,7 +157,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Concat | R | landed (`rnx_string_concat`) |
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
-| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, and heap loads from a parameter or tracked fresh receiver into a non-parameter local (or a direct return) followed by a move copy; other heap stores deferred |
+| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads from a parameter or tracked fresh receiver into a non-parameter local (or a direct return) followed by a move copy, and discarded heap loads whose swept `Release` is adjacent; other heap stores deferred |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
 | EnumNew, StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
@@ -399,10 +399,20 @@ ELF `section` and power-of-two `align` are honored.
    the return shape destroy the object exactly once (make, store and
    load retains against local, field and caller releases). The sole
    owner case also traces clean: a loaded local keeps the object
-   alive after the receiver field is overwritten. Discarded loads,
-   loads from field chains or interface-typed receivers or fields,
-   multi-use temporaries and loads on checked edges still fail with
-   `E108`.
+   alive after the receiver field is overwritten.
+
+   A discarded load admits under the same receiver, field and
+   single-block rules when the next instruction is the swept
+   non-local `Release` of the single-use temporary. The emitter
+   retains on the load and releases at that adjacent instruction,
+   before the next statement; the temporary never joins the tracked
+   slots or exit cleanup, mirroring the discarded fresh call. The
+   sole-owner case traces clean: the field is the only remaining
+   share at the load, the retain-and-release pair leaves it intact,
+   and the object is destroyed once by the later field drop. Loads
+   from field chains or interface-typed receivers or fields,
+   multi-use temporaries, non-adjacent discard releases and loads
+   on checked edges still fail with `E108`.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.

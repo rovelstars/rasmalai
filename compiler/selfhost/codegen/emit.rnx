@@ -2938,6 +2938,7 @@ class Emitter {
         let dest = -1;
         let move = ARC_NONE;
         let isReturn = false;
+        let discard = false;
         if ii + 1 < instrs.length() {
             switch instrs[ii + 1] {
                 case.Copy(_, dst, src):
@@ -2947,6 +2948,11 @@ class Emitter {
                     move = this.planObjectMove(f, 0, ii + 1, dst, temp, true);
                 }
                 pass;
+                case.Release(_, relObj, relLocal):
+                if relObj == temp && !relLocal {
+                    discard = true;
+                }
+                pass;
                 default:
                 pass;
             }
@@ -2954,14 +2960,20 @@ class Emitter {
             isReturn = true;
             dest = temp;
         }
-        if dest < 0 || (!isReturn && move == ARC_NONE) {
+        if dest < 0 && !discard {
+            return;
+        }
+        if !isReturn && !discard && move == ARC_NONE {
             return;
         }
         if !this.loadReceiverProven(f, plan, obj) {
             return;
         }
         plan[ii] = ARC_FIELD_LOAD;
-        if isReturn {
+        // The backend retain on the load has no swept Retain instruction; the adjacent swept Release consumes exactly that share, so the temp must never join objectDrops or exit cleanup would release it twice.
+        if discard {
+            plan[ii + 1] = ARC_DISCARD;
+        } else if isReturn {
             if !this.ownsObjectLocal(temp) {
                 this.objectDrops.push(temp);
             }
