@@ -2567,7 +2567,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::super::collections::{bytes_len_impl, bytes_state, ByteBufferState, SpinMutex};
+use super::super::collections::{
+    bytes_len_impl, bytes_state, rnx_array_new, rnx_array_push, ByteBufferState, SpinMutex,
+};
 use super::super::common::{alloc_str, native_str, str_bytes};
 
 // Ramfs core storage (10dg, internal only; exported entries wired in 10dh+).
@@ -2847,6 +2849,9 @@ pub(crate) const RAMFS_ERR_ENOTDIR: &str = "Not a directory (os error 20)";
 pub(crate) const RAMFS_ERR_EISDIR: &str = "Is a directory (os error 21)";
 pub(crate) const RAMFS_ERR_ENOSPC: &str = "No space left on device (os error 28)";
 pub(crate) const RAMFS_ERR_ENAMETOOLONG: &str = "File name too long (os error 36)";
+pub(crate) const RAMFS_ERR_ENOTEMPTY: &str = "Directory not empty (os error 39)";
+pub(crate) const RAMFS_ERR_EINVAL: &str = "Invalid argument (os error 22)";
+pub(crate) const RAMFS_ERR_EBUSY: &str = "Device or resource busy (os error 16)";
 
 pub(crate) fn ramfs_error_text(verb: &str, path: &str, reason: &str) -> String {
     alloc::format!("{verb} failed for `{path}`: {reason}")
@@ -2860,6 +2865,9 @@ fn ramfs_resolve(raw: &str) -> Result<String, &'static str> {
 }
 
 fn ramfs_parent_reason(store: &RamfsStore, key: &str) -> Option<&'static str> {
+    if ramfs_ancestor_is_file(store, key) {
+        return Some(RAMFS_ERR_ENOTDIR);
+    }
     let parent = match key.rsplit_once('/') {
         Some(("", _)) | None => "/",
         Some((head, _)) => head,
@@ -2869,6 +2877,66 @@ fn ramfs_parent_reason(store: &RamfsStore, key: &str) -> Option<&'static str> {
         Some(_) => Some(RAMFS_ERR_ENOTDIR),
         None => Some(RAMFS_ERR_ENOENT),
     }
+}
+
+fn ramfs_ancestor_is_file(store: &RamfsStore, key: &str) -> bool {
+    let mut idx = 0usize;
+    while let Some(pos) = key[idx + 1..].find('/') {
+        let end = idx + 1 + pos;
+        if let Some(node) = store.map.get(&key[..end]) {
+            if node.kind != RamfsKind::Dir {
+                return true;
+            }
+        }
+        idx = end;
+    }
+    false
+}
+
+fn ramfs_lookup_reason(store: &RamfsStore, key: &str) -> &'static str {
+    if ramfs_ancestor_is_file(store, key) {
+        RAMFS_ERR_ENOTDIR
+    } else {
+        RAMFS_ERR_ENOENT
+    }
+}
+
+fn ramfs_has_children(store: &RamfsStore, key: &str) -> bool {
+    let prefix = if key == "/" {
+        String::from("/")
+    } else {
+        alloc::format!("{key}/")
+    };
+    store.map.keys().any(|k| k != key && k.starts_with(&prefix))
+}
+
+fn ramfs_subtree_keys(store: &RamfsStore, key: &str) -> Vec<String> {
+    if key == "/" {
+        return alloc::vec![String::from("/")];
+    }
+    let prefix = alloc::format!("{key}/");
+    store
+        .map
+        .keys()
+        .filter(|k| k.as_str() == key || k.starts_with(&prefix))
+        .cloned()
+        .collect()
+}
+
+fn ramfs_remove_entry_locked(store: &mut RamfsStore, key: &str) -> bool {
+    let Some(node) = store.map.remove(key) else {
+        return false;
+    };
+    let charge = node.charge(key);
+    store.bytes_used = store.bytes_used.saturating_sub(charge);
+    if Arc::strong_count(&node.data) > 1 {
+        store.detached_bytes += charge;
+    }
+    true
+}
+
+pub(crate) fn ramfs_error_text_two(verb: &str, from: &str, to: &str, reason: &str) -> String {
+    alloc::format!("{verb} failed from `{from}` to `{to}`: {reason}")
 }
 
 pub(crate) struct RamfsHandle {
@@ -3305,56 +3373,732 @@ fn ramfs_write_one_shot(
     Ok(data.len() as i64)
 }
 
+fn ramfs_kind_of(raw: &str) -> Option<RamfsKind> {
+    let key = ramfs_resolve(raw).ok()?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    store.map.get(&key).map(|node| node.kind)
+}
+
+fn ramfs_stat_impl(raw: &str) -> Result<[i64; 6], String> {
+    let key = ramfs_resolve(raw).map_err(|reason| ramfs_error_text("stat", raw, reason))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    match store.map.get(&key) {
+        Some(node) => Ok([
+            node.len() as i64,
+            i64::from(node.kind == RamfsKind::File),
+            i64::from(node.kind == RamfsKind::Dir),
+            0,
+            0,
+            node.mode as i64,
+        ]),
+        None => Err(ramfs_error_text("stat", raw, ramfs_lookup_reason(&store, &key))),
+    }
+}
+
+fn ramfs_children_of(store: &RamfsStore, key: &str) -> Vec<(String, bool)> {
+    let prefix = if key == "/" {
+        String::from("/")
+    } else {
+        alloc::format!("{key}/")
+    };
+    let mut out = Vec::new();
+    for (k, node) in store.map.range(prefix.clone()..) {
+        if !k.starts_with(&prefix) {
+            break;
+        }
+        let rest = &k[prefix.len()..];
+        if !rest.is_empty() && !rest.contains('/') {
+            out.push((rest.to_string(), node.kind == RamfsKind::Dir));
+        }
+    }
+    out
+}
+
+fn ramfs_read_dir_impl(raw: &str) -> Result<Vec<String>, String> {
+    let key = ramfs_resolve(raw).map_err(|reason| ramfs_error_text("readDir", raw, reason))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    match store.map.get(&key) {
+        Some(node) if node.kind == RamfsKind::Dir => {
+            Ok(ramfs_children_of(&store, &key).into_iter().map(|(name, _)| name).collect())
+        }
+        Some(_) => Err(ramfs_error_text("readDir", raw, RAMFS_ERR_ENOTDIR)),
+        None => Err(ramfs_error_text("readDir", raw, ramfs_lookup_reason(&store, &key))),
+    }
+}
+
+fn ramfs_glob_match(pat: &[u8], name: &[u8]) -> bool {
+    let (mut px, mut nx) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while nx < name.len() {
+        if px < pat.len() && (pat[px] == b'?' || pat[px] == name[nx]) {
+            px += 1;
+            nx += 1;
+        } else if px < pat.len() && pat[px] == b'*' {
+            star = Some(px);
+            mark = nx;
+            px += 1;
+        } else if let Some(s) = star {
+            px = s + 1;
+            mark += 1;
+            nx = mark;
+        } else {
+            return false;
+        }
+    }
+    while px < pat.len() && pat[px] == b'*' {
+        px += 1;
+    }
+    px == pat.len()
+}
+
+fn ramfs_glob_exists(path: &str) -> bool {
+    let Ok(key) = ramfs_resolve(path) else {
+        return false;
+    };
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    store.map.contains_key(&key)
+}
+
+fn ramfs_glob_children(base: &str) -> Result<Vec<(String, bool)>, String> {
+    let key = ramfs_resolve(base)
+        .map_err(|reason| alloc::format!("glob failed for `{base}`: {reason}"))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    match store.map.get(&key) {
+        Some(node) if node.kind == RamfsKind::Dir => Ok(ramfs_children_of(&store, &key)),
+        Some(_) => Err(alloc::format!("glob failed for `{base}`: {RAMFS_ERR_ENOTDIR}")),
+        None => Err(alloc::format!("glob failed for `{base}`: {RAMFS_ERR_ENOENT}")),
+    }
+}
+
+fn ramfs_glob_walk(base: &str, comps: &[&str], out: &mut Vec<String>) -> Result<(), String> {
+    if comps.is_empty() {
+        if ramfs_glob_exists(base) {
+            out.push(base.to_string());
+        }
+        return Ok(());
+    }
+    if comps[0] == "**" {
+        ramfs_glob_walk(base, &comps[1..], out)?;
+        let dirs: Vec<String> = ramfs_glob_children(base)?
+            .into_iter()
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(name, _)| name)
+            .collect();
+        for dir in dirs {
+            ramfs_glob_walk(&alloc::format!("{base}/{dir}"), comps, out)?;
+        }
+        return Ok(());
+    }
+    if !comps[0].bytes().any(|b| b == b'*' || b == b'?') {
+        let next = if base == "/" {
+            alloc::format!("/{0}", comps[0])
+        } else if base.is_empty() {
+            comps[0].to_string()
+        } else {
+            alloc::format!("{base}/{0}", comps[0])
+        };
+        if ramfs_glob_exists(&next) {
+            return ramfs_glob_walk(&next, &comps[1..], out);
+        }
+        return Ok(());
+    }
+    let names: Vec<String> = ramfs_glob_children(base)?
+        .into_iter()
+        .filter(|(name, _)| ramfs_glob_match(comps[0].as_bytes(), name.as_bytes()))
+        .map(|(name, _)| name)
+        .collect();
+    for name in names {
+        let next = if base.is_empty() {
+            name
+        } else {
+            alloc::format!("{base}/{name}")
+        };
+        ramfs_glob_walk(&next, &comps[1..], out)?;
+    }
+    Ok(())
+}
+
+fn ramfs_glob_impl(pattern: &str) -> Result<Vec<String>, String> {
+    if pattern.is_empty() {
+        return Err("glob pattern must not be empty".to_string());
+    }
+    let absolute = pattern.starts_with('/');
+    let comps: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    let mut literal = 0usize;
+    while literal < comps.len()
+        && !comps[literal].bytes().any(|b| b == b'*' || b == b'?')
+        && comps[literal] != "**"
+    {
+        literal += 1;
+    }
+    let mut base = if absolute {
+        "/".to_string()
+    } else {
+        String::new()
+    };
+    for comp in comps[..literal].iter() {
+        if base == "/" {
+            base.push_str(comp);
+        } else if base.is_empty() {
+            base.push_str(comp);
+        } else {
+            base.push('/');
+            base.push_str(comp);
+        }
+    }
+    if base.is_empty() {
+        base.push('.');
+    }
+    if literal == comps.len() {
+        if ramfs_glob_exists(pattern) {
+            return Ok(alloc::vec![pattern.to_string()]);
+        }
+        return Ok(Vec::new());
+    }
+    if literal > 0 && !ramfs_glob_exists(&base) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    ramfs_glob_walk(&base, &comps[literal..], &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn ramfs_canonicalize_impl(raw: &str) -> Result<String, String> {
+    let key =
+        ramfs_resolve(raw).map_err(|reason| ramfs_error_text("canonicalize", raw, reason))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    if store.map.contains_key(&key) {
+        Ok(key)
+    } else {
+        Err(ramfs_error_text("canonicalize", raw, ramfs_lookup_reason(&store, &key)))
+    }
+}
+
+fn ramfs_read_link_impl(raw: &str) -> Result<String, String> {
+    let key =
+        ramfs_resolve(raw).map_err(|reason| ramfs_error_text("readLink", raw, reason))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    if store.map.contains_key(&key) {
+        Err(ramfs_error_text("readLink", raw, RAMFS_ERR_EINVAL))
+    } else {
+        Err(ramfs_error_text("readLink", raw, ramfs_lookup_reason(&store, &key)))
+    }
+}
+
+fn ramfs_mkdir_impl(raw: &str, recursive: bool) -> Result<(), String> {
+    let key = ramfs_resolve(raw).map_err(|reason| ramfs_error_text("mkdir", raw, reason))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    if key == "/" {
+        if recursive {
+            return Ok(());
+        }
+        return Err(ramfs_error_text("mkdir", raw, RAMFS_ERR_EEXIST));
+    }
+    if !recursive {
+        if store.map.contains_key(&key) {
+            return Err(ramfs_error_text("mkdir", raw, RAMFS_ERR_EEXIST));
+        }
+        if let Some(reason) = ramfs_parent_reason(&store, &key) {
+            return Err(ramfs_error_text("mkdir", raw, reason));
+        }
+        if !ramfs_node_fits(store.map.len())
+            || !ramfs_can_store(store.total_used(), 0, key.len())
+        {
+            return Err(ramfs_error_text("mkdir", raw, RAMFS_ERR_ENOSPC));
+        }
+        store.bytes_used += key.len();
+        store.map.insert(key, RamfsNode::dir());
+        return Ok(());
+    }
+    let mut prefix = String::new();
+    for segment in key.split('/').filter(|s| !s.is_empty()) {
+        prefix.push('/');
+        prefix.push_str(segment);
+        match store.map.get(&prefix) {
+            Some(node) if node.kind == RamfsKind::Dir => {}
+            Some(_) => {
+                let reason = if prefix == key {
+                    RAMFS_ERR_EEXIST
+                } else {
+                    RAMFS_ERR_ENOTDIR
+                };
+                return Err(ramfs_error_text("mkdir", raw, reason));
+            }
+            None => {
+                if !ramfs_node_fits(store.map.len())
+                    || !ramfs_can_store(store.total_used(), 0, prefix.len())
+                {
+                    return Err(ramfs_error_text("mkdir", raw, RAMFS_ERR_ENOSPC));
+                }
+                store.bytes_used += prefix.len();
+                store.map.insert(prefix.clone(), RamfsNode::dir());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ramfs_remove_impl(raw: &str) -> Result<bool, String> {
+    let key = match ramfs_resolve(raw) {
+        Ok(key) => key,
+        Err(RAMFS_ERR_ENOENT) if raw.is_empty() => return Ok(false),
+        Err(reason) => return Err(ramfs_error_text("remove", raw, reason)),
+    };
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    if key == "/" {
+        return Err(ramfs_error_text("remove", raw, RAMFS_ERR_EBUSY));
+    }
+    match store.map.get(&key).map(|node| node.kind) {
+        None => {
+            if ramfs_ancestor_is_file(&store, &key) {
+                Err(ramfs_error_text("remove", raw, RAMFS_ERR_ENOTDIR))
+            } else {
+                Ok(false)
+            }
+        }
+        Some(RamfsKind::File) => {
+            ramfs_remove_entry_locked(&mut store, &key);
+            Ok(true)
+        }
+        Some(RamfsKind::Dir) => {
+            if ramfs_has_children(&store, &key) {
+                Err(ramfs_error_text("remove", raw, RAMFS_ERR_ENOTEMPTY))
+            } else {
+                ramfs_remove_entry_locked(&mut store, &key);
+                Ok(true)
+            }
+        }
+    }
+}
+
+fn ramfs_remove_all_impl(raw: &str) -> Result<bool, String> {
+    let key = match ramfs_resolve(raw) {
+        Ok(key) => key,
+        Err(RAMFS_ERR_ENOENT) if raw.is_empty() => return Ok(false),
+        Err(reason) => return Err(ramfs_error_text("removeAll", raw, reason)),
+    };
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    if key == "/" {
+        return Err(ramfs_error_text("removeAll", raw, RAMFS_ERR_EBUSY));
+    }
+    match store.map.get(&key).map(|node| node.kind) {
+        None => {
+            if ramfs_ancestor_is_file(&store, &key) {
+                Err(ramfs_error_text("removeAll", raw, RAMFS_ERR_ENOTDIR))
+            } else {
+                Ok(false)
+            }
+        }
+        Some(RamfsKind::File) => {
+            ramfs_remove_entry_locked(&mut store, &key);
+            Ok(true)
+        }
+        Some(RamfsKind::Dir) => {
+            let mut keys = ramfs_subtree_keys(&store, &key);
+            keys.sort_by_key(|k| core::cmp::Reverse(k.matches('/').count()));
+            for k in &keys {
+                ramfs_remove_entry_locked(&mut store, k);
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn ramfs_copy_core(src: &str, dst: &str) -> Result<(), &'static str> {
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    let src_kind = match store.map.get(src) {
+        Some(node) => node.kind,
+        None => return Err(ramfs_lookup_reason(&store, src)),
+    };
+    if src_kind == RamfsKind::Dir {
+        return Err("the source path is neither a regular file nor a symlink to a regular file");
+    }
+    if src == dst {
+        let node = store.map.get_mut(dst).expect("src checked above");
+        let old_len = node.len();
+        node.data.with_mut(|data| data.clear());
+        store.bytes_used = store.bytes_used.saturating_sub(old_len);
+        return Ok(());
+    }
+    if let Some(node) = store.map.get(dst) {
+        if node.kind == RamfsKind::Dir {
+            return Err(RAMFS_ERR_EISDIR);
+        }
+    }
+    if let Some(reason) = ramfs_parent_reason(&store, dst) {
+        return Err(reason);
+    }
+    let (data, mode) = {
+        let node = store.map.get(src).expect("src checked above");
+        (node.data.with(|bytes| bytes.clone()), node.mode)
+    };
+    let new_charge = dst.len() + data.len();
+    let total_used = store.total_used();
+    if let Some(node) = store.map.get_mut(dst) {
+        let replaced = node.charge(dst);
+        if !ramfs_can_store(total_used, replaced, new_charge) {
+            return Err(RAMFS_ERR_ENOSPC);
+        }
+        node.data.with_mut(|bytes| *bytes = data);
+        node.mode = mode;
+        store.bytes_used = store.bytes_used - replaced + new_charge;
+        return Ok(());
+    }
+    if !ramfs_node_fits(store.map.len()) || !ramfs_can_store(store.total_used(), 0, new_charge) {
+        return Err(RAMFS_ERR_ENOSPC);
+    }
+    store.bytes_used += new_charge;
+    store.map.insert(
+        dst.to_string(),
+        RamfsNode { kind: RamfsKind::File, mode, data: Arc::new(SpinMutex::new(data)) },
+    );
+    Ok(())
+}
+
+fn ramfs_copy_impl(from: &str, to: &str, mode: i64) -> Result<(), String> {
+    let fmt = |reason: &str| ramfs_error_text_two("copy", from, to, reason);
+    let src = ramfs_resolve(from).map_err(fmt)?;
+    let dst = ramfs_resolve(to).map_err(fmt)?;
+    if mode == 1 {
+        let mut store = RAMFS.lock();
+        store.ensure_root();
+        if store.map.contains_key(&dst) {
+            return Ok(());
+        }
+    }
+    ramfs_copy_core(&src, &dst).map_err(fmt)
+}
+
+fn ramfs_move_subtree_locked(store: &mut RamfsStore, src: &str, dst: &str) {
+    let keys = ramfs_subtree_keys(store, src);
+    let mut moved: Vec<(String, RamfsNode)> = Vec::new();
+    for k in &keys {
+        if let Some(node) = store.map.remove(k) {
+            store.bytes_used = store.bytes_used.saturating_sub(node.charge(k));
+            moved.push((k.clone(), node));
+        }
+    }
+    for (k, node) in moved {
+        let new_key = alloc::format!("{dst}{}", &k[src.len()..]);
+        store.bytes_used += node.charge(&new_key);
+        store.map.insert(new_key, node);
+    }
+}
+
+fn ramfs_rename_core(src: &str, dst: &str) -> Result<(), &'static str> {
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    if src == dst {
+        return if store.map.contains_key(src) {
+            Ok(())
+        } else {
+            Err(ramfs_lookup_reason(&store, src))
+        };
+    }
+    let src_kind = match store.map.get(src) {
+        Some(node) => node.kind,
+        None => return Err(ramfs_lookup_reason(&store, src)),
+    };
+    if src == "/" {
+        return Err(RAMFS_ERR_EBUSY);
+    }
+    if let Some(reason) = ramfs_parent_reason(&store, dst) {
+        return Err(reason);
+    }
+    if src_kind == RamfsKind::Dir && dst.starts_with(&alloc::format!("{src}/")) {
+        return Err(RAMFS_ERR_EINVAL);
+    }
+    match store.map.get(dst).map(|node| node.kind) {
+        Some(RamfsKind::Dir) if src_kind == RamfsKind::File => Err(RAMFS_ERR_EISDIR),
+        Some(RamfsKind::File) if src_kind == RamfsKind::Dir => Err(RAMFS_ERR_ENOTDIR),
+        Some(RamfsKind::Dir) => {
+            if ramfs_has_children(&store, dst) {
+                Err(RAMFS_ERR_ENOTEMPTY)
+            } else {
+                ramfs_remove_entry_locked(&mut store, dst);
+                ramfs_move_subtree_locked(&mut store, src, dst);
+                Ok(())
+            }
+        }
+        Some(RamfsKind::File) => {
+            ramfs_remove_entry_locked(&mut store, dst);
+            ramfs_move_subtree_locked(&mut store, src, dst);
+            Ok(())
+        }
+        None => {
+            ramfs_move_subtree_locked(&mut store, src, dst);
+            Ok(())
+        }
+    }
+}
+
+fn ramfs_rename_impl(from: &str, to: &str) -> Result<(), String> {
+    let fmt = |reason: &str| ramfs_error_text_two("rename", from, to, reason);
+    let src = ramfs_resolve(from).map_err(fmt)?;
+    let dst = ramfs_resolve(to).map_err(fmt)?;
+    ramfs_rename_core(&src, &dst).map_err(fmt)
+}
+
+fn ramfs_move_impl(from: &str, to: &str) -> Result<(), String> {
+    let fmt = |reason: &str| ramfs_error_text_two("move", from, to, reason);
+    let src = ramfs_resolve(from).map_err(fmt)?;
+    let dst = ramfs_resolve(to).map_err(fmt)?;
+    if ramfs_rename_core(&src, &dst).is_ok() {
+        return Ok(());
+    }
+    ramfs_copy_core(&src, &dst).map_err(fmt)?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    ramfs_remove_entry_locked(&mut store, &src);
+    Ok(())
+}
+
+fn ramfs_truncate_impl(raw: &str, len: i64) -> Result<(), String> {
+    if len < 0 {
+        return Err(alloc::format!("truncate failed for `{raw}`: negative length {len}"));
+    }
+    let key = ramfs_resolve(raw).map_err(|reason| ramfs_error_text("truncate", raw, reason))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    let total_used = store.total_used();
+    match store.map.get_mut(&key) {
+        Some(node) if node.kind == RamfsKind::Dir => {
+            Err(ramfs_error_text("truncate", raw, RAMFS_ERR_EISDIR))
+        }
+        Some(node) => {
+            let old_len = node.len();
+            let new_len = len as usize;
+            let replaced = key.len() + old_len;
+            let new_charge = key.len() + new_len;
+            if !ramfs_can_store(total_used, replaced, new_charge) {
+                return Err(ramfs_error_text("truncate", raw, RAMFS_ERR_ENOSPC));
+            }
+            node.data.with_mut(|data| data.resize(new_len, 0));
+            if new_len >= old_len {
+                store.bytes_used += new_len - old_len;
+            } else {
+                store.bytes_used -= old_len - new_len;
+            }
+            Ok(())
+        }
+        None => Err(ramfs_error_text("truncate", raw, ramfs_lookup_reason(&store, &key))),
+    }
+}
+
+fn ramfs_chmod_impl(raw: &str, mode: i64) -> Result<(), String> {
+    let key = ramfs_resolve(raw).map_err(|reason| ramfs_error_text("chmod", raw, reason))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    match store.map.get_mut(&key) {
+        Some(node) => {
+            node.mode = mode as u32;
+            Ok(())
+        }
+        None => Err(ramfs_error_text("chmod", raw, ramfs_lookup_reason(&store, &key))),
+    }
+}
+
+fn ramfs_fsync_impl(raw: &str) -> Result<(), String> {
+    let key = ramfs_resolve(raw).map_err(|reason| ramfs_error_text("fsync", raw, reason))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    if store.map.contains_key(&key) {
+        Ok(())
+    } else {
+        Err(ramfs_error_text("fsync", raw, ramfs_lookup_reason(&store, &key)))
+    }
+}
+
+fn ramfs_str_array(items: &[String]) -> *mut u8 {
+    unsafe {
+        let out = rnx_array_new(items.len(), 8);
+        if out.is_null() {
+            return out;
+        }
+        for item in items {
+            rnx_array_push(out, alloc_str(item) as u64, 8);
+        }
+        out
+    }
+}
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_exists(path: *const u8) -> bool { false }
+pub unsafe extern "C" fn rnx_fs_exists(path: *const u8) -> bool {
+    ramfs_kind_of(&native_str(path)).is_some()
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_is_file(path: *const u8) -> bool { false }
+pub unsafe extern "C" fn rnx_fs_is_file(path: *const u8) -> bool {
+    ramfs_kind_of(&native_str(path)) == Some(RamfsKind::File)
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_is_dir(path: *const u8) -> bool { false }
+pub unsafe extern "C" fn rnx_fs_is_dir(path: *const u8) -> bool {
+    ramfs_kind_of(&native_str(path)) == Some(RamfsKind::Dir)
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_stat_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_stat_err(path: *const u8) -> *mut u8 {
+    match ramfs_stat_impl(&native_str(path)) {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_stat(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_stat(path: *const u8) -> *mut u8 {
+    let fields = ramfs_stat_impl(&native_str(path)).unwrap_or([0; 6]);
+    unsafe {
+        let out = rnx_array_new(fields.len(), 8);
+        if out.is_null() {
+            return out;
+        }
+        for v in fields {
+            rnx_array_push(out, v as u64, 8);
+        }
+        out
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_read_dir(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_read_dir(path: *const u8) -> *mut u8 {
+    match ramfs_read_dir_impl(&native_str(path)) {
+        Ok(items) => ramfs_str_array(&items),
+        Err(_) => ramfs_str_array(&[]),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_read_dir_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_read_dir_err(path: *const u8) -> *mut u8 {
+    match ramfs_read_dir_impl(&native_str(path)) {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_glob(pattern: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_glob(pattern: *const u8) -> *mut u8 {
+    match ramfs_glob_impl(&native_str(pattern)) {
+        Ok(items) => ramfs_str_array(&items),
+        Err(_) => ramfs_str_array(&[]),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_glob_err(pattern: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_glob_err(pattern: *const u8) -> *mut u8 {
+    match ramfs_glob_impl(&native_str(pattern)) {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_read_link(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_read_link(path: *const u8) -> *mut u8 {
+    match ramfs_read_link_impl(&native_str(path)) {
+        Ok(target) => alloc_str(&target),
+        Err(_) => alloc_str(""),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_read_link_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_read_link_err(path: *const u8) -> *mut u8 {
+    match ramfs_read_link_impl(&native_str(path)) {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_canonicalize(path: *const u8) -> *mut u8 { let _ = path; core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_canonicalize(path: *const u8) -> *mut u8 {
+    match ramfs_canonicalize_impl(&native_str(path)) {
+        Ok(p) => alloc_str(&p),
+        Err(_) => alloc_str(""),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_canonicalize_err(path: *const u8) -> *mut u8 { let _ = path; core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_canonicalize_err(path: *const u8) -> *mut u8 {
+    match ramfs_canonicalize_impl(&native_str(path)) {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_mkdir_err(path: *const u8, recursive: i64) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_mkdir_err(path: *const u8, recursive: i64) -> *mut u8 {
+    match ramfs_mkdir_impl(&native_str(path), recursive != 0) {
+        Ok(()) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_remove(path: *const u8) -> bool { false }
+pub unsafe extern "C" fn rnx_fs_remove(path: *const u8) -> bool {
+    ramfs_remove_impl(&native_str(path)).unwrap_or(false)
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_remove_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_remove_err(path: *const u8) -> *mut u8 {
+    match ramfs_remove_impl(&native_str(path)) {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_remove_all(path: *const u8) -> bool { false }
+pub unsafe extern "C" fn rnx_fs_remove_all(path: *const u8) -> bool {
+    ramfs_remove_all_impl(&native_str(path)).unwrap_or(false)
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_remove_all_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_remove_all_err(path: *const u8) -> *mut u8 {
+    match ramfs_remove_all_impl(&native_str(path)) {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_copy_err(from: *const u8, to: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_copy_err(from: *const u8, to: *const u8, mode: i64) -> *mut u8 {
+    match ramfs_copy_impl(&native_str(from), &native_str(to), mode) {
+        Ok(()) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_rename_err(from: *const u8, to: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_rename_err(from: *const u8, to: *const u8) -> *mut u8 {
+    match ramfs_rename_impl(&native_str(from), &native_str(to)) {
+        Ok(()) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_move_err(from: *const u8, to: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_move_err(from: *const u8, to: *const u8) -> *mut u8 {
+    match ramfs_move_impl(&native_str(from), &native_str(to)) {
+        Ok(()) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_truncate_err(path: *const u8, len: i64) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_truncate_err(path: *const u8, len: i64) -> *mut u8 {
+    match ramfs_truncate_impl(&native_str(path), len) {
+        Ok(()) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_chmod_err(path: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_chmod_err(path: *const u8, mode: i64) -> *mut u8 {
+    match ramfs_chmod_impl(&native_str(path), mode) {
+        Ok(()) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_symlink_err(target: *const u8, link: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_symlink_err(target: *const u8, link: *const u8) -> *mut u8 {
+    let _ = (target, link);
+    alloc_str("symlink is not supported on this target")
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_fsync_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_fsync_err(path: *const u8) -> *mut u8 {
+    match ramfs_fsync_impl(&native_str(path)) {
+        Ok(()) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_read_text(path: *const u8) -> *mut u8 {
     let raw = native_str(path);
@@ -3947,6 +4691,444 @@ mod tests {
             keys,
             alloc::vec!["/".to_string(), "/a".to_string(), "/a/x".to_string(), "/b".to_string()]
         );
+        ramfs_reset_for_test();
+    }
+
+    fn arr_i64(ptr: *mut u8) -> Vec<i64> {
+        use crate::collections::{rnx_array_get, rnx_array_len};
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        let n = unsafe { rnx_array_len(ptr) };
+        (0..n).map(|i| unsafe { rnx_array_get(ptr, i, 8) } as i64).collect()
+    }
+
+    fn arr_str(ptr: *mut u8) -> Vec<String> {
+        use crate::collections::{rnx_array_get, rnx_array_len};
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        let n = unsafe { rnx_array_len(ptr) };
+        (0..n).map(|i| stext(unsafe { rnx_array_get(ptr, i, 8) } as *mut u8)).collect()
+    }
+
+    #[test]
+    fn ramfs_stat_fields_mode_and_missing() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert!(ramfs_put_file("/f.txt", b"hello"));
+            assert!(ramfs_put_dir("/d"));
+            assert_eq!(
+                arr_i64(rnx_fs_stat(sptr("/f.txt"))),
+                alloc::vec![5, 1, 0, 0, 0, RAMFS_FILE_MODE as i64]
+            );
+            assert_eq!(
+                arr_i64(rnx_fs_stat(sptr("/d"))),
+                alloc::vec![0, 0, 1, 0, 0, RAMFS_DIR_MODE as i64]
+            );
+            assert_eq!(arr_i64(rnx_fs_stat(sptr("/missing"))), alloc::vec![0; 6]);
+            assert_eq!(stext(rnx_fs_stat_err(sptr("/f.txt"))), "");
+            assert_eq!(
+                stext(rnx_fs_stat_err(sptr("/missing"))),
+                "stat failed for `/missing`: No such file or directory (os error 2)"
+            );
+            assert_eq!(
+                stext(rnx_fs_stat_err(sptr(""))),
+                "stat failed for ``: No such file or directory (os error 2)"
+            );
+            assert_eq!(
+                stext(rnx_fs_stat_err(sptr("/f.txt/x"))),
+                "stat failed for `/f.txt/x`: Not a directory (os error 20)"
+            );
+            assert_eq!(stext(rnx_fs_chmod_err(sptr("/f.txt"), 0o600)), "");
+            assert_eq!(arr_i64(rnx_fs_stat(sptr("/f.txt")))[5], 0o600);
+            assert_eq!(
+                stext(rnx_fs_chmod_err(sptr("/missing"), 0o600)),
+                "chmod failed for `/missing`: No such file or directory (os error 2)"
+            );
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_exists_is_file_is_dir_matrix() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert!(ramfs_put_file("/f", b"x"));
+            assert!(ramfs_put_dir("/d"));
+            for (path, e, f, d) in [
+                ("/f", true, true, false),
+                ("/d", true, false, true),
+                ("/", true, false, true),
+                ("/missing", false, false, false),
+                ("", false, false, false),
+                ("/f/x", false, false, false),
+                ("/nope/x", false, false, false),
+            ] {
+                assert_eq!(rnx_fs_exists(sptr(path)), e, "exists {path}");
+                assert_eq!(rnx_fs_is_file(sptr(path)), f, "is_file {path}");
+                assert_eq!(rnx_fs_is_dir(sptr(path)), d, "is_dir {path}");
+            }
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_mkdir_single_and_recursive_rules() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/a"), 0)), "");
+            assert!(rnx_fs_is_dir(sptr("/a")));
+            assert_eq!(
+                stext(rnx_fs_mkdir_err(sptr("/a"), 0)),
+                "mkdir failed for `/a`: File exists (os error 17)"
+            );
+            assert_eq!(
+                stext(rnx_fs_mkdir_err(sptr("/x/y/z"), 0)),
+                "mkdir failed for `/x/y/z`: No such file or directory (os error 2)"
+            );
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/x/y/z"), 1)), "");
+            assert!(rnx_fs_is_dir(sptr("/x/y/z")));
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/x/y/z"), 1)), "");
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/"), 1)), "");
+            assert_eq!(
+                stext(rnx_fs_mkdir_err(sptr("/"), 0)),
+                "mkdir failed for `/`: File exists (os error 17)"
+            );
+            assert!(ramfs_put_file("/f", b"x"));
+            assert_eq!(
+                stext(rnx_fs_mkdir_err(sptr("/f/sub"), 0)),
+                "mkdir failed for `/f/sub`: Not a directory (os error 20)"
+            );
+            assert_eq!(
+                stext(rnx_fs_mkdir_err(sptr("/f/sub"), 1)),
+                "mkdir failed for `/f/sub`: Not a directory (os error 20)"
+            );
+            assert_eq!(
+                stext(rnx_fs_mkdir_err(sptr("/f"), 1)),
+                "mkdir failed for `/f`: File exists (os error 17)"
+            );
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_remove_and_remove_all_rules() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert!(ramfs_put_file("/f", b"x"));
+            assert!(rnx_fs_remove(sptr("/f")));
+            assert!(!rnx_fs_exists(sptr("/f")));
+            assert!(!rnx_fs_remove(sptr("/gone")));
+            assert_eq!(stext(rnx_fs_remove_err(sptr("/gone"))), "");
+            assert!(!rnx_fs_remove(sptr("")));
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/full/sub"), 1)), "");
+            assert!(ramfs_put_file("/full/sub/x", b"x"));
+            assert!(!rnx_fs_remove(sptr("/full")));
+            assert_eq!(
+                stext(rnx_fs_remove_err(sptr("/full"))),
+                "remove failed for `/full`: Directory not empty (os error 39)"
+            );
+            assert!(rnx_fs_exists(sptr("/full/sub/x")));
+            assert!(!rnx_fs_remove(sptr("/")));
+            assert_eq!(
+                stext(rnx_fs_remove_err(sptr("/"))),
+                "remove failed for `/`: Device or resource busy (os error 16)"
+            );
+            assert!(rnx_fs_remove_all(sptr("/full")));
+            assert!(!rnx_fs_exists(sptr("/full")));
+            assert!(!rnx_fs_remove_all(sptr("/gone")));
+            assert_eq!(stext(rnx_fs_remove_all_err(sptr("/gone"))), "");
+            assert!(!rnx_fs_remove_all(sptr("/")));
+            assert_eq!(
+                stext(rnx_fs_remove_all_err(sptr("/"))),
+                "removeAll failed for `/`: Device or resource busy (os error 16)"
+            );
+            assert!(rnx_fs_is_dir(sptr("/")));
+            assert!(ramfs_put_file("/af", b"x"));
+            assert!(!rnx_fs_remove(sptr("/af/x")));
+            assert_eq!(
+                stext(rnx_fs_remove_err(sptr("/af/x"))),
+                "remove failed for `/af/x`: Not a directory (os error 20)"
+            );
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/tree/a/b"), 1)), "");
+            assert!(ramfs_put_file("/tree/a/b/deep", b"x"));
+            assert!(ramfs_put_file("/tree/top", b"x"));
+            assert!(rnx_fs_remove_all(sptr("/tree")));
+            assert!(!rnx_fs_exists(sptr("/tree")));
+            assert!(rnx_fs_exists(sptr("/af")));
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_rename_matrix() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert!(ramfs_put_file("/src.txt", b"payload"));
+            assert_eq!(stext(rnx_fs_rename_err(sptr("/src.txt"), sptr("/dst.txt"))), "");
+            assert!(!rnx_fs_exists(sptr("/src.txt")));
+            assert_eq!(ramfs_get("/dst.txt").expect("dst").data, b"payload".to_vec());
+            assert!(ramfs_put_file("/other.txt", b"keep"));
+            assert_eq!(stext(rnx_fs_rename_err(sptr("/dst.txt"), sptr("/other.txt"))), "");
+            assert_eq!(ramfs_get("/other.txt").expect("other").data, b"payload".to_vec());
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/dir/sub"), 1)), "");
+            assert!(ramfs_put_file("/dir/sub/x", b"x"));
+            assert_eq!(
+                stext(rnx_fs_rename_err(sptr("/other.txt"), sptr("/dir"))),
+                "rename failed from `/other.txt` to `/dir`: Is a directory (os error 21)"
+            );
+            assert_eq!(
+                stext(rnx_fs_rename_err(sptr("/dir"), sptr("/other.txt"))),
+                "rename failed from `/dir` to `/other.txt`: Not a directory (os error 20)"
+            );
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/empty"), 0)), "");
+            assert_eq!(stext(rnx_fs_rename_err(sptr("/dir"), sptr("/empty"))), "");
+            assert!(rnx_fs_is_dir(sptr("/empty/sub")));
+            assert_eq!(ramfs_get("/empty/sub/x").expect("moved").data, b"x".to_vec());
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/full"), 0)), "");
+            assert!(ramfs_put_file("/full/y", b"y"));
+            assert_eq!(
+                stext(rnx_fs_rename_err(sptr("/empty"), sptr("/full"))),
+                "rename failed from `/empty` to `/full`: Directory not empty (os error 39)"
+            );
+            assert_eq!(
+                stext(rnx_fs_rename_err(sptr("/empty"), sptr("/empty/sub/inner"))),
+                "rename failed from `/empty` to `/empty/sub/inner`: Invalid argument (os error 22)"
+            );
+            assert_eq!(
+                stext(rnx_fs_rename_err(sptr("/missing"), sptr("/z"))),
+                "rename failed from `/missing` to `/z`: No such file or directory (os error 2)"
+            );
+            assert_eq!(
+                stext(rnx_fs_rename_err(sptr("/other.txt"), sptr("/nope/z"))),
+                "rename failed from `/other.txt` to `/nope/z`: No such file or directory (os error 2)"
+            );
+            assert_eq!(stext(rnx_fs_rename_err(sptr("/other.txt"), sptr("/other.txt"))), "");
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/cross"), 0)), "");
+            assert_eq!(stext(rnx_fs_rename_err(sptr("/other.txt"), sptr("/cross/moved.txt"))), "");
+            assert_eq!(ramfs_get("/cross/moved.txt").expect("cross").data, b"payload".to_vec());
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_rename_onto_open_file_keeps_both_inodes() {
+        ramfs_reset_for_test();
+        unsafe {
+            use super::super::io::{rnx_file_read_text, rnx_file_seek, rnx_file_write_text};
+            assert!(ramfs_put_file("/a", b"AAA"));
+            assert!(ramfs_put_file("/b", b"BBB"));
+            let ha = fopen("/a", 3);
+            let hb = fopen("/b", 3);
+            assert!(!ha.is_null() && !hb.is_null());
+            assert_eq!(stext(rnx_fs_rename_err(sptr("/a"), sptr("/b"))), "");
+            assert_eq!(ramfs_get("/b").expect("b").data, b"AAA".to_vec());
+            assert_eq!(rnx_file_write_text(ha, sptr("!")), 1);
+            assert_eq!(ramfs_get("/b").expect("b").data, b"!AA".to_vec());
+            assert_eq!(rnx_file_seek(hb, 0), 0);
+            assert_eq!(stext(rnx_file_read_text(hb)), "BBB");
+            fclose(ha);
+            fclose(hb);
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_copy_move_truncate_chmod_fsync_rules() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert!(ramfs_put_file("/src", b"payload"));
+            assert_eq!(stext(rnx_fs_chmod_err(sptr("/src"), 0o600)), "");
+            assert_eq!(stext(rnx_fs_copy_err(sptr("/src"), sptr("/dst"), 0)), "");
+            assert_eq!(ramfs_get("/dst").expect("dst").data, b"payload".to_vec());
+            assert_eq!(ramfs_get("/dst").expect("dst").mode, 0o600);
+            assert!(ramfs_put_file("/dst", b"keep"));
+            assert_eq!(stext(rnx_fs_copy_err(sptr("/src"), sptr("/dst"), 1)), "");
+            assert_eq!(ramfs_get("/dst").expect("dst").data, b"keep".to_vec());
+            assert_eq!(stext(rnx_fs_copy_err(sptr("/src"), sptr("/dst"), 0)), "");
+            assert_eq!(ramfs_get("/dst").expect("dst").data, b"payload".to_vec());
+            assert_eq!(
+                stext(rnx_fs_copy_err(sptr("/missing"), sptr("/dst"), 0)),
+                "copy failed from `/missing` to `/dst`: No such file or directory (os error 2)"
+            );
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/cdir"), 0)), "");
+            assert_eq!(
+                stext(rnx_fs_copy_err(sptr("/cdir"), sptr("/dst"), 0)),
+                "copy failed from `/cdir` to `/dst`: the source path is neither a regular file nor a symlink to a regular file"
+            );
+            assert_eq!(
+                stext(rnx_fs_copy_err(sptr("/src"), sptr("/cdir"), 0)),
+                "copy failed from `/src` to `/cdir`: Is a directory (os error 21)"
+            );
+            assert_eq!(stext(rnx_fs_move_err(sptr("/dst"), sptr("/moved")), ), "");
+            assert!(!rnx_fs_exists(sptr("/dst")));
+            assert_eq!(
+                stext(rnx_fs_move_err(sptr("/missing"), sptr("/moved"))),
+                "move failed from `/missing` to `/moved`: No such file or directory (os error 2)"
+            );
+            assert_eq!(
+                stext(rnx_fs_move_err(sptr("/src"), sptr("/cdir"))),
+                "move failed from `/src` to `/cdir`: Is a directory (os error 21)"
+            );
+            assert_eq!(stext(rnx_fs_move_err(sptr("/cdir"), sptr("/moved-dir"))), "");
+            assert!(rnx_fs_is_dir(sptr("/moved-dir")));
+            assert_eq!(stext(rnx_fs_truncate_err(sptr("/moved"), 4)), "");
+            assert_eq!(ramfs_get("/moved").expect("moved").data, b"payl".to_vec());
+            assert_eq!(stext(rnx_fs_truncate_err(sptr("/moved"), 6)), "");
+            assert_eq!(ramfs_get("/moved").expect("moved").data, b"payl\0\0".to_vec());
+            assert_eq!(
+                stext(rnx_fs_truncate_err(sptr("/moved"), -1)),
+                "truncate failed for `/moved`: negative length -1"
+            );
+            assert_eq!(
+                stext(rnx_fs_truncate_err(sptr("/missing"), 0)),
+                "truncate failed for `/missing`: No such file or directory (os error 2)"
+            );
+            assert_eq!(
+                stext(rnx_fs_truncate_err(sptr("/moved-dir"), 0)),
+                "truncate failed for `/moved-dir`: Is a directory (os error 21)"
+            );
+            assert_eq!(stext(rnx_fs_fsync_err(sptr("/moved"), )), "");
+            assert_eq!(stext(rnx_fs_fsync_err(sptr("/moved-dir"))), "");
+            assert_eq!(
+                stext(rnx_fs_fsync_err(sptr("/missing"))),
+                "fsync failed for `/missing`: No such file or directory (os error 2)"
+            );
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_read_dir_sorted_names() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/ls/sub"), 1)), "");
+            assert!(ramfs_put_file("/ls/b.txt", b""));
+            assert!(ramfs_put_file("/ls/a.txt", b""));
+            assert!(ramfs_put_file("/ls/sub/deep", b""));
+            assert_eq!(
+                arr_str(rnx_fs_read_dir(sptr("/ls"))),
+                alloc::vec!["a.txt".to_string(), "b.txt".to_string(), "sub".to_string()]
+            );
+            assert_eq!(stext(rnx_fs_read_dir_err(sptr("/ls"))), "");
+            assert_eq!(
+                arr_str(rnx_fs_read_dir(sptr("/"))),
+                alloc::vec!["ls".to_string()]
+            );
+            assert_eq!(
+                stext(rnx_fs_read_dir_err(sptr("/missing"))),
+                "readDir failed for `/missing`: No such file or directory (os error 2)"
+            );
+            assert_eq!(arr_str(rnx_fs_read_dir(sptr("/missing"))), alloc::vec![] as Vec<String>);
+            assert_eq!(
+                stext(rnx_fs_read_dir_err(sptr("/ls/a.txt"))),
+                "readDir failed for `/ls/a.txt`: Not a directory (os error 20)"
+            );
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_glob_star_question_starstar_and_literal() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert_eq!(stext(rnx_fs_mkdir_err(sptr("/g/sub/deep"), 1)), "");
+            assert!(ramfs_put_file("/g/b.rnx", b""));
+            assert!(ramfs_put_file("/g/a.rnx", b""));
+            assert!(ramfs_put_file("/g/skip.txt", b""));
+            assert!(ramfs_put_file("/g/sub/c.rnx", b""));
+            assert!(ramfs_put_file("/g/sub/deep/d.rnx", b""));
+            assert_eq!(
+                arr_str(rnx_fs_glob(sptr("/g/*.rnx"))),
+                alloc::vec!["/g/a.rnx".to_string(), "/g/b.rnx".to_string()]
+            );
+            assert_eq!(stext(rnx_fs_glob_err(sptr("/g/*.rnx"))), "");
+            assert_eq!(
+                arr_str(rnx_fs_glob(sptr("/g/?.rnx"))),
+                alloc::vec!["/g/a.rnx".to_string(), "/g/b.rnx".to_string()]
+            );
+            assert_eq!(
+                arr_str(rnx_fs_glob(sptr("/g/**/*.rnx"))),
+                alloc::vec![
+                    "/g/a.rnx".to_string(),
+                    "/g/b.rnx".to_string(),
+                    "/g/sub/c.rnx".to_string(),
+                    "/g/sub/deep/d.rnx".to_string()
+                ]
+            );
+            assert_eq!(
+                arr_str(rnx_fs_glob(sptr("/g/a.rnx"))),
+                alloc::vec!["/g/a.rnx".to_string()]
+            );
+            assert_eq!(arr_str(rnx_fs_glob(sptr("/g/nope.rnx"))), alloc::vec![] as Vec<String>);
+            assert_eq!(arr_str(rnx_fs_glob(sptr("/g/*.md"))), alloc::vec![] as Vec<String>);
+            assert_eq!(arr_str(rnx_fs_glob(sptr("/missing/*.rnx"))), alloc::vec![] as Vec<String>);
+            assert_eq!(
+                stext(rnx_fs_glob_err(sptr(""))),
+                "glob pattern must not be empty"
+            );
+            assert_eq!(arr_str(rnx_fs_glob(sptr(""))), alloc::vec![] as Vec<String>);
+            assert_eq!(
+                stext(rnx_fs_glob_err(sptr("/g/a.rnx/*.rnx"))),
+                "glob failed for `/g/a.rnx`: Not a directory (os error 20)"
+            );
+            assert_eq!(
+                arr_str(rnx_fs_glob(sptr("g/*.rnx"))),
+                alloc::vec!["g/a.rnx".to_string(), "g/b.rnx".to_string()]
+            );
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_canonicalize_lexical_existence_and_root_relative() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert!(ramfs_put_file("/b.txt", b"x"));
+            assert_eq!(stext(rnx_fs_canonicalize(sptr("/b.txt"))), "/b.txt");
+            assert_eq!(stext(rnx_fs_canonicalize(sptr("/a/../b.txt"))), "/b.txt");
+            assert_eq!(stext(rnx_fs_canonicalize(sptr("b.txt"))), "/b.txt");
+            assert_eq!(stext(rnx_fs_canonicalize(sptr("/"))), "/");
+            assert_eq!(stext(rnx_fs_canonicalize_err(sptr("/b.txt"))), "");
+            assert_eq!(stext(rnx_fs_canonicalize(sptr("/missing"))), "");
+            assert_eq!(
+                stext(rnx_fs_canonicalize_err(sptr("/missing"))),
+                "canonicalize failed for `/missing`: No such file or directory (os error 2)"
+            );
+            assert_eq!(
+                stext(rnx_fs_canonicalize_err(sptr(""))),
+                "canonicalize failed for ``: No such file or directory (os error 2)"
+            );
+            assert_eq!(
+                stext(rnx_fs_canonicalize_err(sptr("/b.txt/x"))),
+                "canonicalize failed for `/b.txt/x`: Not a directory (os error 20)"
+            );
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_symlink_deferred_errors() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert!(ramfs_put_file("/f", b"x"));
+            assert_eq!(
+                stext(rnx_fs_symlink_err(sptr("/f"), sptr("/link"))),
+                "symlink is not supported on this target"
+            );
+            assert!(!rnx_fs_exists(sptr("/link")));
+            assert_eq!(stext(rnx_fs_read_link(sptr("/f"))), "");
+            assert_eq!(
+                stext(rnx_fs_read_link_err(sptr("/f"))),
+                "readLink failed for `/f`: Invalid argument (os error 22)"
+            );
+            assert_eq!(
+                stext(rnx_fs_read_link_err(sptr("/missing"))),
+                "readLink failed for `/missing`: No such file or directory (os error 2)"
+            );
+            assert_eq!(arr_i64(rnx_fs_stat(sptr("/f")))[3], 0);
+        }
         ramfs_reset_for_test();
     }
 }
