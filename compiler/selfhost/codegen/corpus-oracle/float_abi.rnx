@@ -1,0 +1,30 @@
+fn narrow(x: Float32): Float32 {
+    return x;
+}
+
+fn wide(x: Float): Float {
+    return x + 16777217.0;
+}
+
+fn widen(x: Float32): Float {
+    return Float(x);
+}
+
+fn shrink(x: Float): Float32 {
+    return Float32(x);
+}
+
+fn stackArgs(first: Float, a: Int, b: Int, c: Int, d: Int, e: Int, seventh: Float, eighth: Float32): Float {
+    return first + seventh + Float(eighth);
+}
+
+fn Main(): Int {
+    let x = 16777217.0;
+    let y = Float32(3.75);
+    println!(Int(Float(narrow(Float32(x)))));
+    println!(Int(Float32(wide(Float(y)))));
+    println!(Int(widen(y)));
+    println!(Int(shrink(x)));
+    println!(Int(stackArgs(Float(y), 0, 0, 0, 0, 0, Float(y), Float32(x))));
+    return 0;
+}

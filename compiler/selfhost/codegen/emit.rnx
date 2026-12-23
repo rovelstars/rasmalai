@@ -348,7 +348,20 @@ class Emitter {
         return label;
     }
 
-    fn emitCalleeCall(callee: String, args: Array<Int>, dst: Int): Void {
+    fn loadCallArg(f: Function, args: Array<Int>, params: Array<LirType>, i: Int, reg: String): Void {
+        let src = args[i];
+        if i < params.length() {
+            let want = lirTypeTag(params[i]);
+            if mixedFloatWidths(lirTypeTag(this.localTy(f, src)), want) {
+                this.loadSlot("rax", src);
+                this.convertFloatBits(want == TAG_F32, reg);
+                return;
+            }
+        }
+        this.loadSlot(reg, src);
+    }
+
+    fn emitCalleeCall(f: Function, callee: String, args: Array<Int>, params: Array<LirType>, ret: Int, dst: Int): Void {
         let n = args.length();
         let extra = n - 6;
         let pad = 0;
@@ -361,7 +374,8 @@ class Emitter {
         }
         let i = n - 1;
         while i >= 6 {
-            this.line("    push " + slot(args[i]));
+            this.loadCallArg(f, args, params, i, "rax");
+            this.line("    push rax");
             i = i - 1;
         }
         let lim = n;
@@ -370,7 +384,7 @@ class Emitter {
         }
         let k = 0;
         while k < lim {
-            this.loadSlot(gpReg(k), args[k]);
+            this.loadCallArg(f, args, params, k, gpReg(k));
             k = k + 1;
         }
         this.line("    call " + callee);
@@ -378,6 +392,10 @@ class Emitter {
             this.line("    add rsp, " + (extra * 8 + pad).toString());
         }
         if dst >= 0 {
+            let want = lirTypeTag(this.localTy(f, dst));
+            if mixedFloatWidths(ret, want) {
+                this.convertFloatBits(want == TAG_F32, "rax");
+            }
             this.storeSlot(dst, "rax");
         }
     }
@@ -424,10 +442,10 @@ class Emitter {
                 return;
             }
             let callee = this.m.functions[id];
-            if !this.checkCallable(f, callee, cd, dst) {
+            if !this.checkCallable(callee, cd, dst) {
                 return;
             }
-            this.emitCalleeCall(this.fnSym(callee), cd.args, dst);
+            this.emitCalleeCall(f, this.fnSym(callee), cd.args, callee.params, lirTypeTag(callee.ret), dst);
             pass;
             case.Method(klass, mid):
             if mid < 0 || mid >= this.m.functions.length() {
@@ -435,10 +453,10 @@ class Emitter {
                 return;
             }
             let mcallee = this.m.functions[mid];
-            if !this.checkCallable(f, mcallee, cd, dst) {
+            if !this.checkCallable(mcallee, cd, dst) {
                 return;
             }
-            this.emitCalleeCall(this.fnSym(mcallee), cd.args, dst);
+            this.emitCalleeCall(f, this.fnSym(mcallee), cd.args, mcallee.params, lirTypeTag(mcallee.ret), dst);
             pass;
             case.Builtin(name):
             if throwing {
@@ -449,7 +467,7 @@ class Emitter {
                 this.fail("E108: codegen: Builtin target `" + name + "` is not a plain symbol (intrinsic mapping is tranche 2)");
                 return;
             }
-            this.emitCalleeCall(name, cd.args, dst);
+            this.emitCalleeCall(f, name, cd.args, [], TAG_VOID, dst);
             pass;
             case.Value(v):
             this.deferInstr("Call(Value)", "M/H", "closure dispatch (box fid + table + thunks) is tranche 2");
@@ -473,7 +491,7 @@ class Emitter {
         return this.guardHeapDst(f, n, "Call(throwing)");
     }
 
-    fn checkCallable(caller: Function, callee: Function, cd: CallData, dst: Int): Bool {
+    fn checkCallable(callee: Function, cd: CallData, dst: Int): Bool {
         if cd.args.length() != callee.params.length() {
             this.fail("E108: codegen: call to " + callee.name + " passes " + cd.args.length().toString() + " args, signature takes " + callee.params.length().toString());
             return false;
@@ -484,29 +502,19 @@ class Emitter {
                 this.deferInstr("Call(multi-slot param)", "H", "fn " + callee.name + " has a Tuple/Range/Vec parameter");
                 return false;
             }
-            let have = lirTypeTag(this.localTy(caller, cd.args[pi]));
-            let want = lirTypeTag(callee.params[pi]);
-            if mixedFloatWidths(have, want) {
-                this.deferInstr("Call(float-width param)", "M", "implicit float-width adaptation at calls is not implemented");
-                return false;
-            }
             pi = pi + 1;
         }
         if this.multiSlotTy(callee.ret) {
             this.deferInstr("Call(multi-slot ret)", "H", "fn " + callee.name + " has a Tuple/Range/Vec return");
             return false;
         }
-        if dst >= 0 {
-            let have = lirTypeTag(callee.ret);
-            let want = lirTypeTag(this.localTy(caller, dst));
-            if have == TAG_VOID {
-                this.fail("E108: codegen: call to void fn " + callee.name + " has a dst");
-                return false;
-            }
-            if mixedFloatWidths(have, want) {
-                this.deferInstr("Call(float-width ret)", "M", "implicit float-width adaptation at calls is not implemented");
-                return false;
-            }
+        if lirTypeTag(callee.ret) == TAG_OBJ {
+            this.deferInstr("Call(object result)", "M", "fresh and borrowed object results need ARC tracking");
+            return false;
+        }
+        if dst >= 0 && lirTypeTag(callee.ret) == TAG_VOID {
+            this.fail("E108: codegen: call to void fn " + callee.name + " has a dst");
+            return false;
         }
         return true;
     }
@@ -1012,6 +1020,71 @@ class Emitter {
         this.storeSlot(dst, "rax");
     }
 
+    fn convertFloatBits(narrow: Bool, reg: String): Void {
+        if narrow {
+            this.line("    movq xmm0, rax");
+            this.line("    cvtsd2ss xmm0, xmm0");
+            this.line("    movd eax, xmm0");
+        } else {
+            this.line("    movd xmm0, eax");
+            this.line("    cvtss2sd xmm0, xmm0");
+            this.line("    movq rax, xmm0");
+        }
+        if reg != "rax" {
+            this.line("    mov " + reg + ", rax");
+        }
+    }
+
+    fn emitUIntToFloat(src: Int, narrow: Bool): Void {
+        let label = ".Lcfn" + this.curFn.toString() + "_utof" + this.trapN.toString();
+        this.trapN = this.trapN + 1;
+        let suffix = "sd";
+        if narrow {
+            suffix = "ss";
+        }
+        this.loadSlot("rax", src);
+        this.line("    test rax, rax");
+        this.line("    js " + label + "_high");
+        this.line("    cvtsi2" + suffix + " xmm0, rax");
+        this.line("    jmp " + label);
+        this.line(label + "_high:");
+        // Keep a sticky low bit so halving does not turn above-midpoint values into ties.
+        this.line("    mov rcx, rax");
+        this.line("    shr rax, 1");
+        this.line("    and ecx, 1");
+        this.line("    or rax, rcx");
+        this.line("    cvtsi2" + suffix + " xmm0, rax");
+        this.line("    add" + suffix + " xmm0, xmm0");
+        this.line(label + ":");
+    }
+
+    fn emitFloatToUInt(f: Function, dst: Int, src: Int): Void {
+        let label = ".Lcfn" + this.curFn.toString() + "_ftou" + this.trapN.toString();
+        this.trapN = this.trapN + 1;
+        this.loadFloat(f, src, "xmm0", false);
+        this.line("    xor eax, eax");
+        this.line("    xorpd xmm1, xmm1");
+        this.line("    ucomisd xmm0, xmm1");
+        this.line("    jbe " + label);
+        this.line("    movabs rcx, 0x43f0000000000000");
+        this.line("    movq xmm1, rcx");
+        this.line("    mov rax, -1");
+        this.line("    ucomisd xmm0, xmm1");
+        this.line("    jae " + label);
+        this.line("    movabs rcx, 0x43e0000000000000");
+        this.line("    movq xmm1, rcx");
+        this.line("    ucomisd xmm0, xmm1");
+        this.line("    jb " + label + "_low");
+        this.line("    subsd xmm0, xmm1");
+        this.line("    cvttsd2si rax, xmm0");
+        this.line("    bts rax, 63");
+        this.line("    jmp " + label);
+        this.line(label + "_low:");
+        this.line("    cvttsd2si rax, xmm0");
+        this.line(label + ":");
+        this.storeSlot(dst, "rax");
+    }
+
     fn emitConvert(f: Function, dst: Int, src: Int, kind: ConvertKind): Void {
         if !this.checkLocal(f, dst, "Convert dst") || !this.checkLocal(f, src, "Convert src") {
             return;
@@ -1020,8 +1093,12 @@ class Emitter {
         let st = lirTypeTag(this.localTy(f, src));
         switch kind {
             case.FloatToInt:
-            if dt != TAG_I64 || (st != TAG_F32 && st != TAG_F64) {
-                this.deferInstr("Convert(FloatToInt)", "M", "expected a float to I64 conversion");
+            if (dt != TAG_I64 && dt != TAG_U64) || (st != TAG_F32 && st != TAG_F64) {
+                this.deferInstr("Convert(FloatToInt)", "M", "expected a float to I64 or U64 conversion");
+                return;
+            }
+            if dt == TAG_U64 {
+                this.emitFloatToUInt(f, dst, src);
                 return;
             }
             this.loadFloat(f, src, "xmm0", false);
@@ -1045,8 +1122,8 @@ class Emitter {
             this.storeSlot(dst, "rax");
             return;
             case.IntToFloat(_):
-            if st != TAG_I64 && st != TAG_I8 {
-                this.deferInstr("Convert(IntToFloat)", "M", "only signed integer input is supported");
+            if st != TAG_I64 && st != TAG_I8 && st != TAG_U64 {
+                this.deferInstr("Convert(IntToFloat)", "M", "expected I64, I8, or U64 input");
                 return;
             }
             pass;
@@ -1068,7 +1145,11 @@ class Emitter {
             return;
         }
         let narrow = dt == TAG_F32;
-        this.loadFloat(f, src, "xmm0", narrow);
+        if st == TAG_U64 {
+            this.emitUIntToFloat(src, narrow);
+        } else {
+            this.loadFloat(f, src, "xmm0", narrow);
+        }
         this.storeFloat(dst, narrow);
     }
 
@@ -1797,14 +1878,14 @@ class Emitter {
                 if !this.checkLocal(f, vals[0], "Ret value") {
                     return;
                 }
-                if mixedFloatWidths(lirTypeTag(this.localTy(f, vals[0])), lirTypeTag(f.ret)) {
-                    this.deferInstr("Ret(float-width)", "M", "implicit float-width adaptation at returns is not implemented");
-                    return;
-                }
             }
             this.emitExitCleanup(keepLocal);
             if keepLocal >= 0 {
                 this.loadSlot("rax", keepLocal);
+                let want = lirTypeTag(f.ret);
+                if mixedFloatWidths(lirTypeTag(this.localTy(f, keepLocal)), want) {
+                    this.convertFloatBits(want == TAG_F32, "rax");
+                }
             } else {
                 this.line("    xor eax, eax");
             }

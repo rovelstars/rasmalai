@@ -1,0 +1,32 @@
+fn saturate(x: Float): Int {
+    if x != x || x <= 0.0 {
+        return 0;
+    }
+    if x >= 18446744073709551616.0 {
+        return -1;
+    }
+    if x >= 9223372036854775808.0 {
+        return Int(UInt(Int(x - 9223372036854775808.0)) + (UInt(1) << 63));
+    }
+    return Int(x);
+}
+
+fn wide(x: UInt): Float {
+    return Float(Int(x >> 32)) * 4294967296.0 + Float(Int(x & UInt(4294967295)));
+}
+
+fn Main(): Int {
+    let max = UInt(-1);
+    println!(saturate(wide(max)));
+    println!(saturate(Float(Float32(wide(max)))));
+    println!(saturate(wide(UInt(1) << 63)));
+    println!(saturate(9223372036854774784.0));
+    println!(saturate(9223372036854777856.0));
+    println!(saturate(18446744073709549568.0));
+    println!(saturate(-3.75));
+    println!(saturate(Float.nan()));
+    println!(saturate(1.0 / 0.0));
+    println!(saturate(Float(Float32(3.75))));
+    println!(saturate(9223373136366403584.0));
+    return 0;
+}

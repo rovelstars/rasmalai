@@ -1,0 +1,59 @@
+module
+fn 0 name=printNum params=[i64] sig_params=[i64] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,i64,i64,i64]
+ block 0:
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
+  Const span=0..0 dst=%1 lit=Str("\n")
+  Const span=0..0 dst=%2 lit=Int(32)
+  Const span=0..0 dst=%3 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%4 lhs=%1 rhs=%2
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%4,%3]
+  term Ret []
+fn 1 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[u64,f64:Strict,f32:Strict,u64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=UInt(18446744073709551615)
+  Convert span=0..0 dst=%1 src=%0 kind=IntToFloat(Strict)
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Convert span=0..0 dst=%2 src=%0 kind=IntToFloat(Strict)
+  Convert span=0..0 dst=%3 src=%2 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%0 lit=UInt(9223372036854775808)
+  Convert span=0..0 dst=%1 src=%0 kind=IntToFloat(Strict)
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%1 lit=Float(4890909195324358655,Strict)
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%1 lit=Float(4890909195324358657,Strict)
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%1 lit=Float(4895412794951729151,Strict)
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%1 lit=Float(13838998704956112896,Strict)
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%1 lit=Float(9221120237041090560,Strict)
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%1 lit=Float(9218868437227405312,Strict)
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%2 lit=Float(4615626668101337088,Strict)
+  Convert span=0..0 dst=%3 src=%2 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%0 lit=UInt(9223372586610589697)
+  Convert span=0..0 dst=%2 src=%0 kind=IntToFloat(Strict)
+  Convert span=0..0 dst=%3 src=%2 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%3]
+  Const span=0..0 dst=%4 lit=Int(0)
+  term Ret [%4]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=1,printNum=0}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

@@ -43,6 +43,8 @@ test fn corpusEmitsAllCases() {
         "throw_float",
         "float_scalar",
         "float_arith",
+        "float_unsigned",
+        "float_abi",
         "defers",
         "nested_defers",
         "object_throw_caught",

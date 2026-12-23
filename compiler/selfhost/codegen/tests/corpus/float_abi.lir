@@ -1,0 +1,59 @@
+module
+fn 0 name=printNum params=[i64] sig_params=[i64] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,i64,i64,i64]
+ block 0:
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
+  Const span=0..0 dst=%1 lit=Str("\n")
+  Const span=0..0 dst=%2 lit=Int(32)
+  Const span=0..0 dst=%3 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%4 lhs=%1 rhs=%2
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%4,%3]
+  term Ret []
+fn 1 name=narrow params=[f32:Strict] sig_params=[f32:Strict] ret=f32:Strict throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f32:Strict]
+ block 0:
+  term Ret [%0]
+fn 2 name=wide params=[f64:Strict] sig_params=[f64:Strict] ret=f64:Strict throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f64:Strict,f64:Strict,f64:Strict]
+ block 0:
+  Const span=0..0 dst=%1 lit=Float(4715268810125344768,Strict)
+  Arith span=0..0 op=Add kind=Float(Strict) dst=%2 lhs=%0 rhs=%1
+  term Ret [%2]
+fn 3 name=widen params=[f32:Strict] sig_params=[f32:Strict] ret=f64:Strict throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f32:Strict]
+ block 0:
+  term Ret [%0]
+fn 4 name=shrink params=[f64:Strict] sig_params=[f64:Strict] ret=f32:Strict throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f64:Strict]
+ block 0:
+  term Ret [%0]
+fn 5 name=stackArgs params=[f64:Strict,i64,i64,i64,i64,i64,f64:Strict,f32:Strict] sig_params=[f64:Strict,i64,i64,i64,i64,i64,f64:Strict,f32:Strict] ret=f64:Strict throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f64:Strict,i64,i64,i64,i64,i64,f64:Strict,f32:Strict,f64:Strict,f64:Strict]
+ block 0:
+  Arith span=0..0 op=Add kind=Float(Strict) dst=%8 lhs=%0 rhs=%6
+  Arith span=0..0 op=Add kind=Float(Strict) dst=%9 lhs=%8 rhs=%7
+  term Ret [%9]
+fn 6 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f64:Strict,f32:Strict,f64:Strict,f32:Strict,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Float(4715268810125344768,Strict)
+  Const span=0..0 dst=%1 lit=Float(4615626668101337088,Strict)
+  Call span=0..0 dsts=[%2] err=- target=Fn(1) args=[%0]
+  Convert span=0..0 dst=%4 src=%2 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%4]
+  Call span=0..0 dsts=[%3] err=- target=Fn(2) args=[%1]
+  Convert span=0..0 dst=%4 src=%3 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%4]
+  Call span=0..0 dsts=[%2] err=- target=Fn(3) args=[%1]
+  Convert span=0..0 dst=%4 src=%2 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%4]
+  Call span=0..0 dsts=[%3] err=- target=Fn(4) args=[%0]
+  Convert span=0..0 dst=%4 src=%3 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%4]
+  Const span=0..0 dst=%5 lit=Int(0)
+  Call span=0..0 dsts=[%2] err=- target=Fn(5) args=[%1,%5,%5,%5,%5,%5,%1,%0]
+  Convert span=0..0 dst=%4 src=%2 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%4]
+  term Ret [%5]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=6,narrow=1,printNum=0,shrink=4,stackArgs=5,wide=2,widen=3}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

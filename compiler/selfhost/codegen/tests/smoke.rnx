@@ -135,6 +135,23 @@ test fn throwingBuiltinCallFailsLoud() {
     assert(containsText(r.error, "Call(throwing builtin)"), "error names throwing builtin call: " + r.error);
 }
 
+test fn objectCallResultNeedsOwnership() {
+    let m = new Module();
+    let cd = CallData.withErr(sp(), [], -1, CallTarget.Fn(1), []);
+    let caller = mkFn("Main", 1, [new Block([Instr.Call(cd)], Terminator.Ret([]))]);
+    let noParams: Array<LirType> = [];
+    let noFeatures: Array<String> = [];
+    let ty = LirType.Obj("Pt");
+    let blocks: Array<Block> = [new Block([Instr.Const(sp(), 0, Lit.Null)], Terminator.Ret([0]))];
+    let callee = new Function("getPt", noParams, noParams, ty, false, false, false, false, false, noFeatures, false, "", 0, null, [ty], blocks);
+    m.functions.push(caller);
+    m.functions.push(callee);
+    m.fnIndex.set("Main", 0);
+    let r = emitModule(m);
+    assert(!r.ok, "discarded object results still need ownership");
+    assert(containsText(r.error, "Call(object result)"), r.error);
+}
+
 test fn throwingDeferBodyNeedsErrorEdge() {
     let m = new Module();
     let cd = CallData.withErr(sp(), [], 1, CallTarget.Fn(0), []);

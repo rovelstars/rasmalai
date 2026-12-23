@@ -104,9 +104,24 @@ bodies. An emitted defer body shares the enclosing frame and can
 register and drain further bodies.
 
 Float constants occupy GP slots as bit patterns. Narrow values are
-zero-extended. Scalar conversions use SSE2 and `FloatToInt`
-truncates toward zero, saturates out of range, and returns zero for
-NaN. Scalar `Fma` calls `fma` or `fmaf` from libm, so it works without
+zero-extended. Direct calls adapt mismatched F32/F64 widths at
+argument loads and result stores, including stack arguments. A `Ret`
+adapts its value to the declared return width after exit cleanup.
+Integer slots need no additional adaptation: LLVM passes I8, I64
+and U64 in the same internal i64 slots and only adapts float widths.
+
+Scalar conversions use SSE2. `FloatToInt` truncates toward zero,
+saturates out of range, and returns zero for NaN. For a U64
+destination, negative inputs map to zero and inputs at or above
+2^64 map to `u64::MAX`. In [2^63, 2^64) the emitter subtracts
+2^63 before converting and restores the high bit afterward.
+`IntToFloat` interprets U64 as unsigned; the high half of its range
+is converted directly to the target precision using a sticky low bit
+before doubling. LLVM in this tree uses signed conversion for both
+LIR operations regardless of U64 tags. The emitter's unsigned
+behavior applies to typed LIR and does not add a source conversion.
+
+Scalar `Fma` calls `fma` or `fmaf` from libm, so it works without
 an FMA CPU feature. Scalar arithmetic and comparisons use SSE2.
 Comparisons are ordered except `NotEq`, which is true for NaN.
 `FastFloat` uses the same instructions without LLVM's relaxed
@@ -133,7 +148,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Copy, Cast (scalar, same-width) | T | landed; heap/Any/float-width copies deferred (M) |
 | Arith int Add/Sub/Mul/BitAnd/BitOr/BitXor/Shl/Shr/Zshr | T | landed |
 | Arith Div/Mod int + unsigned | T | landed with LLVM zero/overflow semantics |
-| Fma, Convert | M | landed for scalar float widths and signed-integer conversions |
+| Fma, Convert | M | landed for scalar float widths and signed/unsigned 64-bit integer conversions |
 | Arith/Cmp/Neg float | M | landed for add/sub/mul/div, all six predicates, and sign negation |
 | Cmp int (6 ops, signed + unsigned) | T | landed |
 | Not, Neg int | T | landed |
@@ -147,7 +162,7 @@ landed is a loud `E108` naming the instruction and its class.
 | PtrLoad/PtrStore (I8/Bool/F32 widths, zero-extend) | T | landed; volatile deferred (M) |
 | RangeLo/RangeHi/RangeStep, Range, Stride, Extract | M | deferred (the LLVM path rejects these too) |
 | StaticLoad/StaticStore | T | landed (per-module cells) |
-| Call Fn, Call Method, Call Builtin (plain symbol) | T/R | landed, non-throwing, at most one dst |
+| Call Fn, Call Method, Call Builtin (plain symbol) | T/R | landed for non-throwing calls with at most one dst; direct object returns deferred |
 | Call throwing Fn/Method | M | landed for plain single-slot values, with `BrErr` routing |
 | Call Value, Call Dyn, Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
@@ -197,9 +212,18 @@ ELF `section` and power-of-two `align` are honored.
   Its oracle uses an explicit enum pattern for the payload because
   the JIT crashes on the equivalent union `is` narrowing in this case.
   `switch_range` uses equivalent bounds comparisons in its oracle.
-  `float_arith` covers both widths, rounding, NaN comparisons,
-  signed zero and formatting. `throw_float` checks caught F64 and
-  uncaught F32 payload formatting.
+   `float_arith` covers both widths, rounding, NaN comparisons,
+   signed zero and formatting. `throw_float` checks caught F64 and
+   uncaught F32 payload formatting.
+   `float_unsigned` covers `u64::MAX`, values on both sides of 2^63,
+   the last F64 below 2^64, negative input, NaN, infinity, and an
+   F32 rounding midpoint plus one. The LLVM-built oracle computes
+   the unsigned reference with signed conversion and range splits;
+   it prints the result bits as signed decimals.
+   `float_abi` covers both widths at argument, call-result, and
+   return sites, including mixed widths in the seventh and eighth
+   argument slots. Its LLVM-built source spells out the conversions
+   because the frontend can reject implicit mixed-width source.
   `object_throw_caught` compares a bare-rethrow oracle with explicit
   `Rethrow` at two depths. Its emitted destructor counts prove the
   unrelated object drops on exit, the payload remains alive through
@@ -222,19 +246,28 @@ ELF `section` and power-of-two `align` are honored.
    for an error edge. Both LIR builders reject a terminating defer
    body. Supporting this needs a LIR representation and lowering for
    propagation from the body.
-2. Object slots sourced by heap copies, call results, or arbitrary
-   writes need general ARC tracking; owned slots may only be written
-   by `ObjNew` and released explicitly or on function exit. Other
-   throwing targets and heap-typed call slots still need dispatch or
-   ABI work. Source-level bare `throw;` currently lowers as `Throw`
-   of the catch binding.
+2. General ARC needs ownership analysis before emission. The current
+   slot list can drop zero or one owned reference per slot because
+   only `ObjNew` writes those slots. Copies need a per-site decision
+   to transfer or retain, plus release of the overwritten reference
+   where the destination owns it. A slot that can contain a borrow
+   on one path and an owned reference on another needs path-specific
+   cleanup or a runtime ownership bit. Call results need a fresh vs.
+   borrowed summary across functions, including when discarded;
+   checked calls also need ownership to follow the success edge.
+   Indirect writes need alias provenance before replacing or clearing
+   an owned value. LLVM gets per-site overwrite and copy decisions
+   and callee freshness from `lir::temp_sweep::release_old_sites`.
+   Port or export that analysis before expanding the slot list. No
+   broader ARC subset is enabled; direct object results fail with
+   `Call(object result)`. Other throwing targets and heap call slots
+   still need dispatch or ABI work. Source-level bare `throw;`
+   currently lowers as `Throw` of the catch binding.
 3. Switch dispatch is covered. Arm bodies still defer heap enum payloads
    and narrowing that requires an owning `Any` cast or object retain.
-4. Finish scalar floats: unsigned conversions and implicit call/return
-   width adaptation remain deferred. Explicit `Convert(F32ToF64)` and
-   `Convert(F64ToF32)` are already supported. Float remainder is rejected,
-   as in LLVM. Foreign and multi-class SysV ABI classification stays
-   outside this slice.
+4. Mixed-width `Copy`/`Cast`, foreign calls and multi-class SysV ABI
+   classification remain deferred. Float remainder is rejected, as
+   in LLVM.
 
 General ARC dispatch, closures and dynamic dispatch, arrays, GenRef,
 thread/pool calls, StackAlloc, EnumNew, ObjNewArena, statics init and
