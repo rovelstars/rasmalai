@@ -3338,11 +3338,70 @@ class Emitter {
         return false;
     }
 
-    // A later store block must be entered once, outside any cycle, with one receiver write whose block dominates the store block, one same-field store site, and no receiver read outside the store and non-local releases; a cycle or second site would rewrite a non-null field.
+    // A loop-body store block may sit in a cycle only behind a dominating header entered from outside the cycle, with no receiver release in the body or any ancestor; the first execution then releases a null old field and later executions release the previous iteration's share.
+    fn loopStoreProven(f: Function, bi: Int, obj: Int, dom: DominatorTree): Bool {
+        let header = -1;
+        let b = 0;
+        while b < f.blocks.length() {
+            let targets = termTargets(f.blocks[b].term);
+            let t = 0;
+            while t < targets.length() {
+                if targets[t] == bi {
+                    header = b;
+                }
+                t = t + 1;
+            }
+            b = b + 1;
+        }
+        if header < 0 || !dom.dominates(header, bi) || !this.blockInCycle(f, header) {
+            return false;
+        }
+        let enters = false;
+        b = 0;
+        while b < f.blocks.length() {
+            let targets = termTargets(f.blocks[b].term);
+            let t = 0;
+            while t < targets.length() {
+                if targets[t] == header && !this.blockInCycle(f, b) {
+                    enters = true;
+                }
+                t = t + 1;
+            }
+            b = b + 1;
+        }
+        if !enters {
+            return false;
+        }
+        let ancestors = this.blockAncestors(f, bi);
+        b = 0;
+        while b < f.blocks.length() {
+            if b == bi || ancestors[b] {
+                let instrs = f.blocks[b].instrs;
+                let i = 0;
+                while i < instrs.length() {
+                    switch instrs[i] {
+                        case.Release(_, relObj, _):
+                        if relObj == obj {
+                            return false;
+                        }
+                        pass;
+                        default:
+                        pass;
+                    }
+                    i = i + 1;
+                }
+            }
+            b = b + 1;
+        }
+        return true;
+    }
+
+    // A later store block must be entered once, with one receiver write whose block dominates the store block, one same-field store site, and no receiver read outside the store and non-local releases; a second site would rewrite a non-null field.
     fn laterStoreProven(f: Function, bi: Int, ii: Int, obj: Int, field: Int, d: ClassDesc): Int {
-        if !this.hasSingleIncomingEdge(f, bi) || this.blockInCycle(f, bi) {
+        if !this.hasSingleIncomingEdge(f, bi) {
             return -1;
         }
+        let inCycle = this.blockInCycle(f, bi);
         let writes = 0;
         let writeBlock = -1;
         let sites = 0;
@@ -3414,6 +3473,9 @@ class Emitter {
         }
         let dom = computeDominators(f);
         if !dom.dominates(writeBlock, bi) {
+            return -1;
+        }
+        if inCycle && !this.loopStoreProven(f, bi, obj, dom) {
             return -1;
         }
         return writeBlock;

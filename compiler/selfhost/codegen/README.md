@@ -157,7 +157,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Concat | R | landed (`rnx_string_concat`) |
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
-| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; heap stores admit in defer functions under the same fresh receiver rules when no defer body reads or writes the receiver or the incoming source, and in non-defer multi-block functions under the release-proof rules below, and in later blocks with a single incoming edge outside any cycle under the rules below; other heap stores deferred |
+| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; heap stores admit in defer functions under the same fresh receiver rules when no defer body reads or writes the receiver or the incoming source, and in non-defer multi-block functions under the release-proof rules below, and in later blocks with a single incoming edge under the rules below (including qualifying loop bodies); other heap stores deferred |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
 | EnumNew, StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
@@ -525,9 +525,8 @@ ELF `section` and power-of-two `align` are honored.
     swept order in all three: a skipped branch leaves the field null
     and drops only the holder, a taken branch publishes the value,
     and the catch store survives to the join cleanup. Loop-body
-    stores stay loud: a second iteration would rewrite a non-null
-    field, and the cycle check rejects the block even though the
-    backend release-old counts trace clean. Two store sites for one
+    stores admit under the loop rules below; the backend
+    release-old counts trace clean across iterations. Two store sites for one
     field stay loud even in exclusive branches, because the planner
     cannot prove the sites mutually exclusive. Stores after an
     early-return guard fall under the same single-incoming rule when
@@ -552,8 +551,22 @@ ELF `section` and power-of-two `align` are honored.
    block. A receiver written in a checked-success block with the
    store after the join stays loud: the success block does not
    dominate the two-incoming join, pinned by
-   `arc_field_store_receiver_join_negative`. Loop-body stores and
-   multi-incoming store blocks stay loud as before.
+   `arc_field_store_receiver_join_negative`.
+
+   A store in a loop body admits when the body block has a single
+   incoming edge from the loop header, the header dominates the
+   body, the header is entered from a block outside any cycle, the
+   receiver write dominates the body, and no release of the receiver
+   sits in the body or any block that can reach it (the header, the
+   latch, and the preheader included). The first iteration releases
+   a null old field; each later iteration releases the previous
+   iteration's share, and the last value drops with the receiver at
+   the loop exit or the early return. The
+   `arc_field_store_loop_0iter`, `arc_field_store_loop_2iter` and
+   `arc_field_store_loop_return` cases cover a loop that never runs,
+   a two-iteration loop, and an early return inside the body.
+   Nested loop bodies, multi-incoming store blocks, and a checked
+   call in the body that can fail before the loop exits stay loud.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
