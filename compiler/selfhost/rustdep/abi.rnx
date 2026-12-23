@@ -413,6 +413,23 @@ fn plainSegment(part: String): String {
     return out;
 }
 
+fn splitDoubleColon(target: String): Array<String> {
+    let parts: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i < target.length() {
+        if i + 1 < target.length() && target.charCodeAt(i) == 58 && target.charCodeAt(i + 1) == 58 {
+            parts.push(target.slice(start, i));
+            start = i + 2;
+            i = i + 2;
+            continue;
+        }
+        i = i + 1;
+    }
+    parts.push(target.slice(start, target.length()));
+    return parts;
+}
+
 fn cleanPathList(path: Array<String>): Array<String> {
     let out: Array<String> = [];
     let i = 0;
@@ -6000,6 +6017,35 @@ fn abiBorrowerArm(module: String, shapeDefPath: Array<String>, borrowerPath: Arr
     return defining;
 }
 
+fn abiExternalMultiRustPath(module: String, name: String, rustParts: Array<String>, cleanParts: Array<String>, borrowerPath: Array<String>, shapeDefPath: Array<String>, byIdNone: Bool, rawRootsInstalled: Bool, moduleRoutedRoots: Set<String>, roots: Set<String>): String? {
+    if name == "Error" && rustParts.length() != 0 && rustParts[0] == "core" {
+        return "std::io::Error";
+    }
+    let borrower = cleanPathList(borrowerPath);
+    if borrower.length() > 1 {
+        let root = borrower[0];
+        let reserved = root == "std" || root == "core" || root == "alloc" || root == "crate" || root == EXTERNAL_PREFIX;
+        if !reserved && root != module && moduleRoutedRoots.has(root) && !roots.has(root) {
+            let zipLen = borrower.length() < cleanParts.length()? borrower.length(): cleanParts.length();
+            let zi = 0;
+            let zipDiffers = false;
+            while zi < zipLen {
+                if borrower[zi] != cleanParts[zi] {
+                    zipDiffers = true;
+                }
+                zi = zi + 1;
+            }
+            if zipDiffers {
+                return "crate::" + module + "::" + borrower.join("::");
+            }
+            if rawRootsInstalled && shapeDefPath.length() == 0 && byIdNone {
+                return "crate::" + module + "::" + borrower.join("::");
+            }
+        }
+    }
+    return null;
+}
+
 fn sameRustTypePathOf(fieldPath: String, registeredPath: String): Bool {
     let field = normalizedPathSegments(fieldPath);
     let registered = normalizedPathSegments(registeredPath);
@@ -7026,7 +7072,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             itemPublicRustPaths.set(item.itemId, pubPaths.rustPath);
         }
         if item.aliasTarget != null {
-            aliasPaths.set(item.name, (item.aliasTarget as String).split("::"));
+            aliasPaths.set(item.name, splitDoubleColon(item.aliasTarget as String));
         }
         if item.reachable && item.shape != null && itemExternalCrate(item) == null {
             definedPaths.set(item.name, copyList(item.path));
@@ -7281,6 +7327,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
     }
     let abiRoots = abiGeneratedRootSet(module, hints);
+    let rawRootsInstalled = hints != null && (hints as AbiState).generatedRoots.len() != 0;
     let ii = 0;
     while ii < items.length() {
         let item = items[ii];
@@ -7410,11 +7457,46 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                 }
                 let armBorrower: Array<String> = refPaths.get(item.name) != null? refPaths.get(item.name) as Array<String>: entryPath;
                 let armResult = abiBorrowerArm(module, armShapeDef, armBorrower, armPath.length(), moduleRoutedRoots, abiRoots);
+                let shapedExternal = shapedRec == null && !definedNames.has(item.name);
+                let shapedExtHit: String? = null;
+                if shapedExternal && externals != null {
+                    let sexHit = externals as Map<String, String>;
+                    let sexDirect = sexHit.get(item.name);
+                    if sexDirect != null {
+                        shapedExtHit = sexDirect;
+                    } else {
+                        let sexSuffix: String? = null;
+                        let sexCount = 0;
+                        let sei = 0;
+                        while sei < extKeyList.length() {
+                            let sek = extKeyList[sei];
+                            sei = sei + 1;
+                            if sek.length() > item.name.length() && sek.endsWith(item.name) {
+                                let seh = sexHit.get(sek);
+                                if seh != null {
+                                    sexCount = sexCount + 1;
+                                    sexSuffix = seh;
+                                }
+                            }
+                        }
+                        if sexCount == 1 {
+                            shapedExtHit = sexSuffix;
+                        }
+                    }
+                }
+                let shapedMulti: String? = null;
+                if shapedExternal && shapedExtHit == null {
+                    shapedMulti = abiExternalMultiRustPath(module, item.name, cleanPartsNormal, cleanPartsNormal, armBorrower, armShapeDef, shapedRec == null, rawRootsInstalled, moduleRoutedRoots, abiRoots);
+                }
                 let normalRustPath: String;
                 if routedNormal != null {
                     normalRustPath = abiRoutedRustPath(routedNormal as Array<String>, "", module, abiRoots);
                 } else if armResult != null {
                     normalRustPath = armResult as String;
+                } else if shapedExtHit != null {
+                    normalRustPath = shapedExtHit as String;
+                } else if shapedMulti != null {
+                    normalRustPath = shapedMulti as String;
                 } else {
                     normalRustPath = paths.rustPath;
                 }
@@ -7597,11 +7679,43 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
         let armBorrowerOwner: Array<String> = refPaths.get(owner) != null? refPaths.get(owner) as Array<String>: item.path;
         let armResultOwner = abiBorrowerArm(module, ownerShapeDef, armBorrowerOwner, ownerPath.length(), moduleRoutedRoots, abiRoots);
+        let ownerExtHit: String? = null;
+        if ownerExternal && externals != null {
+            let oexHit = externals as Map<String, String>;
+            let oexDirect = oexHit.get(owner);
+            if oexDirect != null {
+                ownerExtHit = oexDirect;
+            } else {
+                let oexSuffix: String? = null;
+                let oexCount = 0;
+                let oei = 0;
+                while oei < extKeyList.length() {
+                    let oek = extKeyList[oei];
+                    oei = oei + 1;
+                    if oek.length() > owner.length() && oek.endsWith(owner) {
+                        let oeh = oexHit.get(oek);
+                        if oeh != null {
+                            oexCount = oexCount + 1;
+                            oexSuffix = oeh;
+                        }
+                    }
+                }
+                if oexCount == 1 {
+                    ownerExtHit = oexSuffix;
+                }
+            }
+        }
+        let ownerMulti: String? = null;
+        if ownerExternal && ownerExtHit == null {
+            ownerMulti = abiExternalMultiRustPath(module, owner, rustParts, cleanParts, armBorrowerOwner, ownerShapeDef, byIdRec == null, rawRootsInstalled, moduleRoutedRoots, abiRoots);
+        }
         let rustPathOwner: String;
         if ownerRouted != null {
             rustPathOwner = abiRoutedRustPath(ownerRouted as Array<String>, "", module, abiRoots);
         } else if armResultOwner != null {
             rustPathOwner = armResultOwner as String;
+        } else if ownerExtHit != null {
+            rustPathOwner = ownerExtHit as String;
         } else if ownerExternal && ownerLocalCanonical {
             rustPathOwner = "crate::" + rustParts.join("::");
         } else if ownerExternal && rustParts.length() == 1 {
@@ -7617,6 +7731,8 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                 }
             }
             rustPathOwner = defining + "::" + rustParts.join("::");
+        } else if ownerMulti != null {
+            rustPathOwner = ownerMulti as String;
         } else if ownerExternal {
             rustPathOwner = rustParts.join("::");
         } else {
@@ -7920,11 +8036,17 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
         let armBorrowerRef: Array<String> = refPaths.get(name) != null? refPaths.get(name) as Array<String>: rawPath;
         let armResultRef = abiBorrowerArm(module, shapeDefPath, armBorrowerRef, regPath2.length(), moduleRoutedRoots, abiRoots);
+        let refMulti: String? = null;
+        if external && refExtPath == null {
+            refMulti = abiExternalMultiRustPath(module, name, rustParts, cleanParts, armBorrowerRef, shapeDefPath, byIdRec == null, rawRootsInstalled, moduleRoutedRoots, abiRoots);
+        }
         let rustPath: String;
         if refRouted != null {
             rustPath = abiRoutedRustPath(refRouted as Array<String>, "", module, abiRoots);
         } else if armResultRef != null {
             rustPath = armResultRef as String;
+        } else if external && refExtPath != null {
+            rustPath = refExtPath as String;
         } else if external && localCanonical {
             rustPath = "crate::" + rustParts.join("::");
         } else if external && rustParts.length() == 1 {
@@ -7940,6 +8062,8 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                 }
             }
             rustPath = defining + "::" + rustParts.join("::");
+        } else if refMulti != null {
+            rustPath = refMulti as String;
         } else if external {
             rustPath = rustParts.join("::");
         } else {

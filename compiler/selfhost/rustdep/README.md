@@ -902,6 +902,44 @@ oracle tests over the shared routed Origin3d fixture builders).
 The file now carries 140 tests and the rustdep suite 423. Perf
 bytes are unchanged at 1186513 and 220521.
 
+The externals-lookup and external-multi slice extends the probe
+with `exlookshaped`, `exlookref`, `errcore`, `borzipc`, `borrootd`,
+and `borzipjoin` (72 mirrored fixtures, all byte-identical), a
+copy of the oracle probe crate in `target/abi20-out/oracle-probe/`,
+with dumps in `target/abi20-out/evidence-oracle/` (the 6 new
+cases) and `target/abi20-out/evidence-rnx/` (all 72); the 66
+prior fixture dumps regenerate byte-identical against the
+untouched `target/abi19-out/` baseline. The slice lands the
+externals-lookup rust_path arm at the shaped, owner, and ref
+registration sites: an external entry whose name hits the
+externals map (exact key, or the unique longer suffix key) takes
+the externals value as its rust path, ahead of the local-canonical
+and single-segment arms. The exact-key branch stays unreachable
+through registration because the from-config pre-insert registers
+the same key first and the contains-key check skips the entry; only
+a seeded-bitflags key (which the pre-insert skips) can reach it, so
+the fixtures pin the suffix form. The external-multi arm lands too:
+a core-rooted `Error` takes the `std::io::Error` special, and the
+two borrower forms follow: the zip-divergence form (the borrowed
+path differs from the resolved clean parts element-wise, with the
+borrower root a module-routed root outside the known roots) and the
+synthetic-roots form (installed generated roots non-empty, empty
+shape-def path, and no by-id entry). `exlookshaped` registers the
+shaped external under the suffix-lookup path, `exlookref` the
+harvested reference under the same lookup, `errcore` the
+core-rooted Error as `std::io::Error`, `borzipc` the zip-divergent
+borrower through `crate::probe::routemod::Widget`, `borrootd` the
+synthetic-root borrower through the same shape, and `borzipjoin`
+the negative control that keeps the plain joined path when neither
+borrower form's conditions hold. Ported `#[cfg(test)]` cases added
+to `tests/abi.rnx`: the three externals-lookup site tests, the
+core-rooted Error special, the two borrower forms, and the joined
+control. The Rust suite has no direct test for the externals
+lookup or the borrower multi-arms (the `std_error_field` test pins
+the std-rooted join, not the core special), so these seven are
+port-side additions in the Rust test shape (the gate-slice
+precedent). Perf bytes are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1213,15 +1251,22 @@ Deferred to later Phase 7 slices, with their tests:
   exemption at the ref-pass gate. The borrower-path and
   defining-external rust_path arms land at the shaped, owner, and
   ref sites, and the trait and type-alias reason gates land at the
-  owner, ref, and specialization sites. What stays unported around
-  it: the externals-lookup rust_path arm (the registration chain
-  runs from the borrower arm straight to the local-canonical and
-  single-segment forms), the borrower multi-arm c/d forms, the
-  local-canonical rewrite inside the specialization body (it stays
-  module-plus-clean-path there), and narrowings around the landed
-  arms: the shaped pass carries no twin gate (all-public
+  owner, ref, and specialization sites. The externals-lookup
+  rust_path arm and the external-multi arm (the core-rooted
+  `Error` special plus the borrower zip-divergence and
+  synthetic-roots forms) land at the shaped, owner, and ref sites
+  too, in the oracle's precedence order. What stays unported
+  around it: the local-canonical rewrite inside the specialization
+  body (it stays module-plus-clean-path there), and narrowings
+  around the landed arms: the shaped pass carries no twin gate (all-public
   ext-candidate items never reach the rnx shaped pass as harvest
   entries, so the twin is unobservable in fixtures there), the
+  shaped site carries no local-canonical, single-segment, or plain
+  join arm for external entries (an external shaped entry that
+  hits none of the lookup and external-multi arms keeps the
+  `itemPubPaths` form instead of the oracle's joined form), the
+  exact-key lookup branch is unreachable through registration
+  (the from-config pre-insert registers the same key first), the
   owner-pass known-struct/known-enum skip keeps its name-keyed
   approximation without the twin exemption, ref-pass registrations
   do not record the oracle's `(item_id, suffix)` by-id value, and
@@ -1302,6 +1347,17 @@ Deferred to later Phase 7 slices, with their tests:
   logic is unaffected. Like the two defects above, this is a
   runtime/JIT issue in the parallel agent's territory, not a port
   bug, and it is outside this package's edit scope.
+- The alias map stores manually built segments instead of a
+  `String.split` result: storing the result of
+  `(item.aliasTarget as String).split("::")` into the alias map
+  crashes the JIT worker with `rnx_release on zero count` or an
+  `rnx_retain` segfault (the same ARC defect family), and the
+  interpreter is not involved in test runs. The `borzipc` fixture,
+  the first to exercise an `alias_target` item, exposed it. The
+  port builds the segments with the `splitDoubleColon` loop, which
+  passes and matches Rust's `str::split` semantics. Root cause stays
+  in the compiler/runtime territory; this is the port-side
+  workaround.
 - The generic monomorph lowering builds its call path as
   `crate::<module>[::<owner>]` only; the oracle's `call_path`
   routed-path branch (the `crate::` join of the routed path minus

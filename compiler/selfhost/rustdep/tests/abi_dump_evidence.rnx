@@ -2036,6 +2036,28 @@ fn cat3CollectDump(label: String, module: String, items: Array<RustItem>, struct
     return parts.join("");
 }
 
+fn cat3CollectDumpWithHints(label: String, module: String, items: Array<RustItem>, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, externals: Map<String, String>?, hints: AbiState?): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + label + " ===\n");
+    let collect = collectOpaques(module, items, structs, enums, [], externals, hints, null);
+    parts.push("--unsupported " + collect.unsupported.length().toString() + "--\n");
+    let ui = 0;
+    while ui < collect.unsupported.length() {
+        let u = collect.unsupported[ui];
+        parts.push("U " + listDebug(u.modulePath) + " " + u.name + " " + u.reason + "\n");
+        ui = ui + 1;
+    }
+    parts.push("--opaques--\n");
+    let keys = collect.opaques.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = collect.opaques.get(keys[ki]) as OpaqueInfo;
+        parts.push("O " + q(keys[ki]) + " rnx=" + q(info.rnxName) + " rust=" + q(info.rustPath) + " module=" + listDebug(info.modulePath) + " destroy=" + q(info.destroySymbol) + " alias=" + q(info.destroyAlias) + " config=" + (info.fromConfig? "true": "false") + "\n");
+        ki = ki + 1;
+    }
+    return parts.join("");
+}
+
 fn cat3BorrowGateCasesFor(which: String): Array<String> {
     let out: Array<String> = [];
     if which == "borroot" {
@@ -2150,6 +2172,44 @@ fn cat3BorrowGateCasesFor(which: String): Array<String> {
         let externals = new Map<String, String>();
         externals.set("Origin3d", "crate::wgpu_types::geometry::Origin3d");
         out.push(cat3CollectDump("routedtwinkeep", "wgpu", dumpItems, cat3RoutedTwinStructs(), new Map<String, EnumInfo>(), externals));
+    } else if which == "exlookshaped" {
+        let widget = item("Handle", "", "", RustItemKind.Struct, null, null);
+        widget.path = ["Handle"];
+        widget.rustDefPath = ["$external", "ext_crate"];
+        widget.shape = TypeShape.Struct([], [], false);
+        widget.reachable = true;
+        let externals = new Map<String, String>();
+        externals.set("WgpuHandle", "other_crate::Handle");
+        out.push(cat3CollectDump("exlookshaped", "probe", [widget], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), externals));
+    } else if which == "exlookref" {
+        let caller = item("poll", "", "", RustItemKind.Function, null, sig([new NamedTy("value", RnxTy.Named(["wgpu_hal", "Handle"], []))], null));
+        let externals = new Map<String, String>();
+        externals.set("WgpuHandle", "ext_crate::Handle");
+        out.push(cat3CollectDump("exlookref", "probe", [caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), externals));
+    } else if which == "errcore" {
+        let errTy = RnxTy.Named(["core", "error", "Error"], []);
+        let caller = item("open", "", "", RustItemKind.Function, null, sig([new NamedTy("source", errTy)], null));
+        out.push(cat3CollectDump("errcore", "probe", [caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null));
+    } else if which == "borzipc" {
+        let alias = item("Widget", "", "", RustItemKind.TypeAlias, null, null);
+        alias.path = ["Widget"];
+        alias.aliasTarget = "other::Widget";
+        let routeOnly = item("RouteOnly", "", "", RustItemKind.Function, null, null);
+        routeOnly.routedPath = ["probe", "routemod", "RouteOnly"];
+        let caller = item("poll", "", "", RustItemKind.Function, null, sig([new NamedTy("value", RnxTy.Named(["routemod", "Widget"], []))], null));
+        out.push(cat3CollectDump("borzipc", "probe", [alias, routeOnly, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null));
+    } else if which == "borrootd" {
+        let routeOnly = item("RouteOnly", "", "", RustItemKind.Function, null, null);
+        routeOnly.routedPath = ["probe", "routemod", "RouteOnly"];
+        let caller = item("poll", "", "", RustItemKind.Function, null, sig([new NamedTy("value", RnxTy.Named(["routemod", "Widget"], []))], null));
+        let state = new AbiState();
+        installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), ["genroot"], new Map<String, BitFlagsInfo>()));
+        out.push(cat3CollectDumpWithHints("borrootd", "probe", [routeOnly, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, state));
+    } else if which == "borzipjoin" {
+        let routeOnly = item("RouteOnly", "", "", RustItemKind.Function, null, null);
+        routeOnly.routedPath = ["probe", "routemod", "RouteOnly"];
+        let caller = item("poll", "", "", RustItemKind.Function, null, sig([new NamedTy("value", RnxTy.Named(["routemod", "Widget"], []))], null));
+        out.push(cat3CollectDump("borzipjoin", "probe", [routeOnly, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null));
     }
     return out;
 }
@@ -2159,7 +2219,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);

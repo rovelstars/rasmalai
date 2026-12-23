@@ -2463,6 +2463,98 @@ test fn externalOpaqueBorrowerDefiningRootRoutesThroughModulePrefix() {
     assert((info as OpaqueInfo).rustPath == "crate::probe::ext_crate::sub::Widget", "defining-root borrower path: " + (info as OpaqueInfo).rustPath);
 }
 
+test fn externalsLookupSuffixHitRegistersTheExternalsPathAtRefSite() {
+    let caller = item("poll", "", "", RustItemKind.Function);
+    caller.typedSignature = sig([new NamedTy("value", RnxTy.Named(["wgpu_hal", "Handle"], []))], null);
+    let externals = new Map<String, String>();
+    externals.set("WgpuHandle", "ext_crate::Handle");
+    let collect = collectOpaques("probe", [caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], externals, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Handle");
+    assert(info != null, "Handle registered via ref");
+    assert((info as OpaqueInfo).rustPath == "ext_crate::Handle", "externals-lookup path: " + (info as OpaqueInfo).rustPath);
+    let config = collect.opaques.get("WgpuHandle");
+    assert(config != null && (config as OpaqueInfo).fromConfig, "config entry kept");
+}
+
+test fn externalsLookupSuffixHitAtShapedSiteKeepsTheLookupPath() {
+    let widget = item("Handle", "", "", RustItemKind.Struct);
+    widget.path = ["Handle"];
+    widget.rustDefPath = ["$external", "ext_crate"];
+    widget.shape = TypeShape.Struct([], [], false);
+    let externals = new Map<String, String>();
+    externals.set("WgpuHandle", "other_crate::Handle");
+    let collect = collectOpaques("probe", [widget], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], externals, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Handle");
+    assert(info != null, "Handle registered via shaped pass");
+    assert((info as OpaqueInfo).rustPath == "other_crate::Handle", "externals-lookup path: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn externalsLookupSuffixHitAtOwnerSiteRegistersTheLookupPath() {
+    let method = item("get", "", "", RustItemKind.Method);
+    method.owner = "Handle";
+    let externals = new Map<String, String>();
+    externals.set("WgpuHandle", "wgpu_hal::Handle");
+    let collect = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], externals, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Handle");
+    assert(info != null, "Handle registered via owner push");
+    assert((info as OpaqueInfo).rustPath == "wgpu_hal::Handle", "externals-lookup path: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn coreRootedErrorLowersToStdIoError() {
+    let caller = item("open", "", "", RustItemKind.Function);
+    caller.typedSignature = sig([new NamedTy("source", RnxTy.Named(["core", "error", "Error"], []))], null);
+    let collect = collectOpaques("probe", [caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Error");
+    assert(info != null, "Error registered via ref");
+    assert((info as OpaqueInfo).rustPath == "std::io::Error", "core-rooted Error special: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn borrowerZipDivergenceRoutesThroughModulePrefix() {
+    let alias = item("Widget", "", "", RustItemKind.TypeAlias);
+    alias.path = ["Widget"];
+    alias.aliasTarget = "other::Widget";
+    let routeOnly = item("RouteOnly", "", "", RustItemKind.Function);
+    routeOnly.routedPath = ["probe", "routemod", "RouteOnly"];
+    let caller = item("poll", "", "", RustItemKind.Function);
+    caller.typedSignature = sig([new NamedTy("value", RnxTy.Named(["routemod", "Widget"], []))], null);
+    let collect = collectOpaques("probe", [alias, routeOnly, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Widget");
+    assert(info != null, "Widget registered via ref");
+    assert((info as OpaqueInfo).rustPath == "crate::probe::routemod::Widget", "zip-divergent borrower path: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn borrowerSyntheticRootsWithEmptyShapeDefRouteThroughBorrower() {
+    let routeOnly = item("RouteOnly", "", "", RustItemKind.Function);
+    routeOnly.routedPath = ["probe", "routemod", "RouteOnly"];
+    let caller = item("poll", "", "", RustItemKind.Function);
+    caller.typedSignature = sig([new NamedTy("value", RnxTy.Named(["routemod", "Widget"], []))], null);
+    let state = new AbiState();
+    installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), ["genroot"], new Map<String, BitFlagsInfo>()));
+    let collect = collectOpaques("probe", [routeOnly, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, state, null);
+    installAbiSnapshot(state, new AbiSnapshot([], new Map<String, Array<Array<String>>>(), new Map<String, TypeIdentity>(), [], new Map<String, BitFlagsInfo>()));
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Widget");
+    assert(info != null, "Widget registered via ref");
+    assert((info as OpaqueInfo).rustPath == "crate::probe::routemod::Widget", "synthetic-root borrower path: " + (info as OpaqueInfo).rustPath);
+}
+
+test fn borrowerZipEqualWithoutRootsKeepsJoinedPath() {
+    let routeOnly = item("RouteOnly", "", "", RustItemKind.Function);
+    routeOnly.routedPath = ["probe", "routemod", "RouteOnly"];
+    let caller = item("poll", "", "", RustItemKind.Function);
+    caller.typedSignature = sig([new NamedTy("value", RnxTy.Named(["routemod", "Widget"], []))], null);
+    let collect = collectOpaques("probe", [routeOnly, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(collect.unsupported));
+    let info = collect.opaques.get("Widget");
+    assert(info != null, "Widget registered via ref");
+    assert((info as OpaqueInfo).rustPath == "routemod::Widget", "joined borrower path: " + (info as OpaqueInfo).rustPath);
+}
+
 test fn definingRustPathSurvivesRenamedReexportRef() {
     let renamed = item("ProbeWidget", "", "", RustItemKind.Struct);
     renamed.path = ["sub", "ProbeWidget"];
