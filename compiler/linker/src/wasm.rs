@@ -49,6 +49,7 @@ const SEC_DATACOUNT: u8 = 12;
 const SYM_UNDEFINED: u32 = 0x10;
 const SYM_EXPLICIT_NAME: u32 = 0x40;
 const SYM_BINDING_WEAK: u32 = 0x1;
+const SYM_BINDING_LOCAL: u32 = 0x2;
 
 const SYM_KIND_FUNCTION: u8 = 0;
 const SYM_KIND_DATA: u8 = 1;
@@ -133,6 +134,10 @@ impl Symbol {
 
     fn is_weak(&self) -> bool {
         self.flags & SYM_BINDING_WEAK != 0
+    }
+
+    fn is_local(&self) -> bool {
+        self.flags & SYM_BINDING_LOCAL != 0
     }
 
     fn is_external_module(&self) -> bool {
@@ -1307,7 +1312,7 @@ pub fn link_bytes(inputs: &[WasmInput]) -> Result<Vec<u8>, LinkError> {
         for (member, bytes) in members.iter().enumerate() {
             let object = parse_object(bytes)?;
             for symbol in &object.symbols {
-                if symbol.is_undefined() || symbol.name.is_empty() {
+                if symbol.is_undefined() || symbol.is_local() || symbol.name.is_empty() {
                     continue;
                 }
                 archive_index
@@ -1364,7 +1369,7 @@ fn add_definitions(
     for (offset, object) in objects.iter().enumerate() {
         let object_index = base + offset;
         for (sym_index, symbol) in object.symbols.iter().enumerate() {
-            if symbol.is_undefined() || symbol.name.is_empty() {
+            if symbol.is_undefined() || symbol.is_local() || symbol.name.is_empty() {
                 continue;
             }
             match defs.get(&symbol.name).copied() {
@@ -1409,7 +1414,11 @@ fn undefined_names(objects: &[Obj]) -> Vec<String> {
     let mut out = Vec::new();
     for object in objects {
         for symbol in &object.symbols {
-            if symbol.is_undefined() && !symbol.is_external_module() && !symbol.name.is_empty() {
+            if symbol.is_undefined()
+                && !symbol.is_local()
+                && !symbol.is_external_module()
+                && !symbol.name.is_empty()
+            {
                 out.push(symbol.name.clone());
             }
         }
@@ -2201,6 +2210,13 @@ mod tests {
             }
         }
 
+        fn local_data(name: &str, segment: u32, size: u32) -> TestSymbol {
+            TestSymbol {
+                flags: SYM_BINDING_LOCAL,
+                ..TestSymbol::data(name, segment, size)
+            }
+        }
+
         fn undefined_data(name: &str) -> TestSymbol {
             TestSymbol {
                 kind: SYM_KIND_DATA,
@@ -2727,6 +2743,73 @@ mod tests {
         assert_eq!(reader.uleb().unwrap(), 0);
         assert!(reader.uleb().unwrap() >= 2);
         assert!(link_bytes(&[WasmInput::Object(simple_start())]).is_ok());
+    }
+
+    #[test]
+    fn links_local_data_symbols_with_the_same_name() {
+        let mut first = Builder::default();
+        let ty = first.ty(&[], &[0x7e]);
+        let mut body = vec![0x00, 0x41];
+        body.extend_from_slice(&padded(0));
+        body.push(0x0b);
+        let index = first.function(ty, body);
+        first.symbols.push(TestSymbol::function("_start", index));
+        first.data.push(b"first".to_vec());
+        first
+            .symbols
+            .push(TestSymbol::local_data(".Lrnx_str_43", 0, 5));
+        first.reloc_code.push(Reloc {
+            ty: R_MEMORY_ADDR_SLEB,
+            offset: 4,
+            sym: 1,
+            addend: 0,
+        });
+
+        let mut second = Builder::default();
+        second.data.push(b"second!".to_vec());
+        second
+            .symbols
+            .push(TestSymbol::local_data(".Lrnx_str_43", 0, 7));
+
+        let bytes = link_bytes(&[
+            WasmInput::Object(first.build()),
+            WasmInput::Object(second.build()),
+        ])
+        .expect("local definitions with the same name link");
+        let data = section(&bytes, SEC_DATA).expect("data");
+        assert!(data.windows(5).any(|window| window == b"first"), "{data:?}");
+        assert!(
+            data.windows(7).any(|window| window == b"second!"),
+            "{data:?}"
+        );
+
+        let mut third = Builder::default();
+        let ty = third.ty(&[], &[0x7e]);
+        let mut body = vec![0x00, 0x41];
+        body.extend_from_slice(&padded(0));
+        body.push(0x0b);
+        let _index = third.function(ty, body);
+        third
+            .symbols
+            .push(TestSymbol::undefined_data(".Lrnx_str_43"));
+        third.reloc_code.push(Reloc {
+            ty: R_MEMORY_ADDR_SLEB,
+            offset: 4,
+            sym: 0,
+            addend: 0,
+        });
+        let error = link_bytes(&[
+            WasmInput::Object(first.build()),
+            WasmInput::Object(second.build()),
+            WasmInput::Object(third.build()),
+        ])
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("undefined symbol `.Lrnx_str_43`"),
+            "{error}"
+        );
     }
 
     #[test]
