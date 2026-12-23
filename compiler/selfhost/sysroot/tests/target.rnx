@@ -204,7 +204,7 @@ test fn tiersAndFacilitiesMatchThePlan() {
     let wasi = targetParse("wasm32-unknown-wasi").unwrap();
     let wt: Tier = wasi.tier;
     assert(wt == Tier.Three, "wasi is tier 3");
-    assert(wasi.facilities.join(",") == "alloc,console,clock,random,fs", "wasi facilities");
+    assert(wasi.facilities.join(",") == "alloc,console,clock,random,fs,threads", "wasi facilities");
     assert(wasi.capabilities.join(",") == "alloc,console,clock,fs,log,random", "wasi capabilities");
     let x86None = targetParse("x86_64-unknown-none").unwrap();
     let nt: Tier = x86None.tier;

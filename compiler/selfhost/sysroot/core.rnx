@@ -1,0 +1,3890 @@
+//! Sysroot target descriptors, pack build/seal/load/verify, and the
+//! pack store, ported from `compiler/sysroot/src` (lib.rs, target.rs,
+//! pack.rs, store.rs, build.rs).
+//!
+//! The pack format is the sysroot's own directory layout: a JSON
+//! `sysroot.json` manifest plus payload files, sealed with a SHA-256
+//! digest over a domain prefix, the canonical manifest bytes, and every
+//! non-manifest file framed by length-prefixed relative path and size.
+//! It is unrelated to the sibling `pack` package (rnx package tars), so
+//! neither `../tar` nor `../pack` is used; hashing reuses the sibling
+//! `checksum` package's `Sha256` and diagnostics reuses `../diagnostics`.
+//!
+//! Deliberate deviations from the Rust source, all listed in the port
+//! report: the digest/identity memos and the `Stamp` key are skipped
+//! (recomputing yields identical values; the memo key needs nanosecond
+//! mtimes the rnx fs API does not expose), reflink copies fall back to
+//! plain copies, store staging hard-links fall back to copies, the
+//! active-target global stores a descriptor-table index because rnx has
+//! no mutable module-level object state, and the host sysroot root is
+//! recomputed per call instead of cached in a `OnceLock`.
+import fs, {
+    FileStat
+} from "@std/fs";
+import { JSON } from "@std/json";
+import {
+    Map,
+    sortInPlaceBy
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { Process } from "@std/process";
+import { OS } from "@std/os";
+import { AtomicInt } from "@std/sync";
+import {
+    Clock,
+    Date
+} from "@std/time";
+import { Sha256 } from "../checksum/lib";
+import {
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+
+const ENV_VAR: String = "RNX_SYSROOT";
+const MANIFEST_FILE: String = "sysroot.json";
+const MANIFEST_VERSION: Int = 1;
+const PACK_VERSION: Int = 2;
+const PACK_MANIFEST_VERSION: Int = 2;
+const INTEGRITY_ALGORITHM: String = "sha256";
+const DIGEST_PREFIX: String = "sha256:";
+const STORE_DIR: String = "sysroots";
+const CURRENT_FILE: String = "current";
+const TMP_DIR: String = "tmp";
+const STALE_TMP_SECS: Int = 86400;
+const BUILTINS_PREFIX: String = "libclang_rt.builtins-";
+
+const ACTIVE_TARGET_SLOT: Int = 721000001;
+const UNIQUE_SEQ_SLOT: Int = 721000002;
+
+export enum Arch {
+    X86_64,
+    Aarch64,
+    Wasm32
+}
+
+extension Arch {
+    fn asStr(): String {
+        switch this {
+            case.Arch.X86_64: return "x86_64";
+            case.Arch.Aarch64: return "aarch64";
+            case.Arch.Wasm32: return "wasm32";
+        }
+    }
+}
+
+export enum Os {
+    Linux,
+    Windows,
+    Macos,
+    Uefi,
+    Wasi,
+    FreeBsd,
+    None
+}
+
+extension Os {
+    fn asStr(): String {
+        switch this {
+            case.Os.Linux: return "linux";
+            case.Os.Windows: return "windows";
+            case.Os.Macos: return "macos";
+            case.Os.Uefi: return "uefi";
+            case.Os.Wasi: return "wasi";
+            case.Os.FreeBsd: return "freebsd";
+            case.Os.None: return "none";
+        }
+    }
+}
+
+export enum Env {
+    Gnu,
+    Musl,
+    Msvc,
+    None
+}
+
+extension Env {
+    fn asStr(): String {
+        switch this {
+            case.Env.Gnu: return "gnu";
+            case.Env.Musl: return "musl";
+            case.Env.Msvc: return "msvc";
+            case.Env.None: return "none";
+        }
+    }
+}
+
+export enum ObjectFormat {
+    Elf,
+    Coff,
+    MachO,
+    Wasm
+}
+
+extension ObjectFormat {
+    fn asStr(): String {
+        switch this {
+            case.ObjectFormat.Elf: return "elf";
+            case.ObjectFormat.Coff: return "coff";
+            case.ObjectFormat.MachO: return "macho";
+            case.ObjectFormat.Wasm: return "wasm";
+        }
+    }
+}
+
+export enum Libc {
+    Glibc,
+    Musl,
+    Msvcrt,
+    Mingw,
+    LibSystem,
+    None
+}
+
+extension Libc {
+    fn asStr(): String {
+        switch this {
+            case.Libc.Glibc: return "glibc";
+            case.Libc.Musl: return "musl";
+            case.Libc.Msvcrt: return "msvcrt";
+            case.Libc.Mingw: return "mingw";
+            case.Libc.LibSystem: return "libsystem";
+            case.Libc.None: return "none";
+        }
+    }
+}
+
+export enum Tier {
+    One,
+    Two,
+    Three
+}
+
+extension Tier {
+    fn asStr(): String {
+        switch this {
+            case.Tier.One: return "1";
+            case.Tier.Two: return "2";
+            case.Tier.Three: return "3";
+        }
+    }
+}
+
+fn tierFromNumber(number: Int): Tier? {
+    if number == 1 {
+        return Tier.One;
+    }
+    if number == 2 {
+        return Tier.Two;
+    }
+    if number == 3 {
+        return Tier.Three;
+    }
+    return null;
+}
+
+fn tierNumber(tier: Tier): Int {
+    let t: Tier = tier;
+    switch t {
+        case.Tier.One: return 1;
+        case.Tier.Two: return 2;
+        case.Tier.Three: return 3;
+    }
+}
+
+export enum Endian {
+    Little,
+    Big
+}
+
+extension Endian {
+    fn asStr(): String {
+        switch this {
+            case.Endian.Little: return "little";
+            case.Endian.Big: return "big";
+        }
+    }
+}
+
+export enum Capability {
+    Alloc,
+    Console,
+    Clock,
+    Fs,
+    Log,
+    Net,
+    Process,
+    Random,
+    Threads,
+    Firmware,
+    Hardware
+}
+
+extension Capability {
+    fn asStr(): String {
+        switch this {
+            case.Capability.Alloc: return "alloc";
+            case.Capability.Console: return "console";
+            case.Capability.Clock: return "clock";
+            case.Capability.Fs: return "fs";
+            case.Capability.Log: return "log";
+            case.Capability.Net: return "net";
+            case.Capability.Process: return "process";
+            case.Capability.Random: return "random";
+            case.Capability.Threads: return "threads";
+            case.Capability.Firmware: return "firmware";
+            case.Capability.Hardware: return "hardware";
+        }
+    }
+}
+
+fn capabilityFacilities(capability: Capability): Array<String> {
+    let c: Capability = capability;
+    if c == Capability.Alloc {
+        return["alloc"];
+    }
+    if c == Capability.Console {
+        return["console"];
+    }
+    if c == Capability.Clock {
+        return["clock"];
+    }
+    if c == Capability.Fs {
+        return["fs"];
+    }
+    if c == Capability.Log {
+        return["console"];
+    }
+    if c == Capability.Net {
+        return["net-client", "sockets", "listen-host", "dns"];
+    }
+    if c == Capability.Process {
+        return["process"];
+    }
+    if c == Capability.Random {
+        return["random"];
+    }
+    if c == Capability.Threads {
+        return["threads"];
+    }
+    if c == Capability.Firmware {
+        return["firmware"];
+    }
+    return["hardware"];
+}
+
+fn capabilityFromStr(s: String): Result<Capability, String> {
+    if s == "alloc" {
+        return Result.Ok<Capability, String>(Capability.Alloc);
+    }
+    if s == "console" {
+        return Result.Ok<Capability, String>(Capability.Console);
+    }
+    if s == "clock" {
+        return Result.Ok<Capability, String>(Capability.Clock);
+    }
+    if s == "fs" {
+        return Result.Ok<Capability, String>(Capability.Fs);
+    }
+    if s == "log" {
+        return Result.Ok<Capability, String>(Capability.Log);
+    }
+    if s == "net" {
+        return Result.Ok<Capability, String>(Capability.Net);
+    }
+    if s == "process" {
+        return Result.Ok<Capability, String>(Capability.Process);
+    }
+    if s == "random" {
+        return Result.Ok<Capability, String>(Capability.Random);
+    }
+    if s == "threads" {
+        return Result.Ok<Capability, String>(Capability.Threads);
+    }
+    if s == "firmware" {
+        return Result.Ok<Capability, String>(Capability.Firmware);
+    }
+    if s == "hardware" {
+        return Result.Ok<Capability, String>(Capability.Hardware);
+    }
+    return Result.Err<Capability, String>("unknown capability `" + s + "`");
+}
+
+export enum Facility {
+    Alloc,
+    Console,
+    Clock,
+    Random,
+    Fs,
+    NetClient,
+    Sockets,
+    ListenHost,
+    Dns,
+    Process,
+    Threads,
+    Firmware,
+    Hardware,
+    Dom,
+    CFfi,
+    RawPointers,
+    NativeHost,
+    ProcessExit
+}
+
+extension Facility {
+    fn asStr(): String {
+        switch this {
+            case.Facility.Alloc: return "alloc";
+            case.Facility.Console: return "console";
+            case.Facility.Clock: return "clock";
+            case.Facility.Random: return "random";
+            case.Facility.Fs: return "fs";
+            case.Facility.NetClient: return "net-client";
+            case.Facility.Sockets: return "sockets";
+            case.Facility.ListenHost: return "listen-host";
+            case.Facility.Dns: return "dns";
+            case.Facility.Process: return "process";
+            case.Facility.Threads: return "threads";
+            case.Facility.Firmware: return "firmware";
+            case.Facility.Hardware: return "hardware";
+            case.Facility.Dom: return "dom";
+            case.Facility.CFfi: return "c-ffi";
+            case.Facility.RawPointers: return "raw-pointers";
+            case.Facility.NativeHost: return "native-host";
+            case.Facility.ProcessExit: return "process-exit";
+        }
+    }
+}
+
+fn facilityFromStr(s: String): Result<Facility, String> {
+    if s == "alloc" {
+        return Result.Ok<Facility, String>(Facility.Alloc);
+    }
+    if s == "console" {
+        return Result.Ok<Facility, String>(Facility.Console);
+    }
+    if s == "clock" {
+        return Result.Ok<Facility, String>(Facility.Clock);
+    }
+    if s == "random" {
+        return Result.Ok<Facility, String>(Facility.Random);
+    }
+    if s == "fs" {
+        return Result.Ok<Facility, String>(Facility.Fs);
+    }
+    if s == "net-client" {
+        return Result.Ok<Facility, String>(Facility.NetClient);
+    }
+    if s == "sockets" {
+        return Result.Ok<Facility, String>(Facility.Sockets);
+    }
+    if s == "listen-host" {
+        return Result.Ok<Facility, String>(Facility.ListenHost);
+    }
+    if s == "dns" {
+        return Result.Ok<Facility, String>(Facility.Dns);
+    }
+    if s == "process" {
+        return Result.Ok<Facility, String>(Facility.Process);
+    }
+    if s == "threads" {
+        return Result.Ok<Facility, String>(Facility.Threads);
+    }
+    if s == "firmware" {
+        return Result.Ok<Facility, String>(Facility.Firmware);
+    }
+    if s == "hardware" {
+        return Result.Ok<Facility, String>(Facility.Hardware);
+    }
+    if s == "dom" {
+        return Result.Ok<Facility, String>(Facility.Dom);
+    }
+    if s == "c-ffi" {
+        return Result.Ok<Facility, String>(Facility.CFfi);
+    }
+    if s == "raw-pointers" {
+        return Result.Ok<Facility, String>(Facility.RawPointers);
+    }
+    if s == "native-host" {
+        return Result.Ok<Facility, String>(Facility.NativeHost);
+    }
+    if s == "process-exit" {
+        return Result.Ok<Facility, String>(Facility.ProcessExit);
+    }
+    return Result.Err<Facility, String>("unknown facility `" + s + "`");
+}
+
+export class CpuSpec {
+    let model: String;
+    let features: String;
+
+    init(model: String, features: String) {
+        this.model = model;
+        this.features = features;
+    }
+}
+
+export class RuntimeSpec {
+    let abi: Int;
+    let file: String;
+    let sha256: String?;
+
+    init(abi: Int, file: String, sha256: String?) {
+        this.abi = abi;
+        this.file = file;
+        this.sha256 = sha256;
+    }
+
+    static fn nativeRuntime(): RuntimeSpec {
+        return new RuntimeSpec(1, "libruntime_native.a", null);
+    }
+}
+
+export class CrtGroup {
+    let mode: String;
+    let paths: Array<String>;
+
+    init(mode: String, paths: Array<String>) {
+        this.mode = mode;
+        this.paths = paths;
+    }
+}
+
+export class LibEntry {
+    let name: String;
+    let file: String?;
+
+    init(name: String, file: String?) {
+        this.name = name;
+        this.file = file;
+    }
+}
+
+export class LinkMap {
+    let search: Array<String>;
+    let crt: Array<CrtGroup>;
+    let crtEnd: Array<CrtGroup>;
+    let libs: Array<LibEntry>;
+    let builtins: String?;
+    let runtimeFile: String?;
+
+    init(search: Array<String>, crt: Array<CrtGroup>, crtEnd: Array<CrtGroup>, libs: Array<LibEntry>, builtins: String?, runtimeFile: String?) {
+        this.search = search;
+        this.crt = crt;
+        this.crtEnd = crtEnd;
+        this.libs = libs;
+        this.builtins = builtins;
+        this.runtimeFile = runtimeFile;
+    }
+
+    static fn empty(): LinkMap {
+        return new LinkMap([], [], [], [], null, null);
+    }
+}
+
+export class Target {
+    let triple: String;
+    let arch: Arch;
+    let os: Os;
+    let env: Env;
+    let object: ObjectFormat;
+    let pointerWidth: Int;
+    let endian: Endian;
+    let libc: Libc;
+    let tier: Tier;
+    let facilities: Array<String>;
+    let capabilities: Array<String>;
+    let prelude: String;
+    let runtimeSpec: RuntimeSpec;
+    let link: LinkMap;
+    let loader: String?;
+    let cpu: CpuSpec;
+    let kernelMin: String?;
+    let glibcBaseline: String?;
+
+    init(triple: String, arch: Arch, os: Os, env: Env, object: ObjectFormat, pointerWidth: Int, endian: Endian, libc: Libc, tier: Tier, facilities: Array<String>, capabilities: Array<String>, prelude: String, runtimeSpec: RuntimeSpec, link: LinkMap, loader: String?, cpu: CpuSpec, kernelMin: String?, glibcBaseline: String?) {
+        this.triple = triple;
+        this.arch = arch;
+        this.os = os;
+        this.env = env;
+        this.object = object;
+        this.pointerWidth = pointerWidth;
+        this.endian = endian;
+        this.libc = libc;
+        this.tier = tier;
+        this.facilities = facilities;
+        this.capabilities = capabilities;
+        this.prelude = prelude;
+        this.runtimeSpec = runtimeSpec;
+        this.link = link;
+        this.loader = loader;
+        this.cpu = cpu;
+        this.kernelMin = kernelMin;
+        this.glibcBaseline = glibcBaseline;
+    }
+
+    fn toString(): String {
+        return this.triple;
+    }
+
+    fn peEntry(): String {
+        let o: Os = this.os;
+        switch o {
+            case.Os.Uefi: return "efi_main";
+            default: return "mainCRTStartup";
+        }
+    }
+
+    fn peSubsystem(): Int {
+        let o: Os = this.os;
+        switch o {
+            case.Os.Uefi: return 10;
+            default: return 3;
+        }
+    }
+}
+
+export class TargetError {
+    let message: String;
+
+    init(message: String) {
+        this.message = message;
+    }
+
+    fn toString(): String {
+        return this.message;
+    }
+}
+
+fn stringsEqualList(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn optionalStrEq(a: String?, b: String?): Bool {
+    if a == null {
+        return b == null;
+    }
+    if b == null {
+        return false;
+    }
+    return a == b;
+}
+
+fn crtGroupsEqual(a: Array<CrtGroup>, b: Array<CrtGroup>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i].mode != b[i].mode || !stringsEqualList(a[i].paths, b[i].paths) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn libEntriesEqual(a: Array<LibEntry>, b: Array<LibEntry>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i].name != b[i].name || !optionalStrEq(a[i].file, b[i].file) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn linkMapsEqual(a: LinkMap, b: LinkMap): Bool {
+    return stringsEqualList(a.search, b.search)
+    && crtGroupsEqual(a.crt, b.crt)
+    && crtGroupsEqual(a.crtEnd, b.crtEnd)
+    && libEntriesEqual(a.libs, b.libs)
+    && optionalStrEq(a.builtins, b.builtins)
+    && optionalStrEq(a.runtimeFile, b.runtimeFile);
+}
+
+fn runtimeSpecsEqual(a: RuntimeSpec, b: RuntimeSpec): Bool {
+    return a.abi == b.abi && a.file == b.file && optionalStrEq(a.sha256, b.sha256);
+}
+
+fn targetEquals(a: Target, b: Target): Bool {
+    return a.triple == b.triple
+    && a.arch == b.arch
+    && a.os == b.os
+    && a.env == b.env
+    && a.object == b.object
+    && a.pointerWidth == b.pointerWidth
+    && a.endian == b.endian
+    && a.libc == b.libc
+    && a.tier == b.tier
+    && stringsEqualList(a.facilities, b.facilities)
+    && stringsEqualList(a.capabilities, b.capabilities)
+    && a.prelude == b.prelude
+    && runtimeSpecsEqual(a.runtimeSpec, b.runtimeSpec)
+    && linkMapsEqual(a.link, b.link)
+    && optionalStrEq(a.loader, b.loader)
+    && a.cpu.model == b.cpu.model
+    && a.cpu.features == b.cpu.features
+    && optionalStrEq(a.kernelMin, b.kernelMin)
+    && optionalStrEq(a.glibcBaseline, b.glibcBaseline);
+}
+
+fn descriptor(triple: String, arch: Arch, os: Os, env: Env, object: ObjectFormat, libc: Libc, tier: Tier, facilities: Array<String>, capabilities: Array<String>, cpu: String, cpuFeatures: String, loader: String?, libs: Array<String>): Target {
+    let link = LinkMap.empty();
+    let i = 0;
+    while i < libs.length() {
+        link.libs.push(new LibEntry(libs[i], null));
+        i = i + 1;
+    }
+    sortInPlaceBy(link.libs, (a: LibEntry, b: LibEntry): Int => compareStrings(a.name, b.name));
+    let width = arch == Arch.Wasm32? 32: 64;
+    return new Target(triple, arch, os, env, object, width, Endian.Little, libc, tier, facilities, capabilities, "@std/prelude", RuntimeSpec.nativeRuntime(), link, loader, new CpuSpec(cpu, cpuFeatures), null, null);
+}
+
+fn nativeFacilities(): Array<String> {
+    return["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"];
+}
+
+fn uefiFacilities(): Array<String> {
+    return["alloc", "console", "clock", "random", "firmware"];
+}
+
+// Cooperative threads only (10cz/10db substrates): scheduler queue,
+// pool-as-tasks, cpu count 1. Not OS threads.
+fn wasiFacilities(): Array<String> {
+    return["alloc", "console", "clock", "random", "fs", "threads"];
+}
+
+fn freestandingFacilities(): Array<String> {
+    return["alloc", "hardware"];
+}
+
+fn linuxCapabilities(): Array<String> {
+    return["alloc", "console", "clock", "fs", "log", "net", "process", "random", "threads"];
+}
+
+fn windowsCapabilities(): Array<String> {
+    return["alloc", "console", "clock", "fs", "log", "net", "process", "random", "threads"];
+}
+
+fn macosCapabilities(): Array<String> {
+    return["alloc", "console", "clock", "fs", "log", "net", "process", "random", "threads"];
+}
+
+fn uefiCapabilities(): Array<String> {
+    return["alloc", "console", "clock", "random", "firmware"];
+}
+
+fn wasiCapabilities(): Array<String> {
+    return["alloc", "console", "clock", "fs", "log", "random"];
+}
+
+fn freestandingCapabilities(): Array<String> {
+    return["alloc", "hardware"];
+}
+
+fn containsString(xs: Array<String>, value: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn compareStrings(a: String, b: String): Int {
+    if a < b {
+        return -1;
+    }
+    if a > b {
+        return 1;
+    }
+    return 0;
+}
+
+fn copyStrings(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn buildTargetTable(): Array<Target> {
+    let targets: Array<Target> = [
+        descriptor("aarch64-apple-darwin", Arch.Aarch64, Os.Macos, Env.None, ObjectFormat.MachO, Libc.LibSystem, Tier.Two, nativeFacilities(), macosCapabilities(), "generic", "", null, ["System"]),
+        descriptor("aarch64-unknown-linux-gnu", Arch.Aarch64, Os.Linux, Env.Gnu, ObjectFormat.Elf, Libc.Glibc, Tier.Two, nativeFacilities(), linuxCapabilities(), "generic", "", "/lib/ld-linux-aarch64.so.1", ["c", "m", "pthread", "dl", "rt"]),
+        descriptor("aarch64-unknown-linux-musl", Arch.Aarch64, Os.Linux, Env.Musl, ObjectFormat.Elf, Libc.Musl, Tier.Two, nativeFacilities(), linuxCapabilities(), "generic", "", "/lib/ld-musl-aarch64.so.1", ["c", "m", "pthread", "dl", "rt"]),
+        descriptor("aarch64-unknown-none", Arch.Aarch64, Os.None, Env.None, ObjectFormat.Elf, Libc.None, Tier.Three, freestandingFacilities(), freestandingCapabilities(), "generic", "", null, []),
+        descriptor("wasm32-unknown-wasi", Arch.Wasm32, Os.Wasi, Env.None, ObjectFormat.Wasm, Libc.None, Tier.Three, wasiFacilities(), wasiCapabilities(), "generic", "", null, []),
+        descriptor("x86_64-apple-darwin", Arch.X86_64, Os.Macos, Env.None, ObjectFormat.MachO, Libc.LibSystem, Tier.Two, nativeFacilities(), macosCapabilities(), "x86-64", "", null, ["System"]),
+        descriptor("x86_64-pc-windows-gnu", Arch.X86_64, Os.Windows, Env.Gnu, ObjectFormat.Coff, Libc.Mingw, Tier.Two, nativeFacilities(), windowsCapabilities(), "x86-64", "", null, ["mingw32", "mingwex", "msvcrt", "ucrt", "kernel32"]),
+        descriptor("x86_64-unknown-linux-gnu", Arch.X86_64, Os.Linux, Env.Gnu, ObjectFormat.Elf, Libc.Glibc, Tier.One, nativeFacilities(), linuxCapabilities(), "x86-64", "", "/lib64/ld-linux-x86-64.so.2", ["c", "m", "pthread", "dl", "rt"]),
+        descriptor("x86_64-unknown-linux-musl", Arch.X86_64, Os.Linux, Env.Musl, ObjectFormat.Elf, Libc.Musl, Tier.Two, nativeFacilities(), linuxCapabilities(), "x86-64", "", "/lib/ld-musl-x86_64.so.1", ["c", "m", "pthread", "dl", "rt"]),
+        descriptor("x86_64-unknown-none", Arch.X86_64, Os.None, Env.None, ObjectFormat.Elf, Libc.None, Tier.Three, freestandingFacilities(), freestandingCapabilities(), "x86-64", "-red-zone", null, []),
+        descriptor("x86_64-unknown-uefi", Arch.X86_64, Os.Uefi, Env.None, ObjectFormat.Coff, Libc.None, Tier.Three, uefiFacilities(), uefiCapabilities(), "x86-64", "", null, [])];
+        let i = 0;
+        while i < targets.length() {
+            let t = targets[i];
+            let o: Os = t.os;
+            let l: Libc = t.libc;
+            if o == Os.Linux && l == Libc.Glibc {
+                t.glibcBaseline = "2.17";
+            }
+            if t.triple == "wasm32-unknown-wasi" {
+                t.prelude = "@std/wasi";
+            }
+            if t.triple == "x86_64-unknown-uefi" {
+                t.prelude = "@std/uefi";
+            }
+            if o == Os.None {
+                t.prelude = "@std/freestanding";
+            }
+            i = i + 1;
+        }
+    sortInPlaceBy(targets, (a: Target, b: Target): Int => compareStrings(a.triple, b.triple));
+    return targets;
+}
+
+fn targetAll(): Array<Target> {
+    return buildTargetTable();
+}
+
+fn targetParse(triple: String): Result<Target, TargetError> {
+    let all = targetAll();
+    let i = 0;
+    while i < all.length() {
+        if all[i].triple == triple {
+            return Result.Ok<Target, TargetError>(all[i]);
+        }
+        i = i + 1;
+    }
+    let accepted = acceptedTriples().join(", ");
+    return Result.Err<Target, TargetError>(new TargetError("unsupported target `" + triple + "`; accepted targets: " + accepted));
+}
+
+fn linuxHostEnv(): Result<Env, TargetError> {
+    let value = Process.env("RNX_TARGET_ENV") ?? "";
+    if value == "musl" {
+        return Result.Ok<Env, TargetError>(Env.Musl);
+    }
+    if value == "" || value == "gnu" {
+        return Result.Ok<Env, TargetError>(Env.Gnu);
+    }
+    return Result.Err<Env, TargetError>(new TargetError("RNX_TARGET_ENV=`" + value + "` has no Linux host target descriptor"));
+}
+
+fn targetHost(): Result<Target, TargetError> {
+    let archName = OS.arch();
+    let osName = OS.platform();
+    if archName != "x86_64" && archName != "aarch64" {
+        return Result.Err<Target, TargetError>(new TargetError("no built-in target descriptor for host architecture `" + archName + "`"));
+    }
+    let isX86 = archName == "x86_64";
+    let triple: String;
+    if osName == "linux" {
+        let envRes = linuxHostEnv();
+        if envRes.isErr() {
+            return Result.Err<Target, TargetError>(new TargetError(targetEnvMsg(envRes)));
+        }
+        let env = envRes.unwrap();
+        if env == Env.Musl {
+            triple = isX86? "x86_64-unknown-linux-musl": "aarch64-unknown-linux-musl";
+        } else {
+            triple = isX86? "x86_64-unknown-linux-gnu": "aarch64-unknown-linux-gnu";
+        }
+    } else if isX86 && osName == "windows" {
+        triple = "x86_64-pc-windows-gnu";
+    } else if isX86 && osName == "macos" {
+        triple = "x86_64-apple-darwin";
+    } else if !isX86 && osName == "macos" {
+        triple = "aarch64-apple-darwin";
+    } else {
+        return Result.Err<Target, TargetError>(new TargetError("no built-in target descriptor for host `" + archName + "-" + osName + "`"));
+    }
+    return targetParse(triple);
+}
+
+fn acceptedTriples(): Array<String> {
+    let all = targetAll();
+    let out: Array<String> = [];
+    let i = 0;
+    while i < all.length() {
+        out.push(all[i].triple);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn supportedTargets(): Array<String> {
+    return[
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+        "aarch64-unknown-none",
+        "wasm32-unknown-wasi",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-gnu",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "x86_64-unknown-none",
+        "x86_64-unknown-uefi"];
+}
+
+fn setActiveTarget(target: Target): Void {
+    let all = targetAll();
+    let idx = -2;
+    let i = 0;
+    while i < all.length() {
+        if all[i].triple == target.triple {
+            idx = i;
+            i = all.length();
+        } else {
+            i = i + 1;
+        }
+    }
+    AtomicInt.byId(ACTIVE_TARGET_SLOT).set(idx);
+}
+
+fn currentActiveTarget(): Target {
+    let all = targetAll();
+    let v = AtomicInt.byId(ACTIVE_TARGET_SLOT).get();
+    if v == -1 {
+        let host = targetHost();
+        if host.isOk() {
+            return host.unwrap();
+        }
+        return all[0];
+    }
+    if v == -2 || v < 0 || v >= all.length() {
+        let host = targetHost();
+        if host.isOk() {
+            return host.unwrap();
+        }
+        return all[0];
+    }
+    return all[v];
+}
+
+fn activeTarget(): Target {
+    return currentActiveTarget();
+}
+
+fn activeTargetRef(): Target {
+    return currentActiveTarget();
+}
+
+fn selectTarget(requested: String?, projectTargets: Array<String>): Result<Target, TargetError> {
+    if requested != null {
+        let triple = requested ?? "";
+        if projectTargets.length() > 0 && !containsString(projectTargets, triple) {
+            return Result.Err<Target, TargetError>(new TargetError("target `" + triple + "` is not listed in `project.targets`; allowed targets: " + projectTargets.join(", ")));
+        }
+        return targetParse(triple);
+    }
+    if projectTargets.length() == 0 {
+        return targetHost();
+    }
+    if projectTargets.length() == 1 {
+        return targetParse(projectTargets[0]);
+    }
+    return Result.Err<Target, TargetError>(new TargetError("`project.targets` lists multiple targets (" + projectTargets.join(", ") + "); pass --target to choose one"));
+}
+
+export class PackError {
+    let dir: String;
+    let path: String?;
+    let message: String;
+
+    init(dir: String, path: String?, message: String) {
+        this.dir = dir;
+        this.path = path;
+        this.message = message;
+    }
+
+    static fn err(dir: String, message: String): PackError {
+        return new PackError(dir, null, message);
+    }
+
+    static fn at(dir: String, path: String, message: String): PackError {
+        return new PackError(dir, path, message);
+    }
+
+    fn code(): Code {
+        return Code.E124;
+    }
+
+    fn diagnostic(): Diagnostic {
+        return new Diagnostic(this.code(), this.toString());
+    }
+
+    fn withHint(hint: String): Diagnostic {
+        return this.diagnostic().withHint(hint);
+    }
+
+    fn toString(): String {
+        let parts: Array<String> = ["target pack `", this.dir, "`"];
+        if this.path != null {
+            parts.push(": `");
+            parts.push(this.path ?? "");
+            parts.push("`");
+        }
+        parts.push(": ");
+        parts.push(this.message);
+        return parts.join("");
+    }
+}
+
+fn isDigest(value: String): Bool {
+    if value.length() != 71 {
+        return false;
+    }
+    if !value.startsWith(DIGEST_PREFIX) {
+        return false;
+    }
+    let hex = value.slice(7, 71);
+    let i = 0;
+    while i < hex.length() {
+        let c = hex.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn validateRelPath(value: String): Result<Bool, String> {
+    if value == "" {
+        return Result.Err<Bool, String>("path is empty");
+    }
+    if value.contains("\\") {
+        return Result.Err<Bool, String>("path `" + value + "` uses a backslash; pack paths are POSIX");
+    }
+    if value.startsWith("/") {
+        return Result.Err<Bool, String>("path `" + value + "` is absolute");
+    }
+    let segments = value.split("/");
+    let i = 0;
+    while i < segments.length() {
+        let segment = segments[i];
+        if segment == "" {
+            return Result.Err<Bool, String>("path `" + value + "` has an empty segment");
+        }
+        if segment == "." || segment == ".." {
+            return Result.Err<Bool, String>("path `" + value + "` is not normalized");
+        }
+        if segment.contains(":") {
+            return Result.Err<Bool, String>("path `" + value + "` carries a drive prefix");
+        }
+        let j = 0;
+        while j < segment.length() {
+            if segment.charCodeAt(j) == 0 {
+                return Result.Err<Bool, String>("path `" + value + "` carries a NUL byte");
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn hexBytes(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        parts.push(digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1));
+        parts.push(digits.slice(b & 15, (b & 15) + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn byteLen(text: String): Int {
+    return ByteBuffer.fromString(text).length();
+}
+
+fn errTextStr(r: Result<String, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errTextAny(r: Result<Any, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errTextBool(r: Result<Bool, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errTextInt(r: Result<Int, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errTextFiles(r: Result<Array<String>, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errTextStat(r: Result<FileStat, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errTextBytes(r: Result<ByteBuffer, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errTextCopy(r: Result<CloneOrCopy, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn targetEnvMsg(r: Result<Env, TargetError>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e.message;
+    }
+}
+
+fn targetErrMsg(r: Result<Target, TargetError>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e.message;
+    }
+}
+
+fn capabilityErrMsg(r: Result<Capability, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn manifestErrMsg(r: Result<Manifest, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn packErrMsg(r: Result<Pack, PackError>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e.toString();
+    }
+}
+
+fn appendU64Le(out: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 8 {
+        out.push((v >>> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn appendBytes(out: Array<Int>, bytes: Array<Int>): Void {
+    let i = 0;
+    while i < bytes.length() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+}
+
+fn lastSlash(path: String): Int {
+    let i = path.length() - 1;
+    while i >= 0 {
+        if path.charCodeAt(i) == 47 {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn parentPathOf(path: String): String {
+    let cut = path.length();
+    while cut > 0 && path.charCodeAt(cut - 1) == 47 {
+        cut = cut - 1;
+    }
+    let last = lastSlash(path);
+    if last == -1 {
+        return path;
+    }
+    if last == 0 {
+        return "/";
+    }
+    return path.slice(0, last);
+}
+
+fn fileSha256OrThrow(path: String): String throws {
+    let bytesRes = fs.readBytes(path);
+    if bytesRes.isErr() {
+        throw PackError.err(parentPathOf(path), "cannot read `" + path + "`: " + errTextBytes(bytesRes));
+    }
+    let h = new Sha256();
+    h.update(bytesRes.unwrap().toArray());
+    return DIGEST_PREFIX + Sha256.hexOf(h.finish());
+}
+
+fn fileSha256(path: String): Result<String, PackError> {
+    try {
+        return Result.Ok<String, PackError>(fileSha256OrThrow(path));
+    } catch (err) {
+        return Result.Err<String, PackError>(err as PackError);
+    }
+}
+
+export class Integrity {
+    let algorithm: String;
+    let digest: String;
+
+    init(algorithm: String, digest: String) {
+        this.algorithm = algorithm;
+        this.digest = digest;
+    }
+}
+
+export class PackManifest {
+    let version: Int;
+    let target: String;
+    let arch: String;
+    let os: String;
+    let env: String;
+    let object: String;
+    let libc: String;
+    let pointerWidth: Int;
+    let endian: String;
+    let tier: Int;
+    let capabilities: Array<String>;
+    let cpu: CpuSpec;
+    let loader: String?;
+    let kernelMin: String?;
+    let glibcBaseline: String?;
+    let prelude: String;
+    let link: LinkMap;
+    let runtimeSpec: RuntimeSpec;
+    let integrity: Integrity;
+
+    init(version: Int, target: String, arch: String, os: String, env: String, object: String, libc: String, pointerWidth: Int, endian: String, tier: Int, capabilities: Array<String>, cpu: CpuSpec, loader: String?, kernelMin: String?, glibcBaseline: String?, prelude: String, link: LinkMap, runtimeSpec: RuntimeSpec, integrity: Integrity) {
+        this.version = version;
+        this.target = target;
+        this.arch = arch;
+        this.os = os;
+        this.env = env;
+        this.object = object;
+        this.libc = libc;
+        this.pointerWidth = pointerWidth;
+        this.endian = endian;
+        this.tier = tier;
+        this.capabilities = capabilities;
+        this.cpu = cpu;
+        this.loader = loader;
+        this.kernelMin = kernelMin;
+        this.glibcBaseline = glibcBaseline;
+        this.prelude = prelude;
+        this.link = link;
+        this.runtimeSpec = runtimeSpec;
+        this.integrity = integrity;
+    }
+}
+
+export class Pack {
+    let root: String;
+    let manifest: PackManifest;
+    let target: Target;
+
+    init(root: String, manifest: PackManifest, target: Target) {
+        this.root = root;
+        this.manifest = manifest;
+        this.target = target;
+    }
+
+    static fn load(dir: String): Result<Pack, PackError> {
+        try {
+            return Result.Ok<Pack, PackError>(packLoadOrThrow(dir));
+        } catch (err) {
+            return Result.Err<Pack, PackError>(err as PackError);
+        }
+    }
+
+    static fn loadStructural(dir: String): Result<Pack, PackError> {
+        try {
+            return Result.Ok<Pack, PackError>(packLoadStructuralOrThrow(dir));
+        } catch (err) {
+            return Result.Err<Pack, PackError>(err as PackError);
+        }
+    }
+
+    static fn digest(dir: String): Result<String, PackError> {
+        try {
+            return Result.Ok<String, PackError>(packDigestOrThrow(dir));
+        } catch (err) {
+            return Result.Err<String, PackError>(err as PackError);
+        }
+    }
+
+    fn computedDigest(): Result<String, PackError> {
+        try {
+            return Result.Ok<String, PackError>(digestWithManifestOrThrow(this.root, this.manifest));
+        } catch (err) {
+            return Result.Err<String, PackError>(err as PackError);
+        }
+    }
+
+    fn verifyIntegrity(): Result<Bool, PackError> {
+        try {
+            verifyIntegrityOrThrow(this);
+            return Result.Ok<Bool, PackError>(true);
+        } catch (err) {
+            return Result.Err<Bool, PackError>(err as PackError);
+        }
+    }
+
+    fn pathOf(rel: String): String {
+        return joinPath(this.root, rel);
+    }
+
+    fn resolveFile(name: String): Result<String, PackError> {
+        try {
+            return Result.Ok<String, PackError>(resolveLinkPathOrThrow(this.root, this.target.triple, this.manifest.link.search, name));
+        } catch (err) {
+            return Result.Err<String, PackError>(err as PackError);
+        }
+    }
+}
+
+fn joinPath(dir: String, rel: String): String {
+    if rel.startsWith("/") {
+        return rel;
+    }
+    if dir == "/" {
+        return "/" + rel;
+    }
+    if dir.endsWith("/") {
+        return dir + rel;
+    }
+    return dir + "/" + rel;
+}
+
+fn jsonKind(v: Any): String {
+    let tag = typeOf(v);
+    if tag == "String" {
+        return "string";
+    }
+    if tag == "Int" {
+        return "int";
+    }
+    if tag == "Float" {
+        return "float";
+    }
+    if tag == "Bool" {
+        return "bool";
+    }
+    let text = JSON.stringify(v);
+    if text == "null" {
+        return "null";
+    }
+    if text.length() == 0 {
+        return "other";
+    }
+    let first = text.charCodeAt(0);
+    if first == 91 {
+        return "array";
+    }
+    if first == 123 {
+        return "object";
+    }
+    return "other";
+}
+
+fn jsonStrOf(v: Any): String {
+    return v as String;
+}
+
+fn jsonIntOf(v: Any): Int {
+    return v as Int;
+}
+
+fn jsonU64Of(m: Map<String, Any>, key: String): Int {
+    if !m.has(key) {
+        return -1;
+    }
+    let v: Any = m.get(key) ?? null;
+    if typeOf(v) != "Int" {
+        return -1;
+    }
+    let n = v as Int;
+    if n < 0 {
+        return -1;
+    }
+    return n;
+}
+
+fn jsonU8Of(m: Map<String, Any>, key: String): Int {
+    let n = jsonU64Of(m, key);
+    if n < 0 || n > 255 {
+        return -1;
+    }
+    return n;
+}
+
+fn jsonU32Of(m: Map<String, Any>, key: String): Int {
+    let n = jsonU64Of(m, key);
+    if n < 0 || n > 4294967295 {
+        return -1;
+    }
+    return n;
+}
+
+fn jsonKindAt(m: Map<String, Any>, key: String): String {
+    if !m.has(key) {
+        return "missing";
+    }
+    let v: Any = m.get(key) ?? null;
+    return jsonKind(v);
+}
+
+fn jsonAt(m: Map<String, Any>, key: String): Any {
+    return m.get(key) ?? null;
+}
+
+fn requireStr(dir: String, m: Map<String, Any>, key: String): String throws {
+    if !m.has(key) {
+        throw PackError.at(dir, MANIFEST_FILE, "missing string field `" + key + "`");
+    }
+    let kind = jsonKindAt(m, key);
+    if kind != "string" {
+        throw PackError.at(dir, MANIFEST_FILE, "missing string field `" + key + "`");
+    }
+    let s = jsonStrOf(jsonAt(m, key));
+    if s == "" {
+        throw PackError.at(dir, MANIFEST_FILE, "field `" + key + "` must not be empty");
+    }
+    return s;
+}
+
+fn optionalStr(dir: String, m: Map<String, Any>, key: String): String? throws {
+    if !m.has(key) {
+        return null;
+    }
+    let kind = jsonKindAt(m, key);
+    if kind == "null" {
+        return null;
+    }
+    if kind == "string" {
+        return jsonStrOf(jsonAt(m, key));
+    }
+    throw PackError.at(dir, MANIFEST_FILE, "field `" + key + "` must be a string or null");
+}
+
+fn stringList(dir: String, m: Map<String, Any>, key: String, required: Bool): Array < String > throws {
+    if !m.has(key) {
+        if required {
+            throw PackError.at(dir, MANIFEST_FILE, "missing array field `" + key + "`");
+        }
+        return[];
+    }
+    let kind = jsonKindAt(m, key);
+    if kind != "array" {
+        throw PackError.at(dir, MANIFEST_FILE, "field `" + key + "` must be an array");
+    }
+    let items = jsonAt(m, key) as Array<Any>;
+    let out: Array<String> = [];
+    let i = 0;
+    while i < items.length() {
+        if jsonKind(items[i]) != "string" {
+            throw PackError.at(dir, MANIFEST_FILE, "field `" + key + "` must hold strings");
+        }
+        out.push(jsonStrOf(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pathGroups(dir: String, m: Map<String, Any>, key: String): Array < CrtGroup > throws {
+    let kind = jsonKindAt(m, key);
+    if kind == "missing" || kind == "null" {
+        return[];
+    }
+    if kind != "object" {
+        throw PackError.at(dir, MANIFEST_FILE, "link `" + key + "` must be an object");
+    }
+    let gmap = JSON.asMap(jsonAt(m, key));
+    let names = gmap.keys();
+    let out: Array<CrtGroup> = [];
+    let i = 0;
+    while i < names.length() {
+        let mode = names[i];
+        let itemKind = jsonKindAt(gmap, mode);
+        if itemKind != "array" {
+            throw PackError.at(dir, MANIFEST_FILE, "link `" + key + "." + mode + "` must be an array");
+        }
+        let items = jsonAt(gmap, mode) as Array<Any>;
+        let paths: Array<String> = [];
+        let j = 0;
+        while j < items.length() {
+            if jsonKind(items[j]) != "string" {
+                throw PackError.at(dir, MANIFEST_FILE, "link `" + key + "." + mode + "` must hold strings");
+            }
+            paths.push(jsonStrOf(items[j]));
+            j = j + 1;
+        }
+        out.push(new CrtGroup(mode, paths));
+        i = i + 1;
+    }
+    sortInPlaceBy(out, (a: CrtGroup, b: CrtGroup): Int => compareStrings(a.mode, b.mode));
+    return out;
+}
+
+fn parseLink(dir: String, m: Map<String, Any>): LinkMap throws {
+    let kind = jsonKindAt(m, "link");
+    if kind != "object" {
+        throw PackError.at(dir, MANIFEST_FILE, "field `link` must be an object");
+    }
+    let lm = JSON.asMap(jsonAt(m, "link"));
+    let link = LinkMap.empty();
+    link.search = stringList(dir, lm, "search", true);
+    link.crt = pathGroups(dir, lm, "crt");
+    link.crtEnd = pathGroups(dir, lm, "crt_end");
+    let libsKind = jsonKindAt(lm, "libs");
+    if libsKind == "missing" || libsKind == "null" {
+        link.libs = [];
+    } else if libsKind == "object" {
+        let lmap = JSON.asMap(jsonAt(lm, "libs"));
+        let names = lmap.keys();
+        let out: Array<LibEntry> = [];
+        let i = 0;
+        while i < names.length() {
+            let name = names[i];
+            let itemKind = jsonKindAt(lmap, name);
+            let file: String? = null;
+            if itemKind == "null" {
+                file = null;
+            } else if itemKind == "string" {
+                file = jsonStrOf(jsonAt(lmap, name));
+            } else {
+                throw PackError.at(dir, MANIFEST_FILE, "link libs entry `" + name + "` must be a string or null");
+            }
+            out.push(new LibEntry(name, file));
+            i = i + 1;
+        }
+        sortInPlaceBy(out, (a: LibEntry, b: LibEntry): Int => compareStrings(a.name, b.name));
+        link.libs = out;
+    } else {
+        throw PackError.at(dir, MANIFEST_FILE, "field `link.libs` must be an object");
+    }
+    link.builtins = optionalStr(dir, lm, "builtins");
+    link.runtimeFile = optionalStr(dir, lm, "runtime");
+    return link;
+}
+
+fn parseRuntime(dir: String, m: Map<String, Any>): RuntimeSpec throws {
+    let kind = jsonKindAt(m, "runtime");
+    if kind != "object" {
+        throw PackError.at(dir, MANIFEST_FILE, "field `runtime` must be an object");
+    }
+    let rm = JSON.asMap(jsonAt(m, "runtime"));
+    let abi = jsonU32Of(rm, "abi");
+    if abi < 1 {
+        throw PackError.at(dir, MANIFEST_FILE, "field `runtime.abi` must be a positive integer");
+    }
+    let file = requireStr(dir, rm, "file");
+    let sha256: String? = null;
+    let shaKind = jsonKindAt(rm, "sha256");
+    if shaKind == "missing" || shaKind == "null" {
+        sha256 = null;
+    } else if shaKind == "string" {
+        let s = jsonStrOf(jsonAt(rm, "sha256"));
+        if isDigest(s) {
+            sha256 = s;
+        } else {
+            throw PackError.at(dir, MANIFEST_FILE, "field `runtime.sha256` must be `sha256:<64 lowercase hex chars>` or null");
+        }
+    } else {
+        throw PackError.at(dir, MANIFEST_FILE, "field `runtime.sha256` must be `sha256:<64 lowercase hex chars>` or null");
+    }
+    return new RuntimeSpec(abi, file, sha256);
+}
+
+fn parseIntegrity(dir: String, m: Map<String, Any>): Integrity throws {
+    let kind = jsonKindAt(m, "integrity");
+    if kind != "object" {
+        throw PackError.at(dir, MANIFEST_FILE, "field `integrity` must be an object");
+    }
+    let im = JSON.asMap(jsonAt(m, "integrity"));
+    let algorithm = requireStr(dir, im, "algorithm");
+    if algorithm != INTEGRITY_ALGORITHM {
+        throw PackError.at(dir, MANIFEST_FILE, "unsupported integrity algorithm `" + algorithm + "`");
+    }
+    let digest = requireStr(dir, im, "digest");
+    if !isDigest(digest) {
+        throw PackError.at(dir, MANIFEST_FILE, "field `integrity.digest` must be `sha256:<64 lowercase hex chars>`");
+    }
+    return new Integrity(algorithm, digest);
+}
+
+fn parseCpu(dir: String, m: Map<String, Any>): CpuSpec throws {
+    let kind = jsonKindAt(m, "cpu");
+    if kind != "object" {
+        throw PackError.at(dir, MANIFEST_FILE, "field `cpu` must be an object");
+    }
+    let cm = JSON.asMap(jsonAt(m, "cpu"));
+    let model = "";
+    let features = "";
+    if jsonKindAt(cm, "model") == "string" {
+        model = jsonStrOf(jsonAt(cm, "model"));
+    }
+    if jsonKindAt(cm, "features") == "string" {
+        features = jsonStrOf(jsonAt(cm, "features"));
+    }
+    return new CpuSpec(model, features);
+}
+
+fn parseManifestValue(dir: String, m: Map<String, Any>): PackManifest throws {
+    let version = jsonU64Of(m, "version");
+    if version < 0 {
+        throw PackError.at(dir, MANIFEST_FILE, "missing numeric `version`");
+    }
+    if version != PACK_VERSION {
+        throw PackError.at(dir, MANIFEST_FILE, "unsupported target pack manifest version " + version.toString() + "; expected " + PACK_VERSION.toString());
+    }
+    let target = requireStr(dir, m, "target");
+    let arch = requireStr(dir, m, "arch");
+    let os = requireStr(dir, m, "os");
+    let env = requireStr(dir, m, "env");
+    let object = requireStr(dir, m, "object");
+    let libc = requireStr(dir, m, "libc");
+    let endian = requireStr(dir, m, "endian");
+    let pointerWidth = jsonU64Of(m, "pointer_width");
+    if pointerWidth != 32 && pointerWidth != 64 {
+        throw PackError.at(dir, MANIFEST_FILE, "field `pointer_width` must be 32 or 64");
+    }
+    let tier = jsonU8Of(m, "tier");
+    if tier < 1 || tier > 3 {
+        throw PackError.at(dir, MANIFEST_FILE, "field `tier` must be 1, 2, or 3");
+    }
+    let capabilities = stringList(dir, m, "capabilities", true);
+    let cpu = parseCpu(dir, m);
+    let loader = optionalStr(dir, m, "loader");
+    let kernelMin = optionalStr(dir, m, "kernel_min");
+    let glibcBaseline = optionalStr(dir, m, "glibc_baseline");
+    let prelude = requireStr(dir, m, "prelude");
+    let link = parseLink(dir, m);
+    let runtimeSpec = parseRuntime(dir, m);
+    let integrity = parseIntegrity(dir, m);
+    return new PackManifest(version, target, arch, os, env, object, libc, pointerWidth, endian, tier, capabilities, cpu, loader, kernelMin, glibcBaseline, prelude, link, runtimeSpec, integrity);
+}
+
+fn readManifest(dir: String): Result<PackManifest, PackError> {
+    try {
+        return Result.Ok<PackManifest, PackError>(readManifestOrThrow(dir));
+    } catch (err) {
+        return Result.Err<PackManifest, PackError>(err as PackError);
+    }
+}
+
+fn readManifestOrThrow(dir: String): PackManifest throws {
+    let manifestPath = joinPath(dir, MANIFEST_FILE);
+    let bodyRes = fs.readText(manifestPath);
+    if bodyRes.isErr() {
+        if !fs.exists(manifestPath) {
+            throw PackError.err(dir, "no " + MANIFEST_FILE);
+        }
+        throw PackError.at(dir, MANIFEST_FILE, "cannot read: " + errTextStr(bodyRes));
+    }
+    let parsed = JSON.tryParse(bodyRes.unwrap());
+    if parsed.isErr() {
+        throw PackError.at(dir, MANIFEST_FILE, "invalid JSON: " + errTextAny(parsed));
+    }
+    let root: Any = parsed.unwrap();
+    if jsonKind(root) != "object" {
+        throw PackError.at(dir, MANIFEST_FILE, "manifest must be a JSON object");
+    }
+    let m = JSON.asMap(root);
+    return parseManifestValue(dir, m);
+}
+
+fn compareField(dir: String, field: String, declared: String, expected: String): Void throws {
+    if declared == expected {
+        return;
+    }
+    throw PackError.at(dir, MANIFEST_FILE, "`" + field + "` is `" + declared + "` but the target descriptor says `" + expected + "`");
+}
+
+fn sortedCopy(xs: Array<String>): Array<String> {
+    let out = copyStrings(xs);
+    sortInPlaceBy(out, (a: String, b: String): Int => compareStrings(a, b));
+    return out;
+}
+
+fn dedupSortedCopy(xs: Array<String>): Array<String> {
+    let out = sortedCopy(xs);
+    let res: Array<String> = [];
+    let i = 0;
+    while i < out.length() {
+        if i == 0 || out[i] != out[i - 1] {
+            res.push(out[i]);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+fn validateManifest(dir: String, manifest: PackManifest): Target throws {
+    let parsed = targetParse(manifest.target);
+    if parsed.isErr() {
+        throw PackError.err(dir, targetErrMsg(parsed));
+    }
+    let target = parsed.unwrap();
+    compareField(dir, "arch", manifest.arch, target.arch.asStr());
+    compareField(dir, "os", manifest.os, target.os.asStr());
+    compareField(dir, "env", manifest.env, target.env.asStr());
+    compareField(dir, "object", manifest.object, target.object.asStr());
+    compareField(dir, "libc", manifest.libc, target.libc.asStr());
+    compareField(dir, "endian", manifest.endian, target.endian.asStr());
+    if manifest.pointerWidth != target.pointerWidth {
+        throw PackError.at(dir, MANIFEST_FILE, "pointer_width " + manifest.pointerWidth.toString() + " does not match target `" + target.triple + "` (" + target.pointerWidth.toString() + ")");
+    }
+    if manifest.tier != tierNumber(target.tier) {
+        throw PackError.at(dir, MANIFEST_FILE, "tier " + manifest.tier.toString() + " does not match target `" + target.triple + "` (tier " + target.tier.asStr() + ")");
+    }
+    let declaredNames: Array<String> = [];
+    let i = 0;
+    while i < manifest.capabilities.length() {
+        let name = manifest.capabilities[i];
+        let capability = capabilityFromStr(name);
+        if capability.isErr() {
+            throw PackError.at(dir, MANIFEST_FILE, capabilityErrMsg(capability));
+        }
+        if containsString(declaredNames, name) {
+            throw PackError.at(dir, MANIFEST_FILE, "capability `" + name + "` is listed twice");
+        }
+        declaredNames.push(name);
+        i = i + 1;
+    }
+    let expected = sortedCopy(target.capabilities);
+    let declaredSorted = sortedCopy(declaredNames);
+    if !stringsEqualList(declaredSorted, expected) {
+        throw PackError.at(dir, MANIFEST_FILE, "capabilities [" + manifest.capabilities.join(",") + "] do not match target `" + target.triple + "` ([" + expected.join(",") + "])");
+    }
+    if manifest.runtimeSpec.file != target.runtimeSpec.file {
+        throw PackError.at(dir, MANIFEST_FILE, "runtime file `" + manifest.runtimeSpec.file + "` does not match target `" + target.triple + "` (`" + target.runtimeSpec.file + "`)");
+    }
+    let linked = manifest.link.runtimeFile;
+    if linked != null && (linked ?? "") != manifest.runtimeSpec.file {
+        throw PackError.at(dir, MANIFEST_FILE, "link runtime `" + (linked ?? "") + "` does not match runtime file `" + manifest.runtimeSpec.file + "`");
+    }
+    validateTree(dir, manifest);
+    return target;
+}
+
+fn validateTree(dir: String, manifest: PackManifest): Void throws {
+    packFiles(dir);
+    let i = 0;
+    while i < manifest.link.search.length() {
+        let rel = manifest.link.search[i];
+        let checked = validateRelPath(rel);
+        if checked.isErr() {
+            throw PackError.at(dir, rel, errTextBool(checked));
+        }
+        let path = joinPath(dir, rel);
+        let metaRes = fs.stat(path);
+        if metaRes.isErr() {
+            throw PackError.at(dir, rel, "search directory missing: " + errTextStat(metaRes));
+        }
+        let meta = metaRes.unwrap();
+        if meta.isLink {
+            throw PackError.at(dir, rel, "symlinks are not allowed in a target pack");
+        }
+        if !meta.isDir {
+            throw PackError.at(dir, rel, "search entry is not a directory");
+        }
+        i = i + 1;
+    }
+    let groups: Array<Array<CrtGroup>> = [manifest.link.crt, manifest.link.crtEnd];
+    let g = 0;
+    while g < groups.length() {
+        let group = groups[g];
+        let gi = 0;
+        while gi < group.length() {
+            let paths = group[gi].paths;
+            let pi = 0;
+            while pi < paths.length() {
+                resolveLinkPathOrThrow(dir, manifest.target, manifest.link.search, paths[pi]);
+                pi = pi + 1;
+            }
+            gi = gi + 1;
+        }
+        g = g + 1;
+    }
+    let li = 0;
+    while li < manifest.link.libs.length() {
+        let file = manifest.link.libs[li].file;
+        if file != null {
+            resolveLinkPathOrThrow(dir, manifest.target, manifest.link.search, file ?? "");
+        }
+        li = li + 1;
+    }
+    let extra: Array<String> = [];
+    if manifest.link.builtins != null {
+        extra.push(manifest.link.builtins ?? "");
+    }
+    if manifest.link.runtimeFile != null {
+        extra.push(manifest.link.runtimeFile ?? "");
+    }
+    let ei = 0;
+    while ei < extra.length() {
+        resolveLinkPathOrThrow(dir, manifest.target, manifest.link.search, extra[ei]);
+        ei = ei + 1;
+    }
+    resolveLinkPathOrThrow(dir, manifest.target, manifest.link.search, manifest.runtimeSpec.file);
+}
+
+fn resolveLinkPathOrThrow(dir: String, triple: String, search: Array<String>, rel: String): String throws {
+    let checked = validateRelPath(rel);
+    if checked.isErr() {
+        throw PackError.at(dir, rel, errTextBool(checked));
+    }
+    let i = 0;
+    while i < search.length() {
+        let path = joinPath(joinPath(dir, search[i]), rel);
+        if fs.isFile(path) {
+            return path;
+        }
+        i = i + 1;
+    }
+    let targetLib = joinPath(joinPath(joinPath(joinPath(dir, "lib"), "rustlib"), triple), "lib");
+    let packed = joinPath(targetLib, rel);
+    if fs.isFile(packed) {
+        return packed;
+    }
+    let direct = joinPath(dir, rel);
+    if fs.isFile(direct) {
+        return direct;
+    }
+    throw PackError.at(dir, rel, "listed file is missing from the pack");
+}
+
+fn packFiles(dir: String): Array < String > throws {
+    let out: Array<String> = [];
+    walkFiles(dir, dir, "", out);
+    sortInPlaceBy(out, (a: String, b: String): Int => compareStrings(a, b));
+    return out;
+}
+
+fn walkFiles(root: String, dir: String, relPrefix: String, out: Array<String>): Void throws {
+    let namesRes = fs.readDir(dir);
+    if namesRes.isErr() {
+        throw PackError.err(root, "cannot read `" + dir + "`: " + errTextFiles(namesRes));
+    }
+    let names = namesRes.unwrap();
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        let rel = "";
+        if relPrefix == "" {
+            rel = name;
+        } else {
+            rel = relPrefix + "/" + name;
+        }
+        let path = joinPath(dir, name);
+        rel = rel.replaceAll("\\", "/");
+        let checked = validateRelPath(rel);
+        if checked.isErr() {
+            throw PackError.at(root, rel, errTextBool(checked));
+        }
+        let metaRes = fs.stat(path);
+        if metaRes.isErr() {
+            throw PackError.at(root, rel, "cannot stat: " + errTextStat(metaRes));
+        }
+        let meta = metaRes.unwrap();
+        if meta.isLink {
+            throw PackError.at(root, rel, "symlinks are not allowed in a target pack");
+        }
+        if meta.isDir {
+            walkFiles(root, path, rel, out);
+            i = i + 1;
+            continue;
+        }
+        if !meta.isFile {
+            throw PackError.at(root, rel, "only regular files and directories are allowed in a target pack");
+        }
+        out.push(rel);
+        i = i + 1;
+    }
+}
+
+fn escJsonString(s: String): String {
+    let parts: Array<String> = [];
+    let digits = "0123456789abcdef";
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 34 {
+            parts.push("\\\"");
+        } else if c == 92 {
+            parts.push("\\\\");
+        } else if c == 8 {
+            parts.push("\\b");
+        } else if c == 12 {
+            parts.push("\\f");
+        } else if c == 10 {
+            parts.push("\\n");
+        } else if c == 13 {
+            parts.push("\\r");
+        } else if c == 9 {
+            parts.push("\\t");
+        } else if c < 32 {
+            parts.push("\\u00");
+            parts.push(digits.slice((c >> 4) & 15, ((c >> 4) & 15) + 1));
+            parts.push(digits.slice(c & 15, (c & 15) + 1));
+        } else {
+            parts.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn quotedJsonString(s: String): String {
+    return "\"" + escJsonString(s) + "\"";
+}
+
+fn escJsonInto(out: Array<String>, s: String): Void {
+    out.push(quotedJsonString(s));
+}
+
+fn canonicalManifestBytes(manifest: PackManifest): Array<Int> {
+    let capabilities = dedupSortedCopy(manifest.capabilities);
+    let parts: Array<String> = [];
+    parts.push("\{");
+    parts.push("\"arch\":");
+    escJsonInto(parts, manifest.arch);
+    parts.push(",\"capabilities\":");
+    parts.push(jsonStringArray(capabilities));
+    parts.push(",\"cpu\":\{\"features\":");
+    escJsonInto(parts, manifest.cpu.features);
+    parts.push(",\"model\":");
+    escJsonInto(parts, manifest.cpu.model);
+    parts.push("},\"endian\":");
+    escJsonInto(parts, manifest.endian);
+    parts.push(",\"env\":");
+    escJsonInto(parts, manifest.env);
+    parts.push(",\"glibc_baseline\":");
+    pushOptionalJson(parts, manifest.glibcBaseline);
+    parts.push(",\"kernel_min\":");
+    pushOptionalJson(parts, manifest.kernelMin);
+    parts.push(",\"libc\":");
+    escJsonInto(parts, manifest.libc);
+    parts.push(",\"link\":\{");
+    parts.push("\"builtins\":");
+    pushOptionalJson(parts, manifest.link.builtins);
+    parts.push(",\"crt\":");
+    parts.push(crtGroupsJson(manifest.link.crt));
+    parts.push(",\"crt_end\":");
+    parts.push(crtGroupsJson(manifest.link.crtEnd));
+    parts.push(",\"libs\":");
+    parts.push(libsJson(manifest.link.libs));
+    parts.push(",\"runtime\":");
+    pushOptionalJson(parts, manifest.link.runtimeFile);
+    parts.push(",\"search\":");
+    parts.push(jsonStringArray(manifest.link.search));
+    parts.push("},\"loader\":");
+    pushOptionalJson(parts, manifest.loader);
+    parts.push(",\"object\":");
+    escJsonInto(parts, manifest.object);
+    parts.push(",\"os\":");
+    escJsonInto(parts, manifest.os);
+    parts.push(",\"pointer_width\":");
+    parts.push(manifest.pointerWidth.toString());
+    parts.push(",\"prelude\":");
+    escJsonInto(parts, manifest.prelude);
+    parts.push(",\"runtime\":\{");
+    parts.push("\"abi\":");
+    parts.push(manifest.runtimeSpec.abi.toString());
+    parts.push(",\"file\":");
+    escJsonInto(parts, manifest.runtimeSpec.file);
+    parts.push(",\"sha256\":");
+    pushOptionalJson(parts, manifest.runtimeSpec.sha256);
+    parts.push("},\"target\":");
+    escJsonInto(parts, manifest.target);
+    parts.push(",\"tier\":");
+    parts.push(manifest.tier.toString());
+    parts.push(",\"version\":");
+    parts.push(manifest.version.toString());
+    parts.push("}");
+    return ByteBuffer.fromString(parts.join("")).toArray();
+}
+
+fn pushOptionalJson(parts: Array<String>, value: String?): Void {
+    if value == null {
+        parts.push("null");
+    } else {
+        escJsonInto(parts, value ?? "");
+    }
+}
+
+fn jsonStringArray(xs: Array<String>): String {
+    let parts: Array<String> = ["["];
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        escJsonInto(parts, xs[i]);
+        i = i + 1;
+    }
+    parts.push("]");
+    return parts.join("");
+}
+
+fn crtGroupsJson(groups: Array<CrtGroup>): String {
+    let parts: Array<String> = ["\{"];
+    let i = 0;
+    while i < groups.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        escJsonInto(parts, groups[i].mode);
+        parts.push(":");
+        parts.push(jsonStringArray(groups[i].paths));
+        i = i + 1;
+    }
+    parts.push("}");
+    return parts.join("");
+}
+
+fn libsJson(entries: Array<LibEntry>): String {
+    let parts: Array<String> = ["\{"];
+    let i = 0;
+    while i < entries.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        escJsonInto(parts, entries[i].name);
+        parts.push(":");
+        pushOptionalJson(parts, entries[i].file);
+        i = i + 1;
+    }
+    parts.push("}");
+    return parts.join("");
+}
+
+fn digestDomainBytes(): Array<Int> {
+    let out: Array<Int> = [];
+    appendBytes(out, ByteBuffer.fromString("rnx-target-pack").toArray());
+    out.push(0);
+    appendBytes(out, ByteBuffer.fromString("v2").toArray());
+    out.push(0);
+    return out;
+}
+
+fn computeDigestOrThrow(dir: String, manifest: PackManifest): String throws {
+    let canonical = canonicalManifestBytes(manifest);
+    let out: Array<Int> = [];
+    appendBytes(out, digestDomainBytes());
+    appendU64Le(out, canonical.length());
+    appendBytes(out, canonical);
+    let allFiles = packFiles(dir);
+    let files: Array<String> = [];
+    let i = 0;
+    while i < allFiles.length() {
+        if allFiles[i] != MANIFEST_FILE {
+            files.push(allFiles[i]);
+        }
+        i = i + 1;
+    }
+    appendU64Le(out, files.length());
+    let fi = 0;
+    while fi < files.length() {
+        let rel = files[fi];
+        let bytesRes = fs.readBytes(joinPath(dir, rel));
+        if bytesRes.isErr() {
+            throw PackError.at(dir, rel, "cannot read: " + errTextBytes(bytesRes));
+        }
+        let bb = bytesRes.unwrap();
+        appendU64Le(out, byteLen(rel));
+        appendBytes(out, ByteBuffer.fromString(rel).toArray());
+        appendU64Le(out, bb.length());
+        appendBytes(out, bb.toArray());
+        fi = fi + 1;
+    }
+    return DIGEST_PREFIX + Sha256.hexOf(hashArray(out));
+}
+
+fn hashArray(bytes: Array<Int>): Array<Int> {
+    let h = new Sha256();
+    h.update(bytes);
+    return h.finish();
+}
+
+fn packLoadStructuralOrThrow(dir: String): Pack throws {
+    let manifest = readManifestOrThrow(dir);
+    let target = validateManifest(dir, manifest);
+    return new Pack(dir, manifest, target);
+}
+
+fn packLoadOrThrow(dir: String): Pack throws {
+    let pack = packLoadStructuralOrThrow(dir);
+    verifyIntegrityOrThrow(pack);
+    return pack;
+}
+
+fn digestWithManifestOrThrow(dir: String, manifest: PackManifest): String throws {
+    return computeDigestOrThrow(dir, manifest);
+}
+
+fn packDigestOrThrow(dir: String): String throws {
+    let manifest = readManifestOrThrow(dir);
+    return digestWithManifestOrThrow(dir, manifest);
+}
+
+fn verifyIntegrityOrThrow(pack: Pack): Void throws {
+    let want = pack.manifest.runtimeSpec.sha256;
+    if want != null {
+        let runtimePath = resolveLinkPathOrThrow(pack.root, pack.target.triple, pack.manifest.link.search, pack.manifest.runtimeSpec.file);
+        let got = fileSha256OrThrow(runtimePath);
+        if got != (want ?? "") {
+            throw PackError.at(pack.root, pack.manifest.runtimeSpec.file, "runtime sha256 " + got + " does not match the manifest (" + (want ?? "") + ")");
+        }
+    }
+    let computed = digestWithManifestOrThrow(pack.root, pack.manifest);
+    if computed != pack.manifest.integrity.digest {
+        throw PackError.err(pack.root, "integrity digest mismatch: manifest records " + pack.manifest.integrity.digest + ", files hash to " + computed);
+    }
+}
+
+export enum Family {
+    Gnu,
+    Musl
+}
+
+fn familyOf(triple: String): Family? {
+    let parsed = targetParse(triple);
+    if parsed.isErr() {
+        return null;
+    }
+    let l: Libc = parsed.unwrap().libc;
+    if l == Libc.Glibc {
+        return Family.Gnu;
+    }
+    if l == Libc.Musl {
+        return Family.Musl;
+    }
+    return null;
+}
+
+fn isSupportedTarget(triple: String): Bool {
+    return targetParse(triple).isOk();
+}
+
+fn linkMapFor(triple: String): LinkMap? {
+    let all = targetAll();
+    let i = 0;
+    while i < all.length() {
+        if all[i].triple == triple {
+            return all[i].link;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn targetDeclaresLib(triple: String, lib: String): Bool {
+    let link = linkMapFor(triple);
+    if link == null {
+        return false;
+    }
+    let l = link as LinkMap;
+    let i = 0;
+    while i < l.libs.length() {
+        if l.libs[i].name == lib {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn interpFor(triple: String): String? {
+    let all = targetAll();
+    let i = 0;
+    while i < all.length() {
+        if all[i].triple == triple {
+            return all[i].loader;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn sysLibFile(family: Family, lib: String): String? {
+    if family == Family.Gnu || family == Family.Musl {
+        if lib == "c" || lib == "pthread" || lib == "dl" {
+            return "libc.a";
+        }
+    }
+    if lib == "m" {
+        return "libm.a";
+    }
+    return null;
+}
+
+fn sharedLibFile(family: Family, lib: String): String? {
+    if family != Family.Gnu {
+        return null;
+    }
+    if lib == "c" || lib == "pthread" || lib == "dl" {
+        return "libc.so.6";
+    }
+    if lib == "m" {
+        return "libm.so.6";
+    }
+    if lib == "gcc_s" {
+        return "libgcc_s.so.1";
+    }
+    return null;
+}
+
+fn compilerRuntimeArchives(family: Family, fullyStatic: Bool): Array<String> {
+    if family == Family.Musl || fullyStatic {
+        return["libgcc.a", "libgcc_eh.a"];
+    }
+    return["libgcc.a"];
+}
+
+export class Manifest {
+    let version: Int;
+    let contentHash: String?;
+
+    init(version: Int, contentHash: String?) {
+        this.version = version;
+        this.contentHash = contentHash;
+    }
+}
+
+fn parseManifest(body: String): Result<Manifest, String> {
+    let parsed = JSON.tryParse(body);
+    if parsed.isErr() {
+        return Result.Err<Manifest, String>("sysroot.json: invalid JSON: " + errTextAny(parsed));
+    }
+    let root: Any = parsed.unwrap();
+    let version = -1;
+    let contentHash: String? = null;
+    if jsonKind(root) == "object" {
+        let m = JSON.asMap(root);
+        version = jsonU64Of(m, "version");
+        if version >= 0 && jsonKindAt(m, "content_hash") == "string" {
+            contentHash = jsonStrOf(jsonAt(m, "content_hash"));
+        }
+    }
+    if version < 0 {
+        return Result.Err<Manifest, String>("sysroot.json: missing numeric `version`");
+    }
+    if version != MANIFEST_VERSION && version != PACK_MANIFEST_VERSION {
+        return Result.Err<Manifest, String>("sysroot.json: unsupported version " + version.toString() + "; expected " + MANIFEST_VERSION.toString() + " or " + PACK_MANIFEST_VERSION.toString());
+    }
+    return Result.Ok<Manifest, String>(new Manifest(version, contentHash));
+}
+
+fn hostDriver(): String {
+    let rnxCc = Process.env("RNX_CC");
+    if rnxCc != null {
+        return rnxCc ?? "";
+    }
+    let cc = Process.env("CC");
+    if cc != null {
+        return cc ?? "";
+    }
+    return "cc";
+}
+
+fn hostRootUncached(): String {
+    let dir = Process.env("RNX_SYSROOT") ?? "";
+    if dir.trim() != "" {
+        return dir;
+    }
+    let out = Process.run(hostDriver(), ["-print-sysroot"]);
+    if out.exitCode == 0 {
+        let text = out.stdoutText().trim();
+        if text == "" {
+            return "/";
+        }
+        return text;
+    }
+    return "/";
+}
+
+fn hostRootCached(): String {
+    return hostRootUncached();
+}
+
+class PayloadEntry {
+    let rel: String;
+    let path: String;
+
+    init(rel: String, path: String) {
+        this.rel = rel;
+        this.path = path;
+    }
+}
+
+fn collectPayloadInto(root: String, dir: String, relPrefix: String, out: Array<PayloadEntry>): Void {
+    let namesRes = fs.readDir(dir);
+    if namesRes.isErr() {
+        return;
+    }
+    let names = namesRes.unwrap();
+    let sorted = copyStrings(names);
+    sortInPlaceBy(sorted, (a: String, b: String): Int => compareStrings(a, b));
+    let i = 0;
+    while i < sorted.length() {
+        let name = sorted[i];
+        let path = joinPath(dir, name);
+        let metaRes = fs.stat(path);
+        if metaRes.isErr() {
+            i = i + 1;
+            continue;
+        }
+        let meta = metaRes.unwrap();
+        if meta.isLink {
+            i = i + 1;
+            continue;
+        }
+        if meta.isDir {
+            collectPayloadInto(root, path, joinRelPrefix(relPrefix, name), out);
+            i = i + 1;
+            continue;
+        }
+        if !meta.isFile {
+            i = i + 1;
+            continue;
+        }
+        if name == MANIFEST_FILE && relPrefix == "" {
+            i = i + 1;
+            continue;
+        }
+        let rel = joinRelPrefix(relPrefix, name).replaceAll("\\", "/");
+        out.push(new PayloadEntry(rel, path));
+        i = i + 1;
+    }
+}
+
+fn joinRelPrefix(relPrefix: String, name: String): String {
+    if relPrefix == "" {
+        return name;
+    }
+    return relPrefix + "/" + name;
+}
+
+fn contentHash(root: String): String {
+    let entries: Array<PayloadEntry> = [];
+    collectPayloadInto(root, root, "", entries);
+    sortInPlaceBy(entries, (a: PayloadEntry, b: PayloadEntry): Int => compareStrings(a.rel, b.rel));
+    let out: Array<Int> = [];
+    appendU64Le(out, entries.length());
+    let i = 0;
+    while i < entries.length() {
+        let entry = entries[i];
+        let bytesRes = fs.readBytes(entry.path);
+        let len = 0;
+        if bytesRes.isOk() {
+            len = bytesRes.unwrap().length();
+        }
+        appendU64Le(out, byteLen(entry.rel));
+        appendBytes(out, ByteBuffer.fromString(entry.rel).toArray());
+        appendU64Le(out, len);
+        if bytesRes.isOk() {
+            appendBytes(out, bytesRes.unwrap().toArray());
+        }
+        i = i + 1;
+    }
+    return "sha256:" + Sha256.hexOf(hashArray(out));
+}
+
+export class Sysroot {
+    let root: String?;
+
+    init(root: String?) {
+        this.root = root;
+    }
+
+    static fn host(): Sysroot {
+        return new Sysroot(null);
+    }
+
+    static fn custom(root: String): Sysroot {
+        return new Sysroot(root);
+    }
+
+    static fn discover(explicit: String?): Sysroot {
+        if explicit != null {
+            let e = explicit ?? "";
+            if e != "" {
+                return new Sysroot(e);
+            }
+        }
+        let dir = Process.env("RNX_SYSROOT") ?? "";
+        if dir.trim() != "" {
+            return new Sysroot(dir);
+        }
+        return new Sysroot(null);
+    }
+
+    fn isHost(): Bool {
+        return this.root == null;
+    }
+
+    fn rootPath(): String? {
+        return this.root;
+    }
+
+    fn baseDir(): String {
+        if this.root != null {
+            return this.root ?? "";
+        }
+        return hostRootCached();
+    }
+
+    fn displayRoot(): String {
+        return this.baseDir();
+    }
+
+    fn validate(): Result<Manifest, String> {
+        if this.root == null {
+            return Result.Ok<Manifest, String>(new Manifest(MANIFEST_VERSION, null));
+        }
+        let root = this.root ?? "";
+        let bodyRes = fs.readText(joinPath(root, MANIFEST_FILE));
+        if bodyRes.isErr() {
+            return Result.Err<Manifest, String>("sysroot `" + root + "` has no " + MANIFEST_FILE + ": " + errTextStr(bodyRes));
+        }
+        let parsed = parseManifest(bodyRes.unwrap());
+        if parsed.isErr() {
+            return Result.Err<Manifest, String>(manifestErrMsg(parsed));
+        }
+        let manifest = parsed.unwrap();
+        if manifest.version == PACK_MANIFEST_VERSION {
+            let packRes = Pack.load(root);
+            if packRes.isErr() {
+                return Result.Err<Manifest, String>(packErrMsg(packRes));
+            }
+            return Result.Ok<Manifest, String>(new Manifest(manifest.version, packRes.unwrap().manifest.integrity.digest));
+        }
+        return Result.Ok<Manifest, String>(manifest);
+    }
+
+    fn packManifest(): PackManifest? {
+        if this.root == null {
+            return null;
+        }
+        let res = readManifest(this.root ?? "");
+        if res.isOk() {
+            return res.unwrap();
+        }
+        return null;
+    }
+
+    fn targetLibDir(triple: String): String? {
+        let cand = joinPath(joinPath(joinPath(joinPath(this.baseDir(), "lib"), "rustlib"), triple), "lib");
+        if fs.isDir(cand) {
+            return cand;
+        }
+        return null;
+    }
+
+    fn identity(): String {
+        if this.root == null {
+            return "host";
+        }
+        let root = this.root ?? "";
+        let res = readManifest(root);
+        if res.isOk() {
+            return res.unwrap().integrity.digest;
+        }
+        return contentHash(root);
+    }
+}
+
+fn digestDirName(digest: String): String {
+    if OS.platform() == "windows" {
+        return digest.replaceAll(":", "-");
+    }
+    return digest;
+}
+
+fn digestFromDirName(name: String): String {
+    if OS.platform() == "windows" {
+        return name.replaceAll("-", ":");
+    }
+    return name;
+}
+
+export class Installed {
+    let triple: String;
+    let digest: String;
+    let tier: String;
+    let current: Bool;
+    let path: String;
+
+    init(triple: String, digest: String, tier: String, current: Bool, path: String) {
+        this.triple = triple;
+        this.digest = digest;
+        this.tier = tier;
+        this.current = current;
+        this.path = path;
+    }
+}
+
+export class InstalledPack {
+    let item: Installed;
+    let pack: Pack;
+
+    init(item: Installed, pack: Pack) {
+        this.item = item;
+        this.pack = pack;
+    }
+}
+
+fn cacheRoot(): String {
+    let dir = Process.env("RNX_CACHE_HOME") ?? "";
+    if dir != "" {
+        return dir;
+    }
+    if OS.platform() == "windows" {
+        let local = Process.env("LOCALAPPDATA") ?? "";
+        if local != "" {
+            return joinPath(local, "rnx");
+        }
+    } else {
+        let xdg = Process.env("XDG_CACHE_HOME") ?? "";
+        if xdg != "" {
+            return joinPath(xdg, "rnx");
+        }
+    }
+    return joinPath(joinPath(homeDir(), ".cache"), "rnx");
+}
+
+fn homeDir(): String {
+    if OS.platform() == "windows" {
+        let profile = Process.env("USERPROFILE") ?? "";
+        if profile != "" {
+            return profile;
+        }
+    } else {
+        let home = Process.env("HOME") ?? "";
+        if home != "" {
+            return home;
+        }
+    }
+    return ".";
+}
+
+fn offlineFlag(): Bool {
+    let value = Process.env("RNX_OFFLINE") ?? "";
+    return value != "" && value != "0";
+}
+
+fn fetchDisabled(): Bool {
+    if offlineFlag() {
+        return true;
+    }
+    let ci = Process.env("CI");
+    if ci == null {
+        return false;
+    }
+    let value = (ci ?? "").trim();
+    return !(value == "" || value == "0" || value.toLowerCase() == "false");
+}
+
+fn nowSecs(): Int {
+    return Date.now().getTime() / 1000;
+}
+
+fn uniqueName(): String {
+    let slot = AtomicInt.byId(UNIQUE_SEQ_SLOT);
+    let n = slot.get();
+    slot.set(n + 1);
+    return Process.pid().toString() + "-" + n.toString() + "-" + Clock.mono().nanos.toString();
+}
+
+fn installedEntry(triple: String, digest: String, current: Bool, path: String): Installed {
+    let res = readManifest(path);
+    let tier = "?";
+    if res.isOk() {
+        tier = res.unwrap().tier.toString();
+    }
+    return new Installed(triple, digest, tier, current, path);
+}
+
+fn verifiedPack(dir: String, digest: String): Pack? {
+    let res = Pack.load(dir);
+    if res.isOk() {
+        let pack = res.unwrap();
+        if pack.manifest.integrity.digest == digest {
+            return pack;
+        }
+    }
+    return null;
+}
+
+fn readCurrent(dir: String): String? {
+    let textRes = fs.readText(joinPath(dir, CURRENT_FILE));
+    if textRes.isErr() {
+        return null;
+    }
+    let digest = textRes.unwrap().trim();
+    if isDigest(digest) {
+        return digest;
+    }
+    return null;
+}
+
+fn safeTriple(triple: String): Bool {
+    if triple == "" || triple == "." || triple == ".." {
+        return false;
+    }
+    let i = 0;
+    while i < triple.length() {
+        let c = triple.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 45 || c == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn copyTreeFiles(source: String, dest: String, files: Array<String>): Void throws {
+    let i = 0;
+    while i < files.length() {
+        let rel = files[i];
+        let srcPath = joinPath(source, rel);
+        let dstPath = joinPath(dest, rel);
+        let parent = parentPathOf(dstPath);
+        if parent != "" {
+            let made = fs.mkdirAll(parent);
+            if made.isErr() {
+                throw PackError.err(source, "cannot create `" + parent + "`: " + errTextBool(made));
+            }
+        }
+        let copied = cloneOrCopy(srcPath, dstPath);
+        if copied.isErr() {
+            throw PackError.at(source, rel, "cannot copy into the store: " + errTextCopy(copied));
+        }
+        i = i + 1;
+    }
+}
+
+fn linkTreeFiles(source: String, dest: String, files: Array<String>): Void throws {
+    let i = 0;
+    while i < files.length() {
+        let rel = files[i];
+        let srcPath = joinPath(source, rel);
+        let dstPath = joinPath(dest, rel);
+        let parent = parentPathOf(dstPath);
+        if parent != "" {
+            let made = fs.mkdirAll(parent);
+            if made.isErr() {
+                throw PackError.err(source, "cannot create `" + parent + "`: " + errTextBool(made));
+            }
+        }
+        let copied = fs.copy(srcPath, dstPath, .Overwrite);
+        if copied.isErr() {
+            throw PackError.at(source, rel, "cannot copy into the store: " + errTextBool(copied));
+        }
+        i = i + 1;
+    }
+}
+
+fn isUniqueName(name: String): Bool {
+    let parts = name.split("-");
+    if parts.length() != 3 {
+        return false;
+    }
+    return allDigits(parts[0]) && allDigits(parts[1]) && allDigits(parts[2]);
+}
+
+fn allDigits(part: String): Bool {
+    if part == "" {
+        return false;
+    }
+    let i = 0;
+    while i < part.length() {
+        let c = part.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn treeNewestMtime(path: String): Int? {
+    let metaRes = fs.stat(path);
+    if metaRes.isErr() {
+        return null;
+    }
+    let newest = metaRes.unwrap().modified;
+    let stack: Array<String> = [path];
+    while stack.length() > 0 {
+        let dir = stack[stack.length() - 1];
+        stack.pop();
+        let entriesRes = fs.readDir(dir);
+        if entriesRes.isErr() {
+            continue;
+        }
+        let entries = entriesRes.unwrap();
+        let i = 0;
+        while i < entries.length() {
+            let entryPath = joinPath(dir, entries[i]);
+            let meta = fs.stat(entryPath);
+            if meta.isErr() {
+                i = i + 1;
+                continue;
+            }
+            let st = meta.unwrap();
+            if st.modified > newest {
+                newest = st.modified;
+            }
+            if st.isDir {
+                stack.push(entryPath);
+            }
+            i = i + 1;
+        }
+    }
+    return newest;
+}
+
+fn pathIsStale(path: String, now: Int): Bool {
+    let metaRes = fs.stat(path);
+    if metaRes.isErr() {
+        return false;
+    }
+    let meta = metaRes.unwrap();
+    let top = meta.modified;
+    if top <= now && now - top <= STALE_TMP_SECS {
+        return false;
+    }
+    let newest = top;
+    if meta.isDir {
+        let tree = treeNewestMtime(path);
+        if tree != null {
+            newest = tree ?? top;
+        }
+    }
+    if top > now {
+        return false;
+    }
+    return now - newest > STALE_TMP_SECS;
+}
+
+fn removeStalePath(path: String, now: Int): Void {
+    if !pathIsStale(path, now) {
+        return;
+    }
+    let metaRes = fs.stat(path);
+    if metaRes.isErr() {
+        return;
+    }
+    let meta = metaRes.unwrap();
+    if meta.isDir {
+        fs.removeAll(path);
+    } else {
+        fs.remove(path);
+    }
+}
+
+class DigestMtime {
+    let digest: String;
+    let mtime: Int;
+
+    init(digest: String, mtime: Int) {
+        this.digest = digest;
+        this.mtime = mtime;
+    }
+}
+
+export class Store {
+    let root: String;
+
+    init(root: String) {
+        this.root = root;
+    }
+
+    static fn defaultStore(): Store {
+        return new Store(joinPath(cacheRoot(), STORE_DIR));
+    }
+
+    static fn at(cacheHome: String): Store {
+        return new Store(joinPath(cacheHome, STORE_DIR));
+    }
+
+    fn tmpRoot(): String {
+        return joinPath(this.root, TMP_DIR);
+    }
+
+    fn stagingDir(): Result<String, PackError> {
+        try {
+            return Result.Ok<String, PackError>(stagingDirOrThrow(this));
+        } catch (err) {
+            return Result.Err<String, PackError>(err as PackError);
+        }
+    }
+
+    fn installFromDir(source: String, expected: String?): Result<Installed, PackError> {
+        try {
+            let pair = installFromDirWithPackOrThrow(this, source, expected);
+            return Result.Ok<Installed, PackError>(pair.item);
+        } catch (err) {
+            return Result.Err<Installed, PackError>(err as PackError);
+        }
+    }
+
+    fn installFromDirWithPack(source: String, expected: String?): Result<InstalledPack, PackError> {
+        try {
+            return Result.Ok<InstalledPack, PackError>(installFromDirWithPackOrThrow(this, source, expected));
+        } catch (err) {
+            return Result.Err<InstalledPack, PackError>(err as PackError);
+        }
+    }
+
+    fn list(): Array<Installed> {
+        let out: Array<Installed> = [];
+        let entriesRes = fs.readDir(this.root);
+        if entriesRes.isErr() {
+            return out;
+        }
+        let triples: Array<String> = [];
+        let names = entriesRes.unwrap();
+        let i = 0;
+        while i < names.length() {
+            let name = names[i];
+            let path = joinPath(this.root, name);
+            if fs.isDir(path) && name != TMP_DIR && !name.startsWith(".") {
+                triples.push(name);
+            }
+            i = i + 1;
+        }
+        sortInPlaceBy(triples, (a: String, b: String): Int => compareStrings(a, b));
+        let ti = 0;
+        while ti < triples.length() {
+            let triple = triples[ti];
+            let tripleDir = joinPath(this.root, triple);
+            let current = readCurrent(tripleDir);
+            let entries = fs.readDir(tripleDir);
+            if entries.isErr() {
+                ti = ti + 1;
+                continue;
+            }
+            let digests: Array<String> = [];
+            let en = entries.unwrap();
+            let ei = 0;
+            while ei < en.length() {
+                let digest = digestFromDirName(en[ei]);
+                if isDigest(digest) {
+                    digests.push(digest);
+                }
+                ei = ei + 1;
+            }
+            sortInPlaceBy(digests, (a: String, b: String): Int => compareStrings(a, b));
+            let di = 0;
+            while di < digests.length() {
+                let digest = digests[di];
+                let path = joinPath(tripleDir, digestDirName(digest));
+                if fs.isDir(path) {
+                    let isCurrent = current != null && (current ?? "") == digest;
+                    out.push(installedEntry(triple, digest, isCurrent, path));
+                }
+                di = di + 1;
+            }
+            ti = ti + 1;
+        }
+        sortInPlaceBy(out, (a: Installed, b: Installed): Int => {
+            let byTriple = compareStrings(a.triple, b.triple);
+            if byTriple != 0 {
+                return byTriple;
+            }
+            return compareStrings(a.digest, b.digest);
+        });
+        return out;
+    }
+
+    fn current(triple: String): Installed? {
+        let dir = this.tripleDir(triple);
+        if dir == null {
+            return null;
+        }
+        let d = dir as String;
+        let digest = readCurrent(d);
+        if digest == null {
+            return null;
+        }
+        let dg = digest as String;
+        let path = joinPath(d, digestDirName(dg));
+        if fs.isDir(path) {
+            return installedEntry(triple, dg, true, path);
+        }
+        return null;
+    }
+
+    fn currentDigest(triple: String): String? {
+        let item = this.current(triple);
+        if item == null {
+            return null;
+        }
+        return (item as Installed).digest;
+    }
+
+    fn pathFor(triple: String, digest: String): String? {
+        let dir = this.tripleDir(triple);
+        if dir == null {
+            return null;
+        }
+        let path = joinPath(dir as String, digestDirName(digest));
+        if fs.isDir(path) {
+            return path;
+        }
+        return null;
+    }
+
+    fn verify(triple: String): Result<Installed, PackError> {
+        try {
+            return Result.Ok<Installed, PackError>(verifyInstalledOrThrow(this, triple));
+        } catch (err) {
+            return Result.Err<Installed, PackError>(err as PackError);
+        }
+    }
+
+    fn verifyDigest(triple: String, digest: String): Result<Installed, PackError> {
+        try {
+            return Result.Ok<Installed, PackError>(verifyDigestWithPackOrThrow(this, triple, digest).item);
+        } catch (err) {
+            return Result.Err<Installed, PackError>(err as PackError);
+        }
+    }
+
+    fn verifyDigestWithPack(triple: String, digest: String): Result<InstalledPack, PackError> {
+        try {
+            return Result.Ok<InstalledPack, PackError>(verifyDigestWithPackOrThrow(this, triple, digest));
+        } catch (err) {
+            return Result.Err<InstalledPack, PackError>(err as PackError);
+        }
+    }
+
+    fn remove(triple: String): Result<Int, PackError> {
+        try {
+            return Result.Ok<Int, PackError>(removeInstalledOrThrow(this, triple));
+        } catch (err) {
+            return Result.Err<Int, PackError>(err as PackError);
+        }
+    }
+
+    fn prune(keep: Int): Result<Int, PackError> {
+        try {
+            return Result.Ok<Int, PackError>(pruneStoreOrThrow(this, keep));
+        } catch (err) {
+            return Result.Err<Int, PackError>(err as PackError);
+        }
+    }
+
+    fn tripleDir(triple: String): String? {
+        if !safeTriple(triple) {
+            return null;
+        }
+        return joinPath(this.root, triple);
+    }
+
+    fn writeCurrent(triple: String, digest: String): Result<Bool, PackError> {
+        try {
+            writeCurrentOrThrow(this, triple, digest);
+            return Result.Ok<Bool, PackError>(true);
+        } catch (err) {
+            return Result.Err<Bool, PackError>(err as PackError);
+        }
+    }
+
+    fn clearStaleTmp(): Void {
+        clearStaleTmpOrThrow(this);
+    }
+}
+
+fn verifyInstalledOrThrow(store: Store, triple: String): Installed throws {
+    let item = store.current(triple);
+    if item == null {
+        throw PackError.err(store.root, "no target pack installed for `" + triple + "`");
+    }
+    let installed = item as Installed;
+    return verifyDigestWithPackOrThrow(store, triple, installed.digest).item;
+}
+
+fn verifyDigestWithPackOrThrow(store: Store, triple: String, digest: String): InstalledPack throws {
+    if !isDigest(digest) {
+        throw PackError.err(store.root, "`" + digest + "` is not a `sha256:<hex>` digest");
+    }
+    let pathOpt = store.pathFor(triple, digest);
+    if pathOpt == null {
+        throw PackError.err(store.root, "target pack `" + triple + "` at " + digest + " is not installed");
+    }
+    let path = pathOpt as String;
+    let pack = Pack.load(path)?;
+    if pack.manifest.integrity.digest != digest {
+        throw PackError.err(path, "installed digest is " + pack.manifest.integrity.digest + ", but the store path says " + digest);
+    }
+    let currentDigest = store.currentDigest(triple);
+    let isCurrent = currentDigest != null && (currentDigest ?? "") == digest;
+    let item = new Installed(triple, digest, pack.manifest.tier.toString(), isCurrent, path);
+    return new InstalledPack(item, pack);
+}
+
+fn removeInstalledOrThrow(store: Store, triple: String): Int throws {
+    if !safeTriple(triple) {
+        throw PackError.err(store.root, "`" + triple + "` is not a target triple");
+    }
+    let dir = joinPath(store.root, triple);
+    if !fs.isDir(dir) {
+        throw PackError.err(store.root, "no target pack installed for `" + triple + "`");
+    }
+    let count = 0;
+    let entriesRes = fs.readDir(dir);
+    if entriesRes.isOk() {
+        let entries = entriesRes.unwrap();
+        let i = 0;
+        while i < entries.length() {
+            if isDigest(entries[i]) {
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+    }
+    let removed = fs.removeAll(dir);
+    if removed.isErr() {
+        throw PackError.err(store.root, "cannot remove `" + dir + "`: " + errTextBool(removed));
+    }
+    return count;
+}
+
+fn pruneStoreOrThrow(store: Store, keep: Int): Int throws {
+    let keepN = keep < 1? 1: keep;
+    store.clearStaleTmp();
+    let entriesRes = fs.readDir(store.root);
+    if entriesRes.isErr() {
+        return 0;
+    }
+    let removed = 0;
+    let triples: Array<String> = [];
+    let names = entriesRes.unwrap();
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        let path = joinPath(store.root, name);
+        if fs.isDir(path) && name != TMP_DIR && !name.startsWith(".") {
+            triples.push(name);
+        }
+        i = i + 1;
+    }
+    sortInPlaceBy(triples, (a: String, b: String): Int => compareStrings(a, b));
+    let ti = 0;
+    while ti < triples.length() {
+        let triple = triples[ti];
+        let tripleDir = joinPath(store.root, triple);
+        let current = readCurrent(tripleDir);
+        let entries = fs.readDir(tripleDir);
+        if entries.isErr() {
+            ti = ti + 1;
+            continue;
+        }
+        let digests: Array<DigestMtime> = [];
+        let en = entries.unwrap();
+        let ei = 0;
+        while ei < en.length() {
+            let name = en[ei];
+            let digest = digestFromDirName(name);
+            let entryPath = joinPath(tripleDir, name);
+            if !isDigest(digest) || !fs.isDir(entryPath) {
+                ei = ei + 1;
+                continue;
+            }
+            let modified = 0;
+            let meta = fs.stat(entryPath);
+            if meta.isOk() {
+                modified = meta.unwrap().modified;
+            }
+            digests.push(new DigestMtime(digest, modified));
+            ei = ei + 1;
+        }
+        sortInPlaceBy(digests, (a: DigestMtime, b: DigestMtime): Int => {
+            if a.mtime != b.mtime {
+                return a.mtime < b.mtime? 1: -1;
+            }
+            return compareStrings(a.digest, b.digest);
+        });
+        let retained: Array<String> = [];
+        if current != null {
+            let cur = current as String;
+            let found = false;
+            let di = 0;
+            while di < digests.length() {
+                if digests[di].digest == cur {
+                    found = true;
+                }
+                di = di + 1;
+            }
+            if found {
+                retained.push(cur);
+            }
+        }
+        let di = 0;
+        while di < digests.length() {
+            let digest = digests[di].digest;
+            if containsString(retained, digest) {
+                di = di + 1;
+                continue;
+            }
+            if retained.length() < keepN {
+                retained.push(digest);
+                di = di + 1;
+                continue;
+            }
+            let path = joinPath(tripleDir, digestDirName(digest));
+            let gone = fs.removeAll(path);
+            if gone.isErr() {
+                throw PackError.err(store.root, "cannot remove `" + path + "`: " + errTextBool(gone));
+            }
+            removed = removed + 1;
+            di = di + 1;
+        }
+        ti = ti + 1;
+    }
+    return removed;
+}
+
+fn stagingDirOrThrow(store: Store): String throws {
+    let tmp = store.tmpRoot();
+    let made = fs.mkdirAll(tmp);
+    if made.isErr() {
+        throw PackError.err(store.root, "cannot create `" + tmp + "`: " + errTextBool(made));
+    }
+    store.clearStaleTmp();
+    let dir = joinPath(tmp, uniqueName());
+    let madeDir = fs.mkdir(dir);
+    if madeDir.isErr() {
+        throw PackError.err(store.root, "cannot create `" + dir + "`: " + errTextBool(madeDir));
+    }
+    return dir;
+}
+
+fn installFromDirWithPackOrThrow(store: Store, source: String, expected: String?): InstalledPack throws {
+    let pack = Pack.load(source)?;
+    let digest = pack.manifest.integrity.digest;
+    if expected != null && (expected ?? "") != digest {
+        throw PackError.err(source, "digest mismatch: expected " + (expected ?? "") + ", pack is " + digest);
+    }
+    let triple = pack.target.triple;
+    let finalDir = joinPath(joinPath(store.root, triple), digestDirName(digest));
+    if fs.isDir(finalDir) {
+        let existing = verifiedPack(finalDir, digest);
+        if existing != null {
+            writeCurrentOrThrow(store, triple, digest);
+            return new InstalledPack(installedEntry(triple, digest, true, finalDir), existing);
+        }
+    }
+    if fs.isDir(finalDir) {
+        let gone = fs.removeAll(finalDir);
+        if gone.isErr() {
+            throw PackError.err(store.root, "cannot replace corrupt `" + finalDir + "`: " + errTextBool(gone));
+        }
+    }
+    let stage = stagingDirOrThrow(store);
+    let staged = joinPath(joinPath(store.root, triple), ".stage-" + uniqueName());
+    try {
+        let files = packFiles(source);
+        copyTreeFiles(source, stage, files);
+        let stagedPack = Pack.load(stage)?;
+        let parent = joinPath(store.root, triple);
+        let made = fs.mkdirAll(parent);
+        if made.isErr() {
+            throw PackError.err(store.root, "cannot create `" + parent + "`: " + errTextBool(made));
+        }
+        linkTreeFiles(stage, staged, files);
+        let renamed = fs.rename(staged, finalDir);
+        if renamed.isErr() {
+            fs.removeAll(staged);
+            fs.removeAll(stage);
+            if fs.isDir(finalDir) {
+                let existing = verifiedPack(finalDir, digest);
+                if existing != null {
+                    writeCurrentOrThrow(store, triple, digest);
+                    return new InstalledPack(installedEntry(triple, digest, true, finalDir), existing);
+                }
+            }
+            throw PackError.err(store.root, "cannot install into `" + finalDir + "`: " + errTextBool(renamed));
+        }
+        fs.removeAll(stage);
+        writeCurrentOrThrow(store, triple, digest);
+        let item = installedEntry(triple, digest, true, finalDir);
+        let installedPack = new Pack(finalDir, stagedPack.manifest, stagedPack.target);
+        return new InstalledPack(item, installedPack);
+    } catch (err) {
+        fs.removeAll(stage);
+        fs.removeAll(staged);
+        throw;
+    }
+}
+
+fn writeCurrentOrThrow(store: Store, triple: String, digest: String): Void throws {
+    let dir = joinPath(store.root, triple);
+    let made = fs.mkdirAll(dir);
+    if made.isErr() {
+        throw PackError.err(store.root, "cannot create `" + dir + "`: " + errTextBool(made));
+    }
+    let temp = joinPath(dir, ".current-" + uniqueName());
+    let written = fs.writeText(temp, digest + "\n", .Overwrite);
+    if written.isErr() {
+        throw PackError.err(dir, "cannot write `" + temp + "`: " + errTextInt(written));
+    }
+    let target = joinPath(dir, CURRENT_FILE);
+    let moved = fs.rename(temp, target);
+    if moved.isErr() {
+        fs.remove(temp);
+        throw PackError.err(dir, "cannot update `" + CURRENT_FILE + "`: " + errTextBool(moved));
+    }
+}
+
+fn clearStaleTmpOrThrow(store: Store): Void {
+    let now = nowSecs();
+    let tmpEntries = fs.readDir(store.tmpRoot());
+    if tmpEntries.isOk() {
+        let entries = tmpEntries.unwrap();
+        let i = 0;
+        while i < entries.length() {
+            let name = entries[i];
+            if isUniqueName(name) {
+                removeStalePath(joinPath(store.tmpRoot(), name), now);
+            }
+            i = i + 1;
+        }
+    }
+    let triples = fs.readDir(store.root);
+    if triples.isErr() {
+        return;
+    }
+    let names = triples.unwrap();
+    let ti = 0;
+    while ti < names.length() {
+        let triplePath = joinPath(store.root, names[ti]);
+        let metaRes = fs.stat(triplePath);
+        if metaRes.isErr() {
+            ti = ti + 1;
+            continue;
+        }
+        if !metaRes.unwrap().isDir {
+            ti = ti + 1;
+            continue;
+        }
+        let entries = fs.readDir(triplePath);
+        if entries.isErr() {
+            ti = ti + 1;
+            continue;
+        }
+        let en = entries.unwrap();
+        let ei = 0;
+        while ei < en.length() {
+            let name = en[ei];
+            if name.startsWith(".stage-") || name.startsWith(".current-") {
+                removeStalePath(joinPath(triplePath, name), now);
+            }
+            ei = ei + 1;
+        }
+        ti = ti + 1;
+    }
+}
+
+export enum CloneOrCopy {
+    Reflinked,
+    Copied
+}
+
+fn cowDisabled(): Bool {
+    let v = (Process.env("RNX_NO_COW") ?? "").trim().toLowerCase();
+    return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
+fn cloneOrCopy(src: String, dst: String): Result<CloneOrCopy, String> {
+    return cloneOrCopyWith(src, dst, !cowDisabled());
+}
+
+fn cloneOrCopyWith(src: String, dst: String, allowReflink: Bool): Result<CloneOrCopy, String> {
+    let copied = fs.copy(src, dst, .Overwrite);
+    if copied.isErr() {
+        return Result.Err<CloneOrCopy, String>(errTextBool(copied));
+    }
+    return Result.Ok<CloneOrCopy, String>(CloneOrCopy.Copied);
+}
+
+fn bytesEqual(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+export class BuildOptions {
+    let fromRoots: Array<String>;
+    let runtimeArchive: String?;
+    let builtins: String?;
+    let loader: String?;
+    let kernelMin: String?;
+    let glibcBaseline: String?;
+    let prelude: String?;
+    let abi: Int;
+    let force: Bool;
+
+    init(fromRoots: Array<String>, runtimeArchive: String?, builtins: String?, loader: String?, kernelMin: String?, glibcBaseline: String?, prelude: String?, abi: Int, force: Bool) {
+        this.fromRoots = fromRoots;
+        this.runtimeArchive = runtimeArchive;
+        this.builtins = builtins;
+        this.loader = loader;
+        this.kernelMin = kernelMin;
+        this.glibcBaseline = glibcBaseline;
+        this.prelude = prelude;
+        this.abi = abi;
+        this.force = force;
+    }
+
+    static fn defaultOptions(): BuildOptions {
+        return new BuildOptions([], null, null, null, null, null, null, 0, false);
+    }
+}
+
+export class BuiltPack {
+    let dir: String;
+    let digest: String;
+    let target: String;
+
+    init(dir: String, digest: String, target: String) {
+        this.dir = dir;
+        this.digest = digest;
+        this.target = target;
+    }
+}
+
+class CrtPair {
+    let crt: Array<CrtGroup>;
+    let crtEnd: Array<CrtGroup>;
+
+    init(crt: Array<CrtGroup>, crtEnd: Array<CrtGroup>) {
+        this.crt = crt;
+        this.crtEnd = crtEnd;
+    }
+}
+
+fn buildFail(message: String): Diagnostic {
+    return new Diagnostic(Code.E124, "cannot build target pack: " + message);
+}
+
+fn fileNameOf(path: String): String? {
+    let cut = path.length();
+    while cut > 1 && path.charCodeAt(cut - 1) == 47 {
+        cut = cut - 1;
+    }
+    let trimmed = path.slice(0, cut);
+    let idx = lastSlash(trimmed);
+    if idx == -1 {
+        if trimmed == "" {
+            return null;
+        }
+        return trimmed;
+    }
+    if idx == trimmed.length() - 1 {
+        return null;
+    }
+    let name = trimmed.slice(idx + 1, trimmed.length());
+    if name == "" || name == "." || name == ".." {
+        return null;
+    }
+    return name;
+}
+
+fn build(target: Target, out: String, options: BuildOptions): Result<BuiltPack, Diagnostic> {
+    let preExisting = fs.exists(out);
+    try {
+        return Result.Ok<BuiltPack, Diagnostic>(buildInnerOrThrow(target, out, options));
+    } catch (err) {
+        let d = err as Diagnostic;
+        if !preExisting || options.force {
+            fs.removeAll(out);
+        }
+        return Result.Err<BuiltPack, Diagnostic>(d);
+    }
+}
+
+fn findRuntimeOrThrow(candidates: Array<String>, target: Target): String throws {
+    let found = findFile(candidates, [target.runtimeSpec.file]);
+    if found == null {
+        throw buildFail("no `" + target.runtimeSpec.file + "`; pass `--runtime <archive>` or point `--from` at a staged pack");
+    }
+    return found as String;
+}
+
+fn stageBuiltinsOrThrow(candidates: Array<String>, target: Target, options: BuildOptions, stager: Stager): String? throws {
+    if options.builtins != null {
+        return stager.stage(options.builtins ?? "");
+    }
+    let linkBuiltins = target.link.builtins;
+    if linkBuiltins != null {
+        let found = findFile(candidates, [linkBuiltins ?? ""]);
+        if found == null {
+            return null;
+        }
+        return stager.stage(found as String);
+    }
+    let found = findBuiltinsFile(candidates, target);
+    if found == null {
+        return null;
+    }
+    return stager.stage(found as String);
+}
+
+fn buildInnerOrThrow(target: Target, out: String, options: BuildOptions): BuiltPack throws {
+    if fs.exists(out) {
+        if !options.force {
+            throw buildFail("`" + out + "` already exists; pass `--force` to replace it");
+        }
+        let gone = fs.removeAll(out);
+        if gone.isErr() {
+            throw buildFail("cannot clear `" + out + "`: " + errTextBool(gone));
+        }
+    }
+
+    let libRel = "lib/rustlib/" + target.triple + "/lib";
+    let libDir = joinPath(out, libRel);
+    let made = fs.mkdirAll(libDir);
+    if made.isErr() {
+        throw buildFail("cannot create `" + libDir + "`: " + errTextBool(made));
+    }
+
+    let candidates = candidateDirs(options.fromRoots, target);
+    let stager = new Stager(libDir);
+
+    let runtimePath = options.runtimeArchive ?? findRuntimeOrThrow(candidates, target);
+    if !fs.isFile(runtimePath) {
+        throw buildFail("runtime archive `" + runtimePath + "` is not a file");
+    }
+    let runtimeName = stager.stage(runtimePath);
+    let runtimeSha = fileSha256OrThrow(joinPath(stager.dir, runtimeName));
+
+    let builtins = stageBuiltinsOrThrow(candidates, target, options, stager);
+
+    let libcOpt: String? = null;
+    if target.libc != Libc.None {
+        libcOpt = findLibFile(candidates, "c", target);
+    }
+    if libcOpt != null {
+        stager.stage(libcOpt ?? "");
+    }
+
+    let libs: Array<LibEntry> = [];
+    let li = 0;
+    while li < target.link.libs.length() {
+        let name = target.link.libs[li].name;
+        let found = findLibFile(candidates, name, target);
+        if found == null {
+            if name != "gcc_s" && target.libc != Libc.None {
+                found = libcOpt;
+            }
+        }
+        let staged: String? = null;
+        if found != null {
+            staged = stager.stage(found ?? "");
+        }
+        libs.push(new LibEntry(name, staged));
+        li = li + 1;
+    }
+    if target.libc == Libc.Musl && !libsHasName(libs, "gcc_s") {
+        let unwinder = findFile(candidates, ["libunwind.a"]);
+        if unwinder == null {
+            unwinder = findFile(candidates, ["libgcc_eh.a"]);
+        }
+        if unwinder != null {
+            libs.push(new LibEntry("gcc_s", stager.stage(unwinder as String)));
+            sortInPlaceBy(libs, (a: LibEntry, b: LibEntry): Int => compareStrings(a.name, b.name));
+        }
+    }
+
+    let crtResult = discoverCrt(candidates, target, stager);
+
+    let search: Array<String> = [libRel];
+    let loaderOpt = options.loader ?? target.loader;
+    let kernelMinOpt = options.kernelMin ?? target.kernelMin;
+    let glibcOpt = options.glibcBaseline ?? target.glibcBaseline;
+    let preludeOpt = options.prelude ?? target.prelude;
+    let abi = options.abi > 0? options.abi: 1;
+
+    let manifestPath = joinPath(out, MANIFEST_FILE);
+    writeManifestText(manifestPath, buildManifestText(target, search, crtResult.crt, crtResult.crtEnd, libs, builtins, runtimeName, runtimeSha, abi, loaderOpt, kernelMinOpt, glibcOpt, preludeOpt, placeholderDigest()));
+    let digest = packDigestOrThrow(out);
+    writeManifestText(manifestPath, buildManifestText(target, search, crtResult.crt, crtResult.crtEnd, libs, builtins, runtimeName, runtimeSha, abi, loaderOpt, kernelMinOpt, glibcOpt, preludeOpt, digest));
+    return new BuiltPack(out, digest, target.triple);
+}
+
+fn placeholderDigest(): String {
+    return "sha256:" + "0".repeat(64);
+}
+
+fn writeManifestText(path: String, text: String): Void throws {
+    let written = fs.writeText(path, text, .Overwrite);
+    if written.isErr() {
+        throw buildFail("cannot write `" + path + "`: " + errTextInt(written));
+    }
+}
+
+fn libsHasName(libs: Array<LibEntry>, name: String): Bool {
+    let i = 0;
+    while i < libs.length() {
+        if libs[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class Stager {
+    let dir: String;
+    let staged: Map<String, Array<Int>>;
+
+    init(dir: String) {
+        this.dir = dir;
+        this.staged = new Map<String, Array<Int>>();
+    }
+
+    fn stage(source: String): String throws {
+        if !fs.isFile(source) {
+            throw buildFail("`" + source + "` is not a file");
+        }
+        let nameOpt = fileNameOf(source);
+        if nameOpt == null {
+            throw buildFail("`" + source + "` has no file name");
+        }
+        let name = nameOpt as String;
+        let bytesRes = fs.readBytes(source);
+        if bytesRes.isErr() {
+            throw buildFail("cannot read `" + source + "`: " + errTextBytes(bytesRes));
+        }
+        let bytes = bytesRes.unwrap().toArray();
+        if this.staged.has(name) {
+            let existing = this.staged.get(name) ?? [];
+            if !bytesEqual(existing, bytes) {
+                throw buildFail("two different files want to be `" + name + "` in the pack; stage one input tree");
+            }
+        }
+        this.staged.set(name, bytes);
+        let written = fs.writeBytes(joinPath(this.dir, name), ByteBuffer.fromArray(bytes), .Overwrite);
+        if written.isErr() {
+            throw buildFail("cannot write `" + name + "` into the pack: " + errTextInt(written));
+        }
+        return name;
+    }
+}
+
+fn findFile(candidates: Array<String>, names: Array<String>): String? {
+    let ci = 0;
+    while ci < candidates.length() {
+        let dir = candidates[ci];
+        let ni = 0;
+        while ni < names.length() {
+            let path = joinPath(dir, names[ni]);
+            if fs.isFile(path) {
+                return path;
+            }
+            ni = ni + 1;
+        }
+        ci = ci + 1;
+    }
+    return null;
+}
+
+fn findLibFile(candidates: Array<String>, name: String, target: Target): String? {
+    let names: Array<String> = ["lib" + name + ".a"];
+    let o: ObjectFormat = target.object;
+    if o == ObjectFormat.MachO {
+        names.push("lib" + name + ".tbd");
+    }
+    let osName: Os = target.os;
+    if osName == Os.Windows {
+        names.push("lib" + name + ".lib");
+        names.push(name + ".lib");
+    }
+    return findFile(candidates, names);
+}
+
+fn findBuiltinsFile(candidates: Array<String>, target: Target): String? {
+    let name = BUILTINS_PREFIX + target.arch.asStr() + ".a";
+    return findFile(candidates, [name]);
+}
+
+fn pushCandidate(out: Array<String>, root: String, rel: String): Void {
+    let path = rel == ""? root: joinPath(root, rel);
+    if fs.isDir(path) && !containsString(out, path) {
+        out.push(path);
+    }
+}
+
+fn candidateDirs(roots: Array<String>, target: Target): Array<String> {
+    let out: Array<String> = [];
+    let ri = 0;
+    while ri < roots.length() {
+        let root = roots[ri];
+        pushCandidate(out, root, "");
+        pushCandidate(out, root, "lib/rustlib/" + target.triple + "/lib");
+        pushCandidate(out, root, "lib");
+        pushCandidate(out, root, "lib64");
+        pushCandidate(out, root, "usr/lib");
+        pushCandidate(out, root, "usr/lib64");
+        pushCandidate(out, root, "lib/" + target.triple);
+        pushCandidate(out, root, "usr/lib/" + target.triple);
+        let osName: Os = target.os;
+        if osName == Os.Linux {
+            let arch = target.arch.asStr();
+            let l: Libc = target.libc;
+            let env = l == Libc.Musl? "musl": (l == Libc.Glibc? "gnu": target.env.asStr());
+            pushCandidate(out, root, "usr/lib/" + arch + "-linux-" + env);
+            pushCandidate(out, root, "lib/" + arch + "-linux-" + env);
+            pushCandidate(out, root, "usr/lib/" + arch + "-linux-" + env + "/lib");
+        }
+        pushCandidate(out, root, "ucrt64/lib");
+        pushCandidate(out, root, "mingw64/lib");
+        pushCandidate(out, root, "usr/ucrt64/lib");
+        pushCandidate(out, root, "usr/mingw64/lib");
+        pushCandidate(out, root, "usr/lib/clang");
+        let bases: Array<String> = ["lib/clang", "usr/lib/clang"];
+        let bi = 0;
+        while bi < bases.length() {
+            let base = bases[bi];
+            let clang = joinPath(root, base);
+            let entriesRes = fs.readDir(clang);
+            if entriesRes.isErr() {
+                bi = bi + 1;
+                continue;
+            }
+            let versions = entriesRes.unwrap();
+            let vi = 0;
+            while vi < versions.length() {
+                let version = versions[vi];
+                let vpath = joinPath(clang, version);
+                if fs.isDir(vpath) {
+                    let subs: Array<String> = ["lib/linux", "lib", "lib/windows", "lib/darwin"];
+                    let si = 0;
+                    while si < subs.length() {
+                        pushCandidate(out, root, base + "/" + version + "/" + subs[si]);
+                        si = si + 1;
+                    }
+                }
+                vi = vi + 1;
+            }
+            bi = bi + 1;
+        }
+        ri = ri + 1;
+    }
+    return out;
+}
+
+fn discoverCrt(candidates: Array<String>, target: Target, stager: Stager): CrtPair throws {
+    let l: Libc = target.libc;
+    if l == Libc.None {
+        return new CrtPair([], []);
+    }
+    let crt: Array<CrtGroup> = [];
+    let crtEnd: Array<CrtGroup> = [];
+
+    let staticStart: Array<String>;
+    if l == Libc.Musl {
+        staticStart = longestAny(candidates, [["crt1.o", "crti.o", "crtbegin.o"], ["crt1.o", "crti.o"]]);
+    } else {
+        staticStart = longestAny(candidates, [["crt1.o", "crti.o", "crtbeginT.o"], ["crt1.o", "crti.o", "crtbegin.o"], ["crt1.o", "crti.o"]]);
+    }
+
+    let o: ObjectFormat = target.object;
+    if o == ObjectFormat.Elf {
+        stageCrt(crt, crtEnd, stager, "static", candidates, staticStart, ["crtend.o", "crtn.o"]);
+        stageCrt(crt, crtEnd, stager, "dynpie", candidates, longestPrefix(candidates, ["Scrt1.o", "crti.o", "crtbeginS.o"]), ["crtendS.o", "crtn.o"]);
+        stageCrt(crt, crtEnd, stager, "staticpie", candidates, longestPrefix(candidates, ["rcrt1.o", "crti.o", "crtbeginS.o"]), ["crtendS.o", "crtn.o"]);
+    } else if o == ObjectFormat.Coff {
+        stageCrt(crt, crtEnd, stager, "static", candidates, longestPrefix(candidates, ["crt2.o", "crtbegin.o"]), ["crtend.o"]);
+    } else if o == ObjectFormat.MachO {
+        stageCrt(crt, crtEnd, stager, "static", candidates, longestPrefix(candidates, ["crt1.o"]), []);
+    }
+    sortInPlaceBy(crt, (a: CrtGroup, b: CrtGroup): Int => compareStrings(a.mode, b.mode));
+    sortInPlaceBy(crtEnd, (a: CrtGroup, b: CrtGroup): Int => compareStrings(a.mode, b.mode));
+    return new CrtPair(crt, crtEnd);
+}
+
+fn stageCrt(crt: Array<CrtGroup>, crtEnd: Array<CrtGroup>, stager: Stager, mode: String, candidates: Array<String>, start: Array<String>, endNames: Array<String>): Void throws {
+    if start.length() == 0 {
+        return;
+    }
+    let staged: Array<String> = [];
+    let i = 0;
+    while i < start.length() {
+        staged.push(stager.stage(start[i]));
+        i = i + 1;
+    }
+    crt.push(new CrtGroup(mode, staged));
+
+    let end = longestEnd(candidates, endNames);
+    if end.length() > 0 {
+        let stagedEnd: Array<String> = [];
+        let j = 0;
+        while j < end.length() {
+            stagedEnd.push(stager.stage(end[j]));
+            j = j + 1;
+        }
+        crtEnd.push(new CrtGroup(mode, stagedEnd));
+    }
+}
+
+fn longestAny(candidates: Array<String>, sets: Array<Array<String>>): Array<String> {
+    let best: Array<String> = [];
+    let i = 0;
+    while i < sets.length() {
+        let prefix = longestPrefix(candidates, sets[i]);
+        if prefix.length() > best.length() {
+            best = prefix;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn longestEnd(candidates: Array<String>, names: Array<String>): Array<String> {
+    if names.length() == 0 {
+        return[];
+    }
+    let full: Array<String> = [];
+    let all = true;
+    let i = 0;
+    while i < names.length() {
+        let found = findFile(candidates, [names[i]]);
+        if found == null {
+            all = false;
+        } else {
+            full.push(found as String);
+        }
+        i = i + 1;
+    }
+    if all {
+        return full;
+    }
+    let last = findFile(candidates, [names[names.length() - 1]]);
+    if last == null {
+        return[];
+    }
+    return[last as String];
+}
+
+fn longestPrefix(candidates: Array<String>, names: Array<String>): Array<String> {
+    if names.length() == 0 {
+        return[];
+    }
+    let take = names.length();
+    while take >= 1 {
+        let paths: Array<String> = [];
+        let all = true;
+        let i = 0;
+        while i < take {
+            let found = findFile(candidates, [names[i]]);
+            if found == null {
+                all = false;
+                i = take;
+            } else {
+                paths.push(found as String);
+                i = i + 1;
+            }
+        }
+        if all {
+            return paths;
+        }
+        take = take - 1;
+    }
+    return[];
+}
+
+fn indentOf(depth: Int): String {
+    return "  ".repeat(depth);
+}
+
+fn optText(value: String?): String {
+    if value == null {
+        return "null";
+    }
+    return quotedJsonString(value ?? "");
+}
+
+fn prettyStringList(xs: Array<String>, depth: Int): String {
+    if xs.length() == 0 {
+        return "[]";
+    }
+    let parts: Array<String> = ["["];
+    let i = 0;
+    while i < xs.length() {
+        parts.push((i == 0? "\n": ",\n") + indentOf(depth + 1) + quotedJsonString(xs[i]));
+        i = i + 1;
+    }
+    parts.push("\n" + indentOf(depth) + "]");
+    return parts.join("");
+}
+
+fn prettyCpuObject(cpu: CpuSpec, depth: Int): String {
+    let d1 = indentOf(depth + 1);
+    let parts: Array<String> = [];
+    parts.push("\{\n");
+    parts.push(d1 + "\"features\": " + quotedJsonString(cpu.features) + ",\n");
+    parts.push(d1 + "\"model\": " + quotedJsonString(cpu.model) + "\n");
+    parts.push(indentOf(depth) + "}");
+    return parts.join("");
+}
+
+fn prettyCrtGroups(groups: Array<CrtGroup>, depth: Int): String {
+    if groups.length() == 0 {
+        return "\{}";
+    }
+    let d1 = indentOf(depth + 1);
+    let parts: Array<String> = [];
+    parts.push("\{\n");
+    let i = 0;
+    while i < groups.length() {
+        parts.push((i == 0? "": ",\n") + d1 + quotedJsonString(groups[i].mode) + ": " + prettyStringList(groups[i].paths, depth + 1));
+        i = i + 1;
+    }
+    parts.push("\n" + indentOf(depth) + "}");
+    return parts.join("");
+}
+
+fn prettyLibs(entries: Array<LibEntry>, depth: Int): String {
+    if entries.length() == 0 {
+        return "\{}";
+    }
+    let d1 = indentOf(depth + 1);
+    let parts: Array<String> = [];
+    parts.push("\{\n");
+    let i = 0;
+    while i < entries.length() {
+        parts.push((i == 0? "": ",\n") + d1 + quotedJsonString(entries[i].name) + ": " + optText(entries[i].file));
+        i = i + 1;
+    }
+    parts.push("\n" + indentOf(depth) + "}");
+    return parts.join("");
+}
+
+fn prettyLinkObject(search: Array<String>, crt: Array<CrtGroup>, crtEnd: Array<CrtGroup>, libs: Array<LibEntry>, builtins: String?, runtimeName: String?, depth: Int): String {
+    let d1 = indentOf(depth + 1);
+    let parts: Array<String> = [];
+    parts.push("\{\n");
+    parts.push(d1 + "\"builtins\": " + optText(builtins) + ",\n");
+    parts.push(d1 + "\"crt\": " + prettyCrtGroups(crt, depth + 1) + ",\n");
+    parts.push(d1 + "\"crt_end\": " + prettyCrtGroups(crtEnd, depth + 1) + ",\n");
+    parts.push(d1 + "\"libs\": " + prettyLibs(libs, depth + 1) + ",\n");
+    parts.push(d1 + "\"runtime\": " + optText(runtimeName) + ",\n");
+    parts.push(d1 + "\"search\": " + prettyStringList(search, depth + 1) + "\n");
+    parts.push(indentOf(depth) + "}");
+    return parts.join("");
+}
+
+fn prettyRuntimeObject(abi: Int, file: String, sha256: String?, depth: Int): String {
+    let d1 = indentOf(depth + 1);
+    let parts: Array<String> = [];
+    parts.push("\{\n");
+    parts.push(d1 + "\"abi\": " + abi.toString() + ",\n");
+    parts.push(d1 + "\"file\": " + quotedJsonString(file) + ",\n");
+    parts.push(d1 + "\"sha256\": " + optText(sha256) + "\n");
+    parts.push(indentOf(depth) + "}");
+    return parts.join("");
+}
+
+fn prettyIntegrityObject(algorithm: String, digest: String, depth: Int): String {
+    let d1 = indentOf(depth + 1);
+    let parts: Array<String> = [];
+    parts.push("\{\n");
+    parts.push(d1 + "\"algorithm\": " + quotedJsonString(algorithm) + ",\n");
+    parts.push(d1 + "\"digest\": " + quotedJsonString(digest) + "\n");
+    parts.push(indentOf(depth) + "}");
+    return parts.join("");
+}
+
+fn buildManifestText(target: Target, search: Array<String>, crt: Array<CrtGroup>, crtEnd: Array<CrtGroup>, libs: Array<LibEntry>, builtins: String?, runtimeName: String, runtimeSha: String, abi: Int, loader: String?, kernelMin: String?, glibcBaseline: String?, prelude: String, digest: String): String {
+    let d1 = indentOf(1);
+    let parts: Array<String> = [];
+    parts.push("\{\n");
+    parts.push(d1 + "\"arch\": " + quotedJsonString(target.arch.asStr()) + ",\n");
+    parts.push(d1 + "\"capabilities\": " + prettyStringList(target.capabilities, 1) + ",\n");
+    parts.push(d1 + "\"cpu\": " + prettyCpuObject(target.cpu, 1) + ",\n");
+    parts.push(d1 + "\"endian\": " + quotedJsonString(target.endian.asStr()) + ",\n");
+    parts.push(d1 + "\"env\": " + quotedJsonString(target.env.asStr()) + ",\n");
+    parts.push(d1 + "\"glibc_baseline\": " + optText(glibcBaseline) + ",\n");
+    parts.push(d1 + "\"integrity\": " + prettyIntegrityObject(INTEGRITY_ALGORITHM, digest, 1) + ",\n");
+    parts.push(d1 + "\"kernel_min\": " + optText(kernelMin) + ",\n");
+    parts.push(d1 + "\"libc\": " + quotedJsonString(target.libc.asStr()) + ",\n");
+    parts.push(d1 + "\"link\": " + prettyLinkObject(search, crt, crtEnd, libs, builtins, runtimeName, 1) + ",\n");
+    parts.push(d1 + "\"loader\": " + optText(loader) + ",\n");
+    parts.push(d1 + "\"object\": " + quotedJsonString(target.object.asStr()) + ",\n");
+    parts.push(d1 + "\"os\": " + quotedJsonString(target.os.asStr()) + ",\n");
+    parts.push(d1 + "\"pointer_width\": " + target.pointerWidth.toString() + ",\n");
+    parts.push(d1 + "\"prelude\": " + quotedJsonString(prelude) + ",\n");
+    parts.push(d1 + "\"runtime\": " + prettyRuntimeObject(abi, runtimeName, runtimeSha, 1) + ",\n");
+    parts.push(d1 + "\"target\": " + quotedJsonString(target.triple) + ",\n");
+    parts.push(d1 + "\"tier\": " + tierNumber(target.tier).toString() + ",\n");
+    parts.push(d1 + "\"version\": " + PACK_VERSION.toString() + "\n");
+    parts.push("}");
+    return parts.join("");
+}

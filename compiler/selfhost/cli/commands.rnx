@@ -947,7 +947,7 @@ fn targetDescriptors(): Array<TargetRow> {
         new TargetRow("aarch64-unknown-linux-gnu", "2", "elf", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
         new TargetRow("aarch64-unknown-linux-musl", "2", "elf", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
         new TargetRow("aarch64-unknown-none", "3", "elf", ["alloc", "hardware"]),
-        new TargetRow("wasm32-unknown-wasi", "3", "wasm", ["alloc", "console", "clock", "random", "fs"]),
+        new TargetRow("wasm32-unknown-wasi", "3", "wasm", ["alloc", "console", "clock", "random", "fs", "threads"]),
         new TargetRow("x86_64-apple-darwin", "2", "macho", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
         new TargetRow("x86_64-pc-windows-gnu", "2", "coff", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
         new TargetRow("x86_64-unknown-linux-gnu", "1", "elf", ["alloc", "console", "clock", "random", "fs", "net-client", "sockets", "listen-host", "dns", "process", "threads", "c-ffi", "raw-pointers", "native-host", "process-exit"]),
