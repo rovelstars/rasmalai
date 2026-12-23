@@ -1,0 +1,51 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+fn make(id: Int): Probe {
+    return new Probe(id);
+}
+fn observe(): Void {
+    println!(counter(0));
+}
+fn use(x: Probe): Void {
+    if x.id < 0 {
+        observe();
+    }
+}
+fn alias(x: Probe): Void {
+    let outer = make(2);
+    if x.id > 0 {
+        let borrowed = x;
+        let inner = outer;
+        use(borrowed);
+        use(inner);
+        observe();
+    }
+    use(x);
+    use(outer);
+    observe();
+    outer = make(3);
+    observe();
+}
+fn probe(): Void {
+    let x = make(1);
+    alias(x);
+}
+fn Main(): Int {
+    probe();
+    observe();
+    return 0;
+}

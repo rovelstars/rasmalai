@@ -170,6 +170,31 @@ test fn checkedObjectMoveNeedsExclusiveSuccessBlock() {
     assert(containsText(r.error, "Call(throwing)"), r.error);
 }
 
+test fn objectCopiesRequireOwnershipProof() {
+    let ty = LirType.Obj("Pt");
+    let copy = Instr.Copy(sp(), 1, 0);
+    let m = new Module();
+    m.functions.push(mkFn("Main", 1, [new Block([], Terminator.Ret([]))]));
+    m.functions.push(new Function("copyLocal", [ty], [ty], LirType.Void, false, false, false, false, false, [], false, "", 0, null, [ty, ty], [new Block([copy], Terminator.Ret([]))]));
+    let r = emitModule(m);
+    assert(!r.ok, "a borrowed copy without a retain fact must fail loudly");
+    assert(containsText(r.error, "E108: codegen: deferred instruction Copy"), r.error);
+
+    let returned = new Module();
+    returned.functions.push(mkFn("Main", 1, [new Block([], Terminator.Ret([]))]));
+    returned.functions.push(new Function("copyReturn", [ty], [ty], ty, false, false, false, false, false, [], false, "", 0, null, [ty, ty], [new Block([copy], Terminator.Ret([1]))]));
+    let rr = emitModule(returned);
+    assert(!rr.ok, "returning a retained copy needs the terminal Retain");
+    assert(containsText(rr.error, "E108: codegen: deferred instruction Ret(object result)"), rr.error);
+
+    let cast = new Module();
+    cast.functions.push(mkFn("Main", 1, [new Block([], Terminator.Ret([]))]));
+    cast.functions.push(new Function("castReturn", [ty], [ty], ty, false, false, false, false, false, [], false, "", 0, null, [ty, ty], [new Block([Instr.Cast(sp(), 1, 0)], Terminator.Ret([1]))]));
+    let rc = emitModule(cast);
+    assert(!rc.ok, "object Cast is still deferred");
+    assert(containsText(rc.error, "E108: codegen: deferred instruction Cast"), rc.error);
+}
+
 test fn throwingDeferBodyNeedsErrorEdge() {
     let m = new Module();
     let cd = CallData.withErr(sp(), [], 1, CallTarget.Fn(0), []);

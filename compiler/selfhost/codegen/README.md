@@ -146,7 +146,7 @@ landed is a loud `E108` naming the instruction and its class.
 | --- | --- | --- |
 | Const Int/UInt/Bool/Null/Str | T | landed |
 | Const Float | M | landed for F32/F64 bits |
-| Copy, Cast (scalar, same-width) | T | landed; object `Copy` supported for proven fresh call moves; other heap/Any/float-width copies deferred (M) |
+| Copy, Cast (scalar, same-width) | T | landed; object `Copy` supports proven fresh call moves and retaining copies from direct locals; other heap/Any/float-width copies deferred (M) |
 | Arith int Add/Sub/Mul/BitAnd/BitOr/BitXor/Shl/Shr/Zshr | T | landed |
 | Arith Div/Mod int + unsigned | T | landed with LLVM zero/overflow semantics |
 | Fma, Convert | M | landed for scalar float widths and signed/unsigned 64-bit integer conversions |
@@ -168,7 +168,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Call Value, Call Dyn, Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
-| Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter, `Release` for owned catch bindings, tracked object slots and proven discards; general ARC dispatch deferred |
+| Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots and proven discards; general ARC dispatch deferred |
 | ArrayNew/Push/Pop/Len/Get/Set | R | deferred |
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
@@ -270,10 +270,26 @@ ELF `section` and power-of-two `align` are honored.
    cases observe that the original owner survives the caller's releases
    and that its final release destroys the object once.
 
+   A direct object `Copy` into a non-parameter local may retain a borrowed
+   parameter or a tracked fresh slot. `releaseOldSites` must report retain
+   at `(block, instruction)` and an overwrite record for the destination.
+   If that record says the old value is owned, the emitter retains the
+   source before releasing the old value. The new slot is tracked for
+   explicit scope drops and exit cleanup; the source slot is unchanged.
+   Writes through defers to either slot and chains of retained copies are
+   deferred. A retained-copy local may return if its block ends with
+   `Retain` of that same slot with `local=false`. The copy already
+   acquired the share, so this return transfers it without another
+   runtime retain. The `arc_copy_*` cases cover borrowed and fresh
+   sources, inner-block release, both overwrite forms, and return
+   through a local.
+
    The staged CLI classifier still routes heap call results and heap
-   copies away from this emitter. Retaining and alias copies, checked
-   calls with object arguments, indirect writes and heap field ARC
-   remain deferred.
+   copies away from this emitter. Copies without the retain or move
+   proof, object casts, retaining copies of untracked call temporaries,
+   retained-copy returns without a terminal retain (including the
+   surveyed fresh-source return), checked calls with object arguments,
+   indirect writes and heap field ARC remain deferred.
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
 
