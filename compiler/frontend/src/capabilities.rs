@@ -1405,14 +1405,32 @@ impl<'a> Analyzer<'a> {
                 }
             };
             match captured {
-                Some(record) => frame.findings.push(MemoFinding {
-                    capability: capability.clone(),
-                    is_delegated,
-                    is_dynamic,
-                    file: f,
-                    span,
-                    record,
-                }),
+                // Findings are flattened transitively into summaries, so the
+                // same sink reached through repeated calls would multiply
+                // into a summary on every level and replay would charge per
+                // duplicate. Trace recording already keeps only the first
+                // finding per key, so keep only the first here too.
+                Some(record) => {
+                    let is_sink = matches!(record, MemoRecord::Sink { .. });
+                    let dup = frame.findings.iter().any(|x| {
+                        x.file == f
+                            && x.capability == capability
+                            && x.span.start == span.start
+                            && x.is_delegated == is_delegated
+                            && x.is_dynamic == is_dynamic
+                            && matches!(x.record, MemoRecord::Sink { .. }) == is_sink
+                    });
+                    if !dup {
+                        frame.findings.push(MemoFinding {
+                            capability: capability.clone(),
+                            is_delegated,
+                            is_dynamic,
+                            file: f,
+                            span,
+                            record,
+                        });
+                    }
+                }
                 None => frame.valid = false,
             }
         }
@@ -2361,12 +2379,28 @@ fn enter_fn_memoized(
         memo.get(&key).cloned()
     };
     if let Some(summary) = cached {
-        let valid = stack[..above_len]
-            .iter()
-            .all(|item| summary.attempted.contains(item) == summary.above.contains(item))
-            && summary.above.iter().all(|item| {
-                summary.attempted.contains(item) == stack[..above_len].contains(item)
-            });
+        // A summary can be replayed exactly when the ancestors that blocked
+        // recursion during capture would block the same way now: the call
+        // targets attempted in the subtree that were on the stack then must
+        // be the ones on the stack now. Ancestors never attempted in the
+        // subtree cannot affect the walk, so they must not invalidate reuse;
+        // requiring them to be attempted forced full re-walks of recursive
+        // descent visitors on the selfhosted driver graph.
+        let mut valid = true;
+        for item in summary.above.iter().filter(|i| summary.attempted.contains(*i)) {
+            if !stack[..above_len].contains(item) {
+                valid = false;
+                break;
+            }
+        }
+        if valid {
+            for item in &stack[..above_len] {
+                if summary.attempted.contains(item) && !summary.above.contains(item) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
         if valid {
             // Fuel bounds work performed. A replay re-records the captured
             // findings only, so charge per finding replayed, not the cost of
@@ -3965,5 +3999,49 @@ mod tests {
         src.push_str("private fn level10(): Int {\n    leaf();\n    leaf();\n    return 0;\n}\n");
         src.push_str("fn Main(): Int {\n    level0();\n    level0();\n    return 0;\n}\n");
         assert_eq!(caps(&src), vec!["fs:read:/tmp/leaf.txt".to_string()]);
+    }
+
+    #[test]
+    fn memo_summary_reused_under_different_non_attempted_ancestors() {
+        let mut src = String::from("private fn big(p: String): Int {\n    File.readText(p);\n");
+        for i in 0..400 {
+            src.push_str(&format!("    let pad{i} = {i};\n"));
+        }
+        src.push_str("    return 0;\n}\n");
+        for i in 0..100 {
+            src.push_str(&format!("private fn w{i}(p: String): Int {{\n    return big(p);\n}}\n"));
+        }
+        src.push_str("fn Main(p: String): Int {\n");
+        for i in 0..100 {
+            src.push_str(&format!("    w{i}(p);\n"));
+        }
+        src.push_str("    return 0;\n}\n");
+        let module =
+            crate::parser::Parser::parse_module(&src).unwrap_or_else(|e| panic!("parse: {e}"));
+        let report = analyze_with_fuel(&module, &src, "pkg.rnx", 100_000)
+            .unwrap_or_else(|e| panic!("analysis failed: {e}"));
+        assert_eq!(report.capabilities, vec![Capability::FsDelegated]);
+    }
+
+    #[test]
+    fn memo_summaries_do_not_multiply_duplicate_findings() {
+        let mut src = String::from(
+            "private fn leaf(): Int {\n    File.readText(\"/tmp/leaf.txt\");\n    return 0;\n}\n",
+        );
+        for i in (0..17).rev() {
+            src.push_str(&format!(
+                "private fn level{i}(): Int {{\n    level{}();\n    level{}();\n    level{}();\n    return 0;\n}}\n",
+                i + 1,
+                i + 1,
+                i + 1
+            ));
+        }
+        src.push_str("private fn level17(): Int {\n    leaf();\n    leaf();\n    leaf();\n    return 0;\n}\n");
+        src.push_str("fn Main(): Int {\n    level0();\n    level0();\n    return 0;\n}\n");
+        let module =
+            crate::parser::Parser::parse_module(&src).unwrap_or_else(|e| panic!("parse: {e}"));
+        let report = analyze_with_fuel(&module, &src, "pkg.rnx", 50_000)
+            .unwrap_or_else(|e| panic!("analysis failed: {e}"));
+        assert_eq!(report.capabilities, vec![Capability::FsRead("/tmp/leaf.txt".to_string())]);
     }
 }
