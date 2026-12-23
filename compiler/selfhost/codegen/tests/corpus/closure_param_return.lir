@@ -1,0 +1,44 @@
+module
+fn 0 name=idC params=[closure] sig_params=[closure] ret=closure throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[closure]
+ block 0:
+  Retain span=0..0 obj=%0 local=false
+  term Ret [%0]
+fn 1 name=closure0 params=[i64] sig_params=[i64] ret=i64 throws=false unsafe=false self=false pub=false closure=true features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%1 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%0 rhs=%1
+  term Ret [%2]
+fn 2 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[closure,closure,closure,i64,i64,i64,str,i64,i64,i64]
+ block 0:
+  ClosureNew span=0..0 dst=%0 func=1 captures=[] decay=false decay_this=false
+  Call span=0..0 dsts=[%1] err=- target=Fn(0) args=[%0]
+  Copy span=0..0 dst=%2 src=%1
+  Const span=0..0 dst=%3 lit=Int(10)
+  Call span=0..0 dsts=[%4] err=- target=Value(%2) args=[%3]
+  Const span=0..0 dst=%5 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%4]
+  Const span=0..0 dst=%6 lit=Str("\n")
+  Const span=0..0 dst=%7 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%8 lhs=%6 rhs=%7
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%8,%5]
+  Const span=0..0 dst=%3 lit=Int(20)
+  Call span=0..0 dsts=[%4] err=- target=Value(%0) args=[%3]
+  Const span=0..0 dst=%5 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%4]
+  Const span=0..0 dst=%6 lit=Str("\n")
+  Const span=0..0 dst=%7 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%8 lhs=%6 rhs=%7
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%8,%5]
+  Release span=0..0 obj=%2 local=false
+  Release span=0..0 obj=%0 local=false
+  Const span=0..0 dst=%9 lit=Int(0)
+  term Ret [%9]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

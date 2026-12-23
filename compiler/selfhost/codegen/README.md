@@ -175,7 +175,7 @@ landed is a loud `E108` naming the instruction and its class.
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
-| ClosureNew | M | deferred |
+| ClosureNew | M | landed for Int/Bool/String/closure captures; indirect calls via `rnx_closure_invoke_many` with registration in `__rnx_closure_init` |
 | Defer, RunDefers | M | landed for nested straight-line bodies; checked calls and terminating bodies fail with `E108` |
 | Assert, Panic | R | deferred (LLVM routes these through builtins) |
 | Switch | M | landed for integer, enum, `Is`, and integer `Range` arms |
@@ -255,6 +255,24 @@ typed ArrayPop lowering) stay loud. The staged CLI accepts these
 scalar- and String-array local and signature candidates and uses the
 emitter's ownership proof before assembling or linking them; array
 signatures with unadmitted element kinds still use the host seam.
+
+Closures follow the runtime box ABI. `ClosureNew` calls
+`rnx_closure_new` with the function index as the closure tag (the
+AOT epoch is zero, so the tag is the index), retains each heap
+capture, and stores it with `rnx_closure_set`; the box is tracked
+as `HEAP_BOX`, so tracked release runs the runtime capture
+destructors. Indirect calls go through `rnx_closure_invoke_many`
+with the explicit arguments on the stack; captures follow them in
+the callee signature, matching the builder layout. Every closure
+function is registered with `rnx_closure_register` from
+`__rnx_closure_init`. Capture types admitted are Int, I8, Bool,
+String and closure (the tag set LLVM accepts without descriptors);
+float, object, array, Any and decayed-this captures stay loud, as
+do checked indirect calls (both stock backends print the thrown
+value as uncaught instead of reaching the handler), generic
+closures, and closures in defer bodies. Closure arguments borrow
+like array arguments; closure results and returns follow the fresh
+move/discard and terminal-retain rules above.
 
 ## Tests
 

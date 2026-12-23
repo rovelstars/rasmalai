@@ -30,6 +30,8 @@ import {
     Lit,
     CallData,
     CallTarget,
+    ArithOp,
+    NumKind,
     unknownSpan
 } from "../../lir/lib";
 
@@ -504,6 +506,48 @@ test fn spawnArrayCallReachesLink() {
     let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
     assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "array call reaches link: " + out.code.toString() + " " + out.stderr);
     assert(!fs.exists(reqPath), "array call build emits no seam request");
+}
+
+test fn spawnClosureClassificationUsesEmitterProof() {
+    let sp = unknownSpan();
+    let cloBlk = new Block([
+        Instr.Arith(sp, ArithOp.Add, NumKind.Int, 2, 0, 1)], Terminator.Ret([2]));
+        let cloFn = new Function("closure0", [LirType.I64, LirType.I64], [LirType.I64, LirType.I64], LirType.I64, false, false, false, false, true, [], false, "", 0, null, [LirType.I64, LirType.I64, LirType.I64], [cloBlk]);
+        let mainBlk = new Block([
+            Instr.ClosureNew(sp, 0, 1, [1], false, false),
+            Instr.Const(sp, 2, Lit.Int(2)),
+            Instr.Call(new CallData(sp, [3], null, CallTarget.Value(0), [2])),
+            Instr.Release(sp, 0, false)], Terminator.Ret([3]));
+            let m = new Module();
+            m.functions.push(new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.Closure, LirType.I64, LirType.I64, LirType.I64], [mainBlk]));
+            m.functions.push(cloFn);
+            assert(classifyModule(m) == "", "closure creation and indirect call admitted: " + classifyModule(m));
+            let decayBlk = new Block([
+                Instr.ClosureNew(sp, 0, 1, [1], false, true)], Terminator.Ret([1]));
+                let decayMod = new Module();
+                decayMod.functions.push(new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.Closure, LirType.I64], [decayBlk]));
+                decayMod.functions.push(cloFn);
+                assert(classifyModule(decayMod) == "ClosureNew in fn Main", "decayed this capture rejection: " + classifyModule(decayMod));
+}
+
+test fn spawnClosureReachesLink() {
+    let dir = scratchDir("spawnclosure");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn ApplyC(f: fn(Int): Int, x: Int): Int \{\n    return f(x);\n}\nfn Main(): Int \{\n    let base = 40;\n    let h = (x: Int) => x + base;\n    return ApplyC(h, 2);\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "closure reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "closure build emits no seam request");
+}
+
+test fn spawnObjCaptureKeepsCore1Seam() {
+    let dir = scratchDir("spawnobjcap");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "class Holder \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nfn Main(): Int \{\n    let p = new Holder(3);\n    let h = (x: Int) => x + p.id;\n    return h(1);\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "object capture keeps seam: " + out.code.toString() + " " + out.stderr);
+    assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "object capture request keeps codegen shape");
 }
 
 test fn spawnNestedArrayKeepsCore1Seam() {

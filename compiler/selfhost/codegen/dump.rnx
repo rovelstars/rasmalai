@@ -633,6 +633,9 @@ class DumpParser {
         if text.startsWith("ObjNew ") {
             return Instr.ObjNew(sp, dst, parseIntSigned(fieldAfter(text, "class=")), parseIntSigned(fieldAfter(text, "size=")));
         }
+        if text.startsWith("ClosureNew ") {
+            return Instr.ClosureNew(sp, dst, parseIntSigned(fieldAfter(text, "func=")), this.parseLocalList(bracketContent(text, "captures=")), fieldAfter(text, "decay=") == "true", fieldAfter(text, "decay_this=") == "true");
+        }
         if text.startsWith("EnumTag ") {
             return Instr.EnumTag(sp, dst, localNum(fieldAfter(text, "scrut=")));
         }

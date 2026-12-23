@@ -1,0 +1,11 @@
+fn idC(f: fn(Int): Int): fn(Int): Int {
+    return f;
+}
+
+fn Main(): Int {
+    let h = (x: Int) => x + 1;
+    let r = idC(h);
+    println!(r(10));
+    println!(h(20));
+    return 0;
+}

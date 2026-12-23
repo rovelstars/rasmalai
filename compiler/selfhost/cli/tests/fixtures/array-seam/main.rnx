@@ -41,3 +41,27 @@ fn CallMain(): Int {
     let result = MakeArr();
     return SumArr(result) + SumArr([1, 1]);
 }
+
+fn ApplyC(f: fn(Int): Int, x: Int): Int {
+    return f(x);
+}
+
+fn ClosureMain(): Int {
+    let base = 40;
+    let h = (x: Int) => x + base;
+    return ApplyC(h, 2);
+}
+
+class Holder {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {}
+}
+
+fn ObjCapMain(): Int {
+    let p = new Holder(3);
+    let h = (x: Int) => x + p.id;
+    return h(1);
+}

@@ -1,0 +1,11 @@
+fn apply(f: fn(Int): Int, x: Int): Int {
+    return f(x);
+}
+
+fn Main(): Int {
+    let base = 5;
+    let h = (x: Int) => x + base;
+    println!(apply(h, 10));
+    println!(h(20));
+    return 0;
+}

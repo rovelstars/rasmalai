@@ -724,6 +724,22 @@ fn hasStringArrayLocal(f: Function): Bool {
     return false;
 }
 
+fn closureLocal(f: Function, slot: Int): Bool {
+    let ty = localTy(f, slot);
+    return ty != null && lirTypeTag(ty as LirType) == TAG_CLOSURE;
+}
+
+fn hasClosureLocals(m: Module): Bool {
+    for f in m.functions {
+        for ty in f.locals {
+            if lirTypeTag(ty) == TAG_CLOSURE {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn hasArrayLocals(m: Module): Bool {
     for f in m.functions {
         for ty in f.locals {
@@ -770,6 +786,9 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
             return "";
         }
         if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_STR && lirTypeEq(dt as LirType, st as LirType) && hasStringArrayLocal(f) {
+            return "";
+        }
+        if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_CLOSURE && lirTypeEq(dt as LirType, st as LirType) {
             return "";
         }
         if dt != null && st != null && isHeapTy(dt as LirType) {
@@ -897,8 +916,23 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
             return "SetFieldByName heap value in fn " + f.name;
         }
         return "";
-        case.ClosureNew(_, _, _, _, _, _):
-        return "ClosureNew in fn " + f.name;
+        case.ClosureNew(_, _, _, captures, _, decayThis):
+        if inDefer || decayThis {
+            return "ClosureNew in fn " + f.name;
+        }
+        let cci = 0;
+        while cci < captures.length() {
+            let ct = localTy(f, captures[cci]);
+            if ct == null {
+                return "ClosureNew in fn " + f.name;
+            }
+            let tag = lirTypeTag(ct as LirType);
+            if tag != TAG_I64 && tag != TAG_I8 && tag != TAG_BOOL && tag != TAG_STR && tag != TAG_CLOSURE {
+                return "ClosureNew capture in fn " + f.name;
+            }
+            cci = cci + 1;
+        }
+        return "";
         case.Call(call):
         if call.dsts.length() > 1 {
             return "Call multi-dst in fn " + f.name;
@@ -923,13 +957,16 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
             case.Dyn(_, _):
             return "Call Dyn in fn " + f.name;
             case.Value(_):
-            return "Call Value in fn " + f.name;
+            if throwing {
+                return "Call Value throwing in fn " + f.name;
+            }
+            pass;
             case.Foreign(_, _):
             return "Call Foreign in fn " + f.name;
         }
         let di = 0;
         while di < call.dsts.length() {
-            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) {
+            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) {
                 return "Call heap result in fn " + f.name;
             }
             di = di + 1;
@@ -1043,14 +1080,14 @@ fn classifyModuleShape(m: Module): String {
         sigTypes.push(f.ret);
         let ti = 0;
         while ti < sigTypes.length() {
-            if isSigBlockedTy(sigTypes[ti]) && !isAdmittedArrayTy(sigTypes[ti]) {
+            if isSigBlockedTy(sigTypes[ti]) && !isAdmittedArrayTy(sigTypes[ti]) && lirTypeTag(sigTypes[ti]) != TAG_CLOSURE {
                 return "unsupported signature type in fn `" + f.name + "`";
             }
             ti = ti + 1;
         }
         ti = 0;
         while ti < f.locals.length() {
-            if isSigBlockedTy(f.locals[ti]) && !isAdmittedArrayTy(f.locals[ti]) {
+            if isSigBlockedTy(f.locals[ti]) && !isAdmittedArrayTy(f.locals[ti]) && lirTypeTag(f.locals[ti]) != TAG_CLOSURE {
                 return "unsupported local type in fn `" + f.name + "`";
             }
             ti = ti + 1;
@@ -1096,7 +1133,7 @@ fn classifyModuleShape(m: Module): String {
 
 fn classifyModule(m: Module): String {
     let reason = classifyModuleShape(m);
-    if reason.length() != 0 || !hasArrayLocals(m) {
+    if reason.length() != 0 || (!hasArrayLocals(m) && !hasClosureLocals(m)) {
         return reason;
     }
     return emitEntryModule(m, m.functions[0].name).error;
@@ -1144,7 +1181,7 @@ fn attemptStagedBuild(entryPath: String, entryName: String, archivePath: String,
     }
     let emitted = emitEntryModule(module, entryName);
     if !emitted.ok {
-        if hasArrayLocals(module) {
+        if hasArrayLocals(module) || hasClosureLocals(module) {
             return notAttempted();
         }
         let errText = emitted.error;

@@ -1,0 +1,7 @@
+fn Main(): Int {
+    let base = 40;
+    let h = (x: Int) => x + base;
+    println!(h(2));
+    println!(h(3));
+    return 0;
+}

@@ -345,6 +345,9 @@ class Emitter {
         if f.asmExport != null {
             return f.asmExport as String;
         }
+        if f.isClosure {
+            return sanitizeLabel(f.name);
+        }
         return f.name;
     }
 
@@ -480,6 +483,10 @@ class Emitter {
             this.deferInstr("Call(array result)", "M", "requires a fresh temporary with one move or discard");
             return;
         }
+        if dst >= 0 && lirTypeTag(this.localTy(f, dst)) == TAG_CLOSURE && !freshResult {
+            this.deferInstr("Call(closure result)", "M", "requires a fresh temporary with one move or discard");
+            return;
+        }
         switch cd.target {
             case.Fn(id):
             if id < 0 || id >= this.m.functions.length() {
@@ -516,10 +523,52 @@ class Emitter {
             if this.hasStringArrays && name == "__rnx_string_len" {
                 symbol = "rnx_string_len";
             }
+            if name == "__rnx_any_box" {
+                symbol = "rnx_any_box";
+            }
+            if name == "__rnx_any_unbox" {
+                symbol = "rnx_any_unbox";
+            }
+            if name == "__rnx_any_unbox_heap" {
+                symbol = "rnx_any_unbox_heap";
+            }
             this.emitCalleeCall(f, symbol, cd.args, [], TAG_VOID, dst);
             pass;
             case.Value(v):
-            this.deferInstr("Call(Value)", "M/H", "closure dispatch (box fid + table + thunks) is tranche 2");
+            if throwing {
+                this.deferInstr("Call(Value throwing)", "M", "checked closure dispatch is not proven");
+                pass;
+            } else if !this.checkLocal(f, v, "Call Value closure") {
+                pass;
+            } else if dst >= 0 && lirTypeTag(this.localTy(f, dst)) == TAG_CLOSURE {
+                this.deferInstr("Call(Value closure result)", "M", "indirect calls returning closures are not proven");
+                pass;
+            } else if this.closureCallTooWide(f, v, cd.args.length()) {
+                this.deferInstr("Call(Value)", "M", "closure parameters exceed the invoke_many limit");
+                pass;
+            } else {
+                let n = cd.args.length();
+                let bytes = ((n * 8 + 15) / 16) * 16;
+                if bytes > 0 {
+                    this.line("    sub rsp, " + bytes.toString());
+                }
+                let ai = 0;
+                while ai < n {
+                    this.loadCallArg(f, cd.args, [], ai, "rax");
+                    this.line("    mov QWORD PTR [rsp+" + (ai * 8).toString() + "], rax");
+                    ai = ai + 1;
+                }
+                this.loadSlot("rdi", v);
+                this.line("    lea rsi, [rsp]");
+                this.line("    mov edx, " + n.toString());
+                this.line("    call rnx_closure_invoke_many");
+                if bytes > 0 {
+                    this.line("    add rsp, " + bytes.toString());
+                }
+                if dst >= 0 {
+                    this.storeSlot(dst, "rax");
+                }
+            }
             pass;
             case.Dyn(obj, mname):
             this.deferInstr("Call(Dyn)", "M", "interface vtable dispatch is tranche 2");
@@ -538,6 +587,39 @@ class Emitter {
             return false;
         }
         return this.guardHeapDst(f, n, "Call(throwing)");
+    }
+
+    fn closureCallTooWide(f: Function, box: Int, argc: Int): Bool {
+        let func = -1;
+        let defs = 0;
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                switch instrs[ii] {
+                    case.ClosureNew(_, dst, fid, _, _, _):
+                    if dst == box {
+                        func = fid;
+                        defs = defs + 1;
+                    }
+                    pass;
+                    default:
+                    let dsts: Array<Int> = [];
+                    instrDsts(instrs[ii], dsts);
+                    if containsInt(dsts, box) {
+                        defs = defs + 1;
+                    }
+                    pass;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        if defs != 1 || func < 0 || func >= this.m.functions.length() {
+            return argc > 8;
+        }
+        return this.m.functions[func].params.length() > 8;
     }
 
     fn checkCallable(callee: Function, cd: CallData, dst: Int, freshResult: Bool): Bool {
@@ -565,11 +647,79 @@ class Emitter {
             this.deferInstr("Call(array result)", "M", "requires a fresh temporary with one move or discard");
             return false;
         }
+        if lirTypeTag(callee.ret) == TAG_CLOSURE && (!freshResult || this.ownsObjectLocal(dst)) {
+            this.deferInstr("Call(closure result)", "M", "requires a fresh temporary with one move or discard");
+            return false;
+        }
         if dst >= 0 && lirTypeTag(callee.ret) == TAG_VOID {
             this.fail("E108: codegen: call to void fn " + callee.name + " has a dst");
             return false;
         }
         return true;
+    }
+
+    fn emitClosureNew(f: Function, dst: Int, func: Int, captures: Array<Int>, decayThis: Bool): Void {
+        if !this.checkLocal(f, dst, "ClosureNew dst") {
+            return;
+        }
+        if decayThis {
+            this.deferInstr("ClosureNew(decayed this)", "M", "GenRef captures are not proven");
+            return;
+        }
+        if func < 0 || func >= this.m.functions.length() {
+            this.fail("E108: codegen: ClosureNew func " + func.toString() + " out of range in fn " + f.name);
+            return;
+        }
+        let ci = 0;
+        while ci < captures.length() {
+            let c = captures[ci];
+            if !this.checkLocal(f, c, "ClosureNew capture") {
+                return;
+            }
+            let tag = lirTypeTag(this.localTy(f, c));
+            if tag != TAG_I64 && tag != TAG_I8 && tag != TAG_BOOL && tag != TAG_STR && tag != TAG_CLOSURE {
+                this.deferInstr("ClosureNew capture", "M", "only Int, Bool, String and closure captures are proven");
+                return;
+            }
+            ci = ci + 1;
+        }
+        if this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(dst);
+        }
+        this.line("    mov rdi, " + func.toString());
+        this.line("    mov esi, " + captures.length().toString());
+        this.line("    call rnx_closure_new");
+        this.line("    mov " + slot(dst) + ", rax");
+        ci = 0;
+        while ci < captures.length() {
+            let c = captures[ci];
+            let tag = lirTypeTag(this.localTy(f, c));
+            let rtag = 0;
+            if tag == TAG_STR {
+                rtag = 3;
+            } else if tag == TAG_CLOSURE {
+                rtag = 5;
+            }
+            if rtag != 0 {
+                this.retainObjectLocal(c);
+            }
+            this.loadSlot("rdi", dst);
+            this.line("    mov esi, " + ci.toString());
+            this.line("    mov edx, " + rtag.toString());
+            this.loadSlot("rcx", c);
+            this.line("    xor r8d, r8d");
+            this.line("    xor r9d, r9d");
+            this.line("    push 0");
+            this.line("    push 0");
+            this.line("    call rnx_closure_set");
+            this.line("    add rsp, 16");
+            ci = ci + 1;
+        }
+        this.loadSlot("rdi", dst);
+        this.line("    mov esi, 5");
+        this.line("    xor edx, edx");
+        this.line("    xor ecx, ecx");
+        this.line("    call rnx_heap_track");
     }
 
     fn classDescOf(klass: Int): ClassDesc? {
@@ -941,7 +1091,7 @@ class Emitter {
             this.emitSetField(f, span, obj, sfi, value, arc);
             pass;
             case.ClosureNew(span, dst, func, captures, decay, decayThis):
-            this.deferInstr("ClosureNew", "M", "closure boxes are tranche 2");
+            this.emitClosureNew(f, dst, func, captures, decayThis);
             pass;
             case.Call(cd):
             this.emitCall(f, cd, arc == ARC_CALL);
@@ -1018,6 +1168,8 @@ class Emitter {
                 this.releaseArrayStringSlot(obj);
             } else if arc == ARC_DISCARD {
                 this.releaseObjectLocal(obj);
+            } else if !local && lirTypeTag(this.localTy(f, obj)) == TAG_STR {
+                this.releaseArrayStringSlot(obj);
             } else if this.isArrayLocal(f, obj) && (local || !this.ownsObjectLocal(obj)) {
                 this.deferInstr("Release", "M", "array release requires an owned slot and local=false");
             } else if this.ownsErrorBind(obj) {
@@ -2235,6 +2387,10 @@ class Emitter {
                     this.deferInstr("Ret(array result)", "M", "returning a borrowed array requires a terminal retain of the parameter");
                     return;
                 }
+                if lirTypeTag(f.ret) == TAG_CLOSURE && !retained && keepLocal < f.params.length() {
+                    this.deferInstr("Ret(closure result)", "M", "returning a borrowed closure requires a terminal retain of the parameter");
+                    return;
+                }
             }
             this.emitExitCleanup(keepLocal);
             if keepLocal >= 0 {
@@ -2335,6 +2491,17 @@ class Emitter {
             switch instrs[i] {
                 case.Defer(_, body):
                 this.deferBodies.push(body);
+                pass;
+                case.ClosureNew(_, dst, func, _, _, _):
+                if lirTypeTag(this.localTy(f, dst)) == TAG_CLOSURE {
+                    if dst < f.params.length() || func < 0 || func >= this.m.functions.length() {
+                        this.deferInstr("ClosureNew(closure local)", "M", "ownership requires a non-parameter slot and a valid closure function");
+                        return;
+                    }
+                    if !this.ownsObjectLocal(dst) {
+                        this.objectDrops.push(dst);
+                    }
+                }
                 pass;
                 case.ObjNew(_, dst, klass, _):
                 if lirTypeTag(this.localTy(f, dst)) == TAG_OBJ {
@@ -2843,6 +3010,209 @@ class Emitter {
             return ARC_NONE;
         }
         return ARC_MOVE;
+    }
+
+    fn hasFreshClosureResult(f: Function, cd: CallData, checked: Bool): Bool {
+        let callee = this.directCallId(cd);
+        if callee < 0 || callee >= this.m.functions.length() {
+            return false;
+        }
+        let target = this.m.functions[callee];
+        if target.throwsFlag != checked || lirTypeTag(target.ret) != TAG_CLOSURE {
+            return false;
+        }
+        if this.arcFacts == null {
+            this.arcFacts = releaseOldSites(this.m, f, [], f.locals.length());
+        }
+        let facts = this.arcFacts as ReleaseOldRes;
+        return callee < facts.fresh.length() && facts.fresh[callee];
+    }
+
+    fn planClosureMove(f: Function, bi: Int, ii: Int, dst: Int, src: Int, allowOverwrite: Bool): Int {
+        if src == dst || dst < f.params.length() || lirTypeTag(this.localTy(f, dst)) != TAG_CLOSURE {
+            return ARC_NONE;
+        }
+        if src == 0 && !this.isSingleUseTemp(f, src) {
+            return ARC_NONE;
+        }
+        let site = this.objectCopySite(f, bi, ii, dst, false);
+        if site < 0 {
+            return ARC_NONE;
+        }
+        let facts = this.arcFacts as ReleaseOldRes;
+        if facts.siteSafe[site] {
+            if allowOverwrite {
+                return ARC_OVERWRITE;
+            }
+            return ARC_NONE;
+        }
+        return ARC_MOVE;
+    }
+
+    fn planClosureCallResult(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, cd: CallData): Void {
+        if cd.dsts.length() != 1 {
+            return;
+        }
+        let src = cd.dsts[0];
+        if src < f.params.length() || lirTypeTag(this.localTy(f, src)) != TAG_CLOSURE {
+            return;
+        }
+        let err = callErrLocal(cd);
+        let checked = err >= 0;
+        if !this.hasFreshClosureResult(f, cd, checked) || !this.isSingleUseTemp(f, src) {
+            return;
+        }
+        let block = f.blocks[bi];
+        let useBlock = bi;
+        let useIndex = ii + 1;
+        let arc = ARC_NONE;
+        if useIndex < block.instrs.length() {
+            switch block.instrs[useIndex] {
+                case.Copy(_, dst, input):
+                if !checked && input == src {
+                    arc = this.planClosureMove(f, bi, useIndex, dst, src, true);
+                }
+                pass;
+                case.Release(_, obj, local):
+                if obj == src && !local {
+                    if !checked {
+                        arc = ARC_DISCARD;
+                    } else if useIndex + 1 == block.instrs.length() && this.checkedSuccess(f, block.term, err) >= 0 {
+                        arc = ARC_CHECKED_DISCARD;
+                    }
+                }
+                pass;
+                default:
+                pass;
+            }
+        } else {
+            let next = -1;
+            if checked {
+                next = this.checkedSuccess(f, block.term, err);
+            } else {
+                switch block.term {
+                    case.Br(t):
+                    next = t;
+                    pass;
+                    default: pass;
+                }
+            }
+            if next > 0 && f.blocks[next].instrs.length() > 0 && this.hasSingleIncomingEdge(f, next) {
+                switch f.blocks[next].instrs[0] {
+                    case.Copy(_, dst, input):
+                    if input == src {
+                        useBlock = next;
+                        useIndex = 0;
+                        arc = this.planClosureMove(f, next, 0, dst, src, true);
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+            }
+        }
+        if arc != ARC_NONE {
+            plans[bi][ii] = ARC_CALL;
+            plans[useBlock][useIndex] = arc;
+        }
+    }
+
+    fn closureCopyProducerPlanned(f: Function, plans: Array<Array<Int>>, src: Int): Bool {
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                switch instrs[ii] {
+                    case.Call(call):
+                    if call.dsts.length() == 1 && call.dsts[0] == src && plans[bi][ii] == ARC_CALL {
+                        return true;
+                    }
+                    pass;
+                    default: pass;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        return false;
+    }
+
+    fn planClosureLocals(f: Function, plans: Array<Array<Int>>): Void {
+        let chainMoved: Array<Bool> = [];
+        let li = 0;
+        while li < f.locals.length() {
+            chainMoved.push(false);
+            li = li + 1;
+        }
+        let changed = true;
+        while changed && !this.failed {
+            changed = false;
+            let bi = 0;
+            while bi < f.blocks.length() && !this.failed {
+                let instrs = f.blocks[bi].instrs;
+                let ii = 0;
+                while ii < instrs.length() && !this.failed {
+                    switch instrs[ii] {
+                        case.Copy(_, dst, src):
+                        if plans[bi][ii] == ARC_NONE && src != dst && dst >= f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_CLOSURE && lirTypeTag(this.localTy(f, src)) == TAG_CLOSURE {
+                            let moveEligible = chainMoved[src] || this.closureCopyProducerPlanned(f, plans, src);
+                            if !moveEligible && ii > 0 {
+                                switch instrs[ii - 1] {
+                                    case.ClosureNew(_, ndst, _, _, _, _):
+                                    moveEligible = ndst == src;
+                                    pass;
+                                    default: pass;
+                                }
+                            }
+                            let retainEligible = moveEligible || chainMoved[src] || this.ownsObjectLocal(src) || (src < f.params.length() && lirTypeTag(f.params[src]) == TAG_CLOSURE);
+                            let arc = ARC_NONE;
+                            if moveEligible {
+                                arc = this.planClosureMove(f, bi, ii, dst, src, true);
+                            }
+                            if arc == ARC_NONE && retainEligible {
+                                let site = this.objectCopySite(f, bi, ii, dst, true);
+                                if site >= 0 {
+                                    let facts = this.arcFacts as ReleaseOldRes;
+                                    arc = facts.siteSafe[site]? ARC_RETAIN_OVERWRITE: ARC_RETAIN_COPY;
+                                }
+                            }
+                            if arc != ARC_NONE {
+                                plans[bi][ii] = arc;
+                                if !chainMoved[dst] {
+                                    chainMoved[dst] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    ii = ii + 1;
+                }
+                bi = bi + 1;
+            }
+        }
+        li = f.params.length();
+        while li < chainMoved.length() {
+            if chainMoved[li] && !this.ownsObjectLocal(li) {
+                this.objectDrops.push(li);
+            }
+            li = li + 1;
+        }
+        let bi2 = 0;
+        while bi2 < f.blocks.length() {
+            let block = f.blocks[bi2];
+            switch block.term {
+                case.Ret(vals):
+                if vals.length() == 1 && lirTypeTag(f.ret) == TAG_CLOSURE && vals[0] < f.params.length() && this.hasTerminalRetain(block, vals[0]) && block.instrs.length() > 0 {
+                    plans[bi2][block.instrs.length() - 1] = ARC_RETURN_RETAIN;
+                }
+                pass;
+                default: pass;
+            }
+            bi2 = bi2 + 1;
+        }
     }
 
     fn planArrayCall(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, cd: CallData): Void {
@@ -4779,6 +5149,7 @@ class Emitter {
                     case.Call(cd):
                     this.planObjectCall(f, arcPlans, ab, ai, cd);
                     this.planArrayCall(f, arcPlans, ab, ai, cd);
+                    this.planClosureCallResult(f, arcPlans, ab, ai, cd);
                     pass;
                     default:
                     pass;
@@ -4821,6 +5192,9 @@ class Emitter {
         }
         if !this.failed {
             this.planObjectLocals(f, arcPlans);
+        }
+        if !this.failed {
+            this.planClosureLocals(f, arcPlans);
         }
         if !this.failed {
             this.planFieldLoads(f, arcPlans);
@@ -5224,6 +5598,16 @@ class Emitter {
         this.line("    .cfi_offset rbp, -16");
         this.line("    mov rbp, rsp");
         this.line("    .cfi_def_cfa_register rbp");
+        let cfi2 = 0;
+        while cfi2 < this.m.functions.length() {
+            let cf = this.m.functions[cfi2];
+            if cf.isClosure {
+                this.line("    mov rdi, " + cfi2.toString());
+                this.line("    lea rsi, [rip + " + this.fnSym(cf) + "]");
+                this.line("    call rnx_closure_register");
+            }
+            cfi2 = cfi2 + 1;
+        }
         this.line("    mov rsp, rbp");
         this.line("    .cfi_def_cfa_register rsp");
         this.line("    .cfi_def_cfa_offset 16");

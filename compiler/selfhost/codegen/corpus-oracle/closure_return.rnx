@@ -1,0 +1,10 @@
+fn makeAdder(n: Int): fn(Int): Int {
+    return (x: Int) => x + n;
+}
+
+fn Main(): Int {
+    let h = makeAdder(7);
+    println!(h(1));
+    println!(h(2));
+    return 0;
+}

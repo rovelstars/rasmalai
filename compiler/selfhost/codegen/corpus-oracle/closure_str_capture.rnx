@@ -1,0 +1,7 @@
+fn Main(): Int {
+    let s = "ab" + "cd";
+    let h = (x: Int) => x + s.length;
+    println!(h(10));
+    println!(s.length);
+    return 0;
+}
