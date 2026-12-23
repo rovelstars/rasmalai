@@ -145,6 +145,7 @@ unsafe extern "C" {
 pub const ERRNO_SUCCESS: i32 = 0;
 pub const ERRNO_EXIST: i32 = 20;
 pub const ERRNO_NOENT: i32 = 44;
+pub const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 pub const FILETYPE_DIRECTORY: u8 = 3;
 pub const FILETYPE_REGULAR_FILE: u8 = 4;
 pub const FILETYPE_SYMBOLIC_LINK: u8 = 7;
@@ -510,6 +511,17 @@ pub fn sync_fd(fd: i32) -> Result<(), i32> {
     } else {
         Err(errno)
     }
+}
+
+pub fn fd_is_character_device(fd: i32) -> bool {
+    let mut stat = Fdstat {
+        filetype: 0,
+        flags: 0,
+        rights_base: 0,
+        rights_inheriting: 0,
+    };
+    (unsafe { fd_fdstat_get(fd, &mut stat) }) == ERRNO_SUCCESS
+        && stat.filetype == FILETYPE_CHARACTER_DEVICE
 }
 
 pub fn environ_sizes() -> Result<(u32, u32), i32> {

@@ -193,9 +193,11 @@ pub extern "C" fn rnx_print_i64(val: i64) {
 // are the caller ABI (compiler any_box_tag: uint is 10); boxed and heap
 // dispatch use only this crate's markers (heap.rs) and kinds. Floats use
 // this crate's plain Display rule (wasi::format_f64), with no length cap.
-// The walker always renders plain: path B has no color profile source
-// (see the 10ci README section). Reads through words outside linear
-// memory answer with the walker miss fallback instead of trapping.
+// The walker renders colored only through the print_val pretty arm, under
+// the hosted decision: fd 1 is a character device and the env profile
+// ladder (NO_COLOR, COLORTERM, TERM) is non-zero. Tagged scalar and boxed
+// arms stay plain, as hosted. Reads through words outside linear memory
+// answer with the walker miss fallback instead of trapping.
 const PRINT_TAG_UINT: u32 = 10;
 
 const PRETTY_MAX_DEPTH: usize = 3;
@@ -1063,9 +1065,71 @@ fn short_name_of(name: &[u8]) -> &[u8] {
     }
 }
 
+static mut PRETTY_PROFILE_CACHE: u64 = u64::MAX;
+static mut PRETTY_STDOUT_TTY_CACHE: u64 = u64::MAX;
+
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn pretty_profile_wasi() -> u64 {
+    if with_environ_value(b"NO_COLOR", |v| v.is_some()) {
+        return 0;
+    }
+    if with_environ_value(b"COLORTERM", |v| {
+        v == Some(b"truecolor" as &[u8]) || v == Some(b"24bit" as &[u8])
+    }) {
+        return 3;
+    }
+    with_environ_value(b"TERM", |v| match v {
+        Some(bytes) if core::str::from_utf8(bytes).is_ok() => {
+            if bytes_contains(bytes, b"256color") {
+                2
+            } else if !bytes.is_empty() && bytes != b"dumb" {
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    })
+}
+
+fn cached_pretty_profile_wasi() -> u64 {
+    let cached = unsafe { core::ptr::addr_of!(PRETTY_PROFILE_CACHE).read() };
+    if cached != u64::MAX {
+        return cached;
+    }
+    let profile = pretty_profile_wasi();
+    unsafe {
+        core::ptr::addr_of_mut!(PRETTY_PROFILE_CACHE).write(profile);
+    }
+    profile
+}
+
+fn cached_stdout_is_tty_wasi() -> bool {
+    let cached = unsafe { core::ptr::addr_of!(PRETTY_STDOUT_TTY_CACHE).read() };
+    if cached != u64::MAX {
+        return cached != 0;
+    }
+    let is_tty = wasi::fd_is_character_device(1);
+    unsafe {
+        core::ptr::addr_of_mut!(PRETTY_STDOUT_TTY_CACHE).write(if is_tty { 1 } else { 0 });
+    }
+    is_tty
+}
+
+fn pretty_color_on_stdout() -> bool {
+    cached_stdout_is_tty_wasi() && cached_pretty_profile_wasi() != 0
+}
+
 struct PrettyWalk {
     stack: [usize; 8],
     len: usize,
+    color: bool,
 }
 
 impl PrettyWalk {
@@ -1086,39 +1150,117 @@ impl PrettyWalk {
         }
     }
 
+    fn paint_begin(&self, out: &mut ByteBuf, code: &str) {
+        if self.color {
+            out.push_str("\x1b[");
+            out.push_str(code);
+            out.push_str("m");
+        }
+    }
+
+    fn paint_end(&self, out: &mut ByteBuf) {
+        if self.color {
+            out.push_str("\x1b[0m");
+        }
+    }
+
+    fn num_i64(&self, out: &mut ByteBuf, v: i64) {
+        self.paint_begin(out, "36");
+        dec_i64_into(out, v);
+        self.paint_end(out);
+    }
+
+    fn num_u64(&self, out: &mut ByteBuf, v: u64) {
+        self.paint_begin(out, "36");
+        dec_u64_into(out, v);
+        self.paint_end(out);
+    }
+
+    fn num_float(&self, out: &mut ByteBuf, v: f64) {
+        self.paint_begin(out, "36");
+        float_into(out, v);
+        self.paint_end(out);
+    }
+
+    fn boolean(&self, out: &mut ByteBuf, text: &str) {
+        self.paint_begin(out, "35");
+        out.push_str(text);
+        self.paint_end(out);
+    }
+
+    fn fmt_null(&self, out: &mut ByteBuf) {
+        self.boolean(out, "null");
+    }
+
+    fn str_tok_lossy(&self, out: &mut ByteBuf, bytes: &[u8]) {
+        self.paint_begin(out, "32");
+        out.push_lossy(bytes);
+        self.paint_end(out);
+    }
+
+    fn str_payload_colored(&self, out: &mut ByteBuf, ptr: usize) {
+        if ptr == 0 {
+            self.fmt_null(out);
+            return;
+        }
+        match safe_str_bytes(ptr) {
+            Some(bytes) => self.str_tok_lossy(out, bytes),
+            None => out.push_str("<unknown>"),
+        }
+    }
+
+    fn key_begin(&mut self, out: &mut ByteBuf) -> bool {
+        if self.color {
+            self.color = false;
+            out.push_str("\x1b[33m");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn key_end(&mut self, out: &mut ByteBuf, active: bool) {
+        if active {
+            self.color = true;
+            out.push_str("\x1b[0m");
+        }
+    }
+
     fn fmt_scalar_box(&mut self, out: &mut ByteBuf, payload: u64, marker: u64) {
         match marker {
-            ANY_BOX_INT => dec_i64_into(out, payload as i64),
-            ANY_BOX_BOOL => out.push_str(if payload & 1 != 0 { "true" } else { "false" }),
-            ANY_BOX_FLOAT => float_into(out, f64::from_bits(payload)),
-            _ => str_payload_into(out, payload as usize),
+            ANY_BOX_INT => self.num_i64(out, payload as i64),
+            ANY_BOX_BOOL => {
+                self.boolean(out, if payload & 1 != 0 { "true" } else { "false" })
+            }
+            ANY_BOX_FLOAT => self.num_float(out, f64::from_bits(payload)),
+            _ => self.str_payload_colored(out, payload as usize),
         }
     }
 
     fn fmt_elem(&mut self, out: &mut ByteBuf, kind: u64, aux: u64, bits: u64, depth: usize) {
         match kind {
-            KIND_INT => dec_i64_into(out, bits as i64),
-            KIND_UINT => dec_u64_into(out, bits),
-            KIND_BOOL => out.push_str(if bits & 1 != 0 { "true" } else { "false" }),
-            KIND_FLOAT => float_into(out, f64::from_bits(bits)),
-            KIND_STR => str_payload_into(out, bits as usize),
+            KIND_INT => self.num_i64(out, bits as i64),
+            KIND_UINT => self.num_u64(out, bits),
+            KIND_BOOL => self.boolean(out, if bits & 1 != 0 { "true" } else { "false" }),
+            KIND_FLOAT => self.num_float(out, f64::from_bits(bits)),
+            KIND_STR => self.str_payload_colored(out, bits as usize),
             KIND_ARRAY => {
                 if bits == 0 {
-                    out.push_str("null");
+                    self.fmt_null(out);
                 } else {
                     self.fmt_array_ptr(out, bits as usize, depth);
                 }
             }
             KIND_OBJ => {
                 if bits == 0 {
-                    out.push_str("null");
+                    self.fmt_null(out);
                 } else {
                     self.fmt_obj_ptr(out, bits as usize, depth);
                 }
             }
             KIND_ENUM => {
                 if bits == 0 {
-                    out.push_str("null");
+                    self.fmt_null(out);
                 } else {
                     self.fmt_enum_ptr(out, bits as usize, Some(aux), depth);
                 }
@@ -1129,7 +1271,7 @@ impl PrettyWalk {
 
     fn fmt_any(&mut self, out: &mut ByteBuf, bits: u64, depth: usize) {
         if bits == 0 {
-            out.push_str("null");
+            self.fmt_null(out);
             return;
         }
         if let Some(addr) = any_box_addr(bits) {
@@ -1138,7 +1280,7 @@ impl PrettyWalk {
         }
         if let Some(kind) = heap_kind(bits) {
             match kind {
-                HEAP_STR => str_payload_into(out, bits as usize),
+                HEAP_STR => self.str_payload_colored(out, bits as usize),
                 HEAP_ARRAY => self.fmt_array_ptr(out, bits as usize, depth),
                 HEAP_OBJ => self.fmt_obj_ptr(out, bits as usize, depth),
                 HEAP_ENUM => self.fmt_enum_ptr(out, bits as usize, None, depth),
@@ -1157,7 +1299,7 @@ impl PrettyWalk {
         let idx = obj_class_of(bits);
         if idx == 0 {
             match safe_str_bytes(bits as usize) {
-                Some(bytes) => out.push_lossy(bytes),
+                Some(bytes) => self.str_tok_lossy(out, bytes),
                 None => out.push_str("<unknown>"),
             }
         } else if fields_present(idx) {
@@ -1262,7 +1404,9 @@ impl PrettyWalk {
                                 None => (part, &[] as &[u8]),
                             };
                             let slot = safe_word(ptr, 16 + field_at * 8).unwrap_or(0);
+                            let key_active = self.key_begin(out);
                             out.push_lossy(fname);
+                            self.key_end(out, key_active);
                             out.push_str(": ");
                             let (kind, aux) = if fkind.is_empty() {
                                 (KIND_ANY, 0)
@@ -1307,7 +1451,9 @@ impl PrettyWalk {
                     }
                     let krepr = array_get(arr as *const u8, pair * 2, 8);
                     let val = array_get(arr as *const u8, pair * 2 + 1, 8);
+                    let key_active = self.key_begin(out);
                     self.fmt_any(out, krepr, depth + 1);
+                    self.key_end(out, key_active);
                     out.push_str(": ");
                     self.fmt_any(out, val, depth + 1);
                     unsafe {
@@ -1399,7 +1545,9 @@ impl PrettyWalk {
                         Some((name_raw, kind_raw)) => {
                             let name = trim_bytes(name_raw);
                             let kind = trim_bytes(kind_raw);
+                            let key_active = self.key_begin(out);
                             unescape_into(out, name);
+                            self.key_end(out, key_active);
                             out.push_str(": ");
                             if kind == b"fn" {
                                 out.push_str("[Function: ");
@@ -1414,23 +1562,28 @@ impl PrettyWalk {
                                 unescape_into(out, name);
                                 out.push_str("]");
                             } else if kind == b"null" {
-                                out.push_str("null");
+                                self.fmt_null(out);
                             } else if let Some(value) = kind.strip_prefix(b"int=") {
-                                dec_i64_into(out, parse_i64_dec(value));
+                                self.num_i64(out, parse_i64_dec(value));
                             } else if let Some(value) = kind.strip_prefix(b"bool=") {
-                                out.push_str(if trim_bytes(value) == b"true" {
-                                    "true"
-                                } else {
-                                    "false"
-                                });
+                                self.boolean(
+                                    out,
+                                    if trim_bytes(value) == b"true" {
+                                        "true"
+                                    } else {
+                                        "false"
+                                    },
+                                );
                             } else if let Some(value) = kind.strip_prefix(b"float=") {
-                                float_into(out, f64::from_bits(parse_u64_dec(value)));
+                                self.num_float(out, f64::from_bits(parse_u64_dec(value)));
                             } else if let Some(value) = kind.strip_prefix(b"str=") {
+                                self.paint_begin(out, "32");
                                 if value.contains(&b'\\') {
                                     unescape_into(out, value);
                                 } else {
                                     out.push_lossy(value);
                                 }
+                                self.paint_end(out);
                             } else {
                                 out.push_str("<unknown>");
                             }
@@ -1531,6 +1684,7 @@ pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u64) {
                         let mut walk = PrettyWalk {
                             stack: [0; 8],
                             len: 0,
+                            color: pretty_color_on_stdout(),
                         };
                         walk.fmt_any(&mut out, bits, 0);
                     }
@@ -1539,6 +1693,7 @@ pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u64) {
                 let mut walk = PrettyWalk {
                     stack: [0; 8],
                     len: 0,
+                    color: pretty_color_on_stdout(),
                 };
                 walk.fmt_any(&mut out, bits, 0);
             }
@@ -1592,6 +1747,7 @@ pub unsafe extern "C" fn rnx_any_to_str(any: u64) -> *mut u8 {
     let mut walk = PrettyWalk {
         stack: [0; 8],
         len: 0,
+        color: false,
     };
     walk.fmt_any(&mut out, any, 0);
     str_from_buf(&mut out)
