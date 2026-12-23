@@ -23269,3 +23269,721 @@ fn classDeclarations(opaques: Map<String, OpaqueInfo>, fns: Array<BridgeFn>, enu
     }
     return parts.join("");
 }
+
+fn allAlphaNumeric(text: String): Bool {
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn wordTokensOf(text: String): Array<String> {
+    let out: Array<String> = [];
+    let cur = "";
+    let i = 0;
+    while i < text.length() {
+        if isAlnumUs(text.charCodeAt(i)) {
+            cur = cur + text.slice(i, i + 1);
+        } else if cur.length() != 0 {
+            out.push(cur);
+            cur = "";
+        }
+        i = i + 1;
+    }
+    if cur.length() != 0 {
+        out.push(cur);
+    }
+    return out;
+}
+
+fn collectTupleTokens(text: String, out: Map<String, Array<String>>) {
+    let tokens = wordTokensOf(text);
+    let ti = 0;
+    while ti < tokens.length() {
+        let token = tokens[ti];
+        if token.startsWith("Tuple_") {
+            let chunks = token.slice(6, token.length()).split("_");
+            let fields: Array<String> = [];
+            let fi = 0;
+            while fi < chunks.length() {
+                if chunks[fi].length() != 0 {
+                    fields.push(chunks[fi]);
+                }
+                fi = fi + 1;
+            }
+            if fields.length() >= 2 {
+                let ok = true;
+                let ci = 0;
+                while ci < fields.length() {
+                    if !allAlphaNumeric(fields[ci]) {
+                        ok = false;
+                        ci = fields.length();
+                    }
+                    ci = ci + 1;
+                }
+                if ok && !out.has(token) {
+                    out.set(token, fields);
+                }
+            }
+        }
+        ti = ti + 1;
+    }
+}
+
+fn tyUsesNamed(ty: RnxTy, names: Array<String>): Bool {
+    switch ty {
+        case.Named(path, args):
+        if path.length() != 0 {
+            let last = path[path.length() - 1];
+            let ni = 0;
+            while ni < names.length() {
+                if last == names[ni] {
+                    return true;
+                }
+                ni = ni + 1;
+            }
+        }
+        let i = 0;
+        while i < args.length() {
+            if tyUsesNamed(args[i], names) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.Ref(_, inner): return tyUsesNamed(inner, names);
+        case.Ptr(_, inner): return tyUsesNamed(inner, names);
+        case.Option(inner): return tyUsesNamed(inner, names);
+        case.Vec(inner): return tyUsesNamed(inner, names);
+        case.Slice(inner): return tyUsesNamed(inner, names);
+        case.Future(inner): return tyUsesNamed(inner, names);
+        case.Iterator(inner): return tyUsesNamed(inner, names);
+        case.Array(inner, _): return tyUsesNamed(inner, names);
+        case.Result(ok, err): return tyUsesNamed(ok, names) || tyUsesNamed(err, names);
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            if tyUsesNamed(items[i], names) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.ImplTrait(_, _, traits, _, _, target):
+        let ti = 0;
+        while ti < traits.length() {
+            let bound = traits[ti] as TraitBound;
+            let ai = 0;
+            while ai < bound.args.length() {
+                if tyUsesNamed(bound.args[ai], names) {
+                    return true;
+                }
+                ai = ai + 1;
+            }
+            ti = ti + 1;
+        }
+        return tyUsesNamed(target, names);
+        case.Callback(_, inputs, output):
+        let i = 0;
+        while i < inputs.length() {
+            if tyUsesNamed(inputs[i], names) {
+                return true;
+            }
+            i = i + 1;
+        }
+        if output != null {
+            return tyUsesNamed(output as RnxTy, names);
+        }
+        return false;
+        default:
+        return false;
+    }
+}
+
+fn genericVariantFieldTypeIx(ty: RnxTy, indexes: TypeIndexes, typeParams: Array<String>, known: Set<String>): String? {
+    let text = payloadRnxType(ty, indexes);
+    if text == null {
+        return null;
+    }
+    let tokens = wordTokensOf(text as String);
+    let ti = 0;
+    while ti < tokens.length() {
+        let token = tokens[ti];
+        let fc = token.charCodeAt(0);
+        if fc >= 65 && fc <= 90 {
+            let ok = known.has(token);
+            let pi = 0;
+            while pi < typeParams.length() {
+                if typeParams[pi] == token {
+                    ok = true;
+                    pi = typeParams.length();
+                }
+                pi = pi + 1;
+            }
+            if !ok {
+                return null;
+            }
+        }
+        ti = ti + 1;
+    }
+    return text;
+}
+
+fn variantTypeKnown(name: String, known: Set<String>, typeParams: Array<String>): Bool {
+    let base = trimStr(trimTrailingQ(name));
+    let lt = base.indexOf("<");
+    if lt >= 0 {
+        base = base.slice(0, lt);
+    }
+    base = trimStr(base);
+    if base.startsWith("(") && base.endsWith(")") && base.length() >= 2 {
+        let inner = base.slice(1, base.length() - 1);
+        let parts = inner.split(",");
+        let pi = 0;
+        while pi < parts.length() {
+            if !variantTypeKnown(parts[pi], known, typeParams) {
+                return false;
+            }
+            pi = pi + 1;
+        }
+        return true;
+    }
+    if base.startsWith("Tuple_") {
+        let parts = base.slice(6, base.length()).split("_");
+        let pi = 0;
+        while pi < parts.length() {
+            let part = parts[pi];
+            let ok = known.has(part);
+            let tj = 0;
+            while tj < typeParams.length() {
+                if typeParams[tj] == part {
+                    ok = true;
+                    tj = typeParams.length();
+                }
+                tj = tj + 1;
+            }
+            if !ok {
+                return false;
+            }
+            pi = pi + 1;
+        }
+        return true;
+    }
+    if known.has(base) {
+        return true;
+    }
+    let pi = 0;
+    while pi < typeParams.length() {
+        if typeParams[pi] == base {
+            return true;
+        }
+        pi = pi + 1;
+    }
+    return false;
+}
+
+fn collectFieldCanonicalNames(field: StructField, out: Set<String>) {
+    switch field.kind {
+        case.OpaqueF(rustPath):
+        let canonical = canonicalTypeNameFromRustPath(rustPath);
+        if canonical != null {
+            out.add(canonical as String);
+        }
+        pass;
+        case.BorrowedOpaqueF(rustPath):
+        let canonical2 = canonicalTypeNameFromRustPath(rustPath);
+        if canonical2 != null {
+            out.add(canonical2 as String);
+        }
+        pass;
+        case.OptionalF(inner):
+        collectFieldCanonicalNames(new StructField("", "", field.slot, inner), out);
+        pass;
+        case.StructF(_, fields):
+        let i = 0;
+        while i < fields.length() {
+            collectFieldCanonicalNames(fields[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.BorrowedStructF(_, fields):
+        let i = 0;
+        while i < fields.length() {
+            collectFieldCanonicalNames(fields[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.TupleF(fields):
+        let i = 0;
+        while i < fields.length() {
+            collectFieldCanonicalNames(fields[i], out);
+            i = i + 1;
+        }
+        pass;
+        default:
+        pass;
+    }
+}
+
+fn harvestTaggedEnum(info: TaggedInfo, out: Map<String, TaggedInfo>) {
+    if info.rnxName.length() != 0 && info.rnxName != "Option" && info.rnxName != "Result" {
+        if !out.has(info.rnxName) {
+            out.set(info.rnxName, info);
+        }
+    }
+    let vi = 0;
+    while vi < info.variants.length() {
+        let fields = info.variants[vi].fields;
+        let fi = 0;
+        while fi < fields.length() {
+            harvestTaggedFromPayload(fields[fi].kind, out);
+            fi = fi + 1;
+        }
+        vi = vi + 1;
+    }
+}
+
+fn harvestTaggedFromPayload(kind: PayloadKind, out: Map<String, TaggedInfo>) {
+    switch kind {
+        case.PTagged(info):
+        harvestTaggedEnum(info, out);
+        pass;
+        case.POptional(inner):
+        harvestTaggedFromPayload(inner.kind, out);
+        pass;
+        case.PStruct(_, _, named, _):
+        let i = 0;
+        while i < named.length() {
+            harvestTaggedFromPayload(named[i].layout.kind, out);
+            i = i + 1;
+        }
+        pass;
+        case.PBorrowedStruct(_, _, named):
+        let i = 0;
+        while i < named.length() {
+            harvestTaggedFromPayload(named[i].layout.kind, out);
+            i = i + 1;
+        }
+        pass;
+        case.PTuple(named):
+        let i = 0;
+        while i < named.length() {
+            harvestTaggedFromPayload(named[i].layout.kind, out);
+            i = i + 1;
+        }
+        pass;
+        case.PPayloadSlice(inner, _):
+        harvestTaggedFromPayload(inner.kind, out);
+        pass;
+        case.PConvert(inner, _, _, _):
+        harvestTaggedFromPayload(inner, out);
+        pass;
+        default:
+        pass;
+    }
+}
+
+fn harvestTaggedFromFieldKind(kind: StructFieldKind, out: Map<String, TaggedInfo>) {
+    switch kind {
+        case.TaggedF(info):
+        harvestTaggedEnum(info, out);
+        pass;
+        case.OptionalF(inner):
+        harvestTaggedFromFieldKind(inner, out);
+        pass;
+        case.StructF(_, fields):
+        let i = 0;
+        while i < fields.length() {
+            harvestTaggedFromFieldKind(fields[i].kind, out);
+            i = i + 1;
+        }
+        pass;
+        case.BorrowedStructF(_, fields):
+        let i = 0;
+        while i < fields.length() {
+            harvestTaggedFromFieldKind(fields[i].kind, out);
+            i = i + 1;
+        }
+        pass;
+        case.TupleF(fields):
+        let i = 0;
+        while i < fields.length() {
+            harvestTaggedFromFieldKind(fields[i].kind, out);
+            i = i + 1;
+        }
+        pass;
+        case.PayloadSliceF(_, elem, _):
+        harvestTaggedFromFieldKind(elem, out);
+        pass;
+        default:
+        pass;
+    }
+}
+
+fn harvestedFieldEnums(structs: Map<String, StructInfo>): Map<String, TaggedInfo> {
+    let out = new Map<String, TaggedInfo>();
+    let keys = structs.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = structs.get(keys[ki]) as StructInfo;
+        let fi = 0;
+        while fi < info.fields.length() {
+            harvestTaggedFromFieldKind(info.fields[fi].kind, out);
+            fi = fi + 1;
+        }
+        ki = ki + 1;
+    }
+    return out;
+}
+
+fn defaultCtorOpaqueTwinOf(indexes: TypeIndexes, name: String): Bool {
+    let keys = indexes.opaques.sortedKeys();
+    let buckets: Array<Array<Int>> = [];
+    let rnxOrd = indexes.opaqueRnxOrd.get(name);
+    if rnxOrd != null {
+        buckets.push(rnxOrd as Array<Int>);
+    }
+    let facadeOrd = indexes.opaqueFacadeOrd.get(name);
+    if facadeOrd != null {
+        buckets.push(facadeOrd as Array<Int>);
+    }
+    let merged = mergeOrdinalsOf(buckets);
+    let mi = 0;
+    while mi < merged.length() {
+        let info = indexes.opaques.get(keys[merged[mi]]) as OpaqueInfo;
+        if info.rnxName == name || info.facadeName == name {
+            return true;
+        }
+        mi = mi + 1;
+    }
+    return false;
+}
+
+fn typeDeclarations(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, extra: Array<String>): String {
+    let indexes = new TypeIndexes(structs, enums, opaques);
+    let known = new Set<String>();
+    let builtins: Array<String> = ["Int", "Float", "Bool", "String", "Result", "Option", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"];
+    let bi = 0;
+    while bi < builtins.length() {
+        known.add(builtins[bi]);
+        bi = bi + 1;
+    }
+    let ei = 0;
+    while ei < extra.length() {
+        known.add(extra[ei]);
+        ei = ei + 1;
+    }
+    let sk = structs.sortedKeys();
+    let ki = 0;
+    while ki < sk.length() {
+        let info = structs.get(sk[ki]) as StructInfo;
+        known.add(info.rnxName);
+        let fi = 0;
+        while fi < info.fields.length() {
+            let field = info.fields[fi];
+            collectFieldCanonicalNames(field, known);
+            known.add(trimTrailingQ(field.rnxType));
+            fi = fi + 1;
+        }
+        ki = ki + 1;
+    }
+    let ek = enums.sortedKeys();
+    let ei2 = 0;
+    while ei2 < ek.length() {
+        known.add((enums.get(ek[ei2]) as EnumInfo).rnxName);
+        ei2 = ei2 + 1;
+    }
+    let ok = opaques.sortedKeys();
+    let oi = 0;
+    while oi < ok.length() {
+        let info = opaques.get(ok[oi]) as OpaqueInfo;
+        known.add(info.rnxName);
+        let canonical = canonicalTypeNameFromRustPath(info.rustPath);
+        if canonical != null {
+            known.add(canonical as String);
+        }
+        oi = oi + 1;
+    }
+    let harvested = harvestedFieldEnums(structs);
+    let tupleStructs = new Map<String, Array<String>>();
+    ki = 0;
+    while ki < sk.length() {
+        let info = structs.get(sk[ki]) as StructInfo;
+        let fi = 0;
+        while fi < info.fields.length() {
+            collectTupleTokens(info.fields[fi].rnxType, tupleStructs);
+            fi = fi + 1;
+        }
+        ki = ki + 1;
+    }
+    ei2 = 0;
+    while ei2 < ek.length() {
+        let info = enums.get(ek[ei2]) as EnumInfo;
+        let vi = 0;
+        while vi < info.variants.length() {
+            let fields = info.variants[vi].fields;
+            let fi = 0;
+            while fi < fields.length() {
+                let ty = payloadRnxType(fields[fi], indexes);
+                if ty != null {
+                    collectTupleTokens(ty as String, tupleStructs);
+                    collectTupleTokens(tupleTypeFromText(trimTrailingQ(ty as String)), tupleStructs);
+                }
+                fi = fi + 1;
+            }
+            vi = vi + 1;
+        }
+        ei2 = ei2 + 1;
+    }
+    let hk = harvested.sortedKeys();
+    let hi = 0;
+    while hi < hk.length() {
+        let info = harvested.get(hk[hi]) as TaggedInfo;
+        let vi = 0;
+        while vi < info.variants.length() {
+            let fields = info.variants[vi].fields;
+            let fi = 0;
+            while fi < fields.length() {
+                collectTupleTokens(fields[fi].rnxType, tupleStructs);
+                collectTupleTokens(tupleTypeFromText(trimTrailingQ(fields[fi].rnxType)), tupleStructs);
+                fi = fi + 1;
+            }
+            vi = vi + 1;
+        }
+        hi = hi + 1;
+    }
+    let tk = tupleStructs.sortedKeys();
+    let ti = 0;
+    while ti < tk.length() {
+        known.add(tk[ti]);
+        ti = ti + 1;
+    }
+    hi = 0;
+    while hi < hk.length() {
+        known.add(hk[hi]);
+        hi = hi + 1;
+    }
+    let out = "// Generated by rnx from rustdoc JSON. Do not edit.\nexport enum Option<T> \{\n    None,\n    Some(T),\n}\n\n";
+    let emittedStructs = new Set<String>();
+    ki = 0;
+    while ki < sk.length() {
+        let info = structs.get(sk[ki]) as StructInfo;
+        if emittedStructs.has(info.rnxName) {
+            ki = ki + 1;
+            continue;
+        }
+        emittedStructs.add(info.rnxName);
+        if info.doc.length() != 0 {
+            out = out + docsToRnx(info.doc);
+        }
+        out = out + "export struct " + info.rnxName + " \{\n";
+        let fi = 0;
+        while fi < info.fields.length() {
+            let field = info.fields[fi];
+            out = out + "    let " + rnxIdent(field.name) + ": " + field.rnxType + "\n";
+            fi = fi + 1;
+        }
+        if info.hasDefaultCtor && info.fields.length() != 0 && structDefaultCtorSupportedOf(info)
+        && !enums.has(info.rnxName) && !opaques.has(info.rnxName)
+        && !defaultCtorOpaqueTwinOf(indexes, info.rnxName) {
+            let named: Array<NamedLayout> = [];
+            let width = 0;
+            let fi2 = 0;
+            while fi2 < info.fields.length() {
+                let layout = structFieldPayload(info.fields[fi2]);
+                named.push(new NamedLayout(info.fields[fi2].name, layout));
+                width = width + payloadSlotCount(layout.kind);
+                fi2 = fi2 + 1;
+            }
+            if width < 1 {
+                width = 1;
+            }
+            width = width * 8;
+            let decodeLines: Array<String> = [];
+            let values = fieldDecodesOpt(named, "out_slots", 0, "__s", decodeLines, null, indexes);
+            let alias = defaultCtorAliasOf(info.modulePath, info.rnxName);
+            out = out + "    static fn default_(): " + info.rnxName + " \{\n";
+            out = out + "        let out_slots = ByteBuffer.allocate(" + width.toString() + ")\n";
+            out = out + "        unsafe \{ " + alias + "(out_slots.handle) }\n";
+            let li = 0;
+            while li < decodeLines.length() {
+                out = out + "        " + decodeLines[li] + "\n";
+                li = li + 1;
+            }
+            out = out + "        return " + info.rnxName + "(" + values.join(", ") + ")\n    }\n";
+        }
+        out = out + "}\n\n";
+        ki = ki + 1;
+    }
+    ti = 0;
+    while ti < tk.length() {
+        let name = tk[ti];
+        let fields = tupleStructs.get(name) as Array<String>;
+        out = out + "export struct " + name + " \{\n";
+        let fi = 0;
+        while fi < fields.length() {
+            out = out + "    let field" + fi.toString() + ": " + fields[fi] + "\n";
+            fi = fi + 1;
+        }
+        out = out + "}\n\n";
+        ti = ti + 1;
+    }
+    let enumGroups = new Map<String, Array<EnumInfo>>();
+    ei2 = 0;
+    while ei2 < ek.length() {
+        let info = enums.get(ek[ei2]) as EnumInfo;
+        let group = enumGroups.get(info.rnxName);
+        if group == null {
+            enumGroups.set(info.rnxName, [info]);
+        } else {
+            (group as Array<EnumInfo>).push(info);
+        }
+        ei2 = ei2 + 1;
+    }
+    let gk = enumGroups.sortedKeys();
+    let gi = 0;
+    while gi < gk.length() {
+        let rnxName = gk[gi];
+        let group = enumGroups.get(rnxName) as Array<EnumInfo>;
+        let info = group[0];
+        let variants: Array<String> = [];
+        let seen = new Map<String, Int>();
+        let pi = 0;
+        while pi < group.length() {
+            let ginfo = group[pi];
+            let vi = 0;
+            while vi < ginfo.variants.length() {
+                let variant = ginfo.variants[vi];
+                let prev = seen.get(variant.name);
+                if prev == null {
+                    seen.set(variant.name, variant.fields.length());
+                    if variant.fields.length() == 0 {
+                        variants.push("    " + variant.name + ",");
+                    } else {
+                        let names: Array<String> = [];
+                        let lowerable = true;
+                        let fi = 0;
+                        while fi < variant.fields.length() {
+                            let field = variant.fields[fi];
+                            let handled = false;
+                            if tyUsesNamed(field, info.typeParams) {
+                                let gt = genericVariantFieldTypeIx(field, indexes, info.typeParams, known);
+                                if gt != null {
+                                    names.push(gt as String);
+                                    handled = true;
+                                    fi = fi + 1;
+                                }
+                            }
+                            if !handled {
+                                let layout = payloadLayout(field, indexes, 0);
+                                if layout == null {
+                                    lowerable = false;
+                                    fi = variant.fields.length();
+                                } else {
+                                    names.push(layout.rnxType);
+                                    fi = fi + 1;
+                                }
+                            }
+                        }
+                        if lowerable {
+                            let allKnown = true;
+                            let ni = 0;
+                            while ni < names.length() {
+                                if !variantTypeKnown(names[ni], known, info.typeParams) {
+                                    allKnown = false;
+                                    ni = names.length();
+                                }
+                                ni = ni + 1;
+                            }
+                            if allKnown {
+                                variants.push("    " + variant.name + "(" + names.join(", ") + "),");
+                            }
+                        }
+                    }
+                }
+                vi = vi + 1;
+            }
+            pi = pi + 1;
+        }
+        if variants.length() != 0 {
+            if info.doc.length() != 0 {
+                out = out + docsToRnx(info.doc);
+            }
+            let generics = "";
+            if info.typeParams.length() != 0 {
+                generics = "<" + info.typeParams.join(", ") + ">";
+            }
+            out = out + "export enum " + rnxName + generics + " \{\n";
+            let vi2 = 0;
+            while vi2 < variants.length() {
+                out = out + variants[vi2] + "\n";
+                vi2 = vi2 + 1;
+            }
+            out = out + "}\n\n";
+        }
+        gi = gi + 1;
+    }
+    let declaredEnumNames = new Set<String>();
+    ei2 = 0;
+    while ei2 < ek.length() {
+        declaredEnumNames.add((enums.get(ek[ei2]) as EnumInfo).rnxName);
+        ei2 = ei2 + 1;
+    }
+    let structNames = new Set<String>();
+    ki = 0;
+    while ki < sk.length() {
+        structNames.add((structs.get(sk[ki]) as StructInfo).rnxName);
+        ki = ki + 1;
+    }
+    hi = 0;
+    while hi < hk.length() {
+        let name = hk[hi];
+        if !declaredEnumNames.has(name) && !structNames.has(name) {
+            let info = harvested.get(name) as TaggedInfo;
+            let variants: Array<String> = [];
+            let vi = 0;
+            while vi < info.variants.length() {
+                let variant = info.variants[vi];
+                if variant.fields.length() == 0 {
+                    variants.push("    " + variant.name + ",");
+                } else {
+                    let names: Array<String> = [];
+                    let fi = 0;
+                    while fi < variant.fields.length() {
+                        names.push(variant.fields[fi].rnxType);
+                        fi = fi + 1;
+                    }
+                    let allKnown = true;
+                    let ni = 0;
+                    while ni < names.length() {
+                        if !variantTypeKnown(names[ni], known, []) {
+                            allKnown = false;
+                            ni = names.length();
+                        }
+                        ni = ni + 1;
+                    }
+                    if allKnown {
+                        variants.push("    " + variant.name + "(" + names.join(", ") + "),");
+                    }
+                }
+                vi = vi + 1;
+            }
+            if variants.length() != 0 {
+                out = out + "export enum " + name + " \{\n";
+                let vi2 = 0;
+                while vi2 < variants.length() {
+                    out = out + variants[vi2] + "\n";
+                    vi2 = vi2 + 1;
+                }
+                out = out + "}\n\n";
+            }
+        }
+        hi = hi + 1;
+    }
+    return out;
+}

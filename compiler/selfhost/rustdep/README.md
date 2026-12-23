@@ -216,7 +216,16 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   See Deviations for the narrowed edges.
   `facadeSpecializationUnsupported` (the validation over the
   opaque map) is ported; its rustdoc pipeline call site stays
-  deferred. See Deviations for the boundary.
+  deferred. See Deviations for the boundary. The declaration slice
+  adds `typeDeclarations` (the Rust `type_declarations` emission
+  body: the Option header, the struct loop with the default-ctor
+  decode branch, the Tuple_ struct harvest, the declared enum
+  groups with generic-variant field types, and the harvested
+  enum emission) with its harvest and known-set helpers. The
+  collision-disambiguation and opaque-field-upgrade pre-passes
+  and the bitflags struct branch stay deferred (see
+  Deviations); the fixtures are collision-free, so the
+  pre-passes are no-ops there.
 - `wrapper.rnx` - the legacy C export lowering from
   `wrapper.rs`: signature-string classification, `CExport`
   records, `bridgeCExports`, and `wrapperRnxSource` text
@@ -1272,6 +1281,29 @@ The file now carries 200 tests and the rustdep suite 483. Perf
 bytes are unchanged at 11076, 519560, 1186513, 220521, and
 1484010.
 
+The declaration slice extends the probe with `declstruct`, `declenum`,
+`decldefault`, `decltuple`, `declgeneric`, `declshape`, `declharvest`, and
+`declcat2mixed` (131 mirrored fixtures, all byte-identical), a copy of the
+oracle probe crate in `target/abi29-out/oracle-probe/`, with dumps in
+`target/abi29-out/evidence-oracle/` (the 8 new cases) and
+`target/abi29-out/evidence-rnx/` (all 131); the 123 prior fixture dumps
+regenerate byte-identical against the untouched `target/abi28-out/`
+baseline. The slice lands the `type_declarations` emission body as
+`typeDeclarations`: the Option enum header, the struct loop (rnx-name
+dedup, doc comments, field lines, and the default-ctor decode branch with
+the opaque-twin merge check), the Tuple_ struct harvest from struct
+fields, enum variant payloads, and harvested tagged fields, the declared
+enum group emission with the seen-arity merge, payload layouts, and the
+generic-variant field-type and known-name gates, and the harvested enum
+emission behind the undeclared-name gate. The oracle probe drives the same
+synthetic items through `lower_module` and `type_declarations`; the
+pre-fix state is the function's absence, since the harness could not build
+at HEAD. The collision-disambiguation and opaque-field-upgrade pre-passes
+stay deferred with the fixtures collision-free, and the bitflags struct
+branch stays deferred with the collect side never populating it. The file
+now carries 200 tests and the rustdep suite 484. Perf bytes are unchanged
+at 11076, 519560, 1186513, 220521, and 1484010.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1485,9 +1517,12 @@ Deferred to later Phase 7 slices, with their tests:
   the oracle byte for byte. The named tuple-result synthesis for
   payload-vector results (the `RowsResult`-style declaration
   rewrite) is ported. The rest of the Category 3 surface stays
-  deferred: the workspace `type_declarations` / class emission
-  wiring, and the workspace-registry canonicalization and routing
-  that the selfhost config model does not carry
+  deferred: the workspace emission wiring (the `emit_one_module`
+  assembly around the ported `typeDeclarations` and `classDeclarations`),
+  the workspace-registry canonicalization and routing
+  that the selfhost config model does not carry, the
+  `type_declarations` collision-disambiguation and opaque-field-upgrade
+  pre-passes, and the bitflags struct declaration branch
   (`facadeSpecializationUnsupported` is ported as a validation
   function; its rustdoc pipeline call site stays deferred). One narrowing
   stays inside the landed adapter path: for a generic function
@@ -1788,8 +1823,8 @@ Deferred to later Phase 7 slices, with their tests:
   ported), `generateWrappers` only for modules whose lowered
   type maps are empty (non-empty maps throw; the workspace
   emission wiring that calls the ported `classDeclarations`
-  per module is not ported, and `type_declarations` is not
-  ported), `cExportsFromLowering` /
+  per module is not ported, and the workspace call site of the
+  ported `typeDeclarations` is not ported), `cExportsFromLowering` /
   `cExportSymbolsFromLowering` only in used-symbols mode
   (the `usedSymbols = null` full-surface validator is not
   ported and throws), `dedupeTopLevelDefs`, the wrapper blob

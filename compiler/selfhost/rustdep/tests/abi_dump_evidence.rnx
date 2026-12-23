@@ -49,6 +49,7 @@ import {
     lowerItemsWithTraits,
     lowerItemsWithConfig,
     classDeclarations,
+    typeDeclarations,
     collectEnums,
     collectOpaques,
     collectStructs,
@@ -116,6 +117,28 @@ fn deviceItem(): RustItem {
     st.shape = TypeShape.Struct([], [new NamedTy("id", RnxTy.U64)], false);
     st.path = ["Device"];
     return st;
+}
+
+fn defaultPointItem(): RustItem {
+    let st = item("Point", "struct Point", "A point.", RustItemKind.Struct, null, null);
+    st.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32), new NamedTy("label", named("String"))], true);
+    st.path = ["Point"];
+    st.traitImpls.add(tupleKey2("Default", "probe::Point"));
+    return st;
+}
+
+fn tupleSpanItem(): RustItem {
+    let st = item("Span", "struct Span", "", RustItemKind.Struct, null, null);
+    st.shape = TypeShape.Struct([], [new NamedTy("start", RnxTy.Tuple([RnxTy.F32, RnxTy.F32])), new NamedTy("end", RnxTy.Tuple([RnxTy.F32, RnxTy.F32]))], true);
+    st.path = ["Span"];
+    return st;
+}
+
+fn genericBoxItem(): RustItem {
+    let en = item("Box", "enum Box", "", RustItemKind.Enum, null, null);
+    en.shape = TypeShape.Enum(["T"], [new EnumVariant("Empty", []), new EnumVariant("Value", [named("T")])], new Map<String, Array<String>>());
+    en.path = ["Box"];
+    return en;
 }
 
 fn q(s: String): String {
@@ -1180,6 +1203,58 @@ test fn abiDumpEvidence() {
         fs.writeText(dir + "/rnx-" + caseName + ".txt", text, .Overwrite);
     }
     assert(true, "evidence written");
+}
+
+fn declCasesFor(which: String): Array<RustItem> {
+    if which == "declstruct" {
+        return casesFor("structfn");
+    }
+    if which == "declenum" {
+        return casesFor("enumfn");
+    }
+    if which == "declshape" {
+        return casesFor("enumstruct");
+    }
+    if which == "declharvest" {
+        return casesFor("enumtag");
+    }
+    if which == "declcat2mixed" {
+        return casesFor("structcat2mixed");
+    }
+    if which == "decldefault" {
+        return[defaultPointItem(), item("origin", "fn origin() -> Point", "", RustItemKind.Function, null, sig([], named("Point")))];
+    }
+    if which == "decltuple" {
+        return[tupleSpanItem(), item("get_span", "fn get_span() -> Span", "", RustItemKind.Function, null, sig([], named("Span")))];
+    }
+    if which == "declgeneric" {
+        return[genericBoxItem()];
+    }
+    return[];
+}
+
+fn declText(label: String, items: Array<RustItem>): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + label + " ===" + "\n");
+    let pair = lowerItems("probe", items, []);
+    parts.push(typeDeclarations(pair.structs, pair.enums, pair.opaques, []));
+    return parts.join("");
+}
+
+test fn abiDeclEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    const caseNames: Array<String> = ["declstruct", "declenum", "decldefault", "decltuple", "declgeneric", "declshape", "declharvest", "declcat2mixed"];
+    let ci = 0;
+    while ci < caseNames.length() {
+        let caseName = caseNames[ci];
+        ci = ci + 1;
+        let text = declText(caseName, declCasesFor(caseName));
+        fs.writeText(dir + "/rnx-" + caseName + ".txt", text, .Overwrite);
+    }
+    assert(true, "decl evidence written");
 }
 
 test fn abiPerfEvidence() {
