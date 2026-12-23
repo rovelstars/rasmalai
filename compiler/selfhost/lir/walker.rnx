@@ -2280,10 +2280,6 @@ fn lowerVarInnerForced(b: Builder, name: String, hasTy: Bool, ty: Type, value: S
     }
     if hasTy {
         let rt = b.resolveHere(ty);
-        if lirTypeTag(rt) == TAG_OBJ && ty.args.length() > 0 {
-            b.deferred("generic-specialized variable", span);
-            return new VarRes(-1, LirType.Any);
-        }
         if lirTypeTag(rt) == TAG_ENUM {
             let ei = enumIdOf(rt);
             let tried = tryLowerImplicitEnum(b, ei, value);
@@ -4933,10 +4929,6 @@ fn lowerNewExpr(b: Builder, target: String, targs: Array<Type>, args: Array<Call
         b.failDiag(b.err(Code.E108, "a throwing constructor cannot appear in a collection block; hoist it above the block", span));
         return new ExprRes(-1, Simple.Other);
     }
-    if targs.length() > 0 {
-        b.deferred("generic-specialized construction", span);
-        return new ExprRes(-1, Simple.Other);
-    }
     let vk = vecKindOfName(target);
     if vk != 0 && b.state.out.classIndex.has(target) {
         return lowerVecNew(b, vk, args, span);
@@ -4949,7 +4941,14 @@ fn lowerNewExpr(b: Builder, target: String, targs: Array<Type>, args: Array<Call
             b.failDiag(d);
             return new ExprRes(-1, Simple.Other);
         }
-        return lowerConstruct(b, ci, args, span);
+        let made = lowerConstruct(b, ci, args, span);
+        if !b.failed {
+            let resolved = b.resolveTargs(targs);
+            if resolved.present {
+                b.localTargs.set(made.local, resolved.list);
+            }
+        }
+        return made;
     }
     if b.state.out.interfaceIndex.has(target) || b.state.out.interfaceIndex.has(shortName(target)) {
         b.failDiag(b.err(Code.E108, "cannot construct interface `" + target + "`", span));

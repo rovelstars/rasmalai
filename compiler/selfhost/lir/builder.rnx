@@ -672,14 +672,21 @@ export class Builder {
     }
 
     fn typeTargs(t: Type): OptLirList {
+        if t.fnSig != null || t.tuple.length() > 0 || t.path.length() == 0 {
+            return new OptLirList(false, []);
+        }
+        return this.resolveTargs(t.args);
+    }
+
+    fn resolveTargs(args: Array<Type>): OptLirList {
         let none = new OptLirList(false, []);
-        if t.fnSig != null || t.tuple.length() > 0 || t.args.length() == 0 || t.path.length() == 0 {
+        if args.length() == 0 {
             return none;
         }
         let targs: Array<LirType> = [];
         let i = 0;
-        while i < t.args.length() {
-            targs.push(this.resolveHere(t.args[i]));
+        while i < args.length() {
+            targs.push(this.resolveHere(args[i]));
             i = i + 1;
         }
         let j = 0;
