@@ -1,0 +1,885 @@
+//! AST span collection and expression node counting, ported from
+//! `compiler/frontend/src/semantic_tokens.rs`.
+//!
+//! `parameterSpans` reproduces the Rust visitor exactly: it walks
+//! every declaration in source order, collecting parameter spans
+//! from fn decls, class/struct/trait members (methods, init,
+//! on-reload), closure parameters anywhere the Rust visitor
+//! descends, class field defaults, and const values. Rust skips
+//! interface, extension, enum, record, import, export, and
+//! module-level `Decl::Stmt` declarations (`_ => {}` arm), as well
+//! as destructure, slot, and spread statements; those cases are
+//! no-ops here. Parameter default values are never visited (the
+//! Rust `push_params` only records `p.span`), so a closure sitting
+//! inside a parameter default contributes no spans, while the same
+//! closure inside a field default or const value does.
+//!
+//! `exprNodeCount` (Rust `pub(crate)`) mirrors `expr_nodes`: it
+//! counts every expression and statement node below an expression,
+//! including the expression itself. The Rust `Expr::Call` trailing
+//! block is counted only for `Call`, never for `OptCall`, which has
+//! no trailing payload.
+//!
+//! Rust `sort_by_key` + `dedup_by_key` on `(start, end)` becomes a
+//! comparator sort plus a linear dedup pass. Spans carry only
+//! `(start, end)`, so equal keys mean identical spans and sort
+//! stability cannot change the output.
+//!
+//! Every `switch` scrutinees a local annotated with the enum type;
+//! switching on an inferred `.node` local misdispatches some enum
+//! variants under current frontend type inference.
+import { sortInPlaceBy } from "@std/collections";
+import { Span } from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ClassMember,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    CatchClause,
+    Stmt,
+    IfCond,
+    Else,
+    SwitchExprCase,
+    SwitchExprBody,
+    Expr,
+    MarkupExpr,
+    MarkupChild,
+    InterpPart,
+    recordEntryValue,
+    mapEntryValue
+} from "../lexer/lib";
+
+fn cmpSpans(a: Span, b: Span): Int {
+    if a.start != b.start {
+        if a.start < b.start {
+            return -1;
+        }
+        return 1;
+    }
+    if a.end != b.end {
+        if a.end < b.end {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+fn dedupSpans(out: Array<Span>): Array<Span> {
+    if out.length() == 0 {
+        return out;
+    }
+    let res: Array<Span> = [out[0]];
+    let i = 1;
+    while i < out.length() {
+        let s = out[i];
+        let prev = res[res.length() - 1];
+        if s.start != prev.start || s.end != prev.end {
+            res.push(s);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+fn parameterSpans(module: Module): Array<Span> {
+    let out: Array<Span> = [];
+    let i = 0;
+    while i < module.decls.length() {
+        visitDecl(module.decls[i].node, out);
+        i = i + 1;
+    }
+    sortInPlaceBy(out, (a: Span, b: Span): Int => cmpSpans(a, b));
+    return dedupSpans(out);
+}
+
+fn pushParams(out: Array<Span>, params: Array<Param>): Void {
+    let i = 0;
+    while i < params.length() {
+        out.push(params[i].span);
+        i = i + 1;
+    }
+}
+
+fn visitFn(out: Array<Span>, f: FnDecl): Void {
+    pushParams(out, f.params);
+    visitFnBody(out, f.body);
+}
+
+fn visitFnBody(out: Array<Span>, body: FnBody): Void {
+    switch body {
+        case.Block(b):
+        visitBlock(out, b);
+        return;
+        case.Expr(e):
+        visitExpr(out, e.node);
+        return;
+    }
+}
+
+fn visitBlock(out: Array<Span>, block: Block): Void {
+    let i = 0;
+    while i < block.stmts.length() {
+        visitStmt(out, block.stmts[i].node);
+        i = i + 1;
+    }
+}
+
+fn visitStmts(out: Array<Span>, stmts: Array<Spanned<Stmt>>): Void {
+    let i = 0;
+    while i < stmts.length() {
+        visitStmt(out, stmts[i].node);
+        i = i + 1;
+    }
+}
+
+fn visitExprs(out: Array<Span>, exprs: Array<Spanned<Expr>>): Void {
+    let i = 0;
+    while i < exprs.length() {
+        visitExpr(out, exprs[i].node);
+        i = i + 1;
+    }
+}
+
+fn visitDecl(decl: Decl, out: Array<Span>): Void {
+    let node: Decl = decl;
+    switch node {
+        case.Fn(f):
+        visitFn(out, f);
+        return;
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        visitMembers(out, members);
+        return;
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        visitMembers(out, members);
+        return;
+        case.Trait(access, name, members, docs):
+        visitMembers(out, members);
+        return;
+        case.Interface(access, name, typeParams, members, docs):
+        return;
+        case.Extension(access, target, members, docs):
+        return;
+        case.Enum(access, name, typeParams, enumMembers, attrs, docs):
+        return;
+        case.Record(access, name, typeParams, fields, attrs, docs):
+        return;
+        case.Const(access, name, ty, value, docs):
+        visitExpr(out, value.node);
+        return;
+        case.Import(importDecl):
+        return;
+        case.ExportFrom(exportFromDecl):
+        return;
+        case.ExportList(specs):
+        return;
+        case.ExportDefault(exportDefaultDecl):
+        return;
+        case.Stmt(s):
+        return;
+    }
+}
+
+fn visitMembers(out: Array<Span>, members: Array<Spanned<ClassMember>>): Void {
+    let i = 0;
+    while i < members.length() {
+        visitMember(out, members[i]);
+        i = i + 1;
+    }
+}
+
+fn visitMember(out: Array<Span>, member: Spanned<ClassMember>): Void {
+    let node: ClassMember = member.node;
+    switch node {
+        case.Method(f):
+        visitFn(out, f);
+        return;
+        case.Init(params, body):
+        pushParams(out, params);
+        visitBlock(out, body);
+        return;
+        case.OnReload(params, body):
+        pushParams(out, params);
+        visitBlock(out, body);
+        return;
+        case.Field(f):
+        if f.value != null {
+            visitExpr(out, (f.value as Spanned<Expr>).node);
+        }
+        return;
+        case.Deinit(body):
+        return;
+    }
+}
+
+fn visitStmt(out: Array<Span>, stmt: Stmt): Void {
+    let node: Stmt = stmt;
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        visitExpr(out, value.node);
+        return;
+        case.DestructureTuple(names, ty, value):
+        return;
+        case.DestructureRecord(fields, rest, value):
+        return;
+        case.DestructureArray(names, rest, value):
+        return;
+        case.Assign(target, op, value):
+        visitExpr(out, target.node);
+        visitExpr(out, value.node);
+        return;
+        case.Expr(e):
+        visitExpr(out, e.node);
+        return;
+        case.If(cond, thenBlock, otherwise):
+        visitIfCond(out, cond);
+        visitBlock(out, thenBlock);
+        if otherwise != null {
+            visitElse(out, otherwise as Else);
+        }
+        return;
+        case.For(binding, iter, body):
+        visitExpr(out, iter.node);
+        visitBlock(out, body);
+        return;
+        case.While(cond, body):
+        visitExpr(out, cond.node);
+        visitBlock(out, body);
+        return;
+        case.DoWhile(body, cond):
+        visitExpr(out, cond.node);
+        visitBlock(out, body);
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        visitExpr(out, scrutinee.node);
+        let i = 0;
+        while i < cases.length() {
+            let cs = cases[i];
+            if cs.guardExpr != null {
+                visitExpr(out, (cs.guardExpr as Spanned<Expr>).node);
+            }
+            visitStmts(out, cs.body);
+            i = i + 1;
+        }
+        if defaultBody != null {
+            visitStmts(out, defaultBody as Array<Spanned<Stmt>>);
+        }
+        return;
+        case.Return(v):
+        if v != null {
+            visitExpr(out, (v as Spanned<Expr>).node);
+        }
+        return;
+        case.Break:
+        return;
+        case.Continue:
+        return;
+        case.Fallthrough:
+        return;
+        case.Pass:
+        return;
+        case.Empty:
+        return;
+        case.Assert(e):
+        visitExpr(out, e.node);
+        return;
+        case.Defer(b):
+        visitBlock(out, b);
+        return;
+        case.Guard(name, value, otherwise):
+        visitExpr(out, value.node);
+        visitBlock(out, otherwise);
+        return;
+        case.Try(body, catchClause, finallyBlock):
+        visitBlock(out, body);
+        if catchClause != null {
+            visitBlock(out, (catchClause as CatchClause).body);
+        }
+        if finallyBlock != null {
+            visitBlock(out, finallyBlock as Block);
+        }
+        return;
+        case.Throw(v):
+        if v != null {
+            visitExpr(out, (v as Spanned<Expr>).node);
+        }
+        return;
+        case.UnsafeBlock(b):
+        visitBlock(out, b);
+        return;
+        case.ArenaBlock(arena, body):
+        visitExpr(out, arena.node);
+        visitBlock(out, body);
+        return;
+        case.Slot(name, body):
+        return;
+        case.Spread(value):
+        return;
+    }
+}
+
+fn visitIfCond(out: Array<Span>, cond: IfCond): Void {
+    switch cond {
+        case.Expr(e):
+        visitExpr(out, e.node);
+        return;
+        case.Let(name, value):
+        visitExpr(out, value.node);
+        return;
+    }
+}
+
+fn visitElse(out: Array<Span>, els: Else): Void {
+    switch els {
+        case.Block(b):
+        visitBlock(out, b);
+        return;
+        case.If(inner):
+        visitStmt(out, inner.node);
+        return;
+    }
+}
+
+fn visitExpr(out: Array<Span>, expr: Expr): Void {
+    let node: Expr = expr;
+    switch node {
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        pushParams(out, params);
+        visitFnBody(out, body);
+        return;
+        case.Binary(op, lhs, rhs):
+        visitExpr(out, lhs.node);
+        visitExpr(out, rhs.node);
+        return;
+        case.Unary(op, rhs):
+        visitExpr(out, rhs.node);
+        return;
+        case.Postfix(op, ex):
+        visitExpr(out, ex.node);
+        return;
+        case.Ternary(cond, thenE, otherwise):
+        visitExpr(out, cond.node);
+        visitExpr(out, thenE.node);
+        visitExpr(out, otherwise.node);
+        return;
+        case.Coalesce(lhs, rhs):
+        visitExpr(out, lhs.node);
+        visitExpr(out, rhs.node);
+        return;
+        case.OptChain(base, field):
+        visitExpr(out, base.node);
+        return;
+        case.OptCall(base, field, args):
+        visitExpr(out, base.node);
+        let i = 0;
+        while i < args.length() {
+            visitExpr(out, args[i].value.node);
+            i = i + 1;
+        }
+        return;
+        case.Range(lo, hi, inclusive):
+        visitExpr(out, lo.node);
+        visitExpr(out, hi.node);
+        return;
+        case.Call(callee, typeArgs, args, trailing):
+        visitExpr(out, callee.node);
+        let i = 0;
+        while i < args.length() {
+            visitExpr(out, args[i].value.node);
+            i = i + 1;
+        }
+        if trailing != null {
+            visitBlock(out, trailing as Block);
+        }
+        return;
+        case.Index(base, index):
+        visitExpr(out, base.node);
+        visitExpr(out, index.node);
+        return;
+        case.Member(base, field):
+        visitExpr(out, base.node);
+        return;
+        case.Cast(ex, ty):
+        visitExpr(out, ex.node);
+        return;
+        case.Is(base, target):
+        visitExpr(out, base.node);
+        return;
+        case.Interp(parts):
+        let i = 0;
+        while i < parts.length() {
+            visitInterpPart(out, parts[i]);
+            i = i + 1;
+        }
+        return;
+        case.Bytes(xs):
+        return;
+        case.Array(elems):
+        let i = 0;
+        while i < elems.length() {
+            visitExpr(out, elems[i].expr.node);
+            i = i + 1;
+        }
+        return;
+        case.Record(entries):
+        let i = 0;
+        while i < entries.length() {
+            visitExpr(out, recordEntryValue(entries[i]).node);
+            i = i + 1;
+        }
+        return;
+        case.MapLiteral(entries):
+        let i = 0;
+        while i < entries.length() {
+            visitExpr(out, mapEntryValue(entries[i]).node);
+            i = i + 1;
+        }
+        return;
+        case.Macro(name, args, bracket):
+        visitExprs(out, args);
+        return;
+        case.Markup(mk):
+        visitMarkup(out, mk);
+        return;
+        case.UnsafeBlock(b):
+        visitBlock(out, b);
+        return;
+        case.Await(inner):
+        visitExpr(out, inner.node);
+        return;
+        case.New(target, typeArgs, args):
+        return;
+        case.Propagate(inner):
+        return;
+        case.Ident(name):
+        return;
+        case.This:
+        return;
+        case.Super:
+        return;
+        case.Bool(v):
+        return;
+        case.Null:
+        return;
+        case.Int(v):
+        return;
+        case.UInt(v):
+        return;
+        case.Float(v):
+        return;
+        case.ImplicitMember(names):
+        return;
+        case.Tuple(items):
+        return;
+        case.TupleGet(base, idx):
+        return;
+        case.Switch(scrutinee, cases, otherwise):
+        return;
+        case.RegexLit(pattern, flags, span):
+        return;
+    }
+}
+
+fn visitInterpPart(out: Array<Span>, part: InterpPart): Void {
+    switch part {
+        case.Text(text):
+        return;
+        case.Expr(e):
+        visitExpr(out, e.node);
+        return;
+    }
+}
+
+fn visitMarkup(out: Array<Span>, mk: MarkupExpr): Void {
+    if mk.callee != null {
+        visitExpr(out, (mk.callee as Spanned<Expr>).node);
+    }
+    let i = 0;
+    while i < mk.attrs.length() {
+        let attr = mk.attrs[i];
+        if attr.value != null {
+            visitExpr(out, (attr.value as Spanned<Expr>).node);
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < mk.children.length() {
+        visitMarkupChild(out, mk.children[j]);
+        j = j + 1;
+    }
+}
+
+fn visitMarkupChild(out: Array<Span>, child: MarkupChild): Void {
+    switch child {
+        case.Text(text, span):
+        return;
+        case.Expr(e):
+        visitExpr(out, e.node);
+        return;
+        case.Element(e):
+        visitExpr(out, e.node);
+        return;
+    }
+}
+
+fn exprNodeCount(expr: Expr): Int {
+    return exprNodes(expr);
+}
+
+fn fnBodyNodes(body: FnBody): Int {
+    switch body {
+        case.Block(b):
+        return blockNodes(b);
+        case.Expr(e):
+        return exprNodes(e.node);
+    }
+}
+
+fn blockNodes(block: Block): Int {
+    let n = 0;
+    let i = 0;
+    while i < block.stmts.length() {
+        n = n + stmtNodes(block.stmts[i].node);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn stmtNodes(stmt: Stmt): Int {
+    let node: Stmt = stmt;
+    let n = 1;
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        return n + exprNodes(value.node);
+        case.DestructureTuple(names, ty, value):
+        return n + exprNodes(value.node);
+        case.DestructureRecord(fields, rest, value):
+        return n + exprNodes(value.node);
+        case.DestructureArray(names, rest, value):
+        return n + exprNodes(value.node);
+        case.Assign(target, op, value):
+        return n + exprNodes(target.node) + exprNodes(value.node);
+        case.Expr(e):
+        return n + exprNodes(e.node);
+        case.Assert(e):
+        return n + exprNodes(e.node);
+        case.Return(v):
+        if v != null {
+            return n + exprNodes((v as Spanned<Expr>).node);
+        }
+        return n;
+        case.If(cond, thenBlock, otherwise):
+        return n + ifCondNodes(cond) + blockNodes(thenBlock) + elseNodes(otherwise);
+        case.For(binding, iter, body):
+        return n + exprNodes(iter.node) + blockNodes(body);
+        case.While(cond, body):
+        return n + exprNodes(cond.node) + blockNodes(body);
+        case.DoWhile(body, cond):
+        return n + blockNodes(body) + exprNodes(cond.node);
+        case.Switch(scrutinee, cases, defaultBody):
+        let total = n + exprNodes(scrutinee.node);
+        let i = 0;
+        while i < cases.length() {
+            let cs = cases[i];
+            if cs.guardExpr != null {
+                total = total + exprNodes((cs.guardExpr as Spanned<Expr>).node);
+            }
+            let j = 0;
+            while j < cs.body.length() {
+                total = total + stmtNodes(cs.body[j].node);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        if defaultBody != null {
+            let d = defaultBody as Array<Spanned<Stmt>>;
+            let j = 0;
+            while j < d.length() {
+                total = total + stmtNodes(d[j].node);
+                j = j + 1;
+            }
+        }
+        return total;
+        case.Break:
+        return n;
+        case.Continue:
+        return n;
+        case.Fallthrough:
+        return n;
+        case.Pass:
+        return n;
+        case.Empty:
+        return n;
+        case.Defer(b):
+        return n + blockNodes(b);
+        case.Guard(name, value, otherwise):
+        return n + exprNodes(value.node) + blockNodes(otherwise);
+        case.Try(body, catchClause, finallyBlock):
+        let total = n + blockNodes(body);
+        if catchClause != null {
+            total = total + blockNodes((catchClause as CatchClause).body);
+        }
+        if finallyBlock != null {
+            total = total + blockNodes(finallyBlock as Block);
+        }
+        return total;
+        case.Throw(v):
+        if v != null {
+            return n + exprNodes((v as Spanned<Expr>).node);
+        }
+        return n;
+        case.UnsafeBlock(b):
+        return n + blockNodes(b);
+        case.ArenaBlock(arena, body):
+        return n + exprNodes(arena.node) + blockNodes(body);
+        case.Slot(name, body):
+        return n + blockNodes(body);
+        case.Spread(value):
+        return n + exprNodes(value.node);
+    }
+    return n;
+}
+
+fn ifCondNodes(cond: IfCond): Int {
+    switch cond {
+        case.Expr(e):
+        return exprNodes(e.node);
+        case.Let(name, value):
+        return exprNodes(value.node);
+    }
+}
+
+fn elseNodes(els: Else?): Int {
+    if els == null {
+        return 0;
+    }
+    let node: Else = els as Else;
+    switch node {
+        case.Block(b):
+        return blockNodes(b);
+        case.If(inner):
+        return stmtNodes(inner.node);
+    }
+    return 0;
+}
+
+fn exprNodes(expr: Expr): Int {
+    let node: Expr = expr;
+    let n = 1;
+    switch node {
+        case.Interp(parts):
+        let total = n;
+        let i = 0;
+        while i < parts.length() {
+            total = total + interpPartNodes(parts[i]);
+            i = i + 1;
+        }
+        return total;
+        case.RegexLit(pattern, flags, span):
+        return n;
+        case.Markup(mk):
+        return n + markupNodes(mk);
+        case.Bytes(xs):
+        return n;
+        case.Array(elems):
+        let total = n;
+        let i = 0;
+        while i < elems.length() {
+            total = total + exprNodes(elems[i].expr.node);
+            i = i + 1;
+        }
+        return total;
+        case.Record(entries):
+        let total = n;
+        let i = 0;
+        while i < entries.length() {
+            total = total + exprNodes(recordEntryValue(entries[i]).node);
+            i = i + 1;
+        }
+        return total;
+        case.MapLiteral(entries):
+        let total = n;
+        let i = 0;
+        while i < entries.length() {
+            total = total + exprNodes(mapEntryValue(entries[i]).node);
+            i = i + 1;
+        }
+        return total;
+        case.Binary(op, lhs, rhs):
+        return n + exprNodes(lhs.node) + exprNodes(rhs.node);
+        case.Coalesce(lhs, rhs):
+        return n + exprNodes(lhs.node) + exprNodes(rhs.node);
+        case.Range(lo, hi, inclusive):
+        return n + exprNodes(lo.node) + exprNodes(hi.node);
+        case.Index(base, index):
+        return n + exprNodes(base.node) + exprNodes(index.node);
+        case.Unary(op, rhs):
+        return n + exprNodes(rhs.node);
+        case.Postfix(op, ex):
+        return n + exprNodes(ex.node);
+        case.Cast(ex, ty):
+        return n + exprNodes(ex.node);
+        case.Is(base, target):
+        return n + exprNodes(base.node);
+        case.OptChain(base, field):
+        return n + exprNodes(base.node);
+        case.Member(base, field):
+        return n + exprNodes(base.node);
+        case.TupleGet(base, idx):
+        return n + exprNodes(base.node);
+        case.Await(inner):
+        return n + exprNodes(inner.node);
+        case.Propagate(inner):
+        return n + exprNodes(inner.node);
+        case.Ternary(cond, thenE, otherwise):
+        return n + exprNodes(cond.node) + exprNodes(thenE.node) + exprNodes(otherwise.node);
+        case.OptCall(base, field, args):
+        let total = n + exprNodes(base.node);
+        let i = 0;
+        while i < args.length() {
+            total = total + exprNodes(args[i].value.node);
+            i = i + 1;
+        }
+        return total;
+        case.Call(callee, typeArgs, args, trailing):
+        let total = n + exprNodes(callee.node);
+        let i = 0;
+        while i < args.length() {
+            total = total + exprNodes(args[i].value.node);
+            i = i + 1;
+        }
+        if trailing != null {
+            total = total + blockNodes(trailing as Block);
+        }
+        return total;
+        case.New(target, typeArgs, args):
+        let total = n;
+        let i = 0;
+        while i < args.length() {
+            total = total + exprNodes(args[i].value.node);
+            i = i + 1;
+        }
+        return total;
+        case.Macro(name, args, bracket):
+        let total = n;
+        let i = 0;
+        while i < args.length() {
+            total = total + exprNodes(args[i].node);
+            i = i + 1;
+        }
+        return total;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        return n + fnBodyNodes(body);
+        case.UnsafeBlock(b):
+        return n + blockNodes(b);
+        case.Tuple(items):
+        let total = n;
+        let i = 0;
+        while i < items.length() {
+            total = total + exprNodes(items[i].node);
+            i = i + 1;
+        }
+        return total;
+        case.Switch(scrutinee, cases, otherwise):
+        let total = n + exprNodes(scrutinee.node);
+        let i = 0;
+        while i < cases.length() {
+            total = total + switchExprCaseNodes(cases[i]);
+            i = i + 1;
+        }
+        if otherwise != null {
+            total = total + switchExprBodyNodes(otherwise as SwitchExprBody);
+        }
+        return total;
+        case.Ident(name):
+        return n;
+        case.This:
+        return n;
+        case.Super:
+        return n;
+        case.Bool(v):
+        return n;
+        case.Null:
+        return n;
+        case.Int(v):
+        return n;
+        case.UInt(v):
+        return n;
+        case.Float(v):
+        return n;
+        case.ImplicitMember(names):
+        return n;
+    }
+    return n;
+}
+
+fn interpPartNodes(part: InterpPart): Int {
+    switch part {
+        case.Text(text):
+        return 0;
+        case.Expr(e):
+        return exprNodes(e.node);
+    }
+}
+
+fn markupNodes(mk: MarkupExpr): Int {
+    let n = 0;
+    if mk.callee != null {
+        n = n + exprNodes((mk.callee as Spanned<Expr>).node);
+    }
+    let i = 0;
+    while i < mk.attrs.length() {
+        let attr = mk.attrs[i];
+        if attr.value != null {
+            n = n + exprNodes((attr.value as Spanned<Expr>).node);
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < mk.children.length() {
+        n = n + markupChildNodes(mk.children[j]);
+        j = j + 1;
+    }
+    return n;
+}
+
+fn markupChildNodes(child: MarkupChild): Int {
+    switch child {
+        case.Text(text, span):
+        return 0;
+        case.Expr(e):
+        return exprNodes(e.node);
+        case.Element(e):
+        return exprNodes(e.node);
+    }
+}
+
+fn switchExprCaseNodes(cs: SwitchExprCase): Int {
+    let n = 0;
+    if cs.guardExpr != null {
+        n = n + exprNodes((cs.guardExpr as Spanned<Expr>).node);
+    }
+    let body: SwitchExprBody = cs.body;
+    switch body {
+        case.Expr(e):
+        return n + exprNodes(e.node);
+        case.Block(b):
+        return n + blockNodes(b);
+    }
+    return n;
+}
+
+fn switchExprBodyNodes(body: SwitchExprBody): Int {
+    let node: SwitchExprBody = body;
+    switch node {
+        case.Expr(e):
+        return exprNodes(e.node);
+        case.Block(b):
+        return blockNodes(b);
+    }
+    return 0;
+}

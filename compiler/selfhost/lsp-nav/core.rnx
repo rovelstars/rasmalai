@@ -1,0 +1,2234 @@
+//! Symbol navigation, ported from `compiler/frontend/src/lsp_nav.rs`.
+//!
+//! `findSymbolAt` resolves a byte offset in a parsed module to the
+//! definition or use site it lands on: goto-definition over functions,
+//! methods, fields, constants, types, enum variants, parameters, and
+//! locals, plus member and `this` uses. `NavIndex` collects every
+//! definition and use once (the Rust `Collector`), sorts them into the
+//! three orderings Rust builds (span order with a segment tree for the
+//! innermost-definition search, scope/name order for visibility walks,
+//! name/class order for member lookup), and answers queries by walking
+//! that order. The resolution chain matches Rust exactly: innermost
+//! definition at the offset, then a use site resolved through the scope
+//! chain, then member uses (unique outside a class, class-scoped inside
+//! one), then `this` uses mapped to their class type, then a bare
+//! word_at scan resolved at top-level scope.
+//!
+//! `positionToOffset` and `offsetToPosition` convert between byte
+//! offsets and zero-based line/character positions with Rust's exact
+//! edge cases: `positionToOffset` counts characters per line and fails
+//! when the character index passes the line end or the line does not
+//! exist; `offsetToPosition` clamps past the end and floors at line 1,
+//! character 1 through the diagnostics `LineIndex`, matching Rust
+//! `offset_to_position_indexed`.
+//!
+//! The `lsp_nav` helpers `decl_name_span`, `next_ident_ref`, and
+//! `offset_to_position_indexed` are ported here in their canonical home
+//! (the `lsp-symbols` port inlined them before this package existed).
+//! Rust scans source bytes; rnx strings are codepoint-indexed, so the
+//! port walks codepoints while tracking byte offsets. Every pattern byte
+//! the scanners match (`"`, `\`, `/`, newline, identifier letters,
+//! digits, `_`, `(`, `)`, `[`, `]`, `{`, `}`, `,`, `.`, space, tab) is
+//! ASCII, and no ASCII byte occurs inside a multi-byte UTF-8 character,
+//! so the codepoint walk visits the same bytes Rust sees and every span
+//! stays a true byte offset. Names compared against scanned words are
+//! ASCII by the grammar, so codepoint equality is byte equality there
+//! too. Inside string literals the Rust `\\` two-byte skip becomes "skip
+//! the backslash and the whole next character": continuation and lead
+//! bytes never match the escaped-quote or backslash patterns, so the net
+//! scan position is the same. `word_at` rejects offsets that fall inside
+//! a multi-byte character exactly as Rust rejects continuation bytes.
+//!
+//! Every `switch` scrutinees a local annotated with the enum type; the
+//! lint slice found that switching on an inferred `.node` local
+//! misdispatches some enum variants under current frontend type
+//! inference. Case bodies end with `pass;` because a trailing plain
+//! expression statement does not terminate a case in the stage-0 parser.
+//! Array stacks read the top element before `pop()` because the
+//! interpreter returns garbage from `pop()`. Sorts are insertion sorts
+//! over index arrays; every Rust key includes the element index, so the
+//! orderings are total and the result is identical.
+//!
+//! Two Rust shapes differ for runtime reasons: `positionToOffset` returns
+//! `Int` with -1 as the failure sentinel instead of `Int?` (rnx reads
+//! garbage from `Int?` values produced by function returns), and the
+//! constructor is `NavIndex.create` instead of `NavIndex::new` because
+//! `new` is reserved. Everything else is one-to-one.
+import {
+    Span,
+    LineIndex,
+    LineCol
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ClassMember,
+    Expr,
+    Stmt,
+    Type,
+    Param,
+    FnDecl,
+    FnBody,
+    Block,
+    RecordEntry,
+    MapEntry,
+    ArrayElem,
+    InterpPart,
+    MarkupChild,
+    MarkupExpr,
+    CallArg,
+    DestructureField,
+    SwitchCase,
+    IfCond,
+    Else,
+    Pattern,
+    CatchClause,
+    recordEntryValue,
+    mapEntryValue,
+    emptyDocs
+} from "../lexer/lib";
+
+export class SymbolTarget {
+    let span: Span;
+    let signature: String;
+    let docs: String;
+
+    init(span: Span, signature: String, docs: String) {
+        this.span = span;
+        this.signature = signature;
+        this.docs = docs;
+    }
+}
+
+fn utf8LenOf(cp: Int): Int {
+    if cp < 128 {
+        return 1;
+    }
+    if cp < 2048 {
+        return 2;
+    }
+    if cp < 65536 {
+        return 3;
+    }
+    return 4;
+}
+
+fn byteLenOf(src: String): Int {
+    let total = 0;
+    let i = 0;
+    let n = src.length();
+    while i < n {
+        total = total + utf8LenOf(src.charCodeAt(i));
+        i = i + 1;
+    }
+    return total;
+}
+
+fn minInt(a: Int, b: Int): Int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn maxInt(a: Int, b: Int): Int {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn isWordChar(cp: Int): Bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95;
+}
+
+fn isWordStartCp(cp: Int): Bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95;
+}
+
+fn wordEquals(src: String, cs: Int, ce: Int, name: String): Bool {
+    if ce - cs != name.length() {
+        return false;
+    }
+    let j = 0;
+    while j < ce - cs {
+        if src.charCodeAt(cs + j) != name.charCodeAt(j) {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn asciiCharOf(cp: Int): String {
+    if cp >= 48 && cp <= 57 {
+        return "0123456789".slice(cp - 48, cp - 48 + 1);
+    }
+    if cp >= 65 && cp <= 90 {
+        return "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(cp - 65, cp - 65 + 1);
+    }
+    if cp >= 97 && cp <= 122 {
+        return "abcdefghijklmnopqrstuvwxyz".slice(cp - 97, cp - 97 + 1);
+    }
+    return "_";
+}
+
+fn wordSlice(src: String, cs: Int, ce: Int): String {
+    let parts: Array<String> = [];
+    let i = cs;
+    while i < ce {
+        parts.push(asciiCharOf(src.charCodeAt(i)));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn byteIndexOfCp(src: String, ci: Int): Int {
+    let pos = 0;
+    let i = 0;
+    while i < ci {
+        pos = pos + utf8LenOf(src.charCodeAt(i));
+        i = i + 1;
+    }
+    return pos;
+}
+
+fn cpAtOrAfter(src: String, byteOff: Int): Int {
+    let n = src.length();
+    let pos = 0;
+    let ci = 0;
+    while ci < n && pos < byteOff {
+        pos = pos + utf8LenOf(src.charCodeAt(ci));
+        ci = ci + 1;
+    }
+    return ci;
+}
+
+fn byteToCp(src: String, byteOff: Int): Int {
+    let ci = cpAtOrAfter(src, byteOff);
+    if ci < src.length() && byteIndexOfCp(src, ci) == byteOff {
+        return ci;
+    }
+    return -1;
+}
+
+fn alignToCp(src: String, byteOff: Int): Int {
+    let ci = cpAtOrAfter(src, byteOff);
+    if ci > 0 && byteIndexOfCp(src, ci) > byteOff {
+        return ci - 1;
+    }
+    return ci;
+}
+
+fn declSkipWords(): Array<String> {
+    return["pub", "public", "export", "private", "static", "fn", "async", "unsafe", "class", "struct", "trait", "interface", "enum", "record", "const", "let", "test", "bench"];
+}
+
+fn findIdent(src: String, fromOffset: Int, name: String): Span? {
+    let skip = declSkipWords();
+    let total = byteLenOf(src);
+    let b = fromOffset;
+    if b > total {
+        b = total;
+    }
+    let ci = alignToCp(src, b);
+    b = byteIndexOfCp(src, ci);
+    let n = src.length();
+    while b < total {
+        if ci >= n {
+            return null;
+        }
+        let cp = src.charCodeAt(ci);
+        if isWordStartCp(cp) {
+            let s = b;
+            let cs = ci;
+            while b < total {
+                let c = src.charCodeAt(ci);
+                if isWordChar(c) {
+                    b = b + 1;
+                    ci = ci + 1;
+                } else {
+                    break;
+                }
+            }
+            if wordEquals(src, cs, ci, name) {
+                return Span(s, b);
+            }
+            let k = 0;
+            let known = false;
+            while k < skip.length() {
+                if wordEquals(src, cs, ci, skip[k]) {
+                    known = true;
+                    break;
+                }
+                k = k + 1;
+            }
+            if !known {
+                return null;
+            }
+        } else {
+            b = b + utf8LenOf(cp);
+            ci = ci + 1;
+        }
+    }
+    return null;
+}
+
+fn declNameSpan(src: String, declStart: Int, name: String): Span? {
+    return findIdent(src, declStart, name);
+}
+
+export class IdentRef {
+    let word: String;
+    let span: Span;
+
+    init(word: String, span: Span) {
+        this.word = word;
+        this.span = span;
+    }
+}
+
+class ScanPos {
+    let b: Int;
+    let ci: Int;
+
+    init(b: Int, ci: Int) {
+        this.b = b;
+        this.ci = ci;
+    }
+}
+
+fn skipTriviaAt(src: String, total: Int, p: ScanPos): Bool {
+    if p.b >= total {
+        return false;
+    }
+    let cp = src.charCodeAt(p.ci);
+    if cp >= 128 {
+        return false;
+    }
+    if cp == 34 {
+        p.b = p.b + 1;
+        p.ci = p.ci + 1;
+        while p.b < total {
+            let c = src.charCodeAt(p.ci);
+            if c >= 128 {
+                p.b = p.b + utf8LenOf(c);
+                p.ci = p.ci + 1;
+            } else if c == 92 {
+                if p.ci + 1 < src.length() {
+                    let w = utf8LenOf(src.charCodeAt(p.ci + 1));
+                    p.b = p.b + 1 + w;
+                    p.ci = p.ci + 2;
+                } else {
+                    p.b = p.b + 1;
+                    p.ci = p.ci + 1;
+                }
+            } else if c == 34 {
+                p.b = p.b + 1;
+                p.ci = p.ci + 1;
+                return true;
+            } else {
+                p.b = p.b + 1;
+                p.ci = p.ci + 1;
+            }
+        }
+        return true;
+    }
+    if cp == 47 {
+        let nextCp = -1;
+        if p.ci + 1 < src.length() {
+            nextCp = src.charCodeAt(p.ci + 1);
+        }
+        if nextCp == 47 {
+            while p.b < total {
+                let c = src.charCodeAt(p.ci);
+                if c >= 128 {
+                    p.b = p.b + utf8LenOf(c);
+                    p.ci = p.ci + 1;
+                } else if c == 10 {
+                    return true;
+                } else {
+                    p.b = p.b + 1;
+                    p.ci = p.ci + 1;
+                }
+            }
+            return true;
+        }
+        if nextCp == 42 {
+            p.b = p.b + 2;
+            p.ci = p.ci + 2;
+            let depth = 1;
+            while p.b < total && depth > 0 {
+                let c = src.charCodeAt(p.ci);
+                if c >= 128 {
+                    p.b = p.b + utf8LenOf(c);
+                    p.ci = p.ci + 1;
+                } else if c == 47 && p.ci + 1 < src.length() && src.charCodeAt(p.ci + 1) == 42 {
+                    depth = depth + 1;
+                    p.b = p.b + 2;
+                    p.ci = p.ci + 2;
+                } else if c == 42 && p.ci + 1 < src.length() && src.charCodeAt(p.ci + 1) == 47 {
+                    depth = depth - 1;
+                    p.b = p.b + 2;
+                    p.ci = p.ci + 2;
+                } else {
+                    p.b = p.b + 1;
+                    p.ci = p.ci + 1;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn identRefAt(src: String, fromOffset: Int): IdentRef? {
+    let total = byteLenOf(src);
+    let b = fromOffset;
+    if b > total {
+        b = total;
+    }
+    let ci = alignToCp(src, b);
+    let p = new ScanPos(byteIndexOfCp(src, ci), ci);
+    while p.b < total {
+        if skipTriviaAt(src, total, p) {
+            continue;
+        }
+        let cp = src.charCodeAt(p.ci);
+        if isWordStartCp(cp) {
+            let s = p.b;
+            let cs = p.ci;
+            while p.b < total {
+                let c = src.charCodeAt(p.ci);
+                if isWordChar(c) {
+                    p.b = p.b + 1;
+                    p.ci = p.ci + 1;
+                } else {
+                    break;
+                }
+            }
+            return new IdentRef(wordSlice(src, cs, p.ci), Span(s, p.b));
+        }
+        let w = utf8LenOf(cp);
+        p.b = p.b + w;
+        p.ci = p.ci + 1;
+    }
+    return null;
+}
+
+fn nextIdentRef(src: String, scanFrom: Int): IdentRef? {
+    return identRefAt(src, scanFrom);
+}
+
+fn nextIdent(src: String, scanFrom: Int): IdentRef? {
+    return identRefAt(src, scanFrom);
+}
+
+class WordRef {
+    let word: String;
+    let span: Span;
+
+    init(word: String, span: Span) {
+        this.word = word;
+        this.span = span;
+    }
+}
+
+fn wordAtBytes(src: String, offset: Int): WordRef? {
+    let total = byteLenOf(src);
+    if offset >= total {
+        return null;
+    }
+    let ci = byteToCp(src, offset);
+    if ci < 0 {
+        return null;
+    }
+    let cp = src.charCodeAt(ci);
+    if !isWordChar(cp) {
+        return null;
+    }
+    let n = src.length();
+    let cs = ci;
+    while cs > 0 && isWordChar(src.charCodeAt(cs - 1)) {
+        cs = cs - 1;
+    }
+    let ce = ci;
+    while ce < n && isWordChar(src.charCodeAt(ce)) {
+        ce = ce + 1;
+    }
+    return new WordRef(wordSlice(src, cs, ce), Span(byteIndexOfCp(src, cs), byteIndexOfCp(src, ce)));
+}
+
+fn positionToOffset(source: String, line: Int, character: Int): Int {
+    let n = source.length();
+    let starts: Array<Int> = [0];
+    let i = 0;
+    while i < n {
+        if source.charCodeAt(i) == 10 {
+            starts.push(i + 1);
+        }
+        i = i + 1;
+    }
+    if line >= starts.length() {
+        return -1;
+    }
+    let lineStartCi = starts[line];
+    let lineEndCi = n;
+    if line + 1 < starts.length() {
+        lineEndCi = starts[line + 1] - 1;
+    }
+    if character > lineEndCi - lineStartCi {
+        return -1;
+    }
+    let off = byteIndexOfCp(source, lineStartCi);
+    let c = 0;
+    while c < character {
+        off = off + utf8LenOf(source.charCodeAt(lineStartCi + c));
+        c = c + 1;
+    }
+    return off;
+}
+
+fn offsetToPositionIndexed(index: LineIndex, source: String, offset: Int): LineCol {
+    let total = byteLenOf(source);
+    let off = offset;
+    if off > total {
+        off = total;
+    }
+    let at = index.lineCol(source, off);
+    let line = at.line;
+    if line < 1 {
+        line = 1;
+    }
+    let col = at.col;
+    if col < 1 {
+        col = 1;
+    }
+    return LineCol(line - 1, col - 1);
+}
+
+fn offsetToPosition(source: String, offset: Int): LineCol {
+    let index = new LineIndex(source);
+    return offsetToPositionIndexed(index, source, offset);
+}
+
+fn pushTypeInto(parts: Array<String>, ty: Type): Void {
+    let i = 0;
+    while i < ty.path.length() {
+        if i > 0 {
+            parts.push(".");
+        }
+        parts.push(ty.path[i]);
+        i = i + 1;
+    }
+    if ty.args.length() > 0 {
+        parts.push("<");
+        let j = 0;
+        while j < ty.args.length() {
+            if j > 0 {
+                parts.push(", ");
+            }
+            pushTypeInto(parts, ty.args[j]);
+            j = j + 1;
+        }
+        parts.push(">");
+    }
+    if ty.nullable {
+        parts.push("?");
+    }
+}
+
+fn renderType(ty: Type): String {
+    let parts: Array<String> = [];
+    pushTypeInto(parts, ty);
+    return parts.join("");
+}
+
+fn pushParamsInto(parts: Array<String>, params: Array<Param>): Void {
+    let i = 0;
+    while i < params.length() {
+        if i > 0 {
+            parts.push(", ");
+        }
+        parts.push(params[i].name);
+        if params[i].ty != null {
+            parts.push(": ");
+            pushTypeInto(parts, params[i].ty as Type);
+        }
+        i = i + 1;
+    }
+}
+
+fn renderParams(params: Array<Param>): String {
+    let parts: Array<String> = [];
+    pushParamsInto(parts, params);
+    return parts.join("");
+}
+
+fn fnSignature(func: FnDecl): String {
+    let parts: Array<String> = [];
+    parts.push("fn ");
+    parts.push(func.name);
+    parts.push("(");
+    pushParamsInto(parts, func.params);
+    parts.push(")");
+    if func.ret != null {
+        parts.push(": ");
+        pushTypeInto(parts, func.ret as Type);
+    }
+    return parts.join("");
+}
+
+fn inferLiteral(expr: Expr): String? {
+    let node: Expr = expr;
+    switch node {
+        case.Int(v):
+        return "Int";
+        case.UInt(v):
+        return "UInt";
+        case.Float(v):
+        return "Float";
+        case.Bool(b):
+        return "Bool";
+        case.Null:
+        return "null";
+        case.Array(items):
+        return "Array";
+        case.Bytes(b):
+        return "Array";
+        case.Interp(parts):
+        return "String";
+        default:
+        return null;
+    }
+}
+
+enum DefKind {
+    Var,
+    Param,
+    Fn,
+    Method,
+    Field,
+    Type,
+    Const
+}
+
+fn defKindIsFieldOrMethod(kind: DefKind): Bool {
+    let k: DefKind = kind;
+    switch k {
+        case.Field:
+        return true;
+        case.Method:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn defKindIsType(kind: DefKind): Bool {
+    let k: DefKind = kind;
+    switch k {
+        case.Type:
+        return true;
+        default:
+        return false;
+    }
+}
+
+class Def {
+    let name: String;
+    let span: Span;
+    let signature: String;
+    let docs: String;
+    let scope: Int;
+    let kind: DefKind;
+    let classIdx: Int;
+
+    init(name: String, span: Span, signature: String, docs: String, scope: Int, kind: DefKind, classIdx: Int) {
+        this.name = name;
+        this.span = span;
+        this.signature = signature;
+        this.docs = docs;
+        this.scope = scope;
+        this.kind = kind;
+        this.classIdx = classIdx;
+    }
+}
+
+class Use {
+    let name: String;
+    let span: Span;
+    let scope: Int;
+
+    init(name: String, span: Span, scope: Int) {
+        this.name = name;
+        this.span = span;
+        this.scope = scope;
+    }
+}
+
+class MemberUse {
+    let field: String;
+    let span: Span;
+    let classCtx: Int;
+
+    init(field: String, span: Span, classCtx: Int) {
+        this.field = field;
+        this.span = span;
+        this.classCtx = classCtx;
+    }
+}
+
+class ThisUse {
+    let span: Span;
+    let classCtx: Int;
+
+    init(span: Span, classCtx: Int) {
+        this.span = span;
+        this.classCtx = classCtx;
+    }
+}
+
+class ClassInfo {
+    let name: String;
+    let docs: String;
+
+    init(name: String, docs: String) {
+        this.name = name;
+        this.docs = docs;
+    }
+}
+
+fn exprIsThis(e: Expr): Bool {
+    let en: Expr = e;
+    switch en {
+        case.This:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn recordEntryName(e: RecordEntry): String? {
+    let en: RecordEntry = e;
+    switch en {
+        case.Field(nm, v):
+        return nm;
+        case.Spread(v):
+        return null;
+    }
+}
+
+fn recordEntryIsSpread(e: RecordEntry): Bool {
+    let en: RecordEntry = e;
+    switch en {
+        case.Field(nm, v):
+        return false;
+        case.Spread(v):
+        return true;
+    }
+}
+
+class Collector {
+    let src: String;
+    let defs: Array<Def>;
+    let defSpans: Array<Span>;
+    let defContainers: Array<Span>;
+    let uses: Array<Use>;
+    let memberUses: Array<MemberUse>;
+    let thisUses: Array<ThisUse>;
+    let classes: Array<ClassInfo>;
+    let classStack: Array<Int>;
+    let parents: Array<Int>;
+    let stack: Array<Int>;
+    let cursor: Int;
+
+    init(src: String) {
+        this.src = src;
+        this.defs = [];
+        this.defSpans = [];
+        this.defContainers = [];
+        this.uses = [];
+        this.memberUses = [];
+        this.thisUses = [];
+        this.classes = [];
+        this.classStack = [];
+        let root: Array<Int> = [-1];
+        this.parents = root;
+        this.stack = [0];
+        this.cursor = 0;
+    }
+
+    fn pushScope(): Int {
+        let parent = -1;
+        if this.stack.length() > 0 {
+            parent = this.stack[this.stack.length() - 1];
+        }
+        let id = this.parents.length();
+        this.parents.push(parent);
+        this.stack.push(id);
+        return id;
+    }
+
+    fn popScope(): Void {
+        if this.stack.length() > 0 {
+            this.stack.pop();
+        }
+    }
+
+    fn current(): Int {
+        if this.stack.length() == 0 {
+            return 0;
+        }
+        return this.stack[this.stack.length() - 1];
+    }
+
+    fn classStackTop(): Int {
+        if this.classStack.length() == 0 {
+            return -1;
+        }
+        return this.classStack[this.classStack.length() - 1];
+    }
+
+    fn pushDef(def: Def): Void {
+        let len = def.span.end - def.span.start;
+        if len < 0 {
+            len = 0;
+        }
+        if len == byteLenOf(def.name) {
+            this.defSpans.push(def.span);
+        } else {
+            this.defContainers.push(def.span);
+        }
+        this.defs.push(def);
+    }
+
+    fn insideDef(span: Span): Bool {
+        let i = 0;
+        while i < this.defSpans.length() {
+            let s = this.defSpans[i];
+            if s.start == span.start && s.end == span.end {
+                return true;
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < this.defContainers.length() {
+            let d = this.defContainers[j];
+            if d.start <= span.start && span.end <= d.end {
+                return true;
+            }
+            j = j + 1;
+        }
+        return false;
+    }
+
+    fn addDef(name: String, span: Span, signature: String, docs: String): Void {
+        this.addDefFull(name, span, signature, docs, DefKind.Var, -1);
+    }
+
+    fn addDefFull(name: String, span: Span, signature: String, docs: String, kind: DefKind, classIdx: Int): Void {
+        this.pushDef(new Def(name, span, signature, docs, this.current(), kind, classIdx));
+    }
+
+    fn precededByDot(span: Span): Bool {
+        if span.start == 0 {
+            return false;
+        }
+        let ci = byteToCp(this.src, span.start);
+        if ci < 1 {
+            return false;
+        }
+        let k = ci - 1;
+        while k > 0 {
+            let cp = this.src.charCodeAt(k);
+            if cp == 32 || cp == 9 {
+                k = k - 1;
+            } else {
+                break;
+            }
+        }
+        return this.src.charCodeAt(k) == 46;
+    }
+
+    fn addUse(name: String): Void {
+        let scanFrom = this.cursor;
+        let foundStart = -1;
+        let foundEnd = -1;
+        let done = false;
+        while !done {
+            let ref = identRefAt(this.src, scanFrom);
+            if ref == null {
+                done = true;
+            } else {
+                let r = ref as IdentRef;
+                scanFrom = r.span.end;
+                if r.word == name {
+                    let inside = this.insideDef(r.span);
+                    let dot = this.precededByDot(r.span);
+                    if !inside && !dot {
+                        foundStart = r.span.start;
+                        foundEnd = r.span.end;
+                        done = true;
+                    }
+                }
+            }
+        }
+        let span = Span(0, 0);
+        if foundEnd >= 0 {
+            span = Span(foundStart, foundEnd);
+        }
+        if span.end > 0 {
+            this.cursor = span.end;
+        }
+        this.uses.push(new Use(name, span, this.current()));
+    }
+
+    fn scanDotted(name: String): Span {
+        let scanFrom = this.cursor;
+        let found = Span(0, 0);
+        let done = false;
+        while !done {
+            let ref = identRefAt(this.src, scanFrom);
+            if ref == null {
+                done = true;
+            } else {
+                let r = ref as IdentRef;
+                scanFrom = r.span.end;
+                if r.word == name && this.precededByDot(r.span) {
+                    found = r.span;
+                    done = true;
+                }
+            }
+        }
+        if found.end > 0 {
+            this.cursor = found.end;
+        }
+        return found;
+    }
+
+    fn scanThis(): Span {
+        let scanFrom = this.cursor;
+        let found = Span(0, 0);
+        let done = false;
+        while !done {
+            let ref = identRefAt(this.src, scanFrom);
+            if ref == null {
+                done = true;
+            } else {
+                let r = ref as IdentRef;
+                scanFrom = r.span.end;
+                if r.word == "this" && !this.insideDef(r.span) {
+                    found = r.span;
+                    done = true;
+                }
+            }
+        }
+        if found.end > 0 {
+            this.cursor = found.end;
+        }
+        return found;
+    }
+
+    fn scanNamesInOrder(names: Array<String>, regionStart: Int, regionEnd: Int): Array<Span> {
+        let spans: Array<Span> = [];
+        let next = 0;
+        let total = byteLenOf(this.src);
+        let scanFrom = minInt(regionStart, total);
+        let end = minInt(regionEnd, total);
+        while next < names.length() {
+            let ref = identRefAt(this.src, scanFrom);
+            if ref == null {
+                break;
+            }
+            let r = ref as IdentRef;
+            if r.span.end <= end {
+                scanFrom = r.span.end;
+                if r.word == names[next] {
+                    next = next + 1;
+                    spans.push(r.span);
+                }
+            } else {
+                break;
+            }
+        }
+        return spans;
+    }
+
+    fn collectExpr(expr: Spanned<Expr>): Void {
+        let node: Expr = expr.node;
+        switch node {
+            case.Markup(m):
+            this.collectMarkupExpr(m);
+            pass;
+            case.Ident(name):
+            this.addUse(name);
+            pass;
+            case.Interp(parts):
+            let pi = 0;
+            while pi < parts.length() {
+                this.collectInterpPart(parts[pi]);
+                pi = pi + 1;
+            }
+            pass;
+            case.Bytes(b):
+            pass;
+            case.Array(items):
+            this.collectArrayExpr(items);
+            pass;
+            case.Record(fields):
+            let present: Array<String> = [];
+            let fi = 0;
+            while fi < fields.length() {
+                let nm = recordEntryName(fields[fi]);
+                if nm != null {
+                    present.push(nm as String);
+                }
+                fi = fi + 1;
+            }
+            let spans = this.scanNamesInOrder(present, expr.span.start, expr.span.end);
+            let si = 0;
+            fi = 0;
+            while fi < fields.length() {
+                let e = fields[fi];
+                if recordEntryIsSpread(e) {
+                    this.collectExpr(recordEntryValue(e));
+                } else {
+                    let field = recordEntryName(e) as String;
+                    let value = recordEntryValue(e);
+                    if si < spans.length() {
+                        let span = spans[si];
+                        let inferred = inferLiteral(value.node);
+                        let signature = field;
+                        if inferred != null {
+                            signature = field + ": " + (inferred as String);
+                        }
+                        this.pushDef(new Def(field, span, signature, emptyDocs(), this.current(), DefKind.Field, -1));
+                    }
+                    si = si + 1;
+                    this.collectExpr(value);
+                }
+                fi = fi + 1;
+            }
+            pass;
+            case.MapLiteral(entries):
+            let mi = 0;
+            while mi < entries.length() {
+                this.collectExpr(mapEntryValue(entries[mi]));
+                mi = mi + 1;
+            }
+            pass;
+            case.Binary(op, lhs, rhs):
+            this.collectExpr(lhs);
+            this.collectExpr(rhs);
+            pass;
+            case.Range(lo, hi, inc):
+            this.collectExpr(lo);
+            this.collectExpr(hi);
+            pass;
+            case.Unary(op, rhs):
+            this.collectExpr(rhs);
+            pass;
+            case.Postfix(op, rhs):
+            this.collectExpr(rhs);
+            pass;
+            case.Await(rhs):
+            this.collectExpr(rhs);
+            pass;
+            case.Cast(castExpr, castTy):
+            this.collectExpr(castExpr);
+            pass;
+            case.Is(isBase, isTy):
+            this.collectExpr(isBase);
+            pass;
+            case.Ternary(cond, then, otherwise):
+            this.collectExpr(cond);
+            this.collectExpr(then);
+            this.collectExpr(otherwise);
+            pass;
+            case.Coalesce(lhs, rhs):
+            this.collectExpr(lhs);
+            this.collectExpr(rhs);
+            pass;
+            case.OptChain(base, field):
+            this.collectExpr(base);
+            pass;
+            case.OptCall(base, field, args):
+            this.collectExpr(base);
+            this.collectCallArgs(args);
+            pass;
+            case.Call(callee, typeArgs, args, trailing):
+            this.collectExpr(callee);
+            this.collectCallArgs(args);
+            if trailing != null {
+                this.collectBlock(trailing as Block);
+            }
+            pass;
+            case.Index(base, index):
+            this.collectExpr(base);
+            this.collectExpr(index);
+            pass;
+            case.Member(base, field):
+            this.collectMemberExpr(base, field);
+            pass;
+            case.Macro(mname, margs, mbracket):
+            this.collectMacroArgs(margs);
+            pass;
+            case.Closure(decay, isAsync, params, ret, isThrows, body):
+            this.collectClosureExpr(params, body, expr.span);
+            pass;
+            case.UnsafeBlock(block):
+            this.collectBlock(block);
+            pass;
+            case.This:
+            this.collectThisExpr();
+            pass;
+            default:
+            pass;
+        }
+    }
+
+    fn collectMarkupExpr(m: MarkupExpr): Void {
+        if m.callee != null {
+            this.collectExpr(m.callee as Spanned<Expr>);
+        }
+        let ai = 0;
+        while ai < m.attrs.length() {
+            let v = m.attrs[ai].value;
+            if v != null {
+                this.collectExpr(v as Spanned<Expr>);
+            }
+            ai = ai + 1;
+        }
+        let ji = 0;
+        while ji < m.children.length() {
+            let ch: MarkupChild = m.children[ji];
+            switch ch {
+                case.Expr(x):
+                this.collectExpr(x);
+                pass;
+                case.Element(x):
+                this.collectExpr(x);
+                pass;
+                case.Text(t, tsp):
+                pass;
+            }
+            ji = ji + 1;
+        }
+    }
+
+    fn collectInterpPart(part: InterpPart): Void {
+        let ip: InterpPart = part;
+        switch ip {
+            case.Expr(inner):
+            this.collectExpr(inner);
+            pass;
+            case.Text(t):
+            pass;
+        }
+    }
+
+    fn collectArrayExpr(items: Array<ArrayElem>): Void {
+        let ri = 0;
+        while ri < items.length() {
+            this.collectExpr(items[ri].expr);
+            ri = ri + 1;
+        }
+    }
+
+    fn collectCallArgs(args: Array<CallArg>): Void {
+        let oi = 0;
+        while oi < args.length() {
+            this.collectExpr(args[oi].value);
+            oi = oi + 1;
+        }
+    }
+
+    fn collectMemberExpr(base: Spanned<Expr>, field: String): Void {
+        let bn: Expr = base.node;
+        if exprIsThis(bn) {
+            let span = this.scanThis();
+            if span.end > 0 {
+                this.thisUses.push(new ThisUse(span, this.classStackTop()));
+                let fieldSpan = this.scanDotted(field);
+                if fieldSpan.end > 0 {
+                    this.memberUses.push(new MemberUse(field, fieldSpan, this.classStackTop()));
+                }
+            }
+        } else {
+            this.collectExpr(base);
+            let fieldSpan = this.scanDotted(field);
+            if fieldSpan.end > 0 {
+                this.memberUses.push(new MemberUse(field, fieldSpan, -1));
+            }
+        }
+    }
+
+    fn collectMacroArgs(margs: Array<Spanned<Expr>>): Void {
+        let ma = 0;
+        while ma < margs.length() {
+            this.collectExpr(margs[ma]);
+            ma = ma + 1;
+        }
+    }
+
+    fn collectClosureExpr(params: Array<Param>, body: FnBody, exprSpan: Span): Void {
+        let scope = this.pushScope();
+        this.collectParams(params, exprSpan, scope);
+        let bd: FnBody = body;
+        switch bd {
+            case.Block(b):
+            this.collectBlock(b);
+            pass;
+            case.Expr(inner):
+            this.collectExpr(inner);
+            pass;
+        }
+        this.popScope();
+    }
+
+    fn collectThisExpr(): Void {
+        let ts = this.scanThis();
+        if ts.end > 0 {
+            this.thisUses.push(new ThisUse(ts, this.classStackTop()));
+        }
+    }
+
+    fn collectParams(params: Array<Param>, fnSpan: Span, scope: Int): Void {
+        let paramSpans = splitParams(this.src, fnSpan);
+        let i = 0;
+        while i < params.length() {
+            let p = params[i];
+            let span = fnSpan;
+            if i < paramSpans.length() {
+                span = paramSpans[i];
+            }
+            let signature = p.name;
+            if p.ty != null {
+                signature = signature + ": " + renderType(p.ty as Type);
+            }
+            this.pushDef(new Def(p.name, span, signature, emptyDocs(), scope, DefKind.Param, -1));
+            if p.defaultValue != null {
+                this.collectExpr(p.defaultValue as Spanned<Expr>);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn collectBlock(block: Block): Void {
+        let i = 0;
+        while i < block.stmts.length() {
+            this.collectStmt(block.stmts[i]);
+            i = i + 1;
+        }
+    }
+
+    fn collectStmt(stmt: Spanned<Stmt>): Void {
+        let node: Stmt = stmt.node;
+        switch node {
+            case.Var(isMut, isStatic, name, ty, value):
+            this.collectVarStmt(name, ty, value, stmt.span.start);
+            pass;
+            case.DestructureTuple(names, ty, value):
+            this.collectTupleDestructure(names, value, stmt.span.start);
+            pass;
+            case.DestructureRecord(fields, rest, value):
+            this.collectRecordDestructure(fields, rest, value, stmt.span.start);
+            pass;
+            case.DestructureArray(names, rest, value):
+            this.collectArrayDestructure(names, rest, value, stmt.span.start);
+            pass;
+            case.Assign(target, op, value):
+            this.collectExpr(target);
+            this.collectExpr(value);
+            pass;
+            case.Expr(expr):
+            this.collectExpr(expr);
+            pass;
+            case.If(cond, then, otherwise):
+            this.collectIfStmt(cond, then, otherwise);
+            pass;
+            case.For(binding, iter, body):
+            this.collectExpr(iter);
+            this.collectBlock(body);
+            pass;
+            case.While(cond, body):
+            this.collectExpr(cond);
+            this.collectBlock(body);
+            pass;
+            case.DoWhile(body, cond):
+            this.collectExpr(cond);
+            this.collectBlock(body);
+            pass;
+            case.Switch(scrutinee, cases, elseBody):
+            this.collectSwitchStmt(scrutinee, cases, elseBody);
+            pass;
+            case.Return(retExpr):
+            if retExpr != null {
+                this.collectExpr(retExpr as Spanned<Expr>);
+            }
+            pass;
+            case.Break:
+            pass;
+            case.Continue:
+            pass;
+            case.Fallthrough:
+            pass;
+            case.Pass:
+            pass;
+            case.Empty:
+            pass;
+            case.Assert(assertExpr):
+            this.collectExpr(assertExpr);
+            pass;
+            case.Defer(block):
+            this.collectBlock(block);
+            pass;
+            case.Guard(nm, value, otherwise):
+            this.collectExpr(value);
+            this.collectBlock(otherwise);
+            pass;
+            case.Try(body, catchClause, finallyBlock):
+            this.collectTryStmt(body, catchClause, finallyBlock);
+            pass;
+            case.Throw(throwExpr):
+            if throwExpr != null {
+                this.collectExpr(throwExpr as Spanned<Expr>);
+            }
+            pass;
+            case.UnsafeBlock(block):
+            this.collectBlock(block);
+            pass;
+            case.ArenaBlock(arena, body):
+            this.collectExpr(arena);
+            this.collectBlock(body);
+            pass;
+            case.Slot(nm, body):
+            this.collectBlock(body);
+            pass;
+            case.Spread(value):
+            this.collectExpr(value);
+            pass;
+        }
+    }
+
+    fn collectVarStmt(name: String, ty: Type?, value: Spanned<Expr>, declStart: Int): Void {
+        this.collectExpr(value);
+        let nameSpan = declNameSpan(this.src, declStart, name);
+        if nameSpan != null {
+            let signature = "let " + name;
+            if ty != null {
+                signature = signature + ": " + renderType(ty as Type);
+            } else {
+                let inferred = inferLiteral(value.node);
+                if inferred != null {
+                    signature = signature + ": " + (inferred as String);
+                }
+            }
+            this.addDef(name, nameSpan as Span, signature, emptyDocs());
+        }
+    }
+
+    fn collectTupleDestructure(names: Array<String>, value: Spanned<Expr>, declStart: Int): Void {
+        this.collectExpr(value);
+        let di = 0;
+        while di < names.length() {
+            let nameSpan = declNameSpan(this.src, declStart, names[di]);
+            if nameSpan != null {
+                this.addDef(names[di], nameSpan as Span, "let " + names[di], emptyDocs());
+            }
+            di = di + 1;
+        }
+    }
+
+    fn collectRecordDestructure(fields: Array<DestructureField>, rest: String?, value: Spanned<Expr>, declStart: Int): Void {
+        this.collectExpr(value);
+        let fi = 0;
+        while fi < fields.length() {
+            let target = fields[fi].target;
+            let nameSpan = declNameSpan(this.src, declStart, target);
+            if nameSpan != null {
+                this.addDef(target, nameSpan as Span, "let " + target, emptyDocs());
+            }
+            fi = fi + 1;
+        }
+        if rest != null {
+            let target = rest as String;
+            let nameSpan = declNameSpan(this.src, declStart, target);
+            if nameSpan != null {
+                this.addDef(target, nameSpan as Span, "let " + target, emptyDocs());
+            }
+        }
+    }
+
+    fn collectArrayDestructure(names: Array<String>, rest: String?, value: Spanned<Expr>, declStart: Int): Void {
+        this.collectExpr(value);
+        let ai = 0;
+        while ai < names.length() {
+            let nameSpan = declNameSpan(this.src, declStart, names[ai]);
+            if nameSpan != null {
+                this.addDef(names[ai], nameSpan as Span, "let " + names[ai], emptyDocs());
+            }
+            ai = ai + 1;
+        }
+        if rest != null {
+            let target = rest as String;
+            let nameSpan = declNameSpan(this.src, declStart, target);
+            if nameSpan != null {
+                this.addDef(target, nameSpan as Span, "let " + target, emptyDocs());
+            }
+        }
+    }
+
+    fn collectIfStmt(cond: IfCond, then: Block, otherwise: Else?): Void {
+        let ic: IfCond = cond;
+        switch ic {
+            case.Expr(e):
+            this.collectExpr(e);
+            pass;
+            case.Let(nm, v):
+            this.collectExpr(v);
+            pass;
+        }
+        this.collectBlock(then);
+        if otherwise != null {
+            let el: Else = otherwise as Else;
+            switch el {
+                case.Block(b):
+                this.collectBlock(b);
+                pass;
+                case.If(st):
+                this.collectStmt(st);
+                pass;
+            }
+        }
+    }
+
+    fn collectSwitchStmt(scrutinee: Spanned<Expr>, cases: Array<SwitchCase>, elseBody: Array<Spanned<Stmt>>?): Void {
+        this.collectExpr(scrutinee);
+        let sc = 0;
+        while sc < cases.length() {
+            let cs = cases[sc];
+            let pat: Pattern = cs.pattern;
+            switch pat {
+                case.Literal(e):
+                this.collectExpr(e);
+                pass;
+                case.Range(lo, hi, inc):
+                this.collectExpr(lo);
+                this.collectExpr(hi);
+                pass;
+                default:
+                pass;
+            }
+            if cs.guardExpr != null {
+                this.collectExpr(cs.guardExpr as Spanned<Expr>);
+            }
+            let bi = 0;
+            while bi < cs.body.length() {
+                this.collectStmt(cs.body[bi]);
+                bi = bi + 1;
+            }
+            sc = sc + 1;
+        }
+        if elseBody != null {
+            let stmts = elseBody as Array<Spanned<Stmt>>;
+            let db = 0;
+            while db < stmts.length() {
+                this.collectStmt(stmts[db]);
+                db = db + 1;
+            }
+        }
+    }
+
+    fn collectTryStmt(body: Block, catchClause: CatchClause?, finallyBlock: Block?): Void {
+        this.collectBlock(body);
+        if catchClause != null {
+            this.collectBlock((catchClause as CatchClause).body);
+        }
+        if finallyBlock != null {
+            this.collectBlock(finallyBlock as Block);
+        }
+    }
+
+    fn collectFn(func: FnDecl, span: Span): Void {
+        this.collectFnIn(func, span, -1);
+    }
+
+    fn collectFnIn(func: FnDecl, span: Span, classIdx: Int): Void {
+        let nameSpan = declNameSpan(this.src, span.start, func.name);
+        if nameSpan != null {
+            let kind: DefKind = DefKind.Fn;
+            if classIdx >= 0 {
+                kind = DefKind.Method;
+            }
+            this.pushDef(new Def(func.name, nameSpan as Span, fnSignature(func), func.docs, 0, kind, classIdx));
+        }
+        let bodyScope = this.pushScope();
+        this.collectParams(func.params, span, bodyScope);
+        let bd: FnBody = func.body;
+        switch bd {
+            case.Block(b):
+            this.collectBlock(b);
+            pass;
+            case.Expr(inner):
+            this.collectExpr(inner);
+            pass;
+        }
+        this.popScope();
+    }
+
+    fn collectMember(member: Spanned<ClassMember>, classIdx: Int): Void {
+        let mn: ClassMember = member.node;
+        switch mn {
+            case.Method(func):
+            this.collectFnIn(func, member.span, classIdx);
+            pass;
+            case.Init(params, body):
+            let nameSpan = declNameSpan(this.src, member.span.start, "init");
+            if nameSpan != null {
+                let signature = "init(" + renderParams(params) + ")";
+                this.pushDef(new Def("init", nameSpan as Span, signature, emptyDocs(), this.current(), DefKind.Method, classIdx));
+            }
+            let scope = this.pushScope();
+            this.collectParams(params, member.span, scope);
+            this.collectBlock(body);
+            this.popScope();
+            pass;
+            case.OnReload(params, body):
+            let nameSpan = declNameSpan(this.src, member.span.start, "onReload");
+            if nameSpan != null {
+                let signature = "onReload(" + renderParams(params) + ")";
+                this.pushDef(new Def("onReload", nameSpan as Span, signature, emptyDocs(), this.current(), DefKind.Method, classIdx));
+            }
+            let scope = this.pushScope();
+            this.collectParams(params, member.span, scope);
+            this.collectBlock(body);
+            this.popScope();
+            pass;
+            case.Deinit(body):
+            let nameSpan = declNameSpan(this.src, member.span.start, "deinit");
+            if nameSpan != null {
+                this.pushDef(new Def("deinit", nameSpan as Span, "deinit", emptyDocs(), this.current(), DefKind.Method, classIdx));
+            }
+            this.collectBlock(body);
+            pass;
+            case.Field(field):
+            let nameSpan = declNameSpan(this.src, member.span.start, field.name);
+            if nameSpan != null {
+                let signature = "let " + field.name;
+                if field.ty != null {
+                    signature = signature + ": " + renderType(field.ty as Type);
+                }
+                this.pushDef(new Def(field.name, nameSpan as Span, signature, field.docs, this.current(), DefKind.Field, classIdx));
+            }
+            if field.value != null {
+                this.collectExpr(field.value as Spanned<Expr>);
+            }
+            pass;
+        }
+    }
+
+    fn collectModule(module: Module): Void {
+        let i = 0;
+        while i < module.decls.length() {
+            let decl = module.decls[i];
+            let dn: Decl = decl.node;
+            switch dn {
+                case.Fn(func):
+                this.collectFn(func, decl.span);
+                pass;
+                case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+                this.addTypeDef(name, "class", docs, decl.span);
+                let classIdx = this.classes.length();
+                this.classes.push(new ClassInfo(name, docs));
+                this.classStack.push(classIdx);
+                let mi = 0;
+                while mi < members.length() {
+                    this.collectMember(members[mi], classIdx);
+                    mi = mi + 1;
+                }
+                this.classStack.pop();
+                pass;
+                case.Struct(access, name, typeParams, members, attrs, docs):
+                this.addTypeDef(name, "struct", docs, decl.span);
+                let classIdx = this.classes.length();
+                this.classes.push(new ClassInfo(name, docs));
+                this.classStack.push(classIdx);
+                let mi = 0;
+                while mi < members.length() {
+                    this.collectMember(members[mi], classIdx);
+                    mi = mi + 1;
+                }
+                this.classStack.pop();
+                pass;
+                case.Trait(access, name, members, docs):
+                this.addTypeDef(name, "trait", docs, decl.span);
+                let ti = 0;
+                while ti < members.length() {
+                    this.collectMember(members[ti], -1);
+                    ti = ti + 1;
+                }
+                pass;
+                case.Interface(access, name, typeParams, members, docs):
+                this.addTypeDef(name, "interface", docs, decl.span);
+                let ii = 0;
+                while ii < members.length() {
+                    this.collectMember(members[ii], -1);
+                    ii = ii + 1;
+                }
+                pass;
+                case.Extension(access, target, members, docs):
+                let ei = 0;
+                while ei < members.length() {
+                    this.collectMember(members[ei], -1);
+                    ei = ei + 1;
+                }
+                pass;
+                case.Enum(access, name, typeParams, enumMembers, attrs, docs):
+                this.addTypeDef(name, "enum", docs, decl.span);
+                let variantNames: Array<String> = [];
+                let vm = 0;
+                while vm < enumMembers.length() {
+                    variantNames.push(enumMembers[vm].name);
+                    vm = vm + 1;
+                }
+                let spans = this.scanNamesInOrder(variantNames, decl.span.start, decl.span.end);
+                let k = 0;
+                while k < enumMembers.length() && k < spans.length() {
+                    let member = enumMembers[k];
+                    let span = spans[k];
+                    let signature = member.name;
+                    if member.payload.length() > 0 {
+                        let pparts: Array<String> = [];
+                        pparts.push("(");
+                        let t = 0;
+                        while t < member.payload.length() {
+                            if t > 0 {
+                                pparts.push(", ");
+                            }
+                            pparts.push(renderType(member.payload[t]));
+                            t = t + 1;
+                        }
+                        pparts.push(")");
+                        signature = member.name + pparts.join("");
+                    }
+                    this.pushDef(new Def(member.name, span, signature, member.docs, 0, DefKind.Field, -1));
+                    k = k + 1;
+                }
+                pass;
+                case.Const(access, name, ty, value, docs):
+                this.collectExpr(value);
+                let nameSpan = declNameSpan(this.src, decl.span.start, name);
+                if nameSpan != null {
+                    let signature = "const " + name;
+                    if ty != null {
+                        signature = signature + ": " + renderType(ty as Type);
+                    }
+                    this.pushDef(new Def(name, nameSpan as Span, signature, docs, 0, DefKind.Const, -1));
+                }
+                pass;
+                case.Record(access, name, typeParams, fields, attrs, docs):
+                pass;
+                case.Import(imp):
+                pass;
+                case.ExportFrom(ef):
+                pass;
+                case.ExportList(specs):
+                pass;
+                case.ExportDefault(ed):
+                pass;
+                case.Stmt(s):
+                this.collectStmt(s);
+                pass;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn addTypeDef(name: String, kind: String, docs: String, span: Span): Void {
+        let nameSpan = declNameSpan(this.src, span.start, name);
+        if nameSpan != null {
+            this.pushDef(new Def(name, nameSpan as Span, kind + " " + name, docs, 0, DefKind.Type, -1));
+        }
+    }
+}
+
+fn splitParams(src: String, fnSpan: Span): Array<Span> {
+    let total = byteLenOf(src);
+    let n = src.length();
+    let ci = cpAtOrAfter(src, fnSpan.start);
+    if ci >= n {
+        return[];
+    }
+    let b = byteIndexOfCp(src, ci);
+    while src.charCodeAt(ci) != 40 {
+        ci = ci + 1;
+        if ci >= n {
+            return[];
+        }
+        b = b + utf8LenOf(src.charCodeAt(ci - 1));
+    }
+    ci = ci + 1;
+    b = b + 1;
+    let spans: Array<Span> = [];
+    let depth = 0;
+    let segStart = b;
+    let closed = false;
+    while b < total {
+        let cp = src.charCodeAt(ci);
+        if cp == 40 || cp == 91 || cp == 123 {
+            depth = depth + 1;
+        } else if cp == 41 && depth == 0 {
+            pushParam(src, segStart, b, spans);
+            closed = true;
+            break;
+        } else if cp == 41 || cp == 93 || cp == 125 {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+        } else if cp == 44 && depth == 0 {
+            pushParam(src, segStart, b, spans);
+            segStart = b + 1;
+        }
+        ci = ci + 1;
+        b = b + utf8LenOf(cp);
+    }
+    if !closed {
+        return[];
+    }
+    return spans;
+}
+
+fn pushParam(src: String, start: Int, end: Int, spans: Array<Span>): Void {
+    let total = byteLenOf(src);
+    let b = minInt(start, total);
+    let e = minInt(end, total);
+    let ci = byteToCp(src, b);
+    if ci < 0 {
+        return;
+    }
+    while b < e {
+        let cp = src.charCodeAt(ci);
+        if isWordStartCp(cp) {
+            let s = b;
+            while b < e {
+                let c = src.charCodeAt(ci);
+                if isWordChar(c) {
+                    b = b + 1;
+                    ci = ci + 1;
+                } else {
+                    break;
+                }
+            }
+            spans.push(Span(s, b));
+            return;
+        }
+        b = b + utf8LenOf(cp);
+        ci = ci + 1;
+    }
+}
+
+fn spansSortedDisjoint(spans: Array<Span>): Bool {
+    let hasPrev = false;
+    let prevEnd = 0;
+    let i = 0;
+    while i < spans.length() {
+        let s = spans[i];
+        if hasPrev && prevEnd > s.start {
+            return false;
+        }
+        hasPrev = true;
+        prevEnd = s.end;
+        i = i + 1;
+    }
+    return true;
+}
+
+fn spansOfUses(uses: Array<Use>): Array<Span> {
+    let spans: Array<Span> = [];
+    let i = 0;
+    while i < uses.length() {
+        spans.push(uses[i].span);
+        i = i + 1;
+    }
+    return spans;
+}
+
+fn spansOfMemberUses(uses: Array<MemberUse>): Array<Span> {
+    let spans: Array<Span> = [];
+    let i = 0;
+    while i < uses.length() {
+        spans.push(uses[i].span);
+        i = i + 1;
+    }
+    return spans;
+}
+
+fn spansOfThisUses(uses: Array<ThisUse>): Array<Span> {
+    let spans: Array<Span> = [];
+    let i = 0;
+    while i < uses.length() {
+        spans.push(uses[i].span);
+        i = i + 1;
+    }
+    return spans;
+}
+
+fn nextPowerOfTwo(n: Int): Int {
+    if n <= 1 {
+        return 1;
+    }
+    let p = 1;
+    while p < n {
+        p = p + p;
+    }
+    return p;
+}
+
+fn classKeyOf(d: Def): Int {
+    if d.classIdx >= 0 {
+        return d.classIdx;
+    }
+    return 4611686018427387904;
+}
+
+fn defOrderLess(d1: Def, i1: Int, d2: Def, i2: Int): Bool {
+    if d1.span.start != d2.span.start {
+        return d1.span.start < d2.span.start;
+    }
+    if d1.span.end != d2.span.end {
+        return d1.span.end < d2.span.end;
+    }
+    return i1 < i2;
+}
+
+fn visOrderLess(d1: Def, i1: Int, d2: Def, i2: Int): Bool {
+    if d1.scope != d2.scope {
+        return d1.scope < d2.scope;
+    }
+    if d1.name != d2.name {
+        return d1.name < d2.name;
+    }
+    return i1 < i2;
+}
+
+fn memberOrderLess(d1: Def, i1: Int, d2: Def, i2: Int): Bool {
+    if d1.name != d2.name {
+        return d1.name < d2.name;
+    }
+    let k1 = classKeyOf(d1);
+    let k2 = classKeyOf(d2);
+    if k1 != k2 {
+        return k1 < k2;
+    }
+    return i1 < i2;
+}
+
+fn sortDefOrder(order: Array<Int>, defs: Array<Def>): Void {
+    let n = order.length();
+    let i = 1;
+    while i < n {
+        let v = order[i];
+        let j = i - 1;
+        while j >= 0 && defOrderLess(defs[v], v, defs[order[j]], order[j]) {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = v;
+        i = i + 1;
+    }
+}
+
+fn sortVisOrder(order: Array<Int>, defs: Array<Def>): Void {
+    let n = order.length();
+    let i = 1;
+    while i < n {
+        let v = order[i];
+        let j = i - 1;
+        while j >= 0 && visOrderLess(defs[v], v, defs[order[j]], order[j]) {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = v;
+        i = i + 1;
+    }
+}
+
+fn sortMemberOrder(order: Array<Int>, defs: Array<Def>): Void {
+    let n = order.length();
+    let i = 1;
+    while i < n {
+        let v = order[i];
+        let j = i - 1;
+        while j >= 0 && memberOrderLess(defs[v], v, defs[order[j]], order[j]) {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = v;
+        i = i + 1;
+    }
+}
+
+class BestIdx {
+    let ix: Int;
+
+    init(ix: Int) {
+        this.ix = ix;
+    }
+}
+
+fn visitDef(index: NavIndex, node: Int, lo: Int, hi: Int, upper: Int, offset: Int, best: BestIdx): Void {
+    if lo >= upper || index.segMaxEnd[node] <= offset {
+        return;
+    }
+    if hi - lo == 1 {
+        if lo < index.defOrder.length() {
+            let ix = index.defOrder[lo];
+            let def = index.defs[ix];
+            if def.span.start <= offset && offset < def.span.end {
+                let cur = best.ix;
+                let replace = false;
+                if cur < 0 {
+                    replace = true;
+                } else {
+                    let c = cur;
+                    let curDef = index.defs[c];
+                    let len = def.span.end - def.span.start;
+                    let curLen = curDef.span.end - curDef.span.start;
+                    if len < curLen || (len == curLen && def.scope > curDef.scope) || (len == curLen && def.scope == curDef.scope && ix < c) {
+                        replace = true;
+                    }
+                }
+                if replace {
+                    best.ix = ix;
+                }
+            }
+        }
+        return;
+    }
+    let mid = (lo + hi) / 2;
+    visitDef(index, node * 2, lo, mid, upper, offset, best);
+    visitDef(index, node * 2 + 1, mid, hi, upper, offset, best);
+}
+
+fn partitionStartOrder(defs: Array<Def>, order: Array<Int>, offset: Int): Int {
+    let lo = 0;
+    let hi = order.length();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if defs[order[mid]].span.start <= offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn partitionVis(index: NavIndex, scope: Int, name: String, le: Bool): Int {
+    let lo = 0;
+    let hi = index.visOrder.length();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let d = index.defs[index.visOrder[mid]];
+        let before = false;
+        if d.scope < scope {
+            before = true;
+        } else if d.scope == scope {
+            if le {
+                before = d.name <= name;
+            } else {
+                before = d.name < name;
+            }
+        }
+        if before {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn partitionMemberName(index: NavIndex, name: String, le: Bool): Int {
+    let lo = 0;
+    let hi = index.memberOrder.length();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let d = index.defs[index.memberOrder[mid]];
+        let before = false;
+        if le {
+            before = d.name <= name;
+        } else {
+            before = d.name < name;
+        }
+        if before {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn partitionMemberClass(index: NavIndex, name: String, classWanted: Int, le: Bool): Int {
+    let lo = 0;
+    let hi = index.memberOrder.length();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let d = index.defs[index.memberOrder[mid]];
+        let ck = classKeyOf(d);
+        let before = false;
+        if d.name < name {
+            before = true;
+        } else if d.name == name {
+            if le {
+                before = ck <= classWanted;
+            } else {
+                before = ck < classWanted;
+            }
+        }
+        if before {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn visibleDef(index: NavIndex, name: String, scope: Int): Def? {
+    let cur = scope;
+    while cur >= 0 {
+        let id = cur;
+        let lo = partitionVis(index, id, name, false);
+        let hi = partitionVis(index, id, name, true);
+        if lo < hi {
+            return index.defs[index.visOrder[hi - 1]];
+        }
+        cur = index.parents[id];
+    }
+    return null;
+}
+
+fn findMemberDef(index: NavIndex, field: String, classCtx: Int): Def? {
+    if classCtx >= 0 {
+        let classWanted = classCtx;
+        let lo = partitionMemberClass(index, field, classWanted, false);
+        let hi = partitionMemberClass(index, field, classWanted, true);
+        if lo < hi {
+            return index.defs[index.memberOrder[hi - 1]];
+        }
+        return null;
+    }
+    let lo = partitionMemberName(index, field, false);
+    let hi = partitionMemberName(index, field, true);
+    if hi - lo == 1 {
+        return index.defs[index.memberOrder[lo]];
+    }
+    return null;
+}
+
+fn containingIdxSorted(spans: Array<Span>, offset: Int): Int {
+    let lo = 0;
+    let hi = spans.length();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if spans[mid].start <= offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return -1;
+    }
+    let ix = lo - 1;
+    let s = spans[ix];
+    if s.start <= offset && offset < s.end {
+        return ix;
+    }
+    return -1;
+}
+
+fn containingIdxLinear(spans: Array<Span>, offset: Int): Int {
+    let i = 0;
+    while i < spans.length() {
+        let s = spans[i];
+        if s.start <= offset && offset < s.end {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn containingIdx(spans: Array<Span>, sorted: Bool, offset: Int): Int {
+    if sorted {
+        return containingIdxSorted(spans, offset);
+    }
+    return containingIdxLinear(spans, offset);
+}
+
+export class NavIndex {
+    let src: String;
+    let defs: Array<Def>;
+    let uses: Array<Use>;
+    let memberUses: Array<MemberUse>;
+    let thisUses: Array<ThisUse>;
+    let classes: Array<ClassInfo>;
+    let parents: Array<Int>;
+    let defOrder: Array<Int>;
+    let segMaxEnd: Array<Int>;
+    let segBase: Int;
+    let visOrder: Array<Int>;
+    let memberOrder: Array<Int>;
+    let usesSorted: Bool;
+    let memberSorted: Bool;
+    let thisSorted: Bool;
+
+    init(src: String, defs: Array<Def>, uses: Array<Use>, memberUses: Array<MemberUse>, thisUses: Array<ThisUse>, classes: Array<ClassInfo>, parents: Array<Int>, defOrder: Array<Int>, segMaxEnd: Array<Int>, segBase: Int, visOrder: Array<Int>, memberOrder: Array<Int>, usesSorted: Bool, memberSorted: Bool, thisSorted: Bool) {
+        this.src = src;
+        this.defs = defs;
+        this.uses = uses;
+        this.memberUses = memberUses;
+        this.thisUses = thisUses;
+        this.classes = classes;
+        this.parents = parents;
+        this.defOrder = defOrder;
+        this.segMaxEnd = segMaxEnd;
+        this.segBase = segBase;
+        this.visOrder = visOrder;
+        this.memberOrder = memberOrder;
+        this.usesSorted = usesSorted;
+        this.memberSorted = memberSorted;
+        this.thisSorted = thisSorted;
+    }
+
+    static fn create(module: Module, src: String): NavIndex {
+        let collector = new Collector(src);
+        collector.collectModule(module);
+        let defs = collector.defs;
+        let defOrder: Array<Int> = [];
+        let i = 0;
+        while i < defs.length() {
+            defOrder.push(i);
+            i = i + 1;
+        }
+        sortDefOrder(defOrder, defs);
+        let n = defOrder.length();
+        let segBase = nextPowerOfTwo(n);
+        let segMaxEnd: Array<Int> = [];
+        let t = 0;
+        while t < segBase * 2 {
+            segMaxEnd.push(0);
+            t = t + 1;
+        }
+        let pos = 0;
+        while pos < n {
+            segMaxEnd[segBase + pos] = defs[defOrder[pos]].span.end;
+            pos = pos + 1;
+        }
+        let node = segBase - 1;
+        while node >= 1 {
+            segMaxEnd[node] = maxInt(segMaxEnd[node * 2], segMaxEnd[node * 2 + 1]);
+            node = node - 1;
+        }
+        let usesSorted = spansSortedDisjoint(spansOfUses(collector.uses));
+        let memberSorted = spansSortedDisjoint(spansOfMemberUses(collector.memberUses));
+        let thisSorted = spansSortedDisjoint(spansOfThisUses(collector.thisUses));
+        let visOrder: Array<Int> = [];
+        i = 0;
+        while i < defs.length() {
+            if !defKindIsFieldOrMethod(defs[i].kind) {
+                visOrder.push(i);
+            }
+            i = i + 1;
+        }
+        sortVisOrder(visOrder, defs);
+        let memberOrder: Array<Int> = [];
+        i = 0;
+        while i < defs.length() {
+            if defKindIsFieldOrMethod(defs[i].kind) && defs[i].classIdx >= 0 {
+                memberOrder.push(i);
+            }
+            i = i + 1;
+        }
+        sortMemberOrder(memberOrder, defs);
+        return new NavIndex(src, defs, collector.uses, collector.memberUses, collector.thisUses, collector.classes, collector.parents, defOrder, segMaxEnd, segBase, visOrder, memberOrder, usesSorted, memberSorted, thisSorted);
+    }
+
+    fn defAt(offset: Int): Def? {
+        let upper = partitionStartOrder(this.defs, this.defOrder, offset);
+        let best = new BestIdx(-1);
+        visitDef(this, 1, 0, this.segBase, upper, offset, best);
+        if best.ix >= 0 {
+            return this.defs[best.ix];
+        }
+        return null;
+    }
+
+    fn findSymbolAt(offset: Int): SymbolTarget? {
+        let def = this.defAt(offset);
+        if def != null {
+            let d = def as Def;
+            return new SymbolTarget(d.span, d.signature, d.docs);
+        }
+        let useIx = containingIdx(spansOfUses(this.uses), this.usesSorted, offset);
+        if useIx >= 0 {
+            let u = this.uses[useIx];
+            let def2 = visibleDef(this, u.name, u.scope);
+            if def2 != null {
+                let d = def2 as Def;
+                return new SymbolTarget(d.span, d.signature, d.docs);
+            }
+        }
+        let memIx = containingIdx(spansOfMemberUses(this.memberUses), this.memberSorted, offset);
+        if memIx >= 0 {
+            let mu = this.memberUses[memIx];
+            let def3 = findMemberDef(this, mu.field, mu.classCtx);
+            if def3 != null {
+                let d = def3 as Def;
+                return new SymbolTarget(d.span, d.signature, d.docs);
+            }
+        }
+        let thisIx = containingIdx(spansOfThisUses(this.thisUses), this.thisSorted, offset);
+        if thisIx >= 0 {
+            let tu = this.thisUses[thisIx];
+            if tu.classCtx >= 0 {
+                let ci = tu.classCtx;
+                if ci < this.classes.length() {
+                    let info = this.classes[ci];
+                    let lo = partitionVis(this, 0, info.name, false);
+                    let hi = partitionVis(this, 0, info.name, true);
+                    let k = hi - 1;
+                    while k >= lo {
+                        let d = this.defs[this.visOrder[k]];
+                        if defKindIsType(d.kind) {
+                            return new SymbolTarget(d.span, d.signature, d.docs);
+                        }
+                        k = k - 1;
+                    }
+                    return new SymbolTarget(tu.span, "class " + info.name, info.docs);
+                }
+            }
+        }
+        let wr = wordAtBytes(this.src, offset);
+        if wr == null {
+            return null;
+        }
+        let def4 = visibleDef(this, (wr as WordRef).word, 0);
+        if def4 != null {
+            let d = def4 as Def;
+            return new SymbolTarget(d.span, d.signature, d.docs);
+        }
+        return null;
+    }
+}
+
+fn findSymbolAt(module: Module, src: String, offset: Int): SymbolTarget? {
+    let index = NavIndex.create(module, src);
+    return index.findSymbolAt(offset);
+}

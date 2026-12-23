@@ -1,0 +1,965 @@
+//! C header parsing and rnx foreign-declaration generation, ported from
+//! `compiler/frontend/src/bindgen.rs`. The pipeline (preprocess, declarator
+//! parse, classify, emit), the type mapping table, the naming transforms,
+//! the output formatting, and the error messages reproduce the Rust source
+//! byte for byte. This module holds the generate driver, the output
+//! classes, and the OCI annotation checks. SHA-256 comes from the sibling
+//! `checksum` selfhost package.
+import {
+    Map,
+    Set,
+    sortInPlaceBy
+} from "@std/collections";
+
+import fs from "@std/fs";
+
+import { Sha256 } from "../checksum/lib";
+
+import {
+    Class,
+    EmitShape,
+    classifyFunc,
+    emitShape,
+} from "./classify";
+
+import {
+    CFunc,
+    ConstLit,
+    Cty,
+    DeclParser,
+    ctyIsVaList,
+    resolveNamed,
+} from "./decls";
+
+import {
+    anchorHeadingRedundant,
+    convertCDoc,
+    formatDocComment,
+    pushRawSection,
+    splitCapiSections,
+} from "./docs";
+
+import {
+    FunLikeMacro,
+    NumOpt,
+    Pp,
+    PpState,
+    constExprValue,
+    predefines,
+} from "./preprocess";
+
+import {
+    CaseMode,
+    RenamePair,
+    cmpStrings,
+    containsStr,
+    convertCase,
+    copyStrings,
+    escapeStr,
+    fileNameOf,
+    isAsciiAlphaNumCode,
+    isAsciiDigitCode,
+    isRnxKeyword,
+    lastIndexOfChar,
+    nameCharsOk,
+    sanitizeIdent,
+    trimS,
+    utf8Bytes,
+} from "./text";
+
+import {
+    Ctok,
+    lexC
+} from "./tokens";
+
+const TITLE: String = "bindgen.rnx";
+const KIND: String = "bindings";
+const ROLE: String = "bindgen";
+const GENERATOR_VERSION: String = "0.5.1";
+
+fn generatorString(): String {
+    return "rnx-bindgen " + GENERATOR_VERSION;
+}
+
+export class ClassTally {
+    let proxyable: Int;
+    let marshalable: Int;
+    let handletable: Int;
+    let notProxyable: Int;
+
+    init() {
+        this.proxyable = 0;
+        this.marshalable = 0;
+        this.handletable = 0;
+        this.notProxyable = 0;
+    }
+}
+
+class SkipEntry {
+    let name: String;
+    let reason: String;
+
+    init(name: String, reason: String) {
+        this.name = name;
+        this.reason = reason;
+    }
+}
+
+export class BindgenOptions {
+    let headers: Array<String>;
+    let includeDirs: Array<String>;
+    let nativeLib: String;
+    let pkgName: String;
+    let target: String;
+    let prefixes: Array<String>;
+    let skips: Array<String>;
+    let caseMode: CaseMode;
+    let renames: Array<RenamePair>;
+    let upstreamName: String?;
+    let title: String?;
+
+    init(headers: Array<String>, includeDirs: Array<String>, nativeLib: String, pkgName: String, target: String, prefixes: Array<String>, skips: Array<String>, caseMode: CaseMode, renames: Array<RenamePair>, upstreamName: String?, title: String?) {
+        this.headers = headers;
+        this.includeDirs = includeDirs;
+        this.nativeLib = nativeLib;
+        this.pkgName = pkgName;
+        this.target = target;
+        this.prefixes = prefixes;
+        this.skips = skips;
+        this.caseMode = caseMode;
+        this.renames = renames;
+        this.upstreamName = upstreamName;
+        this.title = title;
+    }
+}
+
+export class BindgenOutput {
+    let rnx: String;
+    let ociJson: String;
+    let annotations: Map<String, String>;
+    let tally: ClassTally;
+    let emitted: Int;
+    let consts: Int;
+    let skipped: Array<SkipEntry>;
+    let warnings: Array<String>;
+
+    init(rnx: String, ociJson: String, annotations: Map<String, String>, tally: ClassTally, emitted: Int, consts: Int, skipped: Array<SkipEntry>, warnings: Array<String>) {
+        this.rnx = rnx;
+        this.ociJson = ociJson;
+        this.annotations = annotations;
+        this.tally = tally;
+        this.emitted = emitted;
+        this.consts = consts;
+        this.skipped = skipped;
+        this.warnings = warnings;
+    }
+}
+
+fn validName(value: String): Bool {
+    if value == "" {
+        return false;
+    }
+    let i = 0;
+    while i < value.length() {
+        let b = value.charCodeAt(i);
+        if !isAsciiAlphaNumCode(b) && b != 46 && b != 95 && b != 45 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn validTarget(value: String): Bool {
+    let parts = value.split("-");
+    if parts.length() != 3 && parts.length() != 4 {
+        return false;
+    }
+    let i = 0;
+    while i < parts.length() {
+        let p = parts[i];
+        if p == "" {
+            return false;
+        }
+        let j = 0;
+        while j < p.length() {
+            let b = p.charCodeAt(j);
+            if !isAsciiAlphaNumCode(b) && b != 95 {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn validGenerator(value: String): Bool {
+    let sp = value.indexOf(" ");
+    if sp == -1 {
+        return false;
+    }
+    let name = value.slice(0, sp);
+    let version = value.slice(sp + 1, value.length());
+    if !validName(name) {
+        return false;
+    }
+    let cut = version.length();
+    let vi = 0;
+    while vi < version.length() {
+        let b = version.charCodeAt(vi);
+        if b == 45 || b == 43 {
+            cut = vi;
+            break;
+        }
+        vi = vi + 1;
+    }
+    let core = version.slice(0, cut);
+    let nums = core.split(".");
+    if nums.length() != 3 {
+        return false;
+    }
+    let i = 0;
+    while i < nums.length() {
+        let n = nums[i];
+        if n == "" {
+            return false;
+        }
+        let j = 0;
+        while j < n.length() {
+            if !isAsciiDigitCode(n.charCodeAt(j)) {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn isArtifactDigest(value: String): Bool {
+    if value.length() != 71 {
+        return false;
+    }
+    if !value.startsWith("sha256:") {
+        return false;
+    }
+    let i = 7;
+    while i < value.length() {
+        let b = value.charCodeAt(i);
+        if !isAsciiDigitCode(b) && !(b >= 97 && b <= 102) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn validUpstream(value: String): Bool {
+    let at = lastIndexOfChar(value, 64);
+    if at == -1 {
+        return false;
+    }
+    let name = value.slice(0, at);
+    let digest = value.slice(at + 1, value.length());
+    let nameOk: Bool;
+    if name.startsWith("@") {
+        let rest = name.slice(1, name.length());
+        let slash = rest.indexOf("/");
+        if slash == -1 {
+            nameOk = false;
+        } else {
+            nameOk = validName(rest.slice(0, slash)) && validName(rest.slice(slash + 1, rest.length()));
+        }
+    } else {
+        nameOk = validName(name);
+    }
+    return nameOk && isArtifactDigest(digest);
+}
+
+fn validTitle(value: String): Bool {
+    if value == "" || value == "." || value == ".." {
+        return false;
+    }
+    return !value.contains("/") && !value.contains("\\");
+}
+
+fn annGet(ann: Map<String, String>, k: String): String {
+    let v = ann.get(k);
+    if v == null {
+        return "";
+    }
+    return v as String;
+}
+
+fn verifyAnnotations(ann: Map<String, String>) throws {
+    if annGet(ann, "run.rasmalai.kind") != KIND {
+        throw "bad run.rasmalai.kind `" + annGet(ann, "run.rasmalai.kind") + "` (expected `" + KIND + "`)";
+    }
+    if annGet(ann, "run.rasmalai.role") != ROLE {
+        throw "bad run.rasmalai.role `" + annGet(ann, "run.rasmalai.role") + "` (expected `" + ROLE + "`)";
+    }
+    if !validTarget(annGet(ann, "run.rasmalai.target")) {
+        throw "bad run.rasmalai.target `" + annGet(ann, "run.rasmalai.target") + "` (expected an arch-vendor-os-env triple)";
+    }
+    if !validGenerator(annGet(ann, "run.rasmalai.generator")) {
+        throw "bad run.rasmalai.generator `" + annGet(ann, "run.rasmalai.generator") + "` (expected `<name> <semver>`)";
+    }
+    if !validUpstream(annGet(ann, "run.rasmalai.upstream")) {
+        throw "bad run.rasmalai.upstream `" + annGet(ann, "run.rasmalai.upstream") + "` (expected `<name>@sha256:<hex>`)";
+    }
+    if !validTitle(annGet(ann, "org.opencontainers.image.title")) {
+        throw "bad org.opencontainers.image.title `" + annGet(ann, "org.opencontainers.image.title") + "` (expected a plain filename)";
+    }
+}
+
+fn annotationSet(target: String, generator: String, upstream: String, title: String): Map<String, String> {
+    let out = new Map<String, String>();
+    out.set("run.rasmalai.kind", KIND);
+    out.set("run.rasmalai.role", ROLE);
+    out.set("run.rasmalai.target", target);
+    out.set("run.rasmalai.generator", generator);
+    out.set("run.rasmalai.upstream", upstream);
+    out.set("org.opencontainers.image.title", title);
+    return out;
+}
+
+fn renderOciJson(annotations: Map<String, String>, digest: String, tally: ClassTally, skipped: Array<SkipEntry>): String {
+    let parts: Array<String> = ["\{\n"];
+    parts.push("  \"digest\": \"" + digest + "\",\n");
+    parts.push("  \"annotations\": \{\n");
+    let keys = annotations.sortedKeys();
+    let first = true;
+    let ki = 0;
+    while ki < keys.length() {
+        let k = keys[ki];
+        if !first {
+            parts.push(",\n");
+        }
+        first = false;
+        parts.push("    \"" + k + "\": \"" + annGet(annotations, k) + "\"");
+        ki = ki + 1;
+    }
+    parts.push("\n  },\n");
+    parts.push("  \"profile\": \{\"proxyable\": " + tally.proxyable.toString() + ", \"marshalable\": " + tally.marshalable.toString() + ", \"handletable\": " + tally.handletable.toString() + ", \"not_proxyable\": " + tally.notProxyable.toString() + ", \"skipped\": [");
+    let i = 0;
+    while i < skipped.length() {
+        if i > 0 {
+            parts.push(", ");
+        }
+        parts.push("\{\"name\": \"" + skipped[i].name + "\", \"reason\": \"" + skipped[i].reason + "\"}");
+        i = i + 1;
+    }
+    parts.push("]}\n}\n");
+    return parts.join("");
+}
+
+class ConstVal {
+    let name: String;
+    let value: ConstLit;
+    let docs: String;
+
+    init(name: String, value: ConstLit, docs: String) {
+        this.name = name;
+        this.value = value;
+        this.docs = docs;
+    }
+}
+
+fn retainNotSkipped(entries: Array<SkipEntry>, name: String): Array<SkipEntry> {
+    let out: Array<SkipEntry> = [];
+    let i = 0;
+    while i < entries.length() {
+        if entries[i].name != name {
+            out.push(entries[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn skippedHas(entries: Array<SkipEntry>, name: String): Bool {
+    let i = 0;
+    while i < entries.length() {
+        if entries[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bumpTally(cls: Class, tally: ClassTally): Void {
+    switch cls {
+        case.Class.Proxyable:
+        tally.proxyable = tally.proxyable + 1;
+        pass;
+        case.Class.Marshalable:
+        tally.marshalable = tally.marshalable + 1;
+        pass;
+        case.Class.Handletable:
+        tally.handletable = tally.handletable + 1;
+        pass;
+        case.Class.NotProxyable(_):
+        tally.notProxyable = tally.notProxyable + 1;
+        pass;
+    }
+}
+
+fn hardSkipReason(cls: Class): String? {
+    switch cls {
+        case.Class.NotProxyable(r):
+        if r == "variadic" || r == "callback" || r == "voidptr" {
+            return r;
+        }
+        return null;
+        default:
+        return null;
+    }
+}
+
+fn classSkipReason(cls: Class): String {
+    switch cls {
+        case.Class.NotProxyable(r):
+        return r;
+        default:
+        return "complex";
+    }
+}
+
+fn funcHasVaList(f: CFunc, typedefs: Map<String, Cty>): Bool {
+    if ctyIsVaList(resolveNamed(f.ret, typedefs)) {
+        return true;
+    }
+    let i = 0;
+    while i < f.params.length() {
+        if ctyIsVaList(resolveNamed(f.params[i].ty, typedefs)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sortSkipEntries(entries: Array<SkipEntry>): Void {
+    sortInPlaceBy(entries, (a: SkipEntry, b: SkipEntry): Int => {
+        let c = cmpStrings(a.name, b.name);
+        if c != 0 {
+            return c;
+        }
+        return cmpStrings(a.reason, b.reason);
+    });
+}
+
+fn sortedDedupWarnings(warnings: Array<String>): Array<String> {
+    let sorted = copyStrings(warnings);
+    sortInPlaceBy(sorted, (a: String, b: String): Int => cmpStrings(a, b));
+    let out: Array<String> = [];
+    let i = 0;
+    while i < sorted.length() {
+        if out.length() == 0 || out[out.length() - 1] != sorted[i] {
+            out.push(sorted[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn generate(opts: BindgenOptions): Result<BindgenOutput, String> {
+    try {
+        return Result.Ok<BindgenOutput, String>(generateOrThrow(opts));
+    } catch (err) {
+        return Result.Err<BindgenOutput, String>(err as String);
+    }
+}
+
+fn anyPrefix(prefixes: Array<String>, name: String): Bool {
+    let i = 0;
+    while i < prefixes.length() {
+        if name.startsWith(prefixes[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn generateOrThrow(opts: BindgenOptions): BindgenOutput throws {
+    if opts.headers.length() == 0 {
+        throw "no --header given";
+    }
+    if opts.nativeLib == "" {
+        throw "no --native-lib given";
+    }
+    if opts.nativeLib.contains("\"") || opts.nativeLib.contains("\n") {
+        throw "bad --native-lib (must not contain quotes)";
+    }
+    if opts.pkgName == "" {
+        throw "no --pkg-name given";
+    }
+    let sortedHeaders = copyStrings(opts.headers);
+    sortInPlaceBy(sortedHeaders, (a: String, b: String): Int => cmpStrings(a, b));
+    let upstreamBytes: Array<Int> = [];
+    let hi = 0;
+    while hi < sortedHeaders.length() {
+        let r = fs.readBytes(sortedHeaders[hi]);
+        if r.isErr() {
+            throw "cannot read `" + sortedHeaders[hi] + "`";
+        }
+        let bytes = r.unwrap().toArray();
+        let bi = 0;
+        while bi < bytes.length() {
+            upstreamBytes.push(bytes[bi]);
+            bi = bi + 1;
+        }
+        hi = hi + 1;
+    }
+    let upstreamHex = Sha256.hexdigest(upstreamBytes);
+    let upstreamName: String;
+    if opts.upstreamName == null {
+        upstreamName = opts.pkgName;
+    } else {
+        upstreamName = opts.upstreamName as String;
+    }
+    if !nameCharsOk(upstreamName) {
+        throw "bad upstream name `" + upstreamName + "` (expected `[A-Za-z0-9._-]+`)";
+    }
+    let upstream = upstreamName + "@sha256:" + upstreamHex;
+    let headerNames: Array<String> = [];
+    let hni = 0;
+    while hni < sortedHeaders.length() {
+        headerNames.push(fileNameOf(sortedHeaders[hni]));
+        hni = hni + 1;
+    }
+
+    let pred = predefines(opts.target);
+    let lexedPred = new Map<String, Array<Ctok>>();
+    let pk = pred.sortedKeys();
+    let pki = 0;
+    while pki < pk.length() {
+        let k = pk[pki];
+        lexedPred.set(k, lexC(annGet(pred, k)));
+        pki = pki + 1;
+    }
+    let state = new PpState(pred, lexedPred, new Map<String, FunLikeMacro>());
+    let pp = new Pp(opts.includeDirs, state);
+    let hpi = 0;
+    while hpi < sortedHeaders.length() {
+        pp.processFile(sortedHeaders[hpi], 0);
+        hpi = hpi + 1;
+    }
+    if !state.active.isEmpty() {
+        throw "unterminated conditional in headers";
+    }
+
+    let parser = new DeclParser(pp.toks, pp.tokPrimary, pp.docMarkPos, pp.docMarkText, state.funLike, state.defines);
+    parser.parseUnit();
+    let primaryDefs = state.primaryDefines.sortedValues();
+
+    let seenConsts = new Set<String>();
+    let consts: Array<ConstVal> = [];
+    let cpi = 0;
+    while cpi < parser.consts.length() {
+        let pair = parser.consts[cpi];
+        if !seenConsts.has(pair.name) {
+            seenConsts.add(pair.name);
+            let docs = parser.constDocs.get(pair.name);
+            let docsText = docs == null? "": docs as String;
+            consts.push(new ConstVal(pair.name, pair.lit, docsText));
+        }
+        cpi = cpi + 1;
+    }
+    let defineConsts: Array<ConstVal> = [];
+    let intConsts = parser.intConsts;
+    let dci = 0;
+    while dci < primaryDefs.length() {
+        let name = primaryDefs[dci];
+        if seenConsts.has(name) {
+            dci = dci + 1;
+            continue;
+        }
+        let bodyOpt = parser.defines.get(name);
+        if bodyOpt == null {
+            dci = dci + 1;
+            continue;
+        }
+        let body = trimS(bodyOpt as String);
+        let docsOpt = pp.defineDocs.get(name);
+        let docs = docsOpt == null? "": docsOpt as String;
+        if body.startsWith("\"") && body.endsWith("\"") && body.length() >= 2 {
+            seenConsts.add(name);
+            defineConsts.push(new ConstVal(name, ConstLit.StrLit(body.slice(1, body.length() - 1)), docs));
+            dci = dci + 1;
+            continue;
+        }
+        if body != "" && !body.startsWith("\"") {
+            let v = constExprValue(body, parser.defines, intConsts);
+            switch v {
+                case.NumOpt.Val(n):
+                intConsts.set(name, n);
+                seenConsts.add(name);
+                defineConsts.push(new ConstVal(name, ConstLit.IntLit(n), docs));
+                pass;
+                case.NumOpt.None:
+                pass;
+            }
+        }
+        dci = dci + 1;
+    }
+    let dki = 0;
+    while dki < defineConsts.length() {
+        consts.push(defineConsts[dki]);
+        dki = dki + 1;
+    }
+    sortInPlaceBy(consts, (a: ConstVal, b: ConstVal): Int => cmpStrings(a.name, b.name));
+
+    let tally = new ClassTally();
+    let kept: Array<KeptFunc> = [];
+    let skipped: Array<SkipEntry> = [];
+    let warnings = parser.warnings;
+    let seenFns = new Set<String>();
+    let fi = 0;
+    while fi < parser.funcs.length() {
+        let f = parser.funcs[fi];
+        if seenFns.has(f.name) {
+            fi = fi + 1;
+            continue;
+        }
+        seenFns.add(f.name);
+        if opts.prefixes.length() > 0 && !anyPrefix(opts.prefixes, f.name) {
+            fi = fi + 1;
+            continue;
+        }
+        if containsStr(opts.skips, f.name) {
+            skipped.push(new SkipEntry(f.name, "skip"));
+            fi = fi + 1;
+            continue;
+        }
+        let cls = classifyFunc(f, parser.typedefs, parser.definedRecs);
+        bumpTally(cls, tally);
+        if funcHasVaList(f, parser.typedefs) {
+            skipped.push(new SkipEntry(f.name, "va_list"));
+            fi = fi + 1;
+            continue;
+        }
+        let hard = hardSkipReason(cls);
+        if hard != null {
+            skipped.push(new SkipEntry(f.name, hard));
+            fi = fi + 1;
+            continue;
+        }
+        try {
+            let shape = emitShape(f, parser.typedefs, parser.definedRecs, opts.caseMode);
+            if shape != null {
+                skipped = retainNotSkipped(skipped, f.name);
+                kept.push(new KeptFunc(f, shape));
+            } else {
+                let reason = classSkipReason(cls);
+                if !skippedHas(skipped, f.name) {
+                    skipped.push(new SkipEntry(f.name, reason));
+                }
+            }
+        } catch (err) {
+            throw f.name + ": " + (err as String);
+        }
+        fi = fi + 1;
+    }
+    sortSkipEntries(skipped);
+    sortInPlaceBy(kept, (a: KeptFunc, b: KeptFunc): Int => cmpStrings(a.func.name, b.func.name));
+    routeCapiSections(kept);
+    let rki = 0;
+    while rki < kept.length() {
+        kept[rki].func.docs = convertCDoc(kept[rki].func.docs);
+        rki = rki + 1;
+    }
+
+    let filteredConsts: Array<ConstVal> = [];
+    let fci = 0;
+    while fci < consts.length() {
+        let c = consts[fci];
+        if opts.prefixes.length() > 0 && !anyPrefix(opts.prefixes, c.name) {
+            fci = fci + 1;
+            continue;
+        }
+        if containsStr(opts.skips, c.name) {
+            fci = fci + 1;
+            continue;
+        }
+        filteredConsts.push(c);
+        fci = fci + 1;
+    }
+    let fdi = 0;
+    while fdi < filteredConsts.length() {
+        filteredConsts[fdi].docs = convertCDoc(filteredConsts[fdi].docs);
+        fdi = fdi + 1;
+    }
+
+    let renameMap = new Map<String, String>();
+    let rni = 0;
+    while rni < opts.renames.length() {
+        let rp = opts.renames[rni];
+        if renameMap.has(rp.oldName) {
+            throw "duplicate rename for `" + rp.oldName + "`";
+        }
+        renameMap.set(rp.oldName, rp.newName);
+        rni = rni + 1;
+    }
+    if renameMap.len() > 0 {
+        let known = new Set<String>();
+        let ki = 0;
+        while ki < parser.funcs.length() {
+            known.add(parser.funcs[ki].name);
+            ki = ki + 1;
+        }
+        let rk = renameMap.sortedKeys();
+        let rji = 0;
+        while rji < rk.length() {
+            let old = rk[rji];
+            if !known.has(old) {
+                throw "unknown rename source `" + old + "` (no such function in headers)";
+            }
+            rji = rji + 1;
+        }
+    }
+    let taken = new Set<String>();
+    let tki = 0;
+    while tki < filteredConsts.length() {
+        taken.add(filteredConsts[tki].name);
+        tki = tki + 1;
+    }
+    let display: Array<String> = [];
+    let dsi = 0;
+    while dsi < kept.length() {
+        let f = kept[dsi].func;
+        let ren = renameMap.get(f.name);
+        let base: String;
+        if ren != null {
+            base = sanitizeIdent(ren as String);
+        } else {
+            base = convertCase(opts.caseMode, f.name);
+        }
+        let guarded: String;
+        if isRnxKeyword(base) {
+            guarded = base + "_";
+        } else {
+            guarded = base;
+        }
+        let cand = guarded;
+        let n = 2;
+        while taken.has(cand) {
+            cand = guarded + n.toString();
+            n = n + 1;
+        }
+        taken.add(cand);
+        display.push(cand);
+        dsi = dsi + 1;
+    }
+    let parts: Array<String> = [];
+    let joinedHeaders = headerNames.join(",");
+    parts.push("// @generated " + generatorString() + " target=" + opts.target + " upstream=" + upstream + " from=" + joinedHeaders + "\n");
+    parts.push("//! Generated by " + generatorString() + " from " + joinedHeaders + " (upstream=" + upstream + ").\n");
+    parts.push("//! Do not edit by hand; regenerate with `rnx bindgen`.\n");
+    if kept.length() > 0 {
+        parts.push("import \{\n");
+        let ii = 0;
+        while ii < kept.length() {
+            if ii > 0 {
+                parts.push(",\n");
+            }
+            let f = kept[ii].func;
+            let shape = kept[ii].shape;
+            let san = sanitizeIdent(f.name);
+            if shape.ret == "Void" {
+                parts.push("    fn " + f.name + "(" + shape.params + ") as __ffi_" + san);
+            } else {
+                parts.push("    fn " + f.name + "(" + shape.params + "): " + shape.ret + " as __ffi_" + san);
+            }
+            ii = ii + 1;
+        }
+        parts.push("\n} from native \"");
+        parts.push(opts.nativeLib);
+        parts.push("\"\n\n");
+    }
+    let wi = 0;
+    while wi < kept.length() {
+        let f = kept[wi].func;
+        let shape = kept[wi].shape;
+        let name = display[wi];
+        if f.docs != "" {
+            parts.push(formatDocComment(f.docs));
+        }
+        let retAnn: String;
+        if shape.ret == "Void" {
+            retAnn = "";
+        } else {
+            retAnn = ": " + shape.ret;
+        }
+        parts.push("unsafe fn " + name + "(" + shape.params + ")" + retAnn + " \{\n");
+        let san = sanitizeIdent(f.name);
+        if shape.ret == "Void" {
+            parts.push("    __ffi_" + san + "(" + shape.args + ");\n");
+        } else {
+            parts.push("    return __ffi_" + san + "(" + shape.args + ");\n");
+        }
+        parts.push("}\n");
+        wi = wi + 1;
+    }
+    if filteredConsts.length() > 0 {
+        parts.push("\n");
+        let ci = 0;
+        while ci < filteredConsts.length() {
+            let c = filteredConsts[ci];
+            if c.docs != "" {
+                parts.push(formatDocComment(c.docs));
+            }
+            let ty: String;
+            let val: String;
+            switch c.value {
+                case.ConstLit.IntLit(n):
+                ty = "Int";
+                val = n.toString();
+                pass;
+                case.ConstLit.StrLit(s):
+                ty = "String";
+                val = "\"" + escapeStr(s) + "\"";
+                pass;
+            }
+            parts.push("export const " + c.name + ": " + ty + " = " + val + "\n");
+            ci = ci + 1;
+        }
+    }
+    if kept.length() > 0 {
+        parts.push("\nexport \{\n");
+        let ei = 0;
+        while ei < display.length() {
+            if ei > 0 {
+                parts.push(",\n");
+            }
+            parts.push("    " + display[ei]);
+            ei = ei + 1;
+        }
+        parts.push("\n}\n");
+    }
+    let rnxText = parts.join("");
+
+    let si = 0;
+    while si < skipped.length() {
+        let entry = skipped[si];
+        if entry.reason != "skip" {
+            warnings.push(entry.name + ": not emitted (" + entry.reason + ")");
+        }
+        si = si + 1;
+    }
+    warnings = sortedDedupWarnings(warnings);
+
+    let titleOpt = opts.title;
+    let title = titleOpt == null? TITLE: titleOpt as String;
+    let annotations = annotationSet(opts.target, generatorString(), upstream, title);
+    try {
+        verifyAnnotations(annotations);
+    } catch (err) {
+        throw "generated annotations fail verification: " + (err as String);
+    }
+    let digest = "sha256:" + Sha256.hexdigest(utf8Bytes(rnxText));
+    let ociJson = renderOciJson(annotations, digest, tally, skipped);
+    return new BindgenOutput(rnxText, ociJson, annotations, tally, kept.length(), filteredConsts.length(), skipped, warnings);
+}
+
+class IntStrPair {
+    let idx: Int;
+    let body: String;
+
+    init(idx: Int, body: String) {
+        this.idx = idx;
+        this.body = body;
+    }
+}
+
+class KeptFunc {
+    let func: CFunc;
+    let shape: EmitShape;
+
+    init(func: CFunc, shape: EmitShape) {
+        this.func = func;
+        this.shape = shape;
+    }
+}
+
+fn routeCapiSections(kept: Array<KeptFunc>): Void {
+    let index = new Map<String, Int>();
+    let i = 0;
+    while i < kept.length() {
+        index.set(kept[i].func.name, i);
+        i = i + 1;
+    }
+    let rebuilt: Array<String> = [];
+    let stashed: Array<IntStrPair> = [];
+    let orphaned: Array<IntStrPair> = [];
+    let ki = 0;
+    while ki < kept.length() {
+        let f = kept[ki].func;
+        let split = splitCapiSections(f.docs);
+        if split.sections.length() == 0 {
+            rebuilt.push(f.docs);
+            ki = ki + 1;
+            continue;
+        }
+        let own: Array<String> = [];
+        if trimS(split.lead) != "" {
+            own.push(split.lead);
+        }
+        let si = 0;
+        while si < split.sections.length() {
+            let sec = split.sections[si];
+            let lines = sec.lines;
+            if lines.length() > 0 && anchorHeadingRedundant(lines[0], sec.name) {
+                let newLines: Array<String> = [];
+                let k = 1;
+                while k < lines.length() {
+                    newLines.push(lines[k]);
+                    k = k + 1;
+                }
+                while newLines.length() > 0 && trimS(newLines[0]) == "" {
+                    let shifted: Array<String> = [];
+                    let k2 = 1;
+                    while k2 < newLines.length() {
+                        shifted.push(newLines[k2]);
+                        k2 = k2 + 1;
+                    }
+                    newLines = shifted;
+                }
+                lines = newLines;
+            }
+            let body = lines.join("\n");
+            if sec.name == f.name {
+                if trimS(body) != "" {
+                    own.push(body);
+                }
+            } else if index.has(sec.name) {
+                stashed.push(new IntStrPair(index.get(sec.name) as Int, body));
+            } else {
+                orphaned.push(new IntStrPair(ki, body));
+            }
+            si = si + 1;
+        }
+        rebuilt.push(own.join("\n\n"));
+        ki = ki + 1;
+    }
+    let ri = 0;
+    while ri < rebuilt.length() {
+        kept[ri].func.docs = rebuilt[ri];
+        ri = ri + 1;
+    }
+    let ti = 0;
+    while ti < stashed.length() {
+        let pair = stashed[ti];
+        kept[pair.idx].func.docs = pushRawSection(kept[pair.idx].func.docs, pair.body);
+        ti = ti + 1;
+    }
+    let oi = 0;
+    while oi < orphaned.length() {
+        let pair = orphaned[oi];
+        kept[pair.idx].func.docs = pushRawSection(kept[pair.idx].func.docs, pair.body);
+        oi = oi + 1;
+    }
+}

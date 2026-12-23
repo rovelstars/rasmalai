@@ -1,0 +1,81 @@
+//! SARIF 2.1.0 report emission, ported from `compiler/frontend/src/sarif.rs`.
+//!
+//! JSON escaping reuses the diagnostics package's `escapeJsonInto`, which
+//! matches the Rust `escape_json_into` byte-for-byte (DEL stays raw, other
+//! controls below 0x20 become lowercase `\u00xx`).
+import { escapeJsonInto } from "../diagnostics/lib";
+
+export class SarifResult {
+    let file: String;
+    let line: Int;
+    let col: Int;
+    let rule: String;
+    let message: String;
+
+    init(file: String, line: Int, col: Int, rule: String, message: String) {
+        this.file = file;
+        this.line = line;
+        this.col = col;
+        this.rule = rule;
+        this.message = message;
+    }
+}
+
+fn ruleDescription(rule: String): String {
+    if rule == "L001" {
+        return "unused variable";
+    }
+    if rule == "L002" {
+        return "unused parameter";
+    }
+    if rule == "L003" {
+        return "unreachable code";
+    }
+    if rule == "L004" {
+        return "missing doc comment";
+    }
+    if rule == "L005" {
+        return "empty block";
+    }
+    return "lint finding";
+}
+
+fn rulesJson(): String {
+    let parts: Array<String> = ["["];
+    let rules = ["L001", "L002", "L003", "L004", "L005"];
+    let i = 0;
+    while i < rules.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        let rule = rules[i];
+        parts.push("\{\"id\":\"" + rule + "\",\"name\":\"rasmalai-" + rule + "\",\"shortDescription\":\{\"text\":\"rasmalai/" + rule + "\"},\"fullDescription\":\{\"text\":\"" + ruleDescription(rule) + "\"},\"defaultConfiguration\":\{\"level\":\"warning\"}}");
+        i = i + 1;
+    }
+    parts.push("]");
+    return parts.join("");
+}
+
+fn sarifReport(results: Array<SarifResult>): String {
+    let parts: Array<String> = [];
+    parts.push("\{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[\{\"tool\":\{\"driver\":\{\"name\":\"rnx lint\",\"informationUri\":\"https://rasmalai.dev\",\"rules\":");
+    parts.push(rulesJson());
+    parts.push("}},\"results\":[");
+    let i = 0;
+    while i < results.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        let result = results[i];
+        parts.push("\{\"ruleId\":\"");
+        parts.push(result.rule);
+        parts.push("\",\"level\":\"warning\",\"message\":\{\"text\":\"");
+        parts.push(escapeJsonInto("", result.message));
+        parts.push("\"},\"locations\":[\{\"physicalLocation\":\{\"artifactLocation\":\{\"uri\":\"");
+        parts.push(escapeJsonInto("", result.file));
+        parts.push("\"},\"region\":\{\"startLine\":" + result.line.toString() + ",\"startColumn\":" + result.col.toString() + "}}}]}");
+        i = i + 1;
+    }
+    parts.push("]}]}");
+    return parts.join("");
+}

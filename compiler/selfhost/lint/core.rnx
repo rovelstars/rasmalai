@@ -1,0 +1,1080 @@
+//! Source lints L001-L005, ported from `compiler/frontend/src/lint.rs`.
+//!
+//! The walker reproduces the Rust frame stack, read marking,
+//! unreachable tracking, empty-block checks, public-doc checks,
+//! diagnostic ordering, and dedup behavior exactly. Codes stay plain
+//! strings ("L001".."L005") because the diagnostics `Code` enum
+//! carries only the E/W/P/S registry codes; the Rust source likewise
+//! keeps `code: &'static str`. Parse failures become one Error
+//! diagnostic mirroring `lint_parse_error`. `Option<PathBuf>` becomes
+//! `String?`; path comparison is codepoint order, identical to Rust
+//! byte order for the ASCII paths the linter emits.
+//!
+//! Every `switch` here scrutinees a local annotated with the enum
+//! type (`let node: Expr = expr.node;`). Switching on an inferred
+//! `.node` local or a bare field expression misdispatches some enum
+//! variants (Expr::Switch and Stmt::Expr take the wrong path under
+//! current frontend type inference), so these annotations are
+//! load-bearing, not style.
+import fs from "@std/fs";
+import { sortInPlaceBy } from "@std/collections";
+import {
+    Span,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Visibility,
+    Decl,
+    ClassMember,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    CatchClause,
+    Stmt,
+    IfCond,
+    Else,
+    ForBinding,
+    SwitchExprCase,
+    SwitchExprBody,
+    Pattern,
+    Expr,
+    MarkupExpr,
+    MarkupChild,
+    InterpPart,
+    recordEntryValue,
+    mapEntryValue
+} from "../lexer/lib";
+import { parseModule } from "../parser/lib";
+
+export enum LintSeverity {
+    Warning,
+    Error
+}
+
+export class LintDiagnostic {
+    let code: String;
+    let message: String;
+    let span: Span;
+    let file: String?;
+    let severity: LintSeverity;
+    let fixHint: String?;
+
+    init(code: String, message: String, span: Span, file: String?, severity: LintSeverity, fixHint: String?) {
+        this.code = code;
+        this.message = message;
+        this.span = span;
+        this.file = file;
+        this.severity = severity;
+        this.fixHint = fixHint;
+    }
+}
+
+fn warn(code: String, message: String, span: Span, file: String?, fixHint: String?): LintDiagnostic {
+    return new LintDiagnostic(code, message, span, file, LintSeverity.Warning, fixHint);
+}
+
+enum BindingKind {
+    Var,
+    Param
+}
+
+class Binding {
+    let name: String;
+    let span: Span;
+    let kind: BindingKind;
+    let read: Bool;
+
+    init(name: String, span: Span, kind: BindingKind) {
+        this.name = name;
+        this.span = span;
+        this.kind = kind;
+        this.read = false;
+    }
+}
+
+fn compareStrings(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn compareInts(a: Int, b: Int): Int {
+    if a < b {
+        return -1;
+    }
+    if a > b {
+        return 1;
+    }
+    return 0;
+}
+
+fn stmtTerminates(stmt: Spanned<Stmt>): Bool {
+    let node: Stmt = stmt.node;
+    switch node {
+        case.Return(v): return true;
+        case.Throw(v): return true;
+        case.Break: return true;
+        case.Continue: return true;
+        default: return false;
+    }
+}
+
+fn fnBodyEmpty(body: FnBody): Bool {
+    switch body {
+        case.Block(b): return b.stmts.length() == 0;
+        case.Expr(e): return false;
+    }
+}
+
+fn isAbstractMethod(member: Spanned<ClassMember>): Bool {
+    let node: ClassMember = member.node;
+    switch node {
+        case.Method(func): return fnBodyEmpty(func.body);
+        case.Field(field): return false;
+        case.Init(params, body): return false;
+        case.Deinit(body): return false;
+        case.OnReload(params, body): return false;
+    }
+}
+
+fn hasRnxExtension(name: String): Bool {
+    let n = name.length();
+    if n < 5 {
+        return false;
+    }
+    if name.charCodeAt(n - 4) != 46 {
+        return false;
+    }
+    if name.charCodeAt(n - 3) != 114 || name.charCodeAt(n - 2) != 110 || name.charCodeAt(n - 1) != 120 {
+        return false;
+    }
+    return true;
+}
+
+class Walker {
+    let file: String?;
+    let out: Array<LintDiagnostic>;
+    let frames: Array<Array<Binding>>;
+
+    init(file: String?) {
+        this.file = file;
+        this.out = [];
+        this.frames = [];
+    }
+
+    fn declare(name: String, span: Span, kind: BindingKind): Void {
+        if this.frames.length() > 0 {
+            let frame = this.frames[this.frames.length() - 1];
+            frame.push(new Binding(name, span, kind));
+        }
+    }
+
+    fn markRead(name: String): Void {
+        let fi = this.frames.length() - 1;
+        while fi >= 0 {
+            let frame = this.frames[fi];
+            let bi = frame.length() - 1;
+            while bi >= 0 {
+                if frame[bi].name == name {
+                    frame[bi].read = true;
+                    return;
+                }
+                bi = bi - 1;
+            }
+            fi = fi - 1;
+        }
+    }
+
+    fn popFrame(): Void {
+        let n = this.frames.length();
+        if n == 0 {
+            return;
+        }
+        let frame = this.frames[n - 1];
+        let rest: Array<Array<Binding>> = [];
+        let k = 0;
+        while k < n - 1 {
+            rest.push(this.frames[k]);
+            k = k + 1;
+        }
+        this.frames = rest;
+        let i = 0;
+        while i < frame.length() {
+            let binding = frame[i];
+            if !binding.read && !binding.name.startsWith("_") {
+                let dupes = countNameInFrame(frame, binding.name);
+                let outer = this.shadowedDecl(binding.name);
+                let code = "L001";
+                let message = "unused variable `" + binding.name + "`";
+                if binding.kind == BindingKind.Param {
+                    code = "L002";
+                    message = "unused parameter `" + binding.name + "`";
+                }
+                let hint: String? = null;
+                if !(dupes || outer) {
+                    hint = "prefix `" + binding.name + "` with `_` to silence";
+                }
+                this.out.push(warn(code, message, binding.span, this.file, hint));
+            }
+            i = i + 1;
+        }
+    }
+
+    fn shadowedDecl(name: String): Bool {
+        let count = 0;
+        let fi = 0;
+        while fi < this.frames.length() && count < 2 {
+            let frame = this.frames[fi];
+            let bi = 0;
+            while bi < frame.length() && count < 2 {
+                if frame[bi].name == name {
+                    count = count + 1;
+                }
+                bi = bi + 1;
+            }
+            fi = fi + 1;
+        }
+        return count > 1;
+    }
+
+    fn walkExpr(expr: Spanned<Expr>): Void {
+        let node: Expr = expr.node;
+        switch node {
+            case.RegexLit(pattern, flags, span):
+            return;
+            case.Markup(mk):
+            this.walkMarkup(mk);
+            return;
+            case.Ident(name):
+            this.markRead(name);
+            return;
+            case.Is(base, ty):
+            this.walkExpr(base);
+            return;
+            case.This:
+            return;
+            case.Super:
+            return;
+            case.Bool(v):
+            return;
+            case.Null:
+            return;
+            case.Int(v):
+            return;
+            case.UInt(v):
+            return;
+            case.Bytes(xs):
+            return;
+            case.Float(v):
+            return;
+            case.Interp(parts):
+            let i = 0;
+            while i < parts.length() {
+                this.walkInterpPart(parts[i]);
+                i = i + 1;
+            }
+            return;
+            case.Array(elems):
+            let i = 0;
+            while i < elems.length() {
+                this.walkExpr(elems[i].expr);
+                i = i + 1;
+            }
+            return;
+            case.Record(entries):
+            let i = 0;
+            while i < entries.length() {
+                this.walkExpr(recordEntryValue(entries[i]));
+                i = i + 1;
+            }
+            return;
+            case.MapLiteral(entries):
+            let i = 0;
+            while i < entries.length() {
+                this.walkExpr(mapEntryValue(entries[i]));
+                i = i + 1;
+            }
+            return;
+            case.Binary(op, lhs, rhs):
+            this.walkExpr(lhs);
+            this.walkExpr(rhs);
+            return;
+            case.Unary(op, rhs):
+            this.walkExpr(rhs);
+            return;
+            case.Postfix(op, ex):
+            this.walkExpr(ex);
+            return;
+            case.Ternary(cond, thenE, otherwise):
+            this.walkExpr(cond);
+            this.walkExpr(thenE);
+            this.walkExpr(otherwise);
+            return;
+            case.Coalesce(lhs, rhs):
+            this.walkExpr(lhs);
+            this.walkExpr(rhs);
+            return;
+            case.OptChain(base, field):
+            this.walkExpr(base);
+            return;
+            case.OptCall(base, field, args):
+            this.walkExpr(base);
+            let i = 0;
+            while i < args.length() {
+                this.walkExpr(args[i].value);
+                i = i + 1;
+            }
+            return;
+            case.Range(lo, hi, inclusive):
+            this.walkExpr(lo);
+            this.walkExpr(hi);
+            return;
+            case.Call(callee, typeArgs, args, trailing):
+            this.walkExpr(callee);
+            let i = 0;
+            while i < args.length() {
+                this.walkExpr(args[i].value);
+                i = i + 1;
+            }
+            if trailing != null {
+                this.walkBlock(trailing as Block, false);
+            }
+            return;
+            case.New(target, typeArgs, args):
+            let i = 0;
+            while i < args.length() {
+                this.walkExpr(args[i].value);
+                i = i + 1;
+            }
+            return;
+            case.Index(base, index):
+            this.walkExpr(base);
+            this.walkExpr(index);
+            return;
+            case.Member(base, field):
+            this.walkExpr(base);
+            return;
+            case.Cast(ex, ty):
+            this.walkExpr(ex);
+            return;
+            case.ImplicitMember(names):
+            return;
+            case.Macro(name, args, bracket):
+            let i = 0;
+            while i < args.length() {
+                this.walkExpr(args[i]);
+                i = i + 1;
+            }
+            return;
+            case.Closure(decay, isAsync, params, ret, isThrows, body):
+            this.walkFnLike(params, body, false, expr.span);
+            return;
+            case.UnsafeBlock(b):
+            this.checkEmpty(b, expr.span);
+            this.walkBlock(b, false);
+            return;
+            case.Await(inner):
+            this.walkExpr(inner);
+            return;
+            case.Propagate(inner):
+            this.walkExpr(inner);
+            return;
+            case.Tuple(items):
+            let i = 0;
+            while i < items.length() {
+                this.walkExpr(items[i]);
+                i = i + 1;
+            }
+            return;
+            case.TupleGet(base, idx):
+            this.walkExpr(base);
+            return;
+            case.Switch(scrutinee, cases, otherwise):
+            this.walkExpr(scrutinee);
+            let i = 0;
+            while i < cases.length() {
+                this.walkExprSwitchCase(cases[i]);
+                i = i + 1;
+            }
+            if otherwise != null {
+                this.walkExprSwitchBody(otherwise as SwitchExprBody);
+            }
+            return;
+        }
+    }
+
+    fn walkMarkup(mk: MarkupExpr): Void {
+        if mk.callee != null {
+            this.walkExpr(mk.callee as Spanned<Expr>);
+        }
+        let i = 0;
+        while i < mk.attrs.length() {
+            let attr = mk.attrs[i];
+            if attr.value != null {
+                this.walkExpr(attr.value as Spanned<Expr>);
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < mk.children.length() {
+            this.walkMarkupChild(mk.children[j]);
+            j = j + 1;
+        }
+    }
+
+    fn walkMarkupChild(child: MarkupChild): Void {
+        switch child {
+            case.Text(text, span):
+            return;
+            case.Expr(e):
+            this.walkExpr(e);
+            return;
+            case.Element(e):
+            this.walkExpr(e);
+            return;
+        }
+    }
+
+    fn walkInterpPart(part: InterpPart): Void {
+        switch part {
+            case.Text(text):
+            return;
+            case.Expr(e):
+            this.walkExpr(e);
+            return;
+        }
+    }
+
+    fn walkExprSwitchCase(cs: SwitchExprCase): Void {
+        if cs.guardExpr != null {
+            this.walkExpr(cs.guardExpr as Spanned<Expr>);
+        }
+        this.walkExprSwitchBody(cs.body);
+    }
+
+    fn walkExprSwitchBody(body: SwitchExprBody): Void {
+        switch body {
+            case.Expr(e):
+            this.walkExpr(e);
+            return;
+            case.Block(b):
+            this.walkBlock(b, false);
+            return;
+        }
+    }
+
+    fn walkFnLike(params: Array<Param>, body: FnBody, abstractTrait: Bool, fallback: Span): Void {
+        this.frames.push([]);
+        let i = 0;
+        while i < params.length() {
+            let param = params[i];
+            if param.defaultValue != null {
+                this.walkExpr(param.defaultValue as Spanned<Expr>);
+            }
+            if !abstractTrait {
+                this.declare(param.name, fallback, BindingKind.Param);
+            }
+            i = i + 1;
+        }
+        this.walkFnBody(body);
+        this.popFrame();
+    }
+
+    fn walkFnBody(body: FnBody): Void {
+        switch body {
+            case.Block(b):
+            this.walkBlock(b, false);
+            return;
+            case.Expr(e):
+            this.walkExpr(e);
+            return;
+        }
+    }
+
+    fn checkEmpty(block: Block, span: Span): Void {
+        if block.stmts.length() == 0 {
+            this.out.push(warn("L005", "empty block", span, this.file, "remove the block or add a `pass` statement"));
+        }
+    }
+
+    fn walkBlock(block: Block, dead: Bool): Void {
+        this.frames.push([]);
+        let unreachable = dead;
+        let i = 0;
+        while i < block.stmts.length() {
+            let stmt = block.stmts[i];
+            if unreachable {
+                this.out.push(warn("L003", "unreachable statement", stmt.span, this.file, null));
+            }
+            this.walkStmt(stmt, unreachable);
+            if stmtTerminates(stmt) {
+                unreachable = true;
+            }
+            i = i + 1;
+        }
+        this.popFrame();
+    }
+
+    fn walkStmt(stmt: Spanned<Stmt>, dead: Bool): Void {
+        let node: Stmt = stmt.node;
+        switch node {
+            case.Var(mutable, isStatic, name, ty, value):
+            this.walkExpr(value);
+            if !dead && !name.startsWith("_") {
+                this.declare(name, stmt.span, BindingKind.Var);
+            }
+            return;
+            case.DestructureTuple(names, ty, value):
+            this.walkExpr(value);
+            if !dead {
+                let i = 0;
+                while i < names.length() {
+                    if !names[i].startsWith("_") {
+                        this.declare(names[i], stmt.span, BindingKind.Var);
+                    }
+                    i = i + 1;
+                }
+            }
+            return;
+            case.DestructureRecord(fields, rest, value):
+            this.walkExpr(value);
+            if !dead {
+                let i = 0;
+                while i < fields.length() {
+                    let local = fields[i].target;
+                    if !local.startsWith("_") {
+                        this.declare(local, stmt.span, BindingKind.Var);
+                    }
+                    i = i + 1;
+                }
+                if rest != null {
+                    let r = rest as String;
+                    if !r.startsWith("_") {
+                        this.declare(r, stmt.span, BindingKind.Var);
+                    }
+                }
+            }
+            return;
+            case.DestructureArray(names, rest, value):
+            this.walkExpr(value);
+            if !dead {
+                let i = 0;
+                while i < names.length() {
+                    if !names[i].startsWith("_") {
+                        this.declare(names[i], stmt.span, BindingKind.Var);
+                    }
+                    i = i + 1;
+                }
+                if rest != null {
+                    let r = rest as String;
+                    if !r.startsWith("_") {
+                        this.declare(r, stmt.span, BindingKind.Var);
+                    }
+                }
+            }
+            return;
+            case.Assign(target, op, value):
+            this.walkExpr(target);
+            this.walkExpr(value);
+            return;
+            case.Expr(e):
+            this.walkExpr(e);
+            return;
+            case.Assert(e):
+            this.walkExpr(e);
+            return;
+            case.If(cond, thenBlock, otherwise):
+            this.walkIfCond(cond);
+            this.checkEmpty(thenBlock, stmt.span);
+            this.walkBlock(thenBlock, dead);
+            if otherwise != null {
+                this.walkElse(otherwise as Else, dead, stmt.span);
+            }
+            return;
+            case.For(binding, iter, body):
+            this.walkExpr(iter);
+            this.markForBinding(binding);
+            this.checkEmpty(body, stmt.span);
+            this.walkBlock(body, dead);
+            return;
+            case.While(cond, body):
+            this.walkExpr(cond);
+            this.checkEmpty(body, stmt.span);
+            this.walkBlock(body, dead);
+            return;
+            case.DoWhile(body, cond):
+            this.walkExpr(cond);
+            this.checkEmpty(body, stmt.span);
+            this.walkBlock(body, dead);
+            return;
+            case.Switch(scrutinee, cases, defaultBody):
+            this.walkExpr(scrutinee);
+            let i = 0;
+            while i < cases.length() {
+                let cs = cases[i];
+                this.walkPattern(cs.pattern);
+                if cs.guardExpr != null {
+                    this.walkExpr(cs.guardExpr as Spanned<Expr>);
+                }
+                this.walkCaseBody(cs.body, dead);
+                i = i + 1;
+            }
+            if defaultBody != null {
+                this.walkCaseBody(defaultBody as Array<Spanned<Stmt>>, dead);
+            }
+            return;
+            case.Return(v):
+            if v != null {
+                this.walkExpr(v as Spanned<Expr>);
+            }
+            return;
+            case.Throw(v):
+            if v != null {
+                this.walkExpr(v as Spanned<Expr>);
+            }
+            return;
+            case.Defer(b):
+            this.checkEmpty(b, stmt.span);
+            this.walkBlock(b, dead);
+            return;
+            case.Guard(name, value, otherwise):
+            this.walkExpr(value);
+            this.markRead(name);
+            this.checkEmpty(otherwise, stmt.span);
+            this.walkBlock(otherwise, dead);
+            return;
+            case.Try(body, catchClause, finallyBlock):
+            this.checkEmpty(body, stmt.span);
+            this.walkBlock(body, dead);
+            if catchClause != null {
+                let c = catchClause as CatchClause;
+                this.markRead(c.name);
+                this.checkEmpty(c.body, stmt.span);
+                this.walkBlock(c.body, dead);
+            }
+            if finallyBlock != null {
+                let f = finallyBlock as Block;
+                this.checkEmpty(f, stmt.span);
+                this.walkBlock(f, dead);
+            }
+            return;
+            case.UnsafeBlock(b):
+            this.checkEmpty(b, stmt.span);
+            this.walkBlock(b, dead);
+            return;
+            case.ArenaBlock(arena, body):
+            this.walkExpr(arena);
+            this.checkEmpty(body, stmt.span);
+            this.walkBlock(body, dead);
+            return;
+            case.Slot(name, body):
+            this.checkEmpty(body, stmt.span);
+            this.walkBlock(body, dead);
+            return;
+            case.Spread(value):
+            this.walkExpr(value);
+            return;
+            case.Break:
+            return;
+            case.Continue:
+            return;
+            case.Fallthrough:
+            return;
+            case.Pass:
+            return;
+            case.Empty:
+            return;
+        }
+    }
+
+    fn walkIfCond(cond: IfCond): Void {
+        switch cond {
+            case.Expr(e):
+            this.walkExpr(e);
+            return;
+            case.Let(name, value):
+            this.walkExpr(value);
+            this.markRead(name);
+            return;
+        }
+    }
+
+    fn walkElse(els: Else, dead: Bool, span: Span): Void {
+        switch els {
+            case.Block(b):
+            this.checkEmpty(b, span);
+            this.walkBlock(b, dead);
+            return;
+            case.If(inner):
+            this.walkStmt(inner, dead);
+            return;
+        }
+    }
+
+    fn markForBinding(binding: ForBinding): Void {
+        switch binding {
+            case.One(name):
+            this.markRead(name);
+            return;
+            case.Many(names):
+            let i = 0;
+            while i < names.length() {
+                this.markRead(names[i]);
+                i = i + 1;
+            }
+            return;
+        }
+    }
+
+    fn walkPattern(p: Pattern): Void {
+        switch p {
+            case.Literal(e):
+            this.walkExpr(e);
+            return;
+            case.Range(lo, hi, inclusive):
+            this.walkExpr(lo);
+            this.walkExpr(hi);
+            return;
+            case.Is(ty):
+            return;
+            case.Enum(names, args):
+            let i = 0;
+            while i < args.length() {
+                this.walkLiteralArg(args[i]);
+                i = i + 1;
+            }
+            return;
+            case.Wildcard:
+            return;
+        }
+    }
+
+    fn walkLiteralArg(p: Pattern): Void {
+        switch p {
+            case.Literal(e):
+            this.walkExpr(e);
+            return;
+            case.Range(lo, hi, inclusive):
+            return;
+            case.Is(ty):
+            return;
+            case.Enum(names, args):
+            return;
+            case.Wildcard:
+            return;
+        }
+    }
+
+    fn walkCaseBody(stmts: Array<Spanned<Stmt>>, dead: Bool): Void {
+        let unreachable = dead;
+        let i = 0;
+        while i < stmts.length() {
+            let stmt = stmts[i];
+            if unreachable {
+                this.out.push(warn("L003", "unreachable statement", stmt.span, this.file, null));
+            }
+            this.walkStmt(stmt, unreachable);
+            if stmtTerminates(stmt) {
+                unreachable = true;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn walkMember(member: Spanned<ClassMember>, abstractTrait: Bool): Void {
+        let node: ClassMember = member.node;
+        switch node {
+            case.Field(field):
+            if field.value != null {
+                this.walkExpr(field.value as Spanned<Expr>);
+            }
+            return;
+            case.Method(func):
+            this.walkFn(func, abstractTrait, member.span);
+            return;
+            case.Init(params, body):
+            this.frames.push([]);
+            let i = 0;
+            while i < params.length() {
+                this.declare(params[i].name, member.span, BindingKind.Param);
+                i = i + 1;
+            }
+            this.walkBlock(body, false);
+            this.popFrame();
+            return;
+            case.Deinit(body):
+            this.frames.push([]);
+            this.walkBlock(body, false);
+            this.popFrame();
+            return;
+            case.OnReload(params, body):
+            this.frames.push([]);
+            let i = 0;
+            while i < params.length() {
+                this.declare(params[i].name, member.span, BindingKind.Param);
+                i = i + 1;
+            }
+            this.walkBlock(body, false);
+            this.popFrame();
+            return;
+        }
+    }
+
+    fn walkFn(func: FnDecl, abstractTrait: Bool, fallback: Span): Void {
+        this.walkFnLike(func.params, func.body, abstractTrait, fallback);
+    }
+
+    fn walkModule(module: Module): Void {
+        let i = 0;
+        while i < module.decls.length() {
+            let decl = module.decls[i];
+            this.walkDecl(decl.node, decl.span);
+            i = i + 1;
+        }
+    }
+
+    fn walkDecl(node: Decl, span: Span): Void {
+        switch node {
+            case.Fn(func):
+            this.checkPubDocs(func.access, func.docs, "function", func.name, span);
+            this.walkFn(func, false, span);
+            return;
+            case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+            this.checkPubDocs(access, docs, "class", name, span);
+            let i = 0;
+            while i < members.length() {
+                this.walkMember(members[i], false);
+                i = i + 1;
+            }
+            return;
+            case.Struct(access, name, typeParams, members, attrs, docs):
+            this.checkPubDocs(access, docs, "struct", name, span);
+            let i = 0;
+            while i < members.length() {
+                this.walkMember(members[i], false);
+                i = i + 1;
+            }
+            return;
+            case.Trait(access, name, members, docs):
+            this.checkPubDocs(access, docs, "trait", name, span);
+            let i = 0;
+            while i < members.length() {
+                this.walkMember(members[i], isAbstractMethod(members[i]));
+                i = i + 1;
+            }
+            return;
+            case.Interface(access, name, typeParams, members, docs):
+            this.checkPubDocs(access, docs, "interface", name, span);
+            let i = 0;
+            while i < members.length() {
+                this.walkMember(members[i], isAbstractMethod(members[i]));
+                i = i + 1;
+            }
+            return;
+            case.Extension(access, target, members, docs):
+            let i = 0;
+            while i < members.length() {
+                this.walkMember(members[i], false);
+                i = i + 1;
+            }
+            return;
+            case.Enum(access, name, typeParams, enumMembers, attrs, docs):
+            this.checkPubDocs(access, docs, "enum", name, span);
+            return;
+            case.Record(access, name, typeParams, fields, attrs, docs):
+            return;
+            case.Const(access, name, ty, value, docs):
+            this.walkExpr(value);
+            return;
+            case.Import(decl):
+            return;
+            case.ExportFrom(decl):
+            return;
+            case.ExportList(specs):
+            return;
+            case.ExportDefault(decl):
+            return;
+            case.Stmt(s):
+            this.walkStmt(s, false);
+            return;
+        }
+    }
+
+    fn checkPubDocs(access: Visibility, docs: String, kind: String, name: String, span: Span): Void {
+        if access == Visibility.Export && docs.length() == 0 {
+            this.out.push(warn("L004", "public " + kind + " `" + name + "` is missing a doc comment", span, this.file, "add a `/** */` doc comment above the item"));
+        }
+    }
+}
+
+fn countNameInFrame(frame: Array<Binding>, name: String): Bool {
+    let count = 0;
+    let i = 0;
+    while i < frame.length() && count < 2 {
+        if frame[i].name == name {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count > 1;
+}
+
+fn lintModuleSource(src: String, file: String?): Array<LintDiagnostic> {
+    let r: Result<Module, Diagnostic> = parseModule(src);
+    if r.isErr() {
+        switch r {
+            case.Err(e): return[lintParseError(e, file)];
+            case.Ok(m): return lintParsedModule(m, file);
+        }
+    }
+    switch r {
+        case.Ok(m): return lintParsedModule(m, file);
+        case.Err(e): return[lintParseError(e, file)];
+    }
+}
+
+fn lintSource(src: String): Array<LintDiagnostic> {
+    return lintModuleSource(src, null);
+}
+
+fn lintParseError(e: Diagnostic, file: String?): LintDiagnostic {
+    let span: Span = Span(0, 0);
+    if e.span != null {
+        span = e.span as Span;
+    }
+    return new LintDiagnostic(
+        e.code.asStr(),
+        "cannot lint: " + e.message + ". Run `rnx check` for details",
+        span,
+        file,
+        LintSeverity.Error,
+        null);
+}
+
+fn lintParsedModule(module: Module, file: String?): Array<LintDiagnostic> {
+    let walker = new Walker(file);
+    walker.walkModule(module);
+    let out = walker.out;
+    sortInPlaceBy(out, (a: LintDiagnostic, b: LintDiagnostic): Int => cmpLintDiags(a, b));
+    return out;
+}
+
+fn cmpLintDiags(a: LintDiagnostic, b: LintDiagnostic): Int {
+    let c = compareInts(a.span.start, b.span.start);
+    if c != 0 {
+        return c;
+    }
+    return compareStrings(a.code, b.code);
+}
+
+fn cmpPackageDiags(a: LintDiagnostic, b: LintDiagnostic): Int {
+    let c = compareOptionalFiles(a.file, b.file);
+    if c != 0 {
+        return c;
+    }
+    c = compareInts(a.span.start, b.span.start);
+    if c != 0 {
+        return c;
+    }
+    return compareStrings(a.code, b.code);
+}
+
+fn compareOptionalFiles(a: String?, b: String?): Int {
+    if a == null && b == null {
+        return 0;
+    }
+    if a == null {
+        return -1;
+    }
+    if b == null {
+        return 1;
+    }
+    return compareStrings(a as String, b as String);
+}
+
+fn joinPath(dir: String, name: String): String {
+    if dir == "/" {
+        return "/" + name;
+    }
+    return dir + "/" + name;
+}
+
+fn discoverRnx(root: String): Array<String> {
+    let out: Array<String> = [];
+    if fs.isFile(root) {
+        if hasRnxExtension(root) {
+            out.push(root);
+        }
+        return out;
+    }
+    let stack: Array<String> = [root];
+    while stack.length() > 0 {
+        let dir = stack[stack.length() - 1];
+        let rest: Array<String> = [];
+        let k = 0;
+        while k < stack.length() - 1 {
+            rest.push(stack[k]);
+            k = k + 1;
+        }
+        stack = rest;
+        let namesRes = fs.readDir(dir);
+        if namesRes.isErr() {
+            continue;
+        }
+        let names = namesRes.unwrap();
+        let i = 0;
+        while i < names.length() {
+            let name = names[i];
+            let path = joinPath(dir, name);
+            if fs.isDir(path) {
+                if name != "target" && name != ".git" && name != ".rnx" && !name.startsWith(".") {
+                    stack.push(path);
+                }
+            } else if fs.isFile(path) && hasRnxExtension(name) {
+                out.push(path);
+            }
+            i = i + 1;
+        }
+    }
+    sortInPlaceBy(out, (a: String, b: String): Int => compareStrings(a, b));
+    return out;
+}
+
+fn lintPackage(root: String): Array<LintDiagnostic> {
+    let out: Array<LintDiagnostic> = [];
+    let paths = discoverRnx(root);
+    let i = 0;
+    while i < paths.length() {
+        let srcRes = fs.readText(paths[i]);
+        if srcRes.isOk() {
+            let diags = lintModuleSource(srcRes.unwrap(), paths[i]);
+            let j = 0;
+            while j < diags.length() {
+                out.push(diags[j]);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    sortInPlaceBy(out, (a: LintDiagnostic, b: LintDiagnostic): Int => cmpPackageDiags(a, b));
+    return out;
+}

@@ -1,0 +1,720 @@
+//! Completion item computation, ported from `compiler/frontend/src/lsp_completion.rs`.
+//!
+//! `getCompletions` takes a parsed module plus the cursor line text and
+//! zero-based line/character position, resolves the enclosing function by
+//! span containment (top-level `Fn` decls and methods inside `Class`,
+//! `Struct`, and `Trait` decls), and answers with either member completions
+//! when the character before the cursor is `.` preceded by an identifier run
+//! (`receiver_before_dot`) or the bare candidate list (function parameters,
+//! scope-visible locals collected with a cutoff at the cursor offset, module
+//! declarations, keyword list, builtin type list). Member completion resolves
+//! the receiver type from parameters or pre-cursor locals, maps the builtin
+//! type names `Vec4f`, `Vec4i`, and `Array` to fixed field/method lists, and
+//! otherwise concatenates the members of every `Class` and `Struct` decl with
+//! that name. Bare candidates dedup by label keeping the first item, so a
+//! local shadows a same-named function. `completionsJson` renders the LSP
+//! `textDocument/completion` result with the diagnostics `escapeJsonInto`.
+//!
+//! Rust shapes that differ for runtime reasons:
+//!
+//! - `find_var` returns `Option<Option<Cow<str>>>`; the only consumer,
+//!   `receiver_type`, flattens it, so the port keeps the two-level shape as a
+//!   `VarFound` class (null means `None`, a `VarFound` means `Some`, whose
+//!   `ty` field carries the inner option). Collapsing to a single `String?`
+//!   would change behavior when a same-named earlier binding has no inferred
+//!   type and a later one does.
+//! - `position_to_offset` returns `Int` with -1 as the failure sentinel
+//!   instead of `Option<usize>` (rnx reads garbage from `Int?` function
+//!   returns); `getCompletions` maps the sentinel to `byteLenOf(src)`, the
+//!   Rust `unwrap_or(src.len())` fallback.
+//! - `receiver_before_dot` walks codepoints instead of bytes. Every pattern it
+//!   matches (`.` and ASCII word characters) is one byte, multi-byte
+//!   characters never match and stop the backward scan exactly as Rust stops
+//!   at continuation bytes, and the length guard compares the same boundary,
+//!   so the accepted positions and returned receiver are identical.
+//! - The `HashSet` dedup is a linear scan over an index array; insertion order
+//!   never reaches the output, and labels are unique per push.
+//! - The three Rust constructors (`item`, `item_arc_label`,
+//!   `item_arc_owned_detail`) all set `insert_text` to a clone of `label`, so
+//!   one constructor covers all three.
+//! - The `OnceLock` static item lists are rebuilt per call; contents and order
+//!   are identical.
+//!
+//! Every `switch` scrutinees a local annotated with the enum type. Case bodies
+//! end with `pass;` because a trailing plain expression statement does not
+//! terminate a case in the stage-0 parser. String literals escape `{` as
+//! `\{`.
+import {
+    Span,
+    escapeJsonInto
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ClassMember,
+    Expr,
+    Stmt,
+    Type,
+    FnDecl,
+    FnBody,
+    Block,
+    CatchClause,
+    Else
+} from "../lexer/lib";
+import {
+    positionToOffset,
+    renderType,
+    renderParams,
+    isWordChar
+} from "../lsp-nav/lib";
+
+export class CompletionItem {
+    let label: String;
+    let kind: Int;
+    let detail: String;
+    let insertText: String;
+
+    init(label: String, kind: Int, detail: String, insertText: String) {
+        this.label = label;
+        this.kind = kind;
+        this.detail = detail;
+        this.insertText = insertText;
+    }
+}
+
+fn item(label: String, kind: Int, detail: String): CompletionItem {
+    return new CompletionItem(label, kind, detail, label);
+}
+
+class VarEntry {
+    let name: String;
+    let ty: String?;
+
+    init(name: String, ty: String?) {
+        this.name = name;
+        this.ty = ty;
+    }
+}
+
+class VarFound {
+    let ty: String?;
+
+    init(ty: String?) {
+        this.ty = ty;
+    }
+}
+
+fn utf8LenOf(cp: Int): Int {
+    if cp < 128 {
+        return 1;
+    }
+    if cp < 2048 {
+        return 2;
+    }
+    if cp < 65536 {
+        return 3;
+    }
+    return 4;
+}
+
+fn byteLenOf(src: String): Int {
+    let total = 0;
+    let i = 0;
+    let n = src.length();
+    while i < n {
+        total = total + utf8LenOf(src.charCodeAt(i));
+        i = i + 1;
+    }
+    return total;
+}
+
+fn receiverBeforeDot(lineText: String, col: Int): String? {
+    if col == 0 || col > lineText.length() {
+        return null;
+    }
+    if lineText.charCodeAt(col - 1) != 46 {
+        return null;
+    }
+    let s = col - 1;
+    while s > 0 && isWordChar(lineText.charCodeAt(s - 1)) {
+        s = s - 1;
+    }
+    if s == col - 1 {
+        return null;
+    }
+    return lineText.slice(s, col - 1);
+}
+
+fn enclosingFn(module: Module, offset: Int): FnDecl? {
+    let i = 0;
+    while i < module.decls.length() {
+        let decl = module.decls[i];
+        let dn: Decl = decl.node;
+        switch dn {
+            case.Fn(func):
+            if decl.span.start <= offset && offset <= decl.span.end {
+                return func;
+            }
+            pass;
+            case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+            let method = methodAt(members, offset);
+            if method != null {
+                return method;
+            }
+            pass;
+            case.Struct(access, name, typeParams, members, attrs, docs):
+            let method = methodAt(members, offset);
+            if method != null {
+                return method;
+            }
+            pass;
+            case.Trait(access, name, members, docs):
+            let method = methodAt(members, offset);
+            if method != null {
+                return method;
+            }
+            pass;
+            default:
+            pass;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn typeMembers(module: Module, name: String): Array<Spanned<ClassMember>> {
+    let out: Array<Spanned<ClassMember>> = [];
+    let i = 0;
+    while i < module.decls.length() {
+        let decl = module.decls[i];
+        let dn: Decl = decl.node;
+        switch dn {
+            case.Class(access, n, typeParams, extendsTy, withList, members, attrs, docs):
+            if n == name {
+                let j = 0;
+                while j < members.length() {
+                    out.push(members[j]);
+                    j = j + 1;
+                }
+            }
+            pass;
+            case.Struct(access, n, typeParams, members, attrs, docs):
+            if n == name {
+                let j = 0;
+                while j < members.length() {
+                    out.push(members[j]);
+                    j = j + 1;
+                }
+            }
+            pass;
+            default:
+            pass;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn methodAt(members: Array<Spanned<ClassMember>>, offset: Int): FnDecl? {
+    let i = 0;
+    while i < members.length() {
+        let member = members[i];
+        if !outside(member.span, offset) {
+            let mn: ClassMember = member.node;
+            switch mn {
+                case.Method(func):
+                return func;
+                case.Field(field):
+                pass;
+                case.Init(params, body):
+                pass;
+                case.Deinit(body):
+                pass;
+                case.OnReload(params, body):
+                pass;
+            }
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn outside(span: Span, offset: Int): Bool {
+    return offset < span.start || offset > span.end;
+}
+
+fn collectVars(block: Block, cutoff: Int, out: Array<VarEntry>): Void {
+    let i = 0;
+    while i < block.stmts.length() {
+        collectStmtVars(block.stmts[i], cutoff, out);
+        i = i + 1;
+    }
+}
+
+fn collectStmtVars(stmt: Spanned<Stmt>, cutoff: Int, out: Array<VarEntry>): Void {
+    if stmt.span.start >= cutoff {
+        return;
+    }
+    let node: Stmt = stmt.node;
+    switch node {
+        case.Var(isMut, isStatic, name, ty, value):
+        out.push(new VarEntry(name, varTy(stmt)));
+        pass;
+        case.If(cond, then, otherwise):
+        collectVars(then, cutoff, out);
+        if otherwise != null {
+            let el: Else = otherwise as Else;
+            switch el {
+                case.Block(b):
+                collectVars(b, cutoff, out);
+                pass;
+                case.If(st):
+                pass;
+            }
+        }
+        pass;
+        case.For(binding, iter, body):
+        collectVars(body, cutoff, out);
+        pass;
+        case.While(cond, body):
+        collectVars(body, cutoff, out);
+        pass;
+        case.DoWhile(body, cond):
+        collectVars(body, cutoff, out);
+        pass;
+        case.Switch(scrutinee, cases, elseBody):
+        let ci = 0;
+        while ci < cases.length() {
+            let bi = 0;
+            while bi < cases[ci].body.length() {
+                collectStmtVars(cases[ci].body[bi], cutoff, out);
+                bi = bi + 1;
+            }
+            ci = ci + 1;
+        }
+        if elseBody != null {
+            let stmts = elseBody as Array<Spanned<Stmt>>;
+            let di = 0;
+            while di < stmts.length() {
+                collectStmtVars(stmts[di], cutoff, out);
+                di = di + 1;
+            }
+        }
+        pass;
+        case.Defer(block):
+        collectVars(block, cutoff, out);
+        pass;
+        case.UnsafeBlock(block):
+        collectVars(block, cutoff, out);
+        pass;
+        case.ArenaBlock(arena, body):
+        collectVars(body, cutoff, out);
+        pass;
+        case.Try(body, catchClause, finallyBlock):
+        collectVars(body, cutoff, out);
+        if catchClause != null {
+            collectVars((catchClause as CatchClause).body, cutoff, out);
+        }
+        if finallyBlock != null {
+            collectVars(finallyBlock as Block, cutoff, out);
+        }
+        pass;
+        default:
+        pass;
+    }
+}
+
+fn typePath(ty: Type): String {
+    if ty.path.length() == 1 {
+        return ty.path[0];
+    }
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < ty.path.length() {
+        if i > 0 {
+            parts.push(".");
+        }
+        parts.push(ty.path[i]);
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn literalTypeName(expr: Expr): String? {
+    let node: Expr = expr;
+    switch node {
+        case.Array(items):
+        return "Array";
+        case.Bytes(b):
+        return "Array";
+        case.Int(v):
+        return "Int";
+        case.UInt(v):
+        return "UInt";
+        case.Float(v):
+        return "Float";
+        case.Bool(b):
+        return "Bool";
+        case.Interp(parts):
+        return "String";
+        default:
+        return null;
+    }
+}
+
+fn varTy(stmt: Spanned<Stmt>): String? {
+    let node: Stmt = stmt.node;
+    switch node {
+        case.Var(isMut, isStatic, name, ty, value):
+        if ty != null {
+            return typePath(ty as Type);
+        }
+        return literalTypeName(value.node);
+        default:
+        return null;
+    }
+}
+
+fn findVar(block: Block, cutoff: Int, name: String): VarFound? {
+    let i = 0;
+    while i < block.stmts.length() {
+        let found = findVarStmt(block.stmts[i], cutoff, name);
+        if found != null {
+            return found;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn findVarStmt(stmt: Spanned<Stmt>, cutoff: Int, name: String): VarFound? {
+    if stmt.span.start >= cutoff {
+        return null;
+    }
+    let node: Stmt = stmt.node;
+    switch node {
+        case.Var(isMut, isStatic, varName, ty, value):
+        if varName == name {
+            return new VarFound(varTy(stmt));
+        }
+        return null;
+        case.If(cond, then, otherwise):
+        let inner = findVar(then, cutoff, name);
+        if inner != null {
+            return inner;
+        }
+        if otherwise != null {
+            let el: Else = otherwise as Else;
+            switch el {
+                case.Block(b):
+                return findVar(b, cutoff, name);
+                case.If(st):
+                return null;
+            }
+        }
+        return null;
+        case.For(binding, iter, body):
+        return findVar(body, cutoff, name);
+        case.While(cond, body):
+        return findVar(body, cutoff, name);
+        case.DoWhile(body, cond):
+        return findVar(body, cutoff, name);
+        case.Switch(scrutinee, cases, elseBody):
+        let ci = 0;
+        while ci < cases.length() {
+            let bi = 0;
+            while bi < cases[ci].body.length() {
+                let found = findVarStmt(cases[ci].body[bi], cutoff, name);
+                if found != null {
+                    return found;
+                }
+                bi = bi + 1;
+            }
+            ci = ci + 1;
+        }
+        if elseBody != null {
+            let stmts = elseBody as Array<Spanned<Stmt>>;
+            let di = 0;
+            while di < stmts.length() {
+                let found = findVarStmt(stmts[di], cutoff, name);
+                if found != null {
+                    return found;
+                }
+                di = di + 1;
+            }
+        }
+        return null;
+        case.Defer(block):
+        return findVar(block, cutoff, name);
+        case.UnsafeBlock(block):
+        return findVar(block, cutoff, name);
+        case.ArenaBlock(arena, body):
+        return findVar(body, cutoff, name);
+        case.Try(body, catchClause, finallyBlock):
+        let inner = findVar(body, cutoff, name);
+        if inner != null {
+            return inner;
+        }
+        if catchClause != null {
+            let caught = findVar((catchClause as CatchClause).body, cutoff, name);
+            if caught != null {
+                return caught;
+            }
+        }
+        if finallyBlock != null {
+            return findVar(finallyBlock as Block, cutoff, name);
+        }
+        return null;
+        default:
+        return null;
+    }
+}
+
+fn receiverType(func: FnDecl, cutoff: Int, name: String): String? {
+    let i = 0;
+    while i < func.params.length() {
+        let param = func.params[i];
+        if param.name == name {
+            if param.ty != null {
+                return typePath(param.ty as Type);
+            }
+            return null;
+        }
+        i = i + 1;
+    }
+    let bd: FnBody = func.body;
+    switch bd {
+        case.Block(b):
+        let found = findVar(b, cutoff, name);
+        if found != null {
+            return found.ty;
+        }
+        return null;
+        case.Expr(inner):
+        return null;
+    }
+}
+
+fn vec4fItems(): Array<CompletionItem> {
+    let names = ["x", "y", "z", "w"];
+    let out: Array<CompletionItem> = [];
+    let i = 0;
+    while i < names.length() {
+        out.push(item(names[i], 5, "Float"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn vec4iItems(): Array<CompletionItem> {
+    let names = ["x", "y", "z", "w"];
+    let out: Array<CompletionItem> = [];
+    let i = 0;
+    while i < names.length() {
+        out.push(item(names[i], 5, "Int"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn arrayItems(): Array<CompletionItem> {
+    let out: Array<CompletionItem> = [];
+    out.push(item("push", 2, "push(value)"));
+    out.push(item("pop", 2, "pop()"));
+    out.push(item("len", 10, "Int"));
+    return out;
+}
+
+fn memberItems(module: Module, func: FnDecl?, cutoff: Int, receiver: String): Array<CompletionItem> {
+    if func == null {
+        return[];
+    }
+    let f = func as FnDecl;
+    let ty = receiverType(f, cutoff, receiver);
+    if ty == null {
+        return[];
+    }
+    let t = ty as String;
+    if t == "Vec4f" {
+        return vec4fItems();
+    }
+    if t == "Vec4i" {
+        return vec4iItems();
+    }
+    if t == "Array" {
+        return arrayItems();
+    }
+    let out: Array<CompletionItem> = [];
+    let members = typeMembers(module, t);
+    let i = 0;
+    while i < members.length() {
+        let mn: ClassMember = members[i].node;
+        switch mn {
+            case.Field(field):
+            let detail = "";
+            if field.ty != null {
+                detail = renderType(field.ty as Type);
+            }
+            out.push(item(field.name, 5, detail));
+            pass;
+            case.Method(mfunc):
+            out.push(item(mfunc.name, 2, "fn " + mfunc.name + "(" + renderParams(mfunc.params) + ")"));
+            pass;
+            case.Init(params, body):
+            pass;
+            case.Deinit(body):
+            pass;
+            case.OnReload(params, body):
+            pass;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn keywordItems(): Array<CompletionItem> {
+    let words = ["fn", "pub", "export", "let", "const", "if", "else", "while", "for", "in", "return", "break", "continue", "class", "struct", "trait", "enum", "import", "from", "test", "bench", "switch", "case", "default", "try", "catch", "throw", "defer", "async", "await"];
+    let out: Array<CompletionItem> = [];
+    let i = 0;
+    while i < words.length() {
+        out.push(item(words[i], 14, "keyword"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn builtinTypeItems(): Array<CompletionItem> {
+    let words = ["Int", "Float", "Bool", "Void", "String", "Vec4f", "Vec4i", "Array"];
+    let out: Array<CompletionItem> = [];
+    let i = 0;
+    while i < words.length() {
+        out.push(item(words[i], 7, "type"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pushUnique(out: Array<CompletionItem>, seen: Array<String>, it: CompletionItem): Void {
+    let i = 0;
+    while i < seen.length() {
+        if seen[i] == it.label {
+            return;
+        }
+        i = i + 1;
+    }
+    seen.push(it.label);
+    out.push(it);
+}
+
+fn bareItems(module: Module, func: FnDecl?, cutoff: Int): Array<CompletionItem> {
+    let out: Array<CompletionItem> = [];
+    let seen: Array<String> = [];
+    if func != null {
+        let f = func as FnDecl;
+        let pi = 0;
+        while pi < f.params.length() {
+            let detail = "parameter";
+            if f.params[pi].ty != null {
+                detail = renderType(f.params[pi].ty as Type);
+            }
+            pushUnique(out, seen, item(f.params[pi].name, 6, detail));
+            pi = pi + 1;
+        }
+        let bd: FnBody = f.body;
+        switch bd {
+            case.Block(b):
+            let vars: Array<VarEntry> = [];
+            collectVars(b, cutoff, vars);
+            let vi = 0;
+            while vi < vars.length() {
+                let detail = "variable";
+                if vars[vi].ty != null {
+                    detail = vars[vi].ty as String;
+                }
+                pushUnique(out, seen, item(vars[vi].name, 6, detail));
+                vi = vi + 1;
+            }
+            pass;
+            case.Expr(inner):
+            pass;
+        }
+    }
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        let dn: Decl = decl.node;
+        switch dn {
+            case.Fn(fnDecl):
+            pushUnique(out, seen, item(fnDecl.name, 3, "fn " + fnDecl.name + "(" + renderParams(fnDecl.params) + ")"));
+            pass;
+            case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+            pushUnique(out, seen, item(name, 7, "class"));
+            pass;
+            case.Struct(access, name, typeParams, members, attrs, docs):
+            pushUnique(out, seen, item(name, 22, "struct"));
+            pass;
+            case.Trait(access, name, members, docs):
+            pushUnique(out, seen, item(name, 8, "trait"));
+            pass;
+            case.Enum(access, name, typeParams, enumMembers, attrs, docs):
+            pushUnique(out, seen, item(name, 13, "enum"));
+            pass;
+            case.Const(access, name, ty, value, docs):
+            pushUnique(out, seen, item(name, 21, "const"));
+            pass;
+            default:
+            pass;
+        }
+        di = di + 1;
+    }
+    let kws = keywordItems();
+    let ki = 0;
+    while ki < kws.length() {
+        pushUnique(out, seen, kws[ki]);
+        ki = ki + 1;
+    }
+    let tys = builtinTypeItems();
+    let ti = 0;
+    while ti < tys.length() {
+        pushUnique(out, seen, tys[ti]);
+        ti = ti + 1;
+    }
+    return out;
+}
+
+fn getCompletions(module: Module, src: String, lineText: String, line: Int, col: Int): Array<CompletionItem> {
+    let off = positionToOffset(src, line, col);
+    let cutoff = off;
+    if cutoff < 0 {
+        cutoff = byteLenOf(src);
+    }
+    let func = enclosingFn(module, cutoff);
+    let receiver = receiverBeforeDot(lineText, col);
+    if receiver != null {
+        return memberItems(module, func, cutoff, receiver as String);
+    }
+    return bareItems(module, func, cutoff);
+}
+
+fn completionsJson(items: Array<CompletionItem>): String {
+    let parts: Array<String> = ["\{\"isIncomplete\":false,\"items\":["];
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        parts.push("\{\"label\":\"");
+        parts.push(escapeJsonInto("", items[i].label));
+        parts.push("\",\"kind\":");
+        parts.push(items[i].kind.toString());
+        parts.push(",\"detail\":\"");
+        parts.push(escapeJsonInto("", items[i].detail));
+        parts.push("\",\"insertText\":\"");
+        parts.push(escapeJsonInto("", items[i].insertText));
+        parts.push("\"}");
+        i = i + 1;
+    }
+    parts.push("]}");
+    return parts.join("");
+}

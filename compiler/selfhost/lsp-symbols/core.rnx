@@ -1,0 +1,599 @@
+//! Document symbol extraction, ported from `compiler/frontend/src/lsp_symbols.rs`.
+//!
+//! `symbolsJson` walks parsed module decls in source order and emits the
+//! LSP document-symbol JSON array the CLI language server serves: functions
+//! (kind 12, detail "test" or "bench" for test and bench decls), classes
+//! (kind 5), structs and records (kind 23), traits, interfaces, and
+//! extensions (kind 11, extensions named "extension"), enums (kind 10),
+//! constants (kind 14). Class and struct children are methods (kind 6) and
+//! fields (kind 8) in member order; trait, interface, and extension
+//! children are methods only. Enum and record children are found by
+//! scanning identifiers for the member or field name within the decl span
+//! and carry that name span as both range and selection; a name that is
+//! not found produces no child. Import, export, and module-level statement
+//! decls produce no symbol. Ranges map byte offsets to zero-based
+//! line/character positions through the diagnostics `LineIndex`, matching
+//! Rust `offset_to_position_indexed`; JSON escaping goes through the
+//! diagnostics `escapeJsonInto`, byte-identical to Rust `escape_json_into`.
+//!
+//! The `lsp_nav` helpers the Rust module imports (`decl_name_span`,
+//! `next_ident_ref`, `offset_to_position_indexed`) are not a selfhost
+//! package yet, so this file also carries ports of those three and their
+//! support code (`find_ident`, `skip_trivia_text`, the UTF-8 walks). Rust
+//! scans source bytes; rnx strings are codepoint-indexed, so the port
+//! walks codepoints while tracking byte offsets. Every pattern byte the
+//! scanners match (`"`, `\`, `/`, newline, identifier letters, digits,
+//! `_`) is ASCII, and no ASCII byte occurs inside a multi-byte UTF-8
+//! character, so the codepoint walk visits the same bytes Rust sees and
+//! every span stays a true byte offset. Names compared against scanned
+//! words are ASCII by the grammar, so codepoint equality is byte equality
+//! there too. Inside string literals the Rust `\\` two-byte skip becomes
+//! "skip the backslash and the whole next character": continuation and
+//! lead bytes never match the escaped-quote or backslash patterns, so the
+//! net scan position is the same.
+//!
+//! Every `switch` scrutinees a local annotated with the enum type; the
+//! lint slice found that switching on an inferred `.node` local
+//! misdispatches some enum variants under current frontend type inference.
+//! Case bodies end with `pass;` because a trailing plain expression
+//! statement does not terminate a case in the stage-0 parser.
+import {
+    Span,
+    escapeJsonInto,
+    LineIndex,
+    LineCol
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ClassMember
+} from "../lexer/lib";
+
+export class DocumentSymbol {
+    let name: String;
+    let kind: Int;
+    let detail: String?;
+    let range: Span;
+    let selection: Span;
+    let children: Array<DocumentSymbol>;
+
+    init(name: String, kind: Int, detail: String?, range: Span, selection: Span, children: Array<DocumentSymbol>) {
+        this.name = name;
+        this.kind = kind;
+        this.detail = detail;
+        this.range = range;
+        this.selection = selection;
+        this.children = children;
+    }
+}
+
+fn utf8LenOf(cp: Int): Int {
+    if cp < 128 {
+        return 1;
+    }
+    if cp < 2048 {
+        return 2;
+    }
+    if cp < 65536 {
+        return 3;
+    }
+    return 4;
+}
+
+fn byteLenOf(src: String): Int {
+    let total = 0;
+    let i = 0;
+    let n = src.length();
+    while i < n {
+        total = total + utf8LenOf(src.charCodeAt(i));
+        i = i + 1;
+    }
+    return total;
+}
+
+fn minInt(a: Int, b: Int): Int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn isWordStartCp(cp: Int): Bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95;
+}
+
+fn isWordCharCp(cp: Int): Bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95;
+}
+
+fn wordEquals(src: String, cs: Int, ce: Int, name: String): Bool {
+    if ce - cs != name.length() {
+        return false;
+    }
+    let j = 0;
+    while j < ce - cs {
+        if src.charCodeAt(cs + j) != name.charCodeAt(j) {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn asciiCharOf(cp: Int): String {
+    if cp >= 48 && cp <= 57 {
+        return "0123456789".slice(cp - 48, cp - 48 + 1);
+    }
+    if cp >= 65 && cp <= 90 {
+        return "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(cp - 65, cp - 65 + 1);
+    }
+    if cp >= 97 && cp <= 122 {
+        return "abcdefghijklmnopqrstuvwxyz".slice(cp - 97, cp - 97 + 1);
+    }
+    return "_";
+}
+
+fn wordAt(src: String, cs: Int, ce: Int): String {
+    let parts: Array<String> = [];
+    let i = cs;
+    while i < ce {
+        parts.push(asciiCharOf(src.charCodeAt(i)));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn declSkipWords(): Array<String> {
+    return["pub", "public", "export", "private", "static", "fn", "async", "unsafe", "class", "struct", "trait", "interface", "enum", "record", "const", "let", "test", "bench"];
+}
+
+fn findIdent(src: String, fromOffset: Int, name: String): Span? {
+    let skip = declSkipWords();
+    let total = byteLenOf(src);
+    let n = src.length();
+    let b = fromOffset;
+    if b > total {
+        b = total;
+    }
+    let ci = 0;
+    let pos = 0;
+    while pos < b && ci < n {
+        pos = pos + utf8LenOf(src.charCodeAt(ci));
+        ci = ci + 1;
+    }
+    while b < total {
+        let cp = src.charCodeAt(ci);
+        if cp < 128 && isWordStartCp(cp) {
+            let s = b;
+            let cs = ci;
+            while b < total {
+                let c = src.charCodeAt(ci);
+                if c < 128 && isWordCharCp(c) {
+                    b = b + 1;
+                    ci = ci + 1;
+                } else {
+                    break;
+                }
+            }
+            if wordEquals(src, cs, ci, name) {
+                return Span(s, b);
+            }
+            let k = 0;
+            let known = false;
+            while k < skip.length() {
+                if wordEquals(src, cs, ci, skip[k]) {
+                    known = true;
+                    break;
+                }
+                k = k + 1;
+            }
+            if !known {
+                return null;
+            }
+        } else {
+            b = b + utf8LenOf(cp);
+            ci = ci + 1;
+        }
+    }
+    return null;
+}
+
+fn declNameSpan(src: String, declStart: Int, name: String): Span? {
+    return findIdent(src, declStart, name);
+}
+
+class IdentRef {
+    let word: String;
+    let span: Span;
+
+    init(word: String, span: Span) {
+        this.word = word;
+        this.span = span;
+    }
+}
+
+class ScanPos {
+    let b: Int;
+    let ci: Int;
+
+    init(b: Int, ci: Int) {
+        this.b = b;
+        this.ci = ci;
+    }
+}
+
+fn skipTriviaAt(src: String, total: Int, p: ScanPos): Bool {
+    if p.b >= total {
+        return false;
+    }
+    let cp = src.charCodeAt(p.ci);
+    if cp >= 128 {
+        return false;
+    }
+    if cp == 34 {
+        p.b = p.b + 1;
+        p.ci = p.ci + 1;
+        while p.b < total {
+            let c = src.charCodeAt(p.ci);
+            if c >= 128 {
+                p.b = p.b + utf8LenOf(c);
+                p.ci = p.ci + 1;
+            } else if c == 92 {
+                if p.ci + 1 < src.length() {
+                    let w = utf8LenOf(src.charCodeAt(p.ci + 1));
+                    p.b = p.b + 1 + w;
+                    p.ci = p.ci + 2;
+                } else {
+                    p.b = p.b + 1;
+                    p.ci = p.ci + 1;
+                }
+            } else if c == 34 {
+                p.b = p.b + 1;
+                p.ci = p.ci + 1;
+                return true;
+            } else {
+                p.b = p.b + 1;
+                p.ci = p.ci + 1;
+            }
+        }
+        return true;
+    }
+    if cp == 47 {
+        let nextCp = -1;
+        if p.ci + 1 < src.length() {
+            nextCp = src.charCodeAt(p.ci + 1);
+        }
+        if nextCp == 47 {
+            while p.b < total {
+                let c = src.charCodeAt(p.ci);
+                if c >= 128 {
+                    p.b = p.b + utf8LenOf(c);
+                    p.ci = p.ci + 1;
+                } else if c == 10 {
+                    return true;
+                } else {
+                    p.b = p.b + 1;
+                    p.ci = p.ci + 1;
+                }
+            }
+            return true;
+        }
+        if nextCp == 42 {
+            p.b = p.b + 2;
+            p.ci = p.ci + 2;
+            let depth = 1;
+            while p.b < total && depth > 0 {
+                let c = src.charCodeAt(p.ci);
+                if c >= 128 {
+                    p.b = p.b + utf8LenOf(c);
+                    p.ci = p.ci + 1;
+                } else if c == 47 && p.ci + 1 < src.length() && src.charCodeAt(p.ci + 1) == 42 {
+                    depth = depth + 1;
+                    p.b = p.b + 2;
+                    p.ci = p.ci + 2;
+                } else if c == 42 && p.ci + 1 < src.length() && src.charCodeAt(p.ci + 1) == 47 {
+                    depth = depth - 1;
+                    p.b = p.b + 2;
+                    p.ci = p.ci + 2;
+                } else {
+                    p.b = p.b + 1;
+                    p.ci = p.ci + 1;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn identRefAt(src: String, fromOffset: Int): IdentRef? {
+    let total = byteLenOf(src);
+    let n = src.length();
+    let b = fromOffset;
+    if b > total {
+        b = total;
+    }
+    let ci = 0;
+    let pos = 0;
+    while pos < b && ci < n {
+        pos = pos + utf8LenOf(src.charCodeAt(ci));
+        ci = ci + 1;
+    }
+    let p = new ScanPos(b, ci);
+    while p.b < total {
+        if skipTriviaAt(src, total, p) {
+            continue;
+        }
+        let cp = src.charCodeAt(p.ci);
+        if cp < 128 && isWordStartCp(cp) {
+            let s = p.b;
+            let cs = p.ci;
+            while p.b < total {
+                let c = src.charCodeAt(p.ci);
+                if c < 128 && isWordCharCp(c) {
+                    p.b = p.b + 1;
+                    p.ci = p.ci + 1;
+                } else {
+                    break;
+                }
+            }
+            return new IdentRef(wordAt(src, cs, p.ci), Span(s, p.b));
+        }
+        let w = utf8LenOf(cp);
+        p.b = p.b + w;
+        p.ci = p.ci + 1;
+    }
+    return null;
+}
+
+class Cursor {
+    let pos: Int;
+
+    init(pos: Int) {
+        this.pos = pos;
+    }
+}
+
+fn nextFieldSpan(src: String, cursor: Cursor, name: String, end: Int): Span? {
+    while cursor.pos < end {
+        let ref = identRefAt(src, cursor.pos);
+        if ref == null {
+            break;
+        }
+        let r = ref as IdentRef;
+        if r.span.end > end {
+            break;
+        }
+        cursor.pos = r.span.end;
+        if r.word == name {
+            return r.span;
+        }
+    }
+    return null;
+}
+
+fn offsetToPositionIndex(index: LineIndex, source: String, offset: Int): LineCol {
+    let total = byteLenOf(source);
+    let off = offset;
+    if off > total {
+        off = total;
+    }
+    let at = index.lineCol(source, off);
+    let line = at.line;
+    if line < 1 {
+        line = 1;
+    }
+    let col = at.col;
+    if col < 1 {
+        col = 1;
+    }
+    return LineCol(line - 1, col - 1);
+}
+
+fn rangeInto(parts: Array<String>, index: LineIndex, src: String, span: Span): Void {
+    let start = offsetToPositionIndex(index, src, span.start);
+    let end = offsetToPositionIndex(index, src, span.end);
+    parts.push("\{\"start\":\{\"line\":" + start.line.toString() + ",\"character\":" + start.col.toString() + "},\"end\":\{\"line\":" + end.line.toString() + ",\"character\":" + end.col.toString() + "}}");
+}
+
+fn headInto(parts: Array<String>, index: LineIndex, src: String, name: String, kind: Int, detail: String?, range: Span, selection: Span): Void {
+    parts.push("\{\"name\":\"");
+    parts.push(escapeJsonInto("", name));
+    parts.push("\",\"kind\":" + kind.toString());
+    if detail != null {
+        parts.push(",\"detail\":\"");
+        parts.push(escapeJsonInto("", detail as String));
+        parts.push("\"");
+    } else {
+        parts.push(",\"detail\":null");
+    }
+    parts.push(",\"range\":");
+    rangeInto(parts, index, src, range);
+    parts.push(",\"selectionRange\":");
+    rangeInto(parts, index, src, selection);
+    parts.push(",\"children\":[");
+}
+
+fn leafInto(parts: Array<String>, index: LineIndex, src: String, name: String, kind: Int, range: Span, selection: Span): Void {
+    headInto(parts, index, src, name, kind, null, range, selection);
+    parts.push("]}");
+}
+
+fn selectionOf(src: String, declSpan: Span, name: String): Span {
+    let selection = declNameSpan(src, declSpan.start, name);
+    if selection != null {
+        return selection as Span;
+    }
+    return declSpan;
+}
+
+fn memberChildrenInto(parts: Array<String>, index: LineIndex, src: String, members: Array<Spanned<ClassMember>>, includeFields: Bool): Void {
+    let first = true;
+    let i = 0;
+    while i < members.length() {
+        let member = members[i];
+        let node: ClassMember = member.node;
+        switch node {
+            case.Method(func):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            leafInto(parts, index, src, func.name, 6, member.span, selectionOf(src, member.span, func.name));
+            pass;
+            case.Field(field):
+            if includeFields {
+                if !first {
+                    parts.push(",");
+                }
+                first = false;
+                leafInto(parts, index, src, field.name, 8, member.span, selectionOf(src, member.span, field.name));
+            }
+            pass;
+            case.Init(params, body):
+            pass;
+            case.Deinit(body):
+            pass;
+            case.OnReload(params, body):
+            pass;
+        }
+        i = i + 1;
+    }
+}
+
+fn symbolsJson(module: Module, src: String): String {
+    let index = new LineIndex(src);
+    let parts: Array<String> = ["["];
+    let first = true;
+    let i = 0;
+    while i < module.decls.length() {
+        let decl = module.decls[i];
+        let node: Decl = decl.node;
+        switch node {
+            case.Fn(func):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            let detail: String? = null;
+            if func.isTest {
+                detail = "test";
+            } else if func.isBench {
+                detail = "bench";
+            }
+            headInto(parts, index, src, func.name, 12, detail, decl.span, selectionOf(src, decl.span, func.name));
+            parts.push("]}");
+            pass;
+            case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            headInto(parts, index, src, name, 5, null, decl.span, selectionOf(src, decl.span, name));
+            memberChildrenInto(parts, index, src, members, true);
+            parts.push("]}");
+            pass;
+            case.Struct(access, name, typeParams, members, attrs, docs):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            headInto(parts, index, src, name, 23, null, decl.span, selectionOf(src, decl.span, name));
+            memberChildrenInto(parts, index, src, members, true);
+            parts.push("]}");
+            pass;
+            case.Record(access, name, typeParams, fields, attrs, docs):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            headInto(parts, index, src, name, 23, null, decl.span, selectionOf(src, decl.span, name));
+            let cursor = new Cursor(minInt(decl.span.start, byteLenOf(src)));
+            let childFirst = true;
+            let f = 0;
+            while f < fields.length() {
+                let span = nextFieldSpan(src, cursor, fields[f].name, decl.span.end);
+                if span != null {
+                    if !childFirst {
+                        parts.push(",");
+                    }
+                    childFirst = false;
+                    leafInto(parts, index, src, fields[f].name, 8, span as Span, span as Span);
+                }
+                f = f + 1;
+            }
+            parts.push("]}");
+            pass;
+            case.Trait(access, name, members, docs):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            headInto(parts, index, src, name, 11, null, decl.span, selectionOf(src, decl.span, name));
+            memberChildrenInto(parts, index, src, members, false);
+            parts.push("]}");
+            pass;
+            case.Interface(access, name, typeParams, members, docs):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            headInto(parts, index, src, name, 11, null, decl.span, selectionOf(src, decl.span, name));
+            memberChildrenInto(parts, index, src, members, false);
+            parts.push("]}");
+            pass;
+            case.Extension(access, target, members, docs):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            headInto(parts, index, src, "extension", 11, null, decl.span, decl.span);
+            memberChildrenInto(parts, index, src, members, false);
+            parts.push("]}");
+            pass;
+            case.Enum(access, name, typeParams, enumMembers, attrs, docs):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            headInto(parts, index, src, name, 10, null, decl.span, selectionOf(src, decl.span, name));
+            let cursor = new Cursor(minInt(decl.span.start, byteLenOf(src)));
+            let childFirst = true;
+            let m = 0;
+            while m < enumMembers.length() {
+                let span = nextFieldSpan(src, cursor, enumMembers[m].name, decl.span.end);
+                if span != null {
+                    if !childFirst {
+                        parts.push(",");
+                    }
+                    childFirst = false;
+                    leafInto(parts, index, src, enumMembers[m].name, 22, span as Span, span as Span);
+                }
+                m = m + 1;
+            }
+            parts.push("]}");
+            pass;
+            case.Const(access, name, ty, value, docs):
+            if !first {
+                parts.push(",");
+            }
+            first = false;
+            leafInto(parts, index, src, name, 14, decl.span, selectionOf(src, decl.span, name));
+            pass;
+            case.Import(importDecl):
+            pass;
+            case.ExportFrom(exportFromDecl):
+            pass;
+            case.ExportList(specs):
+            pass;
+            case.ExportDefault(exportDefaultDecl):
+            pass;
+            case.Stmt(s):
+            pass;
+        }
+        i = i + 1;
+    }
+    parts.push("]");
+    return parts.join("");
+}

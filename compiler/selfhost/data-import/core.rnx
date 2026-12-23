@@ -1,0 +1,725 @@
+//! Data-import synthesis, ported from `compiler/frontend/src/data_import.rs`.
+//!
+//! `import name from json "./x.json"` and `import name from toml "./x.toml"`
+//! bind one name to the parsed document. The pass replaces each such import
+//! declaration with an internal `__rnx_data_<name>` holder function whose body
+//! is `static const value = <literal>; return value;`, and inserts
+//! `import { Map } from "@std/collections"` before the first data import when
+//! the document holds an object or table.
+//!
+//! TOML reading reuses `@std/config` `Config.tryParseToml` (Phase 0C), JSON
+//! reading reuses `@std/json` `JSON.parse`. File access goes through
+//! `@std/fs`; paths are plain strings. Diagnostics are E108 with the Rust
+//! messages, spans, files, and hints. This tree is compiler-internal code.
+import fs from "@std/fs";
+import {
+    Config,
+    ConfigObject,
+    ConfigList
+} from "@std/config";
+import { JSON } from "@std/json";
+import {
+    Map,
+    sortInPlaceBy
+} from "@std/collections";
+import {
+    Span,
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ImportSource,
+    ImportClause,
+    ImportSpecifier,
+    ImportDecl,
+    FnDecl,
+    FnBody,
+    Block,
+    Stmt,
+    Expr,
+    ArrayElem,
+    MapEntry,
+    recordEntryValue,
+    InterpPart,
+    Type,
+    Visibility,
+    sp,
+    emptyDocs
+} from "../lexer/lib";
+
+const MAX_DATA_FILE_BYTES: Int = 1048576;
+const MAX_DATA_DEPTH: Int = 64;
+const HOLDER_PREFIX: String = "__rnx_data_";
+
+export class ResolvedDataFile {
+    let canon: String;
+    let pathText: String;
+
+    init(canon: String, pathText: String) {
+        this.canon = canon;
+        this.pathText = pathText;
+    }
+}
+
+fn dataErr(span: Span, file: String, message: String, hint: String): Diagnostic {
+    let d = new Diagnostic(Code.E108, message);
+    d.withSpan(span);
+    d.withFile(file);
+    d.withHint(hint);
+    return d;
+}
+
+fn strLit(s: String, span: Span): Spanned<Expr> {
+    return sp(Expr.Interp([InterpPart.Text(s)]), span);
+}
+
+fn inferredType(expr: Expr): Type {
+    switch expr {
+        case.Bool(_): return Type.named("Bool");
+        case.Int(_): return Type.named("Int");
+        case.UInt(_): return Type.named("UInt");
+        case.Float(_): return Type.named("Float");
+        case.Interp(_): return Type.named("String");
+        case.Array(_): return new Type(["Array"], [Type.named("Any")], false, null, [], []);
+        case.MapLiteral(_): return new Type(["Map"], [Type.named("String"), Type.named("Any")], false, null, [], []);
+        default: return Type.named("Any");
+    }
+}
+
+fn declName(decl: Decl): String? {
+    switch decl {
+        case.Fn(f): return f.name;
+        case.Const(_, name, _, _, _): return name;
+        case.Class(_, name, _, _, _, _, _, _): return name;
+        case.Struct(_, name, _, _, _, _): return name;
+        case.Enum(_, name, _, _, _, _): return name;
+        case.Interface(_, name, _, _, _): return name;
+        case.Record(_, name, _, _, _, _): return name;
+        default: return null;
+    }
+}
+
+fn hasDataImports(module: Module): Bool {
+    let decls = module.decls;
+    let i = 0;
+    while i < decls.length() {
+        let d = decls[i].node;
+        switch d {
+            case.Import(im):
+            let src = im.source;
+            switch src {
+                case.Json(_): return true;
+                case.Toml(_): return true;
+                default: pass;
+            }
+            pass;
+            default: pass;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn isValidUtf8(bytes: Array<Int>): Bool {
+    let i = 0;
+    let n = bytes.length();
+    while i < n {
+        let b = bytes[i];
+        if b < 128 {
+            i = i + 1;
+        } else if b >= 194 && b <= 223 {
+            if i + 1 >= n {
+                return false;
+            }
+            let c1 = bytes[i + 1];
+            if c1 < 128 || c1 > 191 {
+                return false;
+            }
+            i = i + 2;
+        } else if b >= 224 && b <= 239 {
+            if i + 2 >= n {
+                return false;
+            }
+            let c1 = bytes[i + 1];
+            let c2 = bytes[i + 2];
+            if b == 224 && (c1 < 160 || c1 > 191) {
+                return false;
+            }
+            if b == 237 && (c1 < 128 || c1 > 159) {
+                return false;
+            }
+            if c1 < 128 || c1 > 191 || c2 < 128 || c2 > 191 {
+                return false;
+            }
+            i = i + 3;
+        } else if b >= 240 && b <= 244 {
+            if i + 3 >= n {
+                return false;
+            }
+            let c1 = bytes[i + 1];
+            let c2 = bytes[i + 2];
+            let c3 = bytes[i + 3];
+            if b == 240 && (c1 < 144 || c1 > 191) {
+                return false;
+            }
+            if b == 244 && (c1 < 128 || c1 > 143) {
+                return false;
+            }
+            if c1 < 128 || c1 > 191 || c2 < 128 || c2 > 191 || c3 < 128 || c3 > 191 {
+                return false;
+            }
+            i = i + 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn depthError(): String {
+    return "document nests deeper than " + MAX_DATA_DEPTH.toString() + " levels";
+}
+
+fn jsonToExpr(value: Any?, span: Span, depth: Int): Result<Spanned<Expr>, String> {
+    if value == null {
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.Null, span));
+    }
+    let v: Any = value ?? 0;
+    let kind = typeOf(v);
+    if kind == "Bool" {
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.Bool(v as Bool), span));
+    }
+    if kind == "Int" {
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.Int(v as Int), span));
+    }
+    if kind == "Float" {
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.Float(v as Float), span));
+    }
+    if kind == "String" {
+        return Result.Ok<Spanned<Expr>, String>(strLit(v as String, span));
+    }
+    if kind == "Array" {
+        return jsonArray(v as Array<Any>, span, depth);
+    }
+    let s = JSON.stringify(v);
+    if s.length() == 0 {
+        return Result.Err<Spanned<Expr>, String>("unsupported JSON value");
+    }
+    let c0 = s.charCodeAt(0);
+    if c0 == 91 {
+        return jsonArray(v as Array<Any>, span, depth);
+    }
+    if c0 == 123 {
+        if depth + 1 > MAX_DATA_DEPTH {
+            return Result.Err<Spanned<Expr>, String>(depthError());
+        }
+        let m: Map<String, Any> = JSON.asMap(v);
+        let keys = m.sortedKeys();
+        let out: Array<MapEntry> = [];
+        let i = 0;
+        while i < keys.length() {
+            let key = keys[i];
+            let child = m.get(key);
+            let r = jsonToExpr(child, span, depth + 1);
+            switch r {
+                case.Ok(e):
+                out.push(MapEntry.Field(key, e));
+                pass;
+                case.Err(msg):
+                return Result.Err<Spanned<Expr>, String>(msg);
+            }
+            i = i + 1;
+        }
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.MapLiteral(out), span));
+    }
+    return Result.Err<Spanned<Expr>, String>("unsupported JSON value");
+}
+
+fn jsonArray(items: Array<Any>, span: Span, depth: Int): Result<Spanned<Expr>, String> {
+    if depth + 1 > MAX_DATA_DEPTH {
+        return Result.Err<Spanned<Expr>, String>(depthError());
+    }
+    let out: Array<ArrayElem> = [];
+    let i = 0;
+    while i < items.length() {
+        let child = items[i];
+        let r = jsonToExpr(child, span, depth + 1);
+        switch r {
+            case.Ok(e):
+            out.push(new ArrayElem(false, e));
+            pass;
+            case.Err(msg):
+            return Result.Err<Spanned<Expr>, String>(msg);
+        }
+        i = i + 1;
+    }
+    return Result.Ok<Spanned<Expr>, String>(sp(Expr.Array(out), span));
+}
+
+fn isFiniteFloat(f: Float): Bool {
+    if f != f {
+        return false;
+    }
+    let bits = f.toBits();
+    let exp = (bits >>> 52) & 0x7FF;
+    return exp != 0x7FF;
+}
+
+fn cmpStrings(a: String, b: String): Int {
+    let i = 0;
+    let al = a.length();
+    let bl = b.length();
+    let n = al;
+    if bl < n {
+        n = bl;
+    }
+    while i < n {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if al == bl {
+        return 0;
+    }
+    if al < bl {
+        return -1;
+    }
+    return 1;
+}
+
+fn tomlToExpr(value: Any?, span: Span, depth: Int): Result<Spanned<Expr>, String> {
+    if value == null {
+        return Result.Err<Spanned<Expr>, String>("missing TOML value");
+    }
+    let v: Any = value ?? 0;
+    let kind = typeOf(v);
+    if kind == "String" {
+        return Result.Ok<Spanned<Expr>, String>(strLit(v as String, span));
+    }
+    if kind == "Int" {
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.Int(v as Int), span));
+    }
+    if kind == "Float" {
+        let f = v as Float;
+        if !isFiniteFloat(f) {
+            return Result.Err<Spanned<Expr>, String>("non-finite floats (`inf` and `nan`) cannot be imported");
+        }
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.Float(f), span));
+    }
+    if kind == "Bool" {
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.Bool(v as Bool), span));
+    }
+    if kind == "ConfigObject" {
+        if depth + 1 > MAX_DATA_DEPTH {
+            return Result.Err<Spanned<Expr>, String>(depthError());
+        }
+        let obj = v as ConfigObject;
+        let keys = obj.keys();
+        sortInPlaceBy(keys, (a: String, b: String): Int => cmpStrings(a, b));
+        let out: Array<MapEntry> = [];
+        let i = 0;
+        while i < keys.length() {
+            let key = keys[i];
+            let child = obj.get(key);
+            let r = tomlToExpr(child, span, depth + 1);
+            switch r {
+                case.Ok(e):
+                out.push(MapEntry.Field(key, e));
+                pass;
+                case.Err(msg):
+                return Result.Err<Spanned<Expr>, String>(msg);
+            }
+            i = i + 1;
+        }
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.MapLiteral(out), span));
+    }
+    if kind == "ConfigList" {
+        if depth + 1 > MAX_DATA_DEPTH {
+            return Result.Err<Spanned<Expr>, String>(depthError());
+        }
+        let list = v as ConfigList;
+        let items = list.items;
+        let out: Array<ArrayElem> = [];
+        let i = 0;
+        while i < items.length() {
+            let child = items[i];
+            let r = tomlToExpr(child, span, depth + 1);
+            switch r {
+                case.Ok(e):
+                out.push(new ArrayElem(false, e));
+                pass;
+                case.Err(msg):
+                return Result.Err<Spanned<Expr>, String>(msg);
+            }
+            i = i + 1;
+        }
+        return Result.Ok<Spanned<Expr>, String>(sp(Expr.Array(out), span));
+    }
+    return Result.Err<Spanned<Expr>, String>("unsupported TOML value");
+}
+
+fn parseJsonText(text: String, span: Span): Result<Spanned<Expr>, String> {
+    let v: Any = JSON.parse(text);
+    return jsonToExpr(v, span, 0);
+}
+
+fn parseTomlText(text: String, span: Span): Result<Spanned<Expr>, String> {
+    let r: Result<ConfigObject, String> = Config.tryParseToml(text);
+    switch r {
+        case.Err(e):
+        return Result.Err<Spanned<Expr>, String>("invalid TOML: " + e);
+        case.Ok(doc):
+        return tomlToExpr(doc, span, 0);
+    }
+    return Result.Err<Spanned<Expr>, String>("invalid TOML: internal");
+}
+
+fn exprHasMapLiteral(expr: Expr): Bool {
+    switch expr {
+        case.MapLiteral(_): return true;
+        case.Array(items):
+        let i = 0;
+        while i < items.length() {
+            if exprHasMapLiteral(items[i].expr.node) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.Record(entries):
+        let i = 0;
+        while i < entries.length() {
+            if exprHasMapLiteral(recordEntryValue(entries[i]).node) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn hasMapSpec(specs: Array<ImportSpecifier>): Bool {
+    let i = 0;
+    while i < specs.length() {
+        if specs[i].name == "Map" {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fileImportsMap(module: Module): Bool {
+    let decls = module.decls;
+    let i = 0;
+    while i < decls.length() {
+        let d = decls[i].node;
+        switch d {
+            case.Import(im):
+            let src = im.source;
+            switch src {
+                case.Module(s):
+                if s == "@std/collections" {
+                    let cl = im.clause;
+                    switch cl {
+                        case.Named(specs):
+                        if hasMapSpec(specs) {
+                            return true;
+                        }
+                        pass;
+                        case.DefaultAndNamed(_, specs):
+                        if hasMapSpec(specs) {
+                            return true;
+                        }
+                        pass;
+                        default: pass;
+                    }
+                }
+                pass;
+                default: pass;
+            }
+            pass;
+            default: pass;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn containsName(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn isAbsPath(p: String): Bool {
+    return p.length() > 0 && p.charCodeAt(0) == 47;
+}
+
+fn joinPath(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if b == "" {
+        return a;
+    }
+    if isAbsPath(b) {
+        return b;
+    }
+    if a.endsWith("/") {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn parentPath(p: String): String {
+    let end = p.length();
+    while end > 1 && p.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    let cut = -1;
+    let i = 0;
+    while i < end {
+        if p.charCodeAt(i) == 47 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut == -1 {
+        return "";
+    }
+    if cut == 0 {
+        return "/";
+    }
+    return p.slice(0, cut);
+}
+
+fn startsWithComponents(full: String, prefix: String): Bool {
+    let fparts = full.split("/");
+    let pparts = prefix.split("/");
+    if fparts.length() < pparts.length() {
+        return false;
+    }
+    let i = 0;
+    while i < pparts.length() {
+        if fparts[i] != pparts[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn canonicalizeOrSelf(p: String): String {
+    let r = fs.canonicalize(p);
+    if r.isOk() {
+        return r.unwrap();
+    }
+    return p;
+}
+
+fn holderDecl(name: String, ret: Type, value: Spanned<Expr>, span: Span): Decl {
+    let stmts: Array<Spanned<Stmt>> = [];
+    stmts.push(sp(Stmt.Var(false, true, "value", null, value), span));
+    stmts.push(sp(Stmt.Return(sp(Expr.Ident("value"), span)), span));
+    let body = FnBody.Block(new Block([], stmts));
+    let fd = new FnDecl(
+        Visibility.Internal,
+        HOLDER_PREFIX + name,
+        [],
+        [],
+        ret,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        body,
+        [],
+        emptyDocs());
+        return Decl.Fn(fd);
+}
+
+fn synthesizeDataImports(
+    module: Module,
+    importer: String,
+    confinement: String?): Result<Array<ResolvedDataFile>, Array<Diagnostic>> {
+        if !hasDataImports(module) {
+            return Result.Ok<Array<ResolvedDataFile>, Array<Diagnostic>>([]);
+        }
+        let importerDir = parentPath(importer);
+        let conf = confinement ?? importerDir;
+        let confCanon = canonicalizeOrSelf(conf);
+        let resolved: Array<ResolvedDataFile> = [];
+        let needsMap = false;
+        let firstDataIndex = -1;
+        let decls = module.decls;
+        let existingNames: Array<String> = [];
+        let di = 0;
+        while di < decls.length() {
+            let nm = declName(decls[di].node);
+            if nm != null {
+                existingNames.push(nm as String);
+            }
+            di = di + 1;
+        }
+        let boundNames: Array<String> = [];
+        let index = 0;
+        while index < decls.length() {
+            let d = decls[index].node;
+            switch d {
+                case.Import(im):
+                let src = im.source;
+                let pathText: String? = null;
+                let isJson = false;
+                switch src {
+                    case.Json(p):
+                    pathText = p;
+                    isJson = true;
+                    pass;
+                    case.Toml(p):
+                    pathText = p;
+                    isJson = false;
+                    pass;
+                    default: pass;
+                }
+                if pathText != null {
+                    let ptext = pathText as String;
+                    let kind = "toml";
+                    if isJson {
+                        kind = "json";
+                    }
+                    let name: String? = null;
+                    switch im.clause {
+                        case.Default(n):
+                        name = n;
+                        pass;
+                        default: pass;
+                    }
+                    if name == null {
+                        let msg = "json imports bind exactly one default name";
+                        let hint = "use `import settings from json \"./settings.json\"`";
+                        if !isJson {
+                            msg = "toml imports bind exactly one default name";
+                            hint = "use `import cfg from toml \"./Cargo.toml\"`";
+                        }
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, msg, hint)]);
+                    }
+                    let bname = name as String;
+                    if firstDataIndex < 0 {
+                        firstDataIndex = index;
+                    }
+                    if containsName(boundNames, bname) || containsName(existingNames, bname) {
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, "`" + bname + "` is already declared in this file", "pick a different name for the data import")]);
+                    }
+                    boundNames.push(bname);
+                    if ptext.length() == 0 {
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, "`" + kind + "` import path is empty", "use a path relative to the importing file")]);
+                    }
+                    if isAbsPath(ptext) {
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, "`" + kind + "` import path `" + ptext + "` must be relative", "use a path relative to the importing file, inside the project")]);
+                    }
+                    let joined = joinPath(importerDir, ptext);
+                    let canonR = fs.canonicalize(joined);
+                    if canonR.isErr() {
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, "`" + kind + "` import cannot read `" + ptext + "`", "the file must exist at build time")]);
+                    }
+                    let canon = canonR.unwrap();
+                    if !startsWithComponents(canon, confCanon) {
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, "`" + kind + "` import path `" + ptext + "` escapes the project root", "keep imported data files inside the project or package root")]);
+                    }
+                    let bytesR = fs.readBytes(canon);
+                    if bytesR.isErr() {
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, "`" + kind + "` import cannot read `" + ptext + "`", "the file must exist at build time")]);
+                    }
+                    let bytes = bytesR.unwrap();
+                    let nbytes = bytes.length();
+                    if nbytes > MAX_DATA_FILE_BYTES {
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, "`" + kind + "` import `" + ptext + "` is " + nbytes.toString() + " bytes, over the " + MAX_DATA_FILE_BYTES.toString() + " byte limit", "split the data file or embed smaller assets with EmbedBytes!")]);
+                    }
+                    if !isValidUtf8(bytes.toArray()) {
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, "`" + kind + "` import `" + ptext + "` is not valid UTF-8", "data imports read text files")]);
+                    }
+                    let text = bytes.readString(0, nbytes);
+                    let parsed: Result<Spanned<Expr>, String>;
+                    if isJson {
+                        parsed = parseJsonText(text, im.sourceSpan);
+                    } else {
+                        parsed = parseTomlText(text, im.sourceSpan);
+                    }
+                    switch parsed {
+                        case.Err(m):
+                        return Result.Err<Array<ResolvedDataFile>, Array<Diagnostic>>(
+                            [dataErr(im.sourceSpan, importer, "`" + kind + "` import `" + ptext + "`: " + m, "fix the data file; the error position is in the data file, the span here is the import")]);
+                            case.Ok(v):
+                        if exprHasMapLiteral(v.node) {
+                            needsMap = true;
+                        }
+                        resolved.push(new ResolvedDataFile(canon, ptext));
+                        let ret = inferredType(v.node);
+                        decls[index].node = holderDecl(bname, ret, v, im.sourceSpan);
+                        pass;
+                    }
+                }
+                pass;
+                default: pass;
+            }
+            index = index + 1;
+        }
+        if needsMap && !fileImportsMap(module) {
+            let at = firstDataIndex;
+            let span = Span(0, 0);
+            if at >= 0 && at < decls.length() {
+                span = decls[at].span;
+            }
+            let newDecls: Array<Spanned<Decl>> = [];
+            let i = 0;
+            let limit = at;
+            if limit < 0 {
+                limit = 0;
+            }
+            while i < limit {
+                newDecls.push(decls[i]);
+                i = i + 1;
+            }
+            let spec = new ImportSpecifier("Map", null, false, null);
+            let imd = new ImportDecl(ImportClause.Named([spec]), ImportSource.Module("@std/collections"), span);
+            newDecls.push(sp(Decl.Import(imd), span));
+            let j = at;
+            if j < 0 {
+                j = 0;
+            }
+            while j < decls.length() {
+                newDecls.push(decls[j]);
+                j = j + 1;
+            }
+            module.decls = newDecls;
+        }
+        return Result.Ok<Array<ResolvedDataFile>, Array<Diagnostic>>(resolved);
+    }

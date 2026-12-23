@@ -1,0 +1,1321 @@
+//! Doc-comment collection and rendering, ported from
+//! `compiler/frontend/src/doc.rs`.
+//!
+//! Collection reproduces the Rust behavior exactly: module docs,
+//! function/class/enum/const docs with `test` functions skipped,
+//! export-only default collection versus `--all` (includePrivate)
+//! and non-private modes, export-list re-export surfacing with
+//! alias names, extension method merging into the base class, and
+//! stable lexicographic sorts by name (codepoint order, identical to
+//! Rust byte order for the names that reach this code). JSON emission
+//! is byte-identical: same key order, same `escapeJsonInto` escaping
+//! through the sibling diagnostics package (DEL stays raw, other
+//! controls below 0x20 become lowercase `\u00xx`).
+//!
+//! Deliberate adaptations, same as the sibling selfhost packages:
+//! Rust `Option<Arc<str>>` becomes `String?` (`origin` is always null
+//! here because no collected item carries an origin), Rust tuples for
+//! workspace members become the `WorkspaceMember` class, and the Rust
+//! `Manifest` parameter of `generate_package_docs` becomes the
+//! `DocProject` class (name, version, description — the only fields
+//! the renderer reads); failures throw strings instead of returning
+//! `Diagnostic` codes, with message text preserved. `docsHtml` stays
+//! package-internal but is re-exported by `lib.rnx` because the
+//! ported Rust tests call it directly.
+//!
+//! Every `switch` here scrutinees a local annotated with the enum
+//! type (`let d: Decl = module.decls[i].node;`). Switching on an
+//! inferred `.node` local misdispatches some enum variants under
+//! current frontend type inference, so these annotations are
+//! load-bearing, not style.
+import fs from "@std/fs";
+import { sortInPlaceBy } from "@std/collections";
+import { escapeJsonInto } from "../diagnostics/lib";
+import {
+    Module,
+    Visibility,
+    Decl,
+    ClassMember,
+    FnDecl,
+    Param,
+    Type,
+    FnType,
+    ExportSpecifier,
+    EnumMember,
+    Spanned
+} from "../lexer/lib";
+
+fn cmpStrings(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn errText<T>(r: Result<T, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn joinPath(dir: String, name: String): String {
+    if dir.endsWith("/") {
+        return dir + name;
+    }
+    return dir + "/" + name;
+}
+
+fn isWhitespaceCode(c: Int): Bool {
+    if c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32 || c == 133 || c == 160 || c == 5760 {
+        return true;
+    }
+    if c >= 8192 && c <= 8202 {
+        return true;
+    }
+    if c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 {
+        return true;
+    }
+    return false;
+}
+
+fn trimStart(s: String): String {
+    let n = s.length();
+    let i = 0;
+    while i < n && isWhitespaceCode(s.charCodeAt(i)) {
+        i = i + 1;
+    }
+    return s.slice(i, n);
+}
+
+fn splitFirstWhitespace(s: String): Array<String> {
+    let n = s.length();
+    let i = 0;
+    while i < n {
+        if isWhitespaceCode(s.charCodeAt(i)) {
+            let out: Array<String> = [s.slice(0, i), s.slice(i + 1, n)];
+            return out;
+        }
+        i = i + 1;
+    }
+    let out: Array<String> = [s];
+    return out;
+}
+
+fn esc(s: String): String {
+    let parts: Array<String> = [];
+    let n = s.length();
+    let i = 0;
+    while i < n {
+        let c = s.charCodeAt(i);
+        if c == 38 {
+            parts.push("&amp;");
+        } else if c == 60 {
+            parts.push("&lt;");
+        } else if c == 62 {
+            parts.push("&gt;");
+        } else if c == 34 {
+            parts.push("&quot;");
+        } else {
+            parts.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn mdProse(s: String): String {
+    let parts: Array<String> = [];
+    let n = s.length();
+    let i = 0;
+    while i < n {
+        let c = s.charCodeAt(i);
+        if c == 38 {
+            parts.push("&amp;");
+        } else if c == 60 {
+            parts.push("&lt;");
+        } else if c == 62 {
+            parts.push("&gt;");
+        } else {
+            parts.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+class JsDocTag {
+    let kind: String;
+    let name: String;
+    let text: String;
+
+    init(kind: String, name: String, text: String) {
+        this.kind = kind;
+        this.name = name;
+        this.text = text;
+    }
+}
+
+class JsDoc {
+    let desc: String;
+    let tags: Array<JsDocTag>;
+
+    init(desc: String, tags: Array<JsDocTag>) {
+        this.desc = desc;
+        this.tags = tags;
+    }
+}
+
+fn parseJsdoc(docs: String): JsDoc {
+    let descLines: Array<String> = [];
+    let tags: Array<JsDocTag> = [];
+    let cur: JsDocTag? = null;
+    let lines = docs.split("\n");
+    let li = 0;
+    while li < lines.length() {
+        let line = lines[li];
+        let trimmed = line.trim();
+        let isTag = false;
+        if trimmed.startsWith("@") {
+            let c0 = trimmed.charCodeAt(1);
+            isTag = (c0 >= 97 && c0 <= 122) || (c0 >= 65 && c0 <= 90);
+        }
+        if isTag {
+            if cur != null {
+                tags.push(cur as JsDocTag);
+            }
+            let rest = trimmed.slice(1, trimmed.length());
+            let parts = splitFirstWhitespace(rest);
+            let kind = parts[0];
+            let tail = "";
+            if parts.length() > 1 {
+                tail = parts[1].trim();
+            }
+            let name = "";
+            let text = "";
+            if kind == "param" {
+                let hp = splitFirstWhitespace(tail);
+                name = hp[0];
+                if hp.length() > 1 {
+                    text = hp[1].trim();
+                }
+            } else {
+                text = tail;
+            }
+            cur = new JsDocTag(kind, name, text);
+        } else {
+            if cur != null {
+                let t = cur as JsDocTag;
+                if t.text.length() > 0 {
+                    t.text = t.text + "\n";
+                }
+                t.text = t.text + trimmed;
+            } else {
+                descLines.push(line);
+            }
+        }
+        li = li + 1;
+    }
+    if cur != null {
+        tags.push(cur as JsDocTag);
+    }
+    let start = 0;
+    while start < descLines.length() && descLines[start].trim() == "" {
+        start = start + 1;
+    }
+    let end = descLines.length();
+    while end > start && descLines[end - 1].trim() == "" {
+        end = end - 1;
+    }
+    let descParts: Array<String> = [];
+    let di = start;
+    while di < end {
+        descParts.push(descLines[di]);
+        di = di + 1;
+    }
+    return new JsDoc(descParts.join("\n"), tags);
+}
+
+fn inlineHtml(s: String): String {
+    return esc(s).replaceAll("\n", "<br>");
+}
+
+fn exampleCode(text: String): String {
+    let trimmed = trimStart(text);
+    if trimmed.startsWith("host-example") {
+        let nl = trimmed.indexOf("\n");
+        if nl >= 0 {
+            return trimStart(trimmed.slice(nl + 1, trimmed.length()));
+        }
+        return "";
+    }
+    return text;
+}
+
+fn tagHtml(tag: JsDocTag): String {
+    let kind = tag.kind;
+    if kind == "param" {
+        return "<dt><code>" + esc(tag.name) + "</code></dt><dd>" + inlineHtml(tag.text) + "</dd>\n";
+    }
+    if kind == "returns" || kind == "return" {
+        return "<dt>Returns</dt><dd>" + inlineHtml(tag.text) + "</dd>\n";
+    }
+    if kind == "throws" || kind == "error" {
+        return "<dt>Throws</dt><dd>" + inlineHtml(tag.text) + "</dd>\n";
+    }
+    if kind == "example" {
+        return "<dt>Example</dt><dd><pre><code>" + esc(exampleCode(tag.text)) + "</code></pre></dd>\n";
+    }
+    return "<dt>@" + esc(kind) + " " + esc(tag.name.trim()) + "</dt><dd>" + inlineHtml(tag.text) + "</dd>\n";
+}
+
+fn docsHtml(docs: String): String {
+    let parsed = parseJsdoc(docs);
+    let parts: Array<String> = [];
+    let desc = parsed.desc.trim();
+    if desc != "" {
+        parts.push("<p class=\"docs\">");
+        let paras = desc.split("\n\n");
+        let i = 0;
+        while i < paras.length() {
+            if i > 0 {
+                parts.push("</p><p class=\"docs\">");
+            }
+            parts.push(inlineHtml(paras[i]));
+            i = i + 1;
+        }
+        parts.push("</p>");
+    }
+    if parsed.tags.length() > 0 {
+        parts.push("<dl class=\"tags\">\n");
+        let i = 0;
+        while i < parsed.tags.length() {
+            parts.push(tagHtml(parsed.tags[i]));
+            i = i + 1;
+        }
+        parts.push("</dl>\n");
+    }
+    return parts.join("");
+}
+
+fn tyName(ty: Type): String {
+    let out = ty.path.join(".");
+    if ty.args.length() > 0 {
+        let argNames: Array<String> = [];
+        let i = 0;
+        while i < ty.args.length() {
+            argNames.push(tyName(ty.args[i]));
+            i = i + 1;
+        }
+        out = out + "<" + argNames.join(", ") + ">";
+    }
+    let sig: FnType? = ty.fnSig;
+    if sig != null {
+        let s = sig as FnType;
+        let paramNames: Array<String> = [];
+        let i = 0;
+        while i < s.params.length() {
+            paramNames.push(tyName(s.params[i]));
+            i = i + 1;
+        }
+        out = "fn(" + paramNames.join(", ") + ")";
+        let ret: Type? = s.ret;
+        if ret != null {
+            out = out + ": " + tyName(ret as Type);
+        }
+    }
+    if ty.nullable {
+        out = out + "?";
+    }
+    return out;
+}
+
+fn fnSig(name: String, f: FnDecl): String {
+    let parts: Array<String> = ["fn " + name + "("];
+    let i = 0;
+    while i < f.params.length() {
+        if i > 0 {
+            parts.push(", ");
+        }
+        let p: Param = f.params[i];
+        parts.push(p.name);
+        let t: Type? = p.ty;
+        if t != null {
+            parts.push(": ");
+            parts.push(tyName(t as Type));
+        }
+        i = i + 1;
+    }
+    parts.push(")");
+    let ret: Type? = f.ret;
+    if ret != null {
+        parts.push(": ");
+        parts.push(tyName(ret as Type));
+    }
+    if f.isThrows {
+        parts.push(" throws");
+    }
+    return parts.join("");
+}
+
+fn jsTagJson(tag: JsDocTag): String {
+    let parts: Array<String> = ["\{\"kind\":\""];
+    parts.push(escapeJsonInto("", tag.kind));
+    parts.push("\",\"name\":\"");
+    parts.push(escapeJsonInto("", tag.name));
+    parts.push("\",\"text\":\"");
+    parts.push(escapeJsonInto("", tag.text));
+    parts.push("\"}");
+    return parts.join("");
+}
+
+fn jsdocJson(docs: String): String {
+    let parsed = parseJsdoc(docs);
+    let parts: Array<String> = ["\{\"description\":\""];
+    parts.push(escapeJsonInto("", parsed.desc.trim()));
+    parts.push("\",\"tags\":[");
+    let i = 0;
+    while i < parsed.tags.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        parts.push(jsTagJson(parsed.tags[i]));
+        i = i + 1;
+    }
+    parts.push("]}");
+    return parts.join("");
+}
+
+export class DocInput {
+    let name: String;
+    let module: Module;
+
+    init(name: String, module: Module) {
+        this.name = name;
+        this.module = module;
+    }
+}
+
+export class DocFn {
+    let name: String;
+    let sig: String;
+    let docs: String;
+    let origin: String?;
+
+    init(name: String, sig: String, docs: String, origin: String?) {
+        this.name = name;
+        this.sig = sig;
+        this.docs = docs;
+        this.origin = origin;
+    }
+
+    fn toJson(): String {
+        let parts: Array<String> = ["\{\"name\":\""];
+        parts.push(escapeJsonInto("", this.name));
+        parts.push("\",\"sig\":\"");
+        parts.push(escapeJsonInto("", this.sig));
+        parts.push("\",\"docs\":");
+        parts.push(jsdocJson(this.docs));
+        let origin = this.origin;
+        if origin != null {
+            parts.push(",\"origin\":\"");
+            parts.push(escapeJsonInto("", origin as String));
+            parts.push("\"");
+        }
+        parts.push("}");
+        return parts.join("");
+    }
+}
+
+export class DocField {
+    let name: String;
+    let ty: String;
+    let docs: String;
+
+    init(name: String, ty: String, docs: String) {
+        this.name = name;
+        this.ty = ty;
+        this.docs = docs;
+    }
+
+    fn toJson(): String {
+        let parts: Array<String> = ["\{\"name\":\""];
+        parts.push(escapeJsonInto("", this.name));
+        parts.push("\",\"ty\":\"");
+        parts.push(escapeJsonInto("", this.ty));
+        parts.push("\",\"docs\":");
+        parts.push(jsdocJson(this.docs));
+        parts.push("}");
+        return parts.join("");
+    }
+}
+
+export class DocMethod {
+    let name: String;
+    let sig: String;
+    let docs: String;
+
+    init(name: String, sig: String, docs: String) {
+        this.name = name;
+        this.sig = sig;
+        this.docs = docs;
+    }
+
+    fn toJson(): String {
+        let parts: Array<String> = ["\{\"name\":\""];
+        parts.push(escapeJsonInto("", this.name));
+        parts.push("\",\"sig\":\"");
+        parts.push(escapeJsonInto("", this.sig));
+        parts.push("\",\"docs\":");
+        parts.push(jsdocJson(this.docs));
+        parts.push("}");
+        return parts.join("");
+    }
+}
+
+export class DocClass {
+    let name: String;
+    let docs: String;
+    let origin: String?;
+    let fields: Array<DocField>;
+    let init: String?;
+    let methods: Array<DocMethod>;
+
+    init(name: String, docs: String, origin: String?, fields: Array<DocField>, initSig: String?, methods: Array<DocMethod>) {
+        this.name = name;
+        this.docs = docs;
+        this.origin = origin;
+        this.fields = fields;
+        this.init = initSig;
+        this.methods = methods;
+    }
+
+    fn toJson(): String {
+        let parts: Array<String> = ["\{\"name\":\""];
+        parts.push(escapeJsonInto("", this.name));
+        parts.push("\",\"docs\":");
+        parts.push(jsdocJson(this.docs));
+        let origin = this.origin;
+        if origin != null {
+            parts.push(",\"origin\":\"");
+            parts.push(escapeJsonInto("", origin as String));
+            parts.push("\"");
+        }
+        parts.push(",\"init\":");
+        let initSig = this.init;
+        if initSig != null {
+            parts.push("\"");
+            parts.push(escapeJsonInto("", initSig as String));
+            parts.push("\"");
+        } else {
+            parts.push("null");
+        }
+        parts.push(",\"fields\":[");
+        let i = 0;
+        while i < this.fields.length() {
+            if i > 0 {
+                parts.push(",");
+            }
+            parts.push(this.fields[i].toJson());
+            i = i + 1;
+        }
+        parts.push("],\"methods\":[");
+        let j = 0;
+        while j < this.methods.length() {
+            if j > 0 {
+                parts.push(",");
+            }
+            parts.push(this.methods[j].toJson());
+            j = j + 1;
+        }
+        parts.push("]}");
+        return parts.join("");
+    }
+}
+
+export class DocVariant {
+    let name: String;
+    let payload: Array<String>;
+    let docs: String;
+
+    init(name: String, payload: Array<String>, docs: String) {
+        this.name = name;
+        this.payload = payload;
+        this.docs = docs;
+    }
+
+    fn toJson(): String {
+        let parts: Array<String> = ["\{\"name\":\""];
+        parts.push(escapeJsonInto("", this.name));
+        parts.push("\",\"payload\":[");
+        let i = 0;
+        while i < this.payload.length() {
+            if i > 0 {
+                parts.push(",");
+            }
+            parts.push("\"");
+            parts.push(escapeJsonInto("", this.payload[i]));
+            parts.push("\"");
+            i = i + 1;
+        }
+        parts.push("],\"docs\":");
+        parts.push(jsdocJson(this.docs));
+        parts.push("}");
+        return parts.join("");
+    }
+}
+
+export class DocEnum {
+    let name: String;
+    let docs: String;
+    let origin: String?;
+    let variants: Array<DocVariant>;
+
+    init(name: String, docs: String, origin: String?, variants: Array<DocVariant>) {
+        this.name = name;
+        this.docs = docs;
+        this.origin = origin;
+        this.variants = variants;
+    }
+
+    fn toJson(): String {
+        let parts: Array<String> = ["\{\"name\":\""];
+        parts.push(escapeJsonInto("", this.name));
+        parts.push("\",\"docs\":");
+        parts.push(jsdocJson(this.docs));
+        let origin = this.origin;
+        if origin != null {
+            parts.push(",\"origin\":\"");
+            parts.push(escapeJsonInto("", origin as String));
+            parts.push("\"");
+        }
+        parts.push(",\"variants\":[");
+        let i = 0;
+        while i < this.variants.length() {
+            if i > 0 {
+                parts.push(",");
+            }
+            parts.push(this.variants[i].toJson());
+            i = i + 1;
+        }
+        parts.push("]}");
+        return parts.join("");
+    }
+}
+
+export class DocConst {
+    let name: String;
+    let ty: String;
+    let docs: String;
+    let origin: String?;
+
+    init(name: String, ty: String, docs: String, origin: String?) {
+        this.name = name;
+        this.ty = ty;
+        this.docs = docs;
+        this.origin = origin;
+    }
+
+    fn toJson(): String {
+        let parts: Array<String> = ["\{\"name\":\""];
+        parts.push(escapeJsonInto("", this.name));
+        parts.push("\",\"ty\":\"");
+        parts.push(escapeJsonInto("", this.ty));
+        parts.push("\",\"docs\":");
+        parts.push(jsdocJson(this.docs));
+        let origin = this.origin;
+        if origin != null {
+            parts.push(",\"origin\":\"");
+            parts.push(escapeJsonInto("", origin as String));
+            parts.push("\"");
+        }
+        parts.push("}");
+        return parts.join("");
+    }
+}
+
+export class DocModuleDoc {
+    let name: String;
+    let path: String;
+    let docs: String;
+    let fns: Array<DocFn>;
+    let classes: Array<DocClass>;
+    let enums: Array<DocEnum>;
+    let consts: Array<DocConst>;
+
+    init(name: String, path: String, docs: String, fns: Array<DocFn>, classes: Array<DocClass>, enums: Array<DocEnum>, consts: Array<DocConst>) {
+        this.name = name;
+        this.path = path;
+        this.docs = docs;
+        this.fns = fns;
+        this.classes = classes;
+        this.enums = enums;
+        this.consts = consts;
+    }
+
+    fn toJson(): String {
+        let parts: Array<String> = ["\{\"name\":\""];
+        parts.push(escapeJsonInto("", this.name));
+        parts.push("\",\"path\":\"");
+        parts.push(escapeJsonInto("", this.path));
+        parts.push("\",\"docs\":");
+        parts.push(jsdocJson(this.docs));
+        parts.push(",\"functions\":[");
+        let i = 0;
+        while i < this.fns.length() {
+            if i > 0 {
+                parts.push(",");
+            }
+            parts.push(this.fns[i].toJson());
+            i = i + 1;
+        }
+        parts.push("],\"classes\":[");
+        let j = 0;
+        while j < this.classes.length() {
+            if j > 0 {
+                parts.push(",");
+            }
+            parts.push(this.classes[j].toJson());
+            j = j + 1;
+        }
+        parts.push("],\"enums\":[");
+        let k = 0;
+        while k < this.enums.length() {
+            if k > 0 {
+                parts.push(",");
+            }
+            parts.push(this.enums[k].toJson());
+            k = k + 1;
+        }
+        parts.push("],\"constants\":[");
+        let c = 0;
+        while c < this.consts.length() {
+            if c > 0 {
+                parts.push(",");
+            }
+            parts.push(this.consts[c].toJson());
+            c = c + 1;
+        }
+        parts.push("]}");
+        return parts.join("");
+    }
+}
+
+export class DocProject {
+    let name: String;
+    let version: String;
+    let description: String;
+
+    init(name: String, version: String, description: String) {
+        this.name = name;
+        this.version = version;
+        this.description = description;
+    }
+}
+
+export class WorkspaceMember {
+    let name: String;
+    let version: String;
+    let description: String;
+
+    init(name: String, version: String, description: String) {
+        this.name = name;
+        this.version = version;
+        this.description = description;
+    }
+}
+
+enum CollectMode {
+    All,
+    ExportOnly,
+    NonPrivate
+}
+
+fn modeIncludes(mode: CollectMode, access: Visibility): Bool {
+    if mode == CollectMode.All {
+        return true;
+    }
+    if mode == CollectMode.ExportOnly {
+        return access == Visibility.Export;
+    }
+    return access != Visibility.Private;
+}
+
+fn enumVariants(members: Array<EnumMember>): Array<DocVariant> {
+    let variants: Array<DocVariant> = [];
+    let i = 0;
+    while i < members.length() {
+        let m = members[i];
+        let payloads: Array<String> = [];
+        let pi = 0;
+        while pi < m.payload.length() {
+            payloads.push(tyName(m.payload[pi]));
+            pi = pi + 1;
+        }
+        variants.push(new DocVariant(m.name, payloads, m.docs));
+        i = i + 1;
+    }
+    sortInPlaceBy(variants, (a: DocVariant, b: DocVariant): Int => cmpStrings(a.name, b.name));
+    return variants;
+}
+
+fn collectClass(name: String, members: Array<Spanned<ClassMember>>, docs: String, mode: CollectMode): DocClass {
+    let fields: Array<DocField> = [];
+    let methods: Array<DocMethod> = [];
+    let initSig: String? = null;
+    let i = 0;
+    while i < members.length() {
+        let mem: ClassMember = members[i].node;
+        switch mem {
+            case.Field(f):
+            let ty = "Any";
+            let t: Type? = f.ty;
+            if t != null {
+                ty = tyName(t as Type);
+            }
+            fields.push(new DocField(f.name, ty, f.docs));
+            pass;
+            case.Method(f):
+            if modeIncludes(mode, f.access) {
+                methods.push(new DocMethod(f.name, fnSig(f.name, f), f.docs));
+            }
+            pass;
+            case.Init(params, body):
+            let ps: Array<String> = ["init("];
+            let pi = 0;
+            while pi < params.length() {
+                if pi > 0 {
+                    ps.push(", ");
+                }
+                let p: Param = params[pi];
+                ps.push(p.name);
+                let t: Type? = p.ty;
+                if t != null {
+                    ps.push(": ");
+                    ps.push(tyName(t as Type));
+                }
+                pi = pi + 1;
+            }
+            ps.push(")");
+            initSig = ps.join("");
+            pass;
+            default: pass;
+        }
+        i = i + 1;
+    }
+    sortInPlaceBy(fields, (a: DocField, b: DocField): Int => cmpStrings(a.name, b.name));
+    sortInPlaceBy(methods, (a: DocMethod, b: DocMethod): Int => cmpStrings(a.name, b.name));
+    return new DocClass(name, docs, null, fields, initSig, methods);
+}
+
+fn hasDocFnNamed(fns: Array<DocFn>, name: String): Bool {
+    let i = 0;
+    while i < fns.length() {
+        if fns[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasDocConstNamed(consts: Array<DocConst>, name: String): Bool {
+    let i = 0;
+    while i < consts.length() {
+        if consts[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasDocClassNamed(classes: Array<DocClass>, name: String): Bool {
+    let i = 0;
+    while i < classes.length() {
+        if classes[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasDocEnumNamed(enums: Array<DocEnum>, name: String): Bool {
+    let i = 0;
+    while i < enums.length() {
+        if enums[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasDocMethodNamed(methods: Array<DocMethod>, name: String): Bool {
+    let i = 0;
+    while i < methods.length() {
+        if methods[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn collectModuleMode(name: String, module: Module, mode: CollectMode): DocModuleDoc {
+    let fns: Array<DocFn> = [];
+    let classes: Array<DocClass> = [];
+    let enums: Array<DocEnum> = [];
+    let consts: Array<DocConst> = [];
+    let extTargets: Array<Type> = [];
+    let extMembers: Array<Array<Spanned<ClassMember>>> = [];
+    let exportLists: Array<Array<ExportSpecifier>> = [];
+    let i = 0;
+    while i < module.decls.length() {
+        let d: Decl = module.decls[i].node;
+        switch d {
+            case.Fn(f):
+            if !f.isTest && modeIncludes(mode, f.access) {
+                fns.push(new DocFn(f.name, fnSig(f.name, f), f.docs, null));
+            }
+            pass;
+            case.Class(access, cname, typeParams, extendsTy, withList, members, attrs, docs):
+            if modeIncludes(mode, access) {
+                classes.push(collectClass(cname, members, docs, mode));
+            }
+            pass;
+            case.Enum(access, ename, typeParams, emembers, attrs, edocs):
+            if modeIncludes(mode, access) {
+                enums.push(new DocEnum(ename, edocs, null, enumVariants(emembers)));
+            }
+            pass;
+            case.Const(access, cname, cty, value, cdocs):
+            if modeIncludes(mode, access) {
+                let ty = "Any";
+                if cty != null {
+                    ty = tyName(cty as Type);
+                }
+                consts.push(new DocConst(cname, ty, cdocs, null));
+            }
+            pass;
+            case.Extension(eaccess, target, emembers, edocs):
+            extTargets.push(target);
+            extMembers.push(emembers);
+            pass;
+            case.ExportList(specs):
+            exportLists.push(specs);
+            pass;
+            default: pass;
+        }
+        i = i + 1;
+    }
+    if mode != CollectMode.All {
+        let si = 0;
+        while si < exportLists.length() {
+            let specs = exportLists[si];
+            let pi = 0;
+            while pi < specs.length() {
+                let spec = specs[pi];
+                let publicName = spec.name;
+                if spec.alias != null {
+                    publicName = spec.alias as String;
+                }
+                let found = false;
+                let di = 0;
+                while !found && di < module.decls.length() {
+                    let d: Decl = module.decls[di].node;
+                    switch d {
+                        case.Fn(f):
+                        if f.name == spec.name && !f.isTest && !hasDocFnNamed(fns, publicName) {
+                            fns.push(new DocFn(publicName, fnSig(publicName, f), f.docs, null));
+                            found = true;
+                        }
+                        pass;
+                        case.Const(caccess, cname, cty, value, cdocs):
+                        if cname == spec.name && !hasDocConstNamed(consts, publicName) {
+                            let ty = "Any";
+                            if cty != null {
+                                ty = tyName(cty as Type);
+                            }
+                            consts.push(new DocConst(publicName, ty, cdocs, null));
+                            found = true;
+                        }
+                        pass;
+                        case.Class(caccess, cname, typeParams, extendsTy, withList, members, attrs, cdocs):
+                        if cname == spec.name && !hasDocClassNamed(classes, publicName) {
+                            classes.push(collectClass(publicName, members, cdocs, mode));
+                            found = true;
+                        }
+                        pass;
+                        case.Enum(eaccess, ename, typeParams, emembers, attrs, edocs):
+                        if ename == spec.name && !hasDocEnumNamed(enums, publicName) {
+                            enums.push(new DocEnum(publicName, edocs, null, enumVariants(emembers)));
+                            found = true;
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    di = di + 1;
+                }
+                pi = pi + 1;
+            }
+            si = si + 1;
+        }
+    }
+    let ei = 0;
+    while ei < extTargets.length() {
+        let target = extTargets[ei];
+        if target.path.length() > 0 {
+            let base = target.path[target.path.length() - 1];
+            let ci = 0;
+            let foundCls = false;
+            let cls: DocClass? = null;
+            while !foundCls && ci < classes.length() {
+                if classes[ci].name == base {
+                    cls = classes[ci];
+                    foundCls = true;
+                }
+                ci = ci + 1;
+            }
+            if cls != null {
+                let c = cls as DocClass;
+                let emembers = extMembers[ei];
+                let mi = 0;
+                while mi < emembers.length() {
+                    let mem: ClassMember = emembers[mi].node;
+                    switch mem {
+                        case.Method(f):
+                        if modeIncludes(mode, f.access) && !hasDocMethodNamed(c.methods, f.name) {
+                            c.methods.push(new DocMethod(f.name, fnSig(f.name, f), f.docs));
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    mi = mi + 1;
+                }
+                sortInPlaceBy(c.methods, (a: DocMethod, b: DocMethod): Int => cmpStrings(a.name, b.name));
+            }
+        }
+        ei = ei + 1;
+    }
+    sortInPlaceBy(fns, (a: DocFn, b: DocFn): Int => cmpStrings(a.name, b.name));
+    sortInPlaceBy(classes, (a: DocClass, b: DocClass): Int => cmpStrings(a.name, b.name));
+    sortInPlaceBy(enums, (a: DocEnum, b: DocEnum): Int => cmpStrings(a.name, b.name));
+    sortInPlaceBy(consts, (a: DocConst, b: DocConst): Int => cmpStrings(a.name, b.name));
+    return new DocModuleDoc(name, name.replaceAll(".", "/"), module.docs, fns, classes, enums, consts);
+}
+
+fn collectModule(name: String, module: Module, includePrivate: Bool): DocModuleDoc {
+    let mode = CollectMode.All;
+    if !includePrivate {
+        mode = CollectMode.ExportOnly;
+    }
+    return collectModuleMode(name, module, mode);
+}
+
+fn collectModuleNonPrivate(name: String, module: Module): DocModuleDoc {
+    return collectModuleMode(name, module, CollectMode.NonPrivate);
+}
+
+fn renderCss(): String {
+    return ":root\{color-scheme:light dark}*\{box-sizing:border-box}body\{margin:0;font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif;line-height:1.6;color:#1a1a1a;background:#fff}nav\{background:#f4f4f5;border-bottom:1px solid #e4e4e7;padding:.6rem 1.2rem}nav a\{color:#2563eb;text-decoration:none;font-weight:600}main\{max-width:56rem;margin:0 auto;padding:1.5rem 1.2rem 4rem}h1,h2,h3\{line-height:1.25}h2\{margin-top:2.5rem;border-bottom:1px solid #e4e4e7;padding-bottom:.4rem}code\{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em;background:#f4f4f5;padding:.1em .35em;border-radius:.25rem}pre\{background:#f4f4f5;padding:1rem;border-radius:.5rem;overflow-x:auto}section.item\{border:1px solid #e4e4e7;border-radius:.5rem;padding:.8rem 1rem;margin:.8rem 0}section.item h3\{margin:.2rem 0 .5rem}p.docs\{margin:.4rem 0}dl.tags\{margin:.4rem 0}dl.tags dt\{font-weight:600;margin-top:.35rem}dl.tags dd\{margin:.1rem 0 .3rem 1rem}dl.tags pre\{margin:.3rem 0}ul.fields\{list-style:none;padding-left:0}ul.fields li\{margin:.25rem 0}.sig\{font-size:1.02em}footer\{margin-top:3rem;color:#71717a;font-size:.85em}@media(prefers-color-scheme:dark)\{body\{color:#e4e4e7;background:#18181b}nav\{background:#27272a;border-color:#3f3f46}h2\{border-color:#3f3f46}code,pre\{background:#27272a}section.item\{border-color:#3f3f46}nav a\{color:#93c5fd}}
+";
+}
+
+fn pageShell(title: String, pkg: String, body: String): String {
+    let parts: Array<String> = [];
+    parts.push("<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
+    parts.push(esc(title));
+    parts.push("</title>\n<link rel=\"stylesheet\" href=\"style.css\">\n</head>\n<body><nav><a href=\"index.html\">");
+    parts.push(esc(pkg));
+    parts.push("</a></nav>\n<main>\n");
+    parts.push(body);
+    parts.push("\n</main></body>\n</html>\n");
+    return parts.join("");
+}
+
+fn renderModule(pkg: String, m: DocModuleDoc): String {
+    let parts: Array<String> = [];
+    parts.push("<h1>module <code>" + esc(m.name) + "</code></h1>\n");
+    parts.push(docsHtml(m.docs));
+    if m.fns.length() > 0 {
+        parts.push("<h2>Functions</h2>\n");
+        let i = 0;
+        while i < m.fns.length() {
+            let f = m.fns[i];
+            parts.push("<section class=\"item\"><h3 class=\"sig\"><code>" + esc(f.sig) + "</code></h3>\n");
+            parts.push(docsHtml(f.docs));
+            parts.push("</section>\n");
+            i = i + 1;
+        }
+    }
+    if m.classes.length() > 0 {
+        parts.push("<h2>Classes</h2>\n");
+        let i = 0;
+        while i < m.classes.length() {
+            let c = m.classes[i];
+            parts.push("<section class=\"item\"><h3><code>class " + esc(c.name) + "</code></h3>\n");
+            parts.push(docsHtml(c.docs));
+            if c.fields.length() > 0 {
+                parts.push("<h4>Fields</h4>\n<ul class=\"fields\">\n");
+                let j = 0;
+                while j < c.fields.length() {
+                    let f = c.fields[j];
+                    parts.push("<li><code>" + esc(f.name) + ": " + esc(f.ty) + "</code>" + docsHtml(f.docs) + "</li>\n");
+                    j = j + 1;
+                }
+                parts.push("</ul>\n");
+            }
+            let initSig = c.init;
+            if initSig != null {
+                parts.push("<h4>Constructor</h4>\n<p><code>" + esc(initSig as String) + "</code></p>\n");
+            }
+            if c.methods.length() > 0 {
+                parts.push("<h4>Methods</h4>\n");
+                let j = 0;
+                while j < c.methods.length() {
+                    let mt = c.methods[j];
+                    parts.push("<p><code>" + esc(mt.sig) + "</code></p>\n");
+                    parts.push(docsHtml(mt.docs));
+                    j = j + 1;
+                }
+            }
+            parts.push("</section>\n");
+            i = i + 1;
+        }
+    }
+    if m.enums.length() > 0 {
+        parts.push("<h2>Enums</h2>\n");
+        let i = 0;
+        while i < m.enums.length() {
+            let e = m.enums[i];
+            parts.push("<section class=\"item\"><h3><code>enum " + esc(e.name) + "</code></h3>\n");
+            parts.push(docsHtml(e.docs));
+            if e.variants.length() > 0 {
+                parts.push("<ul class=\"fields\">\n");
+                let j = 0;
+                while j < e.variants.length() {
+                    let v = e.variants[j];
+                    let pay = "";
+                    if v.payload.length() > 0 {
+                        pay = "(" + v.payload.join(", ") + ")";
+                    }
+                    parts.push("<li><code>" + esc(v.name) + esc(pay) + "</code>" + docsHtml(v.docs) + "</li>\n");
+                    j = j + 1;
+                }
+                parts.push("</ul>\n");
+            }
+            parts.push("</section>\n");
+            i = i + 1;
+        }
+    }
+    if m.consts.length() > 0 {
+        parts.push("<h2>Constants</h2>\n<ul class=\"fields\">\n");
+        let i = 0;
+        while i < m.consts.length() {
+            let c = m.consts[i];
+            parts.push("<li><code>" + esc(c.name) + ": " + esc(c.ty) + "</code>" + docsHtml(c.docs) + "</li>\n");
+            i = i + 1;
+        }
+        parts.push("</ul>\n");
+    }
+    return pageShell(pkg + " :: " + m.name, pkg, parts.join(""));
+}
+
+fn pageFile(name: String): String {
+    let parts: Array<String> = [];
+    let n = name.length();
+    let i = 0;
+    while i < n {
+        let c = name.charCodeAt(i);
+        let alnum = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+        if alnum {
+            parts.push(name.slice(i, i + 1));
+        } else {
+            parts.push("_");
+        }
+        i = i + 1;
+    }
+    if parts.length() == 0 {
+        return "module";
+    }
+    return parts.join("");
+}
+
+fn renderIndex(pkg: String, version: String, description: String, modules: Array<DocModuleDoc>): String {
+    let parts: Array<String> = [];
+    parts.push("<h1><code>" + esc(pkg) + "</code> " + esc(version) + "</h1>\n");
+    if description != "" {
+        parts.push(docsHtml(description));
+    }
+    parts.push("<h2>Modules</h2>\n<ul class=\"fields\">\n");
+    let i = 0;
+    while i < modules.length() {
+        let m = modules[i];
+        parts.push("<li><a href=\"" + esc(pageFile(m.name)) + ".html\"><code>" + esc(m.name) + "</code></a></li>\n");
+        i = i + 1;
+    }
+    parts.push("</ul>\n");
+    return pageShell(pkg, pkg, parts.join(""));
+}
+
+fn renderWorkspaceIndex(members: Array<WorkspaceMember>, cssRel: String): String {
+    let parts: Array<String> = ["<h1>Workspace</h1>\n<h2>Members</h2>\n<ul class=\"fields\">\n"];
+    let i = 0;
+    while i < members.length() {
+        let m = members[i];
+        parts.push("<li><a href=\"" + esc(m.name) + "/index.html\"><code>" + esc(m.name) + "</code></a> " + esc(m.version) + "</li>\n");
+        i = i + 1;
+    }
+    parts.push("</ul>\n");
+    let shell: Array<String> = [];
+    shell.push("<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Workspace</title>\n<link rel=\"stylesheet\" href=\"");
+    shell.push(cssRel);
+    shell.push("\">\n</head>\n<body><main>\n");
+    shell.push(parts.join(""));
+    shell.push("\n</main></body>\n</html>\n");
+    return shell.join("");
+}
+
+fn generatePackageDocs(project: DocProject?, inputs: Array<DocInput>, outDir: String, includePrivate: Bool) throws {
+    if project == null {
+        throw "rnx doc needs a [project] manifest";
+    }
+    let proj = project as DocProject;
+    let mk = fs.mkdirAll(outDir);
+    if mk.isErr() {
+        throw "cannot write " + outDir + ": " + errText<Bool>(mk);
+    }
+    let docs: Array<DocModuleDoc> = [];
+    let i = 0;
+    while i < inputs.length() {
+        docs.push(collectModule(inputs[i].name, inputs[i].module, includePrivate));
+        i = i + 1;
+    }
+    sortInPlaceBy(docs, (a: DocModuleDoc, b: DocModuleDoc): Int => cmpStrings(a.name, b.name));
+    let di = 0;
+    while di < docs.length() {
+        let m = docs[di];
+        let page = renderModule(proj.name, m);
+        let path = joinPath(outDir, pageFile(m.name) + ".html");
+        let written = fs.writeText(path, page, .Overwrite);
+        if written.isErr() {
+            throw "cannot write " + path + ": " + errText<Int>(written);
+        }
+        di = di + 1;
+    }
+    let index = renderIndex(proj.name, proj.version, proj.description, docs);
+    let indexPath = joinPath(outDir, "index.html");
+    let indexWritten = fs.writeText(indexPath, index, .Overwrite);
+    if indexWritten.isErr() {
+        throw "cannot write " + indexPath + ": " + errText<Int>(indexWritten);
+    }
+    let cssPath = joinPath(outDir, "style.css");
+    let cssWritten = fs.writeText(cssPath, renderCss(), .Overwrite);
+    if cssWritten.isErr() {
+        throw "cannot write " + cssPath + ": " + errText<Int>(cssWritten);
+    }
+}
+
+fn renderHoverMarkdown(signature: String, docs: String): String {
+    let parts: Array<String> = ["```rasmalai\n" + signature + "\n```"];
+    let parsed = parseJsdoc(docs);
+    let desc = parsed.desc.trim();
+    if desc != "" {
+        parts.push("\n\n");
+        parts.push(mdProse(desc));
+    }
+    let params: Array<JsDocTag> = [];
+    let returns: Array<JsDocTag> = [];
+    let throwsTags: Array<JsDocTag> = [];
+    let examples: Array<JsDocTag> = [];
+    let other: Array<JsDocTag> = [];
+    let i = 0;
+    while i < parsed.tags.length() {
+        let tag = parsed.tags[i];
+        let kind = tag.kind;
+        if kind == "param" {
+            params.push(tag);
+        } else if kind == "returns" || kind == "return" {
+            returns.push(tag);
+        } else if kind == "throws" || kind == "error" {
+            throwsTags.push(tag);
+        } else if kind == "example" {
+            examples.push(tag);
+        } else {
+            other.push(tag);
+        }
+        i = i + 1;
+    }
+    if params.length() > 0 {
+        parts.push("\n\n**Parameters**\n\n");
+        let pi = 0;
+        while pi < params.length() {
+            let tag = params[pi];
+            parts.push("- `" + tag.name + "` — " + mdProse(tag.text) + "\n");
+            pi = pi + 1;
+        }
+    }
+    if returns.length() > 0 {
+        parts.push("\n**Returns**\n\n");
+        let ri = 0;
+        while ri < returns.length() {
+            parts.push(mdProse(returns[ri].text));
+            parts.push("\n");
+            ri = ri + 1;
+        }
+    }
+    if throwsTags.length() > 0 {
+        parts.push("\n**Throws**\n\n");
+        let ti = 0;
+        while ti < throwsTags.length() {
+            parts.push(mdProse(throwsTags[ti].text));
+            parts.push("\n");
+            ti = ti + 1;
+        }
+    }
+    let ei = 0;
+    while ei < examples.length() {
+        parts.push("\n**Example**\n\n```rasmalai\n");
+        parts.push(exampleCode(examples[ei].text).trim());
+        parts.push("\n```\n");
+        ei = ei + 1;
+    }
+    let oi = 0;
+    while oi < other.length() {
+        let tag = other[oi];
+        parts.push("\n*@" + tag.kind + " " + tag.name.trim() + "* — " + mdProse(tag.text) + "\n");
+        oi = oi + 1;
+    }
+    return parts.join("");
+}
+
+fn modulesToJson(modules: Array<DocModuleDoc>): String {
+    let parts: Array<String> = ["\{\"modules\":["];
+    let i = 0;
+    while i < modules.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        parts.push(modules[i].toJson());
+        i = i + 1;
+    }
+    parts.push("]}");
+    return parts.join("");
+}

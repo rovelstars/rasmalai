@@ -1,0 +1,27 @@
+//! Gzip framing module, ported from `compiler/frontend/src/gzip.rs`.
+//!
+//! The Rust module compresses with flate2's `GzBuilder` at best
+//! compression; this port delegates the codec to the sibling fetch
+//! package's `fetch/gzip.rnx`, which writes DEFLATE stored blocks and
+//! inflates stored, fixed, and dynamic Huffman streams. (The import
+//! targets the file, not `../fetch/lib`: the lib barrel pulls the
+//! whole registry/OCI stack into the module graph, and capability
+//! analysis exhausts its fuel on that graph.) Compressed bytes
+//! therefore differ from flate2 output by design; the framing does
+//! not. The header is byte-identical to the Rust encoder (magic
+//! `1F 8B`, method 8, flags 0, mtime 0, XFL 2, OS 255) and the
+//! CRC32/ISIZE trailer carries the same values, so header and trailer
+//! bytes match, and both directions decompress each other's streams:
+//! flate2 reads the stored-block output, and this port reads flate2's
+//! fixed and dynamic blocks.
+//!
+//! `decompressGzip` keeps the Rust guard exactly (input shorter than
+//! 18 bytes or a bad magic yields E108 "not a gzip archive"). Decode
+//! failures stay E108 under the "gzip decompress failed: ..." prefix,
+//! but the error body comes from the ported inflate instead of the
+//! flate2 error string.
+export {
+    crc32,
+    compressGzip,
+    decompressGzip
+} from "../fetch/gzip";

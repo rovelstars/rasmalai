@@ -1,0 +1,425 @@
+//! Source-line highlighting, ported from `compiler/frontend/src/highlight.rs`.
+//!
+//! Tokens come from the selfhost lexer (spans are byte offsets, same as
+//! Rust), so line slicing goes through `ByteBuffer` to keep byte-exact
+//! substrings. Colors come from the diagnostics theme. The one Rust behavior
+//! that has no exact rnx equivalent is `char::is_alphanumeric` inside
+//! `paint_doc`: non-ASCII codepoints are treated as alphanumeric here, which
+//! matches Rust for letters and digits but not for other non-ASCII symbols.
+import {
+    lex,
+    Token,
+    TokenKind
+} from "../lexer/lib";
+import {
+    AuraColor,
+    AuraTheme
+} from "../diagnostics/lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn isTypeName(word: String): Bool {
+    if word == "Int" {
+        return true;
+    }
+    if word == "Float" {
+        return true;
+    }
+    if word == "FastFloat" {
+        return true;
+    }
+    if word == "Bool" {
+        return true;
+    }
+    if word == "Void" {
+        return true;
+    }
+    if word == "String" {
+        return true;
+    }
+    if word == "Any" {
+        return true;
+    }
+    if word == "Array" {
+        return true;
+    }
+    if word == "Map" {
+        return true;
+    }
+    if word == "Set" {
+        return true;
+    }
+    if word == "GenRef" {
+        return true;
+    }
+    if word == "Vec4f" {
+        return true;
+    }
+    if word == "Vec4i" {
+        return true;
+    }
+    if word == "Vec2" {
+        return true;
+    }
+    if word == "Option" {
+        return true;
+    }
+    if word == "Result" {
+        return true;
+    }
+    return false;
+}
+
+fn docTags(): Array<String> {
+    return["returns", "return", "param", "throws", "error", "example", "see", "since", "deprecated"];
+}
+
+fn isAlnumCp(cp: Int): Bool {
+    if cp >= 48 && cp <= 57 {
+        return true;
+    }
+    if cp >= 65 && cp <= 90 {
+        return true;
+    }
+    if cp >= 97 && cp <= 122 {
+        return true;
+    }
+    return cp >= 128;
+}
+
+fn paintDoc(theme: AuraTheme, text: String): String {
+    let n = text.length();
+    let tags = docTags();
+    let parts: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i < n {
+        let tagLen = 0;
+        if text.charCodeAt(i) == 64 {
+            let rest = text.slice(i + 1, n);
+            let t = 0;
+            while t < tags.length() {
+                let tag = tags[t];
+                if rest.startsWith(tag) {
+                    let after = tag.length();
+                    let boundaryOk = true;
+                    if after < rest.length() {
+                        let c = rest.charCodeAt(after);
+                        if isAlnumCp(c) || c == 95 {
+                            boundaryOk = false;
+                        }
+                    }
+                    if boundaryOk {
+                        tagLen = tag.length() + 1;
+                        t = tags.length();
+                    }
+                }
+                t = t + 1;
+            }
+        }
+        if tagLen > 0 {
+            parts.push(theme.paint(AuraColor.Green, text.slice(start, i)));
+            parts.push(theme.paint(AuraColor.Cyan, text.slice(i, i + tagLen)));
+            i = i + tagLen;
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    parts.push(theme.paint(AuraColor.Green, text.slice(start, n)));
+    return parts.join("");
+}
+
+fn kindAt(toks: Array<Token>, index: Int): TokenKind? {
+    if index >= 0 && index < toks.length() {
+        return toks[index].kind;
+    }
+    return null;
+}
+
+fn isBangKind(k: TokenKind?): Bool {
+    if k == null {
+        return false;
+    }
+    switch k as TokenKind {
+        case.Bang: return true;
+        default: return false;
+    }
+}
+
+fn isDotKind(k: TokenKind?): Bool {
+    if k == null {
+        return false;
+    }
+    switch k as TokenKind {
+        case.Dot: return true;
+        default: return false;
+    }
+}
+
+fn isFnKind(k: TokenKind?): Bool {
+    if k == null {
+        return false;
+    }
+    switch k as TokenKind {
+        case.Fn: return true;
+        default: return false;
+    }
+}
+
+fn isLBracketKind(k: TokenKind?): Bool {
+    if k == null {
+        return false;
+    }
+    switch k as TokenKind {
+        case.LBracket: return true;
+        default: return false;
+    }
+}
+
+fn isHashKind(k: TokenKind?): Bool {
+    if k == null {
+        return false;
+    }
+    switch k as TokenKind {
+        case.Hash: return true;
+        default: return false;
+    }
+}
+
+fn isLParenKind(k: TokenKind?): Bool {
+    if k == null {
+        return false;
+    }
+    switch k as TokenKind {
+        case.LParen: return true;
+        default: return false;
+    }
+}
+
+fn identColorAt(toks: Array<Token>, index: Int, name: String): AuraColor? {
+    if isTypeName(name) {
+        return AuraColor.Pink;
+    }
+    let prev = kindAt(toks, index - 1);
+    let prev2 = kindAt(toks, index - 2);
+    let next = kindAt(toks, index + 1);
+    if isBangKind(next) {
+        return AuraColor.Cyan;
+    }
+    if isDotKind(prev) {
+        return AuraColor.Cyan;
+    }
+    if isFnKind(prev) {
+        return AuraColor.Cyan;
+    }
+    if isLBracketKind(prev) && (isHashKind(prev2) || isBangKind(prev2)) {
+        return AuraColor.Cyan;
+    }
+    if isHashKind(prev2) && isBangKind(prev) {
+        return AuraColor.Cyan;
+    }
+    if isLParenKind(next) {
+        return AuraColor.Cyan;
+    }
+    return AuraColor.Text;
+}
+
+fn tokenColorAt(toks: Array<Token>, index: Int): AuraColor? {
+    let kind = toks[index].kind;
+    switch kind {
+        case.Ident(name): return identColorAt(toks, index, name);
+        default: return tokenColor(kind);
+    }
+}
+
+fn identBaseColor(name: String): AuraColor {
+    if isTypeName(name) {
+        return AuraColor.Pink;
+    }
+    return AuraColor.Text;
+}
+
+fn tokenColor(kind: TokenKind): AuraColor? {
+    switch kind {
+        case.Fn: return AuraColor.Purple;
+        case.Let: return AuraColor.Purple;
+        case.Const: return AuraColor.Purple;
+        case.Return: return AuraColor.Purple;
+        case.Public: return AuraColor.Purple;
+        case.Private: return AuraColor.Purple;
+        case.Defer: return AuraColor.Purple;
+        case.Unsafe: return AuraColor.Purple;
+        case.Static: return AuraColor.Purple;
+        case.If: return AuraColor.Purple;
+        case.Else: return AuraColor.Purple;
+        case.For: return AuraColor.Purple;
+        case.While: return AuraColor.Purple;
+        case.In: return AuraColor.Purple;
+        case.Break: return AuraColor.Purple;
+        case.Continue: return AuraColor.Purple;
+        case.Switch: return AuraColor.Purple;
+        case.Case: return AuraColor.Purple;
+        case.Default: return AuraColor.Purple;
+        case.Throw: return AuraColor.Purple;
+        case.Throws: return AuraColor.Purple;
+        case.Try: return AuraColor.Purple;
+        case.Catch: return AuraColor.Purple;
+        case.Finally: return AuraColor.Purple;
+        case.Guard: return AuraColor.Purple;
+        case.Do: return AuraColor.Purple;
+        case.Fallthrough: return AuraColor.Purple;
+        case.Is: return AuraColor.Purple;
+        case.Import: return AuraColor.Purple;
+        case.From: return AuraColor.Purple;
+        case.As: return AuraColor.Purple;
+        case.Async: return AuraColor.Purple;
+        case.Await: return AuraColor.Purple;
+        case.Export: return AuraColor.Purple;
+        case.Pass: return AuraColor.Purple;
+        case.Class: return AuraColor.Purple;
+        case.Struct: return AuraColor.Purple;
+        case.Record: return AuraColor.Purple;
+        case.Trait: return AuraColor.Purple;
+        case.Interface: return AuraColor.Purple;
+        case.Extension: return AuraColor.Purple;
+        case.New: return AuraColor.Purple;
+        case.Enum: return AuraColor.Purple;
+        case.Init: return AuraColor.Purple;
+        case.Deinit: return AuraColor.Purple;
+        case.OnReload: return AuraColor.Purple;
+        case.Extends: return AuraColor.Purple;
+        case.With: return AuraColor.Purple;
+        case.Comptime: return AuraColor.Purple;
+        case.Native: return AuraColor.Purple;
+        case.Runtime: return AuraColor.Purple;
+        case.Int(v): return AuraColor.Orange;
+        case.UInt(v): return AuraColor.Orange;
+        case.Float(v): return AuraColor.Orange;
+        case.StrText(s): return AuraColor.Orange;
+        case.StrOpen: return AuraColor.Orange;
+        case.StrClose: return AuraColor.Orange;
+        case.True: return AuraColor.Orange;
+        case.False: return AuraColor.Orange;
+        case.Null: return AuraColor.Orange;
+        case.Ident(name): return identBaseColor(name);
+        case.This: return AuraColor.Text;
+        case.Super: return AuraColor.Text;
+        default: return null;
+    }
+}
+
+fn minInt(a: Int, b: Int): Int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn maxInt(a: Int, b: Int): Int {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn readBytes(bytes: Array<Int>, lo: Int, hi: Int): String {
+    if lo >= hi {
+        return "";
+    }
+    let sub: Array<Int> = [];
+    let i = lo;
+    while i < hi {
+        sub.push(bytes[i]);
+        i = i + 1;
+    }
+    return ByteBuffer.fromArray(sub).readString(0, sub.length());
+}
+
+fn findBytes(bytes: Array<Int>, a: Int, b: Int, c: Int): Int {
+    let i = 0;
+    let n = bytes.length();
+    while i + 2 < n {
+        if bytes[i] == a && bytes[i + 1] == b && bytes[i + 2] == c {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn isDocModuleKind(k: TokenKind): Bool {
+    switch k {
+        case.DocModule(s): return true;
+        default: return false;
+    }
+}
+
+fn isDocCommentKind(k: TokenKind): Bool {
+    switch k {
+        case.DocComment(s): return true;
+        default: return false;
+    }
+}
+
+fn hasDocModuleToken(toks: Array<Token>): Bool {
+    let i = 0;
+    while i < toks.length() {
+        if isDocModuleKind(toks[i].kind) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn highlightLine(theme: AuraTheme, line: String): String {
+    if !theme.enabled {
+        return line;
+    }
+    let r = lex(line);
+    if r.isErr() {
+        return line;
+    }
+    let toks = r.unwrap();
+    if hasDocModuleToken(toks) {
+        let bytes = ByteBuffer.fromString(line).toArray();
+        let at = findBytes(bytes, 47, 47, 33);
+        if at >= 0 {
+            let head = readBytes(bytes, 0, at);
+            let tail = readBytes(bytes, at, bytes.length());
+            let out = highlightLine(theme, head);
+            return out + paintDoc(theme, tail);
+        }
+    }
+    let bytes = ByteBuffer.fromString(line).toArray();
+    let n = bytes.length();
+    let parts: Array<String> = [];
+    let cursor = 0;
+    let i = 0;
+    while i < toks.length() {
+        let tok = toks[i];
+        let start = tok.span.start;
+        let end = tok.span.end;
+        if start > cursor {
+            parts.push(readBytes(bytes, cursor, minInt(start, n)));
+        }
+        let text = readBytes(bytes, minInt(start, n), minInt(end, n));
+        let k = tok.kind;
+        if isDocCommentKind(k) {
+            parts.push(paintDoc(theme, text));
+        } else {
+            let c = tokenColorAt(toks, i);
+            if c != null {
+                parts.push(theme.paint(c as AuraColor, text));
+            } else {
+                parts.push(text);
+            }
+        }
+        cursor = maxInt(end, cursor);
+        i = i + 1;
+    }
+    if cursor < n {
+        parts.push(readBytes(bytes, cursor, n));
+    }
+    return parts.join("");
+}

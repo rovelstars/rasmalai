@@ -1,0 +1,761 @@
+export struct Span {
+    let start: Int;
+    let end: Int;
+}
+
+extension Span {
+    fn equals(other: Span): Bool {
+        return this.start == other.start && this.end == other.end;
+    }
+}
+
+fn spanNew(start: Int, end: Int): Span? {
+    if start <= end {
+        return Span(start, end);
+    }
+    return null;
+}
+
+export enum Code {
+    E005,
+    E105,
+    E107,
+    E108,
+    E109,
+    E110,
+    E111,
+    E112,
+    E113,
+    E114,
+    E115,
+    E116,
+    E117,
+    E118,
+    E119,
+    E120,
+    E121,
+    E122,
+    E123,
+    E124,
+    E125,
+    E201,
+    E202,
+    E203,
+    E204,
+    E205,
+    E206,
+    E302,
+    E303,
+    E304,
+    E305,
+    E306,
+    E402,
+    E501,
+    W104,
+    W108,
+    W109,
+    W110,
+    W201,
+    W202,
+    W204,
+    W205,
+    W206,
+    W207,
+    W208,
+    P101,
+    P102,
+    P201,
+    P202,
+    P203,
+    S101,
+    S102,
+    S201,
+    S301,
+    S401,
+    S501
+}
+
+extension Code {
+    fn asStr(): String {
+        switch this {
+            case.E005: return "E005";
+            case.E105: return "E105";
+            case.E107: return "E107";
+            case.E108: return "E108";
+            case.E109: return "E109";
+            case.E110: return "E110";
+            case.E111: return "E111";
+            case.E112: return "E112";
+            case.E113: return "E113";
+            case.E114: return "E114";
+            case.E115: return "E115";
+            case.E116: return "E116";
+            case.E117: return "E117";
+            case.E118: return "E118";
+            case.E119: return "E119";
+            case.E120: return "E120";
+            case.E121: return "E121";
+            case.E122: return "E122";
+            case.E123: return "E123";
+            case.E124: return "E124";
+            case.E125: return "E125";
+            case.E201: return "E201";
+            case.E202: return "E202";
+            case.E203: return "E203";
+            case.E204: return "E204";
+            case.E205: return "E205";
+            case.E206: return "E206";
+            case.E302: return "E302";
+            case.E303: return "E303";
+            case.E304: return "E304";
+            case.E305: return "E305";
+            case.E306: return "E306";
+            case.E402: return "E402";
+            case.E501: return "E501";
+            case.W104: return "W104";
+            case.W108: return "W108";
+            case.W109: return "W109";
+            case.W110: return "W110";
+            case.W201: return "W201";
+            case.W202: return "W202";
+            case.W204: return "W204";
+            case.W205: return "W205";
+            case.W206: return "W206";
+            case.W207: return "W207";
+            case.W208: return "W208";
+            case.P101: return "P101";
+            case.P102: return "P102";
+            case.P201: return "P201";
+            case.P202: return "P202";
+            case.P203: return "P203";
+            case.S101: return "S101";
+            case.S102: return "S102";
+            case.S201: return "S201";
+            case.S301: return "S301";
+            case.S401: return "S401";
+            case.S501: return "S501";
+        }
+    }
+
+    fn isWarning(): Bool {
+        return this == Code.W104 || this == Code.W108 || this == Code.W109 || this == Code.W110 || this == Code.W201 || this == Code.W202 || this == Code.W204 || this == Code.W205 || this == Code.W206 || this == Code.W207 || this == Code.W208 || this == Code.P201 || this == Code.P202 || this == Code.P203;
+    }
+
+    fn isPerfNote(): Bool {
+        return this == Code.P101 || this == Code.P102;
+    }
+
+    fn isPerfLint(): Bool {
+        return this.isPerfNote() || this == Code.P201 || this == Code.P202 || this == Code.P203;
+    }
+
+    fn title(): String {
+        switch this {
+            case.E005: return "removed double-colon syntax";
+            case.E105: return "invalid lambda syntax";
+            case.E107: return "circular module dependency";
+            case.E108: return "general compile error";
+            case.E109: return "await outside async function";
+            case.E110: return "C-style for loop is not supported";
+            case.E111: return "direct poll() invocation";
+            case.E112: return "top-level imperative statement in imported module";
+            case.E113: return "registry unreachable while offline";
+            case.E114: return "engine range mismatch";
+            case.E115: return "floating range with no locked version";
+            case.E116: return "chunk manifest over the entry limit";
+            case.E117: return "comptime fuel exhausted";
+            case.E118: return "comptime call depth exceeded";
+            case.E119: return "macro output node cap exceeded";
+            case.E120: return "macro fixed-point iteration cap exceeded";
+            case.E121: return "macro hygiene collision";
+            case.E122: return "comptime sandbox or file-input violation";
+            case.E123: return "static assertion failed";
+            case.E124: return "target pack unavailable or corrupt";
+            case.E125: return "invalid regex";
+            case.E201: return "call to unsafe function outside unsafe block";
+            case.E202: return "raw pointer use outside unsafe block";
+            case.E203: return "private member accessed outside its class";
+            case.E204: return "class invoked without `new`";
+            case.E205: return "assignment type mismatch";
+            case.E206: return "variable declaration must be initialized with an expression";
+            case.E302: return "intra-procedural ARC cycle";
+            case.E303: return "undefined variable";
+            case.E304: return "return type mismatch";
+            case.E305: return "implicit Float/FastFloat mix";
+            case.E306: return "unsigned integer type or range error";
+            case.E402: return "schema mismatch in typed file import";
+            case.E501: return "missing publisher token";
+            case.W104: return "self-capturing closure";
+            case.W108: return "mutual strong fields";
+            case.W109: return "allowed cycle never cleared";
+            case.W110: return "Rust item cannot be wrapped";
+            case.W201: return "unrecognized manifest section or field";
+            case.W202: return "unneeded unsafe block";
+            case.W204: return "deprecated `pub` visibility";
+            case.W205: return "legacy entries.lib C surface";
+            case.W206: return "implicit C surface fallback";
+            case.W207: return "deprecated API use";
+            case.W208: return "unused must-use result";
+            case.P101: return "compiler-restructured reduction nest";
+            case.P102: return "compiler-versioned bounds checks";
+            case.P201: return "missed reduction restructure";
+            case.P202: return "linear search inside a loop";
+            case.P203: return "quadratic accumulator rebuild in loop";
+            case.S101: return "capability mismatch";
+            case.S102: return "permission ceiling exceeded";
+            case.S201: return "untrusted path mutation";
+            case.S301: return "protected path violation";
+            case.S401: return "unapproved child process execution";
+            case.S501: return "capability analysis timeout";
+        }
+    }
+}
+
+fn allCodes(): Array<Code> {
+    return[
+        Code.E005,
+        Code.E105,
+        Code.E107,
+        Code.E108,
+        Code.E109,
+        Code.E110,
+        Code.E111,
+        Code.E112,
+        Code.E113,
+        Code.E114,
+        Code.E115,
+        Code.E116,
+        Code.E117,
+        Code.E118,
+        Code.E119,
+        Code.E120,
+        Code.E121,
+        Code.E122,
+        Code.E123,
+        Code.E124,
+        Code.E125,
+        Code.E201,
+        Code.E202,
+        Code.E203,
+        Code.E204,
+        Code.E205,
+        Code.E206,
+        Code.E302,
+        Code.E303,
+        Code.E304,
+        Code.E305,
+        Code.E306,
+        Code.E402,
+        Code.E501,
+        Code.S101,
+        Code.S102,
+        Code.S201,
+        Code.S301,
+        Code.S401,
+        Code.S501,
+        Code.W104,
+        Code.W108,
+        Code.W109,
+        Code.W110,
+        Code.W201,
+        Code.W202,
+        Code.W204,
+        Code.W205,
+        Code.W206,
+        Code.W207,
+        Code.W208,
+        Code.P101,
+        Code.P102,
+        Code.P201,
+        Code.P202,
+        Code.P203,];
+}
+
+fn codeFromStr(s: String): Code? {
+    if s == "E005" {
+        return Code.E005;
+    }
+    if s == "E105" {
+        return Code.E105;
+    }
+    if s == "E107" {
+        return Code.E107;
+    }
+    if s == "E108" {
+        return Code.E108;
+    }
+    if s == "E109" {
+        return Code.E109;
+    }
+    if s == "E110" {
+        return Code.E110;
+    }
+    if s == "E111" {
+        return Code.E111;
+    }
+    if s == "E112" {
+        return Code.E112;
+    }
+    if s == "E113" {
+        return Code.E113;
+    }
+    if s == "E114" {
+        return Code.E114;
+    }
+    if s == "E115" {
+        return Code.E115;
+    }
+    if s == "E116" {
+        return Code.E116;
+    }
+    if s == "E117" {
+        return Code.E117;
+    }
+    if s == "E118" {
+        return Code.E118;
+    }
+    if s == "E119" {
+        return Code.E119;
+    }
+    if s == "E120" {
+        return Code.E120;
+    }
+    if s == "E121" {
+        return Code.E121;
+    }
+    if s == "E122" {
+        return Code.E122;
+    }
+    if s == "E123" {
+        return Code.E123;
+    }
+    if s == "E124" {
+        return Code.E124;
+    }
+    if s == "E125" {
+        return Code.E125;
+    }
+    if s == "E201" {
+        return Code.E201;
+    }
+    if s == "E202" {
+        return Code.E202;
+    }
+    if s == "E203" {
+        return Code.E203;
+    }
+    if s == "E204" {
+        return Code.E204;
+    }
+    if s == "E205" {
+        return Code.E205;
+    }
+    if s == "E206" {
+        return Code.E206;
+    }
+    if s == "E302" {
+        return Code.E302;
+    }
+    if s == "E303" {
+        return Code.E303;
+    }
+    if s == "E304" {
+        return Code.E304;
+    }
+    if s == "E305" {
+        return Code.E305;
+    }
+    if s == "E306" {
+        return Code.E306;
+    }
+    if s == "E402" {
+        return Code.E402;
+    }
+    if s == "E501" {
+        return Code.E501;
+    }
+    if s == "W104" {
+        return Code.W104;
+    }
+    if s == "W108" {
+        return Code.W108;
+    }
+    if s == "W109" {
+        return Code.W109;
+    }
+    if s == "W110" {
+        return Code.W110;
+    }
+    if s == "W201" {
+        return Code.W201;
+    }
+    if s == "W202" {
+        return Code.W202;
+    }
+    if s == "W204" {
+        return Code.W204;
+    }
+    if s == "W205" {
+        return Code.W205;
+    }
+    if s == "W206" {
+        return Code.W206;
+    }
+    if s == "W207" {
+        return Code.W207;
+    }
+    if s == "W208" {
+        return Code.W208;
+    }
+    if s == "P101" {
+        return Code.P101;
+    }
+    if s == "P102" {
+        return Code.P102;
+    }
+    if s == "P201" {
+        return Code.P201;
+    }
+    if s == "P202" {
+        return Code.P202;
+    }
+    if s == "P203" {
+        return Code.P203;
+    }
+    if s == "S101" {
+        return Code.S101;
+    }
+    if s == "S102" {
+        return Code.S102;
+    }
+    if s == "S201" {
+        return Code.S201;
+    }
+    if s == "S301" {
+        return Code.S301;
+    }
+    if s == "S401" {
+        return Code.S401;
+    }
+    if s == "S501" {
+        return Code.S501;
+    }
+    return null;
+}
+
+export class Diagnostic {
+    let code: Code;
+    let message: String;
+    let span: Span?;
+    let hint: String?;
+    let file: String?;
+
+    init(code: Code, message: String) {
+        this.code = code;
+        this.message = message;
+        this.span = null;
+        this.hint = null;
+        this.file = null;
+    }
+
+    fn withSpan(span: Span): Diagnostic {
+        this.span = span;
+        return this;
+    }
+
+    fn withHint(hint: String): Diagnostic {
+        this.hint = hint;
+        return this;
+    }
+
+    fn withFile(file: String): Diagnostic {
+        this.file = file;
+        return this;
+    }
+
+    fn toString(): String {
+        let kind = "error";
+        if this.code.isPerfNote() {
+            kind = "note";
+        } else if this.code.isWarning() {
+            kind = "warning";
+        }
+        let out = kind + "[" + this.code.asStr() + "]: " + this.message;
+        if this.span != null {
+            out = out + " (" + this.span.start.toString() + ".." + this.span.end.toString() + ")";
+        }
+        if this.hint != null {
+            out = out + " hint: " + this.hint;
+        }
+        return out;
+    }
+}
+
+export record LineCol(line: Int, col: Int)
+
+fn __utf8Len(cp: Int): Int {
+    if cp < 128 {
+        return 1;
+    }
+    if cp < 2048 {
+        return 2;
+    }
+    if cp < 65536 {
+        return 3;
+    }
+    return 4;
+}
+
+fn __byteLen(src: String): Int {
+    let total = 0;
+    let i = 0;
+    let n = src.len();
+    while i < n {
+        total = total + __utf8Len(src.charCodeAt(i));
+        i = i + 1;
+    }
+    return total;
+}
+
+fn __backedOff(src: String, off: Int): Int {
+    let target = off;
+    let n = src.len();
+    let pos = 0;
+    let best = 0;
+    let i = 0;
+    while i < n {
+        if pos > target {
+            break;
+        }
+        best = pos;
+        pos = pos + __utf8Len(src.charCodeAt(i));
+        i = i + 1;
+    }
+    if pos <= target {
+        best = pos;
+    }
+    return best;
+}
+
+fn __charIndexAtByte(src: String, byteOff: Int): Int {
+    let n = src.len();
+    let pos = 0;
+    let i = 0;
+    while i < n {
+        if pos >= byteOff {
+            return i;
+        }
+        pos = pos + __utf8Len(src.charCodeAt(i));
+        i = i + 1;
+    }
+    return n;
+}
+
+export class LineIndex {
+    let starts: Array<Int>;
+
+    init(src: String) {
+        let collected: Array<Int> = [0];
+        let n = src.len();
+        let pos = 0;
+        let i = 0;
+        while i < n {
+            let cp = src.charCodeAt(i);
+            if cp == 10 {
+                collected.push(pos + 1);
+            }
+            pos = pos + __utf8Len(cp);
+            i = i + 1;
+        }
+        this.starts = collected;
+    }
+
+    fn lineCol(src: String, offset: Int): LineCol {
+        let total = __byteLen(src);
+        let off = offset;
+        if off > total {
+            off = total;
+        }
+        if off < 0 {
+            off = 0;
+        }
+        let backed = __backedOff(src, off);
+        let count = 0;
+        let i = 0;
+        while i < this.starts.length() {
+            if this.starts[i] <= backed {
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        let line = count;
+        if line < 1 {
+            line = 1;
+        }
+        let start = this.starts[line - 1];
+        return LineCol(line, backed - start + 1);
+    }
+
+    fn lineAt(src: String, line: Int): String? {
+        if line == 0 {
+            return null;
+        }
+        if line - 1 >= this.starts.length() {
+            return null;
+        }
+        let startByte = this.starts[line - 1];
+        let total = __byteLen(src);
+        if startByte >= total {
+            return null;
+        }
+        let endByte = total;
+        if line < this.starts.length() {
+            endByte = this.starts[line] - 1;
+        }
+        let startChar = __charIndexAtByte(src, startByte);
+        let endChar = __charIndexAtByte(src, endByte);
+        let text = src.slice(startChar, endChar);
+        if text.len() != 0 && text.charCodeAt(text.len() - 1) == 13 {
+            text = text.slice(0, text.len() - 1);
+        }
+        return text;
+    }
+}
+
+fn lineCol(src: String, offset: Int): LineCol {
+    return new LineIndex(src).lineCol(src, offset);
+}
+
+export struct DeclFileEntry {
+    let start: Int;
+    let end: Int;
+    let file: String;
+}
+
+export class DeclFiles {
+    let entries: Array<DeclFileEntry>;
+
+    init(entries: Array<DeclFileEntry>) {
+        this.entries = entries;
+    }
+
+    static fn empty(): DeclFiles {
+        return new DeclFiles([]);
+    }
+}
+
+fn declFile(files: DeclFiles, span: Span): String? {
+    let i = 0;
+    while i < files.entries.length() {
+        let e = files.entries[i];
+        if e.start == span.start && e.end == span.end {
+            return e.file;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn tagNew(diags: Array<Diagnostic>, startAt: Int, file: String?) {
+    if file == null {
+        return;
+    }
+    let i = startAt;
+    if i < 0 {
+        i = 0;
+    }
+    while i < diags.length() {
+        if diags[i].file == null {
+            diags[i].file = file;
+        }
+        i = i + 1;
+    }
+}
+
+fn __hexDigit(nibble: Int): String {
+    return "0123456789abcdef".slice(nibble, nibble + 1);
+}
+
+fn escapeJsonInto(out: String, text: String): String {
+    let result = out;
+    let n = text.len();
+    let start = 0;
+    let i = 0;
+    while i < n {
+        let cp = text.charCodeAt(i);
+        let escaped = cp == 34 || cp == 92 || cp == 10 || cp == 13 || cp == 9 || cp < 32;
+        if escaped {
+            if start < i {
+                result = result + text.slice(start, i);
+            }
+            if cp == 34 {
+                result = result + "\\\"";
+            } else if cp == 92 {
+                result = result + "\\\\";
+            } else if cp == 10 {
+                result = result + "\\n";
+            } else if cp == 13 {
+                result = result + "\\r";
+            } else if cp == 9 {
+                result = result + "\\t";
+            } else {
+                result = result + "\\u" + __hexDigit((cp / 4096) % 16) + __hexDigit((cp / 256) % 16) + __hexDigit((cp / 16) % 16) + __hexDigit(cp % 16);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < n {
+        result = result + text.slice(start, n);
+    }
+    return result;
+}
+
+fn escapeJson(text: String): String {
+    return escapeJsonInto("", text);
+}
+
+export class JsonDiagnostic {
+    let file: String;
+    let line: Int;
+    let col: Int;
+    let code: String;
+    let severity: String;
+    let message: String;
+
+    init(file: String, line: Int, col: Int, code: String, severity: String, message: String) {
+        this.file = file;
+        this.line = line;
+        this.col = col;
+        this.code = code;
+        this.severity = severity;
+        this.message = message;
+    }
+
+    fn toJson(): String {
+        let out = "\{\"file\":\"";
+        out = escapeJsonInto(out, this.file);
+        out = out + "\",\"line\":" + this.line.toString() + ",\"col\":" + this.col.toString() + ",\"code\":\"";
+        out = escapeJsonInto(out, this.code);
+        out = out + "\",\"severity\":\"";
+        out = escapeJsonInto(out, this.severity);
+        out = out + "\",\"message\":\"";
+        out = escapeJsonInto(out, this.message);
+        out = out + "\"}";
+        return out;
+    }
+}
+
+fn diagnosticsToJson(items: Array<JsonDiagnostic>): String {
+    let out = "[";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + items[i].toJson();
+        i = i + 1;
+    }
+    out = out + "]";
+    return out;
+}
