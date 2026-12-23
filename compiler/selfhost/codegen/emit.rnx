@@ -66,6 +66,8 @@ import {
     termTargets,
     ReleaseOldRes,
     releaseOldSites,
+    DominatorTree,
+    computeDominators,
     calleeMayConsume,
     prettyFieldDesc,
     prettyNamespaceDesc
@@ -3308,11 +3310,7 @@ class Emitter {
         return true;
     }
 
-    // A later store block must be entered once, outside any cycle, with one receiver write in block 0, one same-field store site, and no receiver read outside the store and non-local releases; a cycle or second site would rewrite a non-null field.
-    fn laterStoreProven(f: Function, bi: Int, ii: Int, obj: Int, field: Int, d: ClassDesc): Bool {
-        if !this.hasSingleIncomingEdge(f, bi) {
-            return false;
-        }
+    fn blockInCycle(f: Function, bi: Int): Bool {
         let seen: Array<Bool> = [];
         let s = 0;
         while s < f.blocks.length() {
@@ -3325,7 +3323,7 @@ class Emitter {
             let cur = queue[head];
             head = head + 1;
             if cur == bi {
-                return false;
+                return true;
             }
             if cur >= 0 && cur < f.blocks.length() && !seen[cur] {
                 seen[cur] = true;
@@ -3336,6 +3334,14 @@ class Emitter {
                     t = t + 1;
                 }
             }
+        }
+        return false;
+    }
+
+    // A later store block must be entered once, outside any cycle, with one receiver write whose block dominates the store block, one same-field store site, and no receiver read outside the store and non-local releases; a cycle or second site would rewrite a non-null field.
+    fn laterStoreProven(f: Function, bi: Int, ii: Int, obj: Int, field: Int, d: ClassDesc): Int {
+        if !this.hasSingleIncomingEdge(f, bi) || this.blockInCycle(f, bi) {
+            return -1;
         }
         let writes = 0;
         let writeBlock = -1;
@@ -3385,7 +3391,7 @@ class Emitter {
                     let r = 0;
                     while r < reads.length() {
                         if reads[r] == obj {
-                            return false;
+                            return -1;
                         }
                         r = r + 1;
                     }
@@ -3397,13 +3403,20 @@ class Emitter {
             let tr = 0;
             while tr < termReadList.length() {
                 if termReadList[tr] == obj {
-                    return false;
+                    return -1;
                 }
                 tr = tr + 1;
             }
             b = b + 1;
         }
-        return writes == 1 && writeBlock == 0 && sites == 1;
+        if writes != 1 || sites != 1 || this.blockInCycle(f, writeBlock) {
+            return -1;
+        }
+        let dom = computeDominators(f);
+        if !dom.dominates(writeBlock, bi) {
+            return -1;
+        }
+        return writeBlock;
     }
 
     fn planFreshFieldStore(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int, field: Int, value: Int): Void {
@@ -3475,8 +3488,12 @@ class Emitter {
             }
             j = j + 1;
         }
-        if bi > 0 && !this.laterStoreProven(f, bi, ii, obj, field, d) {
-            return;
+        let writeBlock = 0;
+        if bi > 0 {
+            writeBlock = this.laterStoreProven(f, bi, ii, obj, field, d);
+            if writeBlock < 0 {
+                return;
+            }
         }
         if this.deferBodies.length() == 0 && f.blocks.length() != 1 && !this.fieldStoreReleaseProven(f, bi, ii, obj) {
             return;
@@ -3487,10 +3504,10 @@ class Emitter {
         }
         // A read before the store could escape a filled receiver; reads after it cannot change the proven-null field.
         let ci = this.m.classIndex.get(d.name) as Int;
-        let root = f.blocks[0].instrs;
-        let rootPlan = plans[0];
+        let root = f.blocks[writeBlock].instrs;
+        let rootPlan = plans[writeBlock];
         let limit = root.length();
-        if bi == 0 {
+        if writeBlock == bi {
             limit = ii - 2;
         }
         j = 0;
@@ -3510,7 +3527,7 @@ class Emitter {
                             case.Copy(_, receiver, src):
                             if receiver == obj && src == dst &&
                             lirTypeTag(this.localTy(f, src)) == TAG_OBJ && objNameOf(this.localTy(f, src)) == d.name &&
-                            this.planObjectMove(f, 0, j + 1, receiver, src, false) == ARC_MOVE {
+                            this.planObjectMove(f, writeBlock, j + 1, receiver, src, false) == ARC_MOVE {
                                 rootPlan[j + 1] = ARC_MOVE;
                                 if !this.ownsObjectLocal(receiver) {
                                     this.objectDrops.push(receiver);

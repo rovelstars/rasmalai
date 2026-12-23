@@ -130,6 +130,20 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
                     " block 3:\n  SetFieldByName span=0..0 obj=%2 field=f value=%5\n  term Br 1\n"));
                     assert(!secondSite.ok && secondSite.error.contains("E108: codegen: deferred instruction SetField"), name + " rejects a second store site");
     }
+    if name == "arc_field_store_receiver_branch" {
+        let direct = text.replace("  ObjNew span=0..0 dst=%1 class=1 size=24\n  Copy span=0..0 dst=%2 src=%1\n",
+            "  ObjNew span=0..0 dst=%2 class=1 size=24\n");
+            let escaped = emitDumpText(direct.replace("  SetFieldByName span=0..0 obj=%2 field=f value=%5\n",
+                "  Call span=0..0 dsts=[] err=- target=Fn(4) args=[%2]\n  SetFieldByName span=0..0 obj=%2 field=f value=%5\n"));
+                assert(!escaped.ok && escaped.error.contains("E108: codegen: deferred instruction SetField"), name + " rejects an escaped receiver");
+    }
+    if name == "arc_field_store_receiver_catch_sameblock" {
+        let direct = text.replace("  ObjNew span=0..0 dst=%5 class=1 size=24\n  Copy span=0..0 dst=%6 src=%5\n",
+            "  ObjNew span=0..0 dst=%6 class=1 size=24\n");
+            let escaped = emitDumpText(direct.replace("  SetFieldByName span=0..0 obj=%6 field=f value=%9\n",
+                "  Call span=0..0 dsts=[] err=- target=Fn(4) args=[%6]\n  SetFieldByName span=0..0 obj=%6 field=f value=%9\n"));
+                assert(!escaped.ok && escaped.error.contains("E108: codegen: deferred instruction SetField"), name + " rejects an escaped receiver");
+    }
     if name == "arc_field_store_checked_success" {
         let shared = emitDumpText(text.replace("  Release span=0..0 obj=%6 local=false\n  term Br 3\n",
             "  Release span=0..0 obj=%6 local=false\n  term Br 1\n"));
@@ -270,6 +284,8 @@ test fn corpusEmitsAllCases() {
         "arc_field_store_branch",
         "arc_field_store_checked_success",
         "arc_field_store_catch",
+        "arc_field_store_receiver_branch",
+        "arc_field_store_receiver_catch_sameblock",
         "arc_field_load_param",
         "arc_field_load_tracked",
         "arc_field_load_return",
@@ -300,4 +316,9 @@ test fn corpusEmitsAllCases() {
     assert(rb.error.length() > 0, "t5 error recorded: " + rb.error);
     let w2 = fs.writeText(outDir + "/t5_deferred.err", rb.error + "\n", .Overwrite);
     assert(w2.isOk(), "t5 error written");
+    let joinText = fs.readText(corpusDir + "/arc_field_store_receiver_join_negative.lir").unwrap();
+    let jb = emitDumpText(joinText);
+    assert(!jb.ok && jb.error.contains("E108: codegen: deferred instruction SetField"), "join store rejects a receiver write that does not dominate the join");
+    let w3 = fs.writeText(outDir + "/arc_field_store_receiver_join_negative.err", jb.error + "\n", .Overwrite);
+    assert(w3.isOk(), "join negative error written");
 }

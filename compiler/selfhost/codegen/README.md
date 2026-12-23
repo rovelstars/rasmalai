@@ -533,6 +533,28 @@ ELF `section` and power-of-two `align` are honored.
     early-return guard fall under the same single-incoming rule when
     their block qualifies; multi-incoming store blocks stay loud.
 
+   The receiver write itself may also sit outside block 0. A later
+   store admits when the single receiver write sits in a block W that
+   dominates the store block B (W may equal B), W is outside any
+   cycle, and the `ObjNew` proof (direct, or through one adjacent
+   move) is found in W; when W equals B the proof must precede the
+   store. Dominance comes from the lir package (`computeDominators`
+   and `DominatorTree` in `cfg.rnx`, re-exported by `lir/lib.rnx`),
+   computed per function at plan time. The other rules carry over:
+   one receiver write and one store site fn-wide, no receiver read
+   outside the store and non-local releases anywhere in the function,
+   and the release path proven as above (ancestors of B include W,
+   so a receiver release in W before the store stays loud). The
+   `arc_field_store_receiver_branch` and
+   `arc_field_store_receiver_catch_sameblock` cases cover a receiver
+   written in an if branch with the store in a later block that block
+   dominates, and a receiver written and stored in the same catch
+   block. A receiver written in a checked-success block with the
+   store after the join stays loud: the success block does not
+   dominate the two-incoming join, pinned by
+   `arc_field_store_receiver_join_negative`. Loop-body stores and
+   multi-incoming store blocks stay loud as before.
+
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
 
