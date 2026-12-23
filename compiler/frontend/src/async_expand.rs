@@ -597,6 +597,7 @@ pub fn expand_async(module: &mut Module, diags: &mut Vec<Diagnostic>) {
     }
     if any_async {
         crate::runtime::ensure_import(module, "__rnx_any_box");
+        crate::runtime::ensure_import(module, "__rnx_any_unbox");
         crate::runtime::ensure_import(module, "__rnx_sched_drain");
         crate::runtime::ensure_import(module, "__rnx_sched_wait_activity");
     }
@@ -671,6 +672,15 @@ fn box_tag_for_promise(ret: &Type) -> Option<i64> {
     }
 }
 
+fn is_scalar_exit_payload(t: &Type) -> bool {
+    let short = t.path.last().map(|s| s.rsplit('.').next().unwrap_or(&**s)).unwrap_or("");
+    matches!(
+        short,
+        "Int" | "Int64" | "Int32" | "Int16" | "Int8" | "UInt" | "UInt64" | "UInt32" | "UInt16"
+            | "UInt8" | "Byte" | "Short" | "Bool"
+    )
+}
+
 fn box_value(tag: Option<i64>, value: Spanned<Expr>) -> Spanned<Expr> {
     match tag {
         Some(t) => call(ident("__rnx_any_box"), vec![int_lit(t), value]),
@@ -678,11 +688,26 @@ fn box_value(tag: Option<i64>, value: Spanned<Expr>) -> Spanned<Expr> {
     }
 }
 
-fn fulfill_call(wr: &str, value: Spanned<Expr>, box_tag: Option<i64>) -> Spanned<Stmt> {
-    mk_stmt(Stmt::Expr(call(
+fn fulfill_call(wr: &str, value: Spanned<Expr>, box_tag: Option<i64>, direct: bool) -> Vec<Spanned<Stmt>> {
+    if direct {
+        let promise = || ex(Expr::Member { base: Box::new(ident(wr)), field: "promise".into() });
+        return vec![
+            mk_stmt(Stmt::Assign {
+                target: ex(Expr::Member { base: Box::new(promise()), field: "_value".into() }),
+                op: AssignOp::Eq,
+                value,
+            }),
+            mk_stmt(Stmt::Assign {
+                target: ex(Expr::Member { base: Box::new(promise()), field: "_state".into() }),
+                op: AssignOp::Eq,
+                value: int_lit(1),
+            }),
+        ];
+    }
+    vec![mk_stmt(Stmt::Expr(call(
         ex(Expr::Member { base: Box::new(ident(wr)), field: "resolve".into() }),
         vec![box_value(box_tag, value)],
-    )))
+    )))]
 }
 
 fn reject_call(wr: &str, reason: Spanned<Expr>) -> Spanned<Stmt> {
@@ -953,7 +978,7 @@ fn convert_returns_vec_in(
                 let mut prefix = Vec::new();
                 let rewritten = rewrite_awaits_in_expr(e, &mut prefix);
                 out.extend(prefix);
-                out.push(fulfill_call(wr, rewritten, box_tag));
+                out.extend(fulfill_call(wr, rewritten, box_tag, inline));
                 out.push(settle_return(wr, inline));
             }
             Stmt::Throw(None) => out.push(sp(Stmt::Throw(None), span)),
@@ -3193,6 +3218,8 @@ fn expand_promise_fn(
     }
     let wr = "__wr";
     let box_tag = box_tag_for_promise(&declared);
+    let entry_scalar = !spawn && is_scalar_exit_payload(&t);
+    let box_tag = if entry_scalar { None } else { box_tag };
     collect_types_block(&body, &mut pre_types, fns);
     if spawn && v2_eligible(&body, &pre_types, fns) {
         let header = match std::mem::replace(
@@ -3226,7 +3253,7 @@ fn expand_promise_fn(
         return next;
     }
     if implicit_int && !block_diverges(&body) {
-        body.stmts.push(fulfill_call(wr, int_lit(0), Some(0)));
+        body.stmts.extend(fulfill_call(wr, int_lit(0), if entry_scalar { None } else { Some(0) }, !spawn));
     }
     let try_stmt = mk_stmt(Stmt::Try {
         body,
@@ -3379,6 +3406,10 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
         None => return,
     };
     let span = module.decls[pos].span;
+    let scalar_exit = match &module.decls[pos].node {
+        Decl::Fn(f) => f.ret.as_ref().and_then(promise_inner).is_some_and(|t| is_scalar_exit_payload(&t)),
+        _ => false,
+    };
     let pump = mk_stmt(Stmt::While {
         cond: ex(Expr::Unary {
             op: UnOp::Not,
@@ -3406,7 +3437,32 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
             ],
         },
     });
-    let waited = wait_call(ident("__p"));
+    let rejected = mk_stmt(Stmt::If {
+        cond: IfCond::Expr(ex(Expr::Binary {
+            op: BinOp::Eq,
+            lhs: Box::new(ex(Expr::Member { base: Box::new(ident("__p")), field: "_state".into() })),
+            rhs: Box::new(int_lit(2)),
+        })),
+        then: Block {
+            attrs: Vec::new(),
+            stmts: vec![mk_stmt(Stmt::Return(Some(call(
+                ident("std.async.reportUnhandled"),
+                vec![
+                    ex(Expr::Member { base: Box::new(ident("__p")), field: "_reason".into() }),
+                    call(
+                        ex(Expr::Member { base: Box::new(ident("__p")), field: "foreignHandle".into() }),
+                        Vec::new(),
+                    ),
+                ],
+            ))))],
+        },
+        otherwise: None,
+    });
+    let outcome = if scalar_exit {
+        call(ident("__rnx_any_unbox"), vec![ex(Expr::Member { base: Box::new(ident("__p")), field: "_value".into() })])
+    } else {
+        int_lit(0)
+    };
     let driver = Decl::Fn(FnDecl {
         docs: empty_docs(),
         access: Access::Internal,
@@ -3433,48 +3489,8 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
                     value: call(ident(&inner), Vec::new()),
                 }),
                 pump,
-                mk_stmt(Stmt::Var {
-                    mutable: false,
-                    is_static: false,
-                    is_threadlocal: false,
-                    name: "__r".into(),
-                    ty: None,
-                    value: waited,
-                }),
-                mk_stmt(Stmt::Switch {
-                    scrutinee: ident("__r"),
-                    cases: vec![
-                        SwitchCase {
-                            pattern: Pattern::Enum {
-                                path: vec!["Ok".into()],
-                                args: vec![Pattern::Literal(ident("__v"))],
-                            },
-                            guard: None,
-                            body: vec![mk_stmt(Stmt::Return(Some(ident("__v"))))],
-                        },
-                        SwitchCase {
-                            pattern: Pattern::Enum {
-                                path: vec!["Err".into()],
-                                args: vec![Pattern::Literal(ident("__e"))],
-                            },
-                            guard: None,
-                            body: vec![mk_stmt(Stmt::Return(Some(call(
-                                ident("std.async.reportUnhandled"),
-                                vec![
-                                    ident("__e"),
-                                    call(
-                                        ex(Expr::Member {
-                                            base: Box::new(ident("__p")),
-                                            field: "foreignHandle".into(),
-                                        }),
-                                        Vec::new(),
-                                    ),
-                                ],
-                            ))))],
-                        },
-                    ],
-                    default: None,
-                }),
+                rejected,
+                mk_stmt(Stmt::Return(Some(outcome))),
             ],
         }),
         attrs: Vec::new(),
