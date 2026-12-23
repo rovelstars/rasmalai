@@ -1,0 +1,335 @@
+import { ByteBuffer } from "@std/bytes";
+import {
+    Map,
+    sortInPlaceBy
+} from "@std/collections";
+import {
+    CHUNK_BYTES,
+    RamCas,
+    chunkDigests,
+    sha256Hex
+} from "./cas";
+import {
+    Action,
+    OutputFile
+} from "./proto";
+
+export class InstallScript {
+    let installed: Bool;
+    let afterDigest: String;
+    let error: String;
+
+    init(installed: Bool, afterDigest: String, error: String) {
+        this.installed = installed;
+        this.afterDigest = afterDigest;
+        this.error = error;
+    }
+}
+
+export class ProductScript {
+    let path: String;
+    let manifestFirstLine: String?;
+    let bytes: Array<Int>;
+
+    init(path: String, manifestFirstLine: String?, bytes: Array<Int>) {
+        this.path = path;
+        this.manifestFirstLine = manifestFirstLine;
+        this.bytes = bytes;
+    }
+}
+
+export class WorkerScript {
+    let expectedToolchainDigest: String;
+    let install: InstallScript?;
+    let productsRoot: String;
+    let products: Array<ProductScript>;
+    let failures: Array<String>;
+    let storeFailDigest: String?;
+    let storeError: String;
+
+    init(expectedToolchainDigest: String, install: InstallScript?, productsRoot: String, products: Array<ProductScript>, failures: Array<String>, storeFailDigest: String?, storeError: String) {
+        this.expectedToolchainDigest = expectedToolchainDigest;
+        this.install = install;
+        this.productsRoot = productsRoot;
+        this.products = products;
+        this.failures = failures;
+        this.storeFailDigest = storeFailDigest;
+        this.storeError = storeError;
+    }
+}
+
+fn errTail(message: String): String {
+    let n = message.length();
+    if n <= 8192 {
+        return message;
+    }
+    return message.slice(n - 8192, n);
+}
+
+fn digestPrefix(digest: String): String {
+    if digest.length() <= 16 {
+        return digest;
+    }
+    return digest.slice(0, 16);
+}
+
+fn unsafeRelPath(name: String): String {
+    return "unsafe rel path `" + name + "`";
+}
+
+fn containsCode(text: String, code: Int): Bool {
+    let i = 0;
+    while i < text.length() {
+        if text.charCodeAt(i) == code {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn safeRel(name: String): Result<String, String> {
+    let trimmed = name;
+    if trimmed.length() > 0 && trimmed.charCodeAt(trimmed.length() - 1) == 47 {
+        trimmed = trimmed.slice(0, trimmed.length() - 1);
+    }
+    if trimmed.length() == 0 || trimmed.startsWith("/") || containsCode(trimmed, 92) {
+        return Result.Err<String, String>(unsafeRelPath(name));
+    }
+    let start = 0;
+    while start <= trimmed.length() {
+        let end = start;
+        while end < trimmed.length() && trimmed.charCodeAt(end) != 47 {
+            end = end + 1;
+        }
+        let part = trimmed.slice(start, end);
+        if part.length() == 0 || part == "." || part == ".." || containsCode(part, 0) {
+            return Result.Err<String, String>(unsafeRelPath(name));
+        }
+        start = end + 1;
+    }
+    return Result.Ok<String, String>(trimmed);
+}
+
+fn intText(value: Int): String {
+    return "" + value;
+}
+
+fn joinText(items: Array<String>, sep: String): String {
+    let out = "";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + sep;
+        }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn sliceOf(bytes: Array<Int>, start: Int, end: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = start;
+    while i < end {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tableHasChild(table: Map<String, Array<Int>>, rel: String): Bool {
+    let prefix = rel + "/";
+    let keys = table.keys();
+    let i = 0;
+    while i < keys.length() {
+        if keys[i].startsWith(prefix) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn slashify(text: String): String {
+    let out = "";
+    let i = 0;
+    while i < text.length() {
+        if text.charCodeAt(i) == 92 {
+            out = out + "/";
+        } else {
+            out = out + text.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn lastSlash(text: String): Int {
+    let last = -1;
+    let i = 0;
+    while i < text.length() {
+        if text.charCodeAt(i) == 47 {
+            last = i;
+        }
+        i = i + 1;
+    }
+    return last;
+}
+
+fn compareStr(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn collectOutputsScripted(action: Action, cas: RamCas, script: WorkerScript): Array < OutputFile > throws {
+    let outputs: Array<OutputFile> = [];
+    let i = 0;
+    while i < script.products.length() {
+        let product = script.products[i];
+        i = i + 1;
+        let slash = lastSlash(product.path);
+        if slash < 0 {
+            continue;
+        }
+        if product.manifestFirstLine == null {
+            continue;
+        }
+        let firstLine = product.manifestFirstLine as String;
+        if firstLine != action.targetPkg {
+            continue;
+        }
+        let bytes = product.bytes;
+        let chunks = chunkDigests(bytes);
+        let c = 0;
+        while c < chunks.length() {
+            let digest = chunks[c];
+            if script.storeFailDigest != null && (script.storeFailDigest as String) == digest {
+                throw "cannot store output chunk " + digest + ": " + script.storeError;
+            }
+            let start = c * CHUNK_BYTES;
+            let end = start + CHUNK_BYTES;
+            if end > bytes.length() {
+                end = bytes.length();
+            }
+            let placed = cas.put(digest, sliceOf(bytes, start, end));
+            switch placed {
+                case.Err(e):
+                throw "cannot store output chunk " + digest + ": " + e;
+                default:
+                pass;
+            }
+            c = c + 1;
+        }
+        let relPath: String;
+        if product.path.startsWith(script.productsRoot) {
+            let rest = product.path.slice(script.productsRoot.length(), product.path.length());
+            if rest.length() > 0 && rest.charCodeAt(0) == 47 {
+                relPath = slashify(rest.slice(1, rest.length()));
+            } else {
+                relPath = slashify(rest);
+            }
+        } else {
+            relPath = product.path.slice(slash + 1, product.path.length());
+        }
+        outputs.push(new OutputFile(relPath, chunks, bytes.length()));
+    }
+    return outputs;
+}
+
+fn runActionScripted(action: Action, cas: RamCas, script: WorkerScript): Array < OutputFile > throws {
+    if action.toolchainDigest != script.expectedToolchainDigest {
+        let mismatch = "toolchain mismatch for target `" + action.targetTriple + "`: action "
+        + digestPrefix(action.toolchainDigest) + " != worker " + digestPrefix(script.expectedToolchainDigest);
+        if script.install == null {
+            throw "scripted sysroot install outcome required on toolchain mismatch";
+        }
+        let install = script.install as InstallScript;
+        if !install.installed {
+            throw mismatch + "; " + install.error;
+        }
+        if install.afterDigest != action.toolchainDigest {
+            throw mismatch + "; sysroot pack installed but toolchain still differs (worker " + digestPrefix(install.afterDigest) + ")";
+        }
+    }
+
+    let digests: Array<String> = [];
+    let i = 0;
+    while i < action.files.length() {
+        digests.push(action.files[i].digest);
+        i = i + 1;
+    }
+    let missing = cas.missing(digests);
+    if missing.length() > 0 {
+        throw "missing " + intText(missing.length()) + " chunk(s) from CAS; first missing: " + digestPrefix(missing[0]);
+    }
+
+    let table: Map<String, Array<Int>> = new Map<String, Array<Int>>();
+    let f = 0;
+    while f < action.files.length() {
+        let file = action.files[f];
+        let rel = safeRel(file.relPath)?;
+        let bytes = cas.get(file.digest);
+        if bytes == null {
+            throw "chunk `" + file.digest + "` vanished from CAS";
+        }
+        let blob = bytes as Array<Int>;
+        if sha256Hex(blob) != file.digest {
+            throw "chunk `" + file.digest + "` failed its integrity check for `" + file.relPath + "`";
+        }
+        table.set(rel, blob);
+        f = f + 1;
+    }
+    table.set("Project.config", bytesOf(action.manifest));
+
+    let entryRel = safeRel(action.entryRel)?;
+    if !table.has(entryRel) {
+        throw "entry file `" + action.entryRel + "` was not materialized from action files";
+    }
+    if action.vendorRel != null {
+        let vendor = action.vendorRel as String;
+        let vendorRel = safeRel(vendor)?;
+        if !tableHasChild(table, vendorRel) {
+            throw "vendor dir `" + vendor + "` was not materialized from action files";
+        }
+    }
+
+    let outputs = collectOutputsScripted(action, cas, script);
+    if outputs.length() == 0 {
+        if script.failures.length() == 0 {
+            throw "target package `" + action.targetPkg + "` produced no product files";
+        }
+        throw "target package `" + action.targetPkg + "` produced no product files; precompile failures: " + joinText(script.failures, "; ");
+    }
+    sortInPlaceBy(outputs, (a: OutputFile, b: OutputFile): Int => compareStr(a.relPath, b.relPath));
+    return outputs;
+}
+
+fn executeAction(action: Action, cas: RamCas, script: WorkerScript): Result<Array<OutputFile>, String> {
+    try {
+        return Result.Ok<Array<OutputFile>, String>(runActionScripted(action, cas, script));
+    } catch (err) {
+        return Result.Err<Array<OutputFile>, String>(errTail(err as String));
+    }
+}

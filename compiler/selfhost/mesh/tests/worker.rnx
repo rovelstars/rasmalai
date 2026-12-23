@@ -1,0 +1,348 @@
+import {
+    Action,
+    FileInput,
+    OutputFile,
+    RamCas,
+    chunkDigests,
+    sha256Hex,
+    missingPackError,
+    InstallScript,
+    ProductScript,
+    WorkerScript,
+    errTail,
+    digestPrefix,
+    safeRel,
+    executeAction
+} from "../lib";
+
+fn bytesOf(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bytesEqual(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn repeatText(unit: String, count: Int): String {
+    let out = "";
+    let i = 0;
+    while i < count {
+        out = out + unit;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn toolchainTag(tag: String): String {
+    return repeatText(tag, 32);
+}
+
+fn storeFiles(cas: RamCas, rels: Array<String>, texts: Array<String>): Array<FileInput> {
+    let out: Array<FileInput> = [];
+    let i = 0;
+    while i < rels.length() {
+        let bytes = bytesOf(texts[i]);
+        let digest = sha256Hex(bytes);
+        assert(cas.put(digest, bytes).isOk(), "store file blob");
+        out.push(new FileInput(rels[i], digest));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sampleFiles(cas: RamCas): Array<FileInput> {
+    return storeFiles(
+        cas,
+        ["src/main.rnx", "vendor/@acme/widget/src/main.rnx"],
+        ["fn main(): Int \{ return 0; }\n", "export fn hello(): Int \{ return 42; }\n"]);
+}
+
+fn sampleAction(id: Int, files: Array<FileInput>, toolchain: String): Action {
+    return new Action(id, toolchain, "x86_64-unknown-linux-gnu", "app manifest bytes", "src/main.rnx", "vendor", "@acme/widget", files);
+}
+
+fn happyScript(toolchain: String): WorkerScript {
+    let products: Array<ProductScript> = [];
+    products.push(new ProductScript("/scratch/products/out/widget.rnx", "@acme/widget", bytesOf("RNXDEP01widget")));
+    return new WorkerScript(toolchain, null, "/scratch/products", products, [], null, "");
+}
+
+fn rejectText(name: String): String {
+    let msg = "";
+    try {
+        safeRel(name)?;
+    } catch (err) {
+        msg = err as String;
+    }
+    return msg;
+}
+
+fn expectErr(result: Result<Array<OutputFile>, String>): String {
+    let msg = "";
+    try {
+        result?;
+    } catch (err) {
+        msg = err as String;
+    }
+    return msg;
+}
+
+test fn safeRelAcceptsNestedPathsAndStripsOneTrailingSlash() {
+    let plain = safeRel("src/main.rnx");
+    assert(plain.isOk(), "nested rel path accepted");
+    assert((plain.unwrap() as String) == "src/main.rnx", "value unchanged");
+    let nested = safeRel("vendor/@acme/widget/src/main.rnx");
+    assert((nested.unwrap() as String) == "vendor/@acme/widget/src/main.rnx", "deep nesting kept");
+    let trailing = safeRel("src/main.rnx/");
+    assert((trailing.unwrap() as String) == "src/main.rnx", "one trailing slash stripped");
+    let single = safeRel("main.rnx");
+    assert((single.unwrap() as String) == "main.rnx", "flat name kept");
+}
+
+test fn safeRelRejectsUnsafeNames() {
+    let bad: Array<String> = ["", "/", "//", "/etc/passwd", "a\\b", ".", "..", "a/./b", "a/../b", "a//b", "a\u{0}b", "./x", "x/..", "a//b/"];
+    let i = 0;
+    while i < bad.length() {
+        let res = safeRel(bad[i]);
+        assert(res.isErr(), "rejects `" + bad[i] + "`");
+        assert(rejectText(bad[i]) == "unsafe rel path `" + bad[i] + "`", "error keeps the original name for `" + bad[i] + "`");
+        i = i + 1;
+    }
+}
+
+test fn errTailPassesShortAndExactMessages() {
+    assert(errTail("small failure") == "small failure", "short message untouched");
+    assert(errTail("") == "", "empty message untouched");
+    let exact = repeatText("x", 8192);
+    assert(errTail(exact) == exact, "exact-limit message untouched");
+}
+
+test fn errTailKeepsLastCharsPastLimit() {
+    let text = repeatText("a", 8100) + repeatText("b", 93);
+    let tail = errTail(text);
+    assert(tail.length() == 8192, "tail length is the limit");
+    assert(tail == repeatText("a", 8099) + repeatText("b", 93), "tail drops only the leading char past the limit");
+}
+
+test fn errTailCountsCharsNotBytes() {
+    let text = repeatText("\u{e9}", 9000);
+    let tail = errTail(text);
+    assert(tail.length() == 8192, "tail is 8192 characters regardless of byte size");
+    assert(tail == repeatText("\u{e9}", 8192), "char-unit tail; oracle byte-window deviation named in PLAN");
+}
+
+test fn digestPrefixClampsToSixteen() {
+    assert(digestPrefix("abcdef0123456789abcdefXX") == "abcdef0123456789", "long digest clamps");
+    assert(digestPrefix("short") == "short", "short digest untouched");
+    assert(digestPrefix("0123456789abcdef") == "0123456789abcdef", "exact sixteen untouched");
+    assert(digestPrefix(repeatText("\u{e9}", 20)) == repeatText("\u{e9}", 16), "clamp counts characters like the oracle");
+}
+
+test fn runActionHappyPathStoresOutputsInCas() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let files = sampleFiles(cas);
+    let toolchain = toolchainTag("ab");
+    let action = sampleAction(910001, files, toolchain);
+    let result = executeAction(action, cas, happyScript(toolchain));
+    assert(result.isOk(), "happy action executes");
+    let outputs = result.unwrap() as Array<OutputFile>;
+    assert(outputs.length() == 1, "one scripted product collected");
+    let product = outputs[0];
+    assert(product.relPath == "out/widget.rnx", "products_root prefix stripped");
+    let bytes = bytesOf("RNXDEP01widget");
+    let chunks = chunkDigests(bytes);
+    assert(product.size == bytes.length(), "size matches product bytes");
+    assert(product.chunks.length() == chunks.length(), "chunk count matches");
+    let i = 0;
+    while i < chunks.length() {
+        assert(product.chunks[i] == chunks[i], "chunk digest matches chunkDigests");
+        assert(cas.have(chunks[i]), "output chunk stored in CAS");
+        i = i + 1;
+    }
+    let reassembled: Array<Int> = [];
+    let j = 0;
+    while j < product.chunks.length() {
+        let chunk = cas.get(product.chunks[j]);
+        assert(chunk != null, "chunk retrievable");
+        let blob = chunk as Array<Int>;
+        let k = 0;
+        while k < blob.length() {
+            reassembled.push(blob[k]);
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    assert(bytesEqual(reassembled, bytes), "chunks reassemble the product bytes");
+}
+
+test fn runActionRejectsUnsafeInputBeforeBuild() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let files = storeFiles(cas, ["../evil.rnx"], ["fn Main(): Int \{ return 0; }\n"]);
+    let toolchain = toolchainTag("ab");
+    let action = sampleAction(910004, files, toolchain);
+    let result = executeAction(action, cas, happyScript(toolchain));
+    assert(result.isErr(), "unsafe input rejected");
+    assert(expectErr(result) == "unsafe rel path `../evil.rnx`", "oracle error text");
+    assert(cas.stats().chunks == 1, "no output chunk stored: build never ran");
+}
+
+test fn runActionRejectsMissingInputChunks() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let toolchain = toolchainTag("ab");
+    let missingDigest = sha256Hex(bytesOf("not stored in the cas\n"));
+    let one: Array<FileInput> = [];
+    one.push(new FileInput("src/main.rnx", missingDigest));
+    let single = executeAction(sampleAction(910003, one, toolchain), cas, happyScript(toolchain));
+    assert(single.isErr(), "missing chunk rejected");
+    assert(expectErr(single) == "missing 1 chunk(s) from CAS; first missing: " + missingDigest.slice(0, 16), "one missing reported");
+    let two: Array<FileInput> = [];
+    two.push(new FileInput("src/main.rnx", missingDigest));
+    two.push(new FileInput("src/lib.rnx", sha256Hex(bytesOf("also not stored\n"))));
+    let pair = executeAction(sampleAction(910010, two, toolchain), cas, happyScript(toolchain));
+    assert(expectErr(pair) == "missing 2 chunk(s) from CAS; first missing: " + missingDigest.slice(0, 16), "two missing reported, first listed");
+}
+
+test fn runActionRejectsMissingEntryFile() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let toolchain = toolchainTag("ab");
+    let files = storeFiles(cas, ["src/main.rnx"], ["fn main(): Int \{ return 0; }\n"]);
+    let action = new Action(910011, toolchain, "x86_64-unknown-linux-gnu", "app manifest bytes", "src/other.rnx", null, "@acme/widget", files);
+    let result = executeAction(action, cas, happyScript(toolchain));
+    assert(result.isErr(), "missing entry rejected");
+    assert(expectErr(result) == "entry file `src/other.rnx` was not materialized from action files", "oracle entry text");
+}
+
+test fn runActionRejectsMissingVendorDir() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let toolchain = toolchainTag("ab");
+    let files = storeFiles(cas, ["src/main.rnx"], ["fn main(): Int \{ return 0; }\n"]);
+    let action = sampleAction(910012, files, toolchain);
+    let result = executeAction(action, cas, happyScript(toolchain));
+    assert(result.isErr(), "missing vendor dir rejected");
+    assert(expectErr(result) == "vendor dir `vendor` was not materialized from action files", "oracle vendor text");
+}
+
+test fn runActionToolchainMismatchScriptedInstallFails() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let toolchain = toolchainTag("ab");
+    let bad = repeatText("0", 64);
+    let action = sampleAction(910002, [], bad);
+    let packError = missingPackError(action.targetTriple, bad);
+    let install: InstallScript? = new InstallScript(false, "", packError);
+    let script = new WorkerScript(toolchain, install, "/scratch/products", [], [], null, "");
+    let result = executeAction(action, cas, script);
+    assert(result.isErr(), "mismatch with failed install rejected");
+    let expected = "toolchain mismatch for target `x86_64-unknown-linux-gnu`: action 0000000000000000 != worker abababababababab; " + packError;
+    assert(expectErr(result) == expected, "oracle mismatch text plus install error");
+}
+
+test fn runActionToolchainMismatchInstallRecovers() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let expectedToolchain = toolchainTag("ab");
+    let actionToolchain = toolchainTag("cd");
+    let files = sampleFiles(cas);
+    let action = sampleAction(910013, files, actionToolchain);
+    let install: InstallScript? = new InstallScript(true, actionToolchain, "");
+    let script = new WorkerScript(expectedToolchain, install, "/scratch/products", happyScript(actionToolchain).products, [], null, "");
+    let result = executeAction(action, cas, script);
+    assert(result.isOk(), "recovered mismatch proceeds to build");
+    let outputs = result.unwrap() as Array<OutputFile>;
+    assert(outputs.length() == 1, "outputs collected after recovery");
+}
+
+test fn runActionToolchainMismatchInstallStillDiffers() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let expectedToolchain = toolchainTag("ab");
+    let actionToolchain = toolchainTag("cd");
+    let afterToolchain = toolchainTag("ef");
+    let action = sampleAction(910014, [], actionToolchain);
+    let install: InstallScript? = new InstallScript(true, afterToolchain, "");
+    let script = new WorkerScript(expectedToolchain, install, "/scratch/products", [], [], null, "");
+    let result = executeAction(action, cas, script);
+    assert(result.isErr(), "still-differing toolchain rejected");
+    let expected = "toolchain mismatch for target `x86_64-unknown-linux-gnu`: action cdcdcdcdcdcdcdcd != worker abababababababab; sysroot pack installed but toolchain still differs (worker efefefefefefefef)";
+    assert(expectErr(result) == expected, "oracle still-differs text");
+}
+
+test fn runActionReportsNoProductFiles() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let toolchain = toolchainTag("ab");
+    let files = sampleFiles(cas);
+    let action = sampleAction(910015, files, toolchain);
+    let noFailures: Array<String> = [];
+    let empty = new WorkerScript(toolchain, null, "/scratch/products", [], noFailures, null, "");
+    let result = executeAction(action, cas, empty);
+    assert(result.isErr(), "no products rejected");
+    assert(expectErr(result) == "target package `@acme/widget` produced no product files", "oracle no-product text");
+    let failures: Array<String> = [];
+    failures.push("module not found");
+    failures.push("type error in widget");
+    let withFailures = new WorkerScript(toolchain, null, "/scratch/products", [], failures, null, "");
+    let failed = executeAction(action, cas, withFailures);
+    assert(expectErr(failed) == "target package `@acme/widget` produced no product files; precompile failures: module not found; type error in widget", "failures joined with semicolons");
+}
+
+test fn runActionSkipsOutputsOfOtherPackages() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let toolchain = toolchainTag("ab");
+    let files = sampleFiles(cas);
+    let action = sampleAction(910016, files, toolchain);
+    let products: Array<ProductScript> = [];
+    products.push(new ProductScript("/scratch/products/out/other.rnx", "@acme/other", bytesOf("other package")));
+    products.push(new ProductScript("/scratch/products/out/unmanifested.rnx", null, bytesOf("no manifest")));
+    let script = new WorkerScript(toolchain, null, "/scratch/products", products, [], null, "");
+    let result = executeAction(action, cas, script);
+    assert(result.isErr(), "foreign and unmanifested products skipped");
+    assert(expectErr(result) == "target package `@acme/widget` produced no product files", "skip leaves no products");
+    assert(!cas.have(chunkDigests(bytesOf("other package"))[0]), "skipped product never stored");
+}
+
+test fn runActionWrapsOutputStoreFailure() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let toolchain = toolchainTag("ab");
+    let files = sampleFiles(cas);
+    let action = sampleAction(910017, files, toolchain);
+    let product = bytesOf("RNXDEP01widget");
+    let digest = chunkDigests(product)[0];
+    let products: Array<ProductScript> = [];
+    products.push(new ProductScript("/scratch/products/out/widget.rnx", "@acme/widget", product));
+    let script = new WorkerScript(toolchain, null, "/scratch/products", products, [], digest, "disk full");
+    let result = executeAction(action, cas, script);
+    assert(result.isErr(), "store failure rejected");
+    assert(expectErr(result) == "cannot store output chunk " + digest + ": disk full", "oracle store wrap text");
+}
+
+test fn collectOutputsSortsAndDerivesRelPaths() {
+    let cas = new RamCas(64 * 1024 * 1024);
+    let toolchain = toolchainTag("ab");
+    let files = sampleFiles(cas);
+    let action = sampleAction(910018, files, toolchain);
+    let products: Array<ProductScript> = [];
+    products.push(new ProductScript("/root/z.rnx", "@acme/widget", bytesOf("z")));
+    products.push(new ProductScript("/root/a\\b.rnx", "@acme/widget", bytesOf("ab")));
+    products.push(new ProductScript("/elsewhere/fallback.rnx", "@acme/widget", bytesOf("fb")));
+    let script = new WorkerScript(toolchain, null, "/root", products, [], null, "");
+    let result = executeAction(action, cas, script);
+    assert(result.isOk(), "mixed product table executes");
+    let outputs = result.unwrap() as Array<OutputFile>;
+    assert(outputs.length() == 3, "all three products collected");
+    assert(outputs[0].relPath == "a/b.rnx", "backslash becomes slash under root");
+    assert(outputs[1].relPath == "fallback.rnx", "outside root falls back to file name");
+    assert(outputs[2].relPath == "z.rnx", "plain product kept");
+}
