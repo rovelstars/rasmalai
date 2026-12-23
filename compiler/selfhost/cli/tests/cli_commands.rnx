@@ -9,6 +9,7 @@ import {
     renderPlanForTest,
     runtimeArchivePath,
     runtimeArchiveError,
+    runtimeArchiveLaneActive,
     archivePlanLines,
     resolveScratchDir,
     scratchDirError,
@@ -412,6 +413,41 @@ test fn spawnCoverageDeferKeepsCore1Seam() {
     assert(out.code == 71 && out.stdout == "" && out.stderr == "", "println coverage defer keeps seam: " + out.code.toString() + " " + out.stderr);
     let text = fs.readText(reqPath).unwrap();
     assert(text.startsWith("host-request kind=codegen\ncommand=build\nmode=release\nprofile=release\nentry=Main\n"), "coverage-deferred request shape: " + text);
+}
+
+test fn archiveRunSeamsInsteadOfStagedSpawn() {
+    let dir = scratchDir("archrun");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    return 0;\n}\n");
+    fs.removeAll("/tmp/rnx-selfhost-demo");
+    let reqPath = dir + "/request.txt";
+    let input = magicArchiveEnv(dir, reqPath, [], []);
+    let runArgv = new CliInput(["rnx", "run"], dir, false, input.envNames, input.envVals, "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+    assert(runtimeArchiveLaneActive(runArgv), "valid archive pair activates the archive lane");
+    assert(runtimeArchiveError(runArgv) == "", "archive pair valid: " + runtimeArchiveError(runArgv));
+    let out = runCli(runArgv);
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "archive run seams instead of staged spawn: " + out.code.toString() + " " + out.stderr);
+    let text = fs.readText(reqPath).unwrap();
+    assert(text.startsWith("host-request kind=codegen\ncommand=run\nmode=run\nprofile=run\nbackend=cranelift\nopt-level=1\n"), "archive run seam request shape: " + text);
+    assert(text.indexOf("runtime-archive=") >= 0, "archive run seam carries archive: " + text);
+    assert(!fs.exists("/tmp/rnx-selfhost-demo/demo.s") && !fs.exists("/tmp/rnx-selfhost-demo/demo"), "no staged build side effects from archive run");
+    assert(!fs.exists(dir + "/demo"), "archive run publishes nothing");
+}
+
+test fn runWithoutArchiveKeepsExistingPath() {
+    let dir = scratchDir("noarchrun");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    return 0;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let input = new CliInput(["rnx", "run"], dir, false, ["RNX_SELFHOST_DRIVER", "RNX_SEAM_REQUEST_OUT", "TMPDIR"], ["1", reqPath, "/tmp"], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+    assert(!runtimeArchiveLaneActive(input), "absent archive pair keeps the non-archive classification");
+    let pathOnly = new CliInput(["rnx", "run"], dir, false, ["RNX_SELFHOST_RUNTIME_ARCHIVE"], ["/tmp/libruntime_native.a"], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+    assert(!runtimeArchiveLaneActive(pathOnly), "path without digest is not an active archive lane");
+    let out = runCli(input);
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "non-archive run keeps existing path: " + out.code.toString() + " " + out.stderr);
+    let text = fs.readText(reqPath).unwrap();
+    assert(text.startsWith("host-request kind=codegen\ncommand=run\nmode=run\nprofile=run\nbackend=cranelift\nopt-level=1\n"), "non-archive run seam request shape: " + text);
+    assert(text.indexOf("runtime-archive=") < 0, "non-archive run request carries no archive lines: " + text);
 }
 
 test fn scratchDirResolutionAndPublish() {

@@ -793,6 +793,23 @@ one basename the lane needs, instead of relying on the
 default unrestricted state. No user-code permission changes:
 the gate in the stock `run` handler is untouched.
 
+Run in the archive lane: when the archive env pair is present
+(`runtimeArchiveLaneActive` in `driver.rnx`, after
+`runtimeArchiveError` has validated the pair), `run` does not
+execute the staged executable in-driver. The scoped host grant
+sets the spawn allowlist to exactly `cc` around the embedded
+driver window, which covers compile and link, but the staged
+product is spawned by its package basename, and the runtime
+matches basenames exactly, so that spawn traps S401 after a
+successful link. `planRun` therefore skips the staged attempt
+entirely for archive-lane `run` and emits the same `codegen`
+seam request as the locked and CORE-1 paths. `build` in the
+archive lane is unchanged and still completes in-driver, and
+non-archive `run` keeps its existing path. No driver-side
+allowlist setter exists today; exposing
+`__rnx_set_spawn_allowlist` to cli internal FFI would be the
+follow-up option if in-driver `run` is wanted later.
+
 Embed change: yes. `driver.rnx`, `checkdoc.rnx`, `lib.rnx`,
 and the new `spawn.rnx` are embedded on the next cli build, so
 the D-leg fixed-point re-verification has to rerun. No Rust

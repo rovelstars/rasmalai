@@ -135,6 +135,10 @@ fn runtimeArchiveDigest(input: CliInput): String {
     return envOfInput(input, "RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256");
 }
 
+fn runtimeArchiveLaneActive(input: CliInput): Bool {
+    return runtimeArchivePath(input).length() > 0 && runtimeArchiveDigest(input).length() > 0;
+}
+
 fn foldCodeAscii(c: Int): Int {
     if c >= 65 && c <= 90 {
         return c + 32;
@@ -522,7 +526,8 @@ fn planRun(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
     if archErr.length() > 0 {
         return new CliOutcome(2, "", archErr);
     }
-    if backend == "cranelift" {
+    // The archive-lane spawn allowlist is exactly "cc"; the staged executable's basename is the package name, so spawning it traps S401 after link. Archive-lane run takes the seam below instead.
+    if backend == "cranelift" && !runtimeArchiveLaneActive(input) {
         let spawnCtx = spawnContext(parsed, input.cwd, input.envNames, input.envVals, input.targetTriple, true);
         if spawnCtx != null {
             let stagedExe = spawnCtx.scratchDir + "/" + spawnCtx.name;

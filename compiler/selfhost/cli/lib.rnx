@@ -13,6 +13,7 @@ export {
     renderPlanForTest,
     runtimeArchivePath,
     runtimeArchiveError,
+    runtimeArchiveLaneActive,
     archivePlanLines,
     isProtectedDestination,
     resolveScratchDir,
