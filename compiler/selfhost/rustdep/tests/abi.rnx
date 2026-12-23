@@ -2872,6 +2872,109 @@ test fn ownerDeepPathExternalDropIsReported() {
     assert(!collect.opaques.has("DeepHandle"), "DeepHandle not registered");
 }
 
+test fn unreachableShapedItemIsNotRegistered() {
+    let phantom = item("Phantom", "", "", RustItemKind.Struct);
+    phantom.path = ["probe", "Phantom"];
+    phantom.rustDefPath = ["probe", "Phantom"];
+    phantom.shape = TypeShape.Struct([], [], false);
+    phantom.reachable = false;
+    let collect = collectOpaques("probe", [phantom], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "unreachable shaped unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Phantom"), "unreachable shaped item not registered");
+}
+
+test fn ownerExternalNonOpaqueRejectIsReported() {
+    let relay = item("Relay", "", "", RustItemKind.Struct);
+    relay.path = ["dep", "Relay"];
+    relay.rustDefPath = ["$external", "dep", "Relay"];
+    relay.itemId = "0:200";
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "Relay";
+    method.ownerId = "0:200";
+    method.typedSignature = sig([], named("String"));
+    let collect = collectOpaques("probe", [relay, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    let found = false;
+    let ui = 0;
+    while ui < collect.unsupported.length() {
+        let u = collect.unsupported[ui];
+        if u.name == "Relay" && u.reason == "external type is not an opaque candidate and has no generated class" {
+            found = true;
+        }
+        ui = ui + 1;
+    }
+    assert(found, "owner non-opaque reject: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Relay"), "Relay not registered");
+}
+
+test fn ownerLocalPlatformImplSkipRegistersNothing() {
+    let holder = item("Holder", "", "", RustItemKind.Struct);
+    holder.path = ["mod", "platform_impl", "Holder"];
+    holder.rustDefPath = ["mod", "platform_impl", "Holder"];
+    holder.shape = TypeShape.Struct([], [], true);
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "Holder";
+    method.path = ["mod", "platform_impl", "Holder", "make"];
+    method.typedSignature = sig([], named("String"));
+    let collect = collectOpaques("probe", [holder, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "platform impl local unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Holder"), "platform impl local owner not registered");
+}
+
+test fn ownerExternalPlatformImplSkipRegistersNothing() {
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "Ghost";
+    method.path = ["dep", "platform_impl"];
+    method.typedSignature = sig([], named("String"));
+    let collect = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "platform impl external unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Ghost"), "platform impl external owner not registered");
+}
+
+test fn ownerStdWrapperSkipRegistersNothing() {
+    let method = item("push", "", "", RustItemKind.Method);
+    method.owner = "Box";
+    method.path = ["std", "Box"];
+    method.typedSignature = sig([], named("String"));
+    let collect = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "std wrapper unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Box"), "std wrapper owner not registered");
+}
+
+test fn extLifetimeExternalDefEntryPathUsesPubPath() {
+    let line = item("Line", "", "", RustItemKind.Struct);
+    line.path = ["Line"];
+    line.rustDefPath = ["$external", "ext_crate", "Line"];
+    line.shape = TypeShape.Struct([], [], false);
+    line.genericLifetimes = 1;
+    line.itemId = "0:210";
+    let collect = collectOpaques("probe", [line], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "ext-lifetime pub-path unsupported: " + unsupportedTexts(collect.unsupported));
+    let registered = collect.opaques.get("Linestatic");
+    assert(registered != null, "ext-lifetime registered: " + collect.opaques.sortedKeys().join(", "));
+    let info = registered as OpaqueInfo;
+    assert(info.rustPath == "ext_crate::Line<'static>", "ext-lifetime rust path: " + info.rustPath);
+}
+
+test fn ownerKnownStructSkipWithExternalsTwinExemption() {
+    let structs = new Map<String, StructInfo>();
+    structs.set("Box2", new StructInfo("Box2", "dep::Box2", ["dep", "Box2"], [], null, null, "", [], true));
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "Box2";
+    method.path = ["Box2"];
+    method.typedSignature = sig([], named("String"));
+    let externals = new Map<String, String>();
+    externals.set("HostBox2", "dep::Box2");
+    let collect = collectOpaques("probe", [method], structs, new Map<String, EnumInfo>(), [], externals, null, null);
+    assert(collect.unsupported.length() == 0, "twin exemption unsupported: " + unsupportedTexts(collect.unsupported));
+    let registered = collect.opaques.get("Box2");
+    assert(registered != null, "twin exemption registers the owner: " + collect.opaques.sortedKeys().join(", "));
+    let info = registered as OpaqueInfo;
+    assert(info.rustPath == "dep::Box2", "twin exemption rust path: " + info.rustPath);
+    assert(!info.fromConfig, "twin exemption entry is registered, not from config");
+    let preinserted = collect.opaques.get("HostBox2");
+    assert(preinserted != null, "externals pre-insert survives");
+}
+
 test fn namedParamWithOpaqueClassTwinEncodesAsHandleNotTagged() {
     let opaques = new Map<String, OpaqueInfo>();
     opaques.set("VelloCpuPaintType", new OpaqueInfo("VelloCpuPaintType", "crate::vello_cpu::PaintType", ["vello_cpu", "PaintType"], "rnx_destroy_PaintType", "rustPaintTypeDestroy", "", false, "VelloCpuPaintType", null, 0, [], [], true));

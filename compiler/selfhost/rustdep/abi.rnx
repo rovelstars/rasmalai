@@ -7099,7 +7099,25 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         if typeCount == 0 && item.genericLifetimes == 0 {
             continue;
         }
-        let def = new AbiGenericDef(typeCount, item.genericLifetimes, item.doc, copyList(item.path), copyList(defParams));
+        let extCrateHarvest: String? = itemExternalCrate(item);
+        let harvestPath: Array<String>;
+        if extCrateHarvest != null {
+            if item.owner == null {
+                harvestPath = itemPubPaths(module, item).parts;
+            } else if item.path.length() != 0 && item.path[0] == extCrateHarvest {
+                harvestPath = copyList(item.path);
+            } else {
+                harvestPath = [extCrateHarvest as String];
+                let hpi = 0;
+                while hpi < item.path.length() {
+                    harvestPath.push(item.path[hpi]);
+                    hpi = hpi + 1;
+                }
+            }
+        } else {
+            harvestPath = copyList(item.path);
+        }
+        let def = new AbiGenericDef(typeCount, item.genericLifetimes, item.doc, harvestPath, copyList(defParams));
         if !genericDefs.has(defName) {
             genericDefs.set(defName, def);
         }
@@ -7542,6 +7560,9 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
     while ii < items.length() {
         let item = items[ii];
         ii = ii + 1;
+        if !item.reachable {
+            continue;
+        }
         if item.shape != null && shapeTagOf(item.shape as TypeShape) == 0 && !shapeAllPublicOf(item.shape as TypeShape) {
             if isGenericItemItem(item) && !extLifetimeOpaqueItem(item) {
                 continue;
@@ -7730,6 +7751,16 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
         let owner = item.owner as String;
         let ownerId = item.ownerId != null? item.ownerId as String: "";
+        let ownerNonOpaque: Bool;
+        if ownerId.length() != 0 {
+            ownerNonOpaque = externalTypeIds.has(ownerId);
+        } else {
+            ownerNonOpaque = extUnidentified.has(owner);
+        }
+        if ownerNonOpaque {
+            abiLoudDropPush(module, owner, abiExemptHit(owner, exemptUnion, hints), shapedAny.has(owner), anyRnxNamePrefixHitStruct(structs, owner) || anyRnxNamePrefixHitEnum(enums, owner), ownerNames, byValueNames, unsupported, "external type is not an opaque candidate and has no generated class");
+            continue;
+        }
         let byIdRec: AbiDefinedRec? = null;
         if ownerId.length() != 0 {
             byIdRec = definedById.get(ownerId);
@@ -7750,6 +7781,9 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         } else {
             let idHit = ownerId.length() != 0? itemShapeDefPaths.get(ownerId): null;
             ownerShapeDef = idHit != null? idHit as Array<String>: shapeDefPathFor(owner, shapeDefStrict, shapeDefAny);
+        }
+        if !ownerExternal && containsText(ownerShapeDef, "platform_impl") {
+            continue;
         }
         let ownerRouted = routedPathFor(items, owner);
         let ownerExtHit: String? = null;
@@ -7781,6 +7815,12 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         let ownerBitflagsIter: Bool = ownerExternal && (owner == "Iter" || owner == "IterNames") && ownerPath.length() >= 2 && ownerPath[0] == "bitflags" && ownerPath[1] == "iter";
         let ownerFirstSeg: String = ownerPath.length() != 0? ownerPath[0]: "";
         let ownerPublicStdPath: Bool = ownerExternal && (ownerFirstSeg == "core" || ownerFirstSeg == "std" || ownerFirstSeg == "alloc");
+        if ownerPublicStdPath && (owner == "Arc" || owner == "Weak" || owner == "Rc" || owner == "Box" || owner == "Cell" || owner == "RefCell" || owner == "Mutex" || owner == "RwLock" || owner == "Vec" || owner == "Option" || owner == "Result") {
+            continue;
+        }
+        if ownerExternal && containsText(ownerPath, "platform_impl") {
+            continue;
+        }
         if ownerExternal && !mergedExtOpaques.has(owner) && !routedNames.has(owner) && ownerExtHit == null && ownerPath.length() > 2 && !ownerBitflagsIter && !ownerPublicStdPath {
             abiLoudDropPush(module, owner, abiExemptHit(owner, exemptUnion, hints), shapedAny.has(owner), anyRnxNamePrefixHitStruct(structs, owner) || anyRnxNamePrefixHitEnum(enums, owner), ownerNames, byValueNames, unsupported, "external type has a deep definition path and cannot be named as an opaque class");
             continue;
@@ -7801,7 +7841,16 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         let knownStruct = findStructByRnx(structs, owner);
         let knownEnum = findEnumByName(enums, owner);
         if knownStruct != null || knownEnum != null {
-            continue;
+            let nameTwin: String? = null;
+            if structs.has(owner) {
+                nameTwin = (structs.get(owner) as StructInfo).rustPath;
+            } else if enums.has(owner) {
+                nameTwin = (enums.get(owner) as EnumInfo).rustPath;
+            }
+            let ownerTwinExempt = ownerExtHit != null && (nameTwin == null || sameRustTypePathOf(ownerExtHit as String, nameTwin as String));
+            if !ownerTwinExempt {
+                continue;
+            }
         }
         let def = genericDefFor(genericDefsById, genericDefs, item.ownerId != null? item.ownerId as String: "", owner);
         if def != null && ((def as AbiGenericDef).typeCount != 0 || (def as AbiGenericDef).lifetimes != 0) {

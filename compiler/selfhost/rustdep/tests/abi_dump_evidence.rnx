@@ -2321,6 +2321,60 @@ fn cat3BorrowGateCasesFor(which: String): Array<String> {
         method.reachable = true;
         method.path = ["host", "inner", "DeepHandle"];
         out.push(cat3CollectDumpWithMonos("owndeep", "probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "shapenreach" {
+        let phantom = item("Phantom", "", "", RustItemKind.Struct, null, null);
+        phantom.path = ["probe", "Phantom"];
+        phantom.rustDefPath = ["probe", "Phantom"];
+        phantom.shape = TypeShape.Struct([], [], false);
+        phantom.reachable = false;
+        out.push(cat3CollectDumpWithMonos("shapenreach", "probe", [phantom], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "ownnonopaque" {
+        let relay = item("Relay", "", "", RustItemKind.Struct, null, null);
+        relay.path = ["dep", "Relay"];
+        relay.rustDefPath = ["$external", "dep", "Relay"];
+        relay.itemId = "0:200";
+        relay.reachable = true;
+        let method = item("make", "", "", RustItemKind.Method, "Relay", sig([], named("String")));
+        method.reachable = true;
+        method.ownerId = "0:200";
+        out.push(cat3CollectDumpWithMonos("ownnonopaque", "probe", [relay, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "ownplatlocal" {
+        let holder = item("Holder", "", "", RustItemKind.Struct, null, null);
+        holder.path = ["mod", "platform_impl", "Holder"];
+        holder.rustDefPath = ["mod", "platform_impl", "Holder"];
+        holder.shape = TypeShape.Struct([], [], true);
+        holder.reachable = true;
+        let method = item("make", "", "", RustItemKind.Method, "Holder", sig([], named("String")));
+        method.reachable = true;
+        method.path = ["mod", "platform_impl", "Holder", "make"];
+        out.push(cat3CollectDumpWithMonos("ownplatlocal", "probe", [holder, method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "ownplatext" {
+        let method = item("make", "", "", RustItemKind.Method, "Ghost", sig([], named("String")));
+        method.reachable = true;
+        method.path = ["dep", "platform_impl"];
+        out.push(cat3CollectDumpWithMonos("ownplatext", "probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "ownstdwrap" {
+        let method = item("push", "", "", RustItemKind.Method, "Box", sig([], named("String")));
+        method.reachable = true;
+        method.path = ["std", "Box"];
+        out.push(cat3CollectDumpWithMonos("ownstdwrap", "probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "owntwinexempt" {
+        let structs = new Map<String, StructInfo>();
+        structs.set("Box2", new StructInfo("Box2", "dep::Box2", ["dep", "Box2"], [], null, null, "", [], true));
+        let method = item("make", "", "", RustItemKind.Method, "Box2", sig([], named("String")));
+        method.reachable = true;
+        method.path = ["Box2"];
+        let externals = new Map<String, String>();
+        externals.set("HostBox2", "dep::Box2");
+        out.push(cat3CollectDumpWithMonos("owntwinexempt", "probe", [method], structs, new Map<String, EnumInfo>(), externals, []));
+    } else if which == "extlife" {
+        let line = item("Line", "", "", RustItemKind.Struct, null, null);
+        line.path = ["Line"];
+        line.rustDefPath = ["$external", "ext_crate", "Line"];
+        line.shape = TypeShape.Struct([], [], false);
+        line.genericLifetimes = 1;
+        line.itemId = "0:210";
+        out.push(cat3CollectDumpWithMonos("extlife", "probe", [line], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
     }
     return out;
 }
@@ -2330,7 +2384,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep", "shapenreach", "ownnonopaque", "ownplatlocal", "ownplatext", "ownstdwrap", "owntwinexempt", "extlife"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);

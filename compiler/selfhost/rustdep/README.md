@@ -1008,6 +1008,49 @@ arms, so these are port-side additions in the Rust test shape, the
 gate-slice precedent). The file now carries 157 tests and the rustdep
 suite 440. Perf bytes are unchanged at 1186513 and 220521.
 
+The shaped-reachable and owner-gate slice extends the probe with
+`shapenreach`, `ownnonopaque`, `ownplatlocal`, `ownplatext`,
+`ownstdwrap`, `owntwinexempt`, and `extlife` (88 mirrored fixtures,
+all byte-identical), a copy of the oracle probe crate in
+`target/abi23-out/oracle-probe/`, with dumps in
+`target/abi23-out/evidence-oracle/` (the 7 new cases) and
+`target/abi23-out/evidence-rnx/` (all 88); the 81 prior fixture
+dumps regenerate byte-identical against the untouched
+`target/abi22-out/` baseline. The slice lands the harvest reachable
+filter at the shaped pass: the oracle's outer `filter(reachable)`
+precedes the generic skip in the names-harvest loop, so an
+unreachable shaped item now registers nothing (`shapenreach` pins
+the pre-fix divergence, where the port registered the unreachable
+item and the oracle dropped it). The owner pass gains the external
+non-opaque reject (the `external type is not an opaque candidate and
+has no generated class` loud push, keyed through the owner-id
+external-type tables exactly as the oracle's `external_non_opaque`
+arm does), the local and external `platform_impl` skips, the
+std-wrapper skip, and the `externals_match_is_twin` exemption at the
+known-struct/known-enum skip (`owntwinexempt` pins the exemption
+through the unique-suffix externals key form, the only shape where
+the exemption is observable, since a direct-key hit is already
+registered by the from-config pre-insert). The generic-defs entry
+path unifies for external items: owner-less external entries take
+the public path parts and owned external entries keep the
+crate-prefixed path form, as the oracle's `entry_path` harvest does
+(`extlife` pins the ext-lifetime registration the earlier slice made
+reachable). The no-shape gate stays deferred named: it is dead for
+owner entries because the owner names pushed into `names` come from
+the same reachable filter that builds `reachable_owner_names`, so
+the gate's `!reachable_owner_names.contains(name)` arm can never
+fire there. Ported `#[cfg(test)]` cases added to `tests/abi.rnx`:
+the unreachable shaped skip, the owner non-opaque reject, the two
+platform_impl skips, the std-wrapper skip, the twin exemption (which
+fails pre-fix on the suffix-key form), and the ext-lifetime
+public-path def entry; the Rust suite has no direct test for any of
+these arms, so these are port-side additions in the Rust test shape,
+the gate-slice precedent. Pre-fix evidence lives in
+`target/abi23-out/scratch/prefix-evidence/` (HEAD `abi.rnx` under the
+new harness): each landed gate shows its pre-fix registration or
+silent divergence there. The file now carries 164 tests and the
+rustdep suite 447. Perf bytes are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1375,26 +1418,37 @@ Deferred to later Phase 7 slices, with their tests:
   first lookup in the qualified-generics chain. Narrowing that
   stays: the qualified-generics enum lookup reads the last segment
   only (the oracle passes the full path split, which matters only
-  for multi-segment generic args that hit an enum by leaf); the
-  generic def entry path for external items uses the item path
-  instead of the oracle's pub-path or external-crate-prefixed form.
+  for multi-segment generic args that hit an enum by leaf). The
+  generic def entry path now carries the oracle's external forms:
+  owner-less external entries take the pub-path parts and owned
+  external entries keep the crate-prefixed path.
   The shaped pass carries the names-harvest generic skip (a generic
   shaped item enters registration only through the ext-lifetime
-  opaque exception), and the owner pass carries the harvest
-  reachable filter and the deep-path loud-drop gate. Remaining
-  owner-pass gates the oracle applies that the port owner pass
-  still lacks: the external non-opaque reject, the platform_impl
-  skips, the std-wrapper skip, and the no-shape gate (the shallow
-  gate is dead for owner entries because owner names are always in
-  `entry_names`). The shaped pass still lacks the harvest reachable
-  filter: an unreachable shaped item registers where the oracle
-  drops it; no fixture exercises it. Loop-1 completeness stays
+  opaque exception) and the harvest reachable filter. The owner pass
+  carries the harvest reachable filter, the deep-path loud-drop
+  gate, the external non-opaque reject, the local and external
+  `platform_impl` skips, the std-wrapper skip, and the
+  `externals_match_is_twin` exemption at the known-struct/known-enum
+  skip. The no-shape gate stays deferred named: it is dead for
+  owner entries because the owner names pushed into `names` come
+  from the same reachable filter that builds `reachable_owner_names`,
+  so the gate's `!reachable_owner_names.contains(name)` arm can
+  never fire there (the shallow gate is dead the same way). The
+  owner pass still lacks the seeded-bitflags and media-state skips
+  the oracle's registration loop applies to every entry before the
+  non-opaque reject; both are state-driven and stay with the
+  workspace slice. Loop-1 completeness stays
   deferred: the shaped pass covers only `Struct{all_public:false}`
   entries and not the oracle's ext-opaque-candidate all-public
   entries or the `has_local_constructor` entries. The shaped site
   still carries no local-canonical, single-segment, or plain-join
   arm for external entries (abi20 deviation 2, unchanged: not the
-  same code site, and the fallback swap risks prior-fixture drift).
+  same code site, and the fallback swap risks prior-fixture drift),
+  and the owner-pass gates landed at the owner site do not reach
+  shaped entries, so loop-1 would need the registration-loop gate
+  chain transcribed at the shaped site (twin, deep/shallow, skip
+  chain, local-canonical, no-shape) before the collection arms are
+  worth adding.
   The method alias uses the resolved opaque class name but falls
   back to the raw owner name for struct/enum owners whose rnx
   name differs from the owner segment.
