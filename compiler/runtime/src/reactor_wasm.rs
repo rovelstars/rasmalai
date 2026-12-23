@@ -413,6 +413,45 @@ pub fn dns_lookup_error(_slot: i64) -> String {
     "DNS resolution is unsupported in WebAssembly".to_string()
 }
 
+// Path-A clocks: the direct-rustc archive (reactor_stub) has no
+// wasm_bindgen for io.rs to use, so on this cfg pair the twins read
+// preview1 directly, with the wasi crate's semantics (first-call
+// anchored monotonic, saturating; wall millis clamped, error reads 0).
+// Keep the gate: plain cargo wasm32 and hosted builds define both
+// names in io.rs, and a second definition here would collide.
+#[cfg(all(reactor_stub, target_arch = "wasm32"))]
+#[link(wasm_import_module = "wasi_snapshot_preview1")]
+unsafe extern "C" {
+    fn clock_time_get(clock_id: i32, precision: u64, result: *mut u64) -> i32;
+}
+
+#[cfg(all(reactor_stub, target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static T0: AtomicU64 = AtomicU64::new(u64::MAX);
+    let mut now = 0u64;
+    if unsafe { clock_time_get(1, 0, &mut now) } != 0 {
+        now = 0;
+    }
+    let mut t0 = T0.load(Ordering::Relaxed);
+    if t0 == u64::MAX {
+        let _ = T0.compare_exchange(t0, now, Ordering::Relaxed, Ordering::Relaxed);
+        t0 = T0.load(Ordering::Relaxed);
+    }
+    now.saturating_sub(t0)
+}
+
+#[cfg(all(reactor_stub, target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_wall_ms() -> i64 {
+    let mut value = 0u64;
+    if unsafe { clock_time_get(0, 0, &mut value) } != 0 {
+        return 0;
+    }
+    (value / 1_000_000).min(i64::MAX as u64) as i64
+}
+
 pub mod tls {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn __rnx_reactor_bind_handshake(_handle: i64, _task: i64) -> i64 {
