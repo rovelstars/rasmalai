@@ -99,6 +99,27 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
             "body=[Call span=0..0 dsts=[] err=- target=Fn(4) args=[%1]]"));
             assert(!bodyRead.ok && bodyRead.error.contains("E108: codegen: deferred instruction"), name + " rejects a defer body reading the receiver");
     }
+    if name == "arc_field_store_multiblock_checked" {
+        let loopBack = emitDumpText(text.replace("  term Br 3\n block 3:", "  term Br 0\n block 3:"));
+        assert(!loopBack.ok && loopBack.error.contains("E108"), name + " rejects an edge back to block 0");
+        let secondWrite = emitDumpText(text.replace("  SetFieldByName span=0..0 obj=%1 field=f value=%4\n",
+            "  Copy span=0..0 dst=%1 src=%0\n  SetFieldByName span=0..0 obj=%1 field=f value=%4\n"));
+            assert(!secondWrite.ok && secondWrite.error.contains("E108"), name + " rejects a second receiver write");
+    }
+    if name == "arc_field_store_multiblock_branch_return" {
+        let loopBack = emitDumpText(text.replace(" block 3:\n  term Br 1\n", " block 3:\n  term Br 0\n"));
+        assert(!loopBack.ok && loopBack.error.contains("E108"), name + " rejects an edge back to block 0");
+        let earlyRelease = emitDumpText(text.replace("  Copy span=0..0 dst=%5 src=%4\n  SetFieldByName span=0..0 obj=%2 field=f value=%5\n",
+            "  Copy span=0..0 dst=%5 src=%4\n  Release span=0..0 obj=%2 local=false\n  SetFieldByName span=0..0 obj=%2 field=f value=%5\n"));
+            assert(!earlyRelease.ok && earlyRelease.error.contains("E108"), name + " rejects a receiver release before the store");
+    }
+    if name == "arc_field_store_multiblock_cleanup" {
+        let loopBack = emitDumpText(text.replace("  Copy span=0..0 dst=%7 src=%10\n  term Br 1\n", "  Copy span=0..0 dst=%7 src=%10\n  term Br 0\n"));
+        assert(!loopBack.ok && loopBack.error.contains("E108"), name + " rejects an edge back to block 0");
+        let secondWrite = emitDumpText(text.replace("  Call span=0..0 dsts=[] err=- target=Fn(7) args=[%2]\n",
+            "  Call span=0..0 dsts=[] err=- target=Fn(7) args=[%2]\n  Copy span=0..0 dst=%2 src=%1\n"));
+            assert(!secondWrite.ok && secondWrite.error.contains("E108"), name + " rejects a second receiver write");
+    }
     if name == "arc_field_load_param" {
         let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%2 src=%1\n", ""));
         assert(!noMove.ok && noMove.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects a load temp with no move copy");
@@ -218,6 +239,9 @@ test fn corpusEmitsAllCases() {
         "arc_field_store_defer_before",
         "arc_field_store_defer_error",
         "arc_field_store_defer_throw",
+        "arc_field_store_multiblock_checked",
+        "arc_field_store_multiblock_branch_return",
+        "arc_field_store_multiblock_cleanup",
         "arc_field_load_param",
         "arc_field_load_tracked",
         "arc_field_load_return",

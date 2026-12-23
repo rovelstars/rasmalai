@@ -3154,6 +3154,94 @@ class Emitter {
         return true;
     }
 
+    fn fieldStoreReleaseProven(f: Function, ii: Int, obj: Int): Bool {
+        let writes = 0;
+        let exit = false;
+        let b = 0;
+        while b < f.blocks.length() {
+            let instrs = f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() {
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[i], dsts);
+                let d = 0;
+                while d < dsts.length() {
+                    if dsts[d] == obj {
+                        writes = writes + 1;
+                    }
+                    d = d + 1;
+                }
+                i = i + 1;
+            }
+            switch f.blocks[b].term {
+                case.Ret(_):
+                exit = true;
+                pass;
+                case.Br(t0):
+                if t0 == 0 {
+                    return false;
+                }
+                pass;
+                case.BrIf(_, _, then0, else0):
+                if then0 == 0 || else0 == 0 {
+                    return false;
+                }
+                pass;
+                case.BrErr(_, _, catch0, _, next0, _):
+                if catch0 == 0 || next0 == 0 {
+                    return false;
+                }
+                pass;
+                case.Switch(_, _, cases0, def0):
+                if def0 == 0 {
+                    return false;
+                }
+                let ci0 = 0;
+                while ci0 < cases0.length() {
+                    if cases0[ci0].bb == 0 {
+                        return false;
+                    }
+                    ci0 = ci0 + 1;
+                }
+                pass;
+                case.Throw(_, _, binding0):
+                exit = true;
+                if binding0 != null {
+                    let cb0 = binding0 as CatchBinding;
+                    if cb0.bb == 0 {
+                        return false;
+                    }
+                }
+                pass;
+                case.Rethrow(_, catch1, _, _):
+                if catch1 == 0 {
+                    return false;
+                }
+                pass;
+                default:
+                pass;
+            }
+            b = b + 1;
+        }
+        if writes != 1 || (!exit && !this.hasExplicitRelease(f, obj)) {
+            return false;
+        }
+        let j = 0;
+        while j < ii {
+            switch f.blocks[0].instrs[j] {
+                case.Release(_, relObj0, _):
+                if relObj0 == obj {
+                    return false;
+                }
+                pass;
+                default:
+                pass;
+            }
+            j = j + 1;
+        }
+        return true;
+    }
+
     fn planFreshFieldStore(f: Function, plan: Array<Int>, ii: Int, obj: Int, field: Int, value: Int): Void {
         if ii < 2 || plan[ii - 1] != ARC_MOVE || plan[ii - 2] != ARC_CALL ||
         obj < f.params.length() || obj >= f.locals.length() || value < 0 || value >= f.locals.length() ||
@@ -3221,8 +3309,11 @@ class Emitter {
             }
             j = j + 1;
         }
+        if this.deferBodies.length() == 0 && f.blocks.length() != 1 && !this.fieldStoreReleaseProven(f, ii, obj) {
+            return;
+        }
         // With defers the exit cleanup after the drain is the receiver release; lowered return and throw paths carry no swept Release.
-        if !release && this.deferBodies.length() == 0 {
+        if !release && this.deferBodies.length() == 0 && f.blocks.length() == 1 {
             return;
         }
         // A read before the store could escape a filled receiver; reads after it cannot change the proven-null field.
@@ -3267,8 +3358,8 @@ class Emitter {
     }
 
     fn planFieldStores(f: Function, plans: Array<Array<Int>>): Void {
-        // Stores plan only in block 0; a defer function may span blocks (BrErr and Throw edges) with the receiver still written in block 0.
-        if f.blocks.length() == 0 || (f.blocks.length() != 1 && this.deferBodies.length() == 0) {
+        // Stores plan only in block 0; multi-block admission is proven per store in planFreshFieldStore.
+        if f.blocks.length() == 0 {
             return;
         }
         let instrs = f.blocks[0].instrs;

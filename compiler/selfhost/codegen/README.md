@@ -157,7 +157,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Concat | R | landed (`rnx_string_concat`) |
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
-| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; heap stores admit in defer functions under the same fresh receiver rules when no defer body reads or writes the receiver or the incoming source; other heap stores deferred |
+| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; heap stores admit in defer functions under the same fresh receiver rules when no defer body reads or writes the receiver or the incoming source, and in non-defer multi-block functions under the release-proof rules below; other heap stores deferred |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
 | EnumNew, StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
@@ -483,6 +483,27 @@ ELF `section` and power-of-two `align` are honored.
    case also skips the drain), so the expectations follow the LIR
    ordering. Stores inside defer bodies remain loud: body emission
    carries no store plan.
+
+   A concrete object store also admits in a non-defer multi-block
+   function when the store sits in block 0 and the receiver release
+   path is proven: one receiver write in the whole function, no
+   release of the receiver before the store in block 0, and no edge
+   back to block 0. A swept receiver release after the store may sit
+   in block 0 or a later block. With no swept receiver release, the
+   exit cleanup is the release, as in the defer case: a `Ret` drops
+   tracked slots and an escaping `Throw` drops them after its drain,
+   while a local catch keeps the slot until a later release or exit.
+   The `arc_field_store_multiblock_checked`,
+   `arc_field_store_multiblock_branch_return` and
+   `arc_field_store_multiblock_cleanup` cases cover a checked failure
+   after the store, an early branch return, and a loop that reads the
+   receiver after the store with no swept receiver release. In the
+   checked and branch cases the swept releases sit at the end of
+   block 0 in LIR order; stock traces hold the source share past
+   those releases (the premature holder family), so the expectations
+   follow the LIR ordering. The cleanup case traces the same in both:
+   the receiver stays alive through the loop and drops at the return.
+   Stores outside block 0 remain loud.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
