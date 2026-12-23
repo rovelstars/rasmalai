@@ -108,7 +108,7 @@ pub fn sleep_nanos(nanos: u64) {
     };
 }
 
-fn write_fd(fd: i32, mut bytes: &[u8]) {
+fn write_fd(fd: i32, mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
         let iovec = Iovec {
             ptr: bytes.as_ptr() as u32,
@@ -117,14 +117,19 @@ fn write_fd(fd: i32, mut bytes: &[u8]) {
         let mut written = 0u32;
         let errno = unsafe { fd_write(fd, &iovec, 1, &mut written) };
         if errno != 0 || written == 0 {
-            return;
+            return false;
         }
         bytes = &bytes[(written as usize).min(bytes.len())..];
     }
+    true
 }
 
 pub fn write_bytes(bytes: &[u8]) {
     write_fd(FD_STDOUT, bytes);
+}
+
+pub fn write_stdout_all(bytes: &[u8]) -> bool {
+    write_fd(FD_STDOUT, bytes)
 }
 
 pub fn write_error_bytes(bytes: &[u8]) {

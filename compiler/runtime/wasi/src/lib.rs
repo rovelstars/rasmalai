@@ -133,6 +133,61 @@ pub unsafe extern "C" fn rnx_wasi_ewrite(text: *const u8) {
     write_str_value(text, true);
 }
 
+// u64 len: a wasm32 usize is i32, but compiler call sites pass i64 (see the rnx_retain note below).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_stdout_write_all(ptr: *const u8, len: u64) -> i64 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len as usize) };
+    if wasi::write_stdout_all(bytes) {
+        len as i64
+    } else {
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_print_str(ptr: *const u8, len: u64) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let mut rest = unsafe { core::slice::from_raw_parts(ptr, len as usize) };
+    while !rest.is_empty() {
+        match core::str::from_utf8(rest) {
+            Ok(text) => {
+                let _ = unsafe { __rnx_stdout_write_all(text.as_ptr(), text.len() as u64) };
+                return;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    let valid_bytes = &rest[..valid];
+                    let _ = unsafe {
+                        __rnx_stdout_write_all(valid_bytes.as_ptr(), valid_bytes.len() as u64)
+                    };
+                }
+                let replacement = "\u{fffd}";
+                let _ = unsafe {
+                    __rnx_stdout_write_all(replacement.as_ptr(), replacement.len() as u64)
+                };
+                let skip = err.error_len().unwrap_or(rest.len() - valid);
+                if skip == 0 {
+                    return;
+                }
+                rest = &rest[valid + skip..];
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rnx_print_i64(val: i64) {
+    let mut out = [0u8; 32];
+    let bytes = wasi::format_i64(val, &mut out);
+    let _ = unsafe { __rnx_stdout_write_all(bytes.as_ptr(), bytes.len() as u64) };
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_alloc(size: u64, align: u64) -> *mut u8 {
     unsafe { alloc_bytes(size as usize, align as usize) }

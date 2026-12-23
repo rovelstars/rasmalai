@@ -204,7 +204,7 @@ pub enum Command {
         /// Emit an unlinked object file and skip linking
         #[arg(long)]
         emit_obj: bool,
-        /// Link the Stage B trampoline wrappers ahead of the runtime archive: the direct wrappers (rnx_io_is_tty, rnx_io_winsize, rnx_io_read_line, rnx_io_set_raw, rnx_net_listener_bind_reuseport) and the mmap wrappers (rnx_fs_mmap, rnx_fs_mmap_err, rnx_fs_mmap_anon, rnx_fs_mmap_anon_err, rnx_fs_mmap_addr, rnx_fs_mmap_len, rnx_fs_mmap_flush, rnx_fs_mmap_close). Opt-in: all but rnx_io_is_tty return raw C buffers or a raw fd instead of the Rust array, string, error-string, or reactor-handle conventions. A writable map of a protected path still traps with S301. kill, longjmp, _longjmp, and rnx_process_kill stay excluded. ELF Linux targets only (or RNX_TRAMPOLINE_ARCHIVE=1)
+        /// Link the trampoline wrappers ahead of the runtime archive: the direct, stageb, and lowering wrappers. Opt-in, ELF Linux glibc x86_64/aarch64 only (or RNX_TRAMPOLINE_ARCHIVE=1). Most wrappers return raw C buffers or a raw fd instead of the Rust array, string, error-string, or reactor-handle conventions; see the trampoline sources for the raw-convention caveats. A writable map of a protected path still traps with S301. kill, longjmp, _longjmp, and rnx_process_kill stay excluded
         #[arg(long = "trampoline-archive", env = "RNX_TRAMPOLINE_ARCHIVE")]
         trampoline_archive: bool,
         /// Target triple override (e.g. x86_64-unknown-linux-gnu)
