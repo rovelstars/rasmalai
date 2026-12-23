@@ -14841,3 +14841,329 @@ epoll foreign declarations), the last substrate class
 every remaining bind and wait shape rides on, or the
 accept bind over a listener-row substrate entry if
 the parent prefers closing the bind class first.
+
+## Slice 10bs: poll-driver survey; permanent substrate, Stage B reactor closeout
+
+Survey only. No code landed in this slice: no modeled
+correction (no drift found, below), no wake substrate
+entry (no consumer, below), no runtime export. The
+surveyed file is `compiler/runtime/src/reactor.rs`
+(5,473 lines at HEAD 8d83f619), plus `tls.rs` for the
+retry arm, `reactor_wasm.rs` for the stub boundary,
+and the landed wrappers for wake usage.
+
+### Poll driver anatomy
+
+One `Reactor` owns one mio `PollState { poll, events }`
+(reactor.rs:909-912, capacity 1024 events), one cloned
+`Registry`, one `Waker`, and one `Arc<Inner>` holding
+the single `ConnState` lock (table, listeners, token
+map, deadline heap, parked index, DNS rows:
+reactor.rs:569-587) and the `PendingQueues` lock
+(reactor.rs:649-655, 714-801). Sockets are not fds in
+the tables: `SocketEntry` holds
+`Arc<Mutex<mio::net::TcpStream>>` plus its token
+(reactor.rs:314-323), and `ListenerEntry` holds a
+`mio::net::TcpListener` (reactor.rs:391-395). Handle
+and slot ids are packed reactor references
+(reactor.rs:946-963); fd numbers never cross a table
+boundary. Every `register`/`reregister`/`deregister`
+call goes through that one registry (try_accept
+reactor.rs:1332, connect sites reactor.rs:1655, 1812,
+2221, 2815, 2864, 3090, write watch reactor.rs:349, close
+deregisters reactor.rs:2003, 3284, tls.rs:431).
+
+`poll_step` (reactor.rs:1534-1588) is the only caller
+of `Poll::poll`. Order: compute the timeout under the
+conn lock (`poll_timeout` prunes stale heap heads,
+reactor.rs:203-217; chosen wait is
+`min(reactor_wait, max_wait)` capped at 100ms; stamp
+`poll_at`; set `reactor_idle`), then force a zero
+timeout if the queue is nonempty or an inline wake is
+pending, then poll, clear idle, drain the whole queue
+(`drain_queue`, reactor.rs:1347-1352), retry each ready
+non-wake token's handle (`retry_handle` over
+`take_handle_all`, reactor.rs:1521-1526), and expire
+deadlines last. `WAKE_TOKEN` (token 0, reactor.rs:15)
+events are skipped; the ready test is readable,
+writable, read-closed, write-closed, or error.
+
+`process_pending` (reactor.rs:1369-1519) takes an
+already-drained snapshot. A single Read/Write/Connect
+request takes a fast path (done slot dropped, one
+`try_request`, write flush on settle, requeue to the
+waiting queue only when `keep_after_retry` holds,
+reactor.rs:1354-1367). The general path partitions
+accepts first (each through `try_accept` or
+`park_accept`), then TLS (`tls::retry_tls`, then a
+dirty-session flush), then streams; stream completions
+are held until every touched handle is flushed in
+sorted order, then completed, then kept requests are
+requeued.
+
+`try_request` (reactor.rs:1121-1280) executes against
+the socket entry: done slots return the stored result
+(removing a cancelled task's tombstone); cancelled or
+tombstoned slots settle -4 through `slot.cancel()`
+(reactor.rs:91-109) and remove the tombstone; a missing
+entry retries (returns None) and a closed entry answers
+-1. Connect reads `take_error` then `peer_addr` on the
+locked stream (reactor.rs:1164-1191). Read moves bytes
+either into a caller buffer through the raw byte-buffer
+pointer with bounds checks (reactor.rs:1193-1221) or
+through the entry read buffer (reactor.rs:1223-1245).
+Write fills the 65536-byte write buffer and flushes
+through `flush_entry_write` (reactor.rs:363-389), with
+`set_write_watch` reregistering interest
+(reactor.rs:337-355). Accept and TLS ops answer -1
+here; accepts and TLS run in their own arms above.
+
+`expire_due` (reactor.rs:279-312) pops every due
+deadline under the conn lock, collects the not-done
+ops, then writes the per-op timeout text into the
+socket entry error and completes each slot -3.
+Deadline registration returns whether the current poll
+must be woken (idle and the new deadline beats
+`poll_at`, reactor.rs:263-264), so expiry timing is
+coupled to the poll timeout choice, not separable.
+
+Thread lifecycle: `ensure_reactor_thread`
+(reactor.rs:1084-1103) spawns once per reactor behind
+a swap guard; the thread holds the `PollState` lock
+for its whole life and loops `poll_step(None)` with no
+exit path (spawn failure resets the flag). Callers are
+`submit_op` (reactor.rs:1878), `dns_lookup_wait`
+(reactor.rs:2069), and `parked_wait`
+(reactor.rs:3263). Without a thread, `poll_inline`
+(reactor.rs:1105-1119) runs one step under a try-lock;
+the scheduler wait loop (scheduler.rs:379) and the
+thread park loops (threads.rs:131, 144) drive it.
+Reactors are per-OS-thread lazy singletons, leaked
+`&'static` values in a global list
+(reactor.rs:985-1019), resolved from packed ids by
+`reactor_for_ref` (reactor.rs:976-983), so adopt and
+bind operations land on the current thread's reactor.
+The interpreter dispatch calls the same `net_*` and
+`dns_*` impls in the compiler process
+(machine/builtin.rs:2184, 2331); handles never cross
+into a linked product (the 10bf limit, unchanged).
+
+Wake map: `wake_if_idle` (reactor.rs:1528-1532) is
+called from `submit_op_bound` (reactor.rs:1615),
+`submit_op` (reactor.rs:1887), the accept bind
+(reactor.rs:2513), and the TLS park and handshake arms
+(tls.rs:292, 320). Unconditional wakes happen in the
+cancel scan (reactor.rs:2489), the pending fail and
+succeed entries (reactor.rs:3031, 3101, 3106), and
+every arm of the DNS pending-connect job
+(reactor.rs:1766, 1823, 1828). Scheduler pokes go
+through `notify_owner_poke`/`notify_all_inline_pokes`
+(reactor.rs:1056-1078, scheduler.rs:280, 293), which
+wake an idle poller or set `inline_wake_pending` for
+the next step's zero timeout. The global `rnx-dns`
+worker (reactor.rs:1688-1738) does not wake the
+reactor for plain lookups: its jobs write the DNS row
+and complete the slot (reactor.rs:2043-2062), and the
+parked waiter settles through the slot condvar or a
+task signal. Only the pending-connect job, which
+creates a registered socket, wakes the poller.
+
+### Per-piece verdicts
+
+- `poll_step` loop: permanent. The timeout choice,
+  the poll syscall, and the drain/retry/expire order
+  share one critical-section sequence (conn lock for
+  `poll_at` and idle, queue and inline-wake checks,
+  then `Poll::poll` on the reactor's own poll object).
+  The pure part (timeout computation) is already
+  modeled as `pollStepTimeout`; a wrapper computing a
+  timeout has no poll entry to feed it to.
+- `process_pending`: permanent. It partitions and
+  executes accept, TLS, and stream arms over drained
+  Rust queues. There is no queue-drain export, and
+  queued requests carry `Arc<OpSlot>` slots that never
+  cross the boundary (the 10br finding). The decision
+  order is already modeled as `processPending`.
+- `try_request` per-op execution: permanent. Connect
+  (`take_error`/`peer_addr`), caller-buffer and
+  buffered reads, and capped writes all run on the
+  Rust-owned stream inside its mutex, with write-watch
+  reregistration through the Rust registry. Branch
+  decisions are already modeled as `tryRequest`.
+- `try_accept`: permanent (unchanged from 10bm/10bq).
+  It accepts on the mio listener, allocates handle and
+  token in the target reactor, inserts the row, and
+  registers the stream (reactor.rs:1282-1345).
+- TLS arm (`retry_tls`/`try_tls`, tls.rs:141-224):
+  permanent. rustls session pumping, plaintext drain,
+  and dirty-session flushing under the conn lock.
+- `expire_due`: permanent as execution. Its inputs
+  (deadline heap, deadline ops, entry error writes,
+  slot completion) are all Rust table state, and its
+  wake coupling runs through `register_deadline`'s
+  return under the same lock. The computation is
+  already modeled as `expireDue`.
+- Token map: permanent. `TokenIndex` lives in
+  `ConnState` (reactor.rs:579) and is mutated only
+  under the conn lock at register, clear, and TLS
+  rewrite sites (`insert_tls_session`
+  reactor.rs:882, `tls_close_cleanup`
+  reactor.rs:891). `poll_step` resolves tokens through
+  it (reactor.rs:1582); a wrapper-side token registry
+  would resolve stale or recycled tokens against the
+  wrong table (the reuse hazard reactor.rs:401-408
+  names).
+- Wake helpers: already substrate-internal, and no
+  landed wrapper needs an external wake. A text search
+  of all three wrapper files (`trampoline_lowering.rnx`,
+  `trampoline_stageb.rnx`, `trampoline_direct.rnx`) for
+  wake, poke, and poll finds zero references: every
+  landed reactor wrapper calls a substrate entry that
+  wakes internally (enqueue, park, pending succeed and
+  fail, cancel). Surveyed but not landed, because no
+  consumer proves the need: a
+  `__rnx_reactor_wake_current` entry wrapping
+  `wake_if_idle(current_reactor())` with wasm and
+  freestanding -1 twins, and a poll-timeout query
+  entry. The scheduler and thread park loops that
+  drive `poll_inline` today are Rust-internal callers
+  of an existing substrate path, not wrapper needs.
+
+The split-brain blocker, stated from the source: a
+wrapper poll driver would need its own mio-epoll
+instance, but the registered fds, the token map, the
+queues, and the slots all live behind Rust locks in
+`Inner`, and the streams behind the handles are mio
+objects in Rust tables, not fd numbers a wrapper can
+poll. Linux allows one fd in two epoll instances, so
+epoll exclusivity is not the blocker; ownership is.
+Two pollers on the same registrations would each
+receive readiness and race `process_pending` over the
+same queue snapshot discipline and the same stream
+mutexes, while a wrapper poller over fds the Rust
+registry never registered receives nothing from
+`poll_step` retries, cancel scans, or TLS. The single
+poller invariant is structural: the reactor thread
+holds the `PollState` lock for life and `poll_inline`
+try-locks the same poll object. Weakening the whole
+driver would mean moving `ConnState`, `PendingQueues`,
+`TokenIndex`, slots, and stream ownership out of Rust
+together, which is a reactor rewrite, not a pocket.
+
+### Modeled-versus-Rust drift check
+
+No drift found, and no modeled correction landed.
+Two independent checks, both in `target/10bs-out/`:
+
+- Rust core stability since the 10v model extraction:
+  the fourteen poll-core functions (`poll_step`,
+  `process_pending`, `try_request`, `expire_due`,
+  `poll_timeout`, `keep_after_retry`, `drain_queue`,
+  `retry_handle`, `wake_if_idle`,
+  `ensure_reactor_thread`, `poll_inline`, `try_accept`,
+  `flush_entry_write`, `set_write_watch`) are
+  byte-identical between dd349c8d (the 10v extraction
+  point) and HEAD 8d83f619, extracted by function body
+  and compared (`target/10bs-out/drift.txt`, all SAME).
+  The file grew around the core (adopt, pending,
+  perform, table getters, park entries), not inside it.
+- Model spot-check against the current text:
+  `pollStepTimeout` (lib.rnx:18057) mirrors the 100ms
+  cap, `poll_at` stamp, idle set, and queue/inline
+  zeroing (its negative clamp is model-only and
+  harmless against Rust `Duration` saturation);
+  `pollStep` (lib.rnx:18098) mirrors drain, then
+  ready-token retries with token 0 skipped, then
+  expiry; `expireDue` (lib.rnx:17349) and
+  `timeoutError` (lib.rnx:17333) mirror the heap-pop
+  order, the -3 completion, and the per-op texts;
+  `tryRequest` (lib.rnx:17674) mirrors the
+  done/cancelled/tombstone -4 paths with tombstone
+  removal, the closed -1 arm, the Connect outcome
+  kinds, the Read caps, and the Write buffer loop.
+  The named model-only divergences from 10v stand
+  unchanged and are limits, not drift: scripted poll
+  batches instead of real mio events, the deferred
+  1024-event batch cap, the sequential `park_timeout`,
+  the unmodeled lock-poison requeue arm, and TLS ops
+  completing -1 in the no-session model where the Rust
+  `retry_tls` arm can requeue a WouldBlock session op
+  (tls.rs:219-224). That last item is the TLS
+  permanent-substrate verdict above, already named in
+  10v; it is not a poll-core change.
+
+Because no pocket was touched, no test suite ran in
+this slice, per the targeted verification policy.
+The gated decision corpora are untouched and still
+hash to the recorded sums: loweringnetdns
+`a704d4de1913284b1ecc2c338af6658a`, loweringreactorbind
+`0c6939bb225531064074e1f4ec84d731`.
+
+### Freestanding and wasm boundary
+
+`reactor_wasm.rs` (470 lines) is a stub boundary, not
+a second poll driver: `poll_inline` returns false
+(reactor_wasm.rs:13-15), the poke helpers are no-ops
+(reactor_wasm.rs:1-11), every reactor substrate entry
+returns -1 or null (reactor_wasm.rs:138-323), and the
+net, dns, and tls surfaces return -1 with fixed
+unsupported texts (reactor_wasm.rs:325-470). The
+freestanding native stub mirrors the same -1 twins
+(native/freestanding_stub.rs reactor module). There
+is no stub poll loop to port; inline waits on those
+targets spin on their own slices because `poll_inline`
+answers false. Any future wake or poll entry would
+take the same -1 twin shape as the entries landed
+since 10bg. Surveyed only; nothing landed.
+
+### Stage B reactor closeout
+
+Final disposition of every `RtTrampolineMap` class
+(91 rows, verified against the map in lib.rnx:27892
+and the covered sets in compiler/cli/src/cmd/trampoline.rs):
+
+| Class | Rows | Covered (weakened) | Permanent substrate |
+| --- | --- | --- | --- |
+| lowering | 46 | 46 | none in-map (the cli lowering set also carries 12 `rnx_file_*` names the map has no rows for) |
+| direct | 9 | 5 weakened, 9 wrappers landed | kill, longjmp, _longjmp, rnx_process_kill: wrappers exist but stay out of the weaken filter by design (identity libc forwards; the cli filter test asserts their absence) |
+| stageb-libc | 9 | 8 (6 mmap family plus connect_start, listener_bind) | rnx_net_listener_accept_start: the listener fd lives in the Rust `ListenerEntry`; `try_accept` executes accept and register |
+| stageb-handle | 2 | 2 (mmap addr, len) | none |
+| reactor-bind | 10 | 6 (connect, recv, send, recv_buf, send_buf, dns) | bind_accept (`try_accept` execution); bind_handshake, bind_tls_recv, bind_tls_send (rustls `try_tls`) |
+| reactor-table | 9 | 9 | none |
+| reactor-request | 6 | 6 | none |
+
+Counted from the files, not from prior prose: 82 of
+91 map rows are in a weakened covered set (5 direct,
+8 stageb, 69 lowering-set rows), 86 have landed
+wrappers, and 5 rows stay uncovered with permanent
+verdicts (`rnx_net_listener_accept_start`,
+`__rnx_reactor_bind_accept`, `__rnx_reactor_bind_handshake`,
+`__rnx_reactor_bind_tls_recv`, `__rnx_reactor_bind_tls_send`).
+This differs from the 10br prose count of 80: the cli
+lowering set at HEAD holds 81 names, not 80, and
+carries 12 `rnx_file_*` entries with no map rows.
+Flagged here as a bookkeeping discrepancy for a
+later cleanup slice; no cli change was made in 10bs.
+
+Permanent substrate, whole list: the poll driver
+(`poll_step`, `process_pending`, `try_request`,
+`expire_due`, token map, reactor thread and
+`poll_inline`), accept execution (`try_accept` plus
+the two accept admission symbols), handshake and TLS
+(`try_tls`/`retry_tls` plus the three TLS binds), the
+`rnx-dns` worker thread, scheduler signal and poke
+routing, and interpreter dispatch (compiler process
+only). Every other reactor symbol in the map is
+covered.
+
+Stage B reactor verdict: closed. All 91 map rows
+carry a final disposition above, and the poll-driver
+survey was the last unnamed surface. Recommended
+next slice: none for the reactor. Optional cleanup,
+in order: reconcile the covered-count prose (80 vs
+the file's 81) and add or retire the 12 unmapped
+`rnx_file_*` lowering rows; decide explicitly whether
+the four direct identity forwards ever join the
+weaken filter (current design says no). Freestanding
+net support, if ever wanted, starts from the wasm
+stub boundary surveyed above, not from this driver.
