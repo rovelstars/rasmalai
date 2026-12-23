@@ -2013,14 +2013,80 @@ pub unsafe extern "C" fn __rnx_gmap_snapshot(handle: *mut u8) -> *mut u8 {
 
 #[allow(unused)]
 pub mod io {
+use alloc::string::ToString;
+
+#[cfg(test)]
+static SERIAL_CAPTURE: super::super::collections::SpinMutex<alloc::vec::Vec<u8>> =
+    super::super::collections::SpinMutex::new(alloc::vec::Vec::new());
+
+fn serial_write(bytes: &[u8]) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        super::bump::serial_puts(bytes);
+        return true;
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    {
+        unsafe {
+            core::ptr::write_volatile(0x0900_0024usize as *mut u8, 1);
+            core::ptr::write_volatile(0x0900_0025usize as *mut u8, 3);
+            for &b in bytes {
+                core::ptr::write_volatile(0x0900_0000usize as *mut u8, b);
+            }
+        }
+        return true;
+    }
+    #[cfg(test)]
+    {
+        SERIAL_CAPTURE.lock().extend_from_slice(bytes);
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = bytes;
+        false
+    }
+}
+
+pub(crate) fn stdout_write_all_impl(
+    ptr: *const u8,
+    len: usize,
+    write: fn(&[u8]) -> bool,
+) -> i64 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    if write(bytes) {
+        len as i64
+    } else {
+        -1
+    }
+}
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_print_str(ptr: *const u8, len: usize) {}
+pub unsafe extern "C" fn rnx_print_str(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let text = alloc::string::String::from_utf8_lossy(bytes);
+    let _ = serial_write(text.as_bytes());
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __rnx_stdout_write_all(ptr: *const u8, len: usize) -> i64 { let _ = (ptr, len); -1 }
+pub unsafe extern "C" fn __rnx_stdout_write_all(ptr: *const u8, len: usize) -> i64 {
+    stdout_write_all_impl(ptr, len, serial_write)
+}
 #[unsafe(no_mangle)]
-pub extern "C" fn rnx_print_i64(val: i64) {}
+pub extern "C" fn rnx_print_i64(val: i64) {
+    let _ = serial_write(val.to_string().as_bytes());
+}
+// Stays a no-op: hosted print_val writes integral floats with one
+// decimal and may color the pretty fallback, while the freestanding
+// fmt_float_into drops the decimal and the freestanding pretty walker
+// is always colorless, so no byte-identical composition exists yet.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) {}
+pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) { let _ = (bits, tag); }
 #[unsafe(no_mangle)]
 pub extern "C" fn rnx_io_warn_missing_arg() {}
 #[unsafe(no_mangle)]
@@ -2169,6 +2235,80 @@ pub unsafe extern "C" fn rnx_process_take_stderr(handle: i64) -> i64 { 0 }
 pub unsafe extern "C" fn rnx_process_exit_code(handle: i64) -> i64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_process_forget(handle: i64) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn failing_write(_bytes: &[u8]) -> bool {
+        false
+    }
+
+    fn capture_take() -> Vec<u8> {
+        core::mem::take(&mut *SERIAL_CAPTURE.lock())
+    }
+
+    #[test]
+    fn stdout_write_all_null_zero_and_failure_arms() {
+        let byte = [b'x'];
+        assert_eq!(stdout_write_all_impl(core::ptr::null(), 5, failing_write), 0);
+        assert_eq!(stdout_write_all_impl(core::ptr::null(), 0, failing_write), 0);
+        assert_eq!(stdout_write_all_impl(byte.as_ptr(), 0, failing_write), 0);
+        let payload = b"hello\0world\n";
+        assert_eq!(stdout_write_all_impl(payload.as_ptr(), payload.len(), failing_write), -1);
+    }
+
+    #[test]
+    fn stdout_write_all_and_print_serial_capture() {
+        let _ = capture_take();
+        unsafe {
+            assert_eq!(__rnx_stdout_write_all(core::ptr::null(), 5), 0);
+            assert_eq!(__rnx_stdout_write_all(core::ptr::null(), 0), 0);
+            let byte = [b'x'];
+            assert_eq!(__rnx_stdout_write_all(byte.as_ptr(), 0), 0);
+        }
+        assert!(capture_take().is_empty());
+
+        let payload = b"hello\0world\n";
+        assert_eq!(unsafe { __rnx_stdout_write_all(payload.as_ptr(), payload.len()) }, 12);
+        assert_eq!(capture_take(), payload);
+
+        let pat = b"0123456789abcdef";
+        let mut big = Vec::with_capacity(100_000);
+        while big.len() < 100_000 {
+            big.extend_from_slice(pat);
+        }
+        big.truncate(100_000);
+        assert_eq!(
+            unsafe { __rnx_stdout_write_all(big.as_ptr(), big.len()) },
+            100_000
+        );
+        assert_eq!(capture_take(), big);
+
+        unsafe {
+            rnx_print_str(core::ptr::null(), 5);
+            let byte = [b'x'];
+            rnx_print_str(byte.as_ptr(), 0);
+        }
+        unsafe { rnx_print_str(b"a\xffb\n".as_ptr(), 4) };
+        assert_eq!(capture_take(), Vec::from(b"a\xef\xbf\xbdb\n".as_slice()));
+
+        unsafe { rnx_print_str(b"plain".as_ptr(), 5) };
+        assert_eq!(capture_take(), b"plain".to_vec());
+
+        for (val, text) in [
+            (0i64, b"0".to_vec()),
+            (-1, b"-1".to_vec()),
+            (42, b"42".to_vec()),
+            (i64::MAX, b"9223372036854775807".to_vec()),
+            (i64::MIN, b"-9223372036854775808".to_vec()),
+        ] {
+            rnx_print_i64(val);
+            assert_eq!(capture_take(), text);
+        }
+    }
+}
 }
 
 #[allow(unused)]
