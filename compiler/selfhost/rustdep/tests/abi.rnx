@@ -230,7 +230,7 @@ test fn lowersStructReturnAndParam() {
     let pair = lowerItems("probe", [pointItem(), origin, movePt], []);
     assert(pair.unsupported.length() == 0, "no unsupported");
     assert(pair.fns.length() == 2, "two fns");
-    let pointStructs = collectStructs("probe", [pointItem()], [], collectEnums("probe", [pointItem()]));
+    let pointStructs = collectStructs("probe", [pointItem()], [], collectEnums("probe", [pointItem()]), null);
     assert(pointStructs.structs.has("Point"), "point key");
     assert(pointStructs.structs.has("crate::probe::Point"), "crate point key");
     assert(pointStructs.structs.has("probe::Point"), "module point key");
@@ -295,7 +295,7 @@ test fn lowersGenericMonomorphs() {
 
 test fn payloadLayoutsCoverProfile() {
     let enums = collectEnums("probe", [colorItem()]);
-    let structsPair = collectStructs("probe", [pointItem()], [], enums);
+    let structsPair = collectStructs("probe", [pointItem()], [], enums, null);
     let indexes = new TypeIndexes(structsPair.structs, enums, new Map<String, OpaqueInfo>());
     let pointLayout = payloadLayout(named("Point"), indexes, 0);
     assert(pointLayout != null, "point layout");
@@ -537,7 +537,7 @@ test fn borrowedAndOwnedEnumSliceFieldsUseTagViews() {
     config.shape = TypeShape.Struct([], [new NamedTy("borrowed", RnxTy.Ref(false, RnxTy.Slice(named("Kind")))), new NamedTy("owned", RnxTy.Vec(named("Kind")))], true);
     config.path = ["Config"];
     let enums = collectEnums("probe", [kind]);
-    let pair = collectStructs("probe", [config], [], enums);
+    let pair = collectStructs("probe", [config], [], enums, null);
     assert(pair.unsupported.length() == 0, "no unsupported");
     let st = pair.structs.get("Config") as StructInfo;
     let fields = st.fields;
@@ -593,7 +593,7 @@ test fn fixedArrayFieldLowersToArrayKind() {
     let grid = item("Grid", "struct Grid", "", RustItemKind.Struct);
     grid.shape = TypeShape.Struct([], [new NamedTy("corner", RnxTy.Array(RnxTy.F32, 3)), new NamedTy("tag", RnxTy.I32)], true);
     grid.path = ["Grid"];
-    let pair = collectStructs("probe", [grid], [], new Map<String, EnumInfo>());
+    let pair = collectStructs("probe", [grid], [], new Map<String, EnumInfo>(), null);
     assert(pair.unsupported.length() == 0, "no unsupported");
     let st = pair.structs.get("Grid") as StructInfo;
     let len = 0;
@@ -637,7 +637,7 @@ test fn tupleViewFieldLowersToStrideShape() {
     let pairs = item("Pairs", "struct Pairs", "", RustItemKind.Struct);
     pairs.shape = TypeShape.Struct([], [new NamedTy("rows", RnxTy.Vec(RnxTy.Tuple([RnxTy.F32, RnxTy.F32])))], true);
     pairs.path = ["Pairs"];
-    let pair = collectStructs("probe", [pairs], [], new Map<String, EnumInfo>());
+    let pair = collectStructs("probe", [pairs], [], new Map<String, EnumInfo>(), null);
     assert(pair.unsupported.length() == 0, "no unsupported");
     let st = pair.structs.get("Pairs") as StructInfo;
     let stride = 0;
@@ -658,7 +658,7 @@ test fn payloadSliceFieldUsesVecStorage() {
     let basket = item("Basket", "struct Basket", "", RustItemKind.Struct);
     basket.shape = TypeShape.Struct([], [new NamedTy("points", RnxTy.Vec(named("Point")))], true);
     basket.path = ["Basket"];
-    let pair = collectStructs("probe", [point, basket], [], new Map<String, EnumInfo>());
+    let pair = collectStructs("probe", [point, basket], [], new Map<String, EnumInfo>(), null);
     assert(pair.unsupported.length() == 0, "no unsupported");
     let st = pair.structs.get("Basket") as StructInfo;
     let storage = -1;
@@ -3483,7 +3483,7 @@ test fn collectStructsPopulatesBitflagsInfo() {
     let perm = item("Perm", "struct Perm", "Permissions.", RustItemKind.Struct);
     perm.shape = TypeShape.BitFlags([], RnxTy.U32, ["READ", "WRITE"]);
     perm.path = ["Perm"];
-    let pair = collectStructs("probe", [perm], [], new Map<String, EnumInfo>());
+    let pair = collectStructs("probe", [perm], [], new Map<String, EnumInfo>(), null);
     assert(pair.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(pair.unsupported));
     let permInfo = pair.structs.get("Perm");
     assert(permInfo != null, "Perm key: " + pair.structs.sortedKeys().join(", "));
@@ -3512,7 +3512,7 @@ test fn structFieldOfBitflagsTypeLowersToBitFlagsKind() {
     let window = item("Window", "struct Window", "", RustItemKind.Struct);
     window.path = ["Window"];
     window.shape = TypeShape.Struct([], [new NamedTy("flags", named("Perm"))], true);
-    let pair = collectStructs("probe", [perm, window], [], new Map<String, EnumInfo>());
+    let pair = collectStructs("probe", [perm, window], [], new Map<String, EnumInfo>(), null);
     assert(pair.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(pair.unsupported));
     let winInfo = pair.structs.get("Window");
     assert(winInfo != null, "window key: " + pair.structs.sortedKeys().join(", "));
@@ -3530,12 +3530,41 @@ test fn bitflagsPayloadTypeMapsToInt() {
     let point = item("Point", "struct Point", "A point.", RustItemKind.Struct);
     point.path = ["Point"];
     point.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32)], true);
-    let pair = collectStructs("probe", [perm, point], [], new Map<String, EnumInfo>());
+    let pair = collectStructs("probe", [perm, point], [], new Map<String, EnumInfo>(), null);
     let indexes = new TypeIndexes(pair.structs, new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>());
     let permTy = payloadRnxType(named("Perm"), indexes);
     assert(permTy != null && (permTy as String) == "Int", "bitflags payload: " + (permTy == null? "null": (permTy as String)));
     let pointTy = payloadRnxType(named("Point"), indexes);
     assert(pointTy != null && (pointTy as String) == "Point", "plain struct payload unchanged: " + (pointTy == null? "null": (pointTy as String)));
+}
+
+test fn structFieldBitflagsResolvesViaSeededFallback() {
+    let window = item("Window", "struct Window", "", RustItemKind.Struct);
+    window.path = ["Window"];
+    window.shape = TypeShape.Struct([], [new NamedTy("flags", RnxTy.Named(["vendor", "Flags"], []))], true);
+    let flags = new Map<String, BitFlagsInfo>();
+    flags.set("vendor::Flags", new BitFlagsInfo("crate::vendor::Flags", RnxTy.U32, []));
+    let state = new AbiState();
+    setSeededBitflags(state, flags);
+    let pair = lowerItemsWithHints("probe", [window], [], state);
+    let winInfo = pair.structs.get("Window");
+    assert(winInfo != null, "window key: " + pair.structs.sortedKeys().join(", "));
+    let info = winInfo as StructInfo;
+    assert(info.fields.length() == 1, "one field: " + info.fields.length().toString());
+    let field = info.fields[0];
+    assert(field.rnxType == "Int", "field rnx type: " + field.rnxType);
+    assert(fieldKindDebugText(field.kind) == "BitFlags \{ rust_path: \"crate::vendor::Flags\", bits_rust: \"u32\" }", "field kind: " + fieldKindDebugText(field.kind));
+}
+
+test fn bitflagsPayloadTypeMapsToIntViaSeededFallback() {
+    let indexes = new TypeIndexes(new Map<String, StructInfo>(), new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>());
+    let flags = new Map<String, BitFlagsInfo>();
+    flags.set("vendor::Flags", new BitFlagsInfo("crate::vendor::Flags", RnxTy.U32, []));
+    indexes.seededBitflags = flags;
+    let flagsTy = payloadRnxType(RnxTy.Named(["vendor", "Flags"], []), indexes);
+    assert(flagsTy != null && (flagsTy as String) == "Int", "seeded bitflags payload: " + (flagsTy == null? "null": (flagsTy as String)));
+    let plainTy = payloadRnxType(RnxTy.Named(["vendor", "Plain"], []), indexes);
+    assert(plainTy != null && (plainTy as String) == "Plain", "plain named payload unchanged: " + (plainTy == null? "null": (plainTy as String)));
 }
 
 test fn optionPayloadTupleUsesTuplePrefixedName() {

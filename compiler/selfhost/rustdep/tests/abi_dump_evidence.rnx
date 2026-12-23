@@ -54,6 +54,7 @@ import {
     TypeIndexes,
     slotIsFloat,
     fieldKindDebugText,
+    payloadRnxType,
     lowerItems,
     lowerItemsWithHints,
     lowerItemsWithPromise,
@@ -288,7 +289,7 @@ fn dumpText(label: String, items: Array<RustItem>): String {
         }
         parts.push("E " + key + " rnx=" + e.rnxName + " rust=" + e.rustPath + " mod=" + listDebug(e.modulePath) + " tparams=" + listDebug(e.typeParams) + " variants=[" + variantParts.join(", ") + "] fields={} doc=" + q(e.doc) + " partial=" + boolText(e.partial) + "\n");
     }
-    let structsPair = collectStructs("probe", items, [], enums);
+    let structsPair = collectStructs("probe", items, [], enums, null);
     parts.push("--structs " + structsPair.structs.len().toString() + " uns " + structsPair.unsupported.length().toString() + "--" + "\n");
     let sui = 0;
     while sui < structsPair.unsupported.length() {
@@ -3103,4 +3104,47 @@ test fn abiUpgradeEvidence() {
         fs.writeText(dir + "/rnx-" + caseName + ".txt", text, .Overwrite);
     }
     assert(true, "upgrade evidence written");
+}
+
+test fn abiSeededEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    let window = item("Window", "struct Window", "", RustItemKind.Struct, null, null);
+    window.path = ["Window"];
+    window.shape = TypeShape.Struct([], [new NamedTy("flags", RnxTy.Named(["vendor", "Flags"], []))], true);
+    let flags = new Map<String, BitFlagsInfo>();
+    flags.set("vendor::Flags", new BitFlagsInfo("crate::vendor::Flags", RnxTy.U32, []));
+    let state = new AbiState();
+    setSeededBitflags(state, flags);
+    let pair = collectStructs("probe", [window], [], new Map<String, EnumInfo>(), state);
+    let parts: Array<String> = [];
+    parts.push("=== seededfield ===\n");
+    parts.push("uns " + pair.unsupported.length().toString() + "\n");
+    let ui = 0;
+    while ui < pair.unsupported.length() {
+        let u = pair.unsupported[ui];
+        ui = ui + 1;
+        parts.push("SU " + listDebug(u.modulePath) + " " + u.name + " " + u.reason + "\n");
+    }
+    let winInfo = pair.structs.get("Window");
+    if winInfo != null {
+        let info = winInfo as StructInfo;
+        let fieldParts: Array<String> = [];
+        let fi = 0;
+        while fi < info.fields.length() {
+            let field = info.fields[fi];
+            fi = fi + 1;
+            fieldParts.push("StructField \{ name: " + q(field.name) + ", rnx_type: " + q(field.rnxType) + ", slot: Int, kind: " + fieldKindDebugText(field.kind) + " }");
+        }
+        parts.push("S Window fields=[" + fieldParts.join(", ") + "]\n");
+    }
+    let indexes = new TypeIndexes(pair.structs, new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>());
+    indexes.seededBitflags = flags;
+    let payload = payloadRnxType(RnxTy.Named(["vendor", "Flags"], []), indexes);
+    parts.push("=== seededpayload ===\n");
+    parts.push("P vendor::Flags " + (payload == null? "null": (payload as String)) + "\n");
+    fs.writeText(dir + "/rnx-seeded.txt", parts.join(""), .Overwrite);
+    assert(true, "seeded evidence written");
 }

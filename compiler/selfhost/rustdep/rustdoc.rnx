@@ -2332,7 +2332,7 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
             moduleMonos = gotMono as Array<Array<String>>;
         }
         let enums3 = collectEnums(module3, moduleItems3);
-        let structsPair = collectStructs(module3, moduleItems3, moduleMonos, enums3);
+        let structsPair = collectStructs(module3, moduleItems3, moduleMonos, enums3, null);
         let opaqueCollect3 = collectOpaques(module3, moduleItems3, structsPair.structs, enums3, moduleMonos, null, null, null);
         let opaques3 = opaqueCollect3.opaques;
         let lowered3 = lowerItems(module3, moduleItems3, moduleMonos);

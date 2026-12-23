@@ -1406,6 +1406,38 @@ Option payloads are unchanged. The dump harness gains `bitflagsfield`
 and `opttuplefield`, and four unit tests pin the field kind, the payload
 mapping, the tuple prefix, and the accessor bridge text.
 
+The seeded-state slice lands the bitflags seeded fallbacks. The oracle's
+`SEEDED_BITFLAGS` and `SEEDED_STRUCTS` are not constant tables: the
+registry builds `SEEDED_BITFLAGS` from every module's bitflags items
+before lowering, and `lower_module_with_shared_enums` injects the
+caller's shared-struct map into `SEEDED_STRUCTS` and merges the shared
+and owner struct bitflags at entry, restoring both after. There is
+nothing to port as a table; the port carries the seeded bitflags map as
+explicit state and the population sites stay with the workspace slice,
+so the fallbacks are inert until the registry wiring lands. The
+selfhost pipeline installs no seeded state today. `bitflagsInfoForField`
+gains the oracle's fifth step: when the four local steps miss,
+`seededBitflagsFor` resolves the field path against the seeded map
+(joined, leaf, unique suffix, canonical). `hints` threads through
+`collectStructs`, `lowerStructFields`, `lowerNamedStructField`,
+`tryLowerPayloadSliceField`, and `bitflagsInfoForField`; `lowerAbiCore`
+passes hints into collection and wires the seeded map onto `TypeIndexes`
+beside the resolution hints. `payloadRnxType` consults the seeded map
+for a named payload the struct lookup misses or that carries no
+bitflags, mirroring the oracle's `bitflags_conversion_ix` fallback, and
+`seededBitflagsFor` splits into a map core plus the state wrapper. The
+`seeded_struct_for` field fallbacks (oracle `lower_named_struct_field`
+and the opaque-branch qualified chain) stay narrowed with the simplified
+lookup chains. The dump harness gains `abiSeededEvidence` (field via
+seeded fallback, payload via seeded map) and two unit tests pin the
+field kind and the payload mapping. The pre-port divergence shows the
+struct absent (empty "window key:") where the oracle collects the `Int`
+bitflags field; post-port dumps are byte-identical against the
+transient oracle probe (abi.rs reverted to md5
+0ef291a4c2c3c06a73602e688342ba0b). The rustdep suite passes 494. Perf
+bytes are unchanged at 11076, 519560, 1186513, 220521, and 1484010 with
+block 146560.
+
 ## Performance
 
 Conversion wall time on spike_huge (7.9 MB, includes dump
