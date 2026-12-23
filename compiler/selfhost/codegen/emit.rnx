@@ -3154,7 +3154,36 @@ class Emitter {
         return true;
     }
 
-    fn fieldStoreReleaseProven(f: Function, ii: Int, obj: Int): Bool {
+    fn blockAncestors(f: Function, dst: Int): Array<Bool> {
+        let seen: Array<Bool> = [];
+        let i = 0;
+        while i < f.blocks.length() {
+            seen.push(false);
+            i = i + 1;
+        }
+        let queue: Array<Int> = [dst];
+        let head = 0;
+        while head < queue.length() {
+            let cur = queue[head];
+            head = head + 1;
+            let b = 0;
+            while b < f.blocks.length() {
+                let targets = termTargets(f.blocks[b].term);
+                let t = 0;
+                while t < targets.length() {
+                    if targets[t] == cur && !seen[b] {
+                        seen[b] = true;
+                        queue.push(b);
+                    }
+                    t = t + 1;
+                }
+                b = b + 1;
+            }
+        }
+        return seen;
+    }
+
+    fn fieldStoreReleaseProven(f: Function, bi: Int, ii: Int, obj: Int): Bool {
         let writes = 0;
         let exit = false;
         let b = 0;
@@ -3226,11 +3255,48 @@ class Emitter {
         if writes != 1 || (!exit && !this.hasExplicitRelease(f, obj)) {
             return false;
         }
+        if bi == 0 {
+            let j = 0;
+            while j < ii {
+                switch f.blocks[0].instrs[j] {
+                    case.Release(_, relObj0, _):
+                    if relObj0 == obj {
+                        return false;
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+                j = j + 1;
+            }
+            return true;
+        }
+        let ancestors = this.blockAncestors(f, bi);
+        let b = 0;
+        while b < f.blocks.length() {
+            if ancestors[b] && b != bi {
+                let instrs = f.blocks[b].instrs;
+                let i = 0;
+                while i < instrs.length() {
+                    switch instrs[i] {
+                        case.Release(_, relObj1, _):
+                        if relObj1 == obj {
+                            return false;
+                        }
+                        pass;
+                        default:
+                        pass;
+                    }
+                    i = i + 1;
+                }
+            }
+            b = b + 1;
+        }
         let j = 0;
         while j < ii {
-            switch f.blocks[0].instrs[j] {
-                case.Release(_, relObj0, _):
-                if relObj0 == obj {
+            switch f.blocks[bi].instrs[j] {
+                case.Release(_, relObj2, _):
+                if relObj2 == obj {
                     return false;
                 }
                 pass;
@@ -3242,13 +3308,113 @@ class Emitter {
         return true;
     }
 
-    fn planFreshFieldStore(f: Function, plan: Array<Int>, ii: Int, obj: Int, field: Int, value: Int): Void {
+    // A later store block must be entered once, outside any cycle, with one receiver write in block 0, one same-field store site, and no receiver read outside the store and non-local releases; a cycle or second site would rewrite a non-null field.
+    fn laterStoreProven(f: Function, bi: Int, ii: Int, obj: Int, field: Int, d: ClassDesc): Bool {
+        if !this.hasSingleIncomingEdge(f, bi) {
+            return false;
+        }
+        let seen: Array<Bool> = [];
+        let s = 0;
+        while s < f.blocks.length() {
+            seen.push(false);
+            s = s + 1;
+        }
+        let queue = termTargets(f.blocks[bi].term);
+        let head = 0;
+        while head < queue.length() {
+            let cur = queue[head];
+            head = head + 1;
+            if cur == bi {
+                return false;
+            }
+            if cur >= 0 && cur < f.blocks.length() && !seen[cur] {
+                seen[cur] = true;
+                let targets = termTargets(f.blocks[cur].term);
+                let t = 0;
+                while t < targets.length() {
+                    queue.push(targets[t]);
+                    t = t + 1;
+                }
+            }
+        }
+        let writes = 0;
+        let writeBlock = -1;
+        let sites = 0;
+        let b = 0;
+        while b < f.blocks.length() {
+            let instrs = f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() {
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[i], dsts);
+                let di = 0;
+                while di < dsts.length() {
+                    if dsts[di] == obj {
+                        writes = writes + 1;
+                        writeBlock = b;
+                    }
+                    di = di + 1;
+                }
+                switch instrs[i] {
+                    case.SetField(_, siteObj, siteField, _):
+                    if siteObj == obj && siteField == field {
+                        sites = sites + 1;
+                    }
+                    pass;
+                    case.SetFieldByName(_, siteObj2, siteName, _):
+                    if siteObj2 == obj && (!d.fieldIndex.has(siteName) || (d.fieldIndex.get(siteName) as Int) == field) {
+                        sites = sites + 1;
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+                let exempt = b == bi && i == ii;
+                switch instrs[i] {
+                    case.Release(_, relObj, relLocal):
+                    if relObj == obj && !relLocal {
+                        exempt = true;
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+                if !exempt {
+                    let reads: Array<Int> = [];
+                    instrReads(instrs[i], reads);
+                    let r = 0;
+                    while r < reads.length() {
+                        if reads[r] == obj {
+                            return false;
+                        }
+                        r = r + 1;
+                    }
+                }
+                i = i + 1;
+            }
+            let termReadList: Array<Int> = [];
+            termReads(f.blocks[b].term, termReadList);
+            let tr = 0;
+            while tr < termReadList.length() {
+                if termReadList[tr] == obj {
+                    return false;
+                }
+                tr = tr + 1;
+            }
+            b = b + 1;
+        }
+        return writes == 1 && writeBlock == 0 && sites == 1;
+    }
+
+    fn planFreshFieldStore(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int, field: Int, value: Int): Void {
+        let plan = plans[bi];
         if ii < 2 || plan[ii - 1] != ARC_MOVE || plan[ii - 2] != ARC_CALL ||
         obj < f.params.length() || obj >= f.locals.length() || value < 0 || value >= f.locals.length() ||
-        !this.ownsObjectLocal(value) || !this.receiverUnescapedBeforeStore(f, ii, obj) {
+        !this.ownsObjectLocal(value) ||
+        (bi == 0 && !this.receiverUnescapedBeforeStore(f, ii, obj)) {
             return;
         }
-        let instrs = f.blocks[0].instrs;
+        let instrs = f.blocks[bi].instrs;
         switch instrs[ii - 1] {
             case.Copy(_, dst, _):
             if dst != value {
@@ -3309,7 +3475,10 @@ class Emitter {
             }
             j = j + 1;
         }
-        if this.deferBodies.length() == 0 && f.blocks.length() != 1 && !this.fieldStoreReleaseProven(f, ii, obj) {
+        if bi > 0 && !this.laterStoreProven(f, bi, ii, obj, field, d) {
+            return;
+        }
+        if this.deferBodies.length() == 0 && f.blocks.length() != 1 && !this.fieldStoreReleaseProven(f, bi, ii, obj) {
             return;
         }
         // With defers the exit cleanup after the drain is the receiver release; lowered return and throw paths carry no swept Release.
@@ -3318,9 +3487,15 @@ class Emitter {
         }
         // A read before the store could escape a filled receiver; reads after it cannot change the proven-null field.
         let ci = this.m.classIndex.get(d.name) as Int;
+        let root = f.blocks[0].instrs;
+        let rootPlan = plans[0];
+        let limit = root.length();
+        if bi == 0 {
+            limit = ii - 2;
+        }
         j = 0;
-        while j < ii - 2 {
-            switch instrs[j] {
+        while j < limit {
+            switch root[j] {
                 case.ObjNew(_, dst, klass, size):
                 if klass == ci && size == 16 + d.fields.length() * 8 {
                     if dst == obj {
@@ -3330,13 +3505,13 @@ class Emitter {
                         plan[ii] = ARC_FIELD_STORE;
                         return;
                     }
-                    if j + 1 < ii - 2 && (plan[j + 1] == ARC_NONE || plan[j + 1] == ARC_MOVE) && this.isSingleUseTemp(f, dst) {
-                        switch instrs[j + 1] {
+                    if j + 1 < limit && (rootPlan[j + 1] == ARC_NONE || rootPlan[j + 1] == ARC_MOVE) && this.isSingleUseTemp(f, dst) {
+                        switch root[j + 1] {
                             case.Copy(_, receiver, src):
                             if receiver == obj && src == dst &&
                             lirTypeTag(this.localTy(f, src)) == TAG_OBJ && objNameOf(this.localTy(f, src)) == d.name &&
                             this.planObjectMove(f, 0, j + 1, receiver, src, false) == ARC_MOVE {
-                                plan[j + 1] = ARC_MOVE;
+                                rootPlan[j + 1] = ARC_MOVE;
                                 if !this.ownsObjectLocal(receiver) {
                                     this.objectDrops.push(receiver);
                                 }
@@ -3358,29 +3533,30 @@ class Emitter {
     }
 
     fn planFieldStores(f: Function, plans: Array<Array<Int>>): Void {
-        // Stores plan only in block 0; multi-block admission is proven per store in planFreshFieldStore.
-        if f.blocks.length() == 0 {
-            return;
-        }
-        let instrs = f.blocks[0].instrs;
-        let i = 0;
-        while i < instrs.length() && !this.failed {
-            switch instrs[i] {
-                case.SetField(_, obj, field, value):
-                this.planFreshFieldStore(f, plans[0], i, obj, field, value);
-                pass;
-                case.SetFieldByName(_, obj, name, value):
-                if this.checkLocal(f, obj, "SetFieldByName obj") {
-                    let d = this.classOfLocal(f, obj, "SetFieldByName");
-                    if d != null {
-                        this.planFreshFieldStore(f, plans[0], i, obj, this.fieldIndexOf(d as ClassDesc, name, "SetFieldByName"), value);
+        // Later-block admission is proven per store in planFreshFieldStore.
+        let b = 0;
+        while b < f.blocks.length() && !this.failed {
+            let instrs = f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() && !this.failed {
+                switch instrs[i] {
+                    case.SetField(_, obj, field, value):
+                    this.planFreshFieldStore(f, plans, b, i, obj, field, value);
+                    pass;
+                    case.SetFieldByName(_, obj, name, value):
+                    if this.checkLocal(f, obj, "SetFieldByName obj") {
+                        let d = this.classOfLocal(f, obj, "SetFieldByName");
+                        if d != null {
+                            this.planFreshFieldStore(f, plans, b, i, obj, this.fieldIndexOf(d as ClassDesc, name, "SetFieldByName"), value);
+                        }
                     }
+                    pass;
+                    default:
+                    pass;
                 }
-                pass;
-                default:
-                pass;
+                i = i + 1;
             }
-            i = i + 1;
+            b = b + 1;
         }
     }
 

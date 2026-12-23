@@ -120,6 +120,31 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
             "  Call span=0..0 dsts=[] err=- target=Fn(7) args=[%2]\n  Copy span=0..0 dst=%2 src=%1\n"));
             assert(!secondWrite.ok && secondWrite.error.contains("E108"), name + " rejects a second receiver write");
     }
+    if name == "arc_field_store_branch" {
+        let direct = text.replace("  ObjNew span=0..0 dst=%1 class=1 size=24\n  Copy span=0..0 dst=%2 src=%1\n",
+            "  ObjNew span=0..0 dst=%2 class=1 size=24\n");
+            let escaped = emitDumpText(direct.replace("  SetFieldByName span=0..0 obj=%2 field=f value=%5\n",
+                "  Call span=0..0 dsts=[] err=- target=Fn(4) args=[%2]\n  SetFieldByName span=0..0 obj=%2 field=f value=%5\n"));
+                assert(!escaped.ok && escaped.error.contains("E108: codegen: deferred instruction SetField"), name + " rejects an escaped receiver");
+                let secondSite = emitDumpText(direct.replace(" block 3:\n  term Br 1\n",
+                    " block 3:\n  SetFieldByName span=0..0 obj=%2 field=f value=%5\n  term Br 1\n"));
+                    assert(!secondSite.ok && secondSite.error.contains("E108: codegen: deferred instruction SetField"), name + " rejects a second store site");
+    }
+    if name == "arc_field_store_checked_success" {
+        let shared = emitDumpText(text.replace("  Release span=0..0 obj=%6 local=false\n  term Br 3\n",
+            "  Release span=0..0 obj=%6 local=false\n  term Br 1\n"));
+            assert(!shared.ok, name + " rejects a non-exclusive success block");
+    }
+    if name == "arc_field_store_catch" {
+        let shared = emitDumpText(text.replace("  Release span=0..0 obj=%7 local=false\n  term Br 3\n",
+            "  Release span=0..0 obj=%7 local=false\n  term Br 2\n"));
+            assert(!shared.ok, name + " rejects a multi-incoming catch block");
+            let direct = text.replace("  ObjNew span=0..0 dst=%0 class=1 size=24\n  Copy span=0..0 dst=%1 src=%0\n",
+                "  ObjNew span=0..0 dst=%1 class=1 size=24\n");
+                let secondSite = emitDumpText(direct.replace("  SetFieldByName span=0..0 obj=%1 field=f value=%10\n",
+                    "  SetFieldByName span=0..0 obj=%1 field=f value=%10\n  SetFieldByName span=0..0 obj=%1 field=f value=%10\n"));
+                    assert(!secondSite.ok && secondSite.error.contains("E108: codegen: deferred instruction SetField"), name + " rejects a second store site");
+    }
     if name == "arc_field_load_param" {
         let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%2 src=%1\n", ""));
         assert(!noMove.ok && noMove.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects a load temp with no move copy");
@@ -242,6 +267,9 @@ test fn corpusEmitsAllCases() {
         "arc_field_store_multiblock_checked",
         "arc_field_store_multiblock_branch_return",
         "arc_field_store_multiblock_cleanup",
+        "arc_field_store_branch",
+        "arc_field_store_checked_success",
+        "arc_field_store_catch",
         "arc_field_load_param",
         "arc_field_load_tracked",
         "arc_field_load_return",

@@ -157,7 +157,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Concat | R | landed (`rnx_string_concat`) |
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
-| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; heap stores admit in defer functions under the same fresh receiver rules when no defer body reads or writes the receiver or the incoming source, and in non-defer multi-block functions under the release-proof rules below; other heap stores deferred |
+| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; heap stores admit in defer functions under the same fresh receiver rules when no defer body reads or writes the receiver or the incoming source, and in non-defer multi-block functions under the release-proof rules below, and in later blocks with a single incoming edge outside any cycle under the rules below; other heap stores deferred |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
 | EnumNew, StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
@@ -503,7 +503,35 @@ ELF `section` and power-of-two `align` are honored.
    those releases (the premature holder family), so the expectations
    follow the LIR ordering. The cleanup case traces the same in both:
    the receiver stays alive through the loop and drops at the return.
-   Stores outside block 0 remain loud.
+   Stores outside block 0 were loud until the later-block admission below.
+
+    A concrete object store also admits in a later block B under the
+    same fresh receiver rules (one receiver write in block 0, direct or
+    through one adjacent move, destructor field drop), when B has a
+    single incoming edge, B is outside any cycle, exactly one store
+    site for that field sits in the function, and no instruction or
+    terminator outside B, the store itself, and non-local releases
+    reads the receiver anywhere in the function. No release of the
+    receiver may sit in a block that can reach B, or in B before the
+    store. The release path follows the multi-block rules above: an
+    explicit swept release after the store, or the `Ret`/`Throw` exit
+    cleanup. The planner sees successors through `termTargets` and
+    derives predecessors, ancestors, and cycles from them; it imports
+    no dominator facts. The `arc_field_store_branch`,
+    `arc_field_store_checked_success` and `arc_field_store_catch`
+    cases cover a store in an if branch (taken and skipped), in an
+    exclusive checked-success block, and in a catch block, with the
+    receiver written in block 0 in each case. Stock traces match the
+    swept order in all three: a skipped branch leaves the field null
+    and drops only the holder, a taken branch publishes the value,
+    and the catch store survives to the join cleanup. Loop-body
+    stores stay loud: a second iteration would rewrite a non-null
+    field, and the cycle check rejects the block even though the
+    backend release-old counts trace clean. Two store sites for one
+    field stay loud even in exclusive branches, because the planner
+    cannot prove the sites mutually exclusive. Stores after an
+    early-return guard fall under the same single-incoming rule when
+    their block qualifies; multi-incoming store blocks stay loud.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
