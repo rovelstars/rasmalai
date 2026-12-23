@@ -128,7 +128,9 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   struct-versus-opaque rank reader), static no-self method
   lowering, and the oracle call rendering (impl-trait qualified
   calls with trait-path normalization, impl/fn type-split
-  turbofish, owner-segment dedup). The reader slice lands the
+  turbofish, owner-segment dedup, and the full `call_path`
+  branch chain: routed, external-crate, and canonical local def
+  paths). The reader slice lands the
   remaining hint readers: the `enumFor` rust-leaf hint branch,
   the opaque path find hint branch (`findOpaquePathHitHintOf`),
   the identity chain (`rustTypeIdentityMatchesOf`,
@@ -1146,6 +1148,47 @@ the JIT worker (see Deviations). The file now carries 184 tests and
 the rustdep suite 467. Perf bytes are unchanged at 1186513 and
 220521.
 
+The call-path and fallthrough slice extends the probe with
+`callrouted`, `callexternal`, `callcanon`, `shapejoinext`, and
+`ownemptydef` (113 mirrored fixtures, all byte-identical), with
+dumps in `target/abi26-out/evidence-oracle/` (the 5 new cases) and
+`target/abi26-out/evidence-rnx/` (all 113); the 108 prior fixture
+dumps regenerate byte-identical against the untouched
+`target/abi25-out/` baseline. The slice lands the oracle
+`call_path` builder at the fn-emission site, replacing the
+narrowed `crate::<module>[::<owner>]` construction: the routed
+branch (the `crate::` join of the routed path minus the trailing
+name), the external-crate branch (the crate name plus the
+definition path outside `$external`, popping the owner-method
+name and pushing the free-function name), and the local branches
+(the module plus the clean definition path with the module-equal
+first segment skipped, for both free functions and methods that
+carry an item id). The oracle `call_path` test assertions port
+one-to-one, emission included. The shaped site gains the oracle's
+plain-join fallthrough for external entries: an external shaped
+entry that hits none of the lookup, single-segment, and
+external-multi arms registers the joined clean parts instead of
+the `itemPubPaths` form, which carried the def-last uppercase
+rewrite (`shapejoinext` pins the divergence). The owner-site
+alias arm gains the non-empty shape-definition guard the
+oracle's `last().is_some_and()` condition implies, so an owner
+entry whose defined record carries an empty definition path stays
+on the plain path arm instead of routing through the aliased arm
+(`ownemptydef` pins the divergence; the ref-site alias arm needs
+no guard because its by-id lookup requires an alias re-export
+entry, which only non-empty definition paths produce). Ported
+`#[cfg(test)]` cases added to `tests/abi.rnx`: the canonical
+re-export call path with its emission assertion, the routed
+owner-method call path, the shaped plain-join registration, and
+the owner alias-arm guard (the Rust suite has no direct test for
+the fallthrough or the guard, so these are port-side additions in
+the Rust test shape, the gate-slice precedent). Pre-fix evidence
+lives in `target/abi26-out/scratch/prefix-evidence/` (HEAD
+`abi.rnx` under the new harness): each landed item shows its
+pre-fix divergence there. The file now carries 188 tests and the
+rustdep suite 471. Perf bytes are unchanged at 1186513 and
+220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1468,10 +1511,6 @@ Deferred to later Phase 7 slices, with their tests:
   shaped pass carries no twin gate (all-public
   ext-candidate items never reach the rnx shaped pass as harvest
   entries, so the twin is unobservable in fixtures there), the
-  shaped site carries no plain join arm for external entries (an
-  external shaped entry that hits none of the lookup, single-segment,
-  and external-multi arms keeps the `itemPubPaths` form instead of
-  the oracle's joined form), the
   exact-key lookup branch is unreachable through registration
   (the from-config pre-insert registers the same key first), the
   owner-pass known-struct/known-enum skip keeps its name-keyed
@@ -1642,14 +1681,6 @@ Deferred to later Phase 7 slices, with their tests:
   the oracle byte for byte (`mediaskipowner`). The root cause stays
   in the compiler/runtime territory; this is the port-side
   workaround, same family as the two defects above.
-- The generic monomorph lowering builds its call path as
-  `crate::<module>[::<owner>]` only; the oracle's `call_path`
-  routed-path branch (the `crate::` join of the routed path minus
-  the trailing name) and its external-crate branch (the crate name
-  plus the definition path outside `$external`) stay unported,
-  along with the three `call_path` oracle tests. A routed generic
-  monomorph would lower a different call path than the oracle on
-  this narrowing.
 - The shim-import merge inside `requests_from_config` (`shim.rs`
   is a separate module outside the three 7b files) and the three
   `graph.rs` shim signature tests. Measurable effect: descriptor

@@ -38,6 +38,7 @@ import {
     TaggedVariant,
     TypeIndexes,
     callbackTypeOf,
+    callPathOf,
     collectEnums,
     collectOpaques,
     collectStructs,
@@ -3482,4 +3483,66 @@ test fn mediaStateSkipsTheOwnerSite() {
     assert(collect.unsupported[0].name == "Queue", "queue named");
     assert(collect.unsupported[0].reason == "stateful Rust type needs an explicit handle model", "stateful reason: " + collect.unsupported[0].reason);
     assert(collect.opaques.sortedKeys().length() == 0, "no opaque: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn freeFunctionCallPathPrefersTheCanonicalReexportPath() {
+    let function = item("browser_supported", "", "", RustItemKind.Function);
+    function.typedSignature = sig([], RnxTy.I32);
+    function.rustDefPath = ["util", "browser_supported"];
+    assert(callPathOf("wgpu", function) == "crate::wgpu::util", "canonical reexport call path: " + callPathOf("wgpu", function));
+    let pair = lowerItemsWithPromise("wgpu", [function], [], null, false);
+    let found = false;
+    let fi = 0;
+    while fi < pair.fns.length() {
+        if pair.fns[fi].bridgeCode.contains("crate::wgpu::util::browser_supported") {
+            found = true;
+        }
+        fi = fi + 1;
+    }
+    assert(found, "emitted call keeps the canonical reexport path");
+}
+
+test fn routedOwnerMethodCallPathExcludesTheMethodName() {
+    let method = item("from_comma_list", "", "", RustItemKind.Method);
+    method.typedSignature = sig([], RnxTy.I32);
+    method.owner = "Backends";
+    method.routedPath = ["wgpu", "Backends"];
+    assert(callPathOf("wgpu", method) == "crate::wgpu::Backends", "routed owner method call path: " + callPathOf("wgpu", method));
+    let function = item("browser_supported", "", "", RustItemKind.Function);
+    function.typedSignature = sig([], RnxTy.I32);
+    function.routedPath = ["wgpu", "util", "browser_supported"];
+    assert(callPathOf("wgpu", function) == "crate::wgpu::util", "routed free function call path: " + callPathOf("wgpu", function));
+}
+
+test fn externalShapedFallthroughKeepsThePlainJoinPath() {
+    let token = item("Token", "", "", RustItemKind.Struct);
+    token.path = ["Token"];
+    token.rustDefPath = ["$external", "probe", "TokenKind"];
+    token.itemId = "0:97";
+    token.shape = TypeShape.Struct([], [], false);
+    token.reachable = true;
+    let collect = collectOpaques("probe", [token], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    let keys = collect.opaques.sortedKeys();
+    assert(keys.length() == 1, "one opaque: " + keys.join(", "));
+    let info = collect.opaques.get("Token") as OpaqueInfo;
+    assert(info.rustPath == "probe::Token", "plain join path: " + info.rustPath);
+    assert(info.modulePath.join("::") == "probe::Token", "clean module path: " + info.modulePath.join("::"));
+}
+
+test fn ownerAliasArmNeedsANonEmptyShapeDefPath() {
+    let widget = item("Widget", "", "", RustItemKind.Struct);
+    widget.path = ["Widget"];
+    widget.itemId = "0:50";
+    widget.shape = TypeShape.Struct([], [], true);
+    widget.reachable = true;
+    let make = item("make", "", "", RustItemKind.Method);
+    make.owner = "Widget";
+    make.ownerId = "0:50";
+    let collect = collectOpaques("probe", [widget, make], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    let keys = collect.opaques.sortedKeys();
+    assert(keys.length() == 1, "one opaque: " + keys.join(", "));
+    let info = collect.opaques.get("Widget") as OpaqueInfo;
+    assert(info.rnxName == "Widget", "owner name kept: " + info.rnxName);
+    assert(info.rustPath == "crate::probe::Widget", "def path kept: " + info.rustPath);
+    assert(info.modulePath.join("::") == "probe::Widget", "module path kept: " + info.modulePath.join("::"));
 }

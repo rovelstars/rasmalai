@@ -1173,6 +1173,105 @@ fn qualifiedRustPath(modulePath: Array<String>, name: String): String {
     return "crate::" + modulePath.join("::") + "::" + name;
 }
 
+fn callPathOf(module: String, item: RustItem): String {
+    if item.routedPath.length() != 0 {
+        let path = copyList(item.routedPath);
+        if path.length() != 0 && path[path.length() - 1] == item.name {
+            let trimmed: Array<String> = [];
+            let ti = 0;
+            while ti < path.length() - 1 {
+                trimmed.push(path[ti]);
+                ti = ti + 1;
+            }
+            path = trimmed;
+        }
+        return "crate::" + path.join("::");
+    }
+    let extCrate = itemExternalCrate(item);
+    if extCrate != null {
+        let path: Array<String> = [];
+        let di = 2;
+        while di < item.rustDefPath.length() {
+            let part = item.rustDefPath[di];
+            if part != EXTERNAL_PREFIX {
+                path.push(part);
+            }
+            di = di + 1;
+        }
+        if item.owner != null {
+            if path.length() != 0 && path[path.length() - 1] == item.name {
+                let trimmed: Array<String> = [];
+                let ti = 0;
+                while ti < path.length() - 1 {
+                    trimmed.push(path[ti]);
+                    ti = ti + 1;
+                }
+                path = trimmed;
+            }
+        } else if path.length() == 0 || path[path.length() - 1] != item.name {
+            path.push(item.name);
+        }
+        return extCrate + "::" + path.join("::");
+    }
+    let segments: Array<String> = ["crate"];
+    if item.owner == null && item.rustDefPath.length() != 0 {
+        let path = copyList(item.rustDefPath);
+        if path.length() != 0 && path[path.length() - 1] == item.name {
+            let trimmed: Array<String> = [];
+            let ti = 0;
+            while ti < path.length() - 1 {
+                trimmed.push(path[ti]);
+                ti = ti + 1;
+            }
+            path = trimmed;
+        }
+        segments.push(module);
+        let cleaned = cleanPathList(path);
+        let ci = 0;
+        while ci < cleaned.length() {
+            if ci != 0 || cleaned[ci] != module {
+                segments.push(cleaned[ci]);
+            }
+            ci = ci + 1;
+        }
+    } else if item.owner != null && item.rustDefPath.length() != 0 && item.itemId.length() != 0 {
+        segments.push(module);
+        let path = copyList(item.rustDefPath);
+        if path.length() != 0 && path[path.length() - 1] == item.name {
+            let trimmed: Array<String> = [];
+            let ti = 0;
+            while ti < path.length() - 1 {
+                trimmed.push(path[ti]);
+                ti = ti + 1;
+            }
+            path = trimmed;
+        }
+        let cleaned = cleanPathList(path);
+        let ci = 0;
+        while ci < cleaned.length() {
+            if ci != 0 || cleaned[ci] != module {
+                segments.push(cleaned[ci]);
+            }
+            ci = ci + 1;
+        }
+        return segments.join("::");
+    } else {
+        let ms = moduleSegmentsFor(module, item);
+        let mi = 0;
+        while mi < ms.length() {
+            segments.push(ms[mi]);
+            mi = mi + 1;
+        }
+    }
+    if item.owner != null {
+        let lastSeg: String = segments.length() != 0? segments[segments.length() - 1]: "";
+        if lastSeg != item.owner {
+            segments.push(item.owner as String);
+        }
+    }
+    return segments.join("::");
+}
+
 export class TypeIndexes {
     let structs: Map<String, StructInfo>;
     let enums: Map<String, EnumInfo>;
@@ -7879,6 +7978,12 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                     normalRustPath = defining + "::" + cleanPartsNormal.join("::");
                 } else if shapedMulti != null {
                     normalRustPath = shapedMulti as String;
+                } else if gateExternal {
+                    let joinParts = copyList(cleanPartsNormal);
+                    if joinParts.length() == 0 || joinParts[joinParts.length() - 1] != item.name {
+                        joinParts.push(item.name);
+                    }
+                    normalRustPath = joinParts.join("::");
                 } else {
                     normalRustPath = shapedPaths.rustPath;
                 }
@@ -8034,7 +8139,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         let ownerShapeLast = lastOfList(ownerShapeDef);
         let ownerPathLast = lastOfList(ownerPath);
         let ownerPathEndsAlias = !ownerExternal && ownerPathLast.length() != 0 && ownerPathLast != owner && ownerPathLast.charCodeAt(0) >= 65 && ownerPathLast.charCodeAt(0) <= 90;
-        let aliasedOwner = !ownerExternal && byIdRec != null && ownerShapeLast != owner;
+        let aliasedOwner = !ownerExternal && byIdRec != null && ownerShapeDef.length() != 0 && ownerShapeLast != owner;
         let useShapeOwner = ownerPathEndsAlias && byIdRec == null && ownerShapeLast == owner;
         if ownerPathEndsAlias && byIdRec == null && ownerShapeLast != owner {
             continue;
@@ -12508,19 +12613,7 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
     } else {
         alias = "rust" + capitalizeWord(rnxName);
     }
-    let callPathParts: Array<String> = ["crate"];
-    let ci = 0;
-    while ci < segments.length() {
-        callPathParts.push(segments[ci]);
-        ci = ci + 1;
-    }
-    if ownerName != null {
-        let lastSeg: String? = callPathParts.length() != 0? callPathParts[callPathParts.length() - 1]: null;
-        if lastSeg != ownerName {
-            callPathParts.push(ownerName as String);
-        }
-    }
-    let base = callPathParts.join("::");
+    let base = callPathOf(module, item);
     let split = item.typeParams.length() < monomorphTypes.length()? item.typeParams.length(): monomorphTypes.length();
     let implTypes: Array<String> = [];
     let ti = 0;

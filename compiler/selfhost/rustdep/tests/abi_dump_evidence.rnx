@@ -1976,7 +1976,11 @@ fn cat3CasesFor(which: String): Array<String> {
         caller.rustDefPath = ["beta", "Widget", "use_mode"];
         out.push(cat3ModuleDump("hintenumnohint", "alpha", [widget, sub, other, caller], [], [], null));
     } else {
-        return cat3BorrowGateCasesFor(which);
+        let borrow = cat3BorrowGateCasesFor(which);
+        if borrow.length() != 0 {
+            return borrow;
+        }
+        return cat3CallPathCasesFor(which);
     }
     return out;
 }
@@ -2557,12 +2561,51 @@ fn cat3BorrowGateCasesFor(which: String): Array<String> {
     return out;
 }
 
+fn cat3CallPathCasesFor(which: String): Array<String> {
+    let out: Array<String> = [];
+    if which == "callrouted" {
+        let routedFn = item("browser_supported", "", "", RustItemKind.Function, null, sig([], RnxTy.I32));
+        routedFn.reachable = true;
+        routedFn.routedPath = ["wgpu", "util", "browser_supported"];
+        out.push(cat3ModuleDump("callrouted", "wgpu", [routedFn], [], [], null));
+    } else if which == "callexternal" {
+        let extFn = item("browser_supported", "", "", RustItemKind.Function, null, sig([], RnxTy.I32));
+        extFn.reachable = true;
+        extFn.rustDefPath = ["$external", "ext_crate", "util"];
+        out.push(cat3ModuleDump("callexternal", "probe", [extFn], [], [], null));
+    } else if which == "callcanon" {
+        let canonFn = item("browser_supported", "", "", RustItemKind.Function, null, sig([], RnxTy.I32));
+        canonFn.reachable = true;
+        canonFn.rustDefPath = ["util", "browser_supported"];
+        out.push(cat3ModuleDump("callcanon", "wgpu", [canonFn], [], [], null));
+    } else if which == "shapejoinext" {
+        let token = item("Token", "", "", RustItemKind.Struct, null, null);
+        token.path = ["Token"];
+        token.rustDefPath = ["$external", "probe", "TokenKind"];
+        token.itemId = "0:97";
+        token.shape = TypeShape.Struct([], [], false);
+        token.reachable = true;
+        out.push(cat3CollectDump("shapejoinext", "probe", [token], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null));
+    } else if which == "ownemptydef" {
+        let widget = item("Widget", "", "", RustItemKind.Struct, null, null);
+        widget.path = ["Widget"];
+        widget.itemId = "0:50";
+        widget.shape = TypeShape.Struct([], [], true);
+        widget.reachable = true;
+        let make = item("make", "", "", RustItemKind.Method, "Widget", sig([], named("String")));
+        make.reachable = true;
+        make.ownerId = "0:50";
+        out.push(cat3CollectDump("ownemptydef", "probe", [widget, make], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null));
+    }
+    return out;
+}
+
 test fn cat3AbiDumpEvidence() {
     let dir = Env.get("RNX_CAT3_DUMP_DIR");
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep", "shapenreach", "ownnonopaque", "ownplatlocal", "ownplatext", "ownstdwrap", "owntwinexempt", "extlife", "ctorreg", "ctorunreach", "extcandreg", "extcandctor", "extstdwrap", "extplatshaped", "shapplatlocal", "shapetwin", "shapecrate", "extstdpre", "shapeskipname", "ownrefdrop", "extlocalcanon", "extaliasreexport", "aliasendskip", "aliasendsuse", "seedskipshaped", "mediaskipowner", "segextname", "valshapeu"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep", "shapenreach", "ownnonopaque", "ownplatlocal", "ownplatext", "ownstdwrap", "owntwinexempt", "extlife", "ctorreg", "ctorunreach", "extcandreg", "extcandctor", "extstdwrap", "extplatshaped", "shapplatlocal", "shapetwin", "shapecrate", "extstdpre", "shapeskipname", "ownrefdrop", "extlocalcanon", "extaliasreexport", "aliasendskip", "aliasendsuse", "seedskipshaped", "mediaskipowner", "segextname", "valshapeu", "callrouted", "callexternal", "callcanon", "shapejoinext", "ownemptydef"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);
