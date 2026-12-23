@@ -6283,6 +6283,38 @@ fn isExtOpaqueCandidateItem(item: RustItem, ownerCtorNames: Set<String>, structs
     return tparams.length() == 0 && item.genericLifetimes == 0 && !hasPlatformImpl(item) && !structs.has(item.name) && !enums.has(item.name);
 }
 
+fn isGenericItemItem(item: RustItem): Bool {
+    if item.implTrait != null {
+        return true;
+    }
+    if item.typeParams.length() != 0 || item.genericLifetimes > 0 {
+        return true;
+    }
+    if item.shape == null {
+        return false;
+    }
+    let shape = item.shape as TypeShape;
+    let tag = shapeTagOf(shape);
+    if tag != 0 && tag != 2 {
+        return false;
+    }
+    return shapeTypeParamsOf(shape).length() != 0;
+}
+
+fn extLifetimeOpaqueItem(item: RustItem): Bool {
+    if itemExternalCrate(item) == null {
+        return false;
+    }
+    if item.typeParams.length() != 0 {
+        return false;
+    }
+    if item.shape == null {
+        return false;
+    }
+    let shape = item.shape as TypeShape;
+    return shapeTagOf(shape) == 0 && shapeTypeParamsOf(shape).length() == 0 && !shapeAllPublicOf(shape);
+}
+
 fn shapeDefPathFor(name: String, strict: Map<String, Array<String>>, anyMap: Map<String, Array<String>>): Array<String> {
     let hit = strict.get(name);
     if hit != null {
@@ -7511,6 +7543,9 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         let item = items[ii];
         ii = ii + 1;
         if item.shape != null && shapeTagOf(item.shape as TypeShape) == 0 && !shapeAllPublicOf(item.shape as TypeShape) {
+            if isGenericItemItem(item) && !extLifetimeOpaqueItem(item) {
+                continue;
+            }
             if genericParams.has(item.name) {
                 continue;
             }
@@ -7690,14 +7725,10 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         if item.owner == null {
             continue;
         }
+        if !item.reachable {
+            continue;
+        }
         let owner = item.owner as String;
-        if genericParams.has(owner) {
-            continue;
-        }
-        if !traitBoundNames.has(owner) && owner.length() == 1 && owner.charCodeAt(0) >= 65 && owner.charCodeAt(0) <= 90 {
-            unsupported.push(new AbiUnsupportedItem([module], owner, "opaque type cannot be named in generated Rust: unbound generic parameter `" + owner + "`"));
-            continue;
-        }
         let ownerId = item.ownerId != null? item.ownerId as String: "";
         let byIdRec: AbiDefinedRec? = null;
         if ownerId.length() != 0 {
@@ -7721,6 +7752,46 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             ownerShapeDef = idHit != null? idHit as Array<String>: shapeDefPathFor(owner, shapeDefStrict, shapeDefAny);
         }
         let ownerRouted = routedPathFor(items, owner);
+        let ownerExtHit: String? = null;
+        if ownerExternal && externals != null {
+            let oexHit = externals as Map<String, String>;
+            let oexDirect = oexHit.get(owner);
+            if oexDirect != null {
+                ownerExtHit = oexDirect;
+            } else {
+                let oexSuffix: String? = null;
+                let oexCount = 0;
+                let oei = 0;
+                while oei < extKeyList.length() {
+                    let oek = extKeyList[oei];
+                    oei = oei + 1;
+                    if oek.length() > owner.length() && oek.endsWith(owner) {
+                        let oeh = oexHit.get(oek);
+                        if oeh != null {
+                            oexCount = oexCount + 1;
+                            oexSuffix = oeh;
+                        }
+                    }
+                }
+                if oexCount == 1 {
+                    ownerExtHit = oexSuffix;
+                }
+            }
+        }
+        let ownerBitflagsIter: Bool = ownerExternal && (owner == "Iter" || owner == "IterNames") && ownerPath.length() >= 2 && ownerPath[0] == "bitflags" && ownerPath[1] == "iter";
+        let ownerFirstSeg: String = ownerPath.length() != 0? ownerPath[0]: "";
+        let ownerPublicStdPath: Bool = ownerExternal && (ownerFirstSeg == "core" || ownerFirstSeg == "std" || ownerFirstSeg == "alloc");
+        if ownerExternal && !mergedExtOpaques.has(owner) && !routedNames.has(owner) && ownerExtHit == null && ownerPath.length() > 2 && !ownerBitflagsIter && !ownerPublicStdPath {
+            abiLoudDropPush(module, owner, abiExemptHit(owner, exemptUnion, hints), shapedAny.has(owner), anyRnxNamePrefixHitStruct(structs, owner) || anyRnxNamePrefixHitEnum(enums, owner), ownerNames, byValueNames, unsupported, "external type has a deep definition path and cannot be named as an opaque class");
+            continue;
+        }
+        if genericParams.has(owner) {
+            continue;
+        }
+        if !traitBoundNames.has(owner) && owner.length() == 1 && owner.charCodeAt(0) >= 65 && owner.charCodeAt(0) <= 90 {
+            unsupported.push(new AbiUnsupportedItem([module], owner, "opaque type cannot be named in generated Rust: unbound generic parameter `" + owner + "`"));
+            continue;
+        }
         let ownerIdentity: String? = ownerId.length() != 0? itemPublicRustPaths.get(ownerId): null;
         let ownerTwin = firstTwinRustPathOf(abiTwinCandidatesOf(ownerIdentity, ownerPath, ownerRouted, ownerShapeDef, aliasPaths.get(owner)), structs, enums, seedIndexes);
         if ownerTwin != null && !appliedStaticOwners.has(owner) {
@@ -7857,32 +7928,6 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         }
         let armBorrowerOwner: Array<String> = refPaths.get(owner) != null? refPaths.get(owner) as Array<String>: item.path;
         let armResultOwner = abiBorrowerArm(module, ownerShapeDef, armBorrowerOwner, ownerPath.length(), moduleRoutedRoots, abiRoots);
-        let ownerExtHit: String? = null;
-        if ownerExternal && externals != null {
-            let oexHit = externals as Map<String, String>;
-            let oexDirect = oexHit.get(owner);
-            if oexDirect != null {
-                ownerExtHit = oexDirect;
-            } else {
-                let oexSuffix: String? = null;
-                let oexCount = 0;
-                let oei = 0;
-                while oei < extKeyList.length() {
-                    let oek = extKeyList[oei];
-                    oei = oei + 1;
-                    if oek.length() > owner.length() && oek.endsWith(owner) {
-                        let oeh = oexHit.get(oek);
-                        if oeh != null {
-                            oexCount = oexCount + 1;
-                            oexSuffix = oeh;
-                        }
-                    }
-                }
-                if oexCount == 1 {
-                    ownerExtHit = oexSuffix;
-                }
-            }
-        }
         let ownerMulti: String? = null;
         if ownerExternal && ownerExtHit == null {
             ownerMulti = abiExternalMultiRustPath(module, owner, rustParts, cleanParts, armBorrowerOwner, ownerShapeDef, byIdRec == null, rawRootsInstalled, moduleRoutedRoots, abiRoots, "");

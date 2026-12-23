@@ -2824,6 +2824,54 @@ test fn nonMethodOwnerPushRegistersOwnerKey() {
     assert(collect.opaqueById.get(tupleKey2("0:71", "")) == "Line", "by-id key value");
 }
 
+test fn standaloneGenericShapedItemIsNotRegistered() {
+    let line = item("Line", "", "", RustItemKind.Struct);
+    line.path = ["probe::Line"];
+    line.rustDefPath = ["probe::Line"];
+    line.shape = TypeShape.Struct(["T"], [], false);
+    let collect = collectOpaques("probe", [line], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [["f32"]], null, null, null);
+    assert(collect.unsupported.length() == 0, "standalone generic unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(collect.opaques.sortedKeys().join(",") == "", "standalone generic shaped item skipped: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn extLifetimeOpaqueShapedItemStillRegisters() {
+    let line = item("Line", "", "", RustItemKind.Struct);
+    line.rustDefPath = ["$external", "ext_crate", "Line"];
+    line.shape = TypeShape.Struct([], [], false);
+    line.genericLifetimes = 1;
+    let collect = collectOpaques("probe", [line], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.opaques.sortedKeys().join(",") == "Linestatic", "ext-lifetime opaque registered with the lifetime arg suffix: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn unreachableOwnerIsNotRegistered() {
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "Ghost";
+    method.typedSignature = sig([], named("String"));
+    method.reachable = false;
+    let collect = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "unreachable owner unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Ghost"), "unreachable owner not registered");
+}
+
+test fn ownerDeepPathExternalDropIsReported() {
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "DeepHandle";
+    method.path = ["host", "inner", "DeepHandle"];
+    method.typedSignature = sig([], named("String"));
+    let collect = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    let found = false;
+    let ui = 0;
+    while ui < collect.unsupported.length() {
+        let u = collect.unsupported[ui];
+        if u.name == "DeepHandle" && u.reason == "external type has a deep definition path and cannot be named as an opaque class" {
+            found = true;
+        }
+        ui = ui + 1;
+    }
+    assert(found, "owner deep drop: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("DeepHandle"), "DeepHandle not registered");
+}
+
 test fn namedParamWithOpaqueClassTwinEncodesAsHandleNotTagged() {
     let opaques = new Map<String, OpaqueInfo>();
     opaques.set("VelloCpuPaintType", new OpaqueInfo("VelloCpuPaintType", "crate::vello_cpu::PaintType", ["vello_cpu", "PaintType"], "rnx_destroy_PaintType", "rustPaintTypeDestroy", "", false, "VelloCpuPaintType", null, 0, [], [], true));

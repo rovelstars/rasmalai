@@ -978,6 +978,36 @@ the Rust test shape (the gate-slice precedent). The file now carries
 153 tests and the rustdep suite 436. Perf bytes are unchanged at
 1186513 and 220521.
 
+The shaped-skip and owner-gate slice extends the probe with
+`genstandalone`, `ownunreach`, and `owndeep` (81 mirrored fixtures,
+all byte-identical), a copy of the oracle probe crate in
+`target/abi22-out/oracle-probe/`, with dumps in
+`target/abi22-out/evidence-oracle/` (the 3 new cases) and
+`target/abi22-out/evidence-rnx/` (all 81); the 78 prior fixture dumps
+regenerate byte-identical against the untouched `target/abi21-out/`
+baseline. The slice lands the oracle names-harvest generic skip on the
+shaped pass: a generic shaped item (impl trait, type parameters, or
+lifetimes) enters registration only through the ext-lifetime opaque
+exception (external crate, empty item type parameters, empty
+non-public struct shape), exactly as the harvest filters, so a
+standalone generic shaped item stays unregistered while owner- or
+reference-driven generics enter through their own passes unchanged
+(`genericowner` and `genericsuffix` stay byte-identical). The owner
+pass gains the harvest reachable filter and the external deep-path
+loud-drop gate: an unreachable owned item registers nothing, and a
+reachable external owner whose definition path has more than two
+segments, with no merged, routed, or externals lookup hit and no
+bitflags-iter or std-root exemption, takes the `external type has a
+deep definition path and cannot be named as an opaque class` push
+before the generic-parameter skip and the twin gate, matching the
+oracle registration-loop order. Ported `#[cfg(test)]` cases added to
+`tests/abi.rnx`: the standalone generic skip, the ext-lifetime
+exception registration, the unreachable owner skip, and the owner
+deep-path drop (the Rust suite has no direct test for any of these
+arms, so these are port-side additions in the Rust test shape, the
+gate-slice precedent). The file now carries 157 tests and the rustdep
+suite 440. Perf bytes are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1347,12 +1377,21 @@ Deferred to later Phase 7 slices, with their tests:
   only (the oracle passes the full path split, which matters only
   for multi-segment generic args that hit an enum by leaf); the
   generic def entry path for external items uses the item path
-  instead of the oracle's pub-path or external-crate-prefixed form;
-  and the shaped pass delegates standalone generic shaped items to
-  specialization while the oracle's names harvest skips generic
-  items (only ext-lifetime opaque entries and owner/ref-reached
-  generics enter), a divergence the fixtures avoid by keeping
-  generic shapes all-public and reference-driven. The shaped site
+  instead of the oracle's pub-path or external-crate-prefixed form.
+  The shaped pass carries the names-harvest generic skip (a generic
+  shaped item enters registration only through the ext-lifetime
+  opaque exception), and the owner pass carries the harvest
+  reachable filter and the deep-path loud-drop gate. Remaining
+  owner-pass gates the oracle applies that the port owner pass
+  still lacks: the external non-opaque reject, the platform_impl
+  skips, the std-wrapper skip, and the no-shape gate (the shallow
+  gate is dead for owner entries because owner names are always in
+  `entry_names`). The shaped pass still lacks the harvest reachable
+  filter: an unreachable shaped item registers where the oracle
+  drops it; no fixture exercises it. Loop-1 completeness stays
+  deferred: the shaped pass covers only `Struct{all_public:false}`
+  entries and not the oracle's ext-opaque-candidate all-public
+  entries or the `has_local_constructor` entries. The shaped site
   still carries no local-canonical, single-segment, or plain-join
   arm for external entries (abi20 deviation 2, unchanged: not the
   same code site, and the fallback swap risks prior-fixture drift).

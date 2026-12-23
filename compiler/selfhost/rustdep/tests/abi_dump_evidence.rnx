@@ -2305,6 +2305,22 @@ fn cat3BorrowGateCasesFor(which: String): Array<String> {
         method.isGeneric = true;
         method.ownerId = "0:96";
         out.push(cat3CollectDumpWithMonos("specbitflags", "probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, [["String"]]));
+    } else if which == "genstandalone" {
+        let line = item("Line", "", "", RustItemKind.Struct, null, null);
+        line.path = ["probe::Line"];
+        line.rustDefPath = ["probe::Line"];
+        line.shape = TypeShape.Struct(["T"], [], false);
+        line.reachable = true;
+        out.push(cat3CollectDumpWithMonos("genstandalone", "probe", [line], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, [["f32"]]));
+    } else if which == "ownunreach" {
+        let method = item("make", "", "", RustItemKind.Method, "Ghost", sig([], named("String")));
+        method.reachable = false;
+        out.push(cat3CollectDumpWithMonos("ownunreach", "probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
+    } else if which == "owndeep" {
+        let method = item("make", "", "", RustItemKind.Method, "DeepHandle", sig([], named("String")));
+        method.reachable = true;
+        method.path = ["host", "inner", "DeepHandle"];
+        out.push(cat3CollectDumpWithMonos("owndeep", "probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), null, []));
     }
     return out;
 }
@@ -2314,7 +2330,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);
