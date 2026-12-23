@@ -2006,8 +2006,9 @@ pub unsafe extern "C" fn rnx_error_record_release(_handle: i64) -> i64 {
 // the running thread, a signal can only queue work for a later drain on
 // this thread, and ready order is signal order (the hosted seq order
 // for a single owner). Spawn runs its closure to completion inline; the
-// value and outcome tables keep the hosted join shapes. Timers and
-// native futures have no producer here (see __rnx_future_cancel).
+// value and outcome tables keep the hosted join shapes. Native futures
+// have no producer here (see __rnx_future_cancel); timers ride the
+// preview1 monotonic clock and poll_oneoff clock subscriptions.
 
 const SYNC_CELL_CAP: usize = 8192;
 static mut SYNC_CELLS: [(i64, i64, bool); SYNC_CELL_CAP] = [(0, 0, false); SYNC_CELL_CAP];
@@ -2118,20 +2119,24 @@ pub unsafe extern "C" fn __rnx_sched_register(closure: u64) -> i64 {
     sched_register_task(closure, false)
 }
 
-fn sched_signal_task(task: i64, value: u64, err: i64, error: i64) -> i64 {
+fn sched_task_take(task: i64) -> Option<(u64, bool)> {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_TASKS) };
-    let mut found = None;
     for entry in table.iter_mut() {
         if entry.3 && entry.0 == task {
-            found = Some(*entry);
+            let taken = (entry.1, entry.2);
             *entry = (0, 0, false, false);
-            break;
+            return Some(taken);
         }
     }
-    let Some((_, box_ptr, arity3, _)) = found else {
-        return -1;
-    };
-    unsafe { rnx_any_retain(value) };
+    None
+}
+
+fn sched_task_pending(task: i64) -> bool {
+    let table = unsafe { &*core::ptr::addr_of!(SCHED_TASKS) };
+    table.iter().any(|entry| entry.3 && entry.0 == task)
+}
+
+fn sched_ready_push(task: i64, box_ptr: u64, value: u64, err: i64, error: i64, arity3: bool) {
     let len = sched_ready_len();
     if len >= SCHED_READY_CAP {
         fail("scheduler ready table full");
@@ -2139,6 +2144,14 @@ fn sched_signal_task(task: i64, value: u64, err: i64, error: i64) -> i64 {
     let ready = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_READY) };
     ready[len] = (task, box_ptr, value, err, error, arity3);
     unsafe { core::ptr::addr_of_mut!(SCHED_READY_LEN).write(len + 1) };
+}
+
+fn sched_signal_task(task: i64, value: u64, err: i64, error: i64) -> i64 {
+    let Some((box_ptr, arity3)) = sched_task_take(task) else {
+        return -1;
+    };
+    sched_retain_value(value);
+    sched_ready_push(task, box_ptr, value, err, error, arity3);
     0
 }
 
@@ -2150,6 +2163,192 @@ pub unsafe extern "C" fn __rnx_sched_signal(task: i64, value: u64, err: i64) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sched_signal_error(task: i64, value: u64, err: i64, error: i64) -> i64 {
     sched_signal_task(task, value, err, error)
+}
+
+// Timer entries: (id, task_id, seq, value, err, deadline_ns, active).
+// Deadlines ride the raw preview1 monotonic clock (comparisons only, so
+// no anchor is needed) and saturate instead of overflowing: hosted adds
+// a Duration to Instant, which panics past its range, and a saturated
+// deadline simply never becomes due inside any probe-scale wait.
+const SCHED_TIMER_CAP: usize = 1024;
+static mut SCHED_TIMERS: [(i64, i64, u64, u64, i64, u64, bool); SCHED_TIMER_CAP] =
+    [(0, 0, 0, 0, 0, 0, false); SCHED_TIMER_CAP];
+static mut NEXT_TIMER_SEQ: u64 = 1;
+
+fn sched_next_timer_seq() -> u64 {
+    let cell = unsafe { &mut *core::ptr::addr_of_mut!(NEXT_TIMER_SEQ) };
+    let seq = *cell;
+    *cell = seq.wrapping_add(1);
+    seq
+}
+
+// Hosted retain_value (scheduler.rs): boxed words retain through the
+// box cell, raw heap words retain through the header count directly.
+// Wasi strings carry no registry entry, so rnx_any_retain alone would
+// skip a raw String word entirely and the timer would hold a freed
+// payload by promotion time.
+fn sched_retain_value(value: u64) {
+    if any_box_addr(value).is_some() {
+        unsafe { rnx_any_retain(value) };
+    } else if heap_kind(value).is_some() || sched_raw_str(value) {
+        retain(value as *mut u8);
+    }
+}
+
+fn sched_release_value(value: u64) {
+    if any_box_addr(value).is_some() {
+        unsafe { rnx_any_release(value) };
+    } else if heap_kind(value) == Some(HEAP_STR) || sched_raw_str(value) {
+        release_str(value as *mut u8);
+    } else if heap_kind(value).is_some() {
+        unsafe { rnx_any_release(value) };
+    }
+}
+
+fn sched_raw_str(value: u64) -> bool {
+    if value == 0 || value % 8 != 0 {
+        return false;
+    }
+    let Some(bytes) = safe_str_bytes(value as usize) else {
+        return false;
+    };
+    let end = value as usize + STR_HEADER + bytes.len();
+    end < mem_size() && unsafe { *(end as *const u8) } == 0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_after(task: i64, ms: i64, value: u64, err: i64) -> i64 {
+    if !sched_task_pending(task) {
+        return -1;
+    }
+    let id = sched_next_id();
+    let seq = sched_next_timer_seq();
+    let delay_ns = (ms.max(0) as u64).saturating_mul(1_000_000);
+    let deadline = wasi::clock_monotonic_nanos().saturating_add(delay_ns);
+    sched_retain_value(value);
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_TIMERS) };
+    for entry in table.iter_mut() {
+        if !entry.6 {
+            *entry = (id, task, seq, value, err, deadline, true);
+            return id;
+        }
+    }
+    fail("scheduler timer table full");
+}
+
+fn sched_timer_take_due() -> Option<(i64, u64, i64, u64)> {
+    let now = wasi::clock_monotonic_nanos();
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_TIMERS) };
+    let mut best: Option<usize> = None;
+    for (index, entry) in table.iter().enumerate() {
+        if entry.6 && entry.5 <= now {
+            match best {
+                None => best = Some(index),
+                Some(at) => {
+                    let cur = table[at];
+                    if (entry.5, entry.2, entry.0) < (cur.5, cur.2, cur.0) {
+                        best = Some(index);
+                    }
+                }
+            }
+        }
+    }
+    let at = best?;
+    let entry = table[at];
+    table[at] = (0, 0, 0, 0, 0, 0, false);
+    Some((entry.1, entry.3, entry.4, entry.5))
+}
+
+fn sched_promote_due() {
+    while let Some((task, value, err, _)) = sched_timer_take_due() {
+        match sched_task_take(task) {
+            Some((box_ptr, _)) => sched_ready_push(task, box_ptr, value, err, 0, false),
+            None => sched_release_value(value),
+        }
+    }
+}
+
+fn sched_earliest_timer_delta() -> Option<u64> {
+    let now = wasi::clock_monotonic_nanos();
+    let table = unsafe { &*core::ptr::addr_of!(SCHED_TIMERS) };
+    let mut best: Option<u64> = None;
+    for entry in table.iter() {
+        if entry.6 {
+            let delta = entry.5.saturating_sub(now);
+            match best {
+                None => best = Some(delta),
+                Some(cur) => {
+                    if delta < cur {
+                        best = Some(delta);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_cancel(id: i64) -> i64 {
+    let mut found = false;
+    let mut timer_value: Option<u64> = None;
+    let mut pending_box: Option<u64> = None;
+    let mut ready_box: Option<u64> = None;
+    let mut ready_value: Option<u64> = None;
+    {
+        let table = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_TIMERS) };
+        for entry in table.iter_mut() {
+            if entry.6 && entry.0 == id {
+                found = true;
+                timer_value = Some(entry.3);
+                *entry = (0, 0, 0, 0, 0, 0, false);
+                break;
+            }
+        }
+    }
+    if let Some((box_ptr, _)) = sched_task_take(id) {
+        found = true;
+        pending_box = Some(box_ptr);
+    }
+    {
+        let len = sched_ready_len();
+        let ready = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_READY) };
+        let mut at = 0usize;
+        while at < len {
+            if ready[at].0 == id {
+                found = true;
+                ready_box = Some(ready[at].1);
+                ready_value = Some(ready[at].2);
+                let mut i = at + 1;
+                while i < len {
+                    ready[i - 1] = ready[i];
+                    i += 1;
+                }
+                unsafe { core::ptr::addr_of_mut!(SCHED_READY_LEN).write(len - 1) };
+                break;
+            }
+            at += 1;
+        }
+    }
+    if let Some(value) = timer_value {
+        sched_release_value(value);
+    }
+    unsafe {
+        if let Some(box_ptr) = pending_box {
+            rnx_closure_release(box_ptr as *mut u8);
+        }
+        if let Some(box_ptr) = ready_box {
+            rnx_closure_release(box_ptr as *mut u8);
+        }
+    }
+    if let Some(value) = ready_value {
+        sched_release_value(value);
+    }
+    if found {
+        0
+    } else {
+        -1
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2177,16 +2376,22 @@ fn sched_ready_pop() -> Option<(u64, u64, i64, i64, bool)> {
 pub unsafe extern "C" fn __rnx_sched_drain(max: i64) -> i64 {
     let mut count = 0i64;
     while count < max {
+        sched_promote_due();
         let Some((box_ptr, value, err, error, with_error)) = sched_ready_pop() else {
             break;
         };
         let argv = [value, err as u64, error as u64];
         let argc = if with_error { 3 } else { 2 };
+        // Callbacks borrow the delivered word and may store it (a
+        // promise _reason field is the proven case); hold one extra
+        // ref across the invoke so the ready release cannot free the
+        // payload while the borrowed copy is still reachable.
+        sched_retain_value(value);
         unsafe {
             sched_closure_invoke_many(box_ptr as *mut u8, argv.as_ptr(), argc);
             rnx_closure_release(box_ptr as *mut u8);
-            rnx_any_release(value);
         }
+        sched_release_value(value);
         count += 1;
     }
     count
@@ -2197,19 +2402,39 @@ pub unsafe extern "C" fn __rnx_sched_wait_activity(timeout_ms: i64) -> i64 {
     if sched_ready_len() > 0 {
         return 1;
     }
-    if timeout_ms < 0 {
-        loop {
+    let mut wake_delta: Option<u64> = if timeout_ms < 0 {
+        None
+    } else {
+        Some((timeout_ms as u64).saturating_mul(1_000_000))
+    };
+    if let Some(timer_delta) = sched_earliest_timer_delta() {
+        wake_delta = Some(match wake_delta {
+            Some(bound) => bound.min(timer_delta),
+            None => timer_delta,
+        });
+    }
+    match wake_delta {
+        None => loop {
             wasi::sleep_nanos(100_000_000);
             if sched_ready_len() > 0 {
                 return 1;
             }
+        },
+        Some(0) => {
+            if sched_ready_len() > 0 {
+                1
+            } else {
+                0
+            }
         }
-    }
-    wasi::sleep_nanos(timeout_ms.saturating_mul(1_000_000) as u64);
-    if sched_ready_len() > 0 {
-        1
-    } else {
-        0
+        Some(delta) => {
+            wasi::sleep_nanos(delta);
+            if sched_ready_len() > 0 {
+                1
+            } else {
+                0
+            }
+        }
     }
 }
 
