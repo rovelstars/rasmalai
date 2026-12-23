@@ -308,7 +308,8 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   rustdoc target table, `lowerBridgeWorkspace` over the 7c abi
   profile (identity-prepare gate, see Deviations),
   `cExportsFromLowering` / `filterLoweringExports` in
-  used-symbols mode, `generateWrappers` emission for modules
+  used-symbols mode and, via `validator.rnx`, in full-surface
+  mode, `generateWrappers` emission for modules
   with empty lowered type maps, `dedupeTopLevelDefs`, the
   wrapper blob store and digest, the wrapper cache pruning
   family, `wrapperPath`, and the rustdoc planning helpers.
@@ -323,6 +324,22 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   generation, dropped-item appends, build layout generation,
   marker and index writes. Lives outside `build_layout.rnx`
   to avoid an import cycle with `rustdoc.rnx`.
+- `validator.rnx` - the full-surface validator from
+  `rustdoc.rs` (Phase 7g): `ValType` and the token model,
+  `tokenizeSurface`, the type and angle-token parsers,
+  `AhoCorasick`, `FullSurfaceRules` with `fullSurfaceRules`
+  and `surfaceRulesForLowering`, the `SurfaceChecker`,
+  `fullSurfaceDropReason`, and the test-side
+  `applyFullSurfaceFilter` and `textReferencesDropped`.
+  String scans run over rnx string indices, which match the
+  Rust byte offsets for every ASCII fixture.
+- `tests/validator.rnx` - the ported full-surface validator
+  test suite: the `fullSurface*` fixture family ported 1:1
+  from the oracle `full_surface_*` tests, plus the used-symbols
+  consistency and rule-count scale tests.
+- `tests/validator_dump_evidence.rnx` - gated 7g equivalence
+  harness. With `RNX_7G_DUMP_DIR` set it writes the oracle
+  comparison dumps; without the variable the test is a no-op.
 - `tests/lowering.rnx` - the ported Phase 7f test suite.
 - `tests/lowering_dump_evidence.rnx` - gated 7f equivalence
   harness. With `RNX_7F_DUMP_DIR` set it writes the per-mode
@@ -1941,9 +1958,9 @@ Deferred to later Phase 7 slices, with their tests:
   emission wiring that calls the ported `classDeclarations`
   per module is not ported, and the workspace call site of the
   ported `typeDeclarations` is not ported), `cExportsFromLowering` /
-  `cExportSymbolsFromLowering` only in used-symbols mode
-  (the `usedSymbols = null` full-surface validator is not
-  ported and throws), `dedupeTopLevelDefs`, the wrapper blob
+  `cExportSymbolsFromLowering` in both used-symbols mode and
+  full-surface mode (full-surface mode runs the ported
+  validator, see `validator.rnx`), `dedupeTopLevelDefs`, the wrapper blob
   store and digest, `stageGenerated`, the wrapper cache
   pruning family, `wrapperPath`, and the rustdoc planning
   helpers (`rustdocBatchPackages`,
@@ -1953,10 +1970,8 @@ Deferred to later Phase 7 slices, with their tests:
   `generateRustdocJson` and `generateHiddenRustdoc` (the
   cargo rustdoc spawns stay host-side; only their planning
   helpers are ported), `rustdoc_request_result` and the
-  external-document merge, and the full-surface validator
-  family in `rustdoc.rs` (the `FullSurfaceRules` checker and
-  `apply_full_surface_filter`, roughly 5,000 lines with their
-  tests). HTML rendering does not exist in `rustdoc.rs`;
+  external-document merge. HTML rendering does not exist in
+  `rustdoc.rs`;
   nothing in this tree renders docs. Plain rustdoc JSON
   consumption stays with the 7a conversion (`docs.rnx`).
 - `ensureLayout` and variants plus `wrapperFingerprint` from
@@ -2162,9 +2177,9 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 412 listed across the eighteen test files, run with a
-hard timeout on every invocation. The largest files are docs (56),
-abi (129), build_layout (53), infer (30), bridge (29), and
+Test count: 497 listed across the eighteen test files, run with a
+hard timeout on every invocation. The largest files are abi (207),
+docs (59), build_layout (53), infer (30), bridge (29), and
 lowering (26); the gated
 harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,
 `lowering_dump_evidence`, and `validator_dump_evidence` and are
@@ -2175,6 +2190,8 @@ this slice land the cache identity, pruning, blob store, path
 resolution, dedupe, narrowed lowering/exports/emission, and
 planning helpers (about 2,700 rnx lines in `rustdoc.rnx` and
 `fingerprint.rnx` against about 3,900 Rust lines for those
-entry points); the cargo spawns, the request-result merge,
-`pub_use_routes`, and the full-surface validator remain
-host-side or deferred as listed above.
+entry points); the 7g slice adds the full-surface validator in
+`validator.rnx` (about 6,400 rnx lines plus a 1,100-line test
+suite) against the oracle `FullSurfaceRules` family and its
+tests. The cargo spawns, the request-result merge, and
+`pub_use_routes` remain host-side or deferred as listed above.

@@ -25,7 +25,8 @@
 //! 7c abi profile: `lowerBridgeWorkspace` (identity-prepare gate,
 //! see `fingerprint.rnx` and the README for the exact gate),
 //! `cExportsFromLowering` / `filterLoweringExports` in
-//! used-symbols mode, `generateWrappers` emission for modules
+//! used-symbols mode, full-surface mode via the ported
+//! validator (`validator.rnx`), `generateWrappers` emission for modules
 //! whose lowered type maps are empty, `dedupeTopLevelDefs`, the
 //! wrapper blob store and digest (`ensureWrapperBlob`,
 //! `linkBlobOrWrite`, `wrappersDigest`, `stageGenerated`), the
