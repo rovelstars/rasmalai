@@ -225,10 +225,11 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   bitflags struct branch: the collect-side population
   (`collectBitflagsEntries` with the accessor records and the
   bitflags `StructInfo` entries in `collectStructs`) and the decl
-  emission behind the enum/opaque guard. The
-  collision-disambiguation and opaque-field-upgrade pre-passes
-  stay deferred (see Deviations); the fixtures are collision-free,
-  so the pre-passes are no-ops there.
+  emission behind the enum/opaque guard. The collision-disambiguation
+  pre-pass and the opaque-field-upgrade pre-pass run inside
+  `typeDeclarations` ahead of the main index build, with the twin names
+  carried as an explicit parameter (see Deviations for the deferred
+  collect-side upgrade call site).
 - `wrapper.rnx` - the legacy C export lowering from
   `wrapper.rs`: signature-string classification, `CExport`
   records, `bridgeCExports`, and `wrapperRnxSource` text
@@ -1348,6 +1349,35 @@ over this `compiler/selfhost` tree (202 `.rnx` files, about
 5.4 MB) with the same synthetic items, which infers no
 monomorphs on either side.
 
+The opaque-field-upgrade slice lands the `type_declarations`
+pre-passes: `structForOpaqueFieldIx` (the twin gate over explicit
+twin names, the normalized-last bucket loop, the exact rust-path
+dedup pass, and the last-segment suffix rule), `upgradeOpaqueEnumFieldIx`
+(the opaque-to-struct and enum-to-tagged upgrades, the optional and
+borrowed-opaque arms, nested struct/tuple recursion, and the tagged
+rebuild behind the candidate paths with the variant-list and
+opaque-free checks), `refreshClassTwinNames` (referenced signature
+leaves minus the owner-self name, module-path group prefixes, and the
+group membership rule), and the `TypeIndexes` opaque normalized-last
+bucket. `typeDeclarations` runs the upgrade pre-pass between the
+collision-disambiguation pass and the main index build, over a
+snapshot of the disambiguated maps with empty trait impls, carrying
+the twin names as an explicit fifth parameter; production call sites
+pass the empty set, mirroring the oracle, whose `CLASS_TWIN_NAMES` is
+restored to empty by the time the rustdoc pipeline calls
+`type_declarations`. The oracle probe is an in-crate `abi` descendant
+module driving the private `CLASS_TWIN_NAMES`, `struct_for_opaque_field_ix`,
+and `refresh_class_twin_names` over the same synthetic maps; the six
+fixture dumps (`decluptag`, `declupstruct`, `decluptwingate`,
+`declupoptional`, `decluptagbuild`, `decluptwinrefresh`) are
+byte-identical on both sides (253, 265, 49, 268, 277, and 36 bytes).
+The pre-port divergence shows in `decluptagbuild`: without the pre-pass
+the tagged rebuild never runs and the `Off` variant drops because its
+opaque payload names a type outside the known set; with the pre-pass
+the rebuild from the declared enum restores it. The file now carries
+14 tests and the rustdep suite 487. Perf bytes are unchanged at 11076,
+519560, 1186513, 220521, and 1484010.
+
 ## Performance
 
 Conversion wall time on spike_huge (7.9 MB, includes dump
@@ -1542,10 +1572,12 @@ Deferred to later Phase 7 slices, with their tests:
   deferred: the workspace emission wiring (the `emit_one_module`
   assembly around the ported `typeDeclarations` and `classDeclarations`),
   the workspace-registry canonicalization and routing
-  that the selfhost config model does not carry, the
-  `type_declarations` collision-disambiguation and opaque-field-upgrade
-  pre-passes (`facadeSpecializationUnsupported` is ported as a validation
-  function; its rustdoc pipeline call site stays deferred). One narrowing
+  that the selfhost config model does not carry, the lower-module
+  collect-path upgrade call site that runs the pre-passes over the
+  collected maps (`type_declarations` runs both pre-passes inside
+  `typeDeclarations` itself with explicit twin-name state), and the
+  `facadeSpecializationUnsupported` rustdoc pipeline call site (the
+  validation function is ported). One narrowing
   stays inside the landed adapter path: for a generic function
   whose parameters are also callback-bound, hint tuples align
   against the filtered parameter list instead of the oracle's
@@ -1593,9 +1625,12 @@ Deferred to later Phase 7 slices, with their tests:
   state, so the oracle's global `TYPE_IDENTITIES` read stays
   workspace-bound; the wrapper void branch's `consume_self`
   handle clear stays narrowed (the owned-method `return this` is
-  ported). `CLASS_TWIN_NAMES`, `SEEDED_STRUCTS`, and
-  the media and generated-root consumers belong to the Category 3
-  workspace slice. The full `resolve_item_monomorph`
+  ported). The twin-name state is ported as explicit state:
+  `typeDeclarations` takes a fifth `twinNames` parameter and
+  `refreshClassTwinNames` mirrors `refresh_class_twin_names`; the
+  oracle's production population (the `lower_module` refresh and
+  restore) and the `SEEDED_STRUCTS` and media/generated-root
+  consumers stay in the Category 3 workspace slice. The full `resolve_item_monomorph`
   bound-resolution chain (`bound_arg_implementor_ix`,
   `impl_bound_implementor`, owner defaults, opaque facade
   buckets) is ported by the resolution slice; callback items keep

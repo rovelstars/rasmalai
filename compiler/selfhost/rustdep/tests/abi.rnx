@@ -3496,7 +3496,7 @@ test fn collectStructsPopulatesBitflagsInfo() {
     let second = bf.accessors[1];
     assert(second.name == "WRITE" && second.symbol == "rnx_probe_Perm_WRITE" && second.alias == "rustProbePermWRITE", "second accessor: " + second.name + " " + second.symbol + " " + second.alias);
     assert(pair.structs.has("crate::probe::Perm"), "rust path key: " + pair.structs.sortedKeys().join(", "));
-    let decls = typeDeclarations(pair.structs, new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>(), []);
+    let decls = typeDeclarations(pair.structs, new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>(), [], new Set<String>());
     assert(decls.contains("export struct Perm \{"), "decl struct: " + decls);
     assert(decls.contains("static fn READ(): Int"), "decl READ: " + decls);
     assert(decls.contains("unsafe \{ result = rustProbePermREAD() }"), "decl alias: " + decls);

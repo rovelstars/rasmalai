@@ -24,7 +24,8 @@ import {
     tyText
 } from "../types";
 import {
-    Map
+    Map,
+    Set
 } from "@std/collections";
 import { Env } from "@std/env";
 import fs from "@std/fs";
@@ -40,11 +41,17 @@ import {
     BridgeFn,
     EnumInfo,
     OpaqueInfo,
+    PayloadKind,
+    PayloadLayout,
+    StructConversion,
     StructField,
     StructFieldKind,
     StructInfo,
+    TaggedInfo,
+    TaggedVariant,
     TupleResultInfo,
     TypeIdentity,
+    TypeIndexes,
     slotIsFloat,
     fieldKindDebugText,
     lowerItems,
@@ -57,6 +64,8 @@ import {
     collectEnums,
     collectOpaques,
     collectStructs,
+    refreshClassTwinNames,
+    structForOpaqueFieldIx,
     setCallSiteHints,
     callSiteHintsSnapshot,
     setSeededBitflags,
@@ -1251,7 +1260,7 @@ fn declText(label: String, items: Array<RustItem>): String {
     let parts: Array<String> = [];
     parts.push("=== " + label + " ===" + "\n");
     let pair = lowerItems("probe", items, []);
-    parts.push(typeDeclarations(pair.structs, pair.enums, pair.opaques, []));
+    parts.push(typeDeclarations(pair.structs, pair.enums, pair.opaques, [], new Set<String>()));
     return parts.join("");
 }
 
@@ -2906,7 +2915,7 @@ fn declColText(which: String): String {
         let enums = new Map<String, EnumInfo>();
         enums.set("Point", point);
         let opaques = new Map<String, OpaqueInfo>();
-        parts.push(typeDeclarations(structs, enums, opaques, []));
+        parts.push(typeDeclarations(structs, enums, opaques, [], new Set<String>()));
         return parts.join("");
     }
     if which == "declcoltagged" {
@@ -2920,7 +2929,7 @@ fn declColText(which: String): String {
         let betaField = new StructField("x", "Int", AbiSlot.Int, StructFieldKind.ScalarF("i32"));
         let betaMode = new StructInfo("Mode", "crate::beta::Mode", ["beta"], [betaField], null, null, "", [], false);
         pair.structs.set("Mode", betaMode);
-        parts.push(typeDeclarations(pair.structs, pair.enums, pair.opaques, []));
+        parts.push(typeDeclarations(pair.structs, pair.enums, pair.opaques, [], new Set<String>()));
         return parts.join("");
     }
     if which == "declcolopaque" {
@@ -2934,7 +2943,7 @@ fn declColText(which: String): String {
         let handleGfx = new OpaqueInfo("HandleGfx", "crate::gfx::Handle", ["gfx"], "rnx_probe_gfx_handle_destroy", "rustHandleGfxDestroy", "", false, "HandleGfx", null, 0, [], [], false);
         let opaques = new Map<String, OpaqueInfo>();
         opaques.set("HandleGfx", handleGfx);
-        parts.push(typeDeclarations(structs, new Map<String, EnumInfo>(), opaques, []));
+        parts.push(typeDeclarations(structs, new Map<String, EnumInfo>(), opaques, [], new Set<String>()));
         return parts.join("");
     }
     return "";
@@ -2954,4 +2963,124 @@ test fn abiCollisionEvidence() {
         fs.writeText(dir + "/rnx-" + caseName + ".txt", text, .Overwrite);
     }
     assert(true, "collision evidence written");
+}
+
+fn upPairGhost(): TaggedInfo {
+    return new TaggedInfo("PairGhost", "crate::gfx::Pair", [new TaggedVariant("Solo", [new PayloadLayout(PayloadKind.PString, "String")])], new Map<String, Array<String>>(), false);
+}
+
+fn upModeGhost(): TaggedInfo {
+    return new TaggedInfo("ModeGhost", "crate::gfx::Mode", [new TaggedVariant("Off", [new PayloadLayout(PayloadKind.POpaque("crate::gfx::Handle", "Handle"), "Handle")]), new TaggedVariant("Label", [new PayloadLayout(PayloadKind.PString, "String")])], new Map<String, Array<String>>(), false);
+}
+
+fn upOpaqueGfx(): OpaqueInfo {
+    return new OpaqueInfo("GfxHandle", "crate::gfx::Handle", ["gfx", "ui", "GfxHandle"], "rnx_probe_gfx_handle_destroy", "rustGfxHandleDestroy", "", false, "GfxHandle", null, 0, [], [], false);
+}
+
+fn upModeEnum(): EnumInfo {
+    return new EnumInfo("Mode", "crate::gfx::Mode", ["gfx"], [], [new EnumVariant("Off", []), new EnumVariant("Label", [named("String")])], new Map<String, Array<String>>(), "", false);
+}
+
+fn upHolderGfxStruct(): StructInfo {
+    let h = new StructField("h", "GfxHandle", AbiSlot.Int, StructFieldKind.OpaqueF("crate::gfx::Handle"));
+    return new StructInfo("Holder", "crate::app::Holder", ["app"], [h], null, null, "", [], false);
+}
+
+fn upHolderOptionalStruct(): StructInfo {
+    let h = new StructField("h", "GfxHandle?", AbiSlot.Int, StructFieldKind.OptionalF(StructFieldKind.OpaqueF("crate::gfx::Handle")));
+    return new StructInfo("Holder", "crate::app::Holder", ["app"], [h], null, null, "", [], false);
+}
+
+fn upHandleStruct(): StructInfo {
+    let pair = new StructField("pair", "PairGhost", AbiSlot.Int, StructFieldKind.TaggedF(upPairGhost()));
+    return new StructInfo("Handle", "crate::gfx::Handle", ["gfx"], [pair], null, null, "", [], false);
+}
+
+fn upAaModeStruct(): StructInfo {
+    let x = new StructField("x", "Int", AbiSlot.Int, StructFieldKind.ScalarF("i32"));
+    return new StructInfo("AaMode", "crate::gfx::Mode", ["gfx"], [x], new StructConversion("AaMode::into()", ["value"]), null, "", [], false);
+}
+
+fn declUpText(which: String): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + which + " ===" + "\n");
+    if which == "decluptag" {
+        let m = new StructField("m", "ModeGhost", AbiSlot.Int, StructFieldKind.OpaqueF("crate::gfx::Mode"));
+        let holder = new StructInfo("Holder", "crate::app::Holder", ["app"], [m], null, null, "", [], false);
+        let structs = new Map<String, StructInfo>();
+        structs.set("Holder", holder);
+        structs.set("AaMode", upAaModeStruct());
+        let enums = new Map<String, EnumInfo>();
+        enums.set("Mode", upModeEnum());
+        parts.push(typeDeclarations(structs, enums, new Map<String, OpaqueInfo>(), [], new Set<String>()));
+        return parts.join("");
+    }
+    if which == "declupstruct" {
+        let structs = new Map<String, StructInfo>();
+        structs.set("Holder", upHolderGfxStruct());
+        structs.set("Handle", upHandleStruct());
+        let opaques = new Map<String, OpaqueInfo>();
+        opaques.set("GfxHandle", upOpaqueGfx());
+        parts.push(typeDeclarations(structs, new Map<String, EnumInfo>(), opaques, [], new Set<String>()));
+        return parts.join("");
+    }
+    if which == "decluptwingate" {
+        let structs = new Map<String, StructInfo>();
+        structs.set("Handle", upHandleStruct());
+        let opaques = new Map<String, OpaqueInfo>();
+        opaques.set("GfxHandle", upOpaqueGfx());
+        let indexes = new TypeIndexes(structs, new Map<String, EnumInfo>(), opaques);
+        let ungated = structForOpaqueFieldIx("GfxHandle", "crate::gfx::Handle", indexes, new Set<String>());
+        let twins = new Set<String>();
+        twins.add("GfxHandle");
+        let gated = structForOpaqueFieldIx("GfxHandle", "crate::gfx::Handle", indexes, twins);
+        let ungatedText = ungated == null? "null": (ungated as StructInfo).rnxName;
+        let gatedText = gated == null? "null": (gated as StructInfo).rnxName;
+        parts.push("ungated=" + ungatedText + ";gated=" + gatedText + "\n");
+        return parts.join("");
+    }
+    if which == "declupoptional" {
+        let structs = new Map<String, StructInfo>();
+        structs.set("Holder", upHolderOptionalStruct());
+        structs.set("Handle", upHandleStruct());
+        let opaques = new Map<String, OpaqueInfo>();
+        opaques.set("GfxHandle", upOpaqueGfx());
+        parts.push(typeDeclarations(structs, new Map<String, EnumInfo>(), opaques, [], new Set<String>()));
+        return parts.join("");
+    }
+    if which == "decluptagbuild" {
+        let m = new StructField("m", "ModeGhost", AbiSlot.Int, StructFieldKind.TaggedF(upModeGhost()));
+        let holder = new StructInfo("Holder", "crate::app::Holder", ["app"], [m], null, null, "", [], false);
+        let structs = new Map<String, StructInfo>();
+        structs.set("Holder", holder);
+        let enums = new Map<String, EnumInfo>();
+        enums.set("Mode", upModeEnum());
+        parts.push(typeDeclarations(structs, enums, new Map<String, OpaqueInfo>(), [], new Set<String>()));
+        return parts.join("");
+    }
+    if which == "decluptwinrefresh" {
+        let opaques = new Map<String, OpaqueInfo>();
+        opaques.set("GfxHandle", upOpaqueGfx());
+        let makeHandle = item("make_handle", "", "", RustItemKind.Function, null, sig([new NamedTy("handle", named("GfxHandle"))], null));
+        let twins = refreshClassTwinNames("app", [makeHandle], opaques);
+        parts.push(twins.sortedValues().join(",") + "\n");
+        return parts.join("");
+    }
+    return "";
+}
+
+test fn abiUpgradeEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    const caseNames: Array<String> = ["decluptag", "declupstruct", "decluptwingate", "declupoptional", "decluptagbuild", "decluptwinrefresh"];
+    let ci = 0;
+    while ci < caseNames.length() {
+        let caseName = caseNames[ci];
+        ci = ci + 1;
+        let text = declUpText(caseName);
+        fs.writeText(dir + "/rnx-" + caseName + ".txt", text, .Overwrite);
+    }
+    assert(true, "upgrade evidence written");
 }

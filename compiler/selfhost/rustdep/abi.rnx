@@ -1313,6 +1313,7 @@ export class TypeIndexes {
     let opaqueFacadeOrd: Map<String, Array<Int>>;
     let opaqueModuleLastOrd: Map<String, Array<Int>>;
     let opaqueRustBaseLastOrd: Map<String, Array<Int>>;
+    let opaqueNormLastOrd: Map<String, Array<Int>>;
     let resolutionHints: Map<String, String>;
     let ambiguousLeaves: Set<String>;
 
@@ -1336,6 +1337,7 @@ export class TypeIndexes {
         this.opaqueFacadeOrd = new Map<String, Array<Int>>();
         this.opaqueModuleLastOrd = new Map<String, Array<Int>>();
         this.opaqueRustBaseLastOrd = new Map<String, Array<Int>>();
+        this.opaqueNormLastOrd = new Map<String, Array<Int>>();
         this.resolutionHints = new Map<String, String>();
         this.ambiguousLeaves = new Set<String>();
         let structKeys = structs.sortedKeys();
@@ -1394,6 +1396,10 @@ export class TypeIndexes {
                 pushOrd(this.opaqueModuleLastOrd, info.modulePath[info.modulePath.length() - 1], oi);
             }
             pushOrd(this.opaqueRustBaseLastOrd, opaqueBaseLastSegmentOf(info.rustPath), oi);
+            let opaqueSegs = normalizedPathSegments(info.rustPath);
+            if opaqueSegs.length() != 0 {
+                pushOrd(this.opaqueNormLastOrd, opaqueSegs[opaqueSegs.length() - 1], oi);
+            }
             oi = oi + 1;
         }
         let leafPaths = new Map<String, Set<String>>();
@@ -24278,7 +24284,497 @@ fn defaultCtorOpaqueTwinOf(indexes: TypeIndexes, name: String): Bool {
     return false;
 }
 
-fn typeDeclarations(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, extra: Array<String>): String {
+fn opaqueFieldStructUsableOf(info: StructInfo): Bool {
+    if info.convert != null {
+        return false;
+    }
+    if info.genericArgs.length() != 0 {
+        return false;
+    }
+    if info.bitflags != null && info.fields.length() != 0 {
+        return false;
+    }
+    if info.fields.length() == 1 && info.fields[0].name == "handle" {
+        return false;
+    }
+    return true;
+}
+
+fn structForOpaqueFieldIx(rnxType: String, rustPath: String, indexes: TypeIndexes, twinNames: Set<String>): StructInfo? {
+    let clean = trimTrailingQ(rnxType);
+    let okeys = indexes.opaques.sortedKeys();
+    let twinBucket = indexes.opaqueRnxOrd.get(clean);
+    if twinBucket != null {
+        let bi = 0;
+        while bi < (twinBucket as Array<Int>).length() {
+            let info = indexes.opaques.get(okeys[(twinBucket as Array<Int>)[bi]]) as OpaqueInfo;
+            if info.rnxName == clean && (twinNames.has(info.rnxName) || twinNames.has(info.facadeName)) {
+                return null;
+            }
+            bi = bi + 1;
+        }
+    }
+    let skeys = indexes.structs.sortedKeys();
+    let names = new Set<String>();
+    let found: StructInfo? = null;
+    let segs = normalizedPathSegments(rustPath);
+    if segs.length() != 0 {
+        let normBucket = indexes.structNormLastOrd.get(segs[segs.length() - 1]);
+        if normBucket != null {
+            let bi = 0;
+            while bi < (normBucket as Array<Int>).length() {
+                let info = indexes.structs.get(skeys[(normBucket as Array<Int>)[bi]]) as StructInfo;
+                if opaqueFieldStructUsableOf(info) && sameRustTypePathStrictOf(info.rustPath, rustPath) {
+                    names.add(info.rnxName);
+                    found = info;
+                }
+                bi = bi + 1;
+            }
+        }
+    }
+    let exact: Array<StructInfo> = [];
+    let si = 0;
+    while si < skeys.length() {
+        let info = indexes.structs.get(skeys[si]) as StructInfo;
+        if info.rnxName == clean && opaqueFieldStructUsableOf(info) && sameRustTypePathStrictOf(info.rustPath, rustPath) {
+            let dup = false;
+            let di = 0;
+            while di < exact.length() {
+                if exact[di].rustPath == info.rustPath {
+                    dup = true;
+                }
+                di = di + 1;
+            }
+            if !dup {
+                exact.push(info);
+            }
+        }
+        si = si + 1;
+    }
+    if exact.length() == 1 {
+        return exact[0];
+    }
+    if names.sortedValues().length() != 1 {
+        return null;
+    }
+    if found == null {
+        return null;
+    }
+    let info = found as StructInfo;
+    if info.rnxName == clean || clean.endsWith(info.rnxName) {
+        return info;
+    }
+    return null;
+}
+
+fn upgradeStructFieldsOf(fields: Array<StructField>, indexes: TypeIndexes, twinNames: Set<String>) {
+    let fi = 0;
+    while fi < fields.length() {
+        upgradeOpaqueEnumFieldIx(fields[fi], indexes, twinNames);
+        fi = fi + 1;
+    }
+}
+
+fn upgradeOpaqueEnumFieldIx(field: StructField, indexes: TypeIndexes, twinNames: Set<String>) {
+    switch field.kind {
+        case.OpaqueF(opaquePath):
+        let upgraded = structForOpaqueFieldIx(field.rnxType, opaquePath, indexes, twinNames);
+        if upgraded != null {
+            let info = upgraded as StructInfo;
+            field.kind = StructFieldKind.StructF(info.rustPath, info.fields);
+            return;
+        }
+        let segs = normalizedPathSegments(opaquePath);
+        let hasOpaqueTwin = false;
+        if segs.length() != 0 {
+            let okeys = indexes.opaques.sortedKeys();
+            let normBucket = indexes.opaqueNormLastOrd.get(segs[segs.length() - 1]);
+            if normBucket != null {
+                let bi = 0;
+                while bi < (normBucket as Array<Int>).length() {
+                    let info = indexes.opaques.get(okeys[(normBucket as Array<Int>)[bi]]) as OpaqueInfo;
+                    if sameRustTypePathStrictOf(info.rustPath, opaquePath) {
+                        hasOpaqueTwin = true;
+                    }
+                    bi = bi + 1;
+                }
+            }
+        }
+        if !hasOpaqueTwin && !opaquePath.contains("<") {
+            let ty = RnxTy.Named(segs, []);
+            let einfo = indexes.enumFor(ty);
+            let enumMatches = false;
+            if einfo != null {
+                let e = einfo as EnumInfo;
+                enumMatches = sameRustTypePathStrictOf(e.rustPath, opaquePath) || modulePathEndsWithOf(e.modulePath, segs);
+            }
+            if enumMatches {
+                let taggedIn = taggedInfo(ty, indexes, 0);
+                if taggedIn != null {
+                    field.rnxType = (taggedIn as TaggedInfo).rnxName;
+                    field.kind = StructFieldKind.TaggedF(taggedIn as TaggedInfo);
+                }
+            }
+        }
+        return;
+        case.OptionalF(innerKind):
+        let innerField = new StructField("", trimTrailingQ(field.rnxType), field.slot, innerKind);
+        upgradeOpaqueEnumFieldIx(innerField, indexes, twinNames);
+        let itag = fieldKindTag(innerField.kind);
+        if itag == 9 || itag == 7 || itag == 8 {
+            field.rnxType = trimTrailingQ(innerField.rnxType) + "?";
+            field.kind = StructFieldKind.OptionalF(innerField.kind);
+        }
+        return;
+        case.BorrowedOpaqueF(opaquePath):
+        let upgraded = structForOpaqueFieldIx(field.rnxType, opaquePath, indexes, twinNames);
+        if upgraded != null {
+            let info = upgraded as StructInfo;
+            field.kind = StructFieldKind.BorrowedStructF(info.rustPath, info.fields);
+        }
+        return;
+        case.StructF(_, fields):
+        upgradeStructFieldsOf(fields, indexes, twinNames);
+        return;
+        case.BorrowedStructF(_, fields):
+        upgradeStructFieldsOf(fields, indexes, twinNames);
+        return;
+        case.TupleF(fields):
+        upgradeStructFieldsOf(fields, indexes, twinNames);
+        return;
+        case.TaggedF(taggedIn):
+        let info = taggedIn as TaggedInfo;
+        let hasOpaquePayload = false;
+        let vi = 0;
+        while vi < info.variants.length() {
+            let fields = info.variants[vi].fields;
+            let fi = 0;
+            while fi < fields.length() {
+                let ptag = payloadKindTag(fields[fi].kind);
+                if ptag == 5 || ptag == 6 || ptag == 7 {
+                    hasOpaquePayload = true;
+                }
+                fi = fi + 1;
+            }
+            vi = vi + 1;
+        }
+        if hasOpaquePayload && info.rnxName != "Option" && info.rnxName != "Result" {
+            let oldName = info.rnxName;
+            let oldRustPath = info.rustPath;
+            let oldVariants: Array<String> = [];
+            let vi2 = 0;
+            while vi2 < info.variants.length() {
+                oldVariants.push(info.variants[vi2].name);
+                vi2 = vi2 + 1;
+            }
+            let basePath = oldRustPath;
+            let lt = basePath.indexOf("<");
+            if lt >= 0 {
+                basePath = basePath.slice(0, lt);
+            }
+            if basePath.startsWith("crate::") {
+                basePath = basePath.slice(7, basePath.length());
+            }
+            let candidates: Array<Array<String>> = [];
+            let segParts = basePath.split("::");
+            let segs1: Array<String> = [];
+            let si = 0;
+            while si < segParts.length() {
+                if segParts[si].length() != 0 {
+                    segs1.push(segParts[si]);
+                }
+                si = si + 1;
+            }
+            candidates.push(segs1);
+            let lastSeg = lastSegOfText(basePath);
+            if lastSeg.length() != 0 {
+                candidates.push([lastSeg]);
+            }
+            candidates.push([oldName]);
+            let ci = 0;
+            while ci < candidates.length() {
+                let path = candidates[ci];
+                ci = ci + 1;
+                if path.length() == 0 {
+                    continue;
+                }
+                let ty = RnxTy.Named(path, []);
+                let rebuiltIn = taggedInfo(ty, indexes, 0);
+                if rebuiltIn == null {
+                    continue;
+                }
+                let rebuilt = rebuiltIn as TaggedInfo;
+                if !sameRustTypePathStrictOf(rebuilt.rustPath, oldRustPath) {
+                    continue;
+                }
+                let same = rebuilt.variants.length() == oldVariants.length();
+                let ni = 0;
+                while same && ni < oldVariants.length() {
+                    if rebuilt.variants[ni].name != oldVariants[ni] {
+                        same = false;
+                    }
+                    ni = ni + 1;
+                }
+                if !same {
+                    continue;
+                }
+                let rebuiltHasOpaque = false;
+                let vi3 = 0;
+                while vi3 < rebuilt.variants.length() {
+                    let fields = rebuilt.variants[vi3].fields;
+                    let fi = 0;
+                    while fi < fields.length() {
+                        let ptag = payloadKindTag(fields[fi].kind);
+                        if ptag == 5 || ptag == 6 || ptag == 7 {
+                            rebuiltHasOpaque = true;
+                        }
+                        fi = fi + 1;
+                    }
+                    vi3 = vi3 + 1;
+                }
+                if rebuiltHasOpaque {
+                    continue;
+                }
+                if oldName.length() != 0 {
+                    rebuilt.rnxName = oldName;
+                }
+                field.kind = StructFieldKind.TaggedF(rebuilt);
+                break;
+            }
+        }
+        return;
+        default:
+        pass;
+    }
+}
+
+fn stringArraysEqualOf(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn modulePathEndsWithOf(modulePath: Array<String>, segs: Array<String>): Bool {
+    if segs.length() > modulePath.length() {
+        return false;
+    }
+    let start = modulePath.length() - segs.length();
+    let i = 0;
+    while i < segs.length() {
+        if modulePath[start + i] != segs[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn arrayStartsWithOf(xs: Array<String>, prefix: Array<String>): Bool {
+    if prefix.length() > xs.length() {
+        return false;
+    }
+    let i = 0;
+    while i < prefix.length() {
+        if xs[i] != prefix[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn opaqueBelongsToGroupOf(info: OpaqueInfo, group: Array<String>, groupPaths: Array<Array<String>>): Bool {
+    if group.length() == 1 && info.modulePath.length() == 2 {
+        return true;
+    }
+    let best: Array<String>? = null;
+    let bi = 0;
+    while bi < groupPaths.length() {
+        let path = groupPaths[bi];
+        if arrayStartsWithOf(info.modulePath, path) {
+            if best == null {
+                best = path;
+            } else if path.length() >= (best as Array<String>).length() {
+                best = path;
+            }
+        }
+        bi = bi + 1;
+    }
+    if best == null {
+        return false;
+    }
+    return stringArraysEqualOf(best, group);
+}
+
+fn collectNamedRefLeavesOf(ty: RnxTy, out: Array<String>) {
+    switch ty {
+        case.Named(path, _):
+        if path.length() != 0 {
+            out.push(path[path.length() - 1]);
+        } else {
+            out.push("");
+        }
+        return;
+        case.Slice(inner):
+        collectNamedRefLeavesOf(inner, out);
+        return;
+        case.Vec(inner):
+        collectNamedRefLeavesOf(inner, out);
+        return;
+        case.Option(inner):
+        collectNamedRefLeavesOf(inner, out);
+        return;
+        case.Ref(_, inner):
+        collectNamedRefLeavesOf(inner, out);
+        return;
+        case.Ptr(_, inner):
+        collectNamedRefLeavesOf(inner, out);
+        return;
+        case.Future(inner):
+        collectNamedRefLeavesOf(inner, out);
+        return;
+        case.Iterator(inner):
+        collectNamedRefLeavesOf(inner, out);
+        return;
+        case.Result(okTy, errTy):
+        collectNamedRefLeavesOf(okTy, out);
+        collectNamedRefLeavesOf(errTy, out);
+        return;
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            collectNamedRefLeavesOf(items[i], out);
+            i = i + 1;
+        }
+        return;
+        case.ImplTrait(_, _, bounds, _, _, target):
+        let bi = 0;
+        while bi < bounds.length() {
+            let boundArgs = bounds[bi].args;
+            let ai = 0;
+            while ai < boundArgs.length() {
+                collectNamedRefLeavesOf(boundArgs[ai], out);
+                ai = ai + 1;
+            }
+            bi = bi + 1;
+        }
+        collectNamedRefLeavesOf(target, out);
+        return;
+        case.Callback(_, inputs, output):
+        let ii = 0;
+        while ii < inputs.length() {
+            collectNamedRefLeavesOf(inputs[ii], out);
+            ii = ii + 1;
+        }
+        if output != null {
+            collectNamedRefLeavesOf(output as RnxTy, out);
+        }
+        return;
+        default:
+        pass;
+    }
+}
+
+fn refreshClassTwinNames(module: String, items: Array<RustItem>, opaques: Map<String, OpaqueInfo>): Set<String> {
+    let referenced = new Set<String>();
+    let ii = 0;
+    while ii < items.length() {
+        let item = items[ii];
+        let sig = item.typedSignature;
+        if sig != null {
+            let s = sig as FnSig;
+            let refs: Array<String> = [];
+            let pi = 0;
+            while pi < s.params.length() {
+                collectNamedRefLeavesOf(s.params[pi].ty, refs);
+                pi = pi + 1;
+            }
+            if s.result != null {
+                collectNamedRefLeavesOf(s.result as RnxTy, refs);
+            }
+            let ownerLast: String? = null;
+            if item.owner != null {
+                ownerLast = lastSegOfText(item.owner as String);
+            }
+            let ri = 0;
+            while ri < refs.length() {
+                let name = refs[ri];
+                let skip = false;
+                if ownerLast != null {
+                    skip = ownerLast == name;
+                }
+                if !skip {
+                    referenced.add(name);
+                }
+                ri = ri + 1;
+            }
+        }
+        ii = ii + 1;
+    }
+    let groupList: Array<Array<String>> = [];
+    groupList.push([module]);
+    let ii2 = 0;
+    while ii2 < items.length() {
+        let pubPaths = itemPubPaths(module, items[ii2]);
+        let parts = pubPaths.parts;
+        let len = 1;
+        while len <= parts.length() {
+            let prefix: Array<String> = [];
+            let pi = 0;
+            while pi < len {
+                prefix.push(parts[pi]);
+                pi = pi + 1;
+            }
+            groupList.push(prefix);
+            len = len + 1;
+        }
+        ii2 = ii2 + 1;
+    }
+    sortStringArrays(groupList);
+    let groups: Array<Array<String>> = [];
+    let gi = 0;
+    while gi < groupList.length() {
+        let dup = false;
+        if gi != 0 {
+            dup = stringArraysEqualOf(groups[groups.length() - 1], groupList[gi]);
+        }
+        if !dup {
+            groups.push(groupList[gi]);
+        }
+        gi = gi + 1;
+    }
+    let names = new Set<String>();
+    let okeys = opaques.sortedKeys();
+    let oi = 0;
+    while oi < okeys.length() {
+        let info = opaques.get(okeys[oi]) as OpaqueInfo;
+        let last = lastSegOfText(info.rnxName);
+        let inGroup = false;
+        let gidx = 0;
+        while gidx < groups.length() && !inGroup {
+            if opaqueBelongsToGroupOf(info, groups[gidx], groups) {
+                inGroup = true;
+            }
+            gidx = gidx + 1;
+        }
+        if referenced.has(last) || referenced.has(info.rnxName) || referenced.has(info.facadeName) || inGroup {
+            names.add(info.rnxName);
+            names.add(info.facadeName);
+        }
+        oi = oi + 1;
+    }
+    return names;
+}
+
+fn typeDeclarations(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, extra: Array<String>, twinNames: Set<String>): String {
     let extraSet = new Set<String>();
     let xi = 0;
     while xi < extra.length() {
@@ -24287,6 +24783,18 @@ fn typeDeclarations(structs: Map<String, StructInfo>, enums: Map<String, EnumInf
     }
     let emitted = emittedTypeNamesOf(structs, enums, opaques, extraSet);
     disambiguateCollidingFieldTypes(structs, enums, opaques, emitted);
+    let snapshotIndexes = new TypeIndexes(structs, enums, opaques);
+    let uk = structs.sortedKeys();
+    let ui = 0;
+    while ui < uk.length() {
+        let info = structs.get(uk[ui]) as StructInfo;
+        let fi = 0;
+        while fi < info.fields.length() {
+            upgradeOpaqueEnumFieldIx(info.fields[fi], snapshotIndexes, twinNames);
+            fi = fi + 1;
+        }
+        ui = ui + 1;
+    }
     let indexes = new TypeIndexes(structs, enums, opaques);
     let known = new Set<String>();
     let builtins: Array<String> = ["Int", "Float", "Bool", "String", "Result", "Option", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"];
