@@ -23784,6 +23784,477 @@ fn harvestedFieldEnums(structs: Map<String, StructInfo>): Map<String, TaggedInfo
     return out;
 }
 
+class FieldDisambig {
+    let kind: StructFieldKind;
+    let rnxType: String;
+
+    init(kind: StructFieldKind, rnxType: String) {
+        this.kind = kind;
+        this.rnxType = rnxType;
+    }
+}
+
+fn namesSetOf(pairs: Array<Array<String>>): Set<String> {
+    let out = new Set<String>();
+    let i = 0;
+    while i < pairs.length() {
+        out.add(pairs[i][1]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pathsCollideElsewhere(set: Set<String>?, rustPath: String): Bool {
+    if set == null {
+        return false;
+    }
+    let paths = (set as Set<String>).sortedValues();
+    let i = 0;
+    while i < paths.length() {
+        if !sameRustTypePathStrictOf(paths[i], rustPath) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn candidatesHas(candidates: Array<String>, name: String): Bool {
+    let i = 0;
+    while i < candidates.length() {
+        if candidates[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn qualifiedTypeOf(rnxType: String, canonical: String): String {
+    return rnxType.endsWith("?")? canonical + "?": canonical;
+}
+
+fn emittedTypeNamesOf(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, extra: Set<String>): Set<String> {
+    let emitted = new Set<String>();
+    let sk = structs.sortedKeys();
+    let ki = 0;
+    while ki < sk.length() {
+        emitted.add((structs.get(sk[ki]) as StructInfo).rnxName);
+        ki = ki + 1;
+    }
+    let ek = enums.sortedKeys();
+    let ei = 0;
+    while ei < ek.length() {
+        emitted.add((enums.get(ek[ei]) as EnumInfo).rnxName);
+        ei = ei + 1;
+    }
+    let ok = opaques.sortedKeys();
+    let oi = 0;
+    while oi < ok.length() {
+        emitted.add((opaques.get(ok[oi]) as OpaqueInfo).rnxName);
+        oi = oi + 1;
+    }
+    let ex = extra.sortedValues();
+    let xi = 0;
+    while xi < ex.length() {
+        emitted.add(ex[xi]);
+        xi = xi + 1;
+    }
+    let builtins: Array<String> = ["Int", "Float", "Bool", "String", "Result", "Option", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"];
+    let bi = 0;
+    while bi < builtins.length() {
+        emitted.add(builtins[bi]);
+        bi = bi + 1;
+    }
+    return emitted;
+}
+
+fn registeredNameForRustPathOf(rustPath: String, registered: Array<Array<String>>): String? {
+    let names = new Set<String>();
+    let i = 0;
+    while i < registered.length() {
+        if sameRustTypePathOf(rustPath, registered[i][0]) {
+            names.add(registered[i][1]);
+        }
+        i = i + 1;
+    }
+    if names.len() == 1 {
+        return names.sortedValues()[0];
+    }
+    return null;
+}
+
+fn snapshotNamesForRustPathOf(rustPath: String, emittedRegistered: Array<Array<String>>): Array<String> {
+    let names = new Set<String>();
+    let i = 0;
+    while i < emittedRegistered.length() {
+        if sameRustTypePathOf(rustPath, emittedRegistered[i][0]) {
+            names.add(emittedRegistered[i][1]);
+        }
+        i = i + 1;
+    }
+    return names.sortedValues();
+}
+
+fn structCollisionQualifierOf(rustPath: String): String {
+    let segs = normalizedPathSegments(rustPath);
+    if segs.length() > 2 {
+        let taken: Array<String> = [];
+        let i = segs.length() - 2;
+        while i >= 1 && taken.length() < 2 {
+            taken.push(rnxTypeName(segs[i]));
+            i = i - 1;
+        }
+        let out: Array<String> = [];
+        let j = taken.length() - 1;
+        while j >= 0 {
+            out.push(taken[j]);
+            j = j - 1;
+        }
+        return out.join("");
+    }
+    if segs.length() == 0 {
+        return "";
+    }
+    return canonicalTag(segs[0]);
+}
+
+fn enumCollisionCanonicalOf(base: String, rustPath: String, pathsByName: Map<String, Set<String>>, enumPathsByName: Map<String, Set<String>>): String? {
+    if !pathsCollideElsewhere(enumPathsByName.get(base), rustPath) {
+        return null;
+    }
+    let canonical = canonicalTypeNameFromRustPath(rustPath);
+    if canonical == null {
+        return null;
+    }
+    let name = canonical as String;
+    if name == base {
+        return null;
+    }
+    if pathsCollideElsewhere(pathsByName.get(name), rustPath) {
+        return null;
+    }
+    return name;
+}
+
+fn applyTypeRenameOf(rnxType: String, old: String, canonical: String): String {
+    let suffix = rnxType.endsWith("?")? "?": "";
+    let base = trimTrailingQ(rnxType);
+    if base == old {
+        return canonical + suffix;
+    }
+    if base.startsWith(old) {
+        let rest = base.slice(old.length(), base.length());
+        if rest.startsWith("<") {
+            return canonical + rest + suffix;
+        }
+    }
+    return rnxType;
+}
+
+fn renameCollidingTaggedInfoOf(info: TaggedInfo, pathsByName: Map<String, Set<String>>, registered: Array<Array<String>>, emittedRegistered: Array<Array<String>>): String? {
+    let vi = 0;
+    while vi < info.variants.length() {
+        let fields = info.variants[vi].fields;
+        let fi = 0;
+        while fi < fields.length() {
+            disambiguatePayloadLayoutOf(fields[fi], pathsByName, registered, emittedRegistered);
+            fi = fi + 1;
+        }
+        vi = vi + 1;
+    }
+    if info.rnxName.length() == 0 || info.rnxName == "Option" || info.rnxName == "Result" {
+        return null;
+    }
+    let old = info.rnxName;
+    if !pathsCollideElsewhere(pathsByName.get(old), info.rustPath) {
+        return null;
+    }
+    let canonical = registeredNameForRustPathOf(info.rustPath, emittedRegistered);
+    if canonical != null && canonical == old {
+        canonical = null;
+    }
+    if canonical == null {
+        canonical = registeredNameForRustPathOf(info.rustPath, registered);
+        if canonical != null && canonical == old {
+            canonical = null;
+        }
+    }
+    if canonical == null {
+        canonical = canonicalTypeNameFromRustPath(info.rustPath);
+        if canonical != null && canonical == old {
+            canonical = null;
+        }
+    }
+    if canonical == null {
+        return null;
+    }
+    let name = canonical as String;
+    while pathsCollideElsewhere(pathsByName.get(name), info.rustPath) {
+        let qualifier = structCollisionQualifierOf(info.rustPath);
+        let next = qualifier.length() == 0? name + "Tagged": name + qualifier;
+        if next == name {
+            break;
+        }
+        name = next;
+    }
+    if name == old {
+        return null;
+    }
+    info.rnxName = name;
+    return name;
+}
+
+fn payloadStructRenameOf(rustPath: String, rnxName: String, pathsByName: Map<String, Set<String>>, emittedRegistered: Array<Array<String>>): String {
+    if pathsCollideElsewhere(pathsByName.get(rnxName), rustPath) {
+        let canonical = registeredNameForRustPathOf(rustPath, emittedRegistered);
+        if canonical != null && canonical != rnxName {
+            return canonical as String;
+        }
+    }
+    return rnxName;
+}
+
+fn disambiguatePayloadKindOf(kind: PayloadKind, pathsByName: Map<String, Set<String>>, registered: Array<Array<String>>, emittedRegistered: Array<Array<String>>): PayloadKind {
+    switch kind {
+        case.PTagged(info):
+        renameCollidingTaggedInfoOf(info, pathsByName, registered, emittedRegistered);
+        return kind;
+        case.POptional(inner):
+        disambiguatePayloadLayoutOf(inner, pathsByName, registered, emittedRegistered);
+        return kind;
+        case.PStruct(rustPath, rnxName, named, conv):
+        let renamed = payloadStructRenameOf(rustPath, rnxName, pathsByName, emittedRegistered);
+        let i = 0;
+        while i < named.length() {
+            disambiguatePayloadLayoutOf(named[i].layout, pathsByName, registered, emittedRegistered);
+            i = i + 1;
+        }
+        return PayloadKind.PStruct(rustPath, renamed, named, conv);
+        case.PBorrowedStruct(rustPath, rnxName, named):
+        let renamed2 = payloadStructRenameOf(rustPath, rnxName, pathsByName, emittedRegistered);
+        let i = 0;
+        while i < named.length() {
+            disambiguatePayloadLayoutOf(named[i].layout, pathsByName, registered, emittedRegistered);
+            i = i + 1;
+        }
+        return PayloadKind.PBorrowedStruct(rustPath, renamed2, named);
+        case.PTuple(named):
+        let i = 0;
+        while i < named.length() {
+            disambiguatePayloadLayoutOf(named[i].layout, pathsByName, registered, emittedRegistered);
+            i = i + 1;
+        }
+        return kind;
+        case.PPayloadSlice(inner, storage):
+        disambiguatePayloadLayoutOf(inner, pathsByName, registered, emittedRegistered);
+        return kind;
+        case.PConvert(inner, a, b, c):
+        return PayloadKind.PConvert(disambiguatePayloadKindOf(inner, pathsByName, registered, emittedRegistered), a, b, c);
+        default:
+        return kind;
+    }
+}
+
+fn disambiguatePayloadLayoutOf(layout: PayloadLayout, pathsByName: Map<String, Set<String>>, registered: Array<Array<String>>, emittedRegistered: Array<Array<String>>) {
+    switch layout.kind {
+        case.PTagged(info):
+        let old = info.rnxName;
+        let canonical = renameCollidingTaggedInfoOf(info, pathsByName, registered, emittedRegistered);
+        if canonical != null {
+            layout.rnxType = applyTypeRenameOf(layout.rnxType, old, canonical as String);
+        }
+        pass;
+        default:
+        layout.kind = disambiguatePayloadKindOf(layout.kind, pathsByName, registered, emittedRegistered);
+        pass;
+    }
+    switch layout.kind {
+        case.POptional(inner):
+        if layout.rnxType.endsWith("?") {
+            layout.rnxType = trimTrailingQ(inner.rnxType) + "?";
+        }
+        pass;
+        case.PStruct(_, rnxName, _, _):
+        layout.rnxType = layout.rnxType.endsWith("?")? rnxName + "?": rnxName;
+        pass;
+        case.PBorrowedStruct(_, rnxName, _):
+        layout.rnxType = layout.rnxType.endsWith("?")? rnxName + "?": rnxName;
+        pass;
+        default:
+        pass;
+    }
+}
+
+fn disambiguateOpaqueFieldOf(rustPath: String, rnxType: String, kind: StructFieldKind, pathsByName: Map<String, Set<String>>, opaqueRegistered: Array<Array<String>>, emittedRegistered: Array<Array<String>>, enumPathsByName: Map<String, Set<String>>): FieldDisambig {
+    let base = trimTrailingQ(rnxType);
+    let collides = pathsCollideElsewhere(pathsByName.get(base), rustPath);
+    let opaqueName = registeredNameForRustPathOf(rustPath, opaqueRegistered);
+    let snapshotNames = namesSetOf(emittedRegistered);
+    let candidates = snapshotNamesForRustPathOf(rustPath, emittedRegistered);
+    let canonicalPath = canonicalTypeNameFromRustPath(rustPath);
+    let target: String? = null;
+    let keep = candidatesHas(candidates, base) && !collides;
+    if !keep {
+        if opaqueName != null && snapshotNames.has(opaqueName as String) {
+            target = opaqueName;
+        } else if canonicalPath != null && snapshotNames.has(canonicalPath as String) {
+            target = canonicalPath;
+        } else {
+            let enumCanon = enumCollisionCanonicalOf(base, rustPath, pathsByName, enumPathsByName);
+            if enumCanon != null {
+                target = enumCanon;
+            } else if candidates.length() != 0 && (collides || opaqueName != null || !snapshotNames.has(base)) {
+                target = candidates[0];
+            }
+        }
+    }
+    if target != null && target != base {
+        return new FieldDisambig(kind, qualifiedTypeOf(rnxType, target as String));
+    }
+    return new FieldDisambig(kind, rnxType);
+}
+
+fn disambiguateStructFieldOf(rustPath: String, rnxType: String, kind: StructFieldKind, fields: Array<StructField>, pathsByName: Map<String, Set<String>>, registered: Array<Array<String>>, opaqueRegistered: Array<Array<String>>, emittedRegistered: Array<Array<String>>, enumPathsByName: Map<String, Set<String>>): FieldDisambig {
+    let base = trimTrailingQ(rnxType);
+    let collides = pathsCollideElsewhere(pathsByName.get(base), rustPath);
+    let snapshotNames = namesSetOf(emittedRegistered);
+    let candidates = snapshotNamesForRustPathOf(rustPath, emittedRegistered);
+    let newType = rnxType;
+    if !(candidatesHas(candidates, base) && !collides) {
+        if collides || !snapshotNames.has(base) {
+            let canonical = registeredNameForRustPathOf(rustPath, emittedRegistered);
+            if canonical != null && canonical != base {
+                newType = qualifiedTypeOf(rnxType, canonical as String);
+            } else {
+                let first = candidates.length() != 0? candidates[0]: null;
+                if first != null && first != base {
+                    newType = qualifiedTypeOf(rnxType, first as String);
+                } else {
+                    let enumCanon = enumCollisionCanonicalOf(base, rustPath, pathsByName, enumPathsByName);
+                    if enumCanon != null {
+                        newType = qualifiedTypeOf(rnxType, enumCanon as String);
+                    }
+                }
+            }
+        }
+    }
+    let i = 0;
+    while i < fields.length() {
+        disambiguateFieldOf(fields[i], pathsByName, registered, opaqueRegistered, emittedRegistered, enumPathsByName);
+        i = i + 1;
+    }
+    return new FieldDisambig(kind, newType);
+}
+
+fn disambiguateFieldKindOf(kind: StructFieldKind, rnxType: String, pathsByName: Map<String, Set<String>>, registered: Array<Array<String>>, opaqueRegistered: Array<Array<String>>, emittedRegistered: Array<Array<String>>, enumPathsByName: Map<String, Set<String>>): FieldDisambig {
+    switch kind {
+        case.OpaqueF(rustPath):
+        return disambiguateOpaqueFieldOf(rustPath, rnxType, kind, pathsByName, opaqueRegistered, emittedRegistered, enumPathsByName);
+        case.BorrowedOpaqueF(rustPath):
+        return disambiguateOpaqueFieldOf(rustPath, rnxType, kind, pathsByName, opaqueRegistered, emittedRegistered, enumPathsByName);
+        case.OptionalF(inner):
+        let upgraded = disambiguateFieldKindOf(inner, rnxType, pathsByName, registered, opaqueRegistered, emittedRegistered, enumPathsByName);
+        return new FieldDisambig(StructFieldKind.OptionalF(upgraded.kind), upgraded.rnxType);
+        case.StructF(rustPath, fields):
+        return disambiguateStructFieldOf(rustPath, rnxType, kind, fields, pathsByName, registered, opaqueRegistered, emittedRegistered, enumPathsByName);
+        case.BorrowedStructF(rustPath, fields):
+        return disambiguateStructFieldOf(rustPath, rnxType, kind, fields, pathsByName, registered, opaqueRegistered, emittedRegistered, enumPathsByName);
+        case.TupleF(fields):
+        let i = 0;
+        while i < fields.length() {
+            disambiguateFieldOf(fields[i], pathsByName, registered, opaqueRegistered, emittedRegistered, enumPathsByName);
+            i = i + 1;
+        }
+        return new FieldDisambig(kind, rnxType);
+        case.TaggedF(info):
+        let old = info.rnxName;
+        let canonical = renameCollidingTaggedInfoOf(info, pathsByName, registered, emittedRegistered);
+        if canonical != null {
+            return new FieldDisambig(kind, applyTypeRenameOf(rnxType, old, canonical as String));
+        }
+        return new FieldDisambig(kind, rnxType);
+        case.PayloadSliceF(elemRnx, elem, storage):
+        let upgraded = disambiguateFieldKindOf(elem, elemRnx, pathsByName, registered, opaqueRegistered, emittedRegistered, enumPathsByName);
+        return new FieldDisambig(StructFieldKind.PayloadSliceF(upgraded.rnxType, upgraded.kind, storage), rnxType);
+        default:
+        return new FieldDisambig(kind, rnxType);
+    }
+}
+
+fn disambiguateFieldOf(field: StructField, pathsByName: Map<String, Set<String>>, registered: Array<Array<String>>, opaqueRegistered: Array<Array<String>>, emittedRegistered: Array<Array<String>>, enumPathsByName: Map<String, Set<String>>) {
+    let result = disambiguateFieldKindOf(field.kind, field.rnxType, pathsByName, registered, opaqueRegistered, emittedRegistered, enumPathsByName);
+    field.kind = result.kind;
+    field.rnxType = result.rnxType;
+}
+
+fn disambiguateCollidingFieldTypes(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, emitted: Set<String>) {
+    let pathsByName = new Map<String, Set<String>>();
+    let enumPathsByName = new Map<String, Set<String>>();
+    let ek = enums.sortedKeys();
+    let ei = 0;
+    while ei < ek.length() {
+        let info = enums.get(ek[ei]) as EnumInfo;
+        recordLeafPathOf(pathsByName, info.rnxName, info.rustPath);
+        recordLeafPathOf(enumPathsByName, info.rnxName, info.rustPath);
+        ei = ei + 1;
+    }
+    let sk = structs.sortedKeys();
+    let ki = 0;
+    while ki < sk.length() {
+        let info = structs.get(sk[ki]) as StructInfo;
+        recordLeafPathOf(pathsByName, info.rnxName, info.rustPath);
+        ki = ki + 1;
+    }
+    let ok = opaques.sortedKeys();
+    let oi = 0;
+    while oi < ok.length() {
+        let info = opaques.get(ok[oi]) as OpaqueInfo;
+        recordLeafPathOf(pathsByName, info.rnxName, info.rustPath);
+        recordLeafPathOf(pathsByName, info.facadeName, info.rustPath);
+        oi = oi + 1;
+    }
+    let registered: Array<Array<String>> = [];
+    let opaqueRegistered: Array<Array<String>> = [];
+    let ei2 = 0;
+    while ei2 < ek.length() {
+        let info = enums.get(ek[ei2]) as EnumInfo;
+        registered.push([info.rustPath, info.rnxName]);
+        ei2 = ei2 + 1;
+    }
+    let ki2 = 0;
+    while ki2 < sk.length() {
+        let info = structs.get(sk[ki2]) as StructInfo;
+        registered.push([info.rustPath, info.rnxName]);
+        ki2 = ki2 + 1;
+    }
+    let oi2 = 0;
+    while oi2 < ok.length() {
+        let info = opaques.get(ok[oi2]) as OpaqueInfo;
+        registered.push([info.rustPath, info.rnxName]);
+        opaqueRegistered.push([info.rustPath, info.rnxName]);
+        oi2 = oi2 + 1;
+    }
+    let emittedRegistered: Array<Array<String>> = [];
+    let ri = 0;
+    while ri < registered.length() {
+        if emitted.has(registered[ri][1]) {
+            emittedRegistered.push(registered[ri]);
+        }
+        ri = ri + 1;
+    }
+    let ki3 = 0;
+    while ki3 < sk.length() {
+        let info = structs.get(sk[ki3]) as StructInfo;
+        let fi = 0;
+        while fi < info.fields.length() {
+            disambiguateFieldOf(info.fields[fi], pathsByName, registered, opaqueRegistered, emittedRegistered, enumPathsByName);
+            fi = fi + 1;
+        }
+        ki3 = ki3 + 1;
+    }
+}
+
 fn defaultCtorOpaqueTwinOf(indexes: TypeIndexes, name: String): Bool {
     let keys = indexes.opaques.sortedKeys();
     let buckets: Array<Array<Int>> = [];
@@ -23808,6 +24279,14 @@ fn defaultCtorOpaqueTwinOf(indexes: TypeIndexes, name: String): Bool {
 }
 
 fn typeDeclarations(structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>, extra: Array<String>): String {
+    let extraSet = new Set<String>();
+    let xi = 0;
+    while xi < extra.length() {
+        extraSet.add(extra[xi]);
+        xi = xi + 1;
+    }
+    let emitted = emittedTypeNamesOf(structs, enums, opaques, extraSet);
+    disambiguateCollidingFieldTypes(structs, enums, opaques, emitted);
     let indexes = new TypeIndexes(structs, enums, opaques);
     let known = new Set<String>();
     let builtins: Array<String> = ["Int", "Float", "Bool", "String", "Result", "Option", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"];

@@ -33,12 +33,15 @@ import {
     AbiLowerPair,
     AbiSnapshot,
     AbiState,
+    AbiSlot,
     AbiUnsupportedItem,
     BitFlagsAccessor,
     BitFlagsInfo,
     BridgeFn,
     EnumInfo,
     OpaqueInfo,
+    StructField,
+    StructFieldKind,
     StructInfo,
     TupleResultInfo,
     TypeIdentity,
@@ -2889,4 +2892,66 @@ test fn cat3TraitPerfEvidence() {
     let text = "cat3traitperf n=200 items=600 fns=" + fnCount.toString() + " bytes=" + outLen.toString() + " median_ms=" + median.toString() + "\n";
     fs.writeText(dir + "/rnx-cat3traitperf.txt", text, .Overwrite);
     assert(true, "cat3 trait perf written");
+}
+
+fn declColText(which: String): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + which + " ===" + "\n");
+    if which == "declcolstruct" {
+        let target = new StructField("target", "Point", AbiSlot.Int, StructFieldKind.StructF("crate::geo::Point", []));
+        let holder = new StructInfo("Holder", "crate::app::Holder", ["app"], [target], null, null, "", [], false);
+        let structs = new Map<String, StructInfo>();
+        structs.set("Holder", holder);
+        let point = new EnumInfo("Point", "crate::gfx::Point", ["gfx"], [], [new EnumVariant("Dot", [])], new Map<String, Array<String>>(), "", false);
+        let enums = new Map<String, EnumInfo>();
+        enums.set("Point", point);
+        let opaques = new Map<String, OpaqueInfo>();
+        parts.push(typeDeclarations(structs, enums, opaques, []));
+        return parts.join("");
+    }
+    if which == "declcoltagged" {
+        let en = item("Mode", "enum Mode", "", RustItemKind.Enum, null, null);
+        en.shape = TypeShape.Enum([], [new EnumVariant("Off", []), new EnumVariant("Label", [named("String")])], new Map<String, Array<String>>());
+        en.path = ["Mode"];
+        let holder = item("Holder2", "struct Holder2", "", RustItemKind.Struct, null, null);
+        holder.shape = TypeShape.Struct([], [new NamedTy("ev", named("Mode"))], true);
+        holder.path = ["Holder2"];
+        let pair = lowerItems("probe", [en, holder], []);
+        let betaField = new StructField("x", "Int", AbiSlot.Int, StructFieldKind.ScalarF("i32"));
+        let betaMode = new StructInfo("Mode", "crate::beta::Mode", ["beta"], [betaField], null, null, "", [], false);
+        pair.structs.set("Mode", betaMode);
+        parts.push(typeDeclarations(pair.structs, pair.enums, pair.opaques, []));
+        return parts.join("");
+    }
+    if which == "declcolopaque" {
+        let h = new StructField("h", "Handle", AbiSlot.Int, StructFieldKind.OpaqueF("crate::gfx::Handle"));
+        let holder = new StructInfo("Holder", "crate::app::Holder", ["app"], [h], null, null, "", [], false);
+        let x = new StructField("x", "Int", AbiSlot.Int, StructFieldKind.ScalarF("i32"));
+        let handle = new StructInfo("Handle", "crate::other::Handle", ["other"], [x], null, null, "", [], false);
+        let structs = new Map<String, StructInfo>();
+        structs.set("Holder", holder);
+        structs.set("Handle", handle);
+        let handleGfx = new OpaqueInfo("HandleGfx", "crate::gfx::Handle", ["gfx"], "rnx_probe_gfx_handle_destroy", "rustHandleGfxDestroy", "", false, "HandleGfx", null, 0, [], [], false);
+        let opaques = new Map<String, OpaqueInfo>();
+        opaques.set("HandleGfx", handleGfx);
+        parts.push(typeDeclarations(structs, new Map<String, EnumInfo>(), opaques, []));
+        return parts.join("");
+    }
+    return "";
+}
+
+test fn abiCollisionEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    const caseNames: Array<String> = ["declcolstruct", "declcoltagged", "declcolopaque"];
+    let ci = 0;
+    while ci < caseNames.length() {
+        let caseName = caseNames[ci];
+        ci = ci + 1;
+        let text = declColText(caseName);
+        fs.writeText(dir + "/rnx-" + caseName + ".txt", text, .Overwrite);
+    }
+    assert(true, "collision evidence written");
 }
