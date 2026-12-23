@@ -3199,3 +3199,188 @@ test fn specializationBitflagsIterUsesGenericClassSuffix() {
     let overrideSuffix = (info as OpaqueInfo).facadeSuffixOverride;
     assert(overrideSuffix != null && overrideSuffix == "String", "facade suffix override: " + overrideSuffix);
 }
+
+test fn shapedLocalConstructorRegistersOpaque() {
+    let handle = item("Handle", "", "", RustItemKind.Struct);
+    handle.path = ["Handle"];
+    handle.rustDefPath = ["probe", "Handle"];
+    handle.itemId = "0:240";
+    handle.shape = TypeShape.Struct([], [new NamedTy("h", named("Inner"))], true);
+    handle.reachable = true;
+    let ctor = item("new", "", "", RustItemKind.Function);
+    ctor.owner = "Handle";
+    ctor.reachable = false;
+    let collect = collectOpaques("probe", [handle, ctor], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "ctor-arm unsupported: " + unsupportedTexts(collect.unsupported));
+    let registered = collect.opaques.get("Handle");
+    assert(registered != null, "ctor-arm registers: " + collect.opaques.sortedKeys().join(", "));
+    let info = registered as OpaqueInfo;
+    assert(info.rustPath == "crate::probe::probe::Handle", "ctor-arm rust path: " + info.rustPath);
+    assert(!info.fromConfig, "ctor-arm entry is registered, not from config");
+}
+
+test fn shapedLocalConstructorDroppedWhenUnreachableSigUsesIt() {
+    let ghost = item("Ghost", "", "", RustItemKind.Struct);
+    ghost.path = ["Ghost"];
+    ghost.rustDefPath = ["probe", "Ghost"];
+    ghost.shape = TypeShape.Struct([], [new NamedTy("g", named("Inner"))], true);
+    ghost.reachable = true;
+    let ctor = item("new", "", "", RustItemKind.Function);
+    ctor.owner = "Ghost";
+    ctor.reachable = false;
+    let burn = item("burn", "", "", RustItemKind.Function);
+    burn.typedSignature = sig([new NamedTy("g", named("Ghost"))], null);
+    burn.reachable = false;
+    let collect = collectOpaques("probe", [ghost, ctor, burn], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "unreachable-sig unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Ghost"), "unreachable sig use blocks the ctor arm: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn shapedExtOpaqueCandidateRegistersUnderExternalForm() {
+    let relay = item("Relay", "", "", RustItemKind.Struct);
+    relay.path = ["Relay"];
+    relay.rustDefPath = ["$external", "dep", "Relay"];
+    relay.itemId = "0:250";
+    relay.shape = TypeShape.Struct([], [], true);
+    relay.reachable = true;
+    let collect = collectOpaques("probe", [relay], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "ext-candidate unsupported: " + unsupportedTexts(collect.unsupported));
+    let registered = collect.opaques.get("Relay");
+    assert(registered != null, "ext-candidate registers: " + collect.opaques.sortedKeys().join(", "));
+    let info = registered as OpaqueInfo;
+    assert(info.rustPath == "dep::Relay", "ext-candidate rust path: " + info.rustPath);
+    assert(info.modulePath.join("::") == "dep::Relay", "ext-candidate module path: " + info.modulePath.join("::"));
+}
+
+test fn shapedExtOpaqueCandidateWithConstructorRegisters() {
+    let relay = item("Relay3", "", "", RustItemKind.Struct);
+    relay.path = ["Relay3"];
+    relay.rustDefPath = ["$external", "dep", "Relay3"];
+    relay.itemId = "0:251";
+    relay.shape = TypeShape.Struct([], [], true);
+    relay.reachable = true;
+    let ctor = item("new", "", "", RustItemKind.Function);
+    ctor.owner = "Relay3";
+    ctor.reachable = false;
+    let collect = collectOpaques("probe", [relay, ctor], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "ext-candidate ctor unsupported: " + unsupportedTexts(collect.unsupported));
+    let registered = collect.opaques.get("Relay3");
+    assert(registered != null, "ext-candidate ctor registers: " + collect.opaques.sortedKeys().join(", "));
+    assert((registered as OpaqueInfo).rustPath == "dep::Relay3", "ext-candidate ctor rust path: " + (registered as OpaqueInfo).rustPath);
+}
+
+test fn shapedStdWrapperExternalSkipRegistersNothing() {
+    let boxed = item("Box", "", "", RustItemKind.Struct);
+    boxed.path = ["Box"];
+    boxed.rustDefPath = ["$external", "std", "Box"];
+    boxed.itemId = "0:252";
+    boxed.shape = TypeShape.Struct([], [], false);
+    boxed.reachable = true;
+    let collect = collectOpaques("probe", [boxed], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "shaped std wrapper unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Box"), "shaped std wrapper not registered: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn shapedExternalPlatformImplSkipRegistersNothing() {
+    let ghost = item("Ghost", "", "", RustItemKind.Struct);
+    ghost.path = ["platform_impl", "Ghost"];
+    ghost.rustDefPath = ["$external", "dep", "platform_impl", "Ghost"];
+    ghost.itemId = "0:253";
+    ghost.shape = TypeShape.Struct([], [], false);
+    ghost.reachable = true;
+    let collect = collectOpaques("probe", [ghost], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "shaped platform ext unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Ghost"), "shaped platform ext not registered: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn shapedLocalPlatformImplSkipRegistersNothing() {
+    let holder = item("Holder", "", "", RustItemKind.Struct);
+    holder.path = ["Holder"];
+    holder.rustDefPath = ["mod", "platform_impl", "Holder"];
+    holder.itemId = "0:254";
+    holder.shape = TypeShape.Struct([], [], false);
+    holder.reachable = true;
+    let collect = collectOpaques("probe", [holder], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "shaped platform local unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Holder"), "shaped platform local not registered: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn shapedStructWithClassTwinSkipsRegistration() {
+    let widget = item("Widget", "", "", RustItemKind.Struct);
+    widget.path = ["Widget"];
+    widget.rustDefPath = ["probe", "Widget"];
+    widget.itemId = "0:255";
+    widget.shape = TypeShape.Struct([], [], false);
+    widget.reachable = true;
+    let structs = new Map<String, StructInfo>();
+    structs.set("Widget", new StructInfo("Widget", "crate::probe::Widget", ["probe", "Widget"], [], null, null, "", [], false));
+    let collect = collectOpaques("probe", [widget], structs, new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "shaped twin unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Widget"), "shaped twin not registered: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn shapedCrateRootPathSkipRegistersNothing() {
+    let widget = item("Widget", "", "", RustItemKind.Struct);
+    widget.path = ["crate", "Widget"];
+    widget.rustDefPath = ["crate", "Widget"];
+    widget.shape = TypeShape.Struct([], [], false);
+    widget.reachable = true;
+    let collect = collectOpaques("probe", [widget], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "shaped crate-root unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("Widget"), "shaped crate-root not registered: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn shapedStdPredefinedSkipRegistersNothing() {
+    let buf = item("PathBuf", "", "", RustItemKind.Struct);
+    buf.path = ["PathBuf"];
+    buf.rustDefPath = ["$external", "std", "PathBuf"];
+    buf.itemId = "0:256";
+    buf.shape = TypeShape.Struct([], [], false);
+    buf.reachable = true;
+    let collect = collectOpaques("probe", [buf], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "shaped std-predefined unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("PathBuf"), "shaped std-predefined not registered: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn shapedStringNameSkipRegistersNothing() {
+    let s = item("String", "", "", RustItemKind.Struct);
+    s.path = ["String"];
+    s.rustDefPath = ["probe", "String"];
+    s.shape = TypeShape.Struct([], [], false);
+    s.reachable = true;
+    let collect = collectOpaques("probe", [s], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "shaped String unsupported: " + unsupportedTexts(collect.unsupported));
+    assert(!collect.opaques.has("String"), "shaped String not registered: " + collect.opaques.sortedKeys().join(", "));
+}
+
+test fn unreachableOwnerFeedsLoudDropGate() {
+    let method = item("make", "", "", RustItemKind.Method);
+    method.owner = "Phantom3";
+    method.reachable = false;
+    let caller = item("peek", "", "", RustItemKind.Function);
+    caller.typedSignature = sig([new NamedTy("p", RnxTy.Ref(false, named("Phantom3")))], null);
+    caller.reachable = true;
+    let collect = collectOpaques("probe", [method, caller], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 1, "unreachable owner push count: " + unsupportedTexts(collect.unsupported));
+    assert(collect.unsupported[0].name == "Phantom3", "unreachable owner name: " + collect.unsupported[0].name);
+    assert(collect.unsupported[0].reason == "external type has no shape definition or owner items and cannot be named as an opaque class", "unreachable owner reason: " + collect.unsupported[0].reason);
+}
+
+test fn shapedLocalCanonicalRebuildsModuleRootedParts() {
+    let ghost = item("Ghost", "", "", RustItemKind.Struct);
+    ghost.path = ["Ghost"];
+    ghost.rustDefPath = ["$external", "dep", "Ghost"];
+    ghost.shape = TypeShape.Struct([], [], false);
+    ghost.reachable = true;
+    let helper = item("Ghost", "", "", RustItemKind.Function);
+    helper.rustDefPath = ["alpha", "Ghost"];
+    helper.reachable = true;
+    let collect = collectOpaques("probe", [ghost, helper], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], null, null, null);
+    assert(collect.unsupported.length() == 0, "local-canonical unsupported: " + unsupportedTexts(collect.unsupported));
+    let registered = collect.opaques.get("Ghost");
+    assert(registered != null, "local-canonical registers: " + collect.opaques.sortedKeys().join(", "));
+    let info = registered as OpaqueInfo;
+    assert(info.modulePath.join("::") == "probe::alpha::Ghost", "local-canonical module path: " + info.modulePath.join("::"));
+    assert(info.destroySymbol == "rnx_probe_alpha_Ghost_destroy", "local-canonical destroy: " + info.destroySymbol);
+    assert(info.rustPath == "dep::Ghost", "local-canonical rust path: " + info.rustPath);
+}

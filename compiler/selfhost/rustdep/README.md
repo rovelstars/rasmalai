@@ -154,7 +154,14 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   carries the oracle's conditional gates the narrowed profile
   can compute: the generic-parameter skip and the single-uppercase
   `unbound generic parameter` report, plus the aliased-reexport
-  naming for shaped items that carry an item id. The generic
+  naming for shaped items that carry an item id. The shaped pass
+  carries the loop-1 collection (ext-opaque-candidate all-public
+  entries and local-constructor handle-only entries next to
+  `Struct{all_public:false}`) and the shaped-site gate chain:
+  both `platform_impl` skips, the std-wrapper skip, the routed
+  twin skip, the name/primitive and struct/enum match skips with
+  the twin exemption, the crate-root and std-predefined skips,
+  and the local-canonical clean-parts rebuild. The generic
   opaque specialization is ported: the `generic_defs` and
   `external_args` harvests with the substitution fixpoint, the
   monomorph-driven variant table with `suffix_for_rust_type`
@@ -1051,6 +1058,51 @@ new harness): each landed gate shows its pre-fix registration or
 silent divergence there. The file now carries 164 tests and the
 rustdep suite 447. Perf bytes are unchanged at 1186513 and 220521.
 
+The loop-1 completeness slice extends the probe with `ctorreg`,
+`ctorunreach`, `extcandreg`, `extcandctor`, `extstdwrap`,
+`extplatshaped`, `shapplatlocal`, `shapetwin`, `shapecrate`,
+`extstdpre`, `shapeskipname`, `ownrefdrop`, and `extlocalcanon`
+(101 mirrored fixtures, all byte-identical), with dumps in
+`target/abi24-out/evidence-oracle/` (the 13 new cases) and
+`target/abi24-out/evidence-rnx/` (all 101); the 88 prior fixture
+dumps regenerate byte-identical against the untouched
+`target/abi23-out/` baseline. The slice lands the oracle loop-1
+collection at the shaped site: the ext-opaque-candidate all-public
+entries and the `has_local_constructor` entries (local, handle-only
+fields, owner ctor, not signature-value-used) join the
+`Struct{all_public:false}` collection, with the ctor arm reading an
+unfiltered signature-used set like the oracle's
+`sig_value_used_names` while the reachable-filtered set keeps
+feeding the by-value intersection. The shaped registration site
+carries the gate chain the oracle's registration loop applies to
+loop-1 entries: the local `platform_impl` skip over the shape-def
+path, the std-wrapper skip, the external `platform_impl` skip, the
+generic-parameter skip, the unbound-generic report, the routed twin
+skip with the externals pre-insert retain, the name and primitive
+skip, the struct/enum match skip with the `externals_match_is_twin`
+exemption, the crate-root skip, and the std-predefined skip. The
+external non-opaque reject, the deep-path, shallow-path, and
+no-shape gates stay deferred named as dead at the shaped site
+(every external loop-1 entry is a merged ext-opaque candidate, so
+their `!merged_ext_opaques` arms cannot fire). The shaped site also
+lands the local-canonical clean-parts rebuild and its `crate::`
+rust-path arm, and the ownerNames/entryNames harvests become
+unfiltered like the oracle so unreachable owners feed the loud-drop
+owner gate. Ported `#[cfg(test)]` cases added to `tests/abi.rnx`:
+the ctor-arm registration, the unreachable-signature ctor drop, the
+two ext-candidate registrations, the two `platform_impl` skips, the
+std-wrapper and std-predefined skips, the twin skip, the crate-root
+skip, the String-name skip, the unreachable-owner loud drop, and
+the local-canonical rebuild (the Rust suite has no direct test for
+any of these arms, so these are port-side additions in the Rust test
+shape, the gate-slice precedent). Pre-fix evidence lives in
+`target/abi24-out/scratch/prefix-evidence/` (HEAD `abi.rnx` under
+the new harness): each landed arm shows its pre-fix registration or
+silent divergence there, except `ctorunreach`, where the pre-fix
+drop coincides with the oracle and the fixture pins the unfiltered
+set semantics instead. The file now carries 177 tests and the
+rustdep suite 460. Perf bytes are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1437,18 +1489,38 @@ Deferred to later Phase 7 slices, with their tests:
   owner pass still lacks the seeded-bitflags and media-state skips
   the oracle's registration loop applies to every entry before the
   non-opaque reject; both are state-driven and stay with the
-  workspace slice. Loop-1 completeness stays
-  deferred: the shaped pass covers only `Struct{all_public:false}`
-  entries and not the oracle's ext-opaque-candidate all-public
-  entries or the `has_local_constructor` entries. The shaped site
-  still carries no local-canonical, single-segment, or plain-join
-  arm for external entries (abi20 deviation 2, unchanged: not the
-  same code site, and the fallback swap risks prior-fixture drift),
-  and the owner-pass gates landed at the owner site do not reach
-  shaped entries, so loop-1 would need the registration-loop gate
-  chain transcribed at the shaped site (twin, deep/shallow, skip
-  chain, local-canonical, no-shape) before the collection arms are
-  worth adding.
+  workspace slice. Loop-1 completeness landed at the shaped site:
+  the shaped pass collects the oracle's ext-opaque-candidate
+  all-public entries and the `has_local_constructor` entries next
+  to `Struct{all_public:false}`, with the unfiltered signature-used
+  set the ctor arm reads (the reachable-filtered set stays for the
+  by-value intersection, matching the oracle's two sets). The
+  shaped registration site carries the oracle gate chain in order:
+  the local `platform_impl` skip over the shape-def path, the
+  std-wrapper skip, the external `platform_impl` skip, the
+  generic-parameter skip, the unbound-generic report, the routed
+  twin skip with the externals pre-insert retain, the name and
+  primitive skip, the struct/enum match skip with the
+  `externals_match_is_twin` exemption (identity-strict, name-keyed,
+  and ambiguous path-match arms), the crate-root skip, and the
+  std-predefined skip. The external non-opaque reject, the
+  deep-path and shallow-path gates, and the no-shape gate stay
+  deferred named as dead at the shaped site: every external loop-1
+  entry is an ext-opaque candidate, so the `!merged_ext_opaques`
+  arms of those gates can never fire for shaped entries. The
+  shaped site now carries the local-canonical clean-parts rebuild
+  (`module` + canonical path, with the `crate::` rust-path arm
+  behind it); the single-segment external arm stays unobservable
+  at the shaped site because the alias-branch condition there is
+  the narrowed def-last form and the arm needs a def path under two
+  segments, which the narrowing would misroute first. The shaped
+  alias arm keeps its narrowed condition (def-last differs from the
+  name) without the oracle's by-id and uppercase checks. The
+  `value_shape_names` harvest stays reachable-gated in the port
+  while the oracle's is unfiltered; no fixture exercises the delta.
+  The ownerNames/entryNames harvests are unfiltered like the oracle
+  (owner entries include unreachable owners), which feeds the
+  loud-drop owner gate for ref-driven drops.
   The method alias uses the resolved opaque class name but falls
   back to the raw owner name for struct/enum owners whose rnx
   name differs from the owner segment.

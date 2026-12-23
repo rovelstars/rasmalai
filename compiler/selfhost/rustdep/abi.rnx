@@ -6283,6 +6283,51 @@ fn isExtOpaqueCandidateItem(item: RustItem, ownerCtorNames: Set<String>, structs
     return tparams.length() == 0 && item.genericLifetimes == 0 && !hasPlatformImpl(item) && !structs.has(item.name) && !enums.has(item.name);
 }
 
+fn isNamedTyValue(ty: RnxTy): Bool {
+    switch ty {
+        case.Named(_, _): return true;
+        default: return false;
+    }
+}
+
+fn handleOnlyFieldsOf(shape: TypeShape): Bool {
+    let fields = shapeFieldsOf(shape);
+    if fields.length() == 0 {
+        return false;
+    }
+    let fi = 0;
+    while fi < fields.length() {
+        if !isNamedTyValue(fields[fi].ty) {
+            return false;
+        }
+        fi = fi + 1;
+    }
+    return true;
+}
+
+fn hasLocalConstructorItem(item: RustItem, ownerCtorNames: Set<String>, sigUsedAny: Set<String>): Bool {
+    if itemExternalCrate(item) != null {
+        return false;
+    }
+    if item.shape == null {
+        return false;
+    }
+    let shape = item.shape as TypeShape;
+    if shapeTagOf(shape) != 0 {
+        return false;
+    }
+    if !handleOnlyFieldsOf(shape) {
+        return false;
+    }
+    if !ownerCtorNames.has(item.name) {
+        return false;
+    }
+    if sigUsedAny.has(item.name) {
+        return false;
+    }
+    return true;
+}
+
 fn isGenericItemItem(item: RustItem): Bool {
     if item.implTrait != null {
         return true;
@@ -7007,6 +7052,7 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
     let ownerNames = new Set<String>();
     let entryNames = new Set<String>();
     let sigValueUsed = new Set<String>();
+    let sigUsedAny = new Set<String>();
     let valueShapeNames = new Set<String>();
     let definedRustPaths = new Map<String, String>();
     let externalArgs = new Map<String, Array<Array<String>>>();
@@ -7015,11 +7061,11 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         let item = items[gdi];
         gdi = gdi + 1;
         let external = itemExternalCrate(item) != null;
+        if item.owner != null {
+            ownerNames.add(item.owner as String);
+            entryNames.add(item.owner as String);
+        }
         if item.reachable {
-            if item.owner != null {
-                ownerNames.add(item.owner as String);
-                entryNames.add(item.owner as String);
-            }
             if item.shape != null {
                 let tag = shapeTagOf(item.shape as TypeShape);
                 if (tag == 0 && shapeAllPublicOf(item.shape as TypeShape)) || tag == 2 {
@@ -7067,11 +7113,13 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             while pi < s.params.length() {
                 namedArgsInto(s.params[pi].ty, externalArgs);
                 collectSigRefNamesInto(s.params[pi].ty, entryNames);
+                collectNamedByValueInto(s.params[pi].ty, false, sigUsedAny);
                 pi = pi + 1;
             }
             if s.result != null {
                 namedArgsInto(s.result as RnxTy, externalArgs);
                 collectSigRefNamesInto(s.result as RnxTy, entryNames);
+                collectNamedByValueInto(s.result as RnxTy, false, sigUsedAny);
             }
         }
         if !item.reachable {
@@ -7563,8 +7611,26 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
         if !item.reachable {
             continue;
         }
-        if item.shape != null && shapeTagOf(item.shape as TypeShape) == 0 && !shapeAllPublicOf(item.shape as TypeShape) {
+        if item.shape != null && shapeTagOf(item.shape as TypeShape) == 0 && (!shapeAllPublicOf(item.shape as TypeShape) || isExtOpaqueCandidateItem(item, ownerCtorNames, structs, enums) || hasLocalConstructorItem(item, ownerCtorNames, sigUsedAny)) {
             if isGenericItemItem(item) && !extLifetimeOpaqueItem(item) {
+                continue;
+            }
+            let shapedRec: AbiDefinedRec? = item.itemId.length() != 0? definedById.get(item.itemId): null;
+            let shapedPaths = itemPubPaths(module, item);
+            let shapedEntryPath: Array<String> = itemExternalCrate(item) != null? shapedPaths.parts: item.path;
+            let gatePath: Array<String> = shapedRec != null && (shapedRec as AbiDefinedRec).path.length() != 0? (shapedRec as AbiDefinedRec).path: shapedEntryPath;
+            let shapedIdHit: Array<String>? = item.itemId.length() != 0? itemShapeDefPaths.get(item.itemId): null;
+            let gateShapeDef: Array<String> = shapedRec != null? (shapedRec as AbiDefinedRec).rustDefPath: (shapedIdHit != null? shapedIdHit as Array<String>: shapeDefPathFor(item.name, shapeDefStrict, shapeDefAny));
+            let gateExternal = shapedRec == null && !definedNames.has(item.name);
+            let gateFirstSeg: String = gatePath.length() != 0? gatePath[0]: "";
+            let gatePublicStd = gateExternal && (gateFirstSeg == "core" || gateFirstSeg == "std" || gateFirstSeg == "alloc");
+            if !gateExternal && containsText(gateShapeDef, "platform_impl") {
+                continue;
+            }
+            if gatePublicStd && (item.name == "Arc" || item.name == "Weak" || item.name == "Rc" || item.name == "Box" || item.name == "Cell" || item.name == "RefCell" || item.name == "Mutex" || item.name == "RwLock" || item.name == "Vec" || item.name == "Option" || item.name == "Result") {
+                continue;
+            }
+            if gateExternal && containsText(gatePath, "platform_impl") {
                 continue;
             }
             if genericParams.has(item.name) {
@@ -7572,6 +7638,67 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
             }
             if !traitBoundNames.has(item.name) && item.name.length() == 1 && item.name.charCodeAt(0) >= 65 && item.name.charCodeAt(0) <= 90 {
                 unsupported.push(new AbiUnsupportedItem([module], item.name, "opaque type cannot be named in generated Rust: unbound generic parameter `" + item.name + "`"));
+                continue;
+            }
+            let shapedIdentity: String? = item.itemId.length() != 0? itemPublicRustPaths.get(item.itemId): null;
+            let shapedExtHit: String? = null;
+            if gateExternal && externals != null {
+                let sexHit = externals as Map<String, String>;
+                let sexDirect = sexHit.get(item.name);
+                if sexDirect != null {
+                    shapedExtHit = sexDirect;
+                } else {
+                    let sexSuffix: String? = null;
+                    let sexCount = 0;
+                    let sei = 0;
+                    while sei < extKeyList.length() {
+                        let sek = extKeyList[sei];
+                        sei = sei + 1;
+                        if sek.length() > item.name.length() && sek.endsWith(item.name) {
+                            let seh = sexHit.get(sek);
+                            if seh != null {
+                                sexCount = sexCount + 1;
+                                sexSuffix = seh;
+                            }
+                        }
+                    }
+                    if sexCount == 1 {
+                        shapedExtHit = sexSuffix;
+                    }
+                }
+            }
+            let shapedRouted = routedPathFor(items, item.name);
+            let shapedTwin = firstTwinRustPathOf(abiTwinCandidatesOf(shapedIdentity, gatePath, shapedRouted, gateShapeDef, aliasPaths.get(item.name)), structs, enums, seedIndexes);
+            if shapedTwin != null && !appliedStaticOwners.has(item.name) {
+                retainTwinExternals(out, shapedTwin as String);
+                continue;
+            }
+            let shapedNameTwin: String? = null;
+            if structs.has(item.name) {
+                shapedNameTwin = (structs.get(item.name) as StructInfo).rustPath;
+            } else if enums.has(item.name) {
+                shapedNameTwin = (enums.get(item.name) as EnumInfo).rustPath;
+            }
+            let shapedExtTwin = shapedExtHit != null && (shapedNameTwin == null || sameRustTypePathOf(shapedExtHit as String, shapedNameTwin as String));
+            let shapedMatches: Bool;
+            if shapedIdentity != null {
+                shapedMatches = anyStructPathStrictMatch(structs, shapedIdentity as String) || anyEnumPathStrictMatch(enums, shapedIdentity as String);
+            } else if !ambiguousNames.has(item.name) {
+                shapedMatches = structs.has(item.name) || enums.has(item.name);
+            } else {
+                let shapedCleanJoined = cleanPathList(gatePath).join("::");
+                shapedMatches = anyStructAmbiguousMatch(structs, shapedCleanJoined, gatePath, item.name) || anyEnumAmbiguousMatch(enums, shapedCleanJoined, gatePath, item.name);
+            }
+            if item.name == "String" || item.name == "Result" || item.name == "Option" || item.name == "Self" || traitBoundNames.has(item.name) || isPrimitiveName(item.name) {
+                continue;
+            }
+            if shapedMatches && !shapedExtTwin {
+                continue;
+            }
+            if !gatePublicStd && (gateFirstSeg == "core" || gateFirstSeg == "std" || gateFirstSeg == "alloc" || gateFirstSeg == "crate") {
+                continue;
+            }
+            if gatePublicStd && isStdPredefinedName(item.name) {
                 continue;
             }
             let def = genericDefFor(genericDefsById, genericDefs, item.itemId, item.name);
@@ -7631,8 +7758,17 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                     continue;
                 }
             }
-            let paths = itemPubPaths(module, item);
-            let routedNormal = routedPathFor(items, item.name);
+            let routedNormal = shapedRouted;
+            let shapedArmPath: Array<String> = shapedRec != null && (shapedRec as AbiDefinedRec).path.length() != 0? (shapedRec as AbiDefinedRec).path: shapedEntryPath;
+            let shapedArmPublicStd = shapedArmPath.length() != 0 && (shapedArmPath[0] == "std" || shapedArmPath[0] == "core" || shapedArmPath[0] == "alloc" || shapedArmPath[0] == "crate");
+            let shapedCanon: Array<String>? = null;
+            if !ambiguousShape && shapedArmPath.length() <= 2 && !shapedArmPublicStd {
+                let canonHit = canonicalByName.get(item.name);
+                if canonHit != null && (canonHit as Array<String>).length() != 0 {
+                    shapedCanon = canonHit as Array<String>;
+                    shapedArmPath = shapedCanon;
+                }
+            }
             let cleanPartsNormal: Array<String>;
             if routedNormal != null {
                 cleanPartsNormal = routedNormal as Array<String>;
@@ -7646,8 +7782,20 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                     cleanPartsNormal = trimmedR;
                 }
                 cleanPartsNormal.push(item.name);
+            } else if shapedCanon != null {
+                cleanPartsNormal = [module];
+                let cpi = 0;
+                let cleaned = cleanPathList(shapedCanon);
+                while cpi < cleaned.length() {
+                    cleanPartsNormal.push(cleaned[cpi]);
+                    cpi = cpi + 1;
+                }
+                let canonLast = cleanPartsNormal[cleanPartsNormal.length() - 1];
+                if canonLast != item.name {
+                    cleanPartsNormal.push(item.name);
+                }
             } else {
-                cleanPartsNormal = paths.parts;
+                cleanPartsNormal = shapedPaths.parts;
             }
             let stem = symbolStemOf(cleanPartsNormal);
             let rnxName: String;
@@ -7672,55 +7820,11 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                 }
             }
             if !out.has(key) {
-                let entryPath: Array<String> = itemExternalCrate(item) != null? paths.parts: item.path;
-                let shapedRec: AbiDefinedRec? = item.itemId.length() != 0? definedById.get(item.itemId): null;
-                let armShapeDef: Array<String>;
-                if shapedRec != null {
-                    armShapeDef = (shapedRec as AbiDefinedRec).rustDefPath;
-                } else {
-                    let idHit = item.itemId.length() != 0? itemShapeDefPaths.get(item.itemId): null;
-                    armShapeDef = idHit != null? idHit as Array<String>: shapeDefPathFor(item.name, shapeDefStrict, shapeDefAny);
-                }
-                let armPath: Array<String> = shapedRec != null && (shapedRec as AbiDefinedRec).path.length() != 0? (shapedRec as AbiDefinedRec).path: entryPath;
-                let armPublicStd = armPath.length() != 0 && (armPath[0] == "std" || armPath[0] == "core" || armPath[0] == "alloc" || armPath[0] == "crate");
-                if !ambiguousShape && armPath.length() <= 2 && !armPublicStd {
-                    let canon = canonicalByName.get(item.name);
-                    if canon != null && (canon as Array<String>).length() != 0 {
-                        armPath = canon as Array<String>;
-                    }
-                }
-                let armBorrower: Array<String> = refPaths.get(item.name) != null? refPaths.get(item.name) as Array<String>: entryPath;
-                let armResult = abiBorrowerArm(module, armShapeDef, armBorrower, armPath.length(), moduleRoutedRoots, abiRoots);
-                let shapedExternal = shapedRec == null && !definedNames.has(item.name);
-                let shapedExtHit: String? = null;
-                if shapedExternal && externals != null {
-                    let sexHit = externals as Map<String, String>;
-                    let sexDirect = sexHit.get(item.name);
-                    if sexDirect != null {
-                        shapedExtHit = sexDirect;
-                    } else {
-                        let sexSuffix: String? = null;
-                        let sexCount = 0;
-                        let sei = 0;
-                        while sei < extKeyList.length() {
-                            let sek = extKeyList[sei];
-                            sei = sei + 1;
-                            if sek.length() > item.name.length() && sek.endsWith(item.name) {
-                                let seh = sexHit.get(sek);
-                                if seh != null {
-                                    sexCount = sexCount + 1;
-                                    sexSuffix = seh;
-                                }
-                            }
-                        }
-                        if sexCount == 1 {
-                            shapedExtHit = sexSuffix;
-                        }
-                    }
-                }
+                let armBorrower: Array<String> = refPaths.get(item.name) != null? refPaths.get(item.name) as Array<String>: shapedEntryPath;
+                let armResult = abiBorrowerArm(module, gateShapeDef, armBorrower, shapedArmPath.length(), moduleRoutedRoots, abiRoots);
                 let shapedMulti: String? = null;
-                if shapedExternal && shapedExtHit == null {
-                    shapedMulti = abiExternalMultiRustPath(module, item.name, cleanPartsNormal, cleanPartsNormal, armBorrower, armShapeDef, shapedRec == null, rawRootsInstalled, moduleRoutedRoots, abiRoots, "");
+                if gateExternal && shapedExtHit == null {
+                    shapedMulti = abiExternalMultiRustPath(module, item.name, cleanPartsNormal, cleanPartsNormal, armBorrower, gateShapeDef, shapedRec == null, rawRootsInstalled, moduleRoutedRoots, abiRoots, "");
                 }
                 let normalRustPath: String;
                 if routedNormal != null {
@@ -7729,10 +7833,12 @@ fn collectOpaques(module: String, items: Array<RustItem>, structs: Map<String, S
                     normalRustPath = armResult as String;
                 } else if shapedExtHit != null {
                     normalRustPath = shapedExtHit as String;
+                } else if shapedCanon != null {
+                    normalRustPath = "crate::" + cleanPartsNormal.join("::");
                 } else if shapedMulti != null {
                     normalRustPath = shapedMulti as String;
                 } else {
-                    normalRustPath = paths.rustPath;
+                    normalRustPath = shapedPaths.rustPath;
                 }
                 let info = new OpaqueInfo(rnxName, normalRustPath, copyList(cleanPartsNormal), "rnx_" + stem + "_destroy", destroyAlias, item.doc, itemHasDefault(item), facade, null, 0, [], shapeTypeParamsOf(item.shape as TypeShape), false);
                 out.set(key, info);
