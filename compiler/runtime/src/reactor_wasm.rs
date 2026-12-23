@@ -353,6 +353,10 @@ pub fn net_recv_take(_handle: i64, _n: i64) -> Vec<u8> {
     Vec::new()
 }
 
+pub(crate) fn net_recv_array_impl(_handle: i64, _n: i64) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
 pub fn net_recv_get(_handle: i64, _idx: i64) -> i64 {
     -1
 }

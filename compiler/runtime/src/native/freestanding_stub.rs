@@ -216,7 +216,7 @@ pub mod bump {
         loop {}
     }
 
-    #[cfg(target_os = "none")]
+    #[cfg(any(target_os = "none", feature = "freestanding"))]
     #[panic_handler]
     fn freestanding_panic_handler(_info: &core::panic::PanicInfo) -> ! {
         loop {}
@@ -2260,15 +2260,15 @@ pub unsafe extern "C" fn rnx_net_connect_start(host: *const u8, port: i64) -> i6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_net_take_error(handle: i64) -> i64 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_net_connect_wait(handle: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_net_connect_wait(handle: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_net_recv_or_wait(handle: i64, max: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_net_recv_or_wait(handle: i64, max: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_net_send_or_wait(handle: i64, byte: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_net_send_or_wait(handle: i64, byte: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_net_recv_get(handle: i64, idx: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_net_recv_get(handle: i64, idx: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_net_send_buf(handle: i64, arr: *const u8) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_net_send_buf(handle: i64, arr: *const u8) -> i64 { -1 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_net_recv_array(handle: i64, n: i64) -> *mut u8 { core::ptr::null_mut() }
 #[unsafe(no_mangle)]
@@ -2278,22 +2278,22 @@ pub unsafe extern "C" fn rnx_net_close(handle: i64) -> i64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_dns_lookup_start(host: *const u8) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_dns_lookup_wait(slot: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_dns_lookup_wait(slot: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_dns_lookup_get(slot: i64) -> *mut u8 { core::ptr::null_mut() }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_dns_lookup_error(slot: i64) -> *mut u8 { core::ptr::null_mut() }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_net_listener_bind(host: *const u8, port: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_net_listener_bind(host: *const u8, port: i64) -> i64 { -1 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_net_listener_bind_reuseport(host: *const u8, port: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_net_listener_bind_reuseport(host: *const u8, port: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_net_listener_port(handle: i64) -> i64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_net_listener_accept_start(handle: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_net_listener_accept_wait(slot: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_net_listener_accept_wait(slot: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_net_listener_close(handle: i64) -> i64 { 0 }
 #[unsafe(no_mangle)]
@@ -2301,13 +2301,13 @@ pub unsafe extern "C" fn rnx_tls_connect_start(tcp_handle: i64, domain: *const u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_tls_handshake_start(handle: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_tls_handshake_wait(slot: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_tls_handshake_wait(slot: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_tls_recv_or_wait(handle: i64, max: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_tls_recv_or_wait(handle: i64, max: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_tls_send_or_wait(handle: i64, byte: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_tls_send_or_wait(handle: i64, byte: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_tls_recv_get(handle: i64, idx: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_tls_recv_get(handle: i64, idx: i64) -> i64 { -1 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_tls_error_text(handle: i64) -> *mut u8 { core::ptr::null_mut() }
 #[unsafe(no_mangle)]
