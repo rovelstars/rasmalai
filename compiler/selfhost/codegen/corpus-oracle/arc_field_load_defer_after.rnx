@@ -1,0 +1,57 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+fn make(id: Int): Probe {
+    return new Probe(id);
+}
+fn observe(): Void {
+    println!(counter(0));
+}
+class Holder {
+    let f: Probe?;
+    deinit {
+        counter(9);
+    }
+}
+fn use(x: Probe): Void {
+    if x.id < 0 {
+        observe();
+    }
+}
+fn fail9(): Void throws {
+    throw 9;
+}
+fn probe(p: Holder): Void {
+    let y = p.f;
+    defer {
+        observe();
+    }
+    observe();
+    return;
+}
+fn owner(): Void {
+    let p = new Holder();
+    let x = make(2);
+    p.f = x;
+    probe(p);
+    observe();
+    return;
+}
+fn Main(): Int {
+    owner();
+    observe();
+    return 0;
+}

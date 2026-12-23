@@ -98,6 +98,17 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         let noRelease = emitDumpText(text.replace("  Release span=0..0 obj=%2 local=false\n", ""));
         assert(!noRelease.ok && noRelease.error.contains("E108: codegen: deferred instruction GetField"), name + " rejects an inner dest with no swept release");
     }
+    if name == "arc_field_load_defer_before" {
+        let bodyRead = emitDumpText(text.replace("body=[Call span=0..0 dsts=[] err=- target=Fn(2) args=[]]",
+            "body=[Call span=0..0 dsts=[] err=- target=Fn(3) args=[%2]]"));
+            assert(!bodyRead.ok && bodyRead.error.contains("deferred instruction GetField"), name + " rejects a defer body reading the load dest");
+            let bodyWrite = emitDumpText(text.replace("body=[Call span=0..0 dsts=[] err=- target=Fn(2) args=[]]",
+                "body=[Const span=0..0 dst=%2 lit=Null]"));
+                assert(!bodyWrite.ok && bodyWrite.error.contains("deferred instruction GetField"), name + " rejects a defer body writing the load dest");
+                let loadInBody = emitDumpText(text.replace("body=[Call span=0..0 dsts=[] err=- target=Fn(2) args=[]]",
+                    "body=[GetField span=0..0 dst=%1 obj=%0 field=0 | Copy span=0..0 dst=%2 src=%1]"));
+                    assert(!loadInBody.ok && loadInBody.error.contains("E108"), name + " rejects a load inside a defer body");
+    }
     if name == "arc_field_load_checked_success" {
         let shared = emitDumpText(text.replace("  Release span=0..0 obj=%5 local=false\n  term Br 3\n",
             "  Release span=0..0 obj=%5 local=false\n  term Br 1\n"));
@@ -199,7 +210,12 @@ test fn corpusEmitsAllCases() {
         "arc_field_load_inner",
         "arc_field_load_discarded_inner",
         "arc_field_load_checked_success",
-        "arc_field_load_outer_dest"];
+        "arc_field_load_outer_dest",
+        "arc_field_load_defer_before",
+        "arc_field_load_defer_after",
+        "arc_field_load_defer_error",
+        "arc_field_load_defer_return",
+        "arc_field_load_discarded_defer"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

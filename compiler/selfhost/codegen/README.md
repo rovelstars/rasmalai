@@ -157,7 +157,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Concat | R | landed (`rnx_string_concat`) |
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
-| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks; other heap stores deferred |
+| GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; other heap stores deferred |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
 | EnumNew, StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
@@ -430,8 +430,37 @@ ELF `section` and power-of-two `align` are honored.
    and the object is destroyed once by the later field drop. Loads
    from field chains or interface-typed receivers or fields,
    multi-use or cross-block temporaries, non-adjacent discard
-   releases, destinations with no swept release, and loads in
-   non-exclusive checked-success blocks still fail with `E108`.
+   releases, destinations with no swept release outside a defer
+   function, and loads in non-exclusive checked-success blocks still
+   fail with `E108`.
+
+  A heap load also admits in a function with defers, under the same
+  receiver, field and single-use rules, when no defer body reads the
+  load temporary or the move destination and no defer body writes the
+  temporary, destination or receiver. A body read of the temporary was
+  already loud through the single-use count, which recurses into defer
+  bodies; the destination and receiver checks keep scope-capture shapes
+  loud. The destination joins the tracked object slots exactly like an
+  `ObjNew` slot. Lowered return paths carry no scope `Release` for the
+  destination: the `RunDefers` instruction drains first and the exit
+  cleanup after it is the release, so a destination with no swept
+  `Release` admits when the function has defers. A direct return admits
+  when only `RunDefers(0)` instructions sit between the load and the
+  end of the block, which is the lowered return shape. On a `BrErr`
+  edge the drain to the recorded depth runs before the catch block and
+  the destination slot is preserved through the handler, as for tracked
+  slots. The `arc_field_load_defer_before`,
+  `arc_field_load_defer_after`, `arc_field_load_defer_error`,
+  `arc_field_load_defer_return` and `arc_field_load_discarded_defer`
+  cases cover registration before and after the load, a checked failure
+  draining inside the try, a returned load and an adjacent discard.
+  Stock traces for the sole-owner variants show the destination alive
+  through the drain and destroyed by the exit cleanup after it. The
+  stock JIT prints a premature holder marker in the before, after,
+  discarded and return cases (an earlier holder release at the
+  parameter return); the corpus expectations follow the LIR ordering,
+  as in the other documented deviations. Loads inside defer bodies
+  remain loud: body emission carries no load plan.
 
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.

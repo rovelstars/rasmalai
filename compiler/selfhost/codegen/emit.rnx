@@ -2995,6 +2995,23 @@ class Emitter {
         let move = ARC_NONE;
         let isReturn = false;
         let discard = false;
+        let returnTail = this.returnedObject(f, f.blocks[bi].term) == temp && objNameOf(f.ret) == fname;
+        if returnTail {
+            let k = ii + 1;
+            while k < instrs.length() {
+                switch instrs[k] {
+                    case.RunDefers(_, keep):
+                    if keep != 0 {
+                        returnTail = false;
+                    }
+                    pass;
+                    default:
+                    returnTail = false;
+                    pass;
+                }
+                k = k + 1;
+            }
+        }
         if ii + 1 < instrs.length() {
             switch instrs[ii + 1] {
                 case.Copy(_, dst, src):
@@ -3012,7 +3029,8 @@ class Emitter {
                 default:
                 pass;
             }
-        } else if this.returnedObject(f, f.blocks[bi].term) == temp && objNameOf(f.ret) == fname {
+        }
+        if dest < 0 && !discard && returnTail {
             isReturn = true;
             dest = temp;
         }
@@ -3022,8 +3040,38 @@ class Emitter {
         if !isReturn && !discard && move == ARC_NONE {
             return;
         }
-        if !isReturn && !discard && !this.ownsObjectLocal(dest) && !this.hasExplicitRelease(f, dest) {
+        // A return-terminated block omits the scope release; with defers present the exit cleanup after the drain is that release.
+        if !isReturn && !discard && !this.ownsObjectLocal(dest) && this.deferBodies.length() == 0 && !this.hasExplicitRelease(f, dest) {
             return;
+        }
+        if this.deferBodies.length() != 0 {
+            let db = 0;
+            while db < this.deferBodies.length() {
+                let flat = flattenInstrs(this.deferBodies[db]);
+                let reads: Array<Int> = [];
+                let writes: Array<Int> = [];
+                let fi = 0;
+                while fi < flat.length() {
+                    instrReads(flat[fi], reads);
+                    instrDsts(flat[fi], writes);
+                    fi = fi + 1;
+                }
+                let r = 0;
+                while r < reads.length() {
+                    if reads[r] == temp || reads[r] == dest {
+                        return;
+                    }
+                    r = r + 1;
+                }
+                let w = 0;
+                while w < writes.length() {
+                    if writes[w] == temp || writes[w] == dest || writes[w] == obj {
+                        return;
+                    }
+                    w = w + 1;
+                }
+                db = db + 1;
+            }
         }
         if !this.loadReceiverProven(f, plans, bi, ii, obj) {
             return;
@@ -3045,9 +3093,6 @@ class Emitter {
     }
 
     fn planFieldLoads(f: Function, plans: Array<Array<Int>>): Void {
-        if this.deferBodies.length() != 0 {
-            return;
-        }
         let b = 0;
         while b < f.blocks.length() && !this.failed {
             let instrs = f.blocks[b].instrs;
