@@ -1,0 +1,395 @@
+import { ByteBuffer } from "@std/bytes";
+import { Date } from "@std/time";
+import {
+    Beacon,
+    ProbeQuery,
+    PROTO_VERSION,
+    DISCOVERY_PORT,
+    beaconFromJson,
+    probeFromJson
+} from "./proto";
+
+fn nowMs(): Int {
+    return Date.now().getTime();
+}
+
+fn nowSecs(): Int {
+    return nowMs() / 1000;
+}
+
+export class SocketAddr {
+    let ip: String;
+    let port: Int;
+
+    init(ip: String, port: Int) {
+        this.ip = ip;
+        this.port = port;
+    }
+}
+
+fn broadcastTarget(): SocketAddr {
+    return new SocketAddr("255.255.255.255", DISCOVERY_PORT);
+}
+
+fn loopbackTarget(): SocketAddr {
+    return new SocketAddr("127.0.0.1", DISCOVERY_PORT);
+}
+
+fn loopbackFor(port: Int): SocketAddr {
+    return new SocketAddr("127.0.0.1", port);
+}
+
+fn sameAddr(a: SocketAddr, b: SocketAddr): Bool {
+    return a.ip == b.ip && a.port == b.port;
+}
+
+fn containsAddr(items: Array<SocketAddr>, target: SocketAddr): Bool {
+    let i = 0;
+    while i < items.length() {
+        if sameAddr(items[i], target) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn probeTargets(targets: Array<SocketAddr>): Array<SocketAddr> {
+    let base: Array<SocketAddr> = targets;
+    if targets.length() == 0 {
+        base = [broadcastTarget()];
+    }
+    let out: Array<SocketAddr> = [];
+    let i = 0;
+    while i < base.length() {
+        if !containsAddr(out, base[i]) {
+            out.push(base[i]);
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < base.length() {
+        let loopback = loopbackFor(base[j].port);
+        if !containsAddr(out, loopback) {
+            out.push(loopback);
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+export class SeenNode {
+    let beacon: Beacon;
+    let addr: SocketAddr?;
+    let lastSeenMs: Int;
+    let strikes: Int;
+
+    init(beacon: Beacon, addr: SocketAddr?, lastSeenMs: Int, strikes: Int) {
+        this.beacon = beacon;
+        this.addr = addr;
+        this.lastSeenMs = lastSeenMs;
+        this.strikes = strikes;
+    }
+}
+
+fn cmpStr(a: String, b: String): Int {
+    let i = 0;
+    let al = a.length();
+    let bl = b.length();
+    let n = al;
+    if bl < n {
+        n = bl;
+    }
+    while i < n {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if al == bl {
+        return 0;
+    }
+    if al < bl {
+        return -1;
+    }
+    return 1;
+}
+
+fn insertSeenAt(entries: Array<SeenNode>, at: Int, node: SeenNode): Void {
+    let n = entries.length();
+    entries.push(node);
+    let j = n;
+    while j > at {
+        entries[j] = entries[j - 1];
+        j = j - 1;
+    }
+    entries[at] = node;
+}
+
+fn upsertSeen(entries: Array<SeenNode>, node: SeenNode): Void {
+    let id = node.beacon.nodeId;
+    let i = 0;
+    let n = entries.length();
+    while i < n {
+        let c = cmpStr(entries[i].beacon.nodeId, id);
+        if c == 0 {
+            entries[i] = node;
+            return;
+        }
+        if c > 0 {
+            insertSeenAt(entries, i, node);
+            return;
+        }
+        i = i + 1;
+    }
+    insertSeenAt(entries, n, node);
+}
+
+export class NodeCache {
+    let ttlMs: Int;
+    let maxStrikes: Int;
+    let entries: Array<SeenNode>;
+
+    init(ttlMs: Int, maxStrikes: Int) {
+        this.ttlMs = ttlMs;
+        if maxStrikes < 1 {
+            this.maxStrikes = 1;
+        } else {
+            this.maxStrikes = maxStrikes;
+        }
+        this.entries = [];
+    }
+
+    fn observe(beacon: Beacon): Void {
+        this.observeAt(beacon, null, nowMs());
+    }
+
+    fn observeAt(beacon: Beacon, addr: SocketAddr?, seenMs: Int): Void {
+        upsertSeen(this.entries, new SeenNode(beacon, addr, seenMs, 0));
+    }
+
+    fn strike(nodeId: String): Bool {
+        return this.strikeAt(nodeId, nowMs());
+    }
+
+    fn strikeAt(nodeId: String, now: Int): Bool {
+        let i = 0;
+        let n = this.entries.length();
+        while i < n {
+            if this.entries[i].beacon.nodeId == nodeId {
+                break;
+            }
+            i = i + 1;
+        }
+        if i == n {
+            return false;
+        }
+        let entry = this.entries[i];
+        entry.strikes = entry.strikes + 1;
+        if entry.strikes >= this.maxStrikes {
+            let out: Array<SeenNode> = [];
+            let j = 0;
+            while j < n {
+                if j != i {
+                    out.push(this.entries[j]);
+                }
+                j = j + 1;
+            }
+            this.entries = out;
+            return false;
+        }
+        return true;
+    }
+
+    fn prune(): Int {
+        return this.pruneAt(nowMs());
+    }
+
+    fn pruneAt(now: Int): Int {
+        let before = this.entries.length();
+        let kept: Array<SeenNode> = [];
+        let i = 0;
+        while i < before {
+            let e = this.entries[i];
+            let age = now - e.lastSeenMs;
+            if age < 0 {
+                age = 0;
+            }
+            if age <= this.ttlMs && e.strikes < this.maxStrikes {
+                kept.push(e);
+            }
+            i = i + 1;
+        }
+        this.entries = kept;
+        return before - kept.length();
+    }
+
+    fn get(nodeId: String): SeenNode? {
+        let i = 0;
+        let n = this.entries.length();
+        while i < n {
+            if this.entries[i].beacon.nodeId == nodeId {
+                return this.entries[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn len(): Int {
+        return this.entries.length();
+    }
+
+    fn isEmpty(): Bool {
+        return this.entries.length() == 0;
+    }
+
+    fn eligible(): Array<Beacon> {
+        return this.eligibleAt(nowMs());
+    }
+
+    fn eligibleAt(now: Int): Array<Beacon> {
+        let out: Array<Beacon> = [];
+        let i = 0;
+        let n = this.entries.length();
+        while i < n {
+            let e = this.entries[i];
+            let age = now - e.lastSeenMs;
+            if age < 0 {
+                age = 0;
+            }
+            if age <= this.ttlMs && e.strikes < this.maxStrikes {
+                out.push(e.beacon);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn snapshot(): Array<SeenNode> {
+        return this.snapshotAt(nowMs());
+    }
+
+    fn snapshotAt(now: Int): Array<SeenNode> {
+        let out: Array<SeenNode> = [];
+        let i = 0;
+        let n = this.entries.length();
+        while i < n {
+            let e = this.entries[i];
+            let age = now - e.lastSeenMs;
+            if age < 0 {
+                age = 0;
+            }
+            if age <= this.ttlMs && e.strikes < this.maxStrikes {
+                out.push(new SeenNode(e.beacon, e.addr, e.lastSeenMs, e.strikes));
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+fn defaultNodeCache(): NodeCache {
+    return new NodeCache(10000, 3);
+}
+
+fn parseBeacon(bytes: Array<Int>): Beacon? {
+    let text = ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+    let decoded = beaconFromJson(text);
+    if decoded.isErr() {
+        return null;
+    }
+    let beacon: Beacon = decoded.unwrap();
+    if beacon.proto != PROTO_VERSION {
+        return null;
+    }
+    return beacon;
+}
+
+fn parseProbeQuery(bytes: Array<Int>): ProbeQuery? {
+    let text = ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+    let decoded = probeFromJson(text);
+    if decoded.isErr() {
+        return null;
+    }
+    let query: ProbeQuery = decoded.unwrap();
+    if query.probe != PROTO_VERSION {
+        return null;
+    }
+    return query;
+}
+
+fn hexDigit(v: Int): String {
+    return "0123456789abcdef".slice(v, v + 1);
+}
+
+fn probeNonceFromSeed(seed: Int): String {
+    // 0x9e3779b97f4a7c15 exceeds i64::MAX; oversized literals type as UInt and
+    // E306 against Int operands, so the golden-ratio constant is spelled as its
+    // wrapped signed equivalent (same bit pattern as Rust wrapping_add).
+    let state = seed - 7046029254386353131;
+    let out = "";
+    let i = 0;
+    while i < 16 {
+        state = state ^ (state << 13);
+        state = state ^ (state >>> 7);
+        state = state ^ (state << 17);
+        let byte = (state >>> 56) & 255;
+        out = out + hexDigit((byte >> 4) & 15) + hexDigit(byte & 15);
+        i = i + 1;
+    }
+    return out;
+}
+
+export class Arrival {
+    let bytes: Array<Int>;
+    let addr: SocketAddr?;
+    let seenMs: Int;
+
+    init(bytes: Array<Int>, addr: SocketAddr?, seenMs: Int) {
+        this.bytes = bytes;
+        this.addr = addr;
+        this.seenMs = seenMs;
+    }
+}
+
+fn collectSeenScripted(arrivals: Array<Arrival>): Array<SeenNode> {
+    let byId: Array<SeenNode> = [];
+    let i = 0;
+    while i < arrivals.length() {
+        let beacon = parseBeacon(arrivals[i].bytes);
+        if beacon != null {
+            upsertSeen(byId, new SeenNode(beacon as Beacon, arrivals[i].addr, arrivals[i].seenMs, 0));
+        }
+        i = i + 1;
+    }
+    return byId;
+}
+
+fn collectNodesScripted(arrivals: Array<Arrival>): Array<Beacon> {
+    let out: Array<Beacon> = [];
+    let seen = collectSeenScripted(arrivals);
+    let i = 0;
+    while i < seen.length() {
+        out.push(seen[i].beacon);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn queryNodeScripted(arrivals: Array<Arrival>): SeenNode? {
+    let i = 0;
+    while i < arrivals.length() {
+        let beacon = parseBeacon(arrivals[i].bytes);
+        if beacon != null {
+            return new SeenNode(beacon as Beacon, arrivals[i].addr, arrivals[i].seenMs, 0);
+        }
+        i = i + 1;
+    }
+    return null;
+}

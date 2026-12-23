@@ -1,0 +1,270 @@
+import {
+    Beacon,
+    ProbeQuery,
+    PROTO_VERSION,
+    DISCOVERY_PORT,
+    SocketAddr,
+    SeenNode,
+    NodeCache,
+    Arrival,
+    broadcastTarget,
+    loopbackTarget,
+    probeTargets,
+    defaultNodeCache,
+    parseBeacon,
+    parseProbeQuery,
+    probeNonceFromSeed,
+    collectSeenScripted,
+    collectNodesScripted,
+    queryNodeScripted,
+    beaconJson,
+    probeJson
+} from "../lib";
+
+fn bytesOf(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn beaconOf(id: String, seenMs: Int): Beacon {
+    return new Beacon(PROTO_VERSION, id, id, 9000, "fp", "tc", 2, 2, 0, 0, 0, "x86_64-unknown-linux-gnu", ["x86_64-unknown-linux-gnu"], "ram", seenMs, null);
+}
+
+fn wrongProtoBeacon(id: String): String {
+    return beaconJson(new Beacon(2, id, id, 9000, "fp", "tc", 2, 2, 0, 0, 0, "x86_64-unknown-linux-gnu", ["x86_64-unknown-linux-gnu"], "ram", 1, null));
+}
+
+test fn probeTargetsDedupAndOrder() {
+    let noTargets: Array<SocketAddr> = [];
+    let none = probeTargets(noTargets);
+    assert(none.length() == 2, "empty targets expand to broadcast plus loopback");
+    let bcast = broadcastTarget();
+    let loop = loopbackTarget();
+    assert(none[0].ip == bcast.ip && none[0].port == bcast.port, "broadcast first");
+    assert(none[1].ip == loop.ip && none[1].port == loop.port, "loopback second");
+    assert(bcast.ip == "255.255.255.255" && bcast.port == DISCOVERY_PORT, "broadcast address");
+    assert(loop.ip == "127.0.0.1" && loop.port == DISCOVERY_PORT, "loopback address");
+
+    let directed = new SocketAddr("10.0.0.5", 1234);
+    let one = probeTargets([directed]);
+    assert(one.length() == 2, "directed target keeps loopback companion");
+    assert(one[0].ip == "10.0.0.5" && one[0].port == 1234, "directed first");
+    assert(one[1].ip == "127.0.0.1" && one[1].port == 1234, "loopback companion on target port");
+
+    let loopOnly = new SocketAddr("127.0.0.1", 1234);
+    let two = probeTargets([loopOnly]);
+    assert(two.length() == 1, "loopback input stays single");
+    assert(two[0].ip == "127.0.0.1" && two[0].port == 1234, "loopback kept");
+
+    let dup = probeTargets([directed, directed]);
+    assert(dup.length() == 2, "duplicate targets collapse");
+    assert(dup[0].ip == "10.0.0.5" && dup[1].ip == "127.0.0.1", "dedup keeps first-pass order");
+
+    let shared = probeTargets([new SocketAddr("10.0.0.5", 1234), new SocketAddr("10.0.0.6", 1234)]);
+    assert(shared.length() == 3, "shared port shares one loopback");
+    assert(shared[0].ip == "10.0.0.5" && shared[1].ip == "10.0.0.6" && shared[2].ip == "127.0.0.1", "loopback appended once");
+}
+
+test fn nodeCacheMatchesOracleSequence() {
+    let cache = new NodeCache(10000, 2);
+    cache.observeAt(beaconOf("a", 1000), null, 1000);
+    cache.observeAt(beaconOf("b", 1000), null, 1000);
+    assert(cache.eligibleAt(2000).length() == 2, "both fresh at 2000");
+    assert(cache.eligibleAt(20000).length() == 0, "both expired at 20000");
+    assert(cache.strikeAt("a", 2000), "first strike survives");
+    assert(!cache.strikeAt("a", 2000), "second strike exhausts");
+    assert(cache.eligibleAt(2000).length() == 1, "struck node ineligible");
+    assert(cache.eligibleAt(2000)[0].nodeId == "b", "survivor is b");
+    cache.observeAt(beaconOf("a", 3000), null, 3000);
+    assert(cache.eligibleAt(3000).length() == 2, "re-observe revives");
+    assert(cache.pruneAt(20000) == 2, "prune drops both");
+    assert(cache.isEmpty(), "cache empty after prune");
+}
+
+test fn nodeCacheRefreshResetsStrikesAndAddr() {
+    let cache = new NodeCache(10000, 3);
+    cache.observeAt(beaconOf("a", 1000), new SocketAddr("10.0.0.5", 9000), 1000);
+    assert(cache.strikeAt("a", 1500), "strike one kept");
+    assert(cache.strikeAt("a", 1600), "strike two kept");
+    let refreshed = new Beacon(PROTO_VERSION, "a", "a", 9000, "fp", "tc", 2, 1, 0, 0, 0, "x86_64-unknown-linux-gnu", ["x86_64-unknown-linux-gnu"], "ram", 2000, null);
+    cache.observeAt(refreshed, new SocketAddr("10.0.0.6", 9001), 2000);
+    assert(cache.len() == 1, "refresh replaces entry");
+    let node = cache.get("a");
+    assert(node != null, "node present after refresh");
+    let entry = node as SeenNode;
+    assert(entry.strikes == 0, "strikes reset on refresh");
+    assert(entry.lastSeenMs == 2000, "refresh stamps the clock");
+    assert((entry.addr as SocketAddr).ip == "10.0.0.6", "addr updated on refresh");
+    assert((entry.addr as SocketAddr).port == 9001, "addr port updated");
+    assert(entry.beacon.slotsFree == 1, "slots_free updated on refresh");
+    assert(cache.strikeAt("a", 2100) && cache.strikeAt("a", 2200) && !cache.strikeAt("a", 2300), "strike count restarts from zero");
+    assert(cache.get("a") == null, "exhausted node removed");
+}
+
+test fn nodeCacheExpiryBoundaryIsInclusive() {
+    let cache = new NodeCache(1000, 3);
+    cache.observeAt(beaconOf("a", 1000), null, 1000);
+    assert(cache.eligibleAt(2000).length() == 1, "age equal to ttl stays");
+    assert(cache.eligibleAt(2001).length() == 0, "age past ttl drops");
+    cache.observeAt(beaconOf("a", 1000), null, 1000);
+    assert(cache.pruneAt(2000) == 0, "prune keeps boundary age");
+    assert(cache.pruneAt(2001) == 1, "prune drops past boundary");
+    assert(cache.isEmpty(), "pruned cache empty");
+}
+
+test fn nodeCacheStrikeClampAndSkew() {
+    let clamped = new NodeCache(10000, 0);
+    assert(clamped.maxStrikes == 1, "max strikes clamps to one");
+    clamped.observeAt(beaconOf("a", 1000), null, 1000);
+    assert(!clamped.strikeAt("a", 1000), "single strike removes");
+    assert(clamped.get("a") == null, "removed node gone");
+    assert(!clamped.strikeAt("a", 1000), "unknown node strike false");
+
+    let skewed = new NodeCache(10000, 3);
+    skewed.observeAt(beaconOf("a", 5000), null, 5000);
+    assert(skewed.eligibleAt(1000).length() == 1, "clock behind last seen stays fresh");
+    assert(skewed.pruneAt(1000) == 0, "prune keeps clock-behind entry");
+    assert(skewed.get("missing") == null, "unknown get null");
+    assert(skewed.len() == 1, "len counts entries");
+    assert(!skewed.isEmpty(), "isEmpty on cached entry");
+}
+
+test fn defaultNodeCacheCarriesOracleDefaults() {
+    let cache = defaultNodeCache();
+    assert(cache.ttlMs == 10000, "default ttl ten seconds");
+    assert(cache.maxStrikes == 3, "default strikes three");
+    assert(cache.isEmpty(), "default cache empty");
+}
+
+test fn cacheClockMethodsWireToWallClock() {
+    let cache = new NodeCache(60000, 3);
+    cache.observe(beaconOf("live", 1));
+    assert(cache.len() == 1, "observe inserts");
+    assert(cache.eligible().length() == 1, "eligible sees fresh entry");
+    assert(cache.snapshot().length() == 1, "snapshot sees fresh entry");
+    assert(cache.strike("live"), "strike survives below max");
+    assert(cache.prune() == 0, "prune keeps fresh entry");
+    assert(cache.get("live") != null, "entry still cached");
+}
+
+test fn parseBeaconAcceptsEncodedAndHandWrittenDocuments() {
+    let beacon = beaconOf("node-1", 1700000000000);
+    let decoded = parseBeacon(bytesOf(beaconJson(beacon)));
+    assert(decoded != null, "encoded beacon decodes");
+    let b = decoded as Beacon;
+    assert(b.proto == PROTO_VERSION && b.nodeId == "node-1", "head fields");
+    assert(b.name == "node-1" && b.tcpPort == 9000, "identity fields");
+    assert(b.certFp == "fp" && b.toolchainDigest == "tc", "digest fields");
+    assert(b.slotsTotal == 2 && b.slotsFree == 2 && b.ramFreeMb == 0 && b.cacheBytes == 0 && b.cacheChunks == 0, "counter fields");
+    assert(b.host == "x86_64-unknown-linux-gnu" && b.storage == "ram" && b.tsMs == 1700000000000, "tail fields");
+    assert(b.targets.length() == 1 && b.targets[0] == "x86_64-unknown-linux-gnu", "targets");
+    assert(b.hmac == null, "hmac null");
+
+    let handWritten = "\{ \"ts_ms\": 1700000000000, \"proto\": 1, \"node_id\": \"hand-written\", \"storage\": \"ram\", \"name\": \"worker-h\", \"tcp_port\": 49711, \"cert_fp\": \"" + "aa".repeat(32) + "\", \"toolchain_digest\": \"" + "bb".repeat(32) + "\", \"slots_total\": 4, \"slots_free\": 3, \"ram_free_mb\": 2048, \"cache_bytes\": 8192, \"cache_chunks\": 5, \"host\": \"x86_64-unknown-linux-gnu\", \"targets\": [\"x86_64-unknown-linux-gnu\", \"aarch64-unknown-linux-gnu\"], \"hmac\": null }";
+    let hw = parseBeacon(bytesOf(handWritten));
+    assert(hw != null, "hand-written beacon decodes");
+    let h = hw as Beacon;
+    assert(h.nodeId == "hand-written" && h.tsMs == 1700000000000 && h.proto == 1, "hand-written head");
+    assert(h.name == "worker-h" && h.tcpPort == 49711 && h.storage == "ram", "hand-written identity");
+    assert(h.certFp == "aa".repeat(32) && h.toolchainDigest == "bb".repeat(32), "hand-written digests");
+    assert(h.slotsTotal == 4 && h.slotsFree == 3 && h.ramFreeMb == 2048 && h.cacheBytes == 8192 && h.cacheChunks == 5, "hand-written counters");
+    assert(h.targets.length() == 2 && h.targets[0] == "x86_64-unknown-linux-gnu" && h.targets[1] == "aarch64-unknown-linux-gnu", "hand-written targets");
+    assert(h.hmac == null, "hand-written hmac null");
+}
+
+test fn parseBeaconRejectsBadDocuments() {
+    assert(parseBeacon(bytesOf("not json")) == null, "garbage text rejected");
+    assert(parseBeacon(bytesOf("\{\"proto\":1,\"node_id\":\"n\"")) == null, "truncated document rejected");
+    assert(parseBeacon(bytesOf("\{\"proto\":1}")) == null, "missing required fields rejected");
+    assert(parseBeacon(bytesOf(wrongProtoBeacon("bad"))) == null, "wrong proto rejected");
+    assert(parseBeacon(bytesOf(probeJson(new ProbeQuery(PROTO_VERSION, "abc")))) == null, "probe document is not a beacon");
+    let empty: Array<Int> = [];
+    assert(parseBeacon(empty) == null, "empty bytes rejected");
+    let badUtf8: Array<Int> = [255, 254, 253];
+    assert(parseBeacon(badUtf8) == null, "invalid utf-8 rejected");
+}
+
+test fn parseProbeQueryChecksVersion() {
+    let ok = parseProbeQuery(bytesOf("\{\"probe\":1,\"nonce\":\"abc\"}"));
+    assert(ok != null, "valid query decodes");
+    let q = ok as ProbeQuery;
+    assert(q.probe == PROTO_VERSION && q.nonce == "abc", "query fields");
+    assert(parseProbeQuery(bytesOf("\{\"probe\":2,\"nonce\":\"abc\"}")) == null, "wrong probe version rejected");
+    assert(parseProbeQuery(bytesOf("\{\"probe\":1}")) == null, "missing nonce rejected");
+    assert(parseProbeQuery(bytesOf("\{\"probe\":1,")) == null, "truncated query rejected");
+    assert(parseProbeQuery(bytesOf("not json")) == null, "garbage query rejected");
+}
+
+test fn probeQueryWireDocumentMatchesSerde() {
+    let wire = probeJson(new ProbeQuery(PROTO_VERSION, "abc"));
+    assert(wire == "\{\"probe\":1,\"nonce\":\"abc\"}", "probe wire bytes");
+}
+
+test fn probeNonceFromSeedMatchesOracleArithmetic() {
+    assert(probeNonceFromSeed(0) == "dc647b302c979ad9dd8f082e550eb9c5", "seed zero golden");
+    assert(probeNonceFromSeed(1) == "dc54d6bf052e91a78e285630208de8d3", "seed one golden");
+    assert(probeNonceFromSeed(0xdeadbeef) == "152d7951c46f3adc75bbb64dc74054cb", "seed deadbeef golden");
+    assert(probeNonceFromSeed(-7046029254386353131) == "b8cbf4f14a86edd0ac19103d7eed4b89", "seed golden ratio golden");
+    assert(probeNonceFromSeed(0) == probeNonceFromSeed(0), "deterministic per seed");
+    assert(probeNonceFromSeed(1) != probeNonceFromSeed(0), "seed sensitive");
+    let n = probeNonceFromSeed(12345);
+    assert(n.length() == 32, "nonce length");
+    let i = 0;
+    while i < n.length() {
+        let c = n.charCodeAt(i);
+        assert((c >= 48 && c <= 57) || (c >= 97 && c <= 102), "nonce is lowercase hex");
+        i = i + 1;
+    }
+}
+
+test fn collectSeenScriptedDedupsArrivals() {
+    let queryDoc = probeJson(new ProbeQuery(PROTO_VERSION, "nonce-1"));
+    let srcB = new SocketAddr("10.0.0.2", 49711);
+    let arrivals: Array<Arrival> = [
+        new Arrival(bytesOf(queryDoc), new SocketAddr("10.0.0.9", 49711), 100),
+        new Arrival(bytesOf(beaconJson(beaconOf("b", 200))), srcB, 200),
+        new Arrival(bytesOf("not json"), new SocketAddr("10.0.0.3", 49711), 300),
+        new Arrival(bytesOf(wrongProtoBeacon("bad")), new SocketAddr("10.0.0.4", 49711), 400),
+        new Arrival(bytesOf(beaconJson(beaconOf("a", 500))), new SocketAddr("10.0.0.5", 49711), 500),
+        new Arrival(bytesOf(beaconJson(beaconOf("b", 600))), srcB, 600)];
+        let seen = collectSeenScripted(arrivals);
+        assert(seen.length() == 2, "only parseable beacons, deduped by node id");
+        assert(seen[0].beacon.nodeId == "a", "sorted by node id");
+        assert(seen[1].beacon.nodeId == "b", "b survives");
+        assert(seen[1].beacon.tsMs == 600, "last arrival wins");
+        assert(seen[1].lastSeenMs == 600, "scripted arrival clock");
+        assert(seen[1].strikes == 0, "fresh strikes");
+        assert(seen[0].addr != null, "source address recorded");
+        assert((seen[0].addr as SocketAddr).ip == "10.0.0.5", "source address value");
+        assert((seen[1].addr as SocketAddr).ip == "10.0.0.2", "refreshed source address");
+}
+
+test fn queryNodeScriptedTakesFirstBeacon() {
+    let good = bytesOf(beaconJson(beaconOf("node-1", 700)));
+    let arrivals: Array<Arrival> = [
+        new Arrival(bytesOf("not json"), new SocketAddr("10.0.0.3", 49711), 300),
+        new Arrival(good, new SocketAddr("10.0.0.1", 49711), 400),
+        new Arrival(good, new SocketAddr("10.0.0.2", 49711), 500)];
+        let node = queryNodeScripted(arrivals);
+        assert(node != null, "first beacon answers");
+        let first = node as SeenNode;
+        assert(first.beacon.nodeId == "node-1", "node id");
+        assert(first.lastSeenMs == 400, "first arrival clock wins");
+        assert((first.addr as SocketAddr).ip == "10.0.0.1", "first source address wins");
+        let none: Array<Arrival> = [new Arrival(bytesOf("not json"), null, 300)];
+        assert(queryNodeScripted(none) == null, "no beacon is null");
+}
+
+test fn collectNodesScriptedMapsBeacons() {
+    let arrivals: Array<Arrival> = [
+        new Arrival(bytesOf(beaconJson(beaconOf("z", 100))), new SocketAddr("10.0.0.9", 49711), 100),
+        new Arrival(bytesOf(beaconJson(beaconOf("y", 200))), new SocketAddr("10.0.0.8", 49711), 200)];
+        let nodes = collectNodesScripted(arrivals);
+        assert(nodes.length() == 2, "beacon count");
+        assert(nodes[0].nodeId == "y" && nodes[1].nodeId == "z", "sorted order preserved");
+}

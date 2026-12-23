@@ -1,9 +1,14 @@
-//! Mesh wire protocol, ported from `compiler/cli/src/mesh_proto.rs`.
+//! Mesh wire protocol and discovery, ported from `compiler/cli/src/mesh_proto.rs`
+//! and `compiler/cli/src/cmd/mesh_disc.rs`.
 //!
-//! This is the inert proto slice: frame codec, beacon and probe documents,
-//! chunk addressing, the in-memory CAS, and the pure host helpers. Disk CAS,
-//! sysroot pack install, toolchain digests, and the socket transport land
-//! with the mesh2 wiring; see `target/mesh1-out/PLAN.md` for the item map.
+//! The proto slice is inert: frame codec, beacon and probe documents, chunk
+//! addressing, the in-memory CAS, and the pure host helpers. The disc slice
+//! carries the discovery decision logic: probe targets, the node cache,
+//! beacon and probe parsing, nonce formatting, and scripted collect and
+//! query models. Disk CAS, sysroot pack install, toolchain digests, and the
+//! real UDP socket transport land with the mesh3 wiring; item maps live in
+//! the scratch PLAN.md files under `compiler/selfhost/target/mesh1-out/` and
+//! `target/mesh2-out/`.
 //!
 //! Frame documents are hand-encoded to match `serde_json` compact output
 //! byte for byte: field order follows declaration order, the `op` tag comes
@@ -53,3 +58,21 @@ export {
     seedSysrootPack,
     parseMemAvailableMb
 } from "./cas";
+export {
+    SocketAddr,
+    SeenNode,
+    NodeCache,
+    Arrival,
+    nowMs,
+    nowSecs,
+    broadcastTarget,
+    loopbackTarget,
+    probeTargets,
+    defaultNodeCache,
+    parseBeacon,
+    parseProbeQuery,
+    probeNonceFromSeed,
+    collectSeenScripted,
+    collectNodesScripted,
+    queryNodeScripted
+} from "./disc";
