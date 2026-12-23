@@ -4567,10 +4567,6 @@ fn lowerEnumConstruct(b: Builder, enu: Int, variant: Int, targs: Array<Type>, ar
         b.failDiag(b.err(Code.E108, "variant `" + vname + "` takes " + want.toString() + " payload args, got " + args.length().toString(), span));
         return new ExprRes(-1, Simple.Other);
     }
-    if targs.length() > 0 {
-        b.deferred("enum construction with type arguments", span);
-        return new ExprRes(-1, Simple.Other);
-    }
     let payload: Array<Int> = [];
     let rawTys: Array<LirType> = [];
     let rawLocals: Array<Int> = [];
@@ -4612,7 +4608,24 @@ fn lowerEnumConstruct(b: Builder, enu: Int, variant: Int, targs: Array<Type>, ar
             b.preciseErr.set(dst, rt1);
         }
     }
-    if ename == "std.prelude.Result" && vname2 == "Ok" && rawTys.length() == 1 {
+    if ename == "std.prelude.Result" && targs.length() > 0 {
+        let resolved = b.resolveTargs(targs);
+        if resolved.present {
+            b.localTargs.set(dst, resolved.list);
+        }
+        let okTy = b.resolveHere(targs[0]);
+        let tag = lirTypeTag(okTy);
+        if tag != TAG_ANY && tag != TAG_NULL && typeResolved(b.state.out, okTy) {
+            let chain: Array<LirType> = [okTy];
+            for innerTy in b.resultChain(targs[0]) {
+                chain.push(innerTy);
+            }
+            b.payloadChain.set(dst, chain);
+            if vname2 == "Err" {
+                b.precise.set(dst, okTy);
+            }
+        }
+    } else if ename == "std.prelude.Result" && vname2 == "Ok" && rawTys.length() == 1 {
         let chain: Array<LirType> = [];
         let rt2 = rawTys[0];
         let rtag3 = lirTypeTag(rt2);
