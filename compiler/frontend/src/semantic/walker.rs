@@ -3096,8 +3096,10 @@ impl<'a> ScopeCheck<'a> {
                     let scrut_short = scrutinee_ty.map(|t| {
                         crate::prelude::short_name(t.rsplit("::").next().unwrap_or(t))
                     });
+                    let unknown_owner = qual.is_none() && scrut_short.is_none();
                     let mut matched_scrutinee = false;
-                    for decl in self.module.decls.iter() {
+                    let mut matched_variant = false;
+                    'decls: for decl in self.module.decls.iter() {
                         if matched_scrutinee {
                             break;
                         }
@@ -3113,6 +3115,11 @@ impl<'a> ScopeCheck<'a> {
                             }
                             for m in members {
                                 if &m.name == vname {
+                                    if unknown_owner && matched_variant {
+                                        payloads.clear();
+                                        break 'decls;
+                                    }
+                                    matched_variant = true;
                                     payloads = m.payload.iter().map(|t| {
                                         let n = ty_name(t);
                                         match n {
@@ -3121,6 +3128,9 @@ impl<'a> ScopeCheck<'a> {
                                         }
                                     }).collect();
                                     matched_scrutinee = qual.is_none() && scrut_short.is_some();
+                                    if unknown_owner {
+                                        break;
+                                    }
                                 }
                             }
                         }

@@ -1456,6 +1456,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ambiguous_enum_payload_does_not_depend_on_declaration_order() {
+        for (first, second) in [
+            ("enum Alpha { Item(String) }", "enum Beta { Item(Int) }"),
+            ("enum Beta { Item(Int) }", "enum Alpha { Item(String) }"),
+        ] {
+            let source = format!(
+                "{first}\n{second}\n\
+                 class Box<T> {{ let value: T; init(value: T) {{ this.value = value; }} }}\n\
+                 fn extract(box: Box<Alpha>): String {{\n\
+                     switch box.value {{ case .Item(v): return v; default: return \"\"; }}\n\
+                 }}"
+            );
+            let module = crate::parser::Parser::parse_module(&source).unwrap();
+            let diagnostics = check(&module);
+            assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn known_enum_owner_rejects_wrong_payload_type() {
+        let module = crate::parser::Parser::parse_module(
+            "enum Alpha { Item(String) }
+             enum Beta { Item(Int) }
+             fn extract(value: Beta): String {
+                 switch value { case .Item(v): return v; default: return \"\"; }
+             }",
+        )
+        .unwrap();
+        let diagnostics = check(&module);
+        assert!(diagnostics.iter().any(|d| d.code == Code::E205 || d.code == Code::E304),
+            "{diagnostics:?}");
+    }
+
+    #[test]
     fn async_fn_wrapped_return_accepts_inner_value() {
         let module = crate::parser::Parser::parse_module(
             "async fn Twice(x: Int): Promise<Int> { return x * 2; }",
