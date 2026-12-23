@@ -1,0 +1,2250 @@
+//! Workspace registry and prepare pass, ported from
+//! `compiler/frontend/src/rustdep/registry.rs` (workspace subset) and
+//! `prepare_workspace` from `rustdoc.rs`. The registry indexes every
+//! declared crate's public types and traits before any module is
+//! lowered, so a sibling reference resolves to the owner's canonical
+//! wrapper name instead of a private lookalike in the borrowing module.
+//! The external-path family (`register_external_path`,
+//! `promote_reexport`, config-evidence and routed-path ownership) stays
+//! out with the external-item gate. The collect-side steps of
+//! `prepare_workspace` (shared-arg harvest, seeded bitflags,
+//! shared-struct collect, canonical struct aliases, field-path
+//! registration) stop where their abi-side entries do not exist yet;
+//! `PreparedWorkspace` carries only the populated fields.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    EnumVariant,
+    EXTERNAL_PREFIX,
+    FnSig,
+    KEY_SEP,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitBound,
+    TraitDef,
+    TypeShape,
+    compareStrings,
+    itemExternalCrate,
+    rnxTypeName,
+    strListEquals,
+    upperFirst
+} from "./types";
+import {
+    AbiState,
+    EnumInfo,
+    TypeIdentity,
+    callSiteHintValuesOf,
+    collectEnums,
+    collectImplTraitNamesOf,
+    setTypeIdentitys
+} from "./abi";
+
+export class SymbolKey {
+    let crateName: String;
+    let path: Array<String>;
+
+    init(crateName: String, path: Array<String>) {
+        this.crateName = crateName;
+        this.path = path;
+    }
+}
+
+export class RegisteredType {
+    let key: SymbolKey;
+    let ownerModule: String;
+    let rnxName: String;
+    let canonicalName: String;
+    let rustPath: String;
+    let isValue: Bool;
+    let isEnum: Bool;
+
+    init(key: SymbolKey, ownerModule: String, rnxName: String, canonicalName: String, rustPath: String, isValue: Bool, isEnum: Bool) {
+        this.key = key;
+        this.ownerModule = ownerModule;
+        this.rnxName = rnxName;
+        this.canonicalName = canonicalName;
+        this.rustPath = rustPath;
+        this.isValue = isValue;
+        this.isEnum = isEnum;
+    }
+}
+
+export class RegisteredTrait {
+    let crateName: String;
+    let name: String;
+    let ownerModule: String;
+    let canonicalName: String;
+
+    init(crateName: String, name: String, ownerModule: String, canonicalName: String) {
+        this.crateName = crateName;
+        this.name = name;
+        this.ownerModule = ownerModule;
+        this.canonicalName = canonicalName;
+    }
+}
+
+export class BorrowedType {
+    let name: String;
+    let ownerModule: String;
+    let rustPath: String;
+    let isValue: Bool;
+    let isEnum: Bool;
+    let localName: String;
+
+    init(name: String, ownerModule: String, rustPath: String, isValue: Bool, isEnum: Bool, localName: String) {
+        this.name = name;
+        this.ownerModule = ownerModule;
+        this.rustPath = rustPath;
+        this.isValue = isValue;
+        this.isEnum = isEnum;
+        this.localName = localName;
+    }
+}
+
+export class ValueAlias {
+    let canonical: String;
+    let local: String;
+
+    init(canonical: String, local: String) {
+        this.canonical = canonical;
+        this.local = local;
+    }
+}
+
+export class CanonicalHit {
+    let module: String;
+    let item: RustItem;
+
+    init(module: String, item: RustItem) {
+        this.module = module;
+        this.item = item;
+    }
+}
+
+export class DynTarget {
+    let itemName: String;
+    let index: Int;
+    let hasSelf: Bool;
+
+    init(itemName: String, index: Int, hasSelf: Bool) {
+        this.itemName = itemName;
+        this.index = index;
+        this.hasSelf = hasSelf;
+    }
+}
+
+fn symbolKeyText(key: SymbolKey): String {
+    return key.crateName + KEY_SEP + key.path.join(KEY_SEP);
+}
+
+fn crateNameOf(module: String, moduleCrates: Map<String, String>): String {
+    let got = moduleCrates.get(module);
+    if got != null {
+        return (got as String).replace("-", "_");
+    }
+    return module;
+}
+
+fn isValueShape(shape: TypeShape?): Bool {
+    if shape == null {
+        return false;
+    }
+    let s = shape as TypeShape;
+    switch s {
+        case.Struct(_, _, allPublic): return allPublic;
+        default: return false;
+    }
+}
+
+fn isEnumShape(shape: TypeShape?): Bool {
+    if shape == null {
+        return false;
+    }
+    let s = shape as TypeShape;
+    switch s {
+        case.Enum(_, _, _): return true;
+        default: return false;
+    }
+}
+
+fn isCanonicalItem(item: RustItem): Bool {
+    if !item.reachable || item.owner != null || item.shape == null {
+        return false;
+    }
+    let s = item.shape as TypeShape;
+    switch s {
+        case.Struct(_, _, _): return true;
+        case.Enum(_, _, _): return true;
+        default: return false;
+    }
+}
+
+fn canonicalTag(crateName: String): String {
+    let parts: Array<String> = [];
+    let current = "";
+    let i = 0;
+    while i < crateName.length() {
+        let ch = crateName.slice(i, i + 1);
+        if ch == "_" || ch == "-" || ch == "/" {
+            if current.length() != 0 {
+                parts.push(current);
+            }
+            current = "";
+        } else {
+            current = current + ch;
+        }
+        i = i + 1;
+    }
+    if current.length() != 0 {
+        parts.push(current);
+    }
+    let out = "";
+    let j = 0;
+    while j < parts.length() {
+        out = out + upperFirst(parts[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn itemCanonicalName(crateName: String, item: RustItem): String {
+    let external = itemExternalCrate(item);
+    let qualified = crateName;
+    if external != null {
+        qualified = (external as String).replace("-", "_");
+    }
+    return canonicalTag(qualified) + rnxTypeName(item.name);
+}
+
+fn publicModuleIdent(name: String): String {
+    let ident = "";
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+            if c >= 65 && c <= 90 {
+                ident = ident + name.slice(i, i + 1).toLowerCase();
+            } else {
+                ident = ident + name.slice(i, i + 1);
+            }
+        } else {
+            ident = ident + "_";
+        }
+        i = i + 1;
+    }
+    if ident.length() != 0 {
+        let first = ident.charCodeAt(0);
+        if first >= 48 && first <= 57 {
+            return "_" + ident;
+        }
+    }
+    return ident;
+}
+
+fn isDirectCrate(qualified: String, moduleCrates: Map<String, String>): Bool {
+    let keys = moduleCrates.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        if publicModuleIdent(keys[i]) == qualified {
+            return true;
+        }
+        i = i + 1;
+    }
+    let values = moduleCrates.values();
+    let j = 0;
+    while j < values.length() {
+        if (values[j] as String).replace("-", "_") == qualified {
+            return true;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+fn publicSegments(item: RustItem): Array<String> {
+    if itemExternalCrate(item) == null {
+        let source = item.rustDefPath;
+        if item.path.length() != 0 {
+            source = item.path;
+        }
+        let out: Array<String> = [];
+        let i = 0;
+        while i < source.length() {
+            if source[i] != EXTERNAL_PREFIX {
+                out.push(source[i]);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+    let out: Array<String> = [];
+    let i = 2;
+    while i < item.rustDefPath.length() {
+        out.push(item.rustDefPath[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn isValueBorrow(entry: RegisteredType, valueEnums: Set<String>): Bool {
+    return entry.isValue || (entry.isEnum && valueEnums.has(entry.ownerModule + KEY_SEP + entry.rnxName));
+}
+
+fn hasStringIn(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn firstSegment(text: String): String {
+    let parts = text.split("/");
+    if parts.length() == 0 {
+        return text;
+    }
+    return parts[0];
+}
+
+fn collectTyPaths(ty: RnxTy, out: Set<String>) {
+    let t: RnxTy = ty;
+    switch t {
+        case.Named(path, args):
+        if path.length() > 1 {
+            out.add(path.join(KEY_SEP));
+        }
+        let i = 0;
+        while i < args.length() {
+            collectTyPaths(args[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.Slice(inner):
+        collectTyPaths(inner, out);
+        pass;
+        case.Array(inner, _n):
+        collectTyPaths(inner, out);
+        pass;
+        case.Vec(inner):
+        collectTyPaths(inner, out);
+        pass;
+        case.Option(inner):
+        collectTyPaths(inner, out);
+        pass;
+        case.Result(inner, _err):
+        collectTyPaths(inner, out);
+        pass;
+        case.Future(inner):
+        collectTyPaths(inner, out);
+        pass;
+        case.Iterator(inner):
+        collectTyPaths(inner, out);
+        pass;
+        case.Ref(_m, inner):
+        collectTyPaths(inner, out);
+        pass;
+        case.Ptr(_m, inner):
+        collectTyPaths(inner, out);
+        pass;
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            collectTyPaths(items[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.Callback(_kind, inputs, output):
+        let i = 0;
+        while i < inputs.length() {
+            collectTyPaths(inputs[i], out);
+            i = i + 1;
+        }
+        if output != null {
+            collectTyPaths(output as RnxTy, out);
+        }
+        pass;
+        case.ImplTrait(_kind, _name, traits, _auto, _life, target):
+        let i = 0;
+        while i < traits.length() {
+            let args = traits[i].args;
+            let ai = 0;
+            while ai < args.length() {
+                collectTyPaths(args[ai], out);
+                ai = ai + 1;
+            }
+            i = i + 1;
+        }
+        collectTyPaths(target, out);
+        pass;
+        default: pass;
+    }
+}
+
+fn collectTyLocalNames(ty: RnxTy, out: Set<String>) {
+    let t: RnxTy = ty;
+    switch t {
+        case.Named(path, args):
+        if path.length() != 0 {
+            out.add(path[path.length() - 1]);
+        }
+        let i = 0;
+        while i < args.length() {
+            collectTyLocalNames(args[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.Slice(inner):
+        collectTyLocalNames(inner, out);
+        pass;
+        case.Array(inner, _n):
+        collectTyLocalNames(inner, out);
+        pass;
+        case.Vec(inner):
+        collectTyLocalNames(inner, out);
+        pass;
+        case.Option(inner):
+        collectTyLocalNames(inner, out);
+        pass;
+        case.Result(inner, _err):
+        collectTyLocalNames(inner, out);
+        pass;
+        case.Future(inner):
+        collectTyLocalNames(inner, out);
+        pass;
+        case.Iterator(inner):
+        collectTyLocalNames(inner, out);
+        pass;
+        case.Ref(_m, inner):
+        collectTyLocalNames(inner, out);
+        pass;
+        case.Ptr(_m, inner):
+        collectTyLocalNames(inner, out);
+        pass;
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            collectTyLocalNames(items[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.Callback(_kind, inputs, output):
+        let i = 0;
+        while i < inputs.length() {
+            collectTyLocalNames(inputs[i], out);
+            i = i + 1;
+        }
+        if output != null {
+            collectTyLocalNames(output as RnxTy, out);
+        }
+        pass;
+        case.ImplTrait(_kind, _name, traits, _auto, _life, target):
+        let i = 0;
+        while i < traits.length() {
+            let args = traits[i].args;
+            let ai = 0;
+            while ai < args.length() {
+                collectTyLocalNames(args[ai], out);
+                ai = ai + 1;
+            }
+            i = i + 1;
+        }
+        collectTyLocalNames(target, out);
+        pass;
+        default: pass;
+    }
+}
+
+fn collectSigPaths(sig: FnSig, out: Set<String>) {
+    let i = 0;
+    while i < sig.params.length() {
+        collectTyPaths(sig.params[i].ty, out);
+        i = i + 1;
+    }
+    if sig.result != null {
+        collectTyPaths(sig.result as RnxTy, out);
+    }
+}
+
+fn collectShapePaths(shape: TypeShape?, out: Set<String>) {
+    if shape == null {
+        return;
+    }
+    let s = shape as TypeShape;
+    switch s {
+        case.Struct(_, fields, _):
+        let i = 0;
+        while i < fields.length() {
+            collectTyPaths(fields[i].ty, out);
+            i = i + 1;
+        }
+        pass;
+        case.Enum(_, variants, _):
+        let vi = 0;
+        while vi < variants.length() {
+            let fi = 0;
+            while fi < variants[vi].fields.length() {
+                collectTyPaths(variants[vi].fields[fi], out);
+                fi = fi + 1;
+            }
+            vi = vi + 1;
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn substituteTy(ty: RnxTy, substitutions: Map<String, String>): RnxTy {
+    let t: RnxTy = ty;
+    switch t {
+        case.Named(path, args):
+        let canonical = substitutions.get(path.join(KEY_SEP));
+        let newPath = path;
+        if canonical != null {
+            newPath = [canonical as String];
+        }
+        let newArgs: Array<RnxTy> = [];
+        let i = 0;
+        while i < args.length() {
+            newArgs.push(substituteTy(args[i], substitutions));
+            i = i + 1;
+        }
+        return RnxTy.Named(newPath, newArgs);
+        case.Slice(inner):
+        return RnxTy.Slice(substituteTy(inner, substitutions));
+        case.Array(inner, n):
+        return RnxTy.Array(substituteTy(inner, substitutions), n);
+        case.Vec(inner):
+        return RnxTy.Vec(substituteTy(inner, substitutions));
+        case.Option(inner):
+        return RnxTy.Option(substituteTy(inner, substitutions));
+        case.Result(ok, err):
+        return RnxTy.Result(substituteTy(ok, substitutions), substituteTy(err, substitutions));
+        case.Future(inner):
+        return RnxTy.Future(substituteTy(inner, substitutions));
+        case.Iterator(inner):
+        return RnxTy.Iterator(substituteTy(inner, substitutions));
+        case.Ref(m, inner):
+        return RnxTy.Ref(m, substituteTy(inner, substitutions));
+        case.Ptr(m, inner):
+        return RnxTy.Ptr(m, substituteTy(inner, substitutions));
+        case.Tuple(items):
+        let newItems: Array<RnxTy> = [];
+        let i = 0;
+        while i < items.length() {
+            newItems.push(substituteTy(items[i], substitutions));
+            i = i + 1;
+        }
+        return RnxTy.Tuple(newItems);
+        case.Callback(kind, inputs, output):
+        let newInputs: Array<RnxTy> = [];
+        let i = 0;
+        while i < inputs.length() {
+            newInputs.push(substituteTy(inputs[i], substitutions));
+            i = i + 1;
+        }
+        let newOutput: RnxTy? = null;
+        if output != null {
+            newOutput = substituteTy(output as RnxTy, substitutions);
+        }
+        return RnxTy.Callback(kind, newInputs, newOutput);
+        case.Assoc(selfTy, traitPath, args, name, traitArgs):
+        let newArgs: Array<RnxTy> = [];
+        let i = 0;
+        while i < args.length() {
+            newArgs.push(substituteTy(args[i], substitutions));
+            i = i + 1;
+        }
+        let newTraitArgs: Array<RnxTy> = [];
+        let j = 0;
+        while j < traitArgs.length() {
+            newTraitArgs.push(substituteTy(traitArgs[j], substitutions));
+            j = j + 1;
+        }
+        return RnxTy.Assoc(substituteTy(selfTy, substitutions), traitPath, newArgs, name, newTraitArgs);
+        case.ImplTrait(kind, name, traits, auto, life, target):
+        let newTraits: Array<TraitBound> = [];
+        let i = 0;
+        while i < traits.length() {
+            let bound = traits[i];
+            let newArgs: Array<RnxTy> = [];
+            let ai = 0;
+            while ai < bound.args.length() {
+                newArgs.push(substituteTy(bound.args[ai], substitutions));
+                ai = ai + 1;
+            }
+            newTraits.push(new TraitBound(bound.path, newArgs));
+            i = i + 1;
+        }
+        return RnxTy.ImplTrait(kind, name, newTraits, auto, life, substituteTy(target, substitutions));
+        default: return ty;
+    }
+}
+
+fn canonicalizeEnumTy(ty: RnxTy, names: Map<String, String>, preserved: Set<String>): RnxTy {
+    let t: RnxTy = ty;
+    switch t {
+        case.Named(path, args):
+        let newPath: Array<String> = path;
+        if path.length() != 0 {
+            let last = path[path.length() - 1];
+            if !last.startsWith("Tuple_") && names.has(last) {
+                preserved.add(names.get(last) as String);
+                newPath = [names.get(last) as String];
+            }
+        }
+        let newArgs: Array<RnxTy> = [];
+        let i = 0;
+        while i < args.length() {
+            newArgs.push(canonicalizeEnumTy(args[i], names, preserved));
+            i = i + 1;
+        }
+        return RnxTy.Named(newPath, newArgs);
+        case.Slice(inner):
+        return RnxTy.Slice(canonicalizeEnumTy(inner, names, preserved));
+        case.Array(inner, n):
+        return RnxTy.Array(canonicalizeEnumTy(inner, names, preserved), n);
+        case.Vec(inner):
+        return RnxTy.Vec(canonicalizeEnumTy(inner, names, preserved));
+        case.Option(inner):
+        return RnxTy.Option(canonicalizeEnumTy(inner, names, preserved));
+        case.Result(ok, err):
+        return RnxTy.Result(canonicalizeEnumTy(ok, names, preserved), canonicalizeEnumTy(err, names, preserved));
+        case.Future(inner):
+        return RnxTy.Future(canonicalizeEnumTy(inner, names, preserved));
+        case.Iterator(inner):
+        return RnxTy.Iterator(canonicalizeEnumTy(inner, names, preserved));
+        case.Ref(m, inner):
+        return RnxTy.Ref(m, canonicalizeEnumTy(inner, names, preserved));
+        case.Ptr(m, inner):
+        return RnxTy.Ptr(m, canonicalizeEnumTy(inner, names, preserved));
+        case.Tuple(items):
+        let newItems: Array<RnxTy> = [];
+        let i = 0;
+        while i < items.length() {
+            newItems.push(canonicalizeEnumTy(items[i], names, preserved));
+            i = i + 1;
+        }
+        return RnxTy.Tuple(newItems);
+        case.Callback(kind, inputs, output):
+        let newInputs: Array<RnxTy> = [];
+        let i = 0;
+        while i < inputs.length() {
+            newInputs.push(canonicalizeEnumTy(inputs[i], names, preserved));
+            i = i + 1;
+        }
+        let newOutput: RnxTy? = null;
+        if output != null {
+            newOutput = canonicalizeEnumTy(output as RnxTy, names, preserved);
+        }
+        return RnxTy.Callback(kind, newInputs, newOutput);
+        case.ImplTrait(kind, name, traits, auto, life, target):
+        let newTraits: Array<TraitBound> = [];
+        let i = 0;
+        while i < traits.length() {
+            let bound = traits[i];
+            let newArgs: Array<RnxTy> = [];
+            let ai = 0;
+            while ai < bound.args.length() {
+                newArgs.push(canonicalizeEnumTy(bound.args[ai], names, preserved));
+                ai = ai + 1;
+            }
+            newTraits.push(new TraitBound(bound.path, newArgs));
+            i = i + 1;
+        }
+        return RnxTy.ImplTrait(kind, name, newTraits, auto, life, canonicalizeEnumTy(target, names, preserved));
+        default: return ty;
+    }
+}
+
+fn canonicalizeEnumVariants(info: EnumInfo, canonical: String, names: Map<String, String>, preserved: Set<String>) {
+    let vi = 0;
+    while vi < info.variants.length() {
+        let variant = info.variants[vi];
+        let newFields: Array<RnxTy> = [];
+        let fi = 0;
+        while fi < variant.fields.length() {
+            newFields.push(canonicalizeEnumTy(variant.fields[fi], names, preserved));
+            fi = fi + 1;
+        }
+        variant.fields = newFields;
+        vi = vi + 1;
+    }
+    info.rnxName = canonical;
+}
+
+fn cloneRustItem(item: RustItem): RustItem {
+    let copy = new RustItem();
+    copy.name = item.name;
+    copy.kind = item.kind;
+    copy.doc = item.doc;
+    copy.signature = item.signature;
+    copy.isGeneric = item.isGeneric;
+    copy.isAsync = item.isAsync;
+    copy.owner = item.owner;
+    copy.implTrait = item.implTrait;
+    copy.forwardedOwner = item.forwardedOwner;
+    copy.aliasTarget = item.aliasTarget;
+    copy.itemId = item.itemId;
+    copy.ownerId = item.ownerId;
+    copy.reachable = item.reachable;
+    copy.genericLifetimes = item.genericLifetimes;
+    let path: Array<String> = [];
+    let pi = 0;
+    while pi < item.path.length() {
+        path.push(item.path[pi]);
+        pi = pi + 1;
+    }
+    copy.path = path;
+    let typeParams: Array<String> = [];
+    let tpi = 0;
+    while tpi < item.typeParams.length() {
+        typeParams.push(item.typeParams[tpi]);
+        tpi = tpi + 1;
+    }
+    copy.typeParams = typeParams;
+    let fnTypeParams: Array<String> = [];
+    let fpi = 0;
+    while fpi < item.fnTypeParams.length() {
+        fnTypeParams.push(item.fnTypeParams[fpi]);
+        fpi = fpi + 1;
+    }
+    copy.fnTypeParams = fnTypeParams;
+    let rustDefPath: Array<String> = [];
+    let rdi = 0;
+    while rdi < item.rustDefPath.length() {
+        rustDefPath.push(item.rustDefPath[rdi]);
+        rdi = rdi + 1;
+    }
+    copy.rustDefPath = rustDefPath;
+    let routedPath: Array<String> = [];
+    let rpi = 0;
+    while rpi < item.routedPath.length() {
+        routedPath.push(item.routedPath[rpi]);
+        rpi = rpi + 1;
+    }
+    copy.routedPath = routedPath;
+    let ownerArgs: Array<String> = [];
+    let oai = 0;
+    while oai < item.ownerArgs.length() {
+        ownerArgs.push(item.ownerArgs[oai]);
+        oai = oai + 1;
+    }
+    copy.ownerArgs = ownerArgs;
+    let sig = item.typedSignature;
+    if sig != null {
+        let sigVal = sig as FnSig;
+        let params: Array<NamedTy> = [];
+        let sli = 0;
+        while sli < sigVal.params.length() {
+            params.push(new NamedTy(sigVal.params[sli].name, sigVal.params[sli].ty));
+            sli = sli + 1;
+        }
+        copy.typedSignature = new FnSig(params, sigVal.result);
+    } else {
+        copy.typedSignature = null;
+    }
+    copy.shape = item.shape;
+    copy.implBounds = item.implBounds;
+    let callbacks = new Map<String, RnxTy>();
+    let ckeys = item.callbackParams.sortedKeys();
+    let ci = 0;
+    while ci < ckeys.length() {
+        callbacks.set(ckeys[ci], item.callbackParams.get(ckeys[ci]) as RnxTy);
+        ci = ci + 1;
+    }
+    copy.callbackParams = callbacks;
+    let boundArgs = new Map<String, Array<RnxTy>>();
+    let bkeys = item.traitBoundArgs.sortedKeys();
+    let bi = 0;
+    while bi < bkeys.length() {
+        let args = item.traitBoundArgs.get(bkeys[bi]) as Array<RnxTy>;
+        let copied: Array<RnxTy> = [];
+        let ai = 0;
+        while ai < args.length() {
+            copied.push(args[ai]);
+            ai = ai + 1;
+        }
+        boundArgs.set(bkeys[bi], copied);
+        bi = bi + 1;
+    }
+    copy.traitBoundArgs = boundArgs;
+    copy.boxedCallbackParams = item.boxedCallbackParams;
+    copy.persistentCallbackParams = item.persistentCallbackParams;
+    copy.traitBounds = item.traitBounds;
+    copy.assocBindings = item.assocBindings;
+    copy.traitImpls = item.traitImpls;
+    copy.defaultImplPaths = item.defaultImplPaths;
+    copy.traitAssocImpls = item.traitAssocImpls;
+    copy.derefTargets = item.derefTargets;
+    return copy;
+}
+
+fn cloneItemsMap(items: Map<String, Array<RustItem>>): Map<String, Array<RustItem>> {
+    let out = new Map<String, Array<RustItem>>();
+    let keys = items.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let module = keys[ki];
+        ki = ki + 1;
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let copied: Array<RustItem> = [];
+        let ii = 0;
+        while ii < moduleItems.length() {
+            copied.push(cloneRustItem(moduleItems[ii]));
+            ii = ii + 1;
+        }
+        out.set(module, copied);
+    }
+    return out;
+}
+
+fn cloneExternals(externals: Map<String, Map<String, String>>): Map<String, Map<String, String>> {
+    let out = new Map<String, Map<String, String>>();
+    let keys = externals.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let module = keys[ki];
+        ki = ki + 1;
+        let inner = externals.get(module) as Map<String, String>;
+        let copied = new Map<String, String>();
+        let ikeys = inner.sortedKeys();
+        let ii = 0;
+        while ii < ikeys.length() {
+            copied.set(ikeys[ii], inner.get(ikeys[ii]) as String);
+            ii = ii + 1;
+        }
+        out.set(module, copied);
+    }
+    return out;
+}
+
+fn extendExternals(target: Map<String, Map<String, String>>, module: String, borrowed: Map<String, String>) {
+    if borrowed.len() == 0 {
+        return;
+    }
+    if !target.has(module) {
+        target.set(module, new Map<String, String>());
+    }
+    let inner = target.get(module) as Map<String, String>;
+    let keys = borrowed.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        inner.set(keys[i], borrowed.get(keys[i]) as String);
+        i = i + 1;
+    }
+}
+
+export class WorkspaceRegistry {
+    let moduleCrates: Map<String, String>;
+    let types: Map<String, RegisteredType>;
+    let traits: Map<String, RegisteredTrait>;
+    let borrowedTypes: Map<String, Map<String, BorrowedType>>;
+    let preservedSet: Set<String>;
+    let valueEnums: Set<String>;
+    let typesByCrateLast: Map<String, Set<String>>;
+    let typesByOwnerPath: Map<String, Set<String>>;
+    let typesByRnxName: Map<String, Set<String>>;
+    let typesByCanonicalName: Map<String, Set<String>>;
+    let traitsByName: Map<String, Set<String>>;
+    let borrowedByLocal: Map<String, Set<String>>;
+
+    init() {
+        this.moduleCrates = new Map<String, String>();
+        this.types = new Map<String, RegisteredType>();
+        this.traits = new Map<String, RegisteredTrait>();
+        this.borrowedTypes = new Map<String, Map<String, BorrowedType>>();
+        this.preservedSet = new Set<String>();
+        this.valueEnums = new Set<String>();
+        this.typesByCrateLast = new Map<String, Set<String>>();
+        this.typesByOwnerPath = new Map<String, Set<String>>();
+        this.typesByRnxName = new Map<String, Set<String>>();
+        this.typesByCanonicalName = new Map<String, Set<String>>();
+        this.traitsByName = new Map<String, Set<String>>();
+        this.borrowedByLocal = new Map<String, Set<String>>();
+    }
+
+    fn insertType(key: SymbolKey, value: RegisteredType) {
+        let keyText = symbolKeyText(key);
+        let old = this.types.get(keyText);
+        if old != null {
+            let oldValue = old as RegisteredType;
+            let oldPath = oldValue.key.path;
+            if oldPath.length() != 0 {
+                let last = oldPath[oldPath.length() - 1];
+                let bucketKey = oldValue.key.crateName + KEY_SEP + last;
+                let bucket = this.typesByCrateLast.get(bucketKey);
+                if bucket != null {
+                    (bucket as Set<String>).delete(keyText);
+                    if (bucket as Set<String>).len() == 0 {
+                        this.typesByCrateLast.delete(bucketKey);
+                    }
+                }
+            }
+            let ownerPathKey = oldValue.ownerModule + KEY_SEP + oldPath.join(KEY_SEP);
+            let ownerBucket = this.typesByOwnerPath.get(ownerPathKey);
+            if ownerBucket != null {
+                (ownerBucket as Set<String>).delete(keyText);
+                if (ownerBucket as Set<String>).len() == 0 {
+                    this.typesByOwnerPath.delete(ownerPathKey);
+                }
+            }
+            let rnxBucket = this.typesByRnxName.get(oldValue.rnxName);
+            if rnxBucket != null {
+                (rnxBucket as Set<String>).delete(keyText);
+                if (rnxBucket as Set<String>).len() == 0 {
+                    this.typesByRnxName.delete(oldValue.rnxName);
+                }
+            }
+            let canonicalBucket = this.typesByCanonicalName.get(oldValue.canonicalName);
+            if canonicalBucket != null {
+                (canonicalBucket as Set<String>).delete(keyText);
+                if (canonicalBucket as Set<String>).len() == 0 {
+                    this.typesByCanonicalName.delete(oldValue.canonicalName);
+                }
+            }
+        }
+        if key.path.length() != 0 {
+            let last = key.path[key.path.length() - 1];
+            let bucketKey = key.crateName + KEY_SEP + last;
+            if !this.typesByCrateLast.has(bucketKey) {
+                this.typesByCrateLast.set(bucketKey, new Set<String>());
+            }
+            (this.typesByCrateLast.get(bucketKey) as Set<String>).add(keyText);
+        }
+        let ownerPathKey = value.ownerModule + KEY_SEP + key.path.join(KEY_SEP);
+        if !this.typesByOwnerPath.has(ownerPathKey) {
+            this.typesByOwnerPath.set(ownerPathKey, new Set<String>());
+        }
+        (this.typesByOwnerPath.get(ownerPathKey) as Set<String>).add(keyText);
+        if !this.typesByRnxName.has(value.rnxName) {
+            this.typesByRnxName.set(value.rnxName, new Set<String>());
+        }
+        (this.typesByRnxName.get(value.rnxName) as Set<String>).add(keyText);
+        if !this.typesByCanonicalName.has(value.canonicalName) {
+            this.typesByCanonicalName.set(value.canonicalName, new Set<String>());
+        }
+        (this.typesByCanonicalName.get(value.canonicalName) as Set<String>).add(keyText);
+        this.types.set(keyText, value);
+    }
+
+    fn insertTrait(keyText: String, value: RegisteredTrait) {
+        if this.traits.has(keyText) {
+            return;
+        }
+        if !this.traitsByName.has(value.name) {
+            this.traitsByName.set(value.name, new Set<String>());
+        }
+        (this.traitsByName.get(value.name) as Set<String>).add(keyText);
+        this.traits.set(keyText, value);
+    }
+
+    fn insertBorrowed(module: String, info: BorrowedType) {
+        let entries = this.borrowedTypes.get(module);
+        if entries != null {
+            let old = (entries as Map<String, BorrowedType>).get(info.name);
+            if old != null {
+                let bucketKey = module + KEY_SEP + (old as BorrowedType).localName;
+                let bucket = this.borrowedByLocal.get(bucketKey);
+                if bucket != null {
+                    (bucket as Set<String>).delete(info.name);
+                    if (bucket as Set<String>).len() == 0 {
+                        this.borrowedByLocal.delete(bucketKey);
+                    }
+                }
+            }
+        }
+        let bucketKey = module + KEY_SEP + info.localName;
+        if !this.borrowedByLocal.has(bucketKey) {
+            this.borrowedByLocal.set(bucketKey, new Set<String>());
+        }
+        (this.borrowedByLocal.get(bucketKey) as Set<String>).add(info.name);
+        if !this.borrowedTypes.has(module) {
+            this.borrowedTypes.set(module, new Map<String, BorrowedType>());
+        }
+        (this.borrowedTypes.get(module) as Map<String, BorrowedType>).set(info.name, info);
+    }
+
+    fn resolveNamed(fromModule: String, path: Array<String>): RegisteredType? {
+        if path.length() == 0 {
+            return null;
+        }
+        let crateName = path[0];
+        let tail: Array<String> = [];
+        let i = 1;
+        while i < path.length() {
+            tail.push(path[i]);
+            i = i + 1;
+        }
+        let exact = this.types.get(symbolKeyText(new SymbolKey(crateName, tail)));
+        if exact != null && (exact as RegisteredType).ownerModule == fromModule {
+            return exact;
+        }
+        let ownerBucket = this.typesByOwnerPath.get(fromModule + KEY_SEP + path.join(KEY_SEP));
+        if ownerBucket != null {
+            let sorted = (ownerBucket as Set<String>).sortedValues();
+            if sorted.length() != 0 {
+                let found = this.types.get(sorted[0]);
+                if found != null {
+                    return found;
+                }
+            }
+        }
+        if exact != null {
+            return exact;
+        }
+        if tail.length() == 0 {
+            return null;
+        }
+        let last = tail[tail.length() - 1];
+        let crateBucket = this.typesByCrateLast.get(crateName + KEY_SEP + last);
+        if crateBucket == null {
+            return null;
+        }
+        let candidates = (crateBucket as Set<String>).sortedValues();
+        if candidates.length() != 1 {
+            return null;
+        }
+        return this.types.get(candidates[0]);
+    }
+
+    fn resolveTrait(traitName: String): RegisteredTrait? {
+        let bucket = this.traitsByName.get(traitName);
+        if bucket == null {
+            return null;
+        }
+        let keys = (bucket as Set<String>).sortedValues();
+        if keys.length() != 1 {
+            return null;
+        }
+        return this.traits.get(keys[0]);
+    }
+
+    fn borrowedExternals(module: String): Map<String, String> {
+        let out = new Map<String, String>();
+        let entries = this.borrowedTypes.get(module);
+        if entries == null {
+            return out;
+        }
+        let inner = entries as Map<String, BorrowedType>;
+        let keys = inner.sortedKeys();
+        let i = 0;
+        while i < keys.length() {
+            let info = inner.get(keys[i]) as BorrowedType;
+            if !info.isValue {
+                out.set(keys[i], info.rustPath);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn preservedNames(): Set<String> {
+        return this.preservedSet;
+    }
+
+    fn canonicalNames(): Set<String> {
+        let out = new Set<String>();
+        let preserved = this.preservedSet.sortedValues();
+        let pi = 0;
+        while pi < preserved.length() {
+            out.add(preserved[pi]);
+            pi = pi + 1;
+        }
+        let tkeys = this.types.sortedKeys();
+        let ti = 0;
+        while ti < tkeys.length() {
+            out.add((this.types.get(tkeys[ti]) as RegisteredType).canonicalName);
+            ti = ti + 1;
+        }
+        let kkeys = this.traits.sortedKeys();
+        let ki = 0;
+        while ki < kkeys.length() {
+            out.add((this.traits.get(kkeys[ki]) as RegisteredTrait).canonicalName);
+            ki = ki + 1;
+        }
+        return out;
+    }
+
+    fn localNamesFor(module: String): Array<String> {
+        let names = new Set<String>();
+        let tkeys = this.types.sortedKeys();
+        let ti = 0;
+        while ti < tkeys.length() {
+            let entry = this.types.get(tkeys[ti]) as RegisteredType;
+            if entry.ownerModule == module {
+                names.add(entry.rnxName);
+            }
+            ti = ti + 1;
+        }
+        let entries = this.borrowedTypes.get(module);
+        if entries != null {
+            let inner = entries as Map<String, BorrowedType>;
+            let keys = inner.sortedKeys();
+            let i = 0;
+            while i < keys.length() {
+                names.add((inner.get(keys[i]) as BorrowedType).localName);
+                i = i + 1;
+            }
+        }
+        return names.sortedValues();
+    }
+
+    fn canonicalByLocal(): Map<String, String> {
+        let names = new Map<String, Set<String>>();
+        let tkeys = this.types.sortedKeys();
+        let ti = 0;
+        while ti < tkeys.length() {
+            let entry = this.types.get(tkeys[ti]) as RegisteredType;
+            if !names.has(entry.rnxName) {
+                names.set(entry.rnxName, new Set<String>());
+            }
+            (names.get(entry.rnxName) as Set<String>).add(entry.canonicalName);
+            ti = ti + 1;
+        }
+        let out = new Map<String, String>();
+        let keys = names.sortedKeys();
+        let ki = 0;
+        while ki < keys.length() {
+            let bucket = names.get(keys[ki]) as Set<String>;
+            if bucket.len() == 1 {
+                out.set(keys[ki], bucket.sortedValues()[0]);
+            }
+            ki = ki + 1;
+        }
+        return out;
+    }
+
+    fn opaqueTypes(): Array<RegisteredType> {
+        let out: Array<RegisteredType> = [];
+        let tkeys = this.types.sortedKeys();
+        let ti = 0;
+        while ti < tkeys.length() {
+            let entry = this.types.get(tkeys[ti]) as RegisteredType;
+            if !entry.isValue && !(entry.isEnum && this.valueEnums.has(entry.ownerModule + KEY_SEP + entry.rnxName)) {
+                out.push(entry);
+            }
+            ti = ti + 1;
+        }
+        return out;
+    }
+
+    fn borrowed(): Map<String, Map<String, BorrowedType>> {
+        return this.borrowedTypes;
+    }
+
+    fn typeIdentities(): Map<String, TypeIdentity> {
+        let canonicalsByLocal = new Map<String, Set<String>>();
+        let tkeys = this.types.sortedKeys();
+        let ti = 0;
+        while ti < tkeys.length() {
+            let entry = this.types.get(tkeys[ti]) as RegisteredType;
+            if !canonicalsByLocal.has(entry.rnxName) {
+                canonicalsByLocal.set(entry.rnxName, new Set<String>());
+            }
+            (canonicalsByLocal.get(entry.rnxName) as Set<String>).add(entry.canonicalName);
+            ti = ti + 1;
+        }
+        let out = new Map<String, TypeIdentity>();
+        let ti2 = 0;
+        while ti2 < tkeys.length() {
+            let entry = this.types.get(tkeys[ti2]) as RegisteredType;
+            let bucket = canonicalsByLocal.get(entry.rnxName);
+            if bucket != null && (bucket as Set<String>).len() == 1 && !out.has(entry.rnxName) {
+                out.set(entry.rnxName, new TypeIdentity(entry.canonicalName, entry.rustPath));
+            }
+            if !out.has(entry.canonicalName) {
+                out.set(entry.canonicalName, new TypeIdentity(entry.canonicalName, entry.rustPath));
+            }
+            ti2 = ti2 + 1;
+        }
+        return out;
+    }
+
+    fn valueAliases(): Array<ValueAlias> {
+        let out: Array<ValueAlias> = [];
+        let tkeys = this.types.sortedKeys();
+        let ti = 0;
+        while ti < tkeys.length() {
+            let entry = this.types.get(tkeys[ti]) as RegisteredType;
+            if entry.isValue && !entry.isEnum {
+                out.push(new ValueAlias(entry.canonicalName, entry.rnxName));
+            }
+            ti = ti + 1;
+        }
+        return out;
+    }
+
+    fn borrowedValueNames(): Set<String> {
+        let out = new Set<String>();
+        let modules = this.borrowedTypes.sortedKeys();
+        let mi = 0;
+        while mi < modules.length() {
+            let module = modules[mi];
+            mi = mi + 1;
+            let inner = this.borrowedTypes.get(module) as Map<String, BorrowedType>;
+            let keys = inner.sortedKeys();
+            let i = 0;
+            while i < keys.length() {
+                let info = inner.get(keys[i]) as BorrowedType;
+                if info.isValue && info.ownerModule != module {
+                    out.add(info.name);
+                }
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    fn markValueEnums(module: String, names: Set<String>) {
+        let sorted = names.sortedValues();
+        let i = 0;
+        while i < sorted.length() {
+            this.valueEnums.add(module + KEY_SEP + sorted[i]);
+            i = i + 1;
+        }
+    }
+
+    fn canonicalItem(canonical: String, items: Map<String, Array<RustItem>>): CanonicalHit? {
+        let modules = items.sortedKeys();
+        let mi = 0;
+        while mi < modules.length() {
+            let module = modules[mi];
+            mi = mi + 1;
+            let crateName = crateNameOf(module, this.moduleCrates);
+            let moduleItems = items.get(module) as Array<RustItem>;
+            let ii = 0;
+            while ii < moduleItems.length() {
+                let item = moduleItems[ii];
+                ii = ii + 1;
+                if !isCanonicalItem(item) {
+                    continue;
+                }
+                if itemCanonicalName(crateName, item) == canonical {
+                    return new CanonicalHit(module, item);
+                }
+            }
+        }
+        return null;
+    }
+
+    fn borrowedInfo(module: String, name: String): BorrowedType? {
+        let entries = this.borrowedTypes.get(module);
+        if entries == null {
+            return null;
+        }
+        return (entries as Map<String, BorrowedType>).get(name);
+    }
+
+    fn borrowedEntries(module: String): Array<BorrowedType> {
+        let out: Array<BorrowedType> = [];
+        let entries = this.borrowedTypes.get(module);
+        if entries != null {
+            let inner = entries as Map<String, BorrowedType>;
+            let keys = inner.sortedKeys();
+            let i = 0;
+            while i < keys.length() {
+                out.push(inner.get(keys[i]) as BorrowedType);
+                i = i + 1;
+            }
+        }
+        let a = 1;
+        while a < out.length() {
+            let cur = out[a];
+            let b = a - 1;
+            let moved = false;
+            while b >= 0 {
+                if compareStrings(out[b].name, cur.name) > 0 {
+                    out[b + 1] = out[b];
+                    b = b - 1;
+                    moved = true;
+                } else {
+                    break;
+                }
+            }
+            if moved {
+                out[b + 1] = cur;
+            }
+            a = a + 1;
+        }
+        return out;
+    }
+
+    fn moduleOrder(items: Map<String, Array<RustItem>>): Array<String> {
+        let edges = new Map<String, Set<String>>();
+        let modules = items.sortedKeys();
+        let mi = 0;
+        while mi < modules.length() {
+            let module = modules[mi];
+            mi = mi + 1;
+            let moduleItems = items.get(module) as Array<RustItem>;
+            let paths = new Set<String>();
+            let ii = 0;
+            while ii < moduleItems.length() {
+                let item = moduleItems[ii];
+                ii = ii + 1;
+                let sig = item.typedSignature;
+                if sig != null {
+                    collectSigPaths(sig as FnSig, paths);
+                }
+                let callbacks = item.callbackParams.values();
+                let ci = 0;
+                while ci < callbacks.length() {
+                    collectTyPaths(callbacks[ci] as RnxTy, paths);
+                    ci = ci + 1;
+                }
+                let boundArgs = item.traitBoundArgs.values();
+                let bi = 0;
+                while bi < boundArgs.length() {
+                    let args = boundArgs[bi] as Array<RnxTy>;
+                    let ai = 0;
+                    while ai < args.length() {
+                        collectTyPaths(args[ai], paths);
+                        ai = ai + 1;
+                    }
+                    bi = bi + 1;
+                }
+                collectShapePaths(item.shape, paths);
+            }
+            let sorted = paths.sortedValues();
+            let pi = 0;
+            while pi < sorted.length() {
+                let path = sorted[pi].split(KEY_SEP);
+                pi = pi + 1;
+                let owner = this.resolveNamed(module, path);
+                if owner != null && (owner as RegisteredType).ownerModule != module {
+                    if !edges.has(module) {
+                        edges.set(module, new Set<String>());
+                    }
+                    (edges.get(module) as Set<String>).add((owner as RegisteredType).ownerModule);
+                }
+            }
+            if !edges.has(module) {
+                edges.set(module, new Set<String>());
+            }
+        }
+        let order: Array<String> = [];
+        let done = new Set<String>();
+        let edgeKeys = edges.sortedKeys();
+        while order.length() < edgeKeys.length() {
+            let progressed = false;
+            let ei = 0;
+            while ei < edgeKeys.length() {
+                let module = edgeKeys[ei];
+                ei = ei + 1;
+                if done.has(module) {
+                    continue;
+                }
+                let deps = edges.get(module) as Set<String>;
+                let depList = deps.sortedValues();
+                let allDone = true;
+                let di = 0;
+                while di < depList.length() {
+                    if !done.has(depList[di]) {
+                        allDone = false;
+                        break;
+                    }
+                    di = di + 1;
+                }
+                if !allDone {
+                    continue;
+                }
+                done.add(module);
+                order.push(module);
+                progressed = true;
+            }
+            if !progressed {
+                let fi = 0;
+                while fi < edgeKeys.length() {
+                    let module = edgeKeys[fi];
+                    fi = fi + 1;
+                    if !done.has(module) {
+                        done.add(module);
+                        order.push(module);
+                    }
+                }
+            }
+        }
+        return order;
+    }
+
+    fn borrow(fromModule: String, path: Array<String>): String? {
+        let resolved = this.resolveNamed(fromModule, path);
+        if resolved == null {
+            return null;
+        }
+        let entry = resolved as RegisteredType;
+        if entry.ownerModule == fromModule {
+            return null;
+        }
+        let isValue = isValueBorrow(entry, this.valueEnums);
+        let info = new BorrowedType(entry.canonicalName, entry.ownerModule, entry.rustPath, isValue, entry.isEnum, entry.rnxName);
+        this.insertBorrowed(fromModule, info);
+        this.preservedSet.add(entry.canonicalName);
+        return entry.canonicalName;
+    }
+
+    fn borrowLocalName(fromModule: String, name: String): String? {
+        let bucket = this.typesByRnxName.get(name);
+        if bucket == null {
+            return null;
+        }
+        let keys = (bucket as Set<String>).sortedValues();
+        let owns = false;
+        let ki = 0;
+        while ki < keys.length() {
+            let entry = this.types.get(keys[ki]);
+            if entry != null && (entry as RegisteredType).ownerModule == fromModule {
+                owns = true;
+                break;
+            }
+            ki = ki + 1;
+        }
+        if owns {
+            return null;
+        }
+        let matched: Array<RegisteredType> = [];
+        let ki2 = 0;
+        while ki2 < keys.length() {
+            let entry = this.types.get(keys[ki2]);
+            if entry != null && (entry as RegisteredType).ownerModule != fromModule {
+                matched.push(entry as RegisteredType);
+            }
+            ki2 = ki2 + 1;
+        }
+        let canonicals = new Set<String>();
+        let mi = 0;
+        while mi < matched.length() {
+            canonicals.add((matched[mi] as RegisteredType).canonicalName);
+            mi = mi + 1;
+        }
+        if canonicals.len() != 1 {
+            return null;
+        }
+        let canonical = canonicals.sortedValues()[0];
+        let resolved: RegisteredType? = null;
+        let ri = 0;
+        while ri < matched.length() {
+            if (matched[ri] as RegisteredType).canonicalName == canonical {
+                resolved = matched[ri];
+                break;
+            }
+            ri = ri + 1;
+        }
+        if resolved == null {
+            return null;
+        }
+        let entry = resolved as RegisteredType;
+        let info = new BorrowedType(canonical, entry.ownerModule, entry.rustPath, isValueBorrow(entry, this.valueEnums), entry.isEnum, entry.rnxName);
+        this.insertBorrowed(fromModule, info);
+        this.preservedSet.add(canonical);
+        return canonical;
+    }
+
+    fn borrowPayloadName(fromModule: String, name: String): String? {
+        let keys = new Set<String>();
+        let rnxBucket = this.typesByRnxName.get(name);
+        if rnxBucket != null {
+            let sorted = (rnxBucket as Set<String>).sortedValues();
+            let i = 0;
+            while i < sorted.length() {
+                keys.add(sorted[i]);
+                i = i + 1;
+            }
+        }
+        let canonicalBucket = this.typesByCanonicalName.get(name);
+        if canonicalBucket != null {
+            let sorted = (canonicalBucket as Set<String>).sortedValues();
+            let i = 0;
+            while i < sorted.length() {
+                keys.add(sorted[i]);
+                i = i + 1;
+            }
+        }
+        let keyList = keys.sortedValues();
+        let matched: Array<RegisteredType> = [];
+        let ki = 0;
+        while ki < keyList.length() {
+            let entry = this.types.get(keyList[ki]);
+            if entry != null {
+                matched.push(entry as RegisteredType);
+            }
+            ki = ki + 1;
+        }
+        let canonicals = new Set<String>();
+        let mi = 0;
+        while mi < matched.length() {
+            canonicals.add((matched[mi] as RegisteredType).canonicalName);
+            mi = mi + 1;
+        }
+        if canonicals.len() != 1 {
+            return null;
+        }
+        let canonical = canonicals.sortedValues()[0];
+        let resolved: RegisteredType? = null;
+        let ri = 0;
+        while ri < matched.length() {
+            if (matched[ri] as RegisteredType).canonicalName == canonical {
+                resolved = matched[ri];
+                break;
+            }
+            ri = ri + 1;
+        }
+        if resolved == null {
+            return null;
+        }
+        let entry = resolved as RegisteredType;
+        if entry.isValue && !entry.isEnum {
+            return null;
+        }
+        let path: Array<String> = [entry.key.crateName];
+        let pi = 0;
+        while pi < entry.key.path.length() {
+            path.push(entry.key.path[pi]);
+            pi = pi + 1;
+        }
+        return this.borrow(fromModule, path);
+    }
+
+    fn hasLocalTypeWithDifferentPath(module: String, base: String, path: Array<String>): Bool {
+        if path.length() == 0 {
+            return false;
+        }
+        let first = path[0];
+        let tail: Array<String> = [];
+        let i = 1;
+        while i < path.length() {
+            tail.push(path[i]);
+            i = i + 1;
+        }
+        let bucket = this.typesByRnxName.get(base);
+        if bucket != null {
+            let sorted = (bucket as Set<String>).sortedValues();
+            let bi = 0;
+            while bi < sorted.length() {
+                let entry = this.types.get(sorted[bi]);
+                if entry != null {
+                    let entryVal = entry as RegisteredType;
+                    if (entryVal.key.crateName != first || !strListEquals(entryVal.key.path, tail)) && entryVal.ownerModule == module {
+                        return true;
+                    }
+                }
+                bi = bi + 1;
+            }
+        }
+        let wanted = "crate::" + path.join("::");
+        let borrowedBucket = this.borrowedByLocal.get(module + KEY_SEP + base);
+        if borrowedBucket == null {
+            return false;
+        }
+        let sorted = (borrowedBucket as Set<String>).sortedValues();
+        let bi2 = 0;
+        while bi2 < sorted.length() {
+            let info = this.borrowedInfo(module, sorted[bi2]);
+            if info != null && (info as BorrowedType).rustPath != wanted {
+                return true;
+            }
+            bi2 = bi2 + 1;
+        }
+        return false;
+    }
+
+    fn collectBorrows(module: String, items: Array<RustItem>): Map<String, String> {
+        let found = new Set<String>();
+        let enumPaths = new Set<String>();
+        let ii = 0;
+        while ii < items.length() {
+            let item = items[ii];
+            ii = ii + 1;
+            let sig = item.typedSignature;
+            if sig != null {
+                collectSigPaths(sig as FnSig, found);
+            }
+            let callbacks = item.callbackParams.values();
+            let ci = 0;
+            while ci < callbacks.length() {
+                collectTyPaths(callbacks[ci] as RnxTy, found);
+                ci = ci + 1;
+            }
+            let boundArgs = item.traitBoundArgs.values();
+            let bi = 0;
+            while bi < boundArgs.length() {
+                let args = boundArgs[bi] as Array<RnxTy>;
+                let ai = 0;
+                while ai < args.length() {
+                    collectTyPaths(args[ai], found);
+                    ai = ai + 1;
+                }
+                bi = bi + 1;
+            }
+            if item.shape != null {
+                let shapeVal = item.shape as TypeShape;
+                switch shapeVal {
+                    case.Struct(_, fields, _):
+                    let fi = 0;
+                    while fi < fields.length() {
+                        collectTyPaths(fields[fi].ty, found);
+                        fi = fi + 1;
+                    }
+                    pass;
+                    default: pass;
+                }
+            }
+        }
+        let ji = 0;
+        while ji < items.length() {
+            let item = items[ji];
+            ji = ji + 1;
+            if item.shape != null {
+                let shapeVal = item.shape as TypeShape;
+                switch shapeVal {
+                    case.Enum(_, variants, _):
+                    let vi = 0;
+                    while vi < variants.length() {
+                        let fi = 0;
+                        while fi < variants[vi].fields.length() {
+                            collectTyPaths(variants[vi].fields[fi], enumPaths);
+                            fi = fi + 1;
+                        }
+                        vi = vi + 1;
+                    }
+                    pass;
+                    default: pass;
+                }
+            }
+        }
+        let enumList = enumPaths.sortedValues();
+        let ei = 0;
+        while ei < enumList.length() {
+            let key = enumList[ei];
+            ei = ei + 1;
+            let resolved = this.resolveNamed(module, key.split(KEY_SEP));
+            if resolved != null && (resolved as RegisteredType).isEnum && this.valueEnums.has((resolved as RegisteredType).ownerModule + KEY_SEP + (resolved as RegisteredType).rnxName) {
+                found.add(key);
+            }
+        }
+        let substitutions = new Map<String, String>();
+        let foundList = found.sortedValues();
+        let fi2 = 0;
+        while fi2 < foundList.length() {
+            let key = foundList[fi2];
+            fi2 = fi2 + 1;
+            let canonical = this.borrow(module, key.split(KEY_SEP));
+            if canonical != null {
+                substitutions.set(key, canonical);
+            }
+        }
+        let localNames = new Set<String>();
+        let li = 0;
+        while li < items.length() {
+            let item = items[li];
+            li = li + 1;
+            if itemExternalCrate(item) == null {
+                continue;
+            }
+            let sig = item.typedSignature;
+            if sig != null {
+                let sigVal = sig as FnSig;
+                let pi = 0;
+                while pi < sigVal.params.length() {
+                    collectTyLocalNames(sigVal.params[pi].ty, localNames);
+                    pi = pi + 1;
+                }
+                if sigVal.result != null {
+                    collectTyLocalNames(sigVal.result as RnxTy, localNames);
+                }
+            }
+            if item.shape != null {
+                let shapeVal = item.shape as TypeShape;
+                switch shapeVal {
+                    case.Struct(_, fields, _):
+                    let fi3 = 0;
+                    while fi3 < fields.length() {
+                        collectTyLocalNames(fields[fi3].ty, localNames);
+                        fi3 = fi3 + 1;
+                    }
+                    pass;
+                    case.Enum(_, variants, _):
+                    let vi = 0;
+                    while vi < variants.length() {
+                        let fi4 = 0;
+                        while fi4 < variants[vi].fields.length() {
+                            collectTyLocalNames(variants[vi].fields[fi4], localNames);
+                            fi4 = fi4 + 1;
+                        }
+                        vi = vi + 1;
+                    }
+                    pass;
+                    default: pass;
+                }
+            }
+        }
+        let nameList = localNames.sortedValues();
+        let ni = 0;
+        while ni < nameList.length() {
+            let name = nameList[ni];
+            ni = ni + 1;
+            let canonical = this.borrowLocalName(module, name);
+            if canonical != null {
+                substitutions.set(name, canonical);
+            }
+        }
+        return substitutions;
+    }
+}
+
+fn applySubstitutions(items: Array<RustItem>, substitutions: Map<String, String>): Array<RustItem> {
+    let out: Array<RustItem> = [];
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        i = i + 1;
+        let copy = cloneRustItem(item);
+        let owner = copy.owner;
+        if owner != null {
+            let candidates = new Set<String>();
+            let skeys = substitutions.sortedKeys();
+            let si = 0;
+            while si < skeys.length() {
+                let parts = skeys[si].split(KEY_SEP);
+                if parts[parts.length() - 1] == (owner as String) {
+                    candidates.add(substitutions.get(skeys[si]) as String);
+                }
+                si = si + 1;
+            }
+            if candidates.len() == 1 {
+                copy.owner = candidates.sortedValues()[0];
+            }
+        }
+        let sig = copy.typedSignature;
+        if sig != null {
+            let sigVal = sig as FnSig;
+            let params: Array<NamedTy> = [];
+            let pi = 0;
+            while pi < sigVal.params.length() {
+                params.push(new NamedTy(sigVal.params[pi].name, substituteTy(sigVal.params[pi].ty, substitutions)));
+                pi = pi + 1;
+            }
+            let replacedResult: RnxTy? = null;
+            if sigVal.result != null {
+                replacedResult = substituteTy(sigVal.result as RnxTy, substitutions);
+            }
+            copy.typedSignature = new FnSig(params, replacedResult);
+        }
+        let callbacks = new Map<String, RnxTy>();
+        let ckeys = copy.callbackParams.sortedKeys();
+        let ci = 0;
+        while ci < ckeys.length() {
+            callbacks.set(ckeys[ci], substituteTy(copy.callbackParams.get(ckeys[ci]) as RnxTy, substitutions));
+            ci = ci + 1;
+        }
+        copy.callbackParams = callbacks;
+        let boundArgs = new Map<String, Array<RnxTy>>();
+        let bkeys = copy.traitBoundArgs.sortedKeys();
+        let bi = 0;
+        while bi < bkeys.length() {
+            let args = copy.traitBoundArgs.get(bkeys[bi]) as Array<RnxTy>;
+            let replaced: Array<RnxTy> = [];
+            let ai = 0;
+            while ai < args.length() {
+                replaced.push(substituteTy(args[ai], substitutions));
+                ai = ai + 1;
+            }
+            boundArgs.set(bkeys[bi], replaced);
+            bi = bi + 1;
+        }
+        copy.traitBoundArgs = boundArgs;
+        let shape = copy.shape;
+        if shape != null {
+            let shapeVal = shape as TypeShape;
+            switch shapeVal {
+                case.Struct(typeParams, fields, allPublic):
+                let newFields: Array<NamedTy> = [];
+                let fi = 0;
+                while fi < fields.length() {
+                    newFields.push(new NamedTy(fields[fi].name, substituteTy(fields[fi].ty, substitutions)));
+                    fi = fi + 1;
+                }
+                copy.shape = TypeShape.Struct(typeParams, newFields, allPublic);
+                pass;
+                case.Enum(typeParams, variants, fieldNames):
+                let newVariants: Array<EnumVariant> = [];
+                let vi = 0;
+                while vi < variants.length() {
+                    let variant = variants[vi];
+                    let newFields: Array<RnxTy> = [];
+                    let fi = 0;
+                    while fi < variant.fields.length() {
+                        newFields.push(substituteTy(variant.fields[fi], substitutions));
+                        fi = fi + 1;
+                    }
+                    newVariants.push(new EnumVariant(variant.name, newFields));
+                    vi = vi + 1;
+                }
+                copy.shape = TypeShape.Enum(typeParams, newVariants, fieldNames);
+                pass;
+                default: pass;
+            }
+        }
+        out.push(copy);
+    }
+    return out;
+}
+
+fn buildRegistry(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, moduleCrates: Map<String, String>): WorkspaceRegistry {
+    let registry = new WorkspaceRegistry();
+    let modules = items.sortedKeys();
+    let mi = 0;
+    while mi < modules.length() {
+        let module = modules[mi];
+        mi = mi + 1;
+        let crateName = crateNameOf(module, moduleCrates);
+        registry.moduleCrates.set(module, crateName);
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            if !item.reachable || (item.kind != RustItemKind.Struct && item.kind != RustItemKind.Enum) {
+                continue;
+            }
+            let segments = publicSegments(item);
+            if segments.length() == 0 {
+                continue;
+            }
+            let external = itemExternalCrate(item);
+            let qualified = crateName;
+            if external != null {
+                qualified = (external as String).replace("-", "_");
+            }
+            let key = new SymbolKey(qualified, segments);
+            if registry.types.has(symbolKeyText(key)) {
+                continue;
+            }
+            let name = rnxTypeName(item.name);
+            let canonical = canonicalTag(qualified) + name;
+            let rustPath = "crate::" + qualified + "::" + segments.join("::");
+            if !(isDirectCrate(qualified, moduleCrates) || qualified == crateName) {
+                rustPath = "crate::" + publicModuleIdent(module) + "::" + qualified + "::" + segments.join("::");
+            }
+            registry.insertType(key, new RegisteredType(key, module, name, canonical, rustPath, isValueShape(item.shape), isEnumShape(item.shape)));
+        }
+    }
+    let traitModules = traits.sortedKeys();
+    let ti = 0;
+    while ti < traitModules.length() {
+        let module = traitModules[ti];
+        ti = ti + 1;
+        let crateName = crateNameOf(module, registry.moduleCrates);
+        let defs = traits.get(module) as Array<TraitDef>;
+        let di = 0;
+        while di < defs.length() {
+            let def = defs[di];
+            di = di + 1;
+            registry.insertTrait(crateName + KEY_SEP + def.name, new RegisteredTrait(crateName, def.name, module, canonicalTag(crateName) + def.name));
+        }
+    }
+    let mi3 = 0;
+    while mi3 < modules.length() {
+        let module = modules[mi3];
+        mi3 = mi3 + 1;
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let paths = new Set<String>();
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            if !item.reachable || item.shape == null {
+                continue;
+            }
+            let shapeVal = item.shape as TypeShape;
+            switch shapeVal {
+                case.Struct(_, fields, _):
+                let fi = 0;
+                while fi < fields.length() {
+                    collectTyPaths(fields[fi].ty, paths);
+                    fi = fi + 1;
+                }
+                pass;
+                case.Enum(_, variants, _):
+                let vi = 0;
+                while vi < variants.length() {
+                    let fi = 0;
+                    while fi < variants[vi].fields.length() {
+                        collectTyPaths(variants[vi].fields[fi], paths);
+                        fi = fi + 1;
+                    }
+                    vi = vi + 1;
+                }
+                pass;
+                default: pass;
+            }
+        }
+        let sorted = paths.sortedValues();
+        let pi = 0;
+        while pi < sorted.length() {
+            let fullPath = sorted[pi].split(KEY_SEP);
+            pi = pi + 1;
+            let start = 0;
+            if fullPath.length() != 0 && fullPath[0] == EXTERNAL_PREFIX {
+                start = 1;
+            }
+            if start >= fullPath.length() {
+                continue;
+            }
+            let first = fullPath[start];
+            if first == "std" || first == "core" || first == "alloc" || first == "crate" || first == "self" || first == "super" {
+                continue;
+            }
+            let tail: Array<String> = [];
+            let tj = start + 1;
+            while tj < fullPath.length() {
+                tail.push(fullPath[tj]);
+                tj = tj + 1;
+            }
+            if tail.length() == 0 {
+                continue;
+            }
+            let last = tail[tail.length() - 1];
+            let lastCode = last.charCodeAt(0);
+            if !(lastCode >= 65 && lastCode <= 90) {
+                continue;
+            }
+            let resolvePath: Array<String> = [];
+            let rj = start;
+            while rj < fullPath.length() {
+                resolvePath.push(fullPath[rj]);
+                rj = rj + 1;
+            }
+            if registry.resolveNamed(module, resolvePath) != null {
+                continue;
+            }
+            let qualified = first.replace("-", "_");
+            let key = new SymbolKey(qualified, tail);
+            if registry.types.has(symbolKeyText(key)) {
+                continue;
+            }
+            let name = rnxTypeName(last);
+            let canonical = canonicalTag(qualified) + name;
+            let ownerModule = module;
+            let isValue = false;
+            let isEnum = false;
+            let di = 0;
+            while di < modules.length() {
+                let defModule = modules[di];
+                di = di + 1;
+                let defCrate = crateNameOf(defModule, moduleCrates);
+                let defItems = items.get(defModule) as Array<RustItem>;
+                let found: RustItem? = null;
+                let fi2 = 0;
+                while fi2 < defItems.length() {
+                    let def = defItems[fi2];
+                    fi2 = fi2 + 1;
+                    if def.shape == null {
+                        continue;
+                    }
+                    let defShape = def.shape as TypeShape;
+                    let shaped = false;
+                    switch defShape {
+                        case.Struct(_, _, _):
+                        shaped = true;
+                        pass;
+                        case.Enum(_, _, _):
+                        shaped = true;
+                        pass;
+                        default: pass;
+                    }
+                    if !shaped {
+                        continue;
+                    }
+                    let defExternal = itemExternalCrate(def);
+                    let defQualified = defCrate;
+                    if defExternal != null {
+                        defQualified = (defExternal as String).replace("-", "_");
+                    }
+                    if defQualified != qualified {
+                        continue;
+                    }
+                    if !strListEquals(publicSegments(def), tail) {
+                        continue;
+                    }
+                    found = def;
+                    break;
+                }
+                if found != null {
+                    ownerModule = defModule;
+                    isValue = isValueShape((found as RustItem).shape);
+                    isEnum = isEnumShape((found as RustItem).shape);
+                    break;
+                }
+            }
+            let rustPath = "crate::" + qualified + "::" + tail.join("::");
+            registry.insertType(key, new RegisteredType(key, ownerModule, name, canonical, rustPath, isValue, isEnum));
+        }
+    }
+    return registry;
+}
+
+export class PreparedWorkspace {
+    let moduleOrder: Array<String>;
+    let resolvedItems: Map<String, Array<RustItem>>;
+    let resolvedExternals: Map<String, Map<String, String>>;
+    let workspaceEnums: Map<String, EnumInfo>;
+    let localCanonical: Map<String, String>;
+    let registry: WorkspaceRegistry;
+    let preserved: Set<String>;
+
+    init(moduleOrder: Array<String>, resolvedItems: Map<String, Array<RustItem>>, resolvedExternals: Map<String, Map<String, String>>, workspaceEnums: Map<String, EnumInfo>, localCanonical: Map<String, String>, registry: WorkspaceRegistry, preserved: Set<String>) {
+        this.moduleOrder = moduleOrder;
+        this.resolvedItems = resolvedItems;
+        this.resolvedExternals = resolvedExternals;
+        this.workspaceEnums = workspaceEnums;
+        this.localCanonical = localCanonical;
+        this.registry = registry;
+        this.preserved = preserved;
+    }
+}
+
+fn prepareWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, externals: Map<String, Map<String, String>>, moduleCrates: Map<String, String>, state: AbiState): PreparedWorkspace {
+    let registry = buildRegistry(items, traits, moduleCrates);
+    setTypeIdentitys(state, registry.typeIdentities());
+    let resolvedItems = cloneItemsMap(items);
+    let resolvedExternals = cloneExternals(externals);
+    let moduleOrder = registry.moduleOrder(items);
+    let localNames = registry.canonicalByLocal();
+    let preserved = new Set<String>();
+    let workspaceEnums = new Map<String, EnumInfo>();
+    let valueNamesByModule = new Map<String, Set<String>>();
+    let oi = 0;
+    while oi < moduleOrder.length() {
+        let module = moduleOrder[oi];
+        oi = oi + 1;
+        let moduleItems = resolvedItems.get(module) as Array<RustItem>;
+        let nameCounts = new Map<String, Int>();
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            if item.reachable && isEnumShape(item.shape) {
+                let count = nameCounts.get(item.name) ?? 0;
+                nameCounts.set(item.name, count + 1);
+            }
+        }
+        let ji = 0;
+        while ji < moduleItems.length() {
+            let item = moduleItems[ji];
+            ji = ji + 1;
+            if !item.reachable || !isEnumShape(item.shape) {
+                continue;
+            }
+            let external = itemExternalCrate(item);
+            let crateName = crateNameOf(module, moduleCrates);
+            if external != null {
+                crateName = (external as String).replace("-", "_");
+            }
+            let prefix = canonicalTag(crateName);
+            let singleItem: Array<RustItem> = [item];
+            let enums = collectEnums(module, singleItem);
+            let ekeys = enums.sortedKeys();
+            let ei = 0;
+            while ei < ekeys.length() {
+                let info = enums.get(ekeys[ei]) as EnumInfo;
+                let canonical = prefix + info.rnxName;
+                canonicalizeEnumVariants(info, canonical, localNames, preserved);
+                if !workspaceEnums.has(canonical) {
+                    workspaceEnums.set(canonical, info);
+                }
+                let count = nameCounts.get(item.name) ?? 0;
+                if count == 1 {
+                    if !valueNamesByModule.has(module) {
+                        valueNamesByModule.set(module, new Set<String>());
+                    }
+                    (valueNamesByModule.get(module) as Set<String>).add(item.name);
+                }
+                ei = ei + 1;
+            }
+        }
+    }
+    let vkeys = valueNamesByModule.sortedKeys();
+    let vi = 0;
+    while vi < vkeys.length() {
+        registry.markValueEnums(vkeys[vi], valueNamesByModule.get(vkeys[vi]) as Set<String>);
+        vi = vi + 1;
+    }
+    let substitutionsByModule = new Map<String, Map<String, String>>();
+    let mi = 0;
+    while mi < moduleOrder.length() {
+        let module = moduleOrder[mi];
+        mi = mi + 1;
+        let moduleItems = resolvedItems.get(module) as Array<RustItem>;
+        let substitutions = registry.collectBorrows(module, moduleItems);
+        resolvedItems.set(module, applySubstitutions(moduleItems, substitutions));
+        let resolvedModuleItems = resolvedItems.get(module) as Array<RustItem>;
+        let visitedEnums = new Set<String>();
+        let progressed = true;
+        while progressed {
+            progressed = false;
+            let entries = registry.borrowedEntries(module);
+            let ei = 0;
+            while ei < entries.length() {
+                let entry = entries[ei];
+                ei = ei + 1;
+                if !entry.isEnum || !entry.isValue || entry.ownerModule == module {
+                    continue;
+                }
+                if visitedEnums.has(entry.name) {
+                    continue;
+                }
+                visitedEnums.add(entry.name);
+                progressed = true;
+                let info = workspaceEnums.get(entry.name);
+                if info == null {
+                    continue;
+                }
+                let infoEnum = info as EnumInfo;
+                let names = new Set<String>();
+                let vti = 0;
+                while vti < infoEnum.variants.length() {
+                    let fi = 0;
+                    while fi < infoEnum.variants[vti].fields.length() {
+                        collectTyLocalNames(infoEnum.variants[vti].fields[fi], names);
+                        fi = fi + 1;
+                    }
+                    vti = vti + 1;
+                }
+                let sorted = names.sortedValues();
+                let ni = 0;
+                while ni < sorted.length() {
+                    registry.borrowPayloadName(module, sorted[ni]);
+                    ni = ni + 1;
+                }
+            }
+        }
+        let targets: Array<DynTarget> = [];
+        let ti = 0;
+        while ti < resolvedModuleItems.length() {
+            let item = resolvedModuleItems[ti];
+            ti = ti + 1;
+            let sig = item.typedSignature;
+            if sig == null {
+                continue;
+            }
+            let sigVal = sig as FnSig;
+            let hasSelf = sigVal.params.length() != 0 && sigVal.params[0].name == "self";
+            let pi = 0;
+            while pi < sigVal.params.length() {
+                let paramName = sigVal.params[pi].name;
+                pi = pi + 1;
+                if hasStringIn(item.typeParams, paramName) || hasStringIn(item.fnTypeParams, paramName) {
+                    continue;
+                }
+                let traitNames = new Set<String>();
+                collectImplTraitNamesOf(sigVal.params[pi - 1].ty, traitNames);
+                if traitNames.len() != 0 {
+                    targets.push(new DynTarget(item.name, pi - 1, hasSelf));
+                }
+            }
+        }
+        let gi = 0;
+        while gi < targets.length() {
+            let target = targets[gi];
+            gi = gi + 1;
+            let hints = callSiteHintValuesOf(target.itemName, target.index, target.hasSelf, state);
+            let hkeys = hints.sortedValues();
+            let hi = 0;
+            while hi < hkeys.length() {
+                let parts = hkeys[hi].split("::");
+                registry.borrowPayloadName(module, parts[parts.length() - 1]);
+                hi = hi + 1;
+            }
+        }
+        extendExternals(resolvedExternals, module, registry.borrowedExternals(module));
+        substitutionsByModule.set(module, substitutions);
+    }
+    let si = 0;
+    while si < moduleOrder.length() {
+        let module = moduleOrder[si];
+        si = si + 1;
+        let entries = registry.borrowedEntries(module);
+        let substitutions = new Map<String, String>();
+        let subsGot = substitutionsByModule.get(module);
+        if subsGot != null {
+            substitutions = subsGot as Map<String, String>;
+        }
+        let moduleItems = resolvedItems.get(module) as Array<RustItem>;
+        let ei = 0;
+        while ei < entries.length() {
+            let entry = entries[ei];
+            ei = ei + 1;
+            if !entry.isValue || entry.isEnum || entry.ownerModule == module {
+                continue;
+            }
+            let preservedRouted: Array<String>? = null;
+            let mi2 = 0;
+            while mi2 < moduleItems.length() {
+                let item = moduleItems[mi2];
+                mi2 = mi2 + 1;
+                if itemExternalCrate(item) != null && item.name == entry.localName && item.routedPath.length() != 0 {
+                    preservedRouted = item.routedPath;
+                    break;
+                }
+            }
+            let kept: Array<RustItem> = [];
+            let ki = 0;
+            while ki < moduleItems.length() {
+                let item = moduleItems[ki];
+                ki = ki + 1;
+                if itemExternalCrate(item) != null && item.name == entry.localName {
+                    continue;
+                }
+                kept.push(item);
+            }
+            moduleItems = kept;
+            let hit = registry.canonicalItem(entry.name, items);
+            if hit == null {
+                continue;
+            }
+            let hitVal = hit as CanonicalHit;
+            let imported = cloneRustItem(hitVal.item);
+            if imported.routedPath.length() == 0 && preservedRouted != null {
+                imported.routedPath = preservedRouted;
+            }
+            imported.name = entry.name;
+            imported.path = [entry.name];
+            let borrowerRoot = firstSegment(module);
+            let ownerRoot = firstSegment(entry.ownerModule);
+            if ownerRoot != borrowerRoot && (imported.rustDefPath.length() == 0 || imported.rustDefPath[0] != EXTERNAL_PREFIX) {
+                let prefixParts: Array<String> = [];
+                if imported.rustDefPath.length() == 0 || imported.rustDefPath[0] != ownerRoot {
+                    prefixParts.push(ownerRoot);
+                }
+                prefixParts.push(EXTERNAL_PREFIX);
+                let rdi = 0;
+                while rdi < imported.rustDefPath.length() {
+                    prefixParts.push(imported.rustDefPath[rdi]);
+                    rdi = rdi + 1;
+                }
+                imported.rustDefPath = prefixParts;
+            }
+            let replaced = applySubstitutions([imported], substitutions);
+            moduleItems.push(replaced[0]);
+        }
+        resolvedItems.set(module, moduleItems);
+    }
+    let li = 0;
+    while li < moduleOrder.length() {
+        let module = moduleOrder[li];
+        li = li + 1;
+        let moduleItems = resolvedItems.get(module) as Array<RustItem>;
+        let substitutions = registry.collectBorrows(module, moduleItems);
+        resolvedItems.set(module, applySubstitutions(moduleItems, substitutions));
+        extendExternals(resolvedExternals, module, registry.borrowedExternals(module));
+    }
+    return new PreparedWorkspace(moduleOrder, resolvedItems, resolvedExternals, workspaceEnums, localNames, registry, preserved);
+}

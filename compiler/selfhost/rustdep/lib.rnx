@@ -422,6 +422,19 @@ export {
     generateWrappers
 } from "./rustdoc";
 export {
+    SymbolKey,
+    RegisteredType,
+    RegisteredTrait,
+    BorrowedType,
+    ValueAlias,
+    CanonicalHit,
+    PreparedWorkspace,
+    WorkspaceRegistry,
+    buildRegistry,
+    applySubstitutions,
+    prepareWorkspace
+} from "./registry";
+export {
     ValType,
     valTypeTag,
     valTypeInner,

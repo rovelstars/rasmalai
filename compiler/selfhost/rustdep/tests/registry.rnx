@@ -1,0 +1,532 @@
+//! Ported tests from `compiler/frontend/src/rustdep/registry.rs`
+//! (`#[cfg(test)]` workspace subset: registry build, canonical
+//! names, borrows, module order, substitution) plus the
+//! `prepare_workspace` chain fixture from `rustdoc.rs`. The
+//! external-path family tests (`promote_reexport`,
+//! `register_external_path`, config-evidence ownership, routed-path
+//! ownership) stay out with the external-item gate.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    EnumVariant,
+    EXTERNAL_PREFIX,
+    FnSig,
+    KEY_SEP,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitDef,
+    TypeShape,
+    makeRustItem,
+    tyEquals,
+    tyText
+} from "../types";
+import {
+    AbiState,
+    EnumInfo,
+    TypeIdentity
+} from "../abi";
+import {
+    applySubstitutions,
+    buildRegistry,
+    prepareWorkspace,
+    BorrowedType,
+    CanonicalHit,
+    RegisteredTrait,
+    RegisteredType
+} from "../registry";
+
+fn regItem(name: String, path: Array<String>, isValue: Bool): RustItem {
+    let it = makeRustItem(name, RustItemKind.Struct);
+    it.path = path;
+    it.reachable = true;
+    it.shape = TypeShape.Struct([], [], isValue);
+    return it;
+}
+
+fn fnItem(name: String, params: Array<NamedTy>, result: RnxTy?): RustItem {
+    let it = makeRustItem(name, RustItemKind.Function);
+    it.reachable = true;
+    it.typedSignature = new FnSig(params, result);
+    return it;
+}
+
+fn namedPath(parts: Array<String>): RnxTy {
+    return RnxTy.Named(parts, []);
+}
+
+fn valueStruct(name: String, module: String, fields: Array<NamedTy>): RustItem {
+    let it = makeRustItem(name, RustItemKind.Struct);
+    it.path = [name];
+    it.rustDefPath = [module, name];
+    it.reachable = true;
+    it.shape = TypeShape.Struct([], fields, true);
+    return it;
+}
+
+fn valueEnum(name: String, module: String, variants: Array<EnumVariant>): RustItem {
+    let it = makeRustItem(name, RustItemKind.Enum);
+    it.path = [name];
+    it.rustDefPath = [module, name];
+    it.reachable = true;
+    it.shape = TypeShape.Enum([], variants, new Map<String, Array<String>>());
+    return it;
+}
+
+fn extStruct(name: String, path: Array<String>, external: String): RustItem {
+    let it = regItem(name, path, false);
+    it.rustDefPath = [EXTERNAL_PREFIX, external, name];
+    return it;
+}
+
+fn traitDef(name: String): TraitDef {
+    let def = new TraitDef();
+    def.name = name;
+    def.path = [name];
+    def.rustPath = "crate::" + name;
+    return def;
+}
+
+fn crateMapAlphaBeta(): Map<String, String> {
+    let m = new Map<String, String>();
+    m.set("alpha", "alpha");
+    m.set("beta", "beta");
+    return m;
+}
+
+fn emptyTraits(): Map<String, Array<TraitDef>> {
+    return new Map<String, Array<TraitDef>>();
+}
+
+fn emptyExternals(): Map<String, Map<String, String>> {
+    return new Map<String, Map<String, String>>();
+}
+
+fn traitsOf(module: String, defs: Array<TraitDef>): Map<String, Array<TraitDef>> {
+    let m = new Map<String, Array<TraitDef>>();
+    m.set(module, defs);
+    return m;
+}
+
+fn findItem(items: Array<RustItem>, name: String): RustItem? {
+    let i = 0;
+    while i < items.length() {
+        if items[i].name == name {
+            return items[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn findBorrowed(entries: Array<BorrowedType>, name: String): BorrowedType? {
+    let i = 0;
+    while i < entries.length() {
+        if entries[i].name == name {
+            return entries[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn indexOfModule(order: Array<String>, module: String): Int {
+    let i = 0;
+    while i < order.length() {
+        if order[i] == module {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+test fn ownerModulesLowerBeforeTheirBorrowers() {
+    let borrower = fnItem("override_image", [new NamedTy("texture", namedPath(["wgpu", "texture", "TextureAspect"]))], null);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("vello", [borrower]);
+    items.set("wgpu", [regItem("TextureAspect", ["texture", "TextureAspect"], true)]);
+    let crates = new Map<String, String>();
+    crates.set("vello", "vello");
+    crates.set("wgpu", "wgpu");
+    let registry = buildRegistry(items, emptyTraits(), crates);
+    let order = registry.moduleOrder(items);
+    let wgpuIx = indexOfModule(order, "wgpu");
+    let velloIx = indexOfModule(order, "vello");
+    assert(wgpuIx != -1 && velloIx != -1 && wgpuIx < velloIx, "wgpu before vello: " + order.join(","));
+}
+
+test fn siblingOpaquePathsResolveToTheOwnerCanonicalName() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [regItem("Window", ["window", "Window"], false)]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    let resolved = registry.resolveNamed("beta", ["alpha", "window", "Window"]);
+    assert(resolved != null, "window resolves from beta");
+    assert((resolved as RegisteredType).canonicalName == "AlphaWindow", "canonical name");
+    assert((resolved as RegisteredType).rustPath == "crate::alpha::window::Window", "rust path");
+}
+
+test fn localNameBorrowNeverShadowsAnOwnedSameNamedType() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [regItem("Limits", ["Limits"], true)]);
+    items.set("beta", [regItem("Limits", ["Limits"], true)]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    assert(registry.borrowLocalName("alpha", "Limits") == null, "alpha owns Limits");
+    assert(registry.borrowLocalName("beta", "Limits") == null, "beta owns Limits");
+    assert(registry.borrowedEntries("alpha").length() == 0, "alpha borrows nothing");
+    assert(registry.borrowedEntries("beta").length() == 0, "beta borrows nothing");
+}
+
+test fn siblingTraitsResolveByCrateQualifiedName() {
+    let traits = traitsOf("alpha", [traitDef("ActivationHandler")]);
+    let registry = buildRegistry(new Map<String, Array<RustItem>>(), traits, crateMapAlphaBeta());
+    let resolved = registry.resolveTrait("ActivationHandler");
+    assert(resolved != null, "trait resolves");
+    assert((resolved as RegisteredTrait).canonicalName == "AlphaActivationHandler", "canonical name");
+    assert((resolved as RegisteredTrait).ownerModule == "alpha", "owner module");
+}
+
+test fn ambiguousTraitNamesStayUnresolved() {
+    let traits = new Map<String, Array<TraitDef>>();
+    traits.set("alpha", [traitDef("Handler")]);
+    traits.set("beta", [traitDef("Handler")]);
+    let registry = buildRegistry(new Map<String, Array<RustItem>>(), traits, crateMapAlphaBeta());
+    assert(registry.resolveTrait("Handler") == null, "ambiguous trait stays unresolved");
+}
+
+test fn borrowedTypesUseOwnerNamesAndAreCollisionSafe() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [regItem("Widget", ["Widget"], false)]);
+    items.set("beta", [regItem("Widget", ["Widget"], false)]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    let canonical = registry.borrow("beta", ["alpha", "Widget"]);
+    assert(canonical == "AlphaWidget", "borrow canonical name");
+    let externals = registry.borrowedExternals("beta");
+    let path = externals.get("AlphaWidget");
+    assert(path != null && (path as String) == "crate::alpha::Widget", "borrowed external path");
+    let info = registry.borrowedInfo("beta", "AlphaWidget");
+    assert(info != null && (info as BorrowedType).ownerModule == "alpha", "borrow owner");
+}
+
+test fn markedValueEnumsBorrowAsValuesAndUnmarkedStayOpaque() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [valueEnum("Event", "alpha", [new EnumVariant("Quit", [])])]);
+    let path = ["alpha", "Event"];
+
+    let opaque = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    assert(opaque.borrow("beta", path) == "AlphaEvent", "opaque borrow canonical");
+    let opaqueEntry = findBorrowed(opaque.borrowedEntries("beta"), "AlphaEvent");
+    assert(opaqueEntry != null && (opaqueEntry as BorrowedType).isEnum && !(opaqueEntry as BorrowedType).isValue, "unmarked enum stays opaque");
+    assert(opaque.borrowedExternals("beta").has("AlphaEvent"), "opaque enum is an external");
+
+    let shared = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    let names = new Set<String>();
+    names.add("Event");
+    shared.markValueEnums("alpha", names);
+    assert(shared.borrow("beta", path) == "AlphaEvent", "marked borrow canonical");
+    let sharedEntry = findBorrowed(shared.borrowedEntries("beta"), "AlphaEvent");
+    assert(sharedEntry != null && (sharedEntry as BorrowedType).isEnum && (sharedEntry as BorrowedType).isValue, "marked enum borrows as value");
+    assert(shared.borrowedExternals("beta").len() == 0, "value enum is not an external");
+}
+
+test fn localEnumNamesBorrowTheOwnerCanonicalName() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [valueEnum("Event", "alpha", [new EnumVariant("Quit", [])])]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    let names = new Set<String>();
+    names.add("Event");
+    registry.markValueEnums("alpha", names);
+    let raw = makeRustItem("raw", RustItemKind.Method);
+    raw.reachable = true;
+    raw.rustDefPath = [EXTERNAL_PREFIX, "alpha", "Event"];
+    raw.typedSignature = new FnSig([], namedPath(["Event"]));
+    let betaItems: Array<RustItem> = [raw];
+    let substitutions = registry.collectBorrows("beta", betaItems);
+    let resolvedItems = applySubstitutions(betaItems, substitutions);
+    let sig = (resolvedItems[0].typedSignature as FnSig);
+    assert(tyText(sig.result as RnxTy) == "AlphaEvent", "result rewritten to canonical name");
+    let entry = findBorrowed(registry.borrowedEntries("beta"), "AlphaEvent");
+    assert(entry != null && (entry as BorrowedType).isEnum && (entry as BorrowedType).isValue, "value enum borrow entry");
+}
+
+test fn valueStructsBorrowTheOwnerCanonicalNameWithoutBecomingOpaques() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [regItem("Box", ["Box"], true)]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    assert(registry.borrow("beta", ["alpha", "Box"]) == "AlphaBox", "borrow canonical");
+    assert(registry.borrowedExternals("beta").len() == 0, "value struct is not an external");
+    let hasValue = false;
+    let entries = registry.borrowedEntries("beta");
+    let i = 0;
+    while i < entries.length() {
+        if (entries[i] as BorrowedType).isValue {
+            hasValue = true;
+        }
+        i = i + 1;
+    }
+    assert(hasValue, "borrow entry is a value");
+}
+
+test fn signaturesRewriteSiblingPathsToCanonicalNames() {
+    let registryItems = new Map<String, Array<RustItem>>();
+    registryItems.set("alpha", [regItem("Window", ["window", "Window"], false)]);
+    let registry = buildRegistry(registryItems, emptyTraits(), crateMapAlphaBeta());
+    let processEvent = fnItem("process_event", [new NamedTy("window", namedPath(["alpha", "window", "Window"]))], null);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("beta", [processEvent]);
+    let moduleKeys = items.sortedKeys();
+    let mi = 0;
+    while mi < moduleKeys.length() {
+        let module = moduleKeys[mi];
+        mi = mi + 1;
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let substitutions = registry.collectBorrows(module, moduleItems);
+        items.set(module, applySubstitutions(moduleItems, substitutions));
+    }
+    let betaItems = items.get("beta") as Array<RustItem>;
+    let sig = (betaItems[0].typedSignature as FnSig);
+    assert(tyText(sig.params[0].ty) == "AlphaWindow", "param rewritten to canonical name");
+}
+
+test fn ownerRewritesToTheUniqueCanonicalName() {
+    let method = makeRustItem("process", RustItemKind.Method);
+    method.reachable = true;
+    method.owner = "Window";
+    let unique = new Map<String, String>();
+    unique.set(["alpha", "window", "Window"].join(KEY_SEP), "AlphaWindow");
+    let resolved = applySubstitutions([method], unique);
+    assert(resolved[0].owner == "AlphaWindow", "owner rewritten to unique canonical");
+
+    let ambiguous = makeRustItem("process", RustItemKind.Method);
+    ambiguous.reachable = true;
+    ambiguous.owner = "Window";
+    let subs = new Map<String, String>();
+    subs.set(["alpha", "Window"].join(KEY_SEP), "AlphaWindow");
+    subs.set(["beta", "Window"].join(KEY_SEP), "BetaWindow");
+    let kept = applySubstitutions([ambiguous], subs);
+    assert(kept[0].owner == "Window", "ambiguous owner stays");
+}
+
+test fn nestedStructFieldTypesFromAnUndeclaredCrateAreRegistered() {
+    let settings = regItem("Settings", ["Settings"], true);
+    settings.shape = TypeShape.Struct([], [new NamedTy("level", namedPath(["third", "Level"])), new NamedTy("cause", namedPath(["std", "io", "Error"]))], true);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [settings]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    let resolved = registry.resolveNamed("beta", ["third", "Level"]);
+    assert(resolved != null, "undeclared crate type registered");
+    assert((resolved as RegisteredType).canonicalName == "ThirdLevel", "canonical name");
+    assert((resolved as RegisteredType).ownerModule == "alpha", "owner module");
+    assert((resolved as RegisteredType).rustPath == "crate::third::Level", "rust path");
+    assert(registry.resolveNamed("beta", ["std", "io", "Error"]) == null, "std paths stay out");
+    assert(registry.borrow("beta", ["third", "Level"]) == "ThirdLevel", "borrow canonical");
+    let externals = registry.borrowedExternals("beta");
+    let path = externals.get("ThirdLevel");
+    assert(path != null && (path as String) == "crate::third::Level", "borrowed external path");
+}
+
+test fn crateLastSegmentIndexDisambiguatesAndRejectsAmbiguity() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [regItem("Window", ["window", "Window"], false), regItem("Widget", ["a", "Widget"], false), regItem("Widget", ["b", "Widget"], false)]);
+    items.set("beta", [regItem("Window", ["window", "Window"], false)]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    let unique = registry.resolveNamed("beta", ["alpha", "other", "Window"]);
+    assert(unique != null && (unique as RegisteredType).canonicalName == "AlphaWindow", "unique crate-last resolves");
+    assert((unique as RegisteredType).rustPath == "crate::alpha::window::Window", "unique crate-last path");
+    assert(registry.resolveNamed("beta", ["alpha", "other", "Widget"]) == null, "ambiguous crate-last rejects");
+}
+
+test fn ownerPathIndexPrecedesExactEntryOfAnotherOwner() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [regItem("Window", ["Window"], false)]);
+    items.set("beta", [regItem("Window", ["alpha", "Window"], false)]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    let own = registry.resolveNamed("beta", ["alpha", "Window"]);
+    assert(own != null && (own as RegisteredType).canonicalName == "BetaWindow", "owner-path index wins");
+    assert((own as RegisteredType).ownerModule == "beta", "owner-path owner");
+    let other = registry.resolveNamed("gamma", ["alpha", "Window"]);
+    assert(other != null && (other as RegisteredType).canonicalName == "AlphaWindow", "exact entry fallback");
+}
+
+test fn localNameIndexFirstDuplicateWinsAndAmbiguityRejects() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [regItem("Widget", ["a", "Widget"], false), regItem("Widget", ["b", "Widget"], false)]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    assert(registry.borrowLocalName("beta", "Widget") == "AlphaWidget", "first duplicate wins");
+    let borrowed = registry.borrowedInfo("beta", "AlphaWidget");
+    assert(borrowed != null && (borrowed as BorrowedType).rustPath == "crate::alpha::a::Widget", "borrow rust path");
+
+    let twoModules = new Map<String, Array<RustItem>>();
+    twoModules.set("alpha", [regItem("Widget", ["a", "Widget"], false)]);
+    twoModules.set("beta", [regItem("Widget", ["Widget"], false)]);
+    let registry2 = buildRegistry(twoModules, emptyTraits(), crateMapAlphaBeta());
+    assert(registry2.borrowLocalName("gamma", "Widget") == null, "cross-crate ambiguity rejects");
+    assert(registry2.borrowedEntries("gamma").length() == 0, "ambiguity borrows nothing");
+}
+
+test fn payloadNameIndexMatchesByCanonicalOrLocalName() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [regItem("Widget", ["Widget"], false), regItem("Box", ["Box"], true)]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    assert(registry.borrowPayloadName("beta", "Widget") == "AlphaWidget", "local payload name");
+    assert(registry.borrowPayloadName("gamma", "AlphaWidget") == "AlphaWidget", "canonical payload name");
+    assert(registry.borrowPayloadName("beta", "Box") == null, "value struct payload skipped");
+    assert(findBorrowed(registry.borrowedEntries("beta"), "AlphaBox") == null, "value struct not borrowed");
+
+    let twoModules = new Map<String, Array<RustItem>>();
+    twoModules.set("alpha", [regItem("Widget", ["Widget"], false)]);
+    twoModules.set("beta", [regItem("Widget", ["Widget"], false)]);
+    let registry2 = buildRegistry(twoModules, emptyTraits(), crateMapAlphaBeta());
+    assert(registry2.borrowPayloadName("gamma", "Widget") == null, "ambiguous local payload rejects");
+    assert(registry2.borrowPayloadName("gamma", "AlphaWidget") == "AlphaWidget", "canonical payload still resolves");
+
+    let dupes = new Map<String, Array<RustItem>>();
+    dupes.set("alpha", [regItem("Widget", ["a", "Widget"], false), regItem("Widget", ["b", "Widget"], false)]);
+    let registry3 = buildRegistry(dupes, emptyTraits(), crateMapAlphaBeta());
+    assert(registry3.borrowPayloadName("beta", "AlphaWidget") == "AlphaWidget", "canonical name over duplicates");
+    let borrowed = registry3.borrowedInfo("beta", "AlphaWidget");
+    assert(borrowed != null && (borrowed as BorrowedType).rustPath == "crate::alpha::a::Widget", "first duplicate path");
+}
+
+test fn differentPathIndexCoversOwnedAndBorrowedEntries() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [regItem("Limits", ["Limits"], true), regItem("Widget", ["Widget"], false)]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    assert(!registry.hasLocalTypeWithDifferentPath("alpha", "Limits", ["alpha", "Limits"]), "same path matches");
+    assert(registry.hasLocalTypeWithDifferentPath("alpha", "Limits", ["beta", "Limits"]), "different crate path differs");
+    assert(!registry.hasLocalTypeWithDifferentPath("beta", "Limits", ["alpha", "Limits"]), "no local Limits in beta");
+    assert(!registry.hasLocalTypeWithDifferentPath("alpha", "Limits", []), "empty path");
+
+    assert(registry.borrow("beta", ["alpha", "Widget"]) == "AlphaWidget", "widget borrow");
+    assert(!registry.hasLocalTypeWithDifferentPath("beta", "Widget", ["alpha", "Widget"]), "borrow matches path");
+    assert(registry.hasLocalTypeWithDifferentPath("beta", "Widget", ["alpha", "other", "Widget"]), "borrow path differs");
+}
+
+test fn canonicalIndexKeepsTheFirstDuplicateAndFallsBackForOtherMaps() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [extStruct("Widget", ["Widget"], "ext")]);
+    items.set("beta", [extStruct("Widget", ["other", "Widget"], "ext")]);
+    let registry = buildRegistry(items, emptyTraits(), crateMapAlphaBeta());
+    let hit = registry.canonicalItem("ExtWidget", items);
+    assert(hit != null, "canonical hit");
+    assert((hit as CanonicalHit).module == "alpha", "first duplicate wins");
+    assert((hit as CanonicalHit).item.path.join(",") == "Widget", "hit path");
+    assert(registry.canonicalItem("MissingWidget", items) == null, "missing canonical");
+    let otherItems = new Map<String, Array<RustItem>>();
+    otherItems.set("beta", [extStruct("Widget", ["other", "Widget"], "ext")]);
+    let fallback = registry.canonicalItem("ExtWidget", otherItems);
+    assert(fallback != null, "fallback hit");
+    assert((fallback as CanonicalHit).module == "beta", "fallback module");
+    assert((fallback as CanonicalHit).item.path.join(",") == "other,Widget", "fallback path");
+}
+
+test fn traitNameIndexDeduplicatesWithinACrateOnly() {
+    let traits = traitsOf("alpha", [traitDef("Handler"), traitDef("Handler")]);
+    let registry = buildRegistry(new Map<String, Array<RustItem>>(), traits, crateMapAlphaBeta());
+    let resolved = registry.resolveTrait("Handler");
+    assert(resolved != null && (resolved as RegisteredTrait).canonicalName == "AlphaHandler", "dedup within crate");
+    assert(registry.resolveTrait("Missing") == null, "missing trait");
+
+    let mixed = new Map<String, Array<TraitDef>>();
+    mixed.set("alpha", [traitDef("Handler"), traitDef("Other")]);
+    mixed.set("beta", [traitDef("Handler")]);
+    let registry2 = buildRegistry(new Map<String, Array<RustItem>>(), mixed, crateMapAlphaBeta());
+    assert(registry2.resolveTrait("Handler") == null, "cross-crate ambiguity");
+    let other = registry2.resolveTrait("Other");
+    assert(other != null && (other as RegisteredTrait).canonicalName == "AlphaOther", "unique trait resolves");
+}
+
+test fn borrowedStructNestedFieldTypesAreSeededIntoTheBorrower() {
+    let settings = valueStruct("Settings", "alpha", [new NamedTy("level", namedPath(["third", "Level"])), new NamedTy("count", RnxTy.I64)]);
+    let useSettings = fnItem("use_settings", [new NamedTy("settings", namedPath(["alpha", "Settings"]))], null);
+    let level = valueEnum("Level", "beta", [new EnumVariant("Quit", [])]);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [settings]);
+    items.set("beta", [level, useSettings]);
+    let state = new AbiState();
+    let prepared = prepareWorkspace(items, emptyTraits(), emptyExternals(), crateMapAlphaBeta(), state);
+    let betaExt = prepared.resolvedExternals.get("beta");
+    assert(betaExt != null, "beta externals present");
+    let thirdPath = (betaExt as Map<String, String>).get("ThirdLevel");
+    assert(thirdPath != null && (thirdPath as String) == "crate::third::Level", "chain external path");
+    let betaItems = prepared.resolvedItems.get("beta") as Array<RustItem>;
+    let imported = findItem(betaItems, "AlphaSettings");
+    assert(imported != null, "imported value struct present in beta");
+    let importedShape = (imported as RustItem).shape;
+    assert(importedShape != null, "imported shape present");
+    let importedShapeVal = importedShape as TypeShape;
+    switch importedShapeVal {
+        case.Struct(_, fields, _):
+        assert(fields.length() == 2, "imported field count");
+        assert(tyText(fields[0].ty) == "ThirdLevel", "nested field rewritten on the second borrow pass");
+        pass;
+        default: assert(false, "imported shape is a struct");
+    }
+    let entry = findBorrowed(prepared.registry.borrowedEntries("beta"), "ThirdLevel");
+    assert(entry != null, "chain borrow present");
+    assert(!(entry as BorrowedType).isValue && !(entry as BorrowedType).isEnum, "chain borrow is opaque");
+}
+
+test fn singleModuleWorkspacePreparesIdentityTrivially() {
+    let settings = valueStruct("Settings", "alpha", [new NamedTy("count", RnxTy.I64)]);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [settings]);
+    let crates = new Map<String, String>();
+    crates.set("alpha", "alpha");
+    let state = new AbiState();
+    let prepared = prepareWorkspace(items, emptyTraits(), emptyExternals(), crates, state);
+    assert(prepared.moduleOrder.length() == 1 && prepared.moduleOrder[0] == "alpha", "single module order");
+    let resolvedItems = prepared.resolvedItems.get("alpha") as Array<RustItem>;
+    assert(resolvedItems.length() == 1, "resolved item count");
+    let resolved = resolvedItems[0];
+    assert(resolved.name == "Settings" && resolved.kind == RustItemKind.Struct && resolved.reachable, "resolved scalars");
+    assert(resolved.path.join(",") == "Settings" && resolved.rustDefPath.join(",") == "alpha,Settings", "resolved paths");
+    let resolvedShape = resolved.shape;
+    assert(resolvedShape != null, "resolved shape present");
+    let resolvedShapeVal = resolvedShape as TypeShape;
+    switch resolvedShapeVal {
+        case.Struct(_, fields, allPublic):
+        assert(allPublic && fields.length() == 1, "resolved struct fields");
+        assert(tyEquals(fields[0].ty, RnxTy.I64), "resolved field type");
+        pass;
+        default: assert(false, "resolved shape kind");
+    }
+    assert(prepared.resolvedExternals.len() == 0, "no externals");
+    assert(prepared.preserved.len() == 0, "no preserved names");
+    assert(prepared.registry.borrowedEntries("alpha").length() == 0, "no borrows");
+    assert(prepared.workspaceEnums.len() == 0, "no workspace enums");
+    let canonical = prepared.localCanonical.get("Settings");
+    assert(canonical != null && (canonical as String) == "AlphaSettings", "local canonical map");
+    let identity = state.typeIdentities.get("Settings");
+    assert(identity != null && (identity as TypeIdentity).canonical == "AlphaSettings" && (identity as TypeIdentity).rustPath == "crate::alpha::Settings", "identity by local name");
+    let canonicalIdentity = state.typeIdentities.get("AlphaSettings");
+    assert(canonicalIdentity != null && (canonicalIdentity as TypeIdentity).rustPath == "crate::alpha::Settings", "identity by canonical name");
+}
+
+test fn workspaceEnumsCarryCanonicalNamesAndValueEnumBorrowsResolve() {
+    let settings = valueStruct("Settings", "alpha", [new NamedTy("count", RnxTy.I64)]);
+    let event = valueEnum("Event", "alpha", [new EnumVariant("Quit", []), new EnumVariant("Rgb", [namedPath(["Settings"])])]);
+    let raw = fnItem("raw", [], namedPath(["alpha", "Event"]));
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [settings, event]);
+    items.set("beta", [raw]);
+    let state = new AbiState();
+    let prepared = prepareWorkspace(items, emptyTraits(), emptyExternals(), crateMapAlphaBeta(), state);
+    assert(prepared.moduleOrder[0] == "alpha" && prepared.moduleOrder[1] == "beta", "owner lowers before borrower");
+    let enumInfo = prepared.workspaceEnums.get("AlphaEvent");
+    assert(enumInfo != null, "canonical workspace enum present");
+    let info = enumInfo as EnumInfo;
+    assert(info.variants.length() == 2, "variant count");
+    assert(tyText(info.variants[1].fields[0]) == "AlphaSettings", "payload canonicalized to owner name");
+    assert(prepared.preserved.has("AlphaSettings"), "canonicalized payload preserved");
+    let betaItems = prepared.resolvedItems.get("beta") as Array<RustItem>;
+    let sig = (betaItems[0].typedSignature as FnSig);
+    assert(tyText(sig.result as RnxTy) == "AlphaEvent", "result rewritten to canonical name");
+    let entry = findBorrowed(prepared.registry.borrowedEntries("beta"), "AlphaEvent");
+    assert(entry != null && (entry as BorrowedType).isEnum && (entry as BorrowedType).isValue, "value enum borrow");
+    let betaExt = prepared.resolvedExternals.get("beta");
+    assert(betaExt == null || (betaExt as Map<String, String>).len() == 0, "value enum borrow is not an external");
+}

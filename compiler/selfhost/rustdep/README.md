@@ -333,6 +333,16 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   `applyFullSurfaceFilter` and `textReferencesDropped`.
   String scans run over rnx string indices, which match the
   Rust byte offsets for every ASCII fixture.
+- `registry.rnx` - the `registry.rs` workspace subset and the
+  `rustdoc.rs` `prepare_workspace` pass: `WorkspaceRegistry`
+  (build, resolution, borrows, module order, canonical
+  indexes), the canonical-name and substitution helpers, and
+  the prepare pass (canonical enum names, borrow fixpoint,
+  borrowed value imports, second borrow pass). Inert until
+  the collect-path wiring lands (see Deviations).
+- `tests/registry.rnx` - the ported registry and prepare test
+  suite: the workspace-subset `registry.rs` tests plus the
+  `prepare_workspace` borrow-chain fixture.
 - `tests/validator.rnx` - the ported full-surface validator
   test suite: the `fullSurface*` fixture family ported 1:1
   from the oracle `full_surface_*` tests, plus the used-symbols
@@ -1648,8 +1658,11 @@ Deferred to later Phase 7 slices, with their tests:
   rewrite) is ported. The rest of the Category 3 surface stays
   deferred: the workspace emission wiring (the `emit_one_module`
   assembly around the ported `typeDeclarations` and `classDeclarations`),
-  the workspace-registry canonicalization and routing
-  that the selfhost config model does not carry, the lower-module
+  the workspace-registry wiring into the collect path
+  (`registry.rnx` lands the registry core and `prepareWorkspace`
+  inert; the external-path family, shared-arg harvest, seeded
+  bitflags, shared-struct collect, canonical struct aliases,
+  and field-path registration stay out with it), the lower-module
   collect-path upgrade call site that runs the pre-passes over the
   collected maps (`type_declarations` runs both pre-passes inside
   `typeDeclarations` itself with explicit twin-name state), and the
@@ -1950,8 +1963,8 @@ Deferred to later Phase 7 slices, with their tests:
   identity-prepare gate (single-owner types, no external
   items, no media modules, no main class, no native trace,
   no cross-module type references; each condition throws an
-  unsupported error naming it, because the workspace registry
-  canonicalization that handles those cases is not ported;
+  unsupported error naming it, because the ported registry core
+  and `prepareWorkspace` are not wired into the collect path;
   config opaque path, constructor, and method tables are one
   exception and flow per module into `collectOpaques` and
   `lowerItemsWithConfig` instead of throwing, and the
