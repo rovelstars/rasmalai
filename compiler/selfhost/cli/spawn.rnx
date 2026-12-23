@@ -29,6 +29,12 @@ import {
     MethodRef,
     lirTypeEq,
     lirTypeTag,
+    innerOf,
+    TAG_I64,
+    TAG_U64,
+    TAG_I8,
+    TAG_BOOL,
+    TAG_F64,
     TAG_OBJ,
     TAG_STR,
     TAG_ARRAY,
@@ -685,6 +691,30 @@ fn isSigBlockedTy(t: LirType): Bool {
     return isMultiSlotTy(t) || tag == TAG_ARRAY || tag == TAG_CLOSURE || tag == TAG_GENREF;
 }
 
+fn isScalarArrayTy(t: LirType): Bool {
+    if lirTypeTag(t) != TAG_ARRAY {
+        return false;
+    }
+    let tag = lirTypeTag(innerOf(t));
+    return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64;
+}
+
+fn scalarArrayLocal(f: Function, slot: Int): Bool {
+    let ty = localTy(f, slot);
+    return ty != null && isScalarArrayTy(ty as LirType);
+}
+
+fn hasArrayLocals(m: Module): Bool {
+    for f in m.functions {
+        for ty in f.locals {
+            if lirTypeTag(ty) == TAG_ARRAY {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn validSymbolName(name: String): Bool {
     if name.length() == 0 {
         return false;
@@ -716,6 +746,9 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         case.Copy(_, dst, src):
         let dt = localTy(f, dst);
         let st = localTy(f, src);
+        if !inDefer && dt != null && st != null && isScalarArrayTy(dt as LirType) && lirTypeEq(dt as LirType, st as LirType) {
+            return "";
+        }
         if dt != null && st != null && isHeapTy(dt as LirType) {
             return "Copy heap destination in fn " + f.name;
         }
@@ -759,17 +792,32 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         return "Range in fn " + f.name;
         case.Stride(_, _, _, _):
         return "Stride in fn " + f.name;
-        case.ArrayNew(_, _, _, _):
+        case.ArrayNew(_, dst, _, width):
+        if !inDefer && width == 8 && scalarArrayLocal(f, dst) {
+            return "";
+        }
         return "ArrayNew in fn " + f.name;
-        case.ArrayPush(_, _, _, _):
+        case.ArrayPush(_, arr, _, width):
+        if !inDefer && width == 8 && scalarArrayLocal(f, arr) {
+            return "";
+        }
         return "ArrayPush in fn " + f.name;
         case.ArrayPop(_, _, _):
         return "ArrayPop in fn " + f.name;
-        case.ArrayLen(_, _, _):
+        case.ArrayLen(_, _, arr):
+        if !inDefer && scalarArrayLocal(f, arr) {
+            return "";
+        }
         return "ArrayLen in fn " + f.name;
-        case.ArrayGet(_, _, _, _, _, _):
+        case.ArrayGet(_, _, arr, _, width, _):
+        if !inDefer && width == 8 && scalarArrayLocal(f, arr) {
+            return "";
+        }
         return "ArrayGet in fn " + f.name;
-        case.ArraySet(_, _, _, _, _, _):
+        case.ArraySet(_, arr, _, _, width, _):
+        if !inDefer && width == 8 && scalarArrayLocal(f, arr) {
+            return "";
+        }
         return "ArraySet in fn " + f.name;
         case.ObjNew(_, _, _, _):
         return "";
@@ -948,7 +996,7 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
     }
 }
 
-fn classifyModule(m: Module): String {
+fn classifyModuleShape(m: Module): String {
     let fi = 0;
     while fi < m.functions.length() {
         let f = m.functions[fi];
@@ -979,7 +1027,7 @@ fn classifyModule(m: Module): String {
         }
         ti = 0;
         while ti < f.locals.length() {
-            if isSigBlockedTy(f.locals[ti]) {
+            if isSigBlockedTy(f.locals[ti]) && !isScalarArrayTy(f.locals[ti]) {
                 return "unsupported local type in fn `" + f.name + "`";
             }
             ti = ti + 1;
@@ -1023,6 +1071,14 @@ fn classifyModule(m: Module): String {
     return "";
 }
 
+fn classifyModule(m: Module): String {
+    let reason = classifyModuleShape(m);
+    if reason.length() != 0 || !hasArrayLocals(m) {
+        return reason;
+    }
+    return emitEntryModule(m, m.functions[0].name).error;
+}
+
 fn publishStagedFile(stagedPath: String, destPath: String): Bool {
     let renamed = fs.rename(stagedPath, destPath);
     if renamed.isOk() {
@@ -1059,12 +1115,15 @@ fn attemptStagedBuild(entryPath: String, entryName: String, archivePath: String,
     if !pruneModuleToEntry(module, entryName) {
         return notAttempted();
     }
-    let deferReason = classifyModule(module);
+    let deferReason = classifyModuleShape(module);
     if deferReason.length() > 0 {
         return notAttempted();
     }
     let emitted = emitEntryModule(module, entryName);
     if !emitted.ok {
+        if hasArrayLocals(module) {
+            return notAttempted();
+        }
         let errText = emitted.error;
         if errText.startsWith("E108: ") {
             errText = errText.slice(6, errText.length());

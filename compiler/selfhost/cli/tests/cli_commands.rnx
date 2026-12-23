@@ -26,6 +26,7 @@ import {
     Instr,
     Terminator,
     LirType,
+    FloatKind,
     Lit,
     CallData,
     CallTarget,
@@ -352,6 +353,47 @@ test fn spawnClassificationAdmissibleAndDeferred() {
     assert(classifyModule(naked).indexOf("naked") >= 0, "naked deferred: " + classifyModule(naked));
 }
 
+fn handedArrayModule(elem: LirType, instrs: Array<Instr>): Module {
+    let blk = new Block(instrs, Terminator.Ret([2]));
+    let m = new Module();
+    m.functions.push(new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.Array(elem), LirType.Array(elem), LirType.I64], [blk]));
+    return m;
+}
+
+test fn spawnArrayClassificationUsesEmitterOwnershipProof() {
+    let sp = unknownSpan();
+    let valid: Array<Instr> = [
+        Instr.ArrayNew(sp, 0, 1, 8),
+        Instr.Const(sp, 2, Lit.Int(1)),
+        Instr.ArrayPush(sp, 0, 2, 8),
+        Instr.Copy(sp, 1, 0),
+        Instr.ArrayLen(sp, 2, 1),
+        Instr.Release(sp, 1, false)];
+        let good = classifyModule(handedArrayModule(LirType.I64, valid));
+        assert(good == "", "fresh array move admitted: " + good);
+        let heap = classifyModule(handedArrayModule(LirType.Str, valid));
+        assert(heap == "unsupported local type in fn `Main`", "heap element rejection: " + heap);
+        let nested = classifyModule(handedArrayModule(LirType.Array(LirType.I64), valid));
+        assert(nested == heap, "nested array rejection: " + nested);
+        let packed = classifyModule(handedArrayModule(LirType.F32(FloatKind.Strict), valid));
+        assert(packed == heap, "packed array rejection: " + packed);
+        let pop = classifyModule(handedArrayModule(LirType.I64, [Instr.ArrayNew(sp, 0, 1, 8), Instr.ArrayPop(sp, 2, 0)]));
+        assert(pop == "ArrayPop in fn Main", "array pop rejected: " + pop);
+        valid.push(Instr.ArrayLen(sp, 2, 0));
+        let readAfterMove = classifyModule(handedArrayModule(LirType.I64, valid));
+        assert(readAfterMove.indexOf("array move requires") >= 0, "live source rejects move: " + readAfterMove);
+
+        let escape = classifyModule(handedArrayModule(LirType.I64, [
+            Instr.ArrayNew(sp, 0, 0, 8),
+            Instr.Call(new CallData(sp, [], null, CallTarget.Builtin("consume"), [0])),
+            Instr.Const(sp, 2, Lit.Int(0))]));
+            assert(escape.indexOf("array slot use") >= 0, "array call rejected: " + escape);
+            let deferReason = classifyModule(handedArrayModule(LirType.I64, [
+                Instr.ArrayNew(sp, 0, 0, 8),
+                Instr.Defer(sp, [Instr.Const(sp, 2, Lit.Int(0))])]));
+                assert(deferReason.indexOf("array slot ownership through defers") >= 0, "array defer rejected: " + deferReason);
+}
+
 test fn spawnPruneToEntryRemapsCalls() {
     let helperBlk = new Block([Instr.Const(unknownSpan(), 0, Lit.Int(7))], Terminator.Ret([0]));
     let helper = new Function("helper", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.I64], [helperBlk]);
@@ -401,6 +443,26 @@ test fn spawnAdmittedFakeArchiveFailsVisible() {
     assert(out.stderr.indexOf("cc link failed") >= 0, "link failure named: " + out.stderr);
     assert(!fs.exists(reqPath), "admitted failure emits no seam request");
     assert(!fs.exists(dir + "/demo"), "failed link publishes nothing");
+}
+
+test fn spawnScalarArrayReachesLink() {
+    let dir = scratchDir("spawnarray");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    let values = [2, 3];\n    values.push(4);\n    values[1] = 5;\n    let i = 0;\n    let sum = 0;\n    while i < values.length \{ sum = sum + values[i]; i = i + 1; }\n    return sum - 11;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "array reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "array build emits no seam request");
+}
+
+test fn spawnHeapArrayKeepsCore1Seam() {
+    let dir = scratchDir("spawnheaparray");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    let values = [\"one\", \"two\"];\n    return values.length;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "heap array keeps seam: " + out.code.toString() + " " + out.stderr);
+    assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "heap array request keeps codegen shape");
 }
 
 test fn spawnCoverageDeferKeepsCore1Seam() {

@@ -208,8 +208,9 @@ and `Any` elements, including strings and nested arrays, stay loud
 until their load, replacement, and destructor paths are wired.
 Packed F32 elements, array copies without a fresh move, array calls
 and results, and functions combining arrays with defers stay loud.
-The staged CLI classifier still rejects array locals and array
-instructions before the module reaches the emitter.
+The staged CLI accepts these scalar-array local candidates and uses
+the emitter's ownership proof before assembling or linking them.
+Array signatures still use the host seam.
 
 ## Tests
 

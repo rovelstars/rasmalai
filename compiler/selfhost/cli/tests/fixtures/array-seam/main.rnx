@@ -1,0 +1,18 @@
+fn Main(): Int {
+    let row = [2, 3];
+    row.push(4);
+    row[1] = 5;
+    let column = [1, 1, 1];
+    let result = 0;
+    let i = 0;
+    while i < row.length {
+        result = result + row[i] * column[i];
+        i = i + 1;
+    }
+    return result;
+}
+
+fn HeapMain(): Int {
+    let values = ["one", "two"];
+    return values.length;
+}
