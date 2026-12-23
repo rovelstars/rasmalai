@@ -1548,6 +1548,55 @@ pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u64) {
     out.free();
 }
 
+fn str_from_buf(out: &mut ByteBuf) -> *mut u8 {
+    let made = alloc_str_bytes(out.as_slice());
+    out.free();
+    made
+}
+
+// Hosted rnx_any_to_str dispatch (native/string.rs) on this crate's
+// vocabulary: boxed scalar markers render directly, a boxed string
+// returns its retained payload, and every other word takes the walker
+// text the print_val pretty arm produces (no trailing newline).
+// Floats use the path-B Display rule above, not the hosted integral
+// .1 rule (the 10ci decision).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_any_to_str(any: u64) -> *mut u8 {
+    if let Some(addr) = any_box_addr(any) {
+        let payload = box_payload(addr);
+        match any & ANY_BOX_MASK {
+            ANY_BOX_INT => {
+                let mut out = ByteBuf::new();
+                dec_i64_into(&mut out, payload as i64);
+                return str_from_buf(&mut out);
+            }
+            ANY_BOX_BOOL => {
+                return alloc_str_bytes(if payload != 0 { b"true" } else { b"false" });
+            }
+            ANY_BOX_FLOAT => {
+                let mut out = ByteBuf::new();
+                float_into(&mut out, f64::from_bits(payload));
+                return str_from_buf(&mut out);
+            }
+            ANY_BOX_STR => {
+                if payload == 0 {
+                    return alloc_str_bytes(b"null");
+                }
+                retain(payload as *mut u8);
+                return payload as *mut u8;
+            }
+            _ => {}
+        }
+    }
+    let mut out = ByteBuf::new();
+    let mut walk = PrettyWalk {
+        stack: [0; 8],
+        len: 0,
+    };
+    walk.fmt_any(&mut out, any, 0);
+    str_from_buf(&mut out)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_alloc(size: u64, align: u64) -> *mut u8 {
     unsafe { alloc_bytes(size as usize, align as usize) }
@@ -1693,6 +1742,15 @@ pub unsafe extern "C" fn rnx_any_release(any: u64) {
         match kind {
             HEAP_ARRAY => release_array(ptr, 8, None),
             HEAP_STR => release_str(ptr),
+            HEAP_BOX => {
+                if release(ptr) {
+                    let ncaps = closure_box_ncaps(ptr);
+                    unsafe {
+                        closure_dtor(ptr as u64);
+                        free_bytes(ptr, closure_box_size(ncaps));
+                    }
+                }
+            }
             _ => {
                 if release(ptr) {
                     unsafe { rnx_free(ptr, 0) };
@@ -1913,6 +1971,20 @@ pub unsafe extern "C" fn rnx_string_char_code_at(s: *const u8, index: i64) -> i6
     }
 }
 
+// Closure boxes (hosted native/collections.rs layout): refcount u32 at
+// 0, fid at 8, ncaps at 16, captures (tag, val) pairs from 24, then one
+// 32-byte descriptor word quad per capture (size, dtor, elem_size,
+// elem_dtor), then a unique id word. Capture tags are the caller ABI
+// LLVM codegen emits for every target (hosted TAG_STR 3, TAG_CLOSURE 5,
+// TAG_OBJ 7, TAG_ARRAY 8, TAG_GENREF 9), not this crate's heap kinds.
+const CLOSURE_CAPTURE_BASE: usize = 24;
+const CAPTURE_TAG_STR: u64 = 3;
+const CAPTURE_TAG_CLOSURE: u64 = 5;
+const CAPTURE_TAG_OBJ: u64 = 7;
+const CAPTURE_TAG_ARRAY: u64 = 8;
+
+static mut NEXT_CLOSURE_ID: u64 = 1;
+
 const CLOSURE_CODE_CAP: usize = 256;
 static mut CLOSURE_CODE: [(u64, u64, bool); CLOSURE_CODE_CAP] = [(0, 0, false); CLOSURE_CODE_CAP];
 
@@ -1932,6 +2004,109 @@ pub unsafe extern "C" fn rnx_closure_register(fid: u64, addr: u64) {
     if let Some(entry) = free_at {
         *entry = (fid, addr, true);
     }
+}
+
+fn closure_box_size(ncaps: usize) -> usize {
+    32usize.wrapping_add(ncaps.wrapping_mul(48))
+}
+
+fn closure_box_ncaps(b: *const u8) -> usize {
+    read_u64(b, 16) as usize
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_closure_new(fid: u64, ncaps: u64) -> *mut u8 {
+    let ncaps = ncaps as usize;
+    let size = closure_box_size(ncaps);
+    let out = unsafe { alloc_bytes(size, 8) };
+    if out.is_null() {
+        return out;
+    }
+    unsafe { core::ptr::write_bytes(out, 0, size) };
+    write_u32(out, 0, 1);
+    write_u64(out, 8, fid);
+    write_u64(out, 16, ncaps as u64);
+    let cell = unsafe { &mut *core::ptr::addr_of_mut!(NEXT_CLOSURE_ID) };
+    let mut id = *cell;
+    if id == 0 {
+        id = 1;
+    }
+    *cell = id.wrapping_add(1);
+    if *cell == 0 {
+        *cell = 1;
+    }
+    write_u64(out, 24 + ncaps.wrapping_mul(48), id);
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_closure_set(
+    b: *mut u8,
+    idx: u64,
+    tag: u64,
+    val: u64,
+    size: u64,
+    dtor: *const u8,
+    elem_size: u64,
+    elem_dtor: *const u8,
+) {
+    if b.is_null() {
+        return;
+    }
+    let idx = idx as usize;
+    let base = CLOSURE_CAPTURE_BASE + idx.wrapping_mul(16);
+    let old_tag = read_u64(b, base);
+    if old_tag == CAPTURE_TAG_CLOSURE {
+        unsafe { rnx_closure_release(read_u64(b, base + 8) as *mut u8) };
+    }
+    if old_tag == CAPTURE_TAG_OBJ || old_tag == CAPTURE_TAG_ARRAY {
+        // Hosted releases through the stored descriptor dtor here.
+        // Product dtors do not match this crate's dtor shapes yet
+        // (10cm: uniform (i64)->i64 adapters are a separate slice),
+        // so the generic any release runs, as in rnx_closure_dtor.
+        unsafe { rnx_any_release(read_u64(b, base + 8)) };
+    }
+    write_u64(b, base, tag);
+    write_u64(b, base + 8, val);
+    if tag == CAPTURE_TAG_OBJ || tag == CAPTURE_TAG_ARRAY {
+        let ncaps = closure_box_ncaps(b);
+        let dbase = 24usize
+            .wrapping_add(ncaps.wrapping_mul(16))
+            .wrapping_add(idx.wrapping_mul(32));
+        write_u64(b, dbase, size);
+        write_u64(b, dbase + 8, dtor as u64);
+        write_u64(b, dbase + 16, elem_size);
+        write_u64(b, dbase + 24, elem_dtor as u64);
+    }
+}
+
+unsafe extern "C" fn closure_dtor(b: u64) -> u64 {
+    let b = b as *mut u8;
+    if !b.is_null() {
+        let ncaps = closure_box_ncaps(b);
+        for i in 0..ncaps {
+            let base = CLOSURE_CAPTURE_BASE + i.wrapping_mul(16);
+            let tag = read_u64(b, base);
+            let val = read_u64(b, base + 8);
+            if tag == CAPTURE_TAG_STR {
+                release_str(val as *mut u8);
+            } else if tag == CAPTURE_TAG_CLOSURE {
+                unsafe { rnx_closure_release(val as *mut u8) };
+            } else if tag == CAPTURE_TAG_OBJ || tag == CAPTURE_TAG_ARRAY {
+                unsafe { rnx_any_release(val) };
+            }
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_closure_release(b: *mut u8) {
+    if b.is_null() {
+        return;
+    }
+    let ncaps = closure_box_ncaps(b);
+    unsafe { rnx_release(b, closure_box_size(ncaps) as u64, Some(closure_dtor)) };
 }
 
 #[unsafe(no_mangle)]
@@ -1980,6 +2155,15 @@ pub unsafe extern "C" fn rnx_string_concat(a: *const u8, b: *const u8) -> *mut u
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_genref_invalidate(_ptr: u64) {}
+
+// No genref table on this heap and rnx_genref_create is absent, so no
+// linked product carries a live packed genref: every word the closure
+// dispatch thunks resolve here is dead or unknown, which hosted
+// answers with null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_genref_get_borrowed(_packed: u64) -> u64 {
+    0
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 {

@@ -35,6 +35,7 @@ pub const HEAP_ARRAY: u64 = 1;
 pub const HEAP_STR: u64 = 2;
 pub const HEAP_OBJ: u64 = 3;
 pub const HEAP_ENUM: u64 = 4;
+pub const HEAP_BOX: u64 = 5;
 
 const PAGE_SIZE: usize = 65536;
 const MIN_BLOCK: usize = 32;
