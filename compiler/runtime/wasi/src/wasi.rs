@@ -240,7 +240,28 @@ fn open_rights(dirfd: i32) -> u64 {
     rights
 }
 
+// Preview1 paths resolve relative to the preopen dirfd and hosts reject a
+// leading slash (Node answers ENOTCAPABLE), while canonicalize emits the
+// preopen-absolute leading-slash form and hosted paths may carry one or
+// more. Strip every leading slash here, at the syscall boundary only:
+// lib.rs checks and error texts keep the caller's original string, and a
+// symlink target is link content rather than a lookup, so it stays verbatim.
+fn sandbox_path(path: &[u8]) -> &[u8] {
+    let mut i = 0usize;
+    while i < path.len() && path[i] == b'/' {
+        i += 1;
+    }
+    if i == 0 {
+        path
+    } else if i == path.len() {
+        b"."
+    } else {
+        &path[i..]
+    }
+}
+
 pub fn open_path(path: &[u8], oflags: u16, fdflags: u16) -> Result<i32, i32> {
+    let path = sandbox_path(path);
     let dirfd = preopen_fd().ok_or(8)?;
     let rights = open_rights(dirfd);
     let mut opened = -1i32;
@@ -264,6 +285,7 @@ pub fn open_path(path: &[u8], oflags: u16, fdflags: u16) -> Result<i32, i32> {
 }
 
 pub fn open_dir_path(path: &[u8]) -> Result<i32, i32> {
+    let path = sandbox_path(path);
     let dirfd = preopen_fd().ok_or(8)?;
     let rights: u64 = 1 << 14; // FD_READDIR only: hosts reject dir opens carrying file rights with EISDIR
     let mut opened = -1i32;
@@ -298,6 +320,7 @@ pub fn readdir(fd: i32, cookie: u64, buf: &mut [u8]) -> Result<usize, i32> {
 }
 
 pub fn stat_path(path: &[u8], follow: bool) -> Result<Filestat, i32> {
+    let path = sandbox_path(path);
     let dirfd = preopen_fd().ok_or(8)?;
     let mut buf = Filestat {
         dev: 0,
@@ -323,6 +346,7 @@ pub fn stat_path(path: &[u8], follow: bool) -> Result<Filestat, i32> {
 }
 
 pub fn create_directory(path: &[u8]) -> Result<(), i32> {
+    let path = sandbox_path(path);
     let dirfd = preopen_fd().ok_or(8)?;
     let errno = unsafe { path_create_directory(dirfd, path.as_ptr(), path.len() as u32) };
     if errno == ERRNO_SUCCESS {
@@ -333,6 +357,7 @@ pub fn create_directory(path: &[u8]) -> Result<(), i32> {
 }
 
 pub fn remove_directory(path: &[u8]) -> Result<(), i32> {
+    let path = sandbox_path(path);
     let dirfd = preopen_fd().ok_or(8)?;
     let errno = unsafe { path_remove_directory(dirfd, path.as_ptr(), path.len() as u32) };
     if errno == ERRNO_SUCCESS {
@@ -343,6 +368,7 @@ pub fn remove_directory(path: &[u8]) -> Result<(), i32> {
 }
 
 pub fn unlink_file(path: &[u8]) -> Result<(), i32> {
+    let path = sandbox_path(path);
     let dirfd = preopen_fd().ok_or(8)?;
     let errno = unsafe { path_unlink_file(dirfd, path.as_ptr(), path.len() as u32) };
     if errno == ERRNO_SUCCESS {
@@ -353,6 +379,8 @@ pub fn unlink_file(path: &[u8]) -> Result<(), i32> {
 }
 
 pub fn rename_path(from: &[u8], to: &[u8]) -> Result<(), i32> {
+    let from = sandbox_path(from);
+    let to = sandbox_path(to);
     let dirfd = preopen_fd().ok_or(8)?;
     let errno = unsafe {
         path_rename(
@@ -372,6 +400,7 @@ pub fn rename_path(from: &[u8], to: &[u8]) -> Result<(), i32> {
 }
 
 pub fn symlink_path(target: &[u8], link: &[u8]) -> Result<(), i32> {
+    let link = sandbox_path(link);
     let dirfd = preopen_fd().ok_or(8)?;
     let errno = unsafe {
         path_symlink(
@@ -390,6 +419,7 @@ pub fn symlink_path(target: &[u8], link: &[u8]) -> Result<(), i32> {
 }
 
 pub fn readlink_path(path: &[u8], buf: &mut [u8]) -> Result<usize, i32> {
+    let path = sandbox_path(path);
     let dirfd = preopen_fd().ok_or(8)?;
     let mut nread = 0u32;
     let errno = unsafe {

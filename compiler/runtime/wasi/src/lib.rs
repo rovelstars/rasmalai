@@ -2307,7 +2307,9 @@ fn join_literal(base: &[u8], comp: &[u8]) -> ByteBuf {
 fn join_slash(base: &[u8], name: &[u8]) -> ByteBuf {
     let mut next = ByteBuf::new();
     next.push_slice(base);
-    next.push_slice(b"/");
+    if base != b"/" {
+        next.push_slice(b"/");
+    }
     next.push_slice(name);
     next
 }
