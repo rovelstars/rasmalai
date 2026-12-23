@@ -1,0 +1,1133 @@
+import fs from "@std/fs";
+import { Process } from "@std/process";
+import { Map } from "@std/collections";
+import {
+    buildGraph,
+    resolveGraph,
+    ModuleGraph
+} from "../modules/lib";
+import {
+    expandSyntax,
+    expandComptime,
+    MacroOptions,
+    stripTarget,
+    currentTargetFacts,
+    desugarModule
+} from "../desugar/lib";
+import { check } from "../semantic/lib";
+import { Diagnostic } from "../diagnostics/lib";
+import {
+    lowerModule,
+    verify,
+    optimizeLir,
+    Instr,
+    Terminator,
+    CallTarget,
+    LirType,
+    Module,
+    Function,
+    MethodRef,
+    lirTypeEq,
+    lirTypeTag,
+    TAG_OBJ,
+    TAG_STR,
+    TAG_ARRAY,
+    TAG_TUPLE,
+    TAG_RANGE,
+    TAG_VEC4F,
+    TAG_VEC4I,
+    TAG_CLOSURE,
+    TAG_GENREF,
+    TAG_ENUM,
+    TAG_POOL,
+    TAG_ERROR
+} from "../lir/lib";
+import { emitEntryModule } from "../codegen/lib";
+import {
+    resolveDriver,
+    ccStaticArgv,
+    someStr,
+    noStr,
+    DriverChoice
+} from "../linker/lib";
+import { CliOutcome } from "./seam";
+
+export class StagedBuild {
+    let attempted: Bool;
+    let outcome: CliOutcome;
+
+    init(attempted: Bool, outcome: CliOutcome) {
+        this.attempted = attempted;
+        this.outcome = outcome;
+    }
+}
+
+fn notAttempted(): StagedBuild {
+    return new StagedBuild(false, new CliOutcome(0, "", ""));
+}
+
+fn visibleFail(message: String): StagedBuild {
+    let text = message;
+    if !text.endsWith("\n") {
+        text = text + "\n";
+    }
+    return new StagedBuild(true, new CliOutcome(1, "", text));
+}
+
+fn hasDiagError(diags: Array<Diagnostic>): Bool {
+    let i = 0;
+    while i < diags.length() {
+        if !diags[i].code.isWarning() {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn parentDirOf(p: String): String {
+    let idx = -1;
+    let i = 0;
+    while i < p.length() {
+        if p.charCodeAt(i) == 47 {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if idx > 0 {
+        return p.slice(0, idx);
+    }
+    return ".";
+}
+
+fn lowerEntryModule(entryPath: String, entryName: String): Module? {
+    let g = buildGraph(entryPath);
+    if hasDiagError(g.errors) || g.graph == null {
+        return null;
+    }
+    let r = resolveGraph(g.graph as ModuleGraph);
+    if r.isErr() {
+        return null;
+    }
+    let ast = r.unwrap();
+    let opts = new MacroOptions(parentDirOf(entryPath));
+    if hasDiagError(expandSyntax(ast, opts)) {
+        return null;
+    }
+    if hasDiagError(expandComptime(ast, opts)) {
+        return null;
+    }
+    if hasDiagError(stripTarget(ast, currentTargetFacts())) {
+        return null;
+    }
+    if hasDiagError(desugarModule(ast)) {
+        return null;
+    }
+    if hasDiagError(check(ast)) {
+        return null;
+    }
+    let lowered = lowerModule(ast);
+    if lowered.hasErr {
+        return null;
+    }
+    let module = lowered.module;
+    optimizeLir(module, 1, entryName);
+    if hasDiagError(verify(module)) {
+        return null;
+    }
+    return module;
+}
+
+fn markFn(reach: Array<Bool>, stack: Array<Int>, id: Int) {
+    if id >= 0 && id < reach.length() && !reach[id] {
+        reach[id] = true;
+        stack.push(id);
+    }
+}
+
+fn markClassDtors(m: Module, reach: Array<Bool>, stack: Array<Int>, classId: Int) {
+    if classId < 0 || classId >= m.classes.length() {
+        return;
+    }
+    let cls = m.classes[classId];
+    let dtor = cls.dtorIdx();
+    if dtor >= 0 {
+        markFn(reach, stack, dtor);
+    }
+    let deinitId = cls.deinitIdx();
+    if deinitId >= 0 {
+        markFn(reach, stack, deinitId);
+    }
+}
+
+fn markInstrRefs(m: Module, reach: Array<Bool>, stack: Array<Int>, ins: Instr) {
+    switch ins {
+        case.Call(call):
+        switch call.target {
+            case.Fn(fid):
+            markFn(reach, stack, fid);
+            pass;
+            case.Method(_, mid):
+            markFn(reach, stack, mid);
+            pass;
+            case.Dyn(_, _):
+            pass;
+            case.Builtin(_):
+            pass;
+            case.Value(_):
+            pass;
+            case.Foreign(_, _):
+            pass;
+        }
+        pass;
+        case.ThreadSpawn(_, _, funcId, _, _):
+        if funcId != -1 {
+            markFn(reach, stack, funcId as Int);
+        }
+        pass;
+        case.PoolSubmit(_, _, funcId, _, _, _, _):
+        if funcId != -1 {
+            markFn(reach, stack, funcId as Int);
+        }
+        pass;
+        case.PoolParallelFor(_, _, funcId, _, _, _, _):
+        if funcId != -1 {
+            markFn(reach, stack, funcId as Int);
+        }
+        pass;
+        case.ClosureNew(_, _, funcId, _, _, _):
+        markFn(reach, stack, funcId);
+        pass;
+        case.ObjNew(_, _, classId, _):
+        markClassDtors(m, reach, stack, classId);
+        pass;
+        case.EnumNew(_, _, enumId, _, _):
+        if enumId >= 0 && enumId < m.enums.length() {
+            let d = m.enums[enumId].dtorIdx();
+            if d >= 0 {
+                markFn(reach, stack, d);
+            }
+        }
+        pass;
+        case.Defer(_, body):
+        let bi = 0;
+        while bi < body.length() {
+            markInstrRefs(m, reach, stack, body[bi]);
+            bi = bi + 1;
+        }
+        pass;
+        case.InlineAsm(data):
+        let oi = 0;
+        while oi < data.operands.length() {
+            let op = data.operands[oi];
+            switch op {
+                case.Sym(symName):
+                markFn(reach, stack, m.fnId(symName));
+                pass;
+                case.Reg(_, _, _, _, _):
+                pass;
+                case.Imm(_):
+                pass;
+                case.Mem(_):
+                pass;
+                case.Label(_):
+                pass;
+            }
+            oi = oi + 1;
+        }
+        pass;
+        case.Const(_, _, _):
+        pass;
+        case.Copy(_, _, _):
+        pass;
+        case.Cast(_, _, _):
+        pass;
+        case.Convert(_, _, _, _):
+        pass;
+        case.Arith(_, _, _, _, _, _):
+        pass;
+        case.Fma(_, _, _, _, _):
+        pass;
+        case.Cmp(_, _, _, _, _, _):
+        pass;
+        case.Not(_, _, _):
+        pass;
+        case.Neg(_, _, _, _):
+        pass;
+        case.Concat(_, _, _, _):
+        pass;
+        case.ToStr(_, _, _):
+        pass;
+        case.Range(_, _, _, _, _):
+        pass;
+        case.Stride(_, _, _, _):
+        pass;
+        case.ArrayNew(_, _, _, _):
+        pass;
+        case.ArrayPush(_, _, _, _):
+        pass;
+        case.ArrayPop(_, _, _):
+        pass;
+        case.ArrayLen(_, _, _):
+        pass;
+        case.ArrayGet(_, _, _, _, _, _):
+        pass;
+        case.ArraySet(_, _, _, _, _, _):
+        pass;
+        case.ObjNewArena(_, _, _, _, _):
+        pass;
+        case.StackAlloc(_, _, _, _):
+        pass;
+        case.EnumPayload(_, _, _, _):
+        pass;
+        case.EnumTag(_, _, _):
+        pass;
+        case.Extract(_, _, _, _, _):
+        pass;
+        case.AddrOf(_, _, _):
+        pass;
+        case.PtrLoad(_, _, _, _):
+        pass;
+        case.PtrStore(_, _, _, _):
+        pass;
+        case.RangeLo(_, _, _):
+        pass;
+        case.RangeHi(_, _, _):
+        pass;
+        case.RangeStep(_, _, _):
+        pass;
+        case.GetField(_, _, _, _):
+        pass;
+        case.GetFieldByName(_, _, _, _):
+        pass;
+        case.SetField(_, _, _, _):
+        pass;
+        case.SetFieldByName(_, _, _, _):
+        pass;
+        case.GenRefOf(_, _, _):
+        pass;
+        case.GenRefEmpty(_, _):
+        pass;
+        case.GenRefGet(_, _, _):
+        pass;
+        case.GenRefInvalidate(_, _):
+        pass;
+        case.ThreadJoin(_, _, _):
+        pass;
+        case.PoolInit(_, _, _, _):
+        pass;
+        case.PoolJoin(_, _):
+        pass;
+        case.PoolShutdown(_, _):
+        pass;
+        case.VecNew(_, _, _, _, _, _, _):
+        pass;
+        case.VecSplat(_, _, _, _):
+        pass;
+        case.VecExtract(_, _, _, _):
+        pass;
+        case.VecInsert(_, _, _, _, _):
+        pass;
+        case.VecArith(_, _, _, _, _, _):
+        pass;
+        case.VecUnary(_, _, _, _):
+        pass;
+        case.VecDot(_, _, _, _):
+        pass;
+        case.ReleaseField(_, _, _, _):
+        pass;
+        case.Retain(_, _, _):
+        pass;
+        case.Release(_, _, _):
+        pass;
+        case.ReleaseAs(_, _, _, _):
+        pass;
+        case.RunDefers(_, _):
+        pass;
+        case.Assert(_, _, _):
+        pass;
+        case.Panic(_, _):
+        pass;
+        case.StaticLoad(_, _, _):
+        pass;
+        case.StaticStore(_, _, _):
+        pass;
+        case.AsmLabel(_, _):
+        pass;
+    }
+}
+
+fn mappedId(mapArr: Array<Int>, id: Int): Int {
+    if id >= 0 && id < mapArr.length() {
+        return mapArr[id];
+    }
+    return -1;
+}
+
+fn remapInstr(ins: Instr, mapArr: Array<Int>): Instr {
+    switch ins {
+        case.Call(call):
+        switch call.target {
+            case.Fn(fid):
+            call.target = CallTarget.Fn(mappedId(mapArr, fid));
+            return ins;
+            case.Method(classId, mid):
+            call.target = CallTarget.Method(classId, mappedId(mapArr, mid));
+            return ins;
+            case.Dyn(_, _):
+            return ins;
+            case.Value(_):
+            return ins;
+            case.Builtin(_):
+            return ins;
+            case.Foreign(_, _):
+            return ins;
+        }
+        return ins;
+        case.ThreadSpawn(sp, dst, funcId, argLocal, extra):
+        let nf = funcId;
+        if funcId != -1 {
+            nf = mappedId(mapArr, funcId as Int);
+        }
+        return Instr.ThreadSpawn(sp, dst, nf, argLocal, extra);
+        case.PoolSubmit(sp, dst, funcId, poolLocal, argLocal, sizeLocal, extra):
+        let nf2 = funcId;
+        if funcId != -1 {
+            nf2 = mappedId(mapArr, funcId as Int);
+        }
+        return Instr.PoolSubmit(sp, dst, nf2, poolLocal, argLocal, sizeLocal, extra);
+        case.PoolParallelFor(sp, dst, funcId, poolLocal, lo, hi, argLocal):
+        let nf3 = funcId;
+        if funcId != -1 {
+            nf3 = mappedId(mapArr, funcId as Int);
+        }
+        return Instr.PoolParallelFor(sp, dst, nf3, poolLocal, lo, hi, argLocal);
+        case.ClosureNew(sp, dst, funcId, caps, decay, decayThis):
+        return Instr.ClosureNew(sp, dst, mappedId(mapArr, funcId), caps, decay, decayThis);
+        case.Defer(sp, body):
+        let newBody: Array<Instr> = [];
+        let bi = 0;
+        while bi < body.length() {
+            newBody.push(remapInstr(body[bi], mapArr));
+            bi = bi + 1;
+        }
+        return Instr.Defer(sp, newBody);
+        case.Const(_, _, _):
+        return ins;
+        case.Copy(_, _, _):
+        return ins;
+        case.Cast(_, _, _):
+        return ins;
+        case.Convert(_, _, _, _):
+        return ins;
+        case.Arith(_, _, _, _, _, _):
+        return ins;
+        case.Fma(_, _, _, _, _):
+        return ins;
+        case.Cmp(_, _, _, _, _, _):
+        return ins;
+        case.Not(_, _, _):
+        return ins;
+        case.Neg(_, _, _, _):
+        return ins;
+        case.Concat(_, _, _, _):
+        return ins;
+        case.ToStr(_, _, _):
+        return ins;
+        case.Range(_, _, _, _, _):
+        return ins;
+        case.Stride(_, _, _, _):
+        return ins;
+        case.ArrayNew(_, _, _, _):
+        return ins;
+        case.ArrayPush(_, _, _, _):
+        return ins;
+        case.ArrayPop(_, _, _):
+        return ins;
+        case.ArrayLen(_, _, _):
+        return ins;
+        case.ArrayGet(_, _, _, _, _, _):
+        return ins;
+        case.ArraySet(_, _, _, _, _, _):
+        return ins;
+        case.ObjNew(_, _, _, _):
+        return ins;
+        case.ObjNewArena(_, _, _, _, _):
+        return ins;
+        case.StackAlloc(_, _, _, _):
+        return ins;
+        case.EnumNew(_, _, _, _, _):
+        return ins;
+        case.EnumPayload(_, _, _, _):
+        return ins;
+        case.EnumTag(_, _, _):
+        return ins;
+        case.Extract(_, _, _, _, _):
+        return ins;
+        case.AddrOf(_, _, _):
+        return ins;
+        case.PtrLoad(_, _, _, _):
+        return ins;
+        case.PtrStore(_, _, _, _):
+        return ins;
+        case.RangeLo(_, _, _):
+        return ins;
+        case.RangeHi(_, _, _):
+        return ins;
+        case.RangeStep(_, _, _):
+        return ins;
+        case.GetField(_, _, _, _):
+        return ins;
+        case.GetFieldByName(_, _, _, _):
+        return ins;
+        case.SetField(_, _, _, _):
+        return ins;
+        case.SetFieldByName(_, _, _, _):
+        return ins;
+        case.GenRefOf(_, _, _):
+        return ins;
+        case.GenRefEmpty(_, _):
+        return ins;
+        case.GenRefGet(_, _, _):
+        return ins;
+        case.GenRefInvalidate(_, _):
+        return ins;
+        case.ThreadJoin(_, _, _):
+        return ins;
+        case.PoolInit(_, _, _, _):
+        return ins;
+        case.PoolJoin(_, _):
+        return ins;
+        case.PoolShutdown(_, _):
+        return ins;
+        case.VecNew(_, _, _, _, _, _, _):
+        return ins;
+        case.VecSplat(_, _, _, _):
+        return ins;
+        case.VecExtract(_, _, _, _):
+        return ins;
+        case.VecInsert(_, _, _, _, _):
+        return ins;
+        case.VecArith(_, _, _, _, _, _):
+        return ins;
+        case.VecUnary(_, _, _, _):
+        return ins;
+        case.VecDot(_, _, _, _):
+        return ins;
+        case.ReleaseField(_, _, _, _):
+        return ins;
+        case.Retain(_, _, _):
+        return ins;
+        case.Release(_, _, _):
+        return ins;
+        case.ReleaseAs(_, _, _, _):
+        return ins;
+        case.RunDefers(_, _):
+        return ins;
+        case.Assert(_, _, _):
+        return ins;
+        case.Panic(_, _):
+        return ins;
+        case.StaticLoad(_, _, _):
+        return ins;
+        case.StaticStore(_, _, _):
+        return ins;
+        case.InlineAsm(_):
+        return ins;
+        case.AsmLabel(_, _):
+        return ins;
+    }
+}
+
+fn pruneModuleToEntry(m: Module, entryName: String): Bool {
+    let entryId = m.fnId(entryName);
+    if entryId < 0 {
+        let scan = 0;
+        while scan < m.functions.length() {
+            if m.functions[scan].name == entryName {
+                entryId = scan;
+                break;
+            }
+            scan = scan + 1;
+        }
+    }
+    if entryId < 0 {
+        return false;
+    }
+    let reach: Array<Bool> = [];
+    let ri = 0;
+    while ri < m.functions.length() {
+        reach.push(false);
+        ri = ri + 1;
+    }
+    let stack: Array<Int> = [];
+    markFn(reach, stack, entryId);
+    let si = 0;
+    while si < stack.length() {
+        let fid = stack[si];
+        si = si + 1;
+        let f = m.functions[fid];
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let ii = 0;
+            while ii < f.blocks[bi].instrs.length() {
+                markInstrRefs(m, reach, stack, f.blocks[bi].instrs[ii]);
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+    }
+    let mapArr: Array<Int> = [];
+    let kept: Array<Function> = [];
+    let fi = 0;
+    while fi < m.functions.length() {
+        if reach[fi] {
+            mapArr.push(kept.length());
+            kept.push(m.functions[fi]);
+        } else {
+            mapArr.push(-1);
+        }
+        fi = fi + 1;
+    }
+    let gi = 0;
+    while gi < kept.length() {
+        let gf = kept[gi];
+        let bi = 0;
+        while bi < gf.blocks.length() {
+            let ii = 0;
+            while ii < gf.blocks[bi].instrs.length() {
+                gf.blocks[bi].instrs[ii] = remapInstr(gf.blocks[bi].instrs[ii], mapArr);
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        gi = gi + 1;
+    }
+    m.functions = kept;
+    let ci = 0;
+    while ci < m.classes.length() {
+        let cls = m.classes[ci];
+        let keys = cls.methods.sortedKeys();
+        let ki = 0;
+        while ki < keys.length() {
+            let mr = cls.methods.get(keys[ki]);
+            if mr != null {
+                (mr as MethodRef).id = mappedId(mapArr, (mr as MethodRef).id);
+            }
+            ki = ki + 1;
+        }
+        cls.dtor = remapNullable(mapArr, cls.dtorIdx());
+        cls.dtorSentinel = cls.dtorIdx() >= 0? cls.dtorIdx(): -1;
+        cls.deinitFn = remapNullable(mapArr, cls.deinitIdx());
+        cls.deinitSentinel = cls.deinitIdx() >= 0? cls.deinitIdx(): -1;
+        ci = ci + 1;
+    }
+    let ei = 0;
+    while ei < m.enums.length() {
+        let en = m.enums[ei];
+        en.dtor = remapNullable(mapArr, en.dtorIdx());
+        en.dtorSentinel = en.dtorIdx() >= 0? en.dtorIdx(): -1;
+        ei = ei + 1;
+    }
+    let dkeys = m.arrayDtors.sortedKeys();
+    let di = 0;
+    while di < dkeys.length() {
+        let v = m.arrayDtors.get(dkeys[di]);
+        if v != null {
+            m.arrayDtors.set(dkeys[di], mappedId(mapArr, v as Int));
+        }
+        di = di + 1;
+    }
+    m.fnIndex = newFnIndex(kept);
+    return true;
+}
+
+fn remapNullable(mapArr: Array<Int>, id: Int): Int? {
+    if id < 0 {
+        return null;
+    }
+    let mapped = mappedId(mapArr, id);
+    if mapped < 0 {
+        return null;
+    }
+    return mapped;
+}
+
+fn newFnIndex(kept: Array<Function>): Map<String, Int> {
+    let index = new Map<String, Int>();
+    let i = 0;
+    while i < kept.length() {
+        index.set(kept[i].name, i);
+        i = i + 1;
+    }
+    return index;
+}
+
+fn localTy(f: Function, idx: Int): LirType? {
+    if idx < 0 || idx >= f.locals.length() {
+        return null;
+    }
+    return f.locals[idx];
+}
+
+fn isMultiSlotTy(t: LirType): Bool {
+    let tag = lirTypeTag(t);
+    return tag == TAG_TUPLE || tag == TAG_RANGE || tag == TAG_VEC4F || tag == TAG_VEC4I;
+}
+
+fn isHeapTy(t: LirType): Bool {
+    let tag = lirTypeTag(t);
+    return tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_CLOSURE || tag == TAG_GENREF || tag == TAG_POOL || tag == TAG_TUPLE || tag == TAG_RANGE || tag == TAG_VEC4F || tag == TAG_VEC4I || tag == TAG_ERROR;
+}
+
+fn isSigBlockedTy(t: LirType): Bool {
+    let tag = lirTypeTag(t);
+    return isMultiSlotTy(t) || tag == TAG_ARRAY || tag == TAG_CLOSURE || tag == TAG_GENREF;
+}
+
+fn validSymbolName(name: String): Bool {
+    if name.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn heapLocal(f: Function, idx: Int): Bool {
+    let t = localTy(f, idx);
+    if t == null {
+        return false;
+    }
+    return isHeapTy(t as LirType);
+}
+
+fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
+    switch ins {
+        case.Const(_, _, _):
+        return "";
+        case.Copy(_, dst, src):
+        let dt = localTy(f, dst);
+        let st = localTy(f, src);
+        if dt != null && st != null && isHeapTy(dt as LirType) {
+            return "Copy heap destination in fn " + f.name;
+        }
+        if dt != null && st != null && isHeapTy(st as LirType) {
+            return "Copy heap source in fn " + f.name;
+        }
+        if dt != null && st != null && !lirTypeEq(dt as LirType, st as LirType) {
+            return "Copy mixed-width in fn " + f.name;
+        }
+        return "";
+        case.Cast(_, dst, src):
+        let dt2 = localTy(f, dst);
+        let st2 = localTy(f, src);
+        if dt2 != null && st2 != null && isHeapTy(dt2 as LirType) {
+            return "Cast heap destination in fn " + f.name;
+        }
+        if dt2 != null && st2 != null && isHeapTy(st2 as LirType) {
+            return "Cast heap source in fn " + f.name;
+        }
+        if dt2 != null && st2 != null && !lirTypeEq(dt2 as LirType, st2 as LirType) {
+            return "Cast mixed-width in fn " + f.name;
+        }
+        return "";
+        case.Convert(_, _, _, _):
+        return "";
+        case.Arith(_, _, _, _, _, _):
+        return "";
+        case.Fma(_, _, _, _, _):
+        return "";
+        case.Cmp(_, _, _, _, _, _):
+        return "";
+        case.Not(_, _, _):
+        return "";
+        case.Neg(_, _, _, _):
+        return "";
+        case.Concat(_, _, _, _):
+        return "";
+        case.ToStr(_, _, _):
+        return "";
+        case.Range(_, _, _, _, _):
+        return "Range in fn " + f.name;
+        case.Stride(_, _, _, _):
+        return "Stride in fn " + f.name;
+        case.ArrayNew(_, _, _, _):
+        return "ArrayNew in fn " + f.name;
+        case.ArrayPush(_, _, _, _):
+        return "ArrayPush in fn " + f.name;
+        case.ArrayPop(_, _, _):
+        return "ArrayPop in fn " + f.name;
+        case.ArrayLen(_, _, _):
+        return "ArrayLen in fn " + f.name;
+        case.ArrayGet(_, _, _, _, _, _):
+        return "ArrayGet in fn " + f.name;
+        case.ArraySet(_, _, _, _, _, _):
+        return "ArraySet in fn " + f.name;
+        case.ObjNew(_, _, _, _):
+        return "";
+        case.ObjNewArena(_, _, _, _, _):
+        return "ObjNewArena in fn " + f.name;
+        case.StackAlloc(_, _, _, _):
+        return "StackAlloc in fn " + f.name;
+        case.EnumNew(_, _, _, _, _):
+        return "EnumNew in fn " + f.name;
+        case.EnumPayload(_, dst, _, _):
+        if heapLocal(f, dst) {
+            return "EnumPayload heap destination in fn " + f.name;
+        }
+        return "";
+        case.EnumTag(_, _, _):
+        return "";
+        case.Extract(_, _, _, _, _):
+        return "Extract in fn " + f.name;
+        case.AddrOf(_, _, _):
+        return "";
+        case.PtrLoad(_, _, _, volatileFlag):
+        if volatileFlag {
+            return "PtrLoad volatile in fn " + f.name;
+        }
+        return "";
+        case.PtrStore(_, _, _, volatileFlag):
+        if volatileFlag {
+            return "PtrStore volatile in fn " + f.name;
+        }
+        return "";
+        case.RangeLo(_, _, _):
+        return "RangeLo in fn " + f.name;
+        case.RangeHi(_, _, _):
+        return "RangeHi in fn " + f.name;
+        case.RangeStep(_, _, _):
+        return "RangeStep in fn " + f.name;
+        case.GetField(_, dst, _, _):
+        if heapLocal(f, dst) {
+            return "GetField heap destination in fn " + f.name;
+        }
+        return "";
+        case.GetFieldByName(_, dst, _, _):
+        if heapLocal(f, dst) {
+            return "GetFieldByName heap destination in fn " + f.name;
+        }
+        return "";
+        case.SetField(_, _, _, value):
+        if heapLocal(f, value) {
+            return "SetField heap value in fn " + f.name;
+        }
+        return "";
+        case.SetFieldByName(_, _, _, value):
+        if heapLocal(f, value) {
+            return "SetFieldByName heap value in fn " + f.name;
+        }
+        return "";
+        case.ClosureNew(_, _, _, _, _, _):
+        return "ClosureNew in fn " + f.name;
+        case.Call(call):
+        if call.dsts.length() > 1 {
+            return "Call multi-dst in fn " + f.name;
+        }
+        let throwing = call.err != null || call.errSentinel >= 0;
+        if inDefer && throwing {
+            return "Call throwing in defer body in fn " + f.name;
+        }
+        switch call.target {
+            case.Fn(_):
+            pass;
+            case.Method(_, _):
+            pass;
+            case.Builtin(name):
+            if !validSymbolName(name) {
+                return "Call Builtin non-plain symbol `" + name + "` in fn " + f.name;
+            }
+            if throwing {
+                return "Call throwing builtin in fn " + f.name;
+            }
+            pass;
+            case.Dyn(_, _):
+            return "Call Dyn in fn " + f.name;
+            case.Value(_):
+            return "Call Value in fn " + f.name;
+            case.Foreign(_, _):
+            return "Call Foreign in fn " + f.name;
+        }
+        let di = 0;
+        while di < call.dsts.length() {
+            if heapLocal(f, call.dsts[di]) {
+                return "Call heap result in fn " + f.name;
+            }
+            di = di + 1;
+        }
+        if throwing {
+            let ai = 0;
+            while ai < call.args.length() {
+                if heapLocal(f, call.args[ai]) {
+                    return "Call throwing heap arg in fn " + f.name;
+                }
+                let at = localTy(f, call.args[ai]);
+                if at != null && isMultiSlotTy(at as LirType) {
+                    return "Call throwing multi-slot arg in fn " + f.name;
+                }
+                ai = ai + 1;
+            }
+        }
+        return "";
+        case.GenRefOf(_, _, _):
+        return "GenRefOf in fn " + f.name;
+        case.GenRefEmpty(_, _):
+        return "GenRefEmpty in fn " + f.name;
+        case.GenRefGet(_, _, _):
+        return "GenRefGet in fn " + f.name;
+        case.GenRefInvalidate(_, _):
+        return "GenRefInvalidate in fn " + f.name;
+        case.ThreadSpawn(_, _, _, _, _):
+        return "ThreadSpawn in fn " + f.name;
+        case.ThreadJoin(_, _, _):
+        return "ThreadJoin in fn " + f.name;
+        case.PoolInit(_, _, _, _):
+        return "PoolInit in fn " + f.name;
+        case.PoolSubmit(_, _, _, _, _, _, _):
+        return "PoolSubmit in fn " + f.name;
+        case.PoolParallelFor(_, _, _, _, _, _, _):
+        return "PoolParallelFor in fn " + f.name;
+        case.PoolJoin(_, _):
+        return "PoolJoin in fn " + f.name;
+        case.PoolShutdown(_, _):
+        return "PoolShutdown in fn " + f.name;
+        case.VecNew(_, _, _, _, _, _, _):
+        return "VecNew in fn " + f.name;
+        case.VecSplat(_, _, _, _):
+        return "VecSplat in fn " + f.name;
+        case.VecExtract(_, _, _, _):
+        return "VecExtract in fn " + f.name;
+        case.VecInsert(_, _, _, _, _):
+        return "VecInsert in fn " + f.name;
+        case.VecArith(_, _, _, _, _, _):
+        return "VecArith in fn " + f.name;
+        case.VecUnary(_, _, _, _):
+        return "VecUnary in fn " + f.name;
+        case.VecDot(_, _, _, _):
+        return "VecDot in fn " + f.name;
+        case.ReleaseField(_, _, _, _):
+        return "ReleaseField in fn " + f.name;
+        case.Retain(_, _, _):
+        return "Retain in fn " + f.name;
+        case.Release(_, _, _):
+        return "";
+        case.ReleaseAs(_, _, _, _):
+        return "ReleaseAs in fn " + f.name;
+        case.Defer(_, body):
+        let bi = 0;
+        while bi < body.length() {
+            let br = classifyInstr(f, body[bi], true);
+            if br.length() > 0 {
+                return br;
+            }
+            bi = bi + 1;
+        }
+        return "";
+        case.RunDefers(_, _):
+        return "";
+        case.Assert(_, _, _):
+        return "Assert in fn " + f.name;
+        case.Panic(_, _):
+        return "Panic in fn " + f.name;
+        case.StaticLoad(_, _, _):
+        return "";
+        case.StaticStore(_, _, _):
+        return "";
+        case.InlineAsm(_):
+        return "InlineAsm in fn " + f.name;
+        case.AsmLabel(_, _):
+        return "";
+    }
+}
+
+fn classifyModule(m: Module): String {
+    let fi = 0;
+    while fi < m.functions.length() {
+        let f = m.functions[fi];
+        if f.naked {
+            return "naked fn `" + f.name + "`";
+        }
+        if f.targetFeatures.length() > 0 {
+            return "target features on fn `" + f.name + "`";
+        }
+        let sigTypes: Array<LirType> = [];
+        let pi = 0;
+        while pi < f.params.length() {
+            sigTypes.push(f.params[pi]);
+            pi = pi + 1;
+        }
+        pi = 0;
+        while pi < f.sigParams.length() {
+            sigTypes.push(f.sigParams[pi]);
+            pi = pi + 1;
+        }
+        sigTypes.push(f.ret);
+        let ti = 0;
+        while ti < sigTypes.length() {
+            if isSigBlockedTy(sigTypes[ti]) {
+                return "unsupported signature type in fn `" + f.name + "`";
+            }
+            ti = ti + 1;
+        }
+        ti = 0;
+        while ti < f.locals.length() {
+            if isSigBlockedTy(f.locals[ti]) {
+                return "unsupported local type in fn `" + f.name + "`";
+            }
+            ti = ti + 1;
+        }
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let blk = f.blocks[bi];
+            let ii = 0;
+            while ii < blk.instrs.length() {
+                let reason = classifyInstr(f, blk.instrs[ii], false);
+                if reason.length() > 0 {
+                    return reason;
+                }
+                ii = ii + 1;
+            }
+            switch blk.term {
+                case.Ret(vals):
+                if vals.length() > 1 {
+                    return "Ret multi-slot in fn `" + f.name + "`";
+                }
+                pass;
+                case.Br(_):
+                pass;
+                case.BrIf(_, _, _, _):
+                pass;
+                case.BrErr(_, _, _, _, _, _):
+                pass;
+                case.Switch(_, _, _, _):
+                pass;
+                case.Throw(_, _, _):
+                pass;
+                case.Rethrow(_, _, _, _):
+                pass;
+                case.Unreachable(_):
+                pass;
+            }
+            bi = bi + 1;
+        }
+        fi = fi + 1;
+    }
+    return "";
+}
+
+fn publishStagedFile(stagedPath: String, destPath: String): Bool {
+    let renamed = fs.rename(stagedPath, destPath);
+    if renamed.isOk() {
+        return true;
+    }
+    let copied = fs.copy(stagedPath, destPath, .Overwrite);
+    if copied.isErr() {
+        return false;
+    }
+    let removed = fs.remove(stagedPath);
+    return removed.isOk();
+}
+
+fn joinScratch(dir: String, name: String): String {
+    if dir.endsWith("/") {
+        return dir + name;
+    }
+    return dir + "/" + name;
+}
+
+fn ccFailureText(prefix: String, stderrText: String, code: Int): String {
+    if stderrText.length() > 0 {
+        return prefix + stderrText;
+    }
+    return prefix + "cc exited " + code.toString() + " with no diagnostics\n";
+}
+
+fn attemptStagedBuild(entryPath: String, entryName: String, archivePath: String, scratchDir: String, stagedExePath: String, destPath: String, publish: Bool, release: Bool, runArgs: Array<String>, isRun: Bool): StagedBuild {
+    let moduleNullable = lowerEntryModule(entryPath, entryName);
+    if moduleNullable == null {
+        return notAttempted();
+    }
+    let module = moduleNullable as Module;
+    if !pruneModuleToEntry(module, entryName) {
+        return notAttempted();
+    }
+    let deferReason = classifyModule(module);
+    if deferReason.length() > 0 {
+        return notAttempted();
+    }
+    let emitted = emitEntryModule(module, entryName);
+    if !emitted.ok {
+        let errText = emitted.error;
+        if errText.startsWith("E108: ") {
+            errText = errText.slice(6, errText.length());
+        }
+        return visibleFail("error[E108]: " + errText);
+    }
+    let mk = fs.mkdirAll(scratchDir);
+    if mk.isErr() {
+        return visibleFail("error: cannot create selfhost scratch directory `" + scratchDir + "`\n");
+    }
+    let stem = stagedExePath;
+    let slash = -1;
+    let si = 0;
+    while si < stem.length() {
+        if stem.charCodeAt(si) == 47 {
+            slash = si;
+        }
+        si = si + 1;
+    }
+    let base = slash >= 0? stem.slice(slash + 1, stem.length()): stem;
+    let asmPath = joinScratch(scratchDir, base + ".s");
+    let objPath = joinScratch(scratchDir, base + ".o");
+    let written = fs.writeText(asmPath, emitted.text, .Overwrite);
+    if written.isErr() {
+        return visibleFail("error: cannot write staged assembly `" + asmPath + "`\n");
+    }
+    let compileRun = Process.run("cc", ["-c", asmPath, "-o", objPath]);
+    if compileRun.exitCode != 0 {
+        return visibleFail(ccFailureText("error: cc -c failed: ", compileRun.stderrText(), compileRun.exitCode));
+    }
+    let choiceOutcome = resolveDriverOutcome();
+    if choiceOutcome == null {
+        return visibleFail("error: linker: no C driver found: install gcc or clang\n");
+    }
+    let choice = choiceOutcome as DriverChoice;
+    let linkArgv = ccStaticArgv(choice, [objPath, archivePath], release, [], stagedExePath);
+    let linkTail: Array<String> = [];
+    let li = 1;
+    while li < linkArgv.length() {
+        linkTail.push(linkArgv[li]);
+        li = li + 1;
+    }
+    let linkRun = Process.run(linkArgv[0], linkTail);
+    if linkRun.exitCode != 0 {
+        return visibleFail(ccFailureText("error: cc link failed: ", linkRun.stderrText(), linkRun.exitCode));
+    }
+    if publish {
+        if !publishStagedFile(stagedExePath, destPath) {
+            return visibleFail("error: cannot publish staged executable to `" + destPath + "`\n");
+        }
+        return new StagedBuild(true, new CliOutcome(0, "", ""));
+    }
+    if isRun {
+        let child = Process.run(stagedExePath, runArgs);
+        return new StagedBuild(true, new CliOutcome(child.exitCode, child.stdoutText(), child.stderrText()));
+    }
+    return new StagedBuild(true, new CliOutcome(0, "", ""));
+}
+
+fn resolveDriverOutcome(): DriverChoice? {
+    try {
+        return resolveDriver(someStr("system"), noStr(), noStr(), "linux", ["cc"], noStr());
+    } catch (err) {
+        return null;
+    }
+}

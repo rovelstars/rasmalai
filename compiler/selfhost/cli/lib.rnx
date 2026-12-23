@@ -22,6 +22,12 @@ export {
     publishStaged
 } from "./driver";
 export {
+    StagedBuild,
+    attemptStagedBuild,
+    pruneModuleToEntry,
+    classifyModule
+} from "./spawn";
+export {
     CliOutcome,
     HostRequest,
     renderRequest,
@@ -84,5 +90,7 @@ export {
 } from "./commands";
 export {
     runCheck,
-    runDoc
+    runDoc,
+    spawnContext,
+    SpawnContext
 } from "./checkdoc";

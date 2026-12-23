@@ -497,6 +497,281 @@ fn tryDocGenerate(cfg: ProjectConfig, entry: String, root: String, outRoot: Stri
     return new CliOutcome(0, "Docs written to " + outRoot + "/index.html.\n", "");
 }
 
+export class SpawnContext {
+    let root: String;
+    let entryPath: String;
+    let name: String;
+    let destPath: String;
+    let scratchDir: String;
+    let archivePath: String;
+    let entryName: String;
+    let release: Bool;
+
+    init(root: String, entryPath: String, name: String, destPath: String, scratchDir: String, archivePath: String, entryName: String, release: Bool) {
+        this.root = root;
+        this.entryPath = entryPath;
+        this.name = name;
+        this.destPath = destPath;
+        this.scratchDir = scratchDir;
+        this.archivePath = archivePath;
+        this.entryName = entryName;
+        this.release = release;
+    }
+}
+
+fn spawnEnvOf(names: Array<String>, vals: Array<String>, key: String): String {
+    let i = 0;
+    while i < names.length() {
+        if names[i] == key {
+            return vals[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn spawnFoldCode(c: Int): Int {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+fn spawnEqFold(a: String, b: String): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if spawnFoldCode(a.charCodeAt(i)) != spawnFoldCode(b.charCodeAt(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn spawnProtectedDest(path: String, cwd: String): Bool {
+    let abs = path;
+    if !abs.startsWith("/") {
+        abs = cwd + "/" + path;
+    }
+    let parts = abs.split("/");
+    let segs: Array<String> = [];
+    let i = 0;
+    while i < parts.length() {
+        if parts[i].length() > 0 && parts[i] != "." {
+            segs.push(parts[i]);
+        }
+        i = i + 1;
+    }
+    if segs.length() > 0 {
+        let last = segs[segs.length() - 1];
+        if spawnEqFold(last, "Project.config") || spawnEqFold(last, "Project.deplock") {
+            return true;
+        }
+    }
+    let hasTarget = false;
+    i = 0;
+    while i < segs.length() {
+        let seg = segs[i];
+        if spawnEqFold(seg, ".git") || spawnEqFold(seg, ".rnx") {
+            return true;
+        }
+        if spawnEqFold(seg, "target") {
+            hasTarget = true;
+        }
+        i = i + 1;
+    }
+    if hasTarget {
+        let slash = -1;
+        let k = 0;
+        while k < abs.length() {
+            if abs.charCodeAt(k) == 47 {
+                slash = k;
+            }
+            k = k + 1;
+        }
+        let parent = slash > 0? abs.slice(0, slash): "/";
+        if findProjectRoot(parent) != null {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn spawnScratchDir(names: Array<String>, vals: Array<String>, cwd: String, tag: String): String {
+    if tag.length() == 0 || tag.indexOf("/") >= 0 || tag.indexOf("..") >= 0 {
+        return "";
+    }
+    let base = spawnEnvOf(names, vals, "TMPDIR");
+    if base.length() == 0 {
+        base = "/tmp";
+    }
+    if !base.startsWith("/") {
+        return "";
+    }
+    let dir = joinDocPath(base, "rnx-selfhost-" + tag);
+    if spawnProtectedDest(dir, cwd) {
+        return "";
+    }
+    if cwd.startsWith("/") && (dir == cwd || dir.startsWith(cwd + "/")) {
+        return "";
+    }
+    return dir;
+}
+
+fn spawnArchiveMagicOk(path: String): Bool {
+    if path.length() == 0 {
+        return false;
+    }
+    let bytesRes = fs.readBytes(path);
+    if bytesRes.isErr() {
+        return false;
+    }
+    let bytes = bytesRes.unwrap();
+    if bytes.length() < 8 {
+        return false;
+    }
+    return bytes.readInt8(0) == 33 && bytes.readInt8(1) == 60 && bytes.readInt8(2) == 97 && bytes.readInt8(3) == 114 && bytes.readInt8(4) == 99 && bytes.readInt8(5) == 104 && bytes.readInt8(6) == 62 && bytes.readInt8(7) == 10;
+}
+
+fn spawnHasCcGrant(text: String): Bool {
+    let needle = "process:spawn:cc";
+    let rest = text;
+    let tries = 0;
+    while tries < 10000 {
+        tries = tries + 1;
+        let idx = rest.indexOf(needle);
+        if idx < 0 {
+            return false;
+        }
+        let after = idx + needle.length();
+        if after >= rest.length() {
+            return true;
+        }
+        if rest.charCodeAt(after) == 34 {
+            return true;
+        }
+        rest = rest.slice(idx + 1, rest.length());
+    }
+    return false;
+}
+
+fn spawnValidName(name: String): Bool {
+    if name.length() == 0 || name == "." || name == ".." {
+        return false;
+    }
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn spawnDeferringOpt(parsed: ParsedArgs, isRun: Bool): Bool {
+    let names: Array<String> = ["package", "trace", "expand_macros", "cpu_versions"];
+    if isRun {
+        names.push("locked");
+        names.push("time_passes");
+        names.push("perf_map");
+    } else {
+        names.push("lib");
+        names.push("emit_obj");
+        names.push("lib_prefix");
+        names.push("fix");
+        names.push("fix_force");
+        names.push("fix_keep_backup");
+        names.push("target");
+        names.push("mesh");
+        names.push("mesh_peers");
+        names.push("bench_harness");
+        names.push("trampoline_archive");
+    }
+    let i = 0;
+    while i < names.length() {
+        if hasOpt(parsed, names[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn spawnContext(parsed: ParsedArgs, cwd: String, envNames: Array<String>, envVals: Array<String>, targetTriple: String, isRun: Bool): SpawnContext? {
+    if targetTriple != "x86_64-unknown-linux-gnu" {
+        return null;
+    }
+    let archivePath = spawnEnvOf(envNames, envVals, "RNX_SELFHOST_RUNTIME_ARCHIVE");
+    if archivePath.length() == 0 || !spawnArchiveMagicOk(archivePath) {
+        return null;
+    }
+    if spawnDeferringOpt(parsed, isRun) {
+        return null;
+    }
+    let rootNullable: String? = null;
+    if hasOpt(parsed, "context") {
+        rootNullable = optVal(parsed, "context");
+    } else {
+        let pathArg = posFirst(parsed, "path");
+        if pathArg.length() > 0 {
+            let dirAbs = pathArg.startsWith("/")? pathArg: cwd + "/" + pathArg;
+            if fs.isFile(dirAbs) {
+                return null;
+            }
+            rootNullable = findProjectRoot(dirAbs);
+        } else {
+            rootNullable = findProjectRoot(cwd);
+        }
+    }
+    if rootNullable == null {
+        return null;
+    }
+    let root = rootNullable as String;
+    if !root.startsWith("/") {
+        return null;
+    }
+    let cfgRes = loadProjectConfig(root);
+    if cfgRes.isErr() {
+        return null;
+    }
+    let cfgNullable = cfgRes.unwrap();
+    if cfgNullable == null {
+        return null;
+    }
+    let cfg = cfgNullable as ProjectConfig;
+    let name = cfg.name;
+    if !spawnValidName(name) {
+        return null;
+    }
+    let entryPath = cfg.mainPath(root);
+    if !fs.isFile(entryPath) {
+        return null;
+    }
+    if hasOpt(parsed, "locked") {
+        let lockRes = fs.readText(root + "/Project.deplock");
+        if lockRes.isErr() || !spawnHasCcGrant(lockRes.unwrap()) {
+            return null;
+        }
+    }
+    let destPath = root + "/" + name;
+    if spawnProtectedDest(destPath, cwd) {
+        return null;
+    }
+    let scratch = spawnScratchDir(envNames, envVals, cwd, name);
+    if scratch.length() == 0 {
+        return null;
+    }
+    let entryName = hasOpt(parsed, "entry")? optVal(parsed, "entry"): "Main";
+    let release = isRun? true: !hasOpt(parsed, "debug");
+    return new SpawnContext(root, entryPath, name, destPath, scratch, archivePath, entryName, release);
+}
+
 fn sortDocsByName(docs: Array<DocModuleDoc>): Void {
     let i = 0;
     while i < docs.length() {

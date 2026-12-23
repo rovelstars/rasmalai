@@ -728,3 +728,72 @@ fixed-point (D-leg) re-verification has to rerun. No Rust
 files changed; `host_exec.rs` re-entry was already generic.
 The user-facing default driver is unchanged: stock stays the
 default until that separate decision.
+
+## CORE-2 wiring blocker 3: in-driver cc spawn lane
+
+`planBuild` and `planRun` can now complete a build inside the
+driver instead of emitting the `codegen` seam request, under a
+narrow opt-in contract. Every condition must hold, or the
+request stays byte-identical to CORE-1:
+
+- The archive env pair is set, hash-valid (`runtimeArchiveError`
+  in `driver.rnx`), and the archive file starts with the `ar`
+  magic. A hash-paired placeholder file is not spawn-eligible.
+- The host target is `x86_64-unknown-linux-gnu`, the build is a
+  plain executable project build (no `--lib`, `--emit-obj`,
+  `--target`, `--package`, `--fix`, mesh, bench harness,
+  trampoline archive, trace, or expand-macros), and `run` uses
+  the default cranelift backend without `--locked`.
+- With `--locked` on `build`, the project `Project.deplock`
+  must contain an exact `process:spawn:cc` grant. Without it
+  (and always for locked `run`, whose child basename is the
+  product name, not `cc`) the seam path runs unchanged.
+
+When eligible, `spawn.rnx` lowers the entry through the full
+selfhost pipeline (`buildGraph`, `resolveGraph`, macro
+expansion, target strip, desugar, check, `lowerModule`,
+`optimizeLir`, `verify`), prunes the module to the entry
+closure (`pruneModuleToEntry`: direct calls plus `ObjNew` and
+enum destructors, with fn-id remapping), and classifies it
+(`classifyModule`) against the codegen README coverage table:
+deferred instructions (arrays, closures, threads, vector ops,
+`InlineAsm`, volatile pointer ops, heap copies and casts,
+multi-slot signatures, and the rest of the loud-defer list)
+keep the seam. Failures before classification also keep the
+seam, byte-identical. Once a module is classified admissible,
+emission and `cc` failures are visible CLI errors; there is
+no silent fallback to the seam. Assembly and object files are
+staged under `resolveScratchDir`, linked with the linker
+package argv builders (`ccStaticArgv`, driver `cc`), and the
+finished executable is published to `<project root>/<package
+name>` with the staged rename. `run` executes the staged
+executable with captured stdio instead of publishing.
+
+Probed grant facts (stage-1 embedded driver, interpreter
+lane): unlocked `Process.run("cc", ...)` works. Locked stock
+`run` applies `apply_locked_spawn_gate` from
+`compiler/cli/src/lib.rs`, which collects exact basenames from
+every package's `effectiveRequires`; the runtime
+(`spawn_allowed` in `compiler/runtime/src/native/io.rs`)
+matches the basename exactly, so a `process:spawn:*` entry
+does not cover `cc`. An unapproved spawn aborts the whole
+process with `[S401]`; it never returns to rnx. The embedded
+driver itself runs before any gate is applied, so in stage 1
+the driver-side `cc` spawn is trusted host machinery, like
+the Rust linker's own `cc` invocation.
+
+Rust change still needed for a scoped grant (not landed
+here): in `compiler/cli/src/host_exec.rs::run_embedded_driver`,
+set the spawn allowlist to exactly `cc` around the embedded
+run when the archive env pair is present
+(`runtime::native::rnx_set_spawn_allowlist` with `"cc"`),
+and clear it afterwards (`rnx_clear_spawn_restriction`).
+That confines every spawn inside the embedded driver to the
+one basename the lane needs, instead of relying on the
+default unrestricted state. No user-code permission changes:
+the gate in the stock `run` handler is untouched.
+
+Embed change: yes. `driver.rnx`, `checkdoc.rnx`, `lib.rnx`,
+and the new `spawn.rnx` are embedded on the next cli build, so
+the D-leg fixed-point re-verification has to rerun. No Rust
+files changed in this slice.

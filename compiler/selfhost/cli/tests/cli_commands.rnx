@@ -14,8 +14,22 @@ import {
     scratchDirError,
     PublishPlan,
     planPublish,
-    publishStaged
+    publishStaged,
+    classifyModule,
+    pruneModuleToEntry
 } from "../lib";
+import {
+    Module,
+    Function,
+    Block,
+    Instr,
+    Terminator,
+    LirType,
+    Lit,
+    CallData,
+    CallTarget,
+    unknownSpan
+} from "../../lir/lib";
 
 fn inputEnv(argv: Array<String>, envNames: Array<String>, envVals: Array<String>): CliInput {
     return new CliInput(argv, Env.cwd(), false, envNames, envVals, "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
@@ -303,6 +317,101 @@ test fn runtimeArchiveStageParity() {
     let planB = renderPlanForTest(stage2Style);
     assert(planA == planB, "both lanes render the same plan: " + planA + " vs " + planB);
     assert(planA.indexOf("runtime-archive=" + archivePath) >= 0, "parity plan carries archive");
+}
+
+fn handedModule(instrs: Array<Instr>, naked: Bool): Module {
+    let blk = new Block(instrs, Terminator.Ret([0]));
+    let f = new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], naked, "", 0, null, [LirType.I64, LirType.I64], [blk]);
+    let m = new Module();
+    m.functions.push(f);
+    return m;
+}
+
+fn magicArchiveEnv(dir: String, reqPath: String, extraNames: Array<String>, extraVals: Array<String>): CliInput {
+    let archivePath = dir + "/libruntime_native.a";
+    writeText(archivePath, "!<arch>\nnot-a-real-archive-member");
+    let digest = sha256Hex(fs.readBytes(archivePath).unwrap());
+    let names: Array<String> = ["RNX_SELFHOST_DRIVER", "RNX_SEAM_REQUEST_OUT", "RNX_SELFHOST_RUNTIME_ARCHIVE", "RNX_SELFHOST_RUNTIME_ARCHIVE_SHA256", "TMPDIR"];
+    let vals: Array<String> = ["1", reqPath, archivePath, digest, "/tmp"];
+    let i = 0;
+    while i < extraNames.length() {
+        names.push(extraNames[i]);
+        vals.push(extraVals[i]);
+        i = i + 1;
+    }
+    return new CliInput(["rnx", "build"], dir, false, names, vals, "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+}
+
+test fn spawnClassificationAdmissibleAndDeferred() {
+    let ok = handedModule([Instr.Const(unknownSpan(), 0, Lit.Int(42))], false);
+    assert(classifyModule(ok) == "", "scalar const module admissible: " + classifyModule(ok));
+    let arr = handedModule([Instr.ArrayNew(unknownSpan(), 0, 0, 8)], false);
+    assert(classifyModule(arr).indexOf("ArrayNew") >= 0, "ArrayNew deferred: " + classifyModule(arr));
+    let naked = handedModule([Instr.Const(unknownSpan(), 0, Lit.Int(42))], true);
+    assert(classifyModule(naked).indexOf("naked") >= 0, "naked deferred: " + classifyModule(naked));
+}
+
+test fn spawnPruneToEntryRemapsCalls() {
+    let helperBlk = new Block([Instr.Const(unknownSpan(), 0, Lit.Int(7))], Terminator.Ret([0]));
+    let helper = new Function("helper", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.I64], [helperBlk]);
+    let junkBlk = new Block([Instr.ArrayNew(unknownSpan(), 0, 0, 8)], Terminator.Ret([0]));
+    let junk = new Function("junk", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.I64], [junkBlk]);
+    let call = new CallData(unknownSpan(), [1], null, CallTarget.Fn(2), []);
+    let mainBlk = new Block([Instr.Call(call), Instr.Copy(unknownSpan(), 0, 1)], Terminator.Ret([0]));
+    let main = new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.I64, LirType.I64], [mainBlk]);
+    let m = new Module();
+    m.functions.push(main);
+    m.functions.push(junk);
+    m.functions.push(helper);
+    assert(pruneModuleToEntry(m, "Main"), "prune finds entry");
+    assert(m.functions.length() == 2, "unreachable junk pruned, kept " + m.functions.length().toString());
+    assert(m.fnId("helper") == 1, "helper remapped to 1, got " + m.fnId("helper").toString());
+    assert(classifyModule(m) == "", "pruned module admissible: " + classifyModule(m));
+    assert(!pruneModuleToEntry(m, "Nope"), "missing entry not pruned");
+}
+
+test fn spawnGrantDeniedKeepsCore1Seam() {
+    let dir = scratchDir("spawngrant");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    return 0;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let input = magicArchiveEnv(dir, reqPath, ["LOCKED"], ["1"]);
+    let argvInput = new CliInput(["rnx", "build", "--locked"], dir, false, input.envNames, input.envVals, "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+    let out = runCli(argvInput);
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "locked without cc grant keeps seam sentinel: " + out.code.toString() + " " + out.stderr);
+    let text = fs.readText(reqPath).unwrap();
+    assert(text.startsWith("host-request kind=codegen\ncommand=build\nmode=release\nprofile=release\nentry=Main\n"), "grant-denied request byte-identical shape: " + text);
+    let runReq = dir + "/run-request.txt";
+    let runInput = magicArchiveEnv(dir, runReq, [], []);
+    let runArgv = new CliInput(["rnx", "run", "--locked"], dir, false, runInput.envNames, runInput.envVals, "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/");
+    let runOut = runCli(runArgv);
+    assert(runOut.code == 71, "locked run keeps seam: " + runOut.code.toString());
+    assert(fs.exists(runReq), "locked run emits request");
+}
+
+test fn spawnAdmittedFakeArchiveFailsVisible() {
+    let dir = scratchDir("spawnfake");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    return 1155;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let input = magicArchiveEnv(dir, reqPath, [], []);
+    let out = runCli(input);
+    assert(out.code == 1, "admitted module with fake archive fails visible, code=" + out.code.toString() + " err=" + out.stderr);
+    assert(out.stderr.indexOf("cc link failed") >= 0, "link failure named: " + out.stderr);
+    assert(!fs.exists(reqPath), "admitted failure emits no seam request");
+    assert(!fs.exists(dir + "/demo"), "failed link publishes nothing");
+}
+
+test fn spawnCoverageDeferKeepsCore1Seam() {
+    let dir = scratchDir("spawncover");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    println!(1155);\n    return 0;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let input = magicArchiveEnv(dir, reqPath, [], []);
+    let out = runCli(input);
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "println coverage defer keeps seam: " + out.code.toString() + " " + out.stderr);
+    let text = fs.readText(reqPath).unwrap();
+    assert(text.startsWith("host-request kind=codegen\ncommand=build\nmode=release\nprofile=release\nentry=Main\n"), "coverage-deferred request shape: " + text);
 }
 
 test fn scratchDirResolutionAndPublish() {

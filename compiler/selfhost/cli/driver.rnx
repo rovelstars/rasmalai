@@ -15,6 +15,10 @@ import fs from "@std/fs";
 import { sha256Hex } from "@std/crypto";
 import { findProjectRoot } from "../modules/lib";
 import {
+    attemptStagedBuild,
+    StagedBuild
+} from "./spawn";
+import {
     CliOutcome,
     HostRequest,
     unsupportedOutcome,
@@ -48,7 +52,9 @@ import {
 } from "./commands";
 import {
     runCheck,
-    runDoc
+    runDoc,
+    spawnContext,
+    SpawnContext
 } from "./checkdoc";
 
 /** Driver invocation input: argv, cwd, environment snapshot, and host version facts. */
@@ -191,6 +197,7 @@ fn isProtectedDestination(path: String, cwd: String): Bool {
             return true;
         }
     }
+    let hasTarget = false;
     let i = 0;
     while i < segs.length() {
         let seg = segs[i];
@@ -198,20 +205,23 @@ fn isProtectedDestination(path: String, cwd: String): Bool {
             return true;
         }
         if eqFoldAscii(seg, "target") {
-            let prefix = "";
-            let j = 0;
-            while j < i {
-                prefix = prefix + "/" + segs[j];
-                j = j + 1;
-            }
-            if prefix.length() == 0 {
-                prefix = "/";
-            }
-            if findProjectRoot(prefix) != null {
-                return true;
-            }
+            hasTarget = true;
         }
         i = i + 1;
+    }
+    if hasTarget {
+        let slash = -1;
+        let k = 0;
+        while k < abs.length() {
+            if abs.charCodeAt(k) == 47 {
+                slash = k;
+            }
+            k = k + 1;
+        }
+        let parent = slash > 0? abs.slice(0, slash): "/";
+        if findProjectRoot(parent) != null {
+            return true;
+        }
     }
     return false;
 }
@@ -463,6 +473,14 @@ fn planBuild(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
     if archErr.length() > 0 {
         return new CliOutcome(2, "", archErr);
     }
+    let spawnCtx = spawnContext(parsed, input.cwd, input.envNames, input.envVals, input.targetTriple, false);
+    if spawnCtx != null {
+        let stagedExe = spawnCtx.scratchDir + "/" + spawnCtx.name;
+        let att = attemptStagedBuild(spawnCtx.entryPath, spawnCtx.entryName, spawnCtx.archivePath, spawnCtx.scratchDir, stagedExe, spawnCtx.destPath, true, spawnCtx.release, [], false);
+        if att.attempted {
+            return att.outcome;
+        }
+    }
     let mode = modeOf("build", hasOpt(parsed, "debug"));
     let lines = ["mode=" + mode, "profile=" + mode, "entry=" + optWithDefault(parsed, "entry", "Main")];
     let archLines = archivePlanLines(input);
@@ -503,6 +521,16 @@ fn planRun(parsed: ParsedArgs, input: CliInput, leaf: CmdSpec): CliOutcome {
     let archErr = runtimeArchiveError(input);
     if archErr.length() > 0 {
         return new CliOutcome(2, "", archErr);
+    }
+    if backend == "cranelift" {
+        let spawnCtx = spawnContext(parsed, input.cwd, input.envNames, input.envVals, input.targetTriple, true);
+        if spawnCtx != null {
+            let stagedExe = spawnCtx.scratchDir + "/" + spawnCtx.name;
+            let att = attemptStagedBuild(spawnCtx.entryPath, spawnCtx.entryName, spawnCtx.archivePath, spawnCtx.scratchDir, stagedExe, spawnCtx.destPath, false, spawnCtx.release, posAll(parsed, "args"), true);
+            if att.attempted {
+                return att.outcome;
+            }
+        }
     }
     let lines = ["mode=run", "profile=run", "backend=" + backend, "opt-level=" + optLevel];
     let archLines = archivePlanLines(input);
