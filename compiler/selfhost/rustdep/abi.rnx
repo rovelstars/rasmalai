@@ -58,6 +58,7 @@ import {
     rnxTypeName,
     specializationTypeName,
     traitBoundShortName,
+    tyEquals,
     tyText,
     tupleKey2,
     tupleKey3
@@ -5777,9 +5778,323 @@ fn bitflagsAccessorFns(module: String, structs: Map<String, StructInfo>, enums: 
     return out;
 }
 
+fn tyListEquals(a: Array<RnxTy>, b: Array<RnxTy>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if !tyEquals(a[i], b[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn containsTyList(list: Array<Array<RnxTy>>, args: Array<RnxTy>): Bool {
+    let i = 0;
+    while i < list.length() {
+        if tyListEquals(list[i], args) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn copyTyArgList(list: Array<Array<RnxTy>>): Array<Array<RnxTy>> {
+    let out: Array<Array<RnxTy>> = [];
+    let i = 0;
+    while i < list.length() {
+        let inner: Array<RnxTy> = [];
+        let j = 0;
+        while j < list[i].length() {
+            inner.push(list[i][j]);
+            j = j + 1;
+        }
+        out.push(inner);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn argTextOf(ty: RnxTy): String {
+    let rust = rustTextOf(ty);
+    if rust != null {
+        return rust as String;
+    }
+    return tyText(ty);
+}
+
+fn collectNamedArgs(ty: RnxTy, out: Map<String, Array<Array<RnxTy>>>) {
+    let t: RnxTy = ty;
+    switch t {
+        case.Named(path, args):
+        if args.length() != 0 {
+            let name = "";
+            if path.length() != 0 {
+                name = path[path.length() - 1];
+            }
+            let argCopy: Array<RnxTy> = [];
+            let gi = 0;
+            while gi < args.length() {
+                argCopy.push(args[gi]);
+                gi = gi + 1;
+            }
+            let existing = out.get(name);
+            let set: Array<Array<RnxTy>> = [];
+            if existing != null {
+                set = existing as Array<Array<RnxTy>>;
+            }
+            if !containsTyList(set, argCopy) {
+                set.push(argCopy);
+            }
+            out.set(name, set);
+        }
+        let i = 0;
+        while i < args.length() {
+            collectNamedArgs(args[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.Slice(inner):
+        collectNamedArgs(inner, out);
+        pass;
+        case.Array(inner, _n):
+        collectNamedArgs(inner, out);
+        pass;
+        case.Vec(inner):
+        collectNamedArgs(inner, out);
+        pass;
+        case.Option(inner):
+        collectNamedArgs(inner, out);
+        pass;
+        case.Result(ok, err):
+        collectNamedArgs(ok, out);
+        collectNamedArgs(err, out);
+        pass;
+        case.Future(inner):
+        collectNamedArgs(inner, out);
+        pass;
+        case.Iterator(inner):
+        collectNamedArgs(inner, out);
+        pass;
+        case.Ref(_m, inner):
+        collectNamedArgs(inner, out);
+        pass;
+        case.Ptr(_m, inner):
+        collectNamedArgs(inner, out);
+        pass;
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            collectNamedArgs(items[i], out);
+            i = i + 1;
+        }
+        pass;
+        case.ImplTrait(_kind, _name, traits, _auto, _life, target):
+        let i = 0;
+        while i < traits.length() {
+            let bargs = traits[i].args;
+            let ai = 0;
+            while ai < bargs.length() {
+                collectNamedArgs(bargs[ai], out);
+                ai = ai + 1;
+            }
+            i = i + 1;
+        }
+        collectNamedArgs(target, out);
+        pass;
+        default: pass;
+    }
+}
+
+fn bitflagsRegistry(modules: Map<String, Array<RustItem>>, canonicalByName: Map<String, String>): Map<String, BitFlagsInfo> {
+    let map = new Map<String, BitFlagsInfo>();
+    let conflicts = new Set<String>();
+    let keys = modules.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let module = keys[ki];
+        ki = ki + 1;
+        let items = modules.get(module) as Array<RustItem>;
+        let collected = collectBitflagsEntries(module, items);
+        let ei = 0;
+        while ei < collected.entries.length() {
+            let entry = collected.entries[ei];
+            ei = ei + 1;
+            let info = entry.info;
+            let nameKeys: Array<String> = [entry.item.name, entry.rnxName, info.rustPath];
+            let joined = entry.pathParts.join("::");
+            if joined.length() != 0 {
+                nameKeys.push(joined);
+                nameKeys.push("crate::" + joined);
+            }
+            let last = lastSegOfText(info.rustPath);
+            if last.length() != 0 {
+                nameKeys.push(last);
+            }
+            let canonical = canonicalByName.get(entry.item.name);
+            if canonical != null {
+                nameKeys.push(canonical as String);
+            }
+            let def: Array<String> = [];
+            let di = 0;
+            while di < entry.item.rustDefPath.length() {
+                if entry.item.rustDefPath[di] != EXTERNAL_PREFIX {
+                    def.push(entry.item.rustDefPath[di]);
+                }
+                di = di + 1;
+            }
+            if def.length() != 0 {
+                nameKeys.push(def.join("::"));
+                if def.length() > 1 {
+                    let tail: Array<String> = [];
+                    let tj = 1;
+                    while tj < def.length() {
+                        tail.push(def[tj]);
+                        tj = tj + 1;
+                    }
+                    nameKeys.push(tail.join("::"));
+                }
+            }
+            let ni = 0;
+            while ni < nameKeys.length() {
+                let key = nameKeys[ni];
+                ni = ni + 1;
+                if conflicts.has(key) {
+                    continue;
+                }
+                let existing = map.get(key);
+                if existing == null {
+                    map.set(key, info);
+                    continue;
+                }
+                let existingVal = existing as BitFlagsInfo;
+                if existingVal.rustPath == info.rustPath && tyText(existingVal.bits) == tyText(info.bits) {
+                    continue;
+                }
+                map.delete(key);
+                conflicts.add(key);
+            }
+        }
+    }
+    return map;
+}
+
+fn mergeBitflagStructKeys(merged: Map<String, BitFlagsInfo>, conflicts: Set<String>, info: StructInfo) {
+    let bf = info.bitflags;
+    if bf == null {
+        return;
+    }
+    let bfVal = bf as BitFlagsInfo;
+    let keys: Array<String> = [info.rnxName, bfVal.rustPath];
+    let last = lastSegOfText(bfVal.rustPath);
+    if last.length() != 0 {
+        keys.push(last);
+    }
+    let canonical = canonicalTypeNameFromRustPath(bfVal.rustPath);
+    if canonical != null {
+        keys.push(canonical as String);
+    }
+    let ki = 0;
+    while ki < keys.length() {
+        let key = keys[ki];
+        ki = ki + 1;
+        if conflicts.has(key) {
+            continue;
+        }
+        let existing = merged.get(key);
+        if existing == null {
+            merged.set(key, bfVal);
+            continue;
+        }
+        let existingVal = existing as BitFlagsInfo;
+        if existingVal.rustPath == bfVal.rustPath && tyText(existingVal.bits) == tyText(bfVal.bits) {
+            continue;
+        }
+        merged.delete(key);
+        conflicts.add(key);
+    }
+}
+
+fn mergeSharedBitflags(state: AbiState, sharedStructs: Map<String, StructInfo>, ownerStructs: Map<String, StructInfo>) {
+    let merged = copyFlagMap(state.seededBitflags);
+    let conflicts = new Set<String>();
+    let sk = sharedStructs.sortedKeys();
+    let si = 0;
+    while si < sk.length() {
+        mergeBitflagStructKeys(merged, conflicts, sharedStructs.get(sk[si]) as StructInfo);
+        si = si + 1;
+    }
+    let ok = ownerStructs.sortedKeys();
+    let oi = 0;
+    while oi < ok.length() {
+        mergeBitflagStructKeys(merged, conflicts, ownerStructs.get(ok[oi]) as StructInfo);
+        oi = oi + 1;
+    }
+    state.seededBitflags = merged;
+}
+
 fn collectStructs(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, enums: Map<String, EnumInfo>, hints: AbiState?): StructsPair {
+    return collectStructsWithSharedArgs(module, items, monomorphs, enums, hints, null);
+}
+
+fn collectStructsWithSharedArgs(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, enums: Map<String, EnumInfo>, hints: AbiState?, sharedArgs: Map<String, Array<Array<RnxTy>>>?): StructsPair {
     let out = new Map<String, StructInfo>();
     let unsupported: Array<AbiUnsupportedItem> = [];
+    let useArgs = new Map<String, Array<Array<RnxTy>>>();
+    if sharedArgs != null {
+        let skeys = sharedArgs.sortedKeys();
+        let sk = 0;
+        while sk < skeys.length() {
+            useArgs.set(skeys[sk], copyTyArgList(sharedArgs.get(skeys[sk]) as Array<Array<RnxTy>>));
+            sk = sk + 1;
+        }
+        let uc = 0;
+        while uc < items.length() {
+            let uitem = items[uc];
+            uc = uc + 1;
+            let usig = uitem.typedSignature;
+            if usig != null {
+                let usigVal = usig as FnSig;
+                let pi = 0;
+                while pi < usigVal.params.length() {
+                    collectNamedArgs(usigVal.params[pi].ty, useArgs);
+                    pi = pi + 1;
+                }
+                if usigVal.result != null {
+                    collectNamedArgs(usigVal.result as RnxTy, useArgs);
+                }
+            }
+            let ushape = uitem.shape;
+            if ushape != null {
+                let ushapeVal = ushape as TypeShape;
+                let tag = shapeTagOf(ushapeVal);
+                if tag == 0 {
+                    let fields = shapeFieldsOf(ushapeVal);
+                    let fi = 0;
+                    while fi < fields.length() {
+                        collectNamedArgs(fields[fi].ty, useArgs);
+                        fi = fi + 1;
+                    }
+                } else if tag == 2 {
+                    let vfields = shapeVariantFieldsOf(ushapeVal);
+                    let vi = 0;
+                    while vi < vfields.length() {
+                        let fields = vfields[vi];
+                        let fi = 0;
+                        while fi < fields.length() {
+                            collectNamedArgs(fields[fi], useArgs);
+                            fi = fi + 1;
+                        }
+                        vi = vi + 1;
+                    }
+                }
+            }
+        }
+    }
     let shapes = new Map<String, ShapeEntry>();
     let ii = 0;
     while ii < items.length() {
@@ -5855,6 +6170,24 @@ fn collectStructs(module: String, items: Array<RustItem>, monomorphs: Array<Arra
                     variants.push(monomorphs[mi]);
                 }
                 mi = mi + 1;
+            }
+            let seenArgs = useArgs.get(item.name);
+            if seenArgs != null {
+                let seenList = seenArgs as Array<Array<RnxTy>>;
+                let si = 0;
+                while si < seenList.length() {
+                    let args = seenList[si];
+                    if args.length() == typeParams.length() {
+                        let argTexts: Array<String> = [];
+                        let ai = 0;
+                        while ai < args.length() {
+                            argTexts.push(argTextOf(args[ai]));
+                            ai = ai + 1;
+                        }
+                        variants.push(argTexts);
+                    }
+                    si = si + 1;
+                }
             }
             if variants.length() == 0 {
                 continue;
@@ -21245,8 +21578,8 @@ fn lowerItemsWithTraits(module: String, items: Array<RustItem>, traits: Array<Tr
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 
-fn lowerItemsWithConfig(module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>, methods: Map<String, Map<String, String>>?): AbiLowerPair {
-    let core = lowerAbiCore(module, items, [], null, false, true, null, externals, constructors, methods);
+fn lowerItemsWithConfig(module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>, methods: Map<String, Map<String, String>>?, state: AbiState?): AbiLowerPair {
+    let core = lowerAbiCore(module, items, [], state, false, true, null, externals, constructors, methods);
     return new AbiLowerPair(core.fns, core.unsupported, core.opaqueKeys, core.structs, core.enums, core.opaques);
 }
 

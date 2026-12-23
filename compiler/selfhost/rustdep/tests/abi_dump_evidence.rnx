@@ -1723,7 +1723,7 @@ fn cat3ModuleDump(label: String, module: String, items: Array<RustItem>, traits:
 fn cat3CtorDump(label: String, module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>, methods: Map<String, Map<String, String>>): String {
     let parts: Array<String> = [];
     parts.push("=== " + label + " ===\n");
-    let pair = lowerItemsWithConfig(module, items, externals, constructors, methods);
+    let pair = lowerItemsWithConfig(module, items, externals, constructors, methods, null);
     return cat3DumpPair(parts, pair);
 }
 

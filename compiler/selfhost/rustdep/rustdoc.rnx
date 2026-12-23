@@ -103,12 +103,12 @@ import {
     TraitDef,
     TypeShape,
     compareStrings,
-    itemExternalCrate,
     rnxFunctionName,
     rnxTypeName
 } from "./types";
 import {
     AbiLowerPair,
+    AbiState,
     AbiUnsupportedItem,
     BitFlagsAccessor,
     BitFlagsInfo,
@@ -119,10 +119,14 @@ import {
     TupleResultInfo,
     collectEnums,
     collectOpaques,
-    collectStructs,
-    lowerItems,
-    lowerItemsWithConfig
+    collectStructsWithSharedArgs,
+    lowerItemsWithConfig,
+    lowerItemsWithHints
 } from "./abi";
+import {
+    BorrowedType,
+    prepareWorkspace
+} from "./registry";
 import {
     graphemeValueItems,
     rangeValueItem,
@@ -2216,9 +2220,9 @@ fn reconcileModuleItems(module: String, items: Array<RustItem>, fnNames: Array<S
     }
 }
 
-fn lowerModuleWithTables(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, moduleExt: Map<String, String>?, moduleCtors: Map<String, Map<String, String>>?, moduleMethods: Map<String, Map<String, String>>?): AbiLowerPair {
+fn lowerModuleWithTables(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, moduleExt: Map<String, String>?, moduleCtors: Map<String, Map<String, String>>?, moduleMethods: Map<String, Map<String, String>>?, state: AbiState?): AbiLowerPair {
     if moduleCtors == null && moduleMethods == null {
-        return lowerItems(module, items, monomorphs);
+        return lowerItemsWithHints(module, items, monomorphs, state);
     }
     let extMap = new Map<String, String>();
     if moduleExt != null {
@@ -2228,7 +2232,7 @@ fn lowerModuleWithTables(module: String, items: Array<RustItem>, monomorphs: Arr
     if moduleCtors != null {
         ctorMap = moduleCtors as Map<String, Map<String, String>>;
     }
-    return lowerItemsWithConfig(module, items, extMap, ctorMap, moduleMethods);
+    return lowerItemsWithConfig(module, items, extMap, ctorMap, moduleMethods, state);
 }
 
 const SYNTHETIC_RANGE_NAME: String = "Range";
@@ -2297,68 +2301,20 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
     if mainClass != null {
         throw "unsupported: lowerBridgeWorkspace mainClass is deferred (facade main-class synthesis not in the 7c narrowed profile)";
     }
-    let moduleOrder = items.sortedKeys();
-    let definedIn = new Map<String, String>();
-    let di = 0;
-    while di < moduleOrder.length() {
-        let module = moduleOrder[di];
-        di = di + 1;
+    let state = new AbiState();
+    let prepared = prepareWorkspace(items, traits, externals, moduleCrates, state);
+    let moduleOrder = prepared.moduleOrder;
+    let ai = 0;
+    while ai < moduleOrder.length() {
+        let module = moduleOrder[ai];
+        ai = ai + 1;
         let moduleItems = items.get(module) as Array<RustItem>;
         let ii = 0;
         while ii < moduleItems.length() {
             let item = moduleItems[ii];
             ii = ii + 1;
-            if itemExternalCrate(item) != null {
-                throw "unsupported: lowerBridgeWorkspace external items are deferred (cross-crate routing not ported): " + item.name;
-            }
-            if item.shape != null && item.owner == null && item.name.length() != 0 {
-                let existing = definedIn.get(item.name);
-                if existing != null && (existing as String) != module {
-                    throw "unsupported: lowerBridgeWorkspace duplicate type " + item.name + " across modules is deferred (workspace registry canonicalization not ported)";
-                }
-                definedIn.set(item.name, module);
-            }
             if asyncPromise && item.isAsync {
                 throw "unsupported: lowerBridgeWorkspace asyncPromise mode for async item " + item.name + " is deferred (7c narrowed abi emits no promise fns)";
-            }
-        }
-    }
-    let ci = 0;
-    while ci < moduleOrder.length() {
-        let module2 = moduleOrder[ci];
-        ci = ci + 1;
-        let items2 = items.get(module2) as Array<RustItem>;
-        let refs = new Set<String>();
-        let ii2 = 0;
-        while ii2 < items2.length() {
-            let item2 = items2[ii2];
-            ii2 = ii2 + 1;
-            if item2.typedSignature != null {
-                let sig = item2.typedSignature as FnSig;
-                let pi = 0;
-                while pi < sig.params.length() {
-                    namedLeafOf(sig.params[pi].ty, refs);
-                    pi = pi + 1;
-                }
-                if sig.result != null {
-                    namedLeafOf(sig.result as RnxTy, refs);
-                }
-            }
-            if item2.shape != null {
-                shapeNamedLeaves(item2.shape as TypeShape, refs);
-            }
-        }
-        let refNames = refs.sortedValues();
-        let ri = 0;
-        while ri < refNames.length() {
-            let refName = refNames[ri];
-            ri = ri + 1;
-            if syntheticNameDefined(module2, refName) {
-                continue;
-            }
-            let ownerModule = definedIn.get(refName);
-            if ownerModule != null && (ownerModule as String) != module2 {
-                throw "unsupported: lowerBridgeWorkspace cross-module type " + refName + " from " + (ownerModule as String) + " is deferred (workspace registry borrowing not ported)";
             }
         }
     }
@@ -2367,7 +2323,7 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
     while mi < moduleOrder.length() {
         let module3 = moduleOrder[mi];
         mi = mi + 1;
-        let moduleItems3 = items.get(module3) as Array<RustItem>;
+        let moduleItems3 = prepared.resolvedItems.get(module3) as Array<RustItem>;
         let abiItems3 = abiItemsForModule(module3, moduleItems3);
         let moduleMonos: Array<Array<String>> = [];
         let gotMono: Array<Array<String>>? = monomorphs.get(module3);
@@ -2375,11 +2331,24 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
             moduleMonos = gotMono as Array<Array<String>>;
         }
         let enums3 = collectEnums(module3, abiItems3);
-        let structsPair = collectStructs(module3, abiItems3, moduleMonos, enums3, null);
-        let moduleExt = externals.get(module3);
-        let opaqueCollect3 = collectOpaques(module3, abiItems3, structsPair.structs, enums3, moduleMonos, moduleExt, null, null);
+        let borrowedEntries3 = prepared.registry.borrowedEntries(module3);
+        let bki = 0;
+        while bki < borrowedEntries3.length() {
+            let entry = borrowedEntries3[bki] as BorrowedType;
+            bki = bki + 1;
+            if !entry.isEnum || !entry.isValue {
+                continue;
+            }
+            let sharedInfo = prepared.workspaceEnums.get(entry.name);
+            if sharedInfo != null && !enums3.has(entry.name) {
+                enums3.set(entry.name, sharedInfo as EnumInfo);
+            }
+        }
+        let structsPair = collectStructsWithSharedArgs(module3, abiItems3, moduleMonos, enums3, state, prepared.sharedArgs);
+        let moduleExt = prepared.resolvedExternals.get(module3);
+        let opaqueCollect3 = collectOpaques(module3, abiItems3, structsPair.structs, enums3, moduleMonos, moduleExt, state, null);
         let opaques3 = opaqueCollect3.opaques;
-        let lowered3 = lowerModuleWithTables(module3, abiItems3, moduleMonos, moduleExt, constructors.get(module3), methods.get(module3));
+        let lowered3 = lowerModuleWithTables(module3, abiItems3, moduleMonos, moduleExt, constructors.get(module3), methods.get(module3), state);
         let untyped: Array<RustItem> = [];
         let ui = 0;
         while ui < moduleItems3.length() {
@@ -2415,7 +2384,24 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
         reconcileModuleItems(module3, moduleItems3, fnNames, unsupported3, legacyPair.unsupported);
         loweredModules.set(module3, new LoweredModuleCore(lowered3.fns, legacyPair.exports, legacyPair.unsupported, unsupported3, moduleAsyncShim(moduleItems3), structsPair.structs, enums3, opaques3));
     }
-    return new BridgeLowering(moduleOrder, loweredModules, []);
+    let preservedNames = new Set<String>();
+    let borrowedAll = prepared.registry.borrowed();
+    let bkeys = borrowedAll.sortedKeys();
+    let bki = 0;
+    while bki < bkeys.length() {
+        let entries = borrowedAll.get(bkeys[bki]) as Map<String, BorrowedType>;
+        let ekeys = entries.sortedKeys();
+        let ei = 0;
+        while ei < ekeys.length() {
+            let entry = entries.get(ekeys[ei]) as BorrowedType;
+            ei = ei + 1;
+            if entry.isEnum && entry.isValue {
+                preservedNames.add(entry.name);
+            }
+        }
+        bki = bki + 1;
+    }
+    return new BridgeLowering(moduleOrder, loweredModules, preservedNames.sortedValues());
 }
 
 fn importAliasOf(line: String): String {

@@ -1649,7 +1649,7 @@ test fn opaqueConstructorGeneratesStaticWrapperAndBoxingExport() {
     ctorMap.set("new", "fn(x0: f64, y0: f64, x1: f64, y1: f64) -> Self");
     let constructors = new Map<String, Map<String, String>>();
     constructors.set("Rect", ctorMap);
-    let pair = lowerItemsWithConfig("vello_cpu", [], externals, constructors, emptyTables());
+    let pair = lowerItemsWithConfig("vello_cpu", [], externals, constructors, emptyTables(), null);
     assert(pair.unsupported.length() == 0, "unsupported: " + unsupportedTexts(pair.unsupported));
     let found = findSymbolFn(pair.fns, "rnx_vello_cpu_Rect_new");
     assert(found != null, "constructor export lowered");
@@ -1846,7 +1846,7 @@ test fn opaqueMethodsLowerExternalInherentAndConversionCalls() {
     methods.set("BezPath", moveMap);
     methods.set("RoundedRect", rectMap);
     methods.set("PaintType", paintMap);
-    let pair = lowerItemsWithConfig("vello_cpu", [], externals, emptyTables(), methods);
+    let pair = lowerItemsWithConfig("vello_cpu", [], externals, emptyTables(), methods, null);
     assert(pair.unsupported.length() == 0, "vello_cpu unsupported: " + unsupportedTexts(pair.unsupported));
     let moveTo = findSymbolFn(pair.fns, "rnx_vello_cpu_BezPath_moveTo");
     assert(moveTo != null, "moveTo missing");
@@ -1944,7 +1944,7 @@ test fn opaqueMethodTemplatesBoxPlainResultsAndUnwrapDeclaredResults() {
     let methods = new Map<String, Map<String, String>>();
     methods.set("SurfaceTexture", surfaceMap);
     methods.set("ActionRequest", actionMap);
-    let pair = lowerItemsWithConfig("wgpu", [], externals, emptyTables(), methods);
+    let pair = lowerItemsWithConfig("wgpu", [], externals, emptyTables(), methods, null);
     assert(pair.unsupported.length() == 0, "wgpu unsupported: " + unsupportedTexts(pair.unsupported));
     let texture = findSymbolFn(pair.fns, "rnx_wgpu_SurfaceTexture_texture");
     assert(texture != null, "texture missing");
@@ -2018,7 +2018,7 @@ test fn opaqueMethodsScalarResultsAssignInsideUnsafeBlock() {
     widthMap.set("width", "fn(&self) -> i64");
     let methods = new Map<String, Map<String, String>>();
     methods.set("Video", widthMap);
-    let pair = lowerItemsWithConfig("ffmpeg", [], externals, emptyTables(), methods);
+    let pair = lowerItemsWithConfig("ffmpeg", [], externals, emptyTables(), methods, null);
     let width = findSymbolFn(pair.fns, "rnx_ffmpeg_Video_width");
     assert(width != null, "width missing");
     let w = width as BridgeFn;
@@ -2034,7 +2034,7 @@ test fn opaqueMethodsReportUndeclaredTypesInReasons() {
     strokeMap.set("missing", "fn(&self) -> Missing");
     let methods = new Map<String, Map<String, String>>();
     methods.set("BezPath", strokeMap);
-    let pair = lowerItemsWithConfig("vello_cpu", [], externals, emptyTables(), methods);
+    let pair = lowerItemsWithConfig("vello_cpu", [], externals, emptyTables(), methods, null);
     assert(pair.unsupported.length() == 2, "undeclared count: " + unsupportedTexts(pair.unsupported));
     let strokeFound = false;
     let missingFound = false;

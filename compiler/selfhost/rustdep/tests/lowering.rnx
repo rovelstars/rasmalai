@@ -228,6 +228,16 @@ fn lowerForTest(items: Map<String, Array<RustItem>>, traits: Map<String, Array<T
     return holder[0];
 }
 
+fn lowerWs(items: Map<String, Array<RustItem>>, crates: Map<String, String>): BridgeLowering {
+    let holder: Array<BridgeLowering> = [];
+    try {
+        holder.push(lowerBridgeWorkspace(items, emptyTraits(), emptyMono(), false, false, null, emptyExt(), emptyNested(), emptyNested(), [], crates, 1));
+    } catch (err) {
+        assert(false, "lowering threw: " + (err as String));
+    }
+    return holder[0];
+}
+
 fn cExportsForTest(lowering: BridgeLowering, items: Map<String, Array<RustItem>>, used: Array<String>): CExportsResult {
     let holder: Array<CExportsResult> = [];
     try {
@@ -899,4 +909,100 @@ test fn styleExclusionsForModuleOnlyFillsParley() {
     assert(first.modulePath.length() == 0, "exclusion module path empty");
     assert(first.name == "parley::style::FontFamily::List", "exclusion name");
     assert(first.reason == "enum variant does not lower: Cow<'a, [FontFamilyName]> has no rnx value shape", "exclusion reason");
+}
+
+fn wsStruct(name: String, module: String, fields: Array<NamedTy>, allPublic: Bool): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Struct;
+    item.reachable = true;
+    item.path = [name];
+    item.rustDefPath = [module, name];
+    item.shape = TypeShape.Struct([], fields, allPublic);
+    return item;
+}
+
+fn wsBitflags(name: String, module: String, defPath: Array<String>, bits: RnxTy, flags: Array<String>): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Struct;
+    item.reachable = true;
+    item.path = [name];
+    item.rustDefPath = defPath;
+    item.shape = TypeShape.BitFlags([], bits, flags);
+    return item;
+}
+
+fn wsEnum(name: String, module: String, variants: Array<EnumVariant>): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Enum;
+    item.reachable = true;
+    item.path = [name];
+    item.rustDefPath = [module, name];
+    item.shape = TypeShape.Enum([], variants, new Map<String, Array<String>>());
+    return item;
+}
+
+fn wsFn(name: String, params: Array<NamedTy>, result: RnxTy?): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Function;
+    item.reachable = true;
+    item.typedSignature = new FnSig(params, result);
+    return item;
+}
+
+fn wsCrates(pairs: Array<Array<String>>): Map<String, String> {
+    let m = new Map<String, String>();
+    let i = 0;
+    while i < pairs.length() {
+        m.set(pairs[i][0], pairs[i][1]);
+        i = i + 1;
+    }
+    return m;
+}
+
+test fn workspaceSeededBitflagsResolveBorrowerField() {
+    let flags = wsBitflags("Flags", "alpha", ["vendor", "Flags"], RnxTy.U32, ["READ", "WRITE"]);
+    let window = wsStruct("Window", "beta", [new NamedTy("flags", RnxTy.Named(["vendor", "Flags"], []))], true);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [flags]);
+    items.set("beta", [window]);
+    let crates = wsCrates([["alpha", "alpha"], ["beta", "beta"]]);
+    let lowering = lowerWs(items, crates);
+    let betaCore = lowering.modules.get("beta") as LoweredModuleCore;
+    let winInfo = betaCore.structs.get("Window");
+    assert(winInfo != null, "window struct present: " + betaCore.structs.sortedKeys().join(", "));
+    let info = winInfo as StructInfo;
+    assert(info.fields.length() == 1, "one field: " + info.fields.length().toString());
+    let field = info.fields[0];
+    assert(field.rnxType == "Int", "field resolves via seeded bitflags: " + field.rnxType);
+}
+
+test fn borrowedStructChainSeedsOpaqueIntoLoweredBorrower() {
+    let settings = wsStruct("Settings", "alpha", [new NamedTy("level", RnxTy.Named(["third", "Level"], [])), new NamedTy("count", RnxTy.I64)], true);
+    let level = wsEnum("Level", "beta", [new EnumVariant("Quiet", [])]);
+    let useSettings = wsFn("use_settings", [new NamedTy("settings", RnxTy.Named(["alpha", "Settings"], []))], null);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [settings]);
+    items.set("beta", [level, useSettings]);
+    let crates = wsCrates([["alpha", "alpha"], ["beta", "beta"]]);
+    let lowering = lowerWs(items, crates);
+    let betaCore = lowering.modules.get("beta") as LoweredModuleCore;
+    let third = betaCore.opaques.get("ThirdLevel");
+    assert(third != null, "borrowed opaque seeded at lowering: " + betaCore.opaques.sortedKeys().join(", "));
+    assert((third as OpaqueInfo).rustPath == "crate::third::Level", "ThirdLevel rust path: " + (third as OpaqueInfo).rustPath);
+}
+
+test fn bridgeLoweringPreservedCarriesBorrowedValueEnums() {
+    let settings = wsStruct("Settings", "alpha", [new NamedTy("count", RnxTy.I64)], true);
+    let event = wsEnum("Event", "alpha", [new EnumVariant("Quit", []), new EnumVariant("Rgb", [RnxTy.Named(["Settings"], [])])]);
+    let raw = wsFn("raw", [], RnxTy.Named(["alpha", "Event"], []));
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [settings, event]);
+    items.set("beta", [raw]);
+    let crates = wsCrates([["alpha", "alpha"], ["beta", "beta"]]);
+    let lowering = lowerWs(items, crates);
+    assert(listHasValue(lowering.preserved, "AlphaEvent"), "preserved carries the borrowed value enum: " + lowering.preserved.join(", "));
 }

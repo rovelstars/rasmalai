@@ -36,10 +36,16 @@ import {
 import {
     AbiState,
     EnumInfo,
+    StructInfo,
     TypeIdentity,
+    bitflagsRegistry,
     callSiteHintValuesOf,
     collectEnums,
     collectImplTraitNamesOf,
+    collectNamedArgs,
+    collectStructsWithSharedArgs,
+    mergeSharedBitflags,
+    setSeededBitflags,
     setTypeIdentitys
 } from "./abi";
 
@@ -1991,20 +1997,79 @@ fn buildRegistry(items: Map<String, Array<RustItem>>, traits: Map<String, Array<
     return registry;
 }
 
+fn structPathCrateAndBase(rustPath: String): Array<String>? {
+    let stripped = rustPath;
+    if stripped.startsWith("crate::") {
+        stripped = stripped.slice(7, stripped.length());
+    }
+    let extPrefix = EXTERNAL_PREFIX + "::";
+    if stripped.startsWith(extPrefix) {
+        stripped = stripped.slice(extPrefix.length(), stripped.length());
+    }
+    let lt = stripped.indexOf("<");
+    let basePath = stripped;
+    if lt >= 0 {
+        basePath = stripped.slice(0, lt);
+    }
+    let parts = basePath.split("::");
+    if parts.length() == 0 {
+        return null;
+    }
+    let first = parts[0];
+    let last = parts[parts.length() - 1];
+    if first.length() == 0 || last.length() == 0 {
+        return null;
+    }
+    return[first, last];
+}
+
+fn normalizedStructIdentity(rustPath: String): String {
+    let stripped = rustPath;
+    if stripped.startsWith("crate::") {
+        stripped = stripped.slice(7, stripped.length());
+    }
+    let extPrefix = EXTERNAL_PREFIX + "::";
+    if stripped.startsWith(extPrefix) {
+        stripped = stripped.slice(extPrefix.length(), stripped.length());
+    }
+    let lt = stripped.indexOf("<");
+    if lt >= 0 {
+        return stripped.slice(0, lt);
+    }
+    return stripped;
+}
+
+fn canonicalNameForStructPath(rustPath: String): String? {
+    let base = structPathCrateAndBase(rustPath);
+    if base == null {
+        return null;
+    }
+    let pair = base as Array<String>;
+    return canonicalTag(pair[0]) + rnxTypeName(pair[1]);
+}
+
 export class PreparedWorkspace {
     let moduleOrder: Array<String>;
     let resolvedItems: Map<String, Array<RustItem>>;
     let resolvedExternals: Map<String, Map<String, String>>;
+    let sharedArgs: Map<String, Array<Array<RnxTy>>>;
+    let workspaceStructs: Map<String, StructInfo>;
     let workspaceEnums: Map<String, EnumInfo>;
+    let canonicalStructs: Map<String, StructInfo>;
+    let needed: Set<String>;
     let localCanonical: Map<String, String>;
     let registry: WorkspaceRegistry;
     let preserved: Set<String>;
 
-    init(moduleOrder: Array<String>, resolvedItems: Map<String, Array<RustItem>>, resolvedExternals: Map<String, Map<String, String>>, workspaceEnums: Map<String, EnumInfo>, localCanonical: Map<String, String>, registry: WorkspaceRegistry, preserved: Set<String>) {
+    init(moduleOrder: Array<String>, resolvedItems: Map<String, Array<RustItem>>, resolvedExternals: Map<String, Map<String, String>>, sharedArgs: Map<String, Array<Array<RnxTy>>>, workspaceStructs: Map<String, StructInfo>, workspaceEnums: Map<String, EnumInfo>, canonicalStructs: Map<String, StructInfo>, needed: Set<String>, localCanonical: Map<String, String>, registry: WorkspaceRegistry, preserved: Set<String>) {
         this.moduleOrder = moduleOrder;
         this.resolvedItems = resolvedItems;
         this.resolvedExternals = resolvedExternals;
+        this.sharedArgs = sharedArgs;
+        this.workspaceStructs = workspaceStructs;
         this.workspaceEnums = workspaceEnums;
+        this.canonicalStructs = canonicalStructs;
+        this.needed = needed;
         this.localCanonical = localCanonical;
         this.registry = registry;
         this.preserved = preserved;
@@ -2246,5 +2311,101 @@ fn prepareWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String, Arr
         resolvedItems.set(module, applySubstitutions(moduleItems, substitutions));
         extendExternals(resolvedExternals, module, registry.borrowedExternals(module));
     }
-    return new PreparedWorkspace(moduleOrder, resolvedItems, resolvedExternals, workspaceEnums, localNames, registry, preserved);
+    let sharedArgs = new Map<String, Array<Array<RnxTy>>>();
+    let sa = 0;
+    while sa < moduleOrder.length() {
+        let module = moduleOrder[sa];
+        sa = sa + 1;
+        let moduleItems = resolvedItems.get(module) as Array<RustItem>;
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            let sig = item.typedSignature;
+            if sig == null {
+                continue;
+            }
+            let sigVal = sig as FnSig;
+            let pi = 0;
+            while pi < sigVal.params.length() {
+                collectNamedArgs(sigVal.params[pi].ty, sharedArgs);
+                pi = pi + 1;
+            }
+            if sigVal.result != null {
+                collectNamedArgs(sigVal.result as RnxTy, sharedArgs);
+            }
+        }
+    }
+    setSeededBitflags(state, bitflagsRegistry(resolvedItems, localNames));
+    let perModuleStructs: Array<Map<String, StructInfo>> = [];
+    let pm = 0;
+    while pm < moduleOrder.length() {
+        let module = moduleOrder[pm];
+        pm = pm + 1;
+        let moduleItems = resolvedItems.get(module) as Array<RustItem>;
+        let enums = collectEnums(module, moduleItems);
+        let pair = collectStructsWithSharedArgs(module, moduleItems, [], enums, state, sharedArgs);
+        perModuleStructs.push(pair.structs);
+    }
+    let pathsByBase = new Map<String, Set<String>>();
+    let psi = 0;
+    while psi < perModuleStructs.length() {
+        let structs = perModuleStructs[psi];
+        psi = psi + 1;
+        let seen = new Set<String>();
+        let keys = structs.sortedKeys();
+        let ki = 0;
+        while ki < keys.length() {
+            let info = structs.get(keys[ki]) as StructInfo;
+            ki = ki + 1;
+            let pairKey = info.rustPath + KEY_SEP + info.rnxName;
+            if seen.has(pairKey) {
+                continue;
+            }
+            seen.add(pairKey);
+            let base = structPathCrateAndBase(info.rustPath);
+            if base == null {
+                continue;
+            }
+            let baseName = (base as Array<String>)[1];
+            if !pathsByBase.has(baseName) {
+                pathsByBase.set(baseName, new Set<String>());
+            }
+            (pathsByBase.get(baseName) as Set<String>).add(normalizedStructIdentity(info.rustPath));
+        }
+    }
+    let ambiguousBases = new Set<String>();
+    let abKeys = pathsByBase.sortedKeys();
+    let abi = 0;
+    while abi < abKeys.length() {
+        if (pathsByBase.get(abKeys[abi]) as Set<String>).len() > 1 {
+            ambiguousBases.add(abKeys[abi]);
+        }
+        abi = abi + 1;
+    }
+    let workspaceStructs = new Map<String, StructInfo>();
+    let wsi = 0;
+    while wsi < perModuleStructs.length() {
+        let structs = perModuleStructs[wsi];
+        wsi = wsi + 1;
+        let keys = structs.sortedKeys();
+        let ki = 0;
+        while ki < keys.length() {
+            let name = keys[ki];
+            let info = structs.get(name) as StructInfo;
+            ki = ki + 1;
+            let base = structPathCrateAndBase(info.rustPath);
+            if base != null {
+                let baseName = (base as Array<String>)[1];
+                if baseName == name && ambiguousBases.has(baseName) {
+                    continue;
+                }
+            }
+            if !workspaceStructs.has(name) {
+                workspaceStructs.set(name, info);
+            }
+        }
+    }
+    mergeSharedBitflags(state, workspaceStructs, new Map<String, StructInfo>());
+    return new PreparedWorkspace(moduleOrder, resolvedItems, resolvedExternals, sharedArgs, workspaceStructs, workspaceEnums, new Map<String, StructInfo>(), new Set<String>(), localNames, registry, preserved);
 }
