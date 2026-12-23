@@ -15495,3 +15495,357 @@ future slice loads trampoline objects in-process,
 the first landable pocket is the pool-depth slot
 sharing above, followed by the file-handle
 leftover substrate from 10be.
+
+## Slice 10bv: freestanding and wasm trampoline forms survey (survey only)
+
+Survey only. No pocket landed: the two proven
+one-line runtime fixes below sit in
+`compiler/runtime/`, outside this slice's write
+bounds, and every cli gating extension would be a
+semantics lie on current substrates (last section).
+The covered set was recomputed from
+`compiler/cli/src/cmd/trampoline.rs:1-102` (94
+names: 5 direct, 8 stageb, 81 lowering-file) and
+matched per symbol against three Rust surfaces:
+the freestanding stub archive, the wasm pack
+archive, and the direct-rustc wasm archive. All
+build evidence is bounded runs under
+`target/10bv-out/` (logs and symbol censuses
+kept; heavy target dirs removed).
+
+Two different wasm runtimes exist and must not be
+conflated:
+
+- Path B (the product path): a WASI target pack
+  is required or the link fails E124
+  (`compiler/cli/src/cmd/mod.rs:210-223`); inputs
+  are user objects, pack crt/libs/builtins, and
+  the resolved runtime archive
+  (`mod.rs:250-265`, resolved at `mod.rs:75-122`).
+  The pack archive is the standalone
+  `compiler/runtime/wasi` crate (no_std, hand
+  declared preview1 imports), staged by the
+  `wasi_pack` sysroot example
+  (`compiler/sysroot/examples/wasi_pack.rs:4-9`).
+  There is no wasi-libc in the tree (searched
+  `compiler/runtime`, `compiler/sysroot`,
+  `compiler/cli/src`: no hits); the only imports
+  are `fd_write`, `proc_exit`, `clock_time_get`,
+  `random_get`, and `poll_oneoff`
+  (`compiler/runtime/wasi/src/wasi.rs:44-56`).
+- Path A (the embedded-archive path):
+  `compiler/runtime/build.rs:69-102` builds
+  `src/native/mod.rs` with rustc `--cfg
+  reactor_stub` for a wasm32 target
+  (`build.rs:752-753`), swapping only the reactor
+  module for `reactor_wasm.rs`
+  (`native/mod.rs:18-23`). It does not build at
+  HEAD (blocker section below).
+
+### Freestanding runtime today
+
+Selection is by cargo feature plus target:
+`native/mod.rs:1-10` makes the native module
+`no_std` under `feature = "freestanding"` and
+re-exports the stub modules (`fs`, `io`, `net`,
+`pretty`, `reactor`, `sync`, and friends), while
+`common`, `string`, `collections`, `interrupt`,
+and `crypto` stay the real files
+(`native/mod.rs:61-78`). The bundle archive
+builds today for both none targets with the
+original code (bounded evidence:
+`target/10bv-out/freestanding-bundle-x86_64.log`
+and `...-aarch64.log`, exit 0; the resulting
+x86_64 archive defines all 94 covered names plus
+`_start`, census in
+`target/10bv-out/freestanding-symbols.txt`).
+Targets are `x86_64-unknown-none` and
+`aarch64-unknown-none`, tier 3, facilities
+Alloc+Hardware only, prelude `@std/freestanding`
+(`compiler/sysroot/src/target.rs:494,531,581-595,671-685,712-714`).
+A product links through the freestanding branch
+at `compiler/cli/src/cmd/build.rs:2195-2213`
+(fully static, entry `_start`, inputs user
+objects plus runtime plus foreign libs) against
+a staged pack archive; there is no none-pack
+builder example next to `wasi_pack.rs` (only
+`pack_seal`, `uefi_pack`, `wasi_pack` exist).
+
+Per symbol, from `freestanding_stub.rs` source
+(not hosted analogies):
+
+- Real: `common` (allocator hook, TLS slots,
+  headers) and `collections` are the hosted
+  files; the stub `pretty` module is a full
+  walker (lines 1158-2006) whose export
+  `rnx_io_pretty` (1893-1896) always renders
+  colorless (`pretty_any_colored` ignores its fd
+  and forces `color: false`, 1870-1875), and the
+  seven 10bc getters are real over its FS
+  registries (1914-2005), with
+  `__rnx_pretty_color_on` answering 0 (1915).
+  The stub `error` module is likewise real
+  (711-880).
+- Reactor/scheduler/future: flat twins. C
+  entries return -1 or null (359-543: binds,
+  enqueue, submit_park, table reads, park,
+  adopt, pending, dns_submit, perform), the
+  scheduler drain/poke/wait return 0 (260-278),
+  and the internal `net_*`/`tls_*` functions
+  return -1 with fixed unsupported texts
+  (545-692). There is no reactor and no poll
+  loop; inline waits spin on the caller's own
+  slices because nothing completes them.
+- Io/fs/net C surface: one-line stubs.
+  Print trio is void no-op (2011-2017) even
+  though a serial writer exists in the same file
+  (179-183, used only by boot messages);
+  `__rnx_stdout_write_all` returns -1 (2013).
+  Clocks return 0 (2027-2029), sleep is a no-op
+  (2031), env answers null/false (2083-2085),
+  the file family answers 0, null, or -1 for
+  lock (2033-2067, 2055-2059), and the fs
+  one-shot family answers false, null, or 0
+  (2171-2235), including `rnx_fs_pool_depth`
+  flat 0 (2237) and the mmap family null/0/no-op
+  (2239-2253).
+- One divergence between the stub's two net
+  layers: the C exports return 0 for waits and
+  for `rnx_net_listener_bind` (2263-2271, 2287)
+  where the hosted impl returns -1 on failure
+  (`reactor.rs:2191-2198`) and the internal stub
+  functions return -1 (545-630). Starts
+  (`connect_start`, `dns_lookup_start`,
+  `accept_start`) return -1 in both layers
+  (2259, 2279, 2294).
+
+### Bundle panic_handler blocker, root-caused
+
+The freestanding feature build fails only in
+one configuration: bundle crate, host target,
+`--features "native-bundle freestanding"`
+(evidence: `target/10bv-out/freestanding-bundle-host.log`,
+exit 101, sole error `#[panic_handler] function
+required, but not found`). Cause: the feature
+turns the module `no_std`
+(`native/mod.rs:1`), but the only panic handler
+is gated on the target OS, not the feature
+(`freestanding_stub.rs:219-223`,
+`#[cfg(target_os = "none")]`). Both none targets
+build today because they satisfy that cfg. This
+is a one-line registration gap, proved on a
+scratch copy under `target/10bv-out/rtcopy/`
+(not in tree): widening the cfg to
+`any(target_os = "none", feature = "freestanding")`
+makes the host+freestanding build exit 0 and
+keeps the x86_64-none build exit 0
+(`...-host-patched.log`, `...-none-patched.log`).
+Landing it needs a runtime slice (the file is
+outside this slice's bounds); its targeted proof
+is those two cargo commands. No structural tail
+was found behind it.
+
+### Wasm path A blocker, root-caused
+
+Replaying the `build.rs:71-101` rustc invocation
+for `wasm32-unknown-unknown` fails with exactly
+one error (`target/10bv-out/wasm-archive-a2.log`):
+`net.rs:51` calls `reactor::net_recv_array_impl`
+(hosted signature `reactor.rs:1929`), which
+`reactor_wasm.rs` never defines. Adding the
+null-returning twin on the scratch copy builds
+green (`...-wasm-archive-a-patched.log`, exit 0)
+and the archive defines 92 of 94 covered names;
+the missing pair is both clocks, because
+`io.rs:551-565` gates the wasm clock variant on
+`not(reactor_stub)` and the hosted variant on
+`not(target_arch = "wasm32")`, so a reactor_stub
+build gets neither. Both fixes are named
+substrate entries for a runtime slice:
+`pub(crate) fn net_recv_array_impl(_handle: i64,
+_n: i64) -> *mut u8` in `reactor_wasm.rs`, and
+the clock cfg at `io.rs:551`.
+
+### RootASM, hardware, allocator, panic
+
+RootASM today: the attribute and asm instruction
+calls are real in the Rust compiler (semantic
+checks `compiler/frontend/src/semantic/walker.rs:1680-1912`;
+lowering tables including `syscall` implicit
+registers at
+`compiler/lir/src/lower/calls/intrinsics.rs:2712`),
+LLVM backend only (Cranelift rejects with E108,
+`compiler/cranelift/src/jit/compile.rs:680,2458`).
+The stdlib surface is `@std/hardware` catalog
+stubs: `Interrupts` (`lib.rnx:62`), `Ports`,
+`Msrs`, `Cpuid`, `Paging`, `X86Asm`
+(`asm/x86_64.rnx:155,177,200,233,285`), `SysRegs`,
+`Cache`, `A64Asm` (`asm/aarch64.rnx:203,230,286`),
+and generic `Asm` (`asm.rnx:39`), all empty
+classes whose methods are compiler-claimed. The
+syscall precedent is the raw instruction:
+`X86Asm.syscall()` with the number in Rax
+(manual `13-hardware-and-ffi.md:247`, exercised
+as getpid in the RootASM e2e test). There is no
+syscall catalog class and no stdlib syscall
+wrapper (searched both hardware asm files: no
+`syscall` entry). Stage C `_start` in rnx has
+one named gap: the archive `_start` is a strong
+symbol (`freestanding_stub.rs:192-194` x86_64,
+global asm 77-111 aarch64) in the same
+codegen-units=1 member as everything else, so a
+user RootASM `_start` collides whenever any
+other archive symbol is pulled; the named fix is
+a weak `boot_entry` or a member split (substrate
+design, not done here).
+
+Allocator (10g) freestanding arm: real. The
+registration synthesized at
+`compiler/lir/src/lower/mod.rs:2374-2435` calls
+`rnx_set_allocator`, whose freestanding build is
+the hosted `common.rs:486` hook; the default
+allocator is the stub bump arena (256 KiB,
+`freestanding_stub.rs:118-164`) with free a
+dispatch that returns true without reclaiming
+when no hook is installed (`common.rs:459-474`).
+PanicHandler (10i) freestanding arm: inert. The
+synthesized init (`lower/mod.rs:2437-2483`)
+calls `rnx_set_panic_handler`, whose stub twin
+is an empty function (`freestanding_stub.rs:2023`)
+and `rnx_panic` loops forever without reading
+the message or any handler (2021). On wasm path
+B both setters are absent from the wasi archive
+(census in `target/10bv-out/wasi-symbols.txt`:
+`rnx_alloc`/`rnx_free` present,
+`rnx_set_allocator`/`rnx_set_panic_handler`
+absent), while `rnx_panic_str` is real
+(`wasi/src/lib.rs:170-176`). Named substrate for
+both: store-and-dispatch arms mirroring hosted
+`io.rs:391-435` in the stub io module and one
+static slot pair in the wasi crate.
+
+### Per-family verdict table
+
+Forms named: exists-real (Rust archive carries
+real behavior), stub (symbol present, flat
+answer), absent, portable (wrapper logic needs
+only named substrate twins), blocked (named
+substrate missing), permanent-no-form.
+
+| Family (count) | Freestanding today | Wasm product (path B) | Freestanding wrapper form | Wasm wrapper form |
+| --- | --- | --- | --- | --- |
+| direct covered io/reuseport (5) | stub: false/null, bind C-export 0 (`freestanding_stub.rs:2037,2061-2065,2290`) | absent; path A hosted files define them when built | permanent-no-form: all imports are libc (`trampoline_direct.rnx:25-43`), no tty/socket substrate exists | permanent-no-form: preview1 has no sockets or tty query in the declared imports (`wasi.rs:44-56`) |
+| direct unwrapped (4: kill/longjmp pair, process_kill) | kill/longjmp absent; process_kill stub 0 (2157) | absent (`proc_exit` exists, `wasi.rs:47`) | permanent-no-form (10bt decision stands; no process concept) | permanent-no-form |
+| stageb mmap (8) | stub null/0/no-op (2239-2253) | absent | permanent-no-form: libc mmap family (`trampoline_stageb.rnx:63-80`); a kernel has no mmap syscall surface to wrap | permanent-no-form: linear memory grow replaces mmap; no preview1 mapping import |
+| fs one-shot (33) | stub false/null/0 (2171-2235) | absent, although the descriptor claims Fs (`target.rs:485-492`) and `@std/fs` passes its capability gate: a link-time gap | blocked-on-named-substrate: a freestanding vfs/ramdisk behind the `fs` stub module plus a defined stat layout (wrapper reads glibc offsets, `trampoline_lowering.rnx:60-63`) | blocked-on-named-substrate: `path_open`/`fd_read`/`fd_seek`/`fd_close`/`path_filestat_get` imports in `wasi.rs:44-56` plus `rnx_fs_*` bodies in the wasi crate |
+| clock (2) | stub 0 (2027-2029) | exists-real in wasi crate (lib.rs:399-414 over `clock_time_get`) | blocked: needs a tick source substrate (rdtsc is in the asm table, `intrinsics.rs:2710`, but no TSC driver exists) | exists-real already; a wrapper would only duplicate it |
+| sleep (1) | stub no-op (2031) | exists-real via `poll_oneoff` (lib.rs:417-419, wasi.rs:85-109) | blocked on the same tick substrate | exists-real already |
+| env get/has (2) | stub null/false (2083-2085) | absent | blocked: no env/cmdline block substrate in the stub | blocked-on-named-import: `environ_get`/`environ_sizes_get` are preview1 but undeclared (`wasi.rs:44-56`) |
+| print trio (3) | stub void no-op (2011-2017); stdout substrate twin -1 (2013) | exists-real under wasi names `rnx_wasi_println`/`_write` (lib.rs:116-134 over `fd_write`); `rnx_print_*` absent | blocked-on-named-substrate: a serial arm for `__rnx_stdout_write_all` in the stub io module (serial writer exists at 179-183); past it, the shaping half is portable-as-is | blocked-on-named-substrate: `__rnx_stdout_write_all` in the wasi crate over `write_bytes` (`wasi.rs:126-128`); past it, portable-as-is |
+| pool depth (1) | stub flat 0 (2237); TLS substrate is a 256-slot array (`common.rs:1125-1164`) | absent (no `__rnx_tls_*` in wasi archive) | blocked-on-named-substrate: wrapper slot 910101 (`trampoline_lowering.rnx:4405-4412`) exceeds the array and would answer max(delta,0) per call, not the stub's flat 0 and not a nesting counter. Fix shape: keyed slot map in the freestanding TLS arm (hosted shape `common.rs:1120-1123`), then portable-as-is. A low reserved slot instead would collide with user threadlocals by construction | blocked-on-named-substrate: single-thread `__rnx_tls_load`/`__rnx_tls_store` statics in the wasi crate, then portable-as-is |
+| io_pretty (1) | exists-real walker, colorless (1158-2006, 1893-1896) | absent; path A defines it from hosted `pretty.rs` when built | exists-real already; a wrapper would duplicate the Rust walker for no gain | blocked-on-named-substrate: the 10bc getters plus note tables over the wasi heap (absent today); `@std/wasi` printing does not use it |
+| file handles (14) | stub 0/null/-1 (2033-2067) | absent | blocked on the fs substrate above; wrapper cell state also rides mutex 910102/910104 (`trampoline_lowering.rnx:6068-6086`) whose freestanding twin is a no-op (`freestanding_stub.rs:1059-1063`), safe only because spawn returns -1 (1129-1138) | blocked on the wasm fd imports above; single-threaded, so a no-op mutex twin is semantically fine there |
+| net admission (3) | stub: starts -1, listener_bind C 0 (2259,2279,2287) | absent and capability-gated off: no Net facility (`target.rs:485-494`), `@std/net` rejected before link | permanent-no-form today: no NIC or loopback substrate; named revisit surface is a real `__rnx_reactor_adopt_fd` (stub twin -1 at 488) over a driver | permanent-no-form by design: preview1 has no sockets and the crate targets preview1 hosts on purpose (`wasi.rs:7-10`) |
+| reactor binds (6) | stub -1 (359-410) | absent; path A stub -1 (`reactor_wasm.rs:138-190`) | permanent-no-form: wrappers are pure forwards to substrate entries whose twins already answer -1; linking them changes nothing | permanent-no-form (same; `poll_inline` false at `reactor_wasm.rs:13-15`) |
+| reactor waits (4) | stub C 0 vs internal -1 (2263-2271 vs 556-570) | absent; path A internal -1 (336-358) | permanent-no-form (as binds) | permanent-no-form |
+| reactor table reads (9) | stub -1/null (432-475) | absent; path A -1/null (212-255) | permanent-no-form (as binds) | permanent-no-form |
+| parked waits (2) | stub -1 (477-485) | absent; path A -1 (257-265) | permanent-no-form (as binds) | permanent-no-form |
+| permanent five (accept_start, handshake, tls recv/send binds) | stub -1 (604-606, 636-648, C 2294) | absent; path A -1 (183-190, 414-426) | permanent substrate everywhere (10bs verdict unchanged) | permanent-no-form |
+
+There is no reactor on either target by design,
+and the stub semantics say so plainly: every
+admission returns -1 (freestanding C layer
+excepted, above), waits answer 0 or -1 without
+ever completing, and the wasm twin's
+`poll_inline` is false so inline waits spin on
+their own slices (10bs). A freestanding reactor
+would be a new driver over a NIC substrate that
+does not exist; a wasm reactor would need
+preview2 tcp, which the wasi crate excludes on
+purpose.
+
+### Pocket verdicts (recorded before any code)
+
+- Bundle panic_handler cfg widening: proven
+  one-line on a scratch copy (above), but the
+  file is `compiler/runtime/`, outside this
+  slice's write bounds. Deferred with the exact
+  patch and proof commands recorded; first
+  candidate for the next runtime slice.
+- Wasm `net_recv_array_impl` twin plus clock cfg:
+  proven one-fn on a scratch copy, same bounds
+  exclusion. Deferred, named.
+- Pool depth freestanding slot strategy: needs
+  the keyed TLS map in `common.rs` (runtime
+  bounds) or accepts a semantics lie. Deferred,
+  named substrate above.
+- Print shaping on freestanding/wasm: needs the
+  `__rnx_stdout_write_all` arms (stub io module,
+  wasi crate; both out of bounds). Deferred,
+  named.
+- Cli gate extension to freestanding/wasm
+  (`compiler/cli/src/cmd/build.rs:1473-1490`
+  currently E108s everything but ELF Linux glibc
+  x86_64/aarch64): rejected without a pocket
+  proof. The wrappers import libc names
+  (mmap, open, socket, clock_gettime in the
+  three import blocks) that neither link
+  provides (fully static none link at
+  `build.rs:2195-2213` has no libc inputs; the
+  wasm pack link at `mod.rs:250-265` rejects
+  `-l` names with E108), so extending the gate
+  today converts a clean E108 into link
+  failures or stub-clobbering duplicates. No
+  `trampoline.rs` change landed.
+
+### Evidence
+
+Bounded runs, all log files kept under
+`target/10bv-out/`:
+
+- Freestanding bundle, original code:
+  x86_64-unknown-none exit 0, aarch64 exit 0
+  (`freestanding-bundle-x86_64.log`,
+  `freestanding-bundle-aarch64.log`); nm census
+  of the x86_64 archive: 94/94 covered defined,
+  `_start` defined.
+- Bundle host+freestanding, original code:
+  exit 101, one panic_handler error
+  (`freestanding-bundle-host.log`); scratch copy
+  with the cfg widened: exit 0 host and
+  x86_64-none (`...-patched.log` pair).
+- Wasm path A rustc replay: exit 1, sole error
+  missing `net_recv_array_impl`
+  (`wasm-archive-a2.log`); scratch copy plus
+  twin: exit 0, 92/94 defined, clocks missing
+  (census recorded in session output).
+- Wasi crate (path B archive) build: exit 0
+  (`wasi-crate.log`); llvm-nm census: of the 94
+  covered names only clocks and sleep are
+  present (real), the other 91 absent
+  (`wasi-symbols.txt`).
+
+No test suite ran: no pocket touched code, per
+the tiered verification policy. The only tree
+change in this slice is this README section.
+
+### Closeout and remaining list
+
+Stage B is closed (10bt). Remaining anywhere:
+the abi tail in the parallel qwen arm; the two
+proven runtime one-liners above (panic_handler
+cfg, wasm twin plus clock cfg) for a runtime
+slice; freestanding forms behind the named
+substrates (TLS slot map, serial stdout arm,
+vfs/ramdisk, NIC adopt) and wasm forms behind
+the named wasi imports (fd/path/environ families
+plus the stdout and TLS entries); the deferred
+interpreter pocket from 10bu (pool-depth slot
+sharing if in-process trampoline loading ever
+lands); the pre-push gate; and user decisions
+on targets. Recommended next slice: land the
+two proven runtime one-liners in one small
+runtime slice with the targeted builds above as
+its proof, since they unblock host-side
+freestanding checks and the path A archive that
+every later wasm trampoline question builds on.
