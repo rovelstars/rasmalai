@@ -83,6 +83,7 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "__rnx_reactor_bind_send",
     "__rnx_reactor_bind_recv_buf",
     "__rnx_reactor_bind_send_buf",
+    "__rnx_reactor_bind_dns",
     "rnx_net_connect_wait",
     "rnx_net_recv_or_wait",
     "rnx_net_send_or_wait",
@@ -646,16 +647,17 @@ mod tests {
                 "{name} import must survive filtering"
             );
         }
-        // bind_dns is not covered (substrate bind_existing
-        // routes through the exported bind_dns name), so
-        // its wrapper and the bind_existing import drop out.
+        // bind_dns is covered now that substrate
+        // bind_existing kind 0 calls the internal impl
+        // instead of the exported name, so its wrapper
+        // and the bind_existing import survive.
         assert!(
-            !out.contains("fn __rnx_reactor_bind_existing("),
-            "__rnx_reactor_bind_existing import must stay filtered out"
+            out.contains("fn __rnx_reactor_bind_existing("),
+            "__rnx_reactor_bind_existing import must survive filtering"
         );
         assert!(
-            !out.contains("export fn __rnx_reactor_bind_dns("),
-            "__rnx_reactor_bind_dns must stay filtered out"
+            out.contains("export fn __rnx_reactor_bind_dns("),
+            "__rnx_reactor_bind_dns must survive filtering"
         );
         for name in [
             "dup",

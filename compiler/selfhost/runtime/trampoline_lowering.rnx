@@ -306,10 +306,9 @@
 //! the TLS binds stay substrate per 10bm; the parked
 //! bind_slot_task has no C symbol to cover and reaches
 //! the substrate through bind_existing kind 1. The
-//! __rnx_reactor_bind_dns wrapper below is NOT covered:
-//! substrate bind_existing kind 0 calls the exported
-//! bind_dns name, so a covered wrapper would recurse
-//! through itself (probe-proven, stack exhausted).
+//! __rnx_reactor_bind_dns is covered (10bp): substrate
+//! bind_existing kind 0 calls the internal impl directly,
+//! so the weakened wrapper cannot recurse through itself.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,

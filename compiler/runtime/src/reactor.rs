@@ -2498,8 +2498,7 @@ pub unsafe extern "C" fn __rnx_reactor_bind_accept(handle: i64, task: i64) -> i6
     0
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64 {
+fn bind_dns_impl(slot_id: i64, task: i64) -> i64 {
     let r = reactor_for_ref(slot_id);
     let slot = match r.inner.conn.lock() {
         Ok(conn) => conn.dns.get(&slot_id).map(|e| e.slot.clone()),
@@ -2512,6 +2511,11 @@ pub unsafe extern "C" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64 
         }
         None => -1,
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64 {
+    bind_dns_impl(slot_id, task)
 }
 
 fn enqueue_op_from_code(op: i64) -> Option<Op> {
@@ -2605,7 +2609,10 @@ pub unsafe extern "C" fn __rnx_reactor_direct_send_buf(handle: i64, buf: i64, of
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_reactor_bind_existing(kind: i64, id: i64, task: i64) -> i64 {
     match kind {
-        0 => unsafe { __rnx_reactor_bind_dns(id, task) },
+        // bind_dns_impl, not the exported name: under trampoline
+        // weakening the wrapper defines __rnx_reactor_bind_dns, and
+        // routing through that name would recurse wrapper to substrate.
+        0 => bind_dns_impl(id, task),
         1 => bind_slot_task(id, task),
         _ => -1,
     }
@@ -5201,6 +5208,15 @@ mod tests {
         );
         assert_eq!(dns_lookup_wait(slot2), -4);
         assert_eq!(dns_lookup_get(slot2), "127.0.0.1");
+        let slot3 = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(bind_dns_impl(slot3, 977_805), 0);
+        assert_eq!(bind_dns_impl(-1, 977_805), -1);
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot3, alloc_str("127.0.0.1"), std::ptr::null()) },
+            0
+        );
+        assert_eq!(dns_lookup_wait(slot3), 0);
+        assert_eq!(dns_lookup_get(slot3), "127.0.0.1");
         let lh = net_listener_bind("127.0.0.1", 0);
         assert!(lh > 0);
         let port = net_listener_port(lh);
