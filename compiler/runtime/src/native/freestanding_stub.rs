@@ -2561,6 +2561,237 @@ mod tests {
 
 #[allow(unused)]
 pub mod fs {
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use super::super::collections::SpinMutex;
+
+// Ramfs core storage (10dg, internal only; exported entries wired in 10dh+).
+// D1 hybrid: per-file Vec<u8> via the global allocator under a hard accounted
+// byte cap. 256 KiB matches the bump arena, so accounted bytes cannot exceed
+// what the arena can hold without an embedder hook allocator.
+pub(crate) const RAMFS_CAP_BYTES: usize = 256 * 1024;
+// D7: hosted paths run to ~4096; freestanding storage stays small.
+pub(crate) const RAMFS_PATH_MAX: usize = 512;
+// Bounds map/key metadata overhead that data accounting does not see.
+pub(crate) const RAMFS_MAX_NODES: usize = 1024;
+pub(crate) const RAMFS_FILE_MODE: u32 = 0o644;
+pub(crate) const RAMFS_DIR_MODE: u32 = 0o755;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RamfsKind {
+    File,
+    Dir,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RamfsInode {
+    pub(crate) kind: RamfsKind,
+    pub(crate) mode: u32,
+    pub(crate) data: Vec<u8>,
+}
+
+impl RamfsInode {
+    pub(crate) fn file(data: Vec<u8>) -> RamfsInode {
+        RamfsInode { kind: RamfsKind::File, mode: RAMFS_FILE_MODE, data }
+    }
+
+    pub(crate) fn dir() -> RamfsInode {
+        RamfsInode { kind: RamfsKind::Dir, mode: RAMFS_DIR_MODE, data: Vec::new() }
+    }
+}
+
+pub(crate) struct RamfsStore {
+    pub(crate) map: BTreeMap<String, RamfsInode>,
+    pub(crate) bytes_used: usize,
+}
+
+impl RamfsStore {
+    pub(crate) const fn new() -> RamfsStore {
+        RamfsStore { map: BTreeMap::new(), bytes_used: 0 }
+    }
+
+    fn ensure_root(&mut self) {
+        if !self.map.contains_key("/") {
+            self.map.insert(String::from("/"), RamfsInode::dir());
+            self.bytes_used += 1;
+        }
+    }
+}
+
+static RAMFS: SpinMutex<RamfsStore> = SpinMutex::new(RamfsStore::new());
+
+fn ramfs_charge(key: &str, inode: &RamfsInode) -> usize {
+    key.len() + inode.data.len()
+}
+
+// All-or-nothing capacity predicate (D1/D2): true only when replacing
+// replaced_charge accounted bytes with new_charge stays within the cap.
+pub(crate) fn ramfs_can_store(used: usize, replaced_charge: usize, new_charge: usize) -> bool {
+    used.checked_sub(replaced_charge)
+        .and_then(|base| base.checked_add(new_charge))
+        .is_some_and(|total| total <= RAMFS_CAP_BYTES)
+}
+
+pub(crate) fn ramfs_node_fits(count: usize) -> bool {
+    count < RAMFS_MAX_NODES
+}
+
+fn ramfs_push_segment<'a>(parts: &mut Vec<&'a str>, segment: &'a str) {
+    match segment {
+        "" | "." => {}
+        ".." => {
+            parts.pop();
+        }
+        _ => parts.push(segment),
+    }
+}
+
+// Lexical normalization only: no symlink chasing (D3 is a later decision).
+// "" resolves to cwd here; whether fallible ops accept "" is the caller's
+// choice in 10di, so this helper must not be read as that permission.
+pub(crate) fn ramfs_normalize<'a>(path: &'a str, cwd: &'a str) -> Option<String> {
+    if path.len() > RAMFS_PATH_MAX || cwd.len() > RAMFS_PATH_MAX {
+        return None;
+    }
+    let mut parts: Vec<&'a str> = Vec::new();
+    if !path.starts_with('/') {
+        for segment in cwd.split('/') {
+            ramfs_push_segment(&mut parts, segment);
+        }
+    }
+    for segment in path.split('/') {
+        ramfs_push_segment(&mut parts, segment);
+    }
+    let mut out = String::new();
+    if parts.is_empty() {
+        out.push('/');
+    } else {
+        for part in &parts {
+            out.push('/');
+            out.push_str(part);
+        }
+    }
+    if out.len() > RAMFS_PATH_MAX {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+pub(crate) fn ramfs_normalize_absolute(path: &str) -> Option<String> {
+    if path.is_empty() || !path.starts_with('/') {
+        return None;
+    }
+    ramfs_normalize(path, "/")
+}
+
+fn ramfs_key_is_normalized(key: &str) -> bool {
+    ramfs_normalize_absolute(key).as_deref() == Some(key)
+}
+
+#[cfg(test)]
+pub(crate) fn ramfs_reset_for_test() {
+    RAMFS.with_mut(|store| {
+        *store = RamfsStore::new();
+        store.ensure_root();
+    });
+}
+
+pub(crate) fn ramfs_used_bytes() -> usize {
+    RAMFS.with(|store| store.bytes_used)
+}
+
+pub(crate) fn ramfs_node_count() -> usize {
+    RAMFS.with(|store| store.map.len())
+}
+
+pub(crate) fn ramfs_get(key: &str) -> Option<RamfsInode> {
+    if !ramfs_key_is_normalized(key) {
+        return None;
+    }
+    RAMFS.with_mut(|store| {
+        store.ensure_root();
+        store.map.get(key).cloned()
+    })
+}
+
+// Replacing a file's Vec allocates a fresh one; on the bump allocator the
+// old bytes are not reclaimed (accounting still charges only the new data).
+pub(crate) fn ramfs_put_file(key: &str, data: &[u8]) -> bool {
+    if !ramfs_key_is_normalized(key) {
+        return false;
+    }
+    let data = data.to_vec();
+    RAMFS.with_mut(|store| {
+        store.ensure_root();
+        match store.map.get(key) {
+            Some(inode) if inode.kind == RamfsKind::Dir => false,
+            Some(inode) => {
+                let old_charge = ramfs_charge(key, inode);
+                let new_charge = key.len() + data.len();
+                if !ramfs_can_store(store.bytes_used, old_charge, new_charge) {
+                    return false;
+                }
+                let mode = inode.mode;
+                let base = store.bytes_used - old_charge;
+                store.bytes_used = base + new_charge;
+                store.map.insert(key.to_string(), RamfsInode { kind: RamfsKind::File, mode, data });
+                true
+            }
+            None => {
+                if !ramfs_node_fits(store.map.len()) {
+                    return false;
+                }
+                let new_charge = key.len() + data.len();
+                if !ramfs_can_store(store.bytes_used, 0, new_charge) {
+                    return false;
+                }
+                store.bytes_used += new_charge;
+                store.map.insert(key.to_string(), RamfsInode::file(data));
+                true
+            }
+        }
+    })
+}
+
+pub(crate) fn ramfs_put_dir(key: &str) -> bool {
+    if !ramfs_key_is_normalized(key) {
+        return false;
+    }
+    RAMFS.with_mut(|store| {
+        store.ensure_root();
+        match store.map.get(key) {
+            Some(inode) => inode.kind == RamfsKind::Dir,
+            None => {
+                if !ramfs_node_fits(store.map.len()) {
+                    return false;
+                }
+                if !ramfs_can_store(store.bytes_used, 0, key.len()) {
+                    return false;
+                }
+                store.bytes_used += key.len();
+                store.map.insert(key.to_string(), RamfsInode::dir());
+                true
+            }
+        }
+    })
+}
+
+pub(crate) fn ramfs_remove(key: &str) -> Option<RamfsInode> {
+    if key == "/" || !ramfs_key_is_normalized(key) {
+        return None;
+    }
+    RAMFS.with_mut(|store| {
+        store.ensure_root();
+        let inode = store.map.remove(key)?;
+        let charge = ramfs_charge(key, &inode);
+        store.bytes_used = store.bytes_used.saturating_sub(charge);
+        Some(inode)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_exists(path: *const u8) -> bool { false }
 #[unsafe(no_mangle)]
@@ -2701,6 +2932,133 @@ mod tests {
             assert_eq!(rnx_fs_pool_depth(-1), 0);
         }
         FS_POOL_DEPTH.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn ramfs_normalize_resolves_lexically_with_cwd() {
+        assert_eq!(ramfs_normalize("", "/"), Some("/".to_string()));
+        assert_eq!(ramfs_normalize("", "/work"), Some("/work".to_string()));
+        assert_eq!(ramfs_normalize("", ""), Some("/".to_string()));
+        assert_eq!(ramfs_normalize(".", "/work"), Some("/work".to_string()));
+        assert_eq!(ramfs_normalize("./a", "/work"), Some("/work/a".to_string()));
+        assert_eq!(ramfs_normalize("a/b", "/work"), Some("/work/a/b".to_string()));
+        assert_eq!(ramfs_normalize("..", "/work"), Some("/".to_string()));
+        assert_eq!(ramfs_normalize("..", "/"), Some("/".to_string()));
+        assert_eq!(ramfs_normalize("a/../../b", "/work/sub"), Some("/work/b".to_string()));
+        assert_eq!(ramfs_normalize("a", "/work/../other"), Some("/other/a".to_string()));
+    }
+
+    #[test]
+    fn ramfs_normalize_collapses_slashes_and_clamps_at_root() {
+        assert_eq!(ramfs_normalize("/", "/work"), Some("/".to_string()));
+        assert_eq!(ramfs_normalize("//a///b//", "/"), Some("/a/b".to_string()));
+        assert_eq!(ramfs_normalize("/a/b/", "/"), Some("/a/b".to_string()));
+        assert_eq!(ramfs_normalize("/file/", "/"), Some("/file".to_string()));
+        assert_eq!(ramfs_normalize("/a/./b/../c", "/"), Some("/a/c".to_string()));
+        assert_eq!(ramfs_normalize("/..", "/"), Some("/".to_string()));
+        assert_eq!(ramfs_normalize("/../a", "/"), Some("/a".to_string()));
+        assert_eq!(ramfs_normalize("/.../..a", "/"), Some("/.../..a".to_string()));
+    }
+
+    #[test]
+    fn ramfs_normalize_enforces_path_cap() {
+        let at_cap = alloc::format!("/{}", "a".repeat(RAMFS_PATH_MAX - 1));
+        assert_eq!(at_cap.len(), RAMFS_PATH_MAX);
+        assert_eq!(ramfs_normalize(&at_cap, "/"), Some(at_cap));
+        let over_cap = alloc::format!("/{}", "a".repeat(RAMFS_PATH_MAX));
+        assert_eq!(ramfs_normalize(&over_cap, "/"), None);
+        let long_cwd = alloc::format!("/{}", "a".repeat(RAMFS_PATH_MAX));
+        assert_eq!(ramfs_normalize("a", &long_cwd), None);
+    }
+
+    #[test]
+    fn ramfs_normalize_absolute_requires_absolute_input() {
+        assert_eq!(ramfs_normalize_absolute(""), None);
+        assert_eq!(ramfs_normalize_absolute("a/b"), None);
+        assert_eq!(ramfs_normalize_absolute("/a//b/"), Some("/a/b".to_string()));
+        assert_eq!(ramfs_normalize_absolute("/"), Some("/".to_string()));
+    }
+
+    #[test]
+    fn ramfs_can_store_is_all_or_nothing() {
+        assert!(ramfs_can_store(0, 0, RAMFS_CAP_BYTES));
+        assert!(!ramfs_can_store(0, 0, RAMFS_CAP_BYTES + 1));
+        assert!(ramfs_can_store(RAMFS_CAP_BYTES, 10, 10));
+        assert!(!ramfs_can_store(RAMFS_CAP_BYTES, 10, 11));
+        assert!(!ramfs_can_store(usize::MAX, 0, 1));
+        assert!(!ramfs_can_store(10, 11, 0));
+        assert!(ramfs_node_fits(RAMFS_MAX_NODES - 1));
+        assert!(!ramfs_node_fits(RAMFS_MAX_NODES));
+    }
+
+    #[test]
+    fn ramfs_store_root_and_defaults() {
+        ramfs_reset_for_test();
+        let root = ramfs_get("/").expect("root inode");
+        assert_eq!(root.kind, RamfsKind::Dir);
+        assert_eq!(root.mode, RAMFS_DIR_MODE);
+        assert!(root.data.is_empty());
+        assert_eq!(ramfs_node_count(), 1);
+        assert_eq!(ramfs_used_bytes(), 1);
+        assert!(ramfs_put_file("/a.txt", b"hi"));
+        let file = ramfs_get("/a.txt").expect("file inode");
+        assert_eq!(file.kind, RamfsKind::File);
+        assert_eq!(file.mode, RAMFS_FILE_MODE);
+        assert_eq!(file.data, b"hi".to_vec());
+        assert_eq!(ramfs_used_bytes(), 1 + "/a.txt".len() + 2);
+        assert!(ramfs_put_dir("/d"));
+        let dir = ramfs_get("/d").expect("dir inode");
+        assert_eq!(dir.kind, RamfsKind::Dir);
+        assert_eq!(dir.mode, RAMFS_DIR_MODE);
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_store_rejects_kind_conflicts_and_unnormalized_keys() {
+        ramfs_reset_for_test();
+        assert!(ramfs_put_file("/f", b"x"));
+        assert!(!ramfs_put_dir("/f"));
+        assert!(ramfs_put_dir("/d"));
+        assert!(ramfs_put_dir("/d"));
+        assert!(!ramfs_put_file("/d", b"x"));
+        assert!(!ramfs_put_file("relative", b"x"));
+        assert!(!ramfs_put_file("/a//b", b"x"));
+        assert!(!ramfs_put_dir("/a/./b"));
+        assert_eq!(ramfs_get("/f").expect("file").kind, RamfsKind::File);
+        assert_eq!(ramfs_get("/d").expect("dir").kind, RamfsKind::Dir);
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_store_overwrite_and_remove_accounting() {
+        ramfs_reset_for_test();
+        assert!(ramfs_put_file("/f", b"abcd"));
+        assert_eq!(ramfs_used_bytes(), 1 + 2 + 4);
+        assert!(ramfs_put_file("/f", b"xy"));
+        assert_eq!(ramfs_get("/f").expect("file").data, b"xy".to_vec());
+        assert_eq!(ramfs_used_bytes(), 1 + 2 + 2);
+        let removed = ramfs_remove("/f").expect("removed file");
+        assert_eq!(removed.data, b"xy".to_vec());
+        assert_eq!(ramfs_used_bytes(), 1);
+        assert_eq!(ramfs_get("/f"), None);
+        assert_eq!(ramfs_remove("/f"), None);
+        assert_eq!(ramfs_remove("/"), None);
+        assert!(ramfs_get("/").is_some());
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_store_keys_iterate_sorted() {
+        ramfs_reset_for_test();
+        assert!(ramfs_put_file("/b", b""));
+        assert!(ramfs_put_dir("/a"));
+        assert!(ramfs_put_file("/a/x", b"z"));
+        let keys: Vec<String> = RAMFS.with(|store| store.map.keys().cloned().collect());
+        assert_eq!(
+            keys,
+            alloc::vec!["/".to_string(), "/a".to_string(), "/a/x".to_string(), "/b".to_string()]
+        );
+        ramfs_reset_for_test();
     }
 }
 }
