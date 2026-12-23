@@ -526,6 +526,9 @@ const WASI_FACILITIES: &[Facility] = &[
     Facility::Clock,
     Facility::Random,
     Facility::Fs,
+    // Cooperative threads only (10cz/10db substrates): scheduler queue,
+    // pool-as-tasks, cpu count 1. Not OS threads.
+    Facility::Threads,
 ];
 
 const FREESTANDING_FACILITIES: &[Facility] = &[Facility::Alloc, Facility::Hardware];
@@ -1066,7 +1069,7 @@ mod tests {
                 .iter()
                 .map(|f| f.as_str())
                 .collect::<Vec<_>>(),
-            vec!["alloc", "console", "clock", "random", "fs"]
+            vec!["alloc", "console", "clock", "random", "fs", "threads"]
         );
         assert_eq!(
             wasi.capabilities
