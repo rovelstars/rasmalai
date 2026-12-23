@@ -95,7 +95,18 @@ Float constants occupy GP slots as bit patterns. Narrow values are
 zero-extended. Scalar conversions use SSE2 and `FloatToInt`
 truncates toward zero, saturates out of range, and returns zero for
 NaN. Scalar `Fma` calls `fma` or `fmaf` from libm, so it works without
-an FMA CPU feature. Internal scalar calls still use GP slots.
+an FMA CPU feature. Scalar arithmetic and comparisons use SSE2.
+Comparisons are ordered except `NotEq`, which is true for NaN.
+`FastFloat` uses the same instructions without LLVM's relaxed
+optimizations. Internal scalar calls still use GP slots.
+
+Switch arms are tried in source order. `Is` uses the LIR decision
+and its source local for runtime tag and class queries. Enum variant
+tests read the switch discriminant; scalar payload binding is a separate
+`EnumPayload` in the matched block. A `Const(false)` decision skips
+its own arm; LLVM's filtered arm list can misalign later targets.
+LLVM rejects `Range` arms. This emitter handles them with signed or
+unsigned bounds comparisons.
 
 ## Coverage
 
@@ -111,11 +122,11 @@ landed is a loud `E108` naming the instruction and its class.
 | Arith int Add/Sub/Mul/BitAnd/BitOr/BitXor/Shl/Shr/Zshr | T | landed |
 | Arith Div/Mod int + unsigned | T | landed with LLVM zero/overflow semantics |
 | Fma, Convert | M | landed for scalar float widths and signed-integer conversions |
-| Arith/Cmp/Neg float | M | deferred |
+| Arith/Cmp/Neg float | M | landed for add/sub/mul/div, all six predicates, and sign negation |
 | Cmp int (6 ops, signed + unsigned) | T | landed |
 | Not, Neg int | T | landed |
 | Concat | R | landed (`rnx_string_concat`) |
-| ToStr (I64/I8/U64/Any sources) | R | landed; float sources deferred |
+| ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
 | GetField/SetField, GetFieldByName/SetFieldByName | T | landed for scalar fields; heap-typed field access deferred (M, ownership) |
 | EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
@@ -137,8 +148,8 @@ landed is a loud `E108` naming the instruction and its class.
 | ClosureNew | M | deferred |
 | Defer, RunDefers | M | landed for inline bodies using supported instructions |
 | Assert, Panic | R | deferred (LLVM routes these through builtins) |
-| Switch | M | landed for integer arms and enum tags; `Is` and `Range` deferred |
-| Throw, BrErr | M | landed for integer, bool, string, and existing error payloads |
+| Switch | M | landed for integer, enum, `Is`, and integer `Range` arms |
+| Throw, BrErr | M | landed for integer, bool, string, float, and existing error payloads |
 | Rethrow | M | deferred |
 | InlineAsm | H | deferred |
 
@@ -170,6 +181,13 @@ ELF `section` and power-of-two `align` are honored.
   `defers` covers LIFO and a nonzero `keep`, and `float_scalar`
   covers exact fused rounding at both widths, signed zero, and
   truncation and saturation at the integer boundary.
+  `switch_is` covers all decision kinds and a scalar enum payload.
+  Its oracle uses an explicit enum pattern for the payload because
+  the JIT crashes on the equivalent union `is` narrowing in this case.
+  `switch_range` uses equivalent bounds comparisons in its oracle.
+  `float_arith` covers both widths, rounding, NaN comparisons,
+  signed zero and formatting. `throw_float` checks caught F64 and
+  uncaught F32 payload formatting.
 - `tests/run_corpus.sh`: emits via `tests/corpus_driver.rnx`, then
   `cc -c`, links `libruntime_native.a`, runs, compares, checks
   `.eh_frame` presence with `readelf`, and reports assemble time for
@@ -178,22 +196,24 @@ ELF `section` and power-of-two `align` are honored.
 
 ## Remaining tranche 2 work
 
-1. Finish error handling: object throws need ARC ownership rules;
-   float throws need payload formatting; other throwing targets and
-   heap-typed call slots need dispatch or ABI work. The explicit
-   `Rethrow` terminator needs catch-depth routing. Source-level bare
-   `throw;` currently lowers as `Throw` of the catch binding.
-2. Finish switch patterns: `Is` needs runtime tag, class, and interface
-   checks. `Range` needs signed/unsigned and inclusive/exclusive
-   comparisons; the LLVM switch arm lowering also rejects `Range`.
+1. Finish error handling: tagging an object pointer is straightforward,
+   but balancing the payload retain against the source local's ownership
+   needs general ARC cleanup. Other throwing targets and heap-typed call
+   slots need dispatch or ABI work. Explicit `Rethrow` needs to drain
+   defers to the recorded depth and preserve ownership of the existing
+   error local across the target edge; LLVM rejects that terminator too.
+   Source-level bare `throw;` currently lowers as `Throw` of the catch binding.
+2. Switch dispatch is covered. Arm bodies still defer heap enum payloads
+   and narrowing that requires an owning `Any` cast or object retain.
 3. Finish defer bodies: nested registration and nested drains need
    recursive body planning; throwing calls need an error branch in
    the body representation. Inline asm is still deferred, and its
    labels would need per-expansion names.
-4. Finish scalar floats: arithmetic, comparison, negation and
-   formatting remain deferred, as do unsigned conversions and
-   implicit call/return width adaptation. Foreign and multi-class
-   SysV ABI classification stays outside this slice.
+4. Finish scalar floats: unsigned conversions and implicit call/return
+   width adaptation remain deferred. Explicit `Convert(F32ToF64)` and
+   `Convert(F64ToF32)` are already supported. Float remainder is rejected,
+   as in LLVM. Foreign and multi-class SysV ABI classification stays
+   outside this slice.
 
 General ARC dispatch, closures and dynamic dispatch, arrays, GenRef,
 thread/pool calls, StackAlloc, EnumNew, ObjNewArena, statics init and

@@ -36,9 +36,13 @@ test fn corpusEmitsAllCases() {
         "deadblock",
         "nullfield",
         "switches",
+        "switch_is",
+        "switch_range",
         "throw_caught",
         "throw_uncaught",
+        "throw_float",
         "float_scalar",
+        "float_arith",
         "defers"];
         let i = 0;
         while i < cases.length() {

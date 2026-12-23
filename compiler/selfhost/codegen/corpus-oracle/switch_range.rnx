@@ -1,0 +1,28 @@
+fn signedRange(value: Int): Int {
+    if value >= -3 && value <= -1 {
+        return 1;
+    }
+    if value >= 2 && value < 5 {
+        return 2;
+    }
+    return 3;
+}
+
+fn unsignedRange(value: UInt): Int {
+    if value >= UInt(2) && value <= UInt(9223372036854775807) {
+        return 4;
+    }
+    return 5;
+}
+
+fn Main(): Int {
+    println!(signedRange(-4));
+    println!(signedRange(-3));
+    println!(signedRange(-1));
+    println!(signedRange(2));
+    println!(signedRange(5));
+    println!(unsignedRange(UInt(9223372036854775807)));
+    let largest: UInt = 18446744073709551615;
+    println!(unsignedRange(largest));
+    return 0;
+}

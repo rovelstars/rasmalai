@@ -1,0 +1,51 @@
+interface Marker {
+    fn value(): Int;
+}
+
+class Parent {
+    init() {}
+}
+
+class Child extends Parent {
+    init() {
+        super();
+    }
+}
+
+class Marked: Marker {
+    init() {}
+    pub fn value(): Int {
+        return 1;
+    }
+}
+
+fn classify(value: Any): Int {
+    switch value {
+        case is Bool: return 1;
+        case is Parent: return 2;
+        case is Marker: return 3;
+        default: return 4;
+    }
+}
+
+enum Payload {
+    Number(Int),
+    Other
+}
+
+fn payload(value: Payload): Int {
+    switch value {
+        case.Number(number): return number;
+        case.Other: return 5;
+    }
+}
+
+fn Main(): Int {
+    println!(classify(true));
+    println!(classify(new Child()));
+    println!(classify(new Marked()));
+    println!(classify(42));
+    println!(payload(Payload.Number(17)));
+    println!(payload(Payload.Other));
+    return 0;
+}

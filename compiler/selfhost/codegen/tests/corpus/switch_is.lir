@@ -1,0 +1,72 @@
+module
+class 0 name=Parent struct=false tparams=[] fields=[] field_index={} methods={} deinit=-1 dtor=-1 ifaces=[] parent=-1
+class 1 name=Child struct=false tparams=[] fields=[] field_index={} methods={} deinit=-1 dtor=-1 ifaces=[] parent=0
+class 2 name=Marked struct=false tparams=[] fields=[] field_index={} methods={} deinit=-1 dtor=-1 ifaces=[0] parent=-1
+enum 0 name=Payload variants=[Int:(i64),String:(str)] dtor=-1
+fn 0 name=classify params=[any] sig_params=[any] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[any,i64]
+ block 0:
+  term Switch span=0..0 scrut=%0 cases=[Is(Never,%0,Const(false))->4,Is(Bool,%0,Tag(1))->1,Is(Parent,%0,Class(0))->2,Is(Marker,%0,Iface(0))->3,Is(Default,%0,Const(true))->4] default=5
+ block 1:
+  Const span=0..0 dst=%1 lit=Int(1)
+  term Ret [%1]
+ block 2:
+  Const span=0..0 dst=%1 lit=Int(2)
+  term Ret [%1]
+ block 3:
+  Const span=0..0 dst=%1 lit=Int(3)
+  term Ret [%1]
+ block 4:
+  Const span=0..0 dst=%1 lit=Int(4)
+  term Ret [%1]
+ block 5:
+  term Unreachable span=0..0
+fn 1 name=payload params=[enum:0] sig_params=[enum:0] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[enum:0,i64]
+ block 0:
+  term Switch span=0..0 scrut=%0 cases=[Is(Int,%0,EnumVar(0,0))->1,Is(String,%0,EnumVar(0,1))->2] default=3
+ block 1:
+  EnumPayload span=0..0 dst=%1 scrut=%0 index=0
+  term Ret [%1]
+ block 2:
+  Const span=0..0 dst=%1 lit=Int(5)
+  term Ret [%1]
+ block 3:
+  term Unreachable span=0..0
+fn 2 name=printNum params=[i64] sig_params=[i64] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,i64]
+ block 0:
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
+  Const span=0..0 dst=%1 lit=Str("\n")
+  Const span=0..0 dst=%2 lit=Int(3)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_val) args=[%1,%2]
+  term Ret []
+fn 3 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,enum:0,any,any,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Int(1)
+  Call span=0..0 dsts=[%5] err=- target=Builtin(rnx_any_box) args=[%0,%0]
+  Call span=0..0 dsts=[%7] err=- target=Fn(0) args=[%5]
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[%7]
+  Const span=0..0 dst=%1 lit=Int(16)
+  Const span=0..0 dst=%2 lit=Int(0)
+  ObjNew span=0..0 dst=%6 class=1 size=16
+  Call span=0..0 dsts=[%7] err=- target=Fn(0) args=[%6]
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[%7]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_release) args=[%6,%1,%2]
+  ObjNew span=0..0 dst=%6 class=2 size=16
+  Call span=0..0 dsts=[%7] err=- target=Fn(0) args=[%6]
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[%7]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_release) args=[%6,%1,%2]
+  Const span=0..0 dst=%0 lit=Int(0)
+  Const span=0..0 dst=%1 lit=Int(42)
+  Call span=0..0 dsts=[%5] err=- target=Builtin(rnx_any_box) args=[%0,%1]
+  Call span=0..0 dsts=[%7] err=- target=Fn(0) args=[%5]
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[%7]
+  AddrOf span=0..0 dst=%4 src=%3
+  Const span=0..0 dst=%1 lit=Int(0)
+  Const span=0..0 dst=%0 lit=Int(17)
+  Call span=0..0 dsts=[%7] err=- target=Fn(1) args=[%4]
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[%7]
+  Const span=0..0 dst=%1 lit=Int(1)
+  Call span=0..0 dsts=[%7] err=- target=Fn(1) args=[%4]
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[%7]
+  Const span=0..0 dst=%0 lit=Int(0)
+  term Ret [%0]
+end

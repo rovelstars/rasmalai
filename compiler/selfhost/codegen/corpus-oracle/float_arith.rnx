@@ -1,0 +1,28 @@
+fn wide(x: Float, y: Float): Float {
+    return (x + y) * (x - y) / y;
+}
+
+fn narrow(x: Float32, y: Float32): Float32 {
+    return (x + y) * (x - y) / y;
+}
+
+fn Main(): Int {
+    println!(Int(wide(5.5, 2.0)));
+    println!(Int(narrow(Float32(5.5), Float32(2.0))));
+    let nan = Float.nan();
+    println!(nan == 0.0);
+    println!(nan != 0.0);
+    println!(nan < 0.0);
+    println!(nan <= 0.0);
+    println!(nan > 0.0);
+    println!(nan >= 0.0);
+    let zero = Float32(0.0);
+    println!((-zero).toBits());
+    println!(zero == -zero);
+    println!(Float32(1.0) > zero);
+    let large = Float32(16777216.0);
+    println!(Int((large + Float32(1.0)) - large));
+    println!("wide " + wide(5.5, 2.0));
+    println!("narrow " + narrow(Float32(5.5), Float32(2.0)));
+    return 0;
+}

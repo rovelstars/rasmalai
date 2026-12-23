@@ -1,0 +1,73 @@
+module
+fn 0 name=printLine params=[i64,i64] sig_params=[i64,i64] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,str]
+ block 0:
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_val) args=[%0,%1]
+  Const span=0..0 dst=%2 lit=Str("\n")
+  Const span=0..0 dst=%1 lit=Int(3)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_val) args=[%2,%1]
+  term Ret []
+fn 1 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f64:Strict,f64:Strict,f64:Strict,f64:Strict,f32:Strict,f32:Strict,f32:Strict,f32:Strict,i64,i64,bool,str]
+ block 0:
+  Const span=0..0 dst=%0 lit=Float(4617878467915022336,Strict)
+  Const span=0..0 dst=%1 lit=Float(4611686018427387904,Strict)
+  Arith span=0..0 op=Add kind=Float(Strict) dst=%2 lhs=%0 rhs=%1
+  Arith span=0..0 op=Sub kind=Float(Strict) dst=%3 lhs=%0 rhs=%1
+  Arith span=0..0 op=Mul kind=Float(Strict) dst=%2 lhs=%2 rhs=%3
+  Arith span=0..0 op=Div kind=Float(Strict) dst=%2 lhs=%2 rhs=%1
+  Convert span=0..0 dst=%8 src=%2 kind=FloatToInt
+  Const span=0..0 dst=%9 lit=Int(0)
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%8,%9]
+  Convert span=0..0 dst=%4 src=%0 kind=F64ToF32
+  Convert span=0..0 dst=%5 src=%1 kind=F64ToF32
+  Arith span=0..0 op=Add kind=Float(Strict) dst=%6 lhs=%4 rhs=%5
+  Arith span=0..0 op=Sub kind=Float(Strict) dst=%7 lhs=%4 rhs=%5
+  Arith span=0..0 op=Mul kind=Float(Strict) dst=%6 lhs=%6 rhs=%7
+  Arith span=0..0 op=Div kind=Float(Strict) dst=%6 lhs=%6 rhs=%5
+  Copy span=0..0 dst=%7 src=%6
+  Convert span=0..0 dst=%8 src=%6 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%8,%9]
+  Const span=0..0 dst=%0 lit=Float(9221120237041090560,Strict)
+  Const span=0..0 dst=%1 lit=Float(0,Strict)
+  Const span=0..0 dst=%9 lit=Int(1)
+  Cmp span=0..0 op=Eq kind=Float(Strict) dst=%10 lhs=%0 rhs=%1
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%10,%9]
+  Cmp span=0..0 op=NotEq kind=Float(Strict) dst=%10 lhs=%0 rhs=%1
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%10,%9]
+  Cmp span=0..0 op=Lt kind=Float(Strict) dst=%10 lhs=%0 rhs=%1
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%10,%9]
+  Cmp span=0..0 op=LtEq kind=Float(Strict) dst=%10 lhs=%0 rhs=%1
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%10,%9]
+  Cmp span=0..0 op=Gt kind=Float(Strict) dst=%10 lhs=%0 rhs=%1
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%10,%9]
+  Cmp span=0..0 op=GtEq kind=Float(Strict) dst=%10 lhs=%0 rhs=%1
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%10,%9]
+  Const span=0..0 dst=%4 lit=Float(0,Strict)
+  Neg span=0..0 kind=Float(Strict) dst=%5 src=%4
+  Const span=0..0 dst=%9 lit=Int(0)
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%5,%9]
+  Const span=0..0 dst=%9 lit=Int(1)
+  Cmp span=0..0 op=Eq kind=Float(Strict) dst=%10 lhs=%4 rhs=%5
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%10,%9]
+  Const span=0..0 dst=%6 lit=Float(4607182418800017408,Strict)
+  Cmp span=0..0 op=Gt kind=Float(Strict) dst=%10 lhs=%6 rhs=%4
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%10,%9]
+  Const span=0..0 dst=%4 lit=Float(4715268809856909312,Strict)
+  Arith span=0..0 op=Add kind=Float(Strict) dst=%5 lhs=%4 rhs=%6
+  Arith span=0..0 op=Sub kind=Float(Strict) dst=%5 lhs=%5 rhs=%4
+  Convert span=0..0 dst=%8 src=%5 kind=FloatToInt
+  Const span=0..0 dst=%9 lit=Int(0)
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%8,%9]
+  Const span=0..0 dst=%9 lit=Int(3)
+  Const span=0..0 dst=%11 lit=Str("wide ")
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_val) args=[%11,%9]
+  ToStr span=0..0 dst=%11 src=%2
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%11,%9]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_release_str) args=[%11]
+  Const span=0..0 dst=%11 lit=Str("narrow ")
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_val) args=[%11,%9]
+  ToStr span=0..0 dst=%11 src=%7
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%11,%9]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_release_str) args=[%11]
+  Const span=0..0 dst=%8 lit=Int(0)
+  term Ret [%8]
+end

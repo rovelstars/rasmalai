@@ -1,0 +1,13 @@
+fn fail(): Void throws {
+    throw Float32(1.25);
+}
+
+fn Main(): Int {
+    try {
+        throw 5.5;
+    } catch (err) {
+        println!(err);
+    }
+    fail();
+    return 0;
+}

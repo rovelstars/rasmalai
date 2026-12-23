@@ -17,6 +17,7 @@ import {
     Instr,
     Terminator,
     SwitchPat,
+    IsDecision,
     SwitchCase,
     CatchBinding,
     LirType,
@@ -691,6 +692,34 @@ class DumpParser {
         return Instr.Const(sp, dst, Lit.Null);
     }
 
+    fn parseIsDecision(text: String): IsDecision {
+        let open = indexOfSub(text, "(");
+        if open >= 0 && text.endsWith(")") {
+            let name = text.slice(0, open);
+            let value = text.slice(open + 1, text.length() - 1);
+            if name == "Const" && (value == "true" || value == "false") {
+                return IsDecision.Const(value == "true");
+            }
+            if name == "Tag" {
+                return IsDecision.Tag(parseIntSigned(value));
+            }
+            if name == "Class" {
+                return IsDecision.Class(parseIntSigned(value));
+            }
+            if name == "Iface" {
+                return IsDecision.Iface(parseIntSigned(value));
+            }
+            if name == "EnumVar" {
+                let parts = splitTopLevel(value, 44);
+                if parts.length() == 2 {
+                    return IsDecision.EnumVar(parseIntSigned(parts[0]), parseIntSigned(parts[1]));
+                }
+            }
+        }
+        this.fail("E108: codegen dump parse: invalid Switch Is decision " + text);
+        return IsDecision.Const(false);
+    }
+
     fn parseSwitch(text: String): Terminator {
         let arms = splitTopLevel(bracketContent(text, "cases="), 44);
         let cases: Array<SwitchCase> = [];
@@ -712,6 +741,20 @@ class DumpParser {
                     break;
                 }
                 cases.push(new SwitchCase(SwitchPat.Enum(parseIntSigned(parts[0]), parseIntSigned(parts[1])), target));
+            } else if arm.startsWith("Is(") {
+                let parts = splitTopLevel(arm.slice(3, arrow), 44);
+                if parts.length() != 3 {
+                    this.fail("E108: codegen dump parse: invalid Switch Is arm " + arm);
+                    break;
+                }
+                cases.push(new SwitchCase(SwitchPat.Is(parts[0], localNum(parts[1]), this.parseIsDecision(parts[2])), target));
+            } else if arm.startsWith("Range(") {
+                let parts = splitTopLevel(arm.slice(6, arrow), 44);
+                if parts.length() != 3 || (parts[2] != "true" && parts[2] != "false") {
+                    this.fail("E108: codegen dump parse: invalid Switch Range arm " + arm);
+                    break;
+                }
+                cases.push(new SwitchCase(SwitchPat.Range(parseIntSigned(parts[0]), parseIntSigned(parts[1]), parts[2] == "true"), target));
             } else {
                 this.fail("E108: codegen dump parse: deferred Switch pattern " + arm);
                 break;
@@ -766,6 +809,9 @@ class DumpParser {
             }
             this.fail("E108: codegen dump parse: invalid Throw catch binding " + bind);
             return Terminator.Unreachable(span);
+        }
+        if t.startsWith("Rethrow ") {
+            return Terminator.Rethrow(parseSpan(t), parseIntSigned(fieldAfter(t, "catch=")), localNum(fieldAfter(t, "err=")), parseIntSigned(fieldAfter(t, "depth=")));
         }
         if t.startsWith("Unreachable") {
             return Terminator.Unreachable(parseSpan(t));
@@ -849,6 +895,7 @@ class DumpParser {
             parentOpt = parentV;
         }
         let desc: ClassDesc = new ClassDesc(name, isStruct, [], fields, fieldIndex, methods, deinitOpt, dtorOpt, ifaces, parentOpt);
+        desc.parentSentinel = parentV;
         let idx = this.m.classes.length();
         this.m.classes.push(desc);
         this.m.classIndex.set(name, idx);

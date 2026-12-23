@@ -20,6 +20,7 @@ import {
     Instr,
     Terminator,
     SwitchCase,
+    IsDecision,
     CatchBinding,
     LirType,
     Lit,
@@ -56,6 +57,7 @@ import {
     objNameOf,
     enumIdOf,
     enumMaxPayloads,
+    containsInt,
     prettyFieldDesc,
     prettyNamespaceDesc
 } from "../lir/lib";
@@ -977,7 +979,7 @@ class Emitter {
             }
             return;
         }
-        this.deferInstr("Convert/Fma operand", "M", "expected a float or signed integer local");
+        this.deferInstr("float operand", "M", "expected a float or signed integer local");
     }
 
     fn storeFloat(dst: Int, narrow: Bool): Void {
@@ -1083,7 +1085,38 @@ class Emitter {
             return;
         }
         if numKindIsFloat(kind) {
-            this.deferInstr("Arith(Float)", "M", "float arithmetic is tranche 2");
+            let mnemonic = "";
+            switch op {
+                case.Add:
+                mnemonic = "add";
+                pass;
+                case.Sub:
+                mnemonic = "sub";
+                pass;
+                case.Mul:
+                mnemonic = "mul";
+                pass;
+                case.Div:
+                mnemonic = "div";
+                pass;
+                default:
+                this.deferInstr("Arith(Float)", "M", "only add, subtract, multiply, and divide are supported");
+                return;
+            }
+            let dt = lirTypeTag(this.localTy(f, dst));
+            if dt != TAG_F32 && dt != TAG_F64 {
+                this.deferInstr("Arith(Float)", "M", "expected a scalar float destination");
+                return;
+            }
+            let narrow = dt == TAG_F32;
+            this.loadFloat(f, lhs, "xmm0", narrow);
+            this.loadFloat(f, rhs, "xmm1", narrow);
+            let suffix = "sd";
+            if narrow {
+                suffix = "ss";
+            }
+            this.line("    " + mnemonic + suffix + " xmm0, xmm1");
+            this.storeFloat(dst, narrow);
             return;
         }
         let isUInt = numKindIsUInt(kind);
@@ -1163,13 +1196,23 @@ class Emitter {
         if !this.checkLocal(f, dst, "Cmp dst") || !this.checkLocal(f, lhs, "Cmp lhs") || !this.checkLocal(f, rhs, "Cmp rhs") {
             return;
         }
-        if numKindIsFloat(kind) {
-            this.deferInstr("Cmp(Float)", "M", "float comparison is tranche 2");
-            return;
+        let isFloat = numKindIsFloat(kind);
+        let isUInt = numKindIsUInt(kind) || isFloat;
+        if isFloat {
+            let lt = lirTypeTag(this.localTy(f, lhs));
+            let rt = lirTypeTag(this.localTy(f, rhs));
+            let narrow = (lt == TAG_F32 || rt == TAG_F32) && lt != TAG_F64 && rt != TAG_F64;
+            this.loadFloat(f, lhs, "xmm0", narrow);
+            this.loadFloat(f, rhs, "xmm1", narrow);
+            if narrow {
+                this.line("    ucomiss xmm0, xmm1");
+            } else {
+                this.line("    ucomisd xmm0, xmm1");
+            }
+        } else {
+            this.loadSlot("rax", lhs);
+            this.line("    cmp rax, " + slot(rhs));
         }
-        let isUInt = numKindIsUInt(kind);
-        this.loadSlot("rax", lhs);
-        this.line("    cmp rax, " + slot(rhs));
         let cc = "sete";
         switch op {
             case.Eq:
@@ -1208,6 +1251,16 @@ class Emitter {
             pass;
         }
         this.line("    " + cc + " al");
+        if isFloat {
+            // UCOMIS sets ZF and CF on unordered inputs as well as PF.
+            if cc == "setne" {
+                this.line("    setp cl");
+                this.line("    or al, cl");
+            } else if cc == "sete" || cc == "setb" || cc == "setbe" {
+                this.line("    setnp cl");
+                this.line("    and al, cl");
+            }
+        }
         this.line("    movzx eax, al");
         this.storeSlot(dst, "rax");
     }
@@ -1217,12 +1270,38 @@ class Emitter {
             return;
         }
         if numKindIsFloat(kind) {
-            this.deferInstr("Neg(Float)", "M", "float negation is tranche 2");
+            let dt = lirTypeTag(this.localTy(f, dst));
+            if dt != TAG_F32 && dt != TAG_F64 {
+                this.deferInstr("Neg(Float)", "M", "expected a scalar float destination");
+                return;
+            }
+            let narrow = dt == TAG_F32;
+            this.loadFloat(f, src, "xmm0", narrow);
+            if narrow {
+                this.line("    mov eax, 2147483648");
+                this.line("    movd xmm1, eax");
+            } else {
+                this.line("    movabs rax, -9223372036854775808");
+                this.line("    movq xmm1, rax");
+            }
+            this.line("    xorps xmm0, xmm1");
+            this.storeFloat(dst, narrow);
             return;
         }
         this.loadSlot("rax", src);
         this.line("    neg rax");
         this.storeSlot(dst, "rax");
+    }
+
+    fn emitFloatToStr(src: Int, tag: Int): Void {
+        if tag == TAG_F32 {
+            this.loadSlot("rax", src);
+            this.line("    movd xmm0, eax");
+            this.line("    call rnx_float32_to_str");
+        } else {
+            this.loadSlot("rdi", src);
+            this.line("    call rnx_float_to_str");
+        }
     }
 
     fn emitToStr(f: Function, dst: Int, src: Int): Void {
@@ -1238,7 +1317,8 @@ class Emitter {
         } else if tag == TAG_ANY {
             sym = "rnx_any_to_str";
         } else if tag == TAG_F64 || tag == TAG_F32 {
-            this.deferInstr("ToStr(Float)", "M", "float formatting is tranche 2");
+            this.emitFloatToStr(src, tag);
+            this.storeSlot(dst, "rax");
             return;
         } else {
             this.fail("E108: codegen: ToStr of non-scalar local in fn " + f.name);
@@ -1440,6 +1520,11 @@ class Emitter {
             }
             this.line("    call rnx_retain");
             this.loadSlot("rax", src);
+        } else if tag == TAG_F64 || tag == TAG_F32 {
+            this.emitFloatToStr(src, tag);
+        } else if tag == TAG_OBJ {
+            this.deferInstr("Throw(object)", "M", "tagged object payloads need owned-local ARC cleanup");
+            return;
         } else {
             let sym = "";
             if tag == TAG_I64 || tag == TAG_I8 {
@@ -1449,7 +1534,7 @@ class Emitter {
             } else if tag == TAG_BOOL {
                 sym = "rnx_bool_to_str";
             } else {
-                this.deferInstr("Throw(payload)", "M", "only integer, bool, string, and existing error payloads are supported");
+                this.deferInstr("Throw(payload)", "M", "unsupported payload type for the native error slot");
                 return;
             }
             this.loadSlot("rdi", src);
@@ -1479,36 +1564,146 @@ class Emitter {
         this.line("    jmp " + prefix + "_ret");
     }
 
+    fn emitSwitchEqual(value: Int, target: String): Void {
+        this.line("    movabs rcx, " + value.toString());
+        this.line("    cmp rax, rcx");
+        this.line("    je " + target);
+    }
+
+    fn switchClassMatches(child: Int, ancestor: Int): Bool {
+        let ci = child;
+        let remaining = this.m.classes.length();
+        while remaining > 0 && ci >= 0 && ci < this.m.classes.length() {
+            if ci == ancestor {
+                return true;
+            }
+            let desc = this.m.classes[ci];
+            ci = desc.parentSentinel;
+            if ci < 0 {
+                ci = desc.parentIdx();
+            }
+            remaining = remaining - 1;
+        }
+        return false;
+    }
+
+    fn emitSwitchIs(f: Function, scrut: Int, source: Int, decision: IsDecision, target: String): Void {
+        if !this.checkLocal(f, source, "Switch Is source") {
+            return;
+        }
+        let classHelper = "rnx_obj_class";
+        if lirTypeTag(this.localTy(f, source)) == TAG_ERROR {
+            classHelper = "rnx_error_class";
+        }
+        switch decision {
+            case.Const(matches):
+            if matches {
+                this.line("    jmp " + target);
+            }
+            pass;
+            case.Tag(tag):
+            this.loadSlot("rdi", source);
+            this.line("    call rnx_any_tag");
+            this.emitSwitchEqual(tag, target);
+            pass;
+            case.Class(ci):
+            if ci < 0 || ci >= this.m.classes.length() {
+                this.fail("E108: codegen: Switch Is class id out of range");
+                return;
+            }
+            this.loadSlot("rdi", source);
+            this.line("    call " + classHelper);
+            let i = 0;
+            while i < this.m.classes.length() {
+                if this.switchClassMatches(i, ci) {
+                    this.emitSwitchEqual(i + 1, target);
+                }
+                i = i + 1;
+            }
+            pass;
+            case.Iface(iface):
+            this.loadSlot("rdi", source);
+            this.line("    call " + classHelper);
+            let i = 0;
+            let found = false;
+            while i < this.m.classes.length() {
+                if containsInt(this.m.classes[i].ifaces, iface) {
+                    found = true;
+                    this.emitSwitchEqual(i + 1, target);
+                }
+                i = i + 1;
+            }
+            if !found {
+                this.emitSwitchEqual(0, target);
+            }
+            pass;
+            case.EnumVar(_, variant):
+            if lirTypeTag(this.localTy(f, scrut)) != TAG_ENUM {
+                this.fail("E108: codegen: Switch Is enum arm on non-enum scrutinee");
+                return;
+            }
+            this.loadSlot("rax", scrut);
+            this.line("    mov rax, QWORD PTR [rax+16]");
+            this.emitSwitchEqual(variant, target);
+            pass;
+        }
+    }
+
     fn emitSwitch(f: Function, scrut: Int, cases: Array<SwitchCase>, defBb: Int): Void {
         if !this.checkLocal(f, scrut, "Switch scrutinee") {
             return;
         }
         let prefix = ".Lcfn" + this.curFn.toString() + "_b";
-        this.loadSlot("rax", scrut);
-        if lirTypeTag(this.localTy(f, scrut)) == TAG_ENUM {
-            this.line("    mov rax, QWORD PTR [rax+16]");
-        }
+        let tag = lirTypeTag(this.localTy(f, scrut));
         let i = 0;
         while i < cases.length() {
             let arm = cases[i];
-            let value = 0;
+            let target = prefix + arm.bb.toString();
             switch arm.pat {
                 case.Int(n):
-                value = n;
+                this.loadSlot("rax", scrut);
+                if tag == TAG_ENUM {
+                    this.line("    mov rax, QWORD PTR [rax+16]");
+                }
+                this.emitSwitchEqual(n, target);
                 pass;
                 case.Enum(_, variant):
-                value = variant;
+                this.loadSlot("rax", scrut);
+                this.line("    mov rax, QWORD PTR [rax+16]");
+                this.emitSwitchEqual(variant, target);
                 pass;
-                case.Is(_, _, _):
-                this.deferInstr("Switch(Is)", "M", "runtime type and hierarchy checks are not implemented");
-                return;
-                case.Range(_, _, _):
-                this.deferInstr("Switch(Range)", "M", "range comparisons are not implemented");
-                return;
+                case.Is(_, source, decision):
+                this.emitSwitchIs(f, scrut, source, decision, target);
+                pass;
+                case.Range(lo, hi, inclusive):
+                if tag != TAG_I64 && tag != TAG_I8 && tag != TAG_U64 {
+                    this.deferInstr("Switch(Range)", "M", "range bounds require an integer scrutinee");
+                    return;
+                }
+                let next = ".Lcfn" + this.curFn.toString() + "_sw" + this.trapN.toString();
+                this.trapN = this.trapN + 1;
+                let below = "jl";
+                let upper = "jl";
+                if inclusive {
+                    upper = "jle";
+                }
+                if tag == TAG_U64 {
+                    below = "jb";
+                    upper = "jb";
+                    if inclusive {
+                        upper = "jbe";
+                    }
+                }
+                this.loadSlot("rax", scrut);
+                this.line("    movabs rcx, " + lo.toString());
+                this.line("    cmp rax, rcx");
+                this.line("    " + below + " " + next);
+                this.line("    movabs rcx, " + hi.toString());
+                this.line("    cmp rax, rcx");
+                this.line("    " + upper + " " + target);
+                this.line(next + ":");
+                pass;
             }
-            this.line("    movabs rcx, " + value.toString());
-            this.line("    cmp rax, rcx");
-            this.line("    je " + prefix + arm.bb.toString());
             i = i + 1;
         }
         this.line("    jmp " + prefix + defBb.toString());
@@ -1574,7 +1769,7 @@ class Emitter {
             this.emitThrow(f, src, catchBind);
             pass;
             case.Rethrow(span, catchBb, err, depth):
-            this.deferInstr("Rethrow", "M", "explicit catch-depth forwarding is not implemented");
+            this.deferInstr("Rethrow", "M", "explicit forwarding needs catch-depth draining and catch-slot ownership across the target edge");
             pass;
             case.Unreachable(span):
             this.line("    ud2");
