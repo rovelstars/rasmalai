@@ -642,14 +642,6 @@ pub fn format_i64(value: i64, out: &mut [u8; 32]) -> &[u8] {
     buffer.copy_into(out)
 }
 
-pub fn format_f64(value: f64, out: &mut [u8; 32]) -> &[u8] {
-    let mut buffer = StackBuffer::new();
-    if core::fmt::Write::write_fmt(&mut buffer, format_args!("{value}")).is_err() {
-        return b"?";
-    }
-    buffer.copy_into(out)
-}
-
 struct StackBuffer {
     data: [u8; 64],
     len: usize,

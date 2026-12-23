@@ -64,32 +64,18 @@ fn emit_bytes(bytes: &[u8], err: bool) {
 }
 
 fn write_value(value: u64, err: bool) {
-    if let Some(addr) = any_box_addr(value) {
-        let payload = box_payload(addr);
-        match (value & ANY_BOX_MASK) as u32 {
-            0b001 => {
-                let mut out = [0u8; 32];
-                emit_bytes(wasi::format_i64(payload as i64, &mut out), err);
-            }
-            0b010 => emit(if payload == 0 { "false" } else { "true" }, err),
-            0b011 => {
-                let mut out = [0u8; 32];
-                emit_bytes(wasi::format_f64(f64::from_bits(payload), &mut out), err);
-            }
-            _ => write_str_value(payload as *const u8, err),
-        }
-        return;
-    }
-    if value == 0 {
-        emit("null", err);
-        return;
-    }
-    match heap_kind(value) {
-        Some(HEAP_STR) => write_str_value(value as *const u8, err),
-        Some(HEAP_ARRAY) => emit("<array>", err),
-        Some(HEAP_OBJ) | Some(HEAP_ENUM) => emit("<object>", err),
-        _ => emit("<value>", err),
-    }
+    // Hosted product println renders every argument through
+    // __rnx_io_pretty(value, fd) in @std/io, so scalars walk and paint
+    // exactly like composites, gated by the destination descriptor.
+    let mut out = ByteBuf::new();
+    let mut walk = PrettyWalk {
+        stack: [0; 8],
+        len: 0,
+        color: pretty_color_on_fd(if err { 2 } else { 1 }),
+    };
+    walk.fmt_any(&mut out, value, 0);
+    emit_bytes(out.as_slice(), err);
+    out.free();
 }
 
 fn write_str_value(ptr: *const u8, err: bool) {
@@ -192,12 +178,12 @@ pub extern "C" fn rnx_print_i64(val: i64) {
 // twin and pretty walker onto this crate's substrate. Scalar tag values
 // are the caller ABI (compiler any_box_tag: uint is 10); boxed and heap
 // dispatch use only this crate's markers (heap.rs) and kinds. Floats use
-// this crate's plain Display rule (wasi::format_f64), with no length cap.
-// The walker renders colored only through the print_val pretty arm, under
-// the hosted decision: fd 1 is a character device and the env profile
-// ladder (NO_COLOR, COLORTERM, TERM) is non-zero. Tagged scalar and boxed
-// arms stay plain, as hosted. Reads through words outside linear memory
-// answer with the walker miss fallback instead of trapping.
+// this crate's plain Display rule, with no length cap. The walker renders
+// colored under the hosted decision for the destination descriptor: the
+// fd is a character device and the env profile ladder (NO_COLOR,
+// COLORTERM, TERM) is non-zero. Tagged scalar arms of print_val stay
+// plain, as hosted. Reads through words outside linear memory answer
+// with the walker miss fallback instead of trapping.
 const PRINT_TAG_UINT: u32 = 10;
 
 const PRETTY_MAX_DEPTH: usize = 3;
@@ -341,9 +327,13 @@ fn note_array_kind_store(ptr: usize, kind: u64, aux: u64) {
     }
     let table = array_kinds();
     let mut free_at = None;
-    for (i, entry) in table.iter().enumerate() {
+    for (i, entry) in table.iter_mut().enumerate() {
         if entry.3 {
             if entry.0 == ptr {
+                // A freed array's address can be reused by a new array of
+                // a different element kind; the new note must win.
+                entry.1 = kind;
+                entry.2 = aux;
                 return;
             }
         } else if free_at.is_none() {
@@ -360,6 +350,17 @@ fn array_kind_present(ptr: usize) -> bool {
         return false;
     }
     array_kinds().iter().any(|entry| entry.3 && entry.0 == ptr)
+}
+
+fn array_kind_of(ptr: usize) -> (u64, u64) {
+    if ptr != 0 {
+        for entry in array_kinds().iter() {
+            if entry.3 && entry.0 == ptr {
+                return (entry.1, entry.2);
+            }
+        }
+    }
+    (KIND_ANY, 0)
 }
 
 fn type_name_ptr_of(idx: u64) -> Option<usize> {
@@ -1067,6 +1068,7 @@ fn short_name_of(name: &[u8]) -> &[u8] {
 
 static mut PRETTY_PROFILE_CACHE: u64 = u64::MAX;
 static mut PRETTY_STDOUT_TTY_CACHE: u64 = u64::MAX;
+static mut PRETTY_STDERR_TTY_CACHE: u64 = u64::MAX;
 
 fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
@@ -1110,20 +1112,37 @@ fn cached_pretty_profile_wasi() -> u64 {
     profile
 }
 
-fn cached_stdout_is_tty_wasi() -> bool {
-    let cached = unsafe { core::ptr::addr_of!(PRETTY_STDOUT_TTY_CACHE).read() };
+fn cached_fd_is_tty_wasi(fd: i32) -> bool {
+    let cache = if fd == 2 {
+        core::ptr::addr_of!(PRETTY_STDERR_TTY_CACHE)
+    } else {
+        core::ptr::addr_of!(PRETTY_STDOUT_TTY_CACHE)
+    };
+    let cached = unsafe { cache.read() };
     if cached != u64::MAX {
         return cached != 0;
     }
-    let is_tty = wasi::fd_is_character_device(1);
+    let is_tty = wasi::fd_is_character_device(fd);
+    let slot = if fd == 2 {
+        core::ptr::addr_of_mut!(PRETTY_STDERR_TTY_CACHE)
+    } else {
+        core::ptr::addr_of_mut!(PRETTY_STDOUT_TTY_CACHE)
+    };
     unsafe {
-        core::ptr::addr_of_mut!(PRETTY_STDOUT_TTY_CACHE).write(if is_tty { 1 } else { 0 });
+        slot.write(if is_tty { 1 } else { 0 });
     }
     is_tty
 }
 
+fn pretty_color_on_fd(fd: i32) -> bool {
+    match fd {
+        1 | 2 => cached_fd_is_tty_wasi(fd) && cached_pretty_profile_wasi() != 0,
+        _ => wasi::fd_is_character_device(fd) && cached_pretty_profile_wasi() != 0,
+    }
+}
+
 fn pretty_color_on_stdout() -> bool {
-    cached_stdout_is_tty_wasi() && cached_pretty_profile_wasi() != 0
+    pretty_color_on_fd(1)
 }
 
 struct PrettyWalk {
@@ -1322,6 +1341,7 @@ impl PrettyWalk {
             out.push_str("<unknown>");
             return;
         }
+        let (kind, aux) = array_kind_of(ptr);
         let len = arr_len(ptr as *const u8);
         self.push_key(ptr);
         out.push_str("[");
@@ -1330,7 +1350,7 @@ impl PrettyWalk {
                 out.push_str(", ");
             }
             let bits = array_get(ptr as *const u8, i, 8);
-            self.fmt_elem(out, KIND_ANY, 0, bits, depth + 1);
+            self.fmt_elem(out, kind, aux, bits, depth + 1);
         }
         out.push_str("]");
         self.pop_key();
