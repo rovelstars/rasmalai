@@ -80,6 +80,7 @@ const ARC_RETURN_RETAIN: Int = 6;
 const ARC_RETAIN_COPY: Int = 7;
 const ARC_RETAIN_OVERWRITE: Int = 8;
 const ARC_RETURN_TRANSFER: Int = 9;
+const ARC_BORROW_CAST: Int = 10;
 
 export class EmitOut {
     let ok: Bool;
@@ -701,27 +702,10 @@ class Emitter {
             }
             pass;
             case.Copy(span, dst, src):
-            if arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE {
-                this.retainObjectLocal(src);
-                if arc == ARC_RETAIN_OVERWRITE {
-                    this.releaseObjectLocal(dst);
-                }
-                this.loadSlot("rax", src);
-                this.line("    mov " + slot(dst) + ", rax");
-            } else if arc == ARC_MOVE || arc == ARC_OVERWRITE {
-                // Deferred ObjNew writes are not reflected in the per-site state.
-                if arc == ARC_OVERWRITE || this.deferBodies.length() > 0 {
-                    this.releaseObjectLocal(dst);
-                }
-                this.loadSlot("rax", src);
-                this.line("    mov " + slot(src) + ", 0");
-                this.line("    mov " + slot(dst) + ", rax");
-            } else {
-                this.emitCopyLike(f, dst, src, "Copy");
-            }
+            this.emitCopyLike(f, dst, src, "Copy", arc);
             pass;
             case.Cast(span, dst, src):
-            this.emitCopyLike(f, dst, src, "Cast");
+            this.emitCopyLike(f, dst, src, "Cast", arc);
             pass;
             case.Convert(span, dst, src, kind):
             this.emitConvert(f, dst, src, kind);
@@ -1010,8 +994,24 @@ class Emitter {
         }
     }
 
-    fn emitCopyLike(f: Function, dst: Int, src: Int, what: String): Void {
+    fn emitCopyLike(f: Function, dst: Int, src: Int, what: String, arc: Int): Void {
         if !this.checkLocal(f, dst, what + " dst") || !this.checkLocal(f, src, what + " src") {
+            return;
+        }
+        if arc != ARC_NONE {
+            let move = arc == ARC_MOVE || arc == ARC_OVERWRITE;
+            if arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE {
+                this.retainObjectLocal(src);
+            }
+            // Deferred ObjNew writes are not reflected in the per-site state.
+            if arc == ARC_OVERWRITE || arc == ARC_RETAIN_OVERWRITE || (move && this.deferBodies.length() > 0) {
+                this.releaseObjectLocal(dst);
+            }
+            this.loadSlot("rax", src);
+            if move {
+                this.line("    mov " + slot(src) + ", 0");
+            }
+            this.line("    mov " + slot(dst) + ", rax");
             return;
         }
         let dt = lirTypeTag(this.localTy(f, dst));
@@ -2106,22 +2106,32 @@ class Emitter {
         return callee < facts.fresh.length() && facts.fresh[callee];
     }
 
-    fn planObjectMove(f: Function, bi: Int, ii: Int, dst: Int, src: Int): Int {
+    fn planObjectMove(f: Function, bi: Int, ii: Int, dst: Int, src: Int, allowOverwrite: Bool): Int {
         if src == dst || dst < f.params.length() || lirTypeTag(this.localTy(f, dst)) != TAG_OBJ {
             return ARC_NONE;
         }
-        let site = this.objectCopySite(bi, ii, dst, false);
+        // releaseOldSites can classify slot zero as an alias even when it is read later.
+        if src == 0 && !this.isSingleUseTemp(f, src) {
+            return ARC_NONE;
+        }
+        let site = this.objectCopySite(f, bi, ii, dst, false);
         if site < 0 {
             return ARC_NONE;
         }
         let facts = this.arcFacts as ReleaseOldRes;
         if facts.siteSafe[site] {
-            return ARC_OVERWRITE;
+            if allowOverwrite {
+                return ARC_OVERWRITE;
+            }
+            return ARC_NONE;
         }
         return ARC_MOVE;
     }
 
-    fn objectCopySite(bi: Int, ii: Int, dst: Int, retain: Bool): Int {
+    fn objectCopySite(f: Function, bi: Int, ii: Int, dst: Int, retain: Bool): Int {
+        if this.arcFacts == null {
+            this.arcFacts = releaseOldSites(this.m, f, [], f.locals.length());
+        }
         let facts = this.arcFacts as ReleaseOldRes;
         let i = 0;
         while i < facts.retB.length() {
@@ -2146,15 +2156,93 @@ class Emitter {
         return -1;
     }
 
-    fn planRetainingCopies(f: Function, plans: Array<Array<Int>>): Void {
+    fn isClassUpcast(f: Function, dst: Int, src: Int): Bool {
+        let sourceName = objNameOf(this.localTy(f, src));
+        let targetName = objNameOf(this.localTy(f, dst));
+        if sourceName == targetName || !this.m.classIndex.has(sourceName) || !this.m.classIndex.has(targetName) {
+            return false;
+        }
+        let target = this.m.classIndex.get(targetName) as Int;
+        let next = this.m.classIndex.get(sourceName) as Int;
+        let remaining = this.m.classes.length();
+        while remaining > 0 && next >= 0 && next < this.m.classes.length() {
+            let desc = this.m.classes[next];
+            if desc.isStruct {
+                return false;
+            }
+            if next == target {
+                return true;
+            }
+            next = desc.parentSentinel;
+            remaining = remaining - 1;
+        }
+        return false;
+    }
+
+    fn isConcreteObjectCast(f: Function, dst: Int, src: Int): Bool {
+        return dst >= f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ &&
+        (this.isClassUpcast(f, dst, src) || this.isClassUpcast(f, src, dst));
+    }
+
+    fn isCheckedSuccessBlock(f: Function, dst: Int): Bool {
+        let b = 0;
+        while b < f.blocks.length() {
+            switch f.blocks[b].term {
+                case.BrErr(_, _, _, _, next, _):
+                if next == dst {
+                    return true;
+                }
+                pass;
+                default:
+                pass;
+            }
+            b = b + 1;
+        }
+        return false;
+    }
+
+    fn planParamCast(f: Function, bi: Int, ii: Int, dst: Int, src: Int): Int {
+        let block = f.blocks[bi];
+        if !this.isClassUpcast(f, dst, src) || ii + 1 >= block.instrs.length() {
+            return ARC_NONE;
+        }
+        if ii + 2 == block.instrs.length() && this.returnedObject(f, block.term) == dst && this.hasTerminalRetain(block, dst) {
+            let retained = this.objectCopySite(f, bi, ii, dst, true);
+            if retained >= 0 {
+                let facts = this.arcFacts as ReleaseOldRes;
+                if !facts.siteSafe[retained] {
+                    return ARC_RETAIN_COPY;
+                }
+            }
+        }
+        // The borrowed temporary can only feed the adjacent retaining copy.
+        switch block.instrs[ii + 1] {
+            case.Copy(_, output, input):
+            if input == dst && output != dst && output >= f.params.length() && lirTypeTag(this.localTy(f, output)) == TAG_OBJ &&
+            this.isSingleUseTemp(f, dst) && this.objectCopySite(f, bi, ii + 1, output, true) >= 0 &&
+            this.objectCopySite(f, bi, ii, dst, false) >= 0 {
+                return ARC_BORROW_CAST;
+            }
+            return ARC_NONE;
+            default: return ARC_NONE;
+        }
+    }
+
+    fn planObjectLocals(f: Function, plans: Array<Array<Int>>): Void {
         let sources: Array<Bool> = [];
         let copies: Array<Bool> = [];
         let borrowedCopies: Array<Bool> = [];
+        let castMoves: Array<Bool> = [];
+        let castBorrows: Array<Bool> = [];
+        let castSources: Array<Bool> = [];
         let li = 0;
         while li < f.locals.length() {
             sources.push(false);
             copies.push(false);
             borrowedCopies.push(false);
+            castMoves.push(false);
+            castBorrows.push(false);
+            castSources.push(false);
             li = li + 1;
         }
         let anyCopies = false;
@@ -2172,11 +2260,8 @@ class Emitter {
                         case.Copy(_, dst, src):
                         if dst != src && dst >= f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ {
                             let param = src < f.params.length() && lirTypeTag(f.params[src]) == TAG_OBJ;
-                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || this.ownsObjectLocal(src)) {
-                                if this.arcFacts == null {
-                                    this.arcFacts = releaseOldSites(this.m, f, [], f.locals.length());
-                                }
-                                let site = this.objectCopySite(bi, ii, dst, true);
+                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || castBorrows[src] || this.ownsObjectLocal(src)) {
+                                let site = this.objectCopySite(f, bi, ii, dst, true);
                                 if site >= 0 {
                                     let facts = this.arcFacts as ReleaseOldRes;
                                     plans[bi][ii] = ARC_RETAIN_COPY;
@@ -2187,12 +2272,56 @@ class Emitter {
                                     changed = changed || !copies[dst];
                                     copies[dst] = true;
                                     anyCopies = true;
+                                } else if castMoves[src] {
+                                    plans[bi][ii] = this.planObjectMove(f, bi, ii, dst, src, true);
+                                    if plans[bi][ii] != ARC_NONE {
+                                        sources[src] = true;
+                                        changed = changed || !copies[dst] || !castMoves[dst];
+                                        copies[dst] = true;
+                                        castMoves[dst] = true;
+                                        anyCopies = true;
+                                    }
                                 }
                             }
                             let arc = plans[bi][ii];
-                            if (arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE) && !borrowedCopies[dst] && (param || borrowedCopies[src]) {
+                            if ((arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE) || (castMoves[src] && (arc == ARC_MOVE || arc == ARC_OVERWRITE))) &&
+                            !borrowedCopies[dst] && (param || borrowedCopies[src] || castBorrows[src]) {
                                 borrowedCopies[dst] = true;
                                 changed = true;
+                            }
+                        }
+                        pass;
+                        case.Cast(_, dst, src):
+                        if this.isConcreteObjectCast(f, dst, src) && !this.isCheckedSuccessBlock(f, bi) {
+                            let param = src < f.params.length();
+                            if plans[bi][ii] == ARC_NONE {
+                                if param {
+                                    plans[bi][ii] = this.planParamCast(f, bi, ii, dst, src);
+                                } else if copies[src] || this.ownsObjectLocal(src) {
+                                    plans[bi][ii] = this.planObjectMove(f, bi, ii, dst, src, false);
+                                }
+                                if plans[bi][ii] != ARC_NONE {
+                                    sources[src] = true;
+                                }
+                            }
+                            let arc = plans[bi][ii];
+                            if arc != ARC_NONE {
+                                castSources[src] = true;
+                            }
+                            if arc == ARC_BORROW_CAST {
+                                changed = changed || !castBorrows[dst];
+                                castBorrows[dst] = true;
+                                anyCopies = true;
+                            } else if arc != ARC_NONE {
+                                let move = arc == ARC_MOVE || arc == ARC_OVERWRITE;
+                                changed = changed || !copies[dst] || (move && !castMoves[dst]);
+                                copies[dst] = true;
+                                castMoves[dst] = castMoves[dst] || move;
+                                anyCopies = true;
+                                if !borrowedCopies[dst] && (param || borrowedCopies[src]) {
+                                    borrowedCopies[dst] = true;
+                                    changed = true;
+                                }
                             }
                         }
                         pass;
@@ -2208,6 +2337,7 @@ class Emitter {
             return;
         }
         let deferredWrites: Array<Int> = [];
+        let deferredReads: Array<Int> = [];
         let body = 0;
         while body < this.deferBodies.length() {
             let instrs = this.deferBodies[body];
@@ -2215,6 +2345,7 @@ class Emitter {
             while ii < instrs.length() {
                 let ins = instrs[ii];
                 instrDsts(ins, deferredWrites);
+                instrReads(ins, deferredReads);
                 switch ins {
                     case.Release(_, obj, _):
                     deferredWrites.push(obj);
@@ -2225,6 +2356,15 @@ class Emitter {
                 ii = ii + 1;
             }
             body = body + 1;
+        }
+        let dr = 0;
+        while dr < deferredReads.length() {
+            let src = deferredReads[dr];
+            if src >= 0 && src < castSources.length() && (castSources[src] || castMoves[src]) {
+                this.deferInstr("Cast", "M", "defer bodies cannot read object cast move or borrow slots");
+                return;
+            }
+            dr = dr + 1;
         }
         let dw = 0;
         while dw < deferredWrites.length() {
@@ -2242,6 +2382,16 @@ class Emitter {
             while ii < block.instrs.length() {
                 let arc = plans[bi][ii];
                 let ins = block.instrs[ii];
+                switch ins {
+                    case.AddrOf(_, _, src):
+                    if src >= 0 && src < castSources.length() && castSources[src] {
+                        this.deferInstr("Cast", "M", "object cast sources cannot be addressed indirectly");
+                        return;
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
                 let dsts: Array<Int> = [];
                 instrDsts(ins, dsts);
                 let di = 0;
@@ -2256,7 +2406,7 @@ class Emitter {
                             default:
                             pass;
                         }
-                        let copyWrite = arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE;
+                        let copyWrite = arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE || arc == ARC_BORROW_CAST;
                         if dst < f.params.length() || (!freshWrite && !copyWrite) {
                             this.deferInstr("Copy", "M", "retaining copy requires direct locals with tracked writes");
                             return;
@@ -2308,7 +2458,12 @@ class Emitter {
             switch block.instrs[useIndex] {
                 case.Copy(_, dst, input):
                 if !checked && input == src {
-                    arc = this.planObjectMove(f, bi, useIndex, dst, src);
+                    arc = this.planObjectMove(f, bi, useIndex, dst, src, true);
+                }
+                pass;
+                case.Cast(_, dst, input):
+                if !checked && input == src && this.isConcreteObjectCast(f, dst, src) && !this.isCheckedSuccessBlock(f, bi) {
+                    arc = this.planObjectMove(f, bi, useIndex, dst, src, false);
                 }
                 pass;
                 case.Release(_, obj, local):
@@ -2331,7 +2486,7 @@ class Emitter {
                     if input == src {
                         useBlock = next;
                         useIndex = 0;
-                        arc = this.planObjectMove(f, next, 0, dst, src);
+                        arc = this.planObjectMove(f, next, 0, dst, src, true);
                     }
                     pass;
                     default:
@@ -2490,7 +2645,7 @@ class Emitter {
             bodyId = bodyId + 1;
         }
         if !this.failed {
-            this.planRetainingCopies(f, arcPlans);
+            this.planObjectLocals(f, arcPlans);
         }
         if this.failed {
             return;

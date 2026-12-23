@@ -34,6 +34,29 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         let badCopy = emitDumpText(withoutUse);
         assert(!badCopy.ok && badCopy.error.contains("E108: codegen: deferred instruction Copy"), name + " requires a retain fact at the second copy");
     }
+    if name.startsWith("arc_cast_") {
+        let expectedRetains = 0;
+        if name == "arc_cast_upcast_param" || name == "arc_cast_return_param" {
+            expectedRetains = 1;
+        }
+        let retains = r.text.split("    call rnx_retain\n").length() - 1;
+        assert(retains == expectedRetains, name + " emits the expected object retains");
+    }
+    if name == "arc_cast_return_param" {
+        let badReturn = emitDumpText(text.replace("  Retain span=0..0 obj=%1 local=false\n", ""));
+        assert(!badReturn.ok && badReturn.error.contains("E108: codegen: deferred instruction Cast"), name + " requires the return marker");
+    }
+    if name == "arc_cast_upcast_param" {
+        let downcast = text.replace("locals=[obj:Child,obj:Probe,obj:Probe,i64,str,i64,i64]", "locals=[obj:Probe,obj:Child,obj:Child,i64,str,i64,i64]");
+        let badSource = emitDumpText(downcast);
+        assert(!badSource.ok && badSource.error.contains("E108: codegen: deferred instruction Cast"), name + " does not admit an unproven downcast");
+    }
+    if name == "arc_cast_upcast_fresh" {
+        let checked = text.replace(",bool,obj:Child,obj:Child,obj:Probe]", ",bool,obj:Child,obj:Child,obj:Probe,error]")
+        .replace("BrIf span=0..0 cond=%6 then=2 else=1", "BrErr span=0..0 err=%10 catch=1 bind=%10 next=2 depth=0");
+        let badEdge = emitDumpText(checked);
+        assert(!badEdge.ok && badEdge.error.contains("E108: codegen: deferred instruction Cast"), name + " does not admit a cast on the checked success edge");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -101,7 +124,13 @@ test fn corpusEmitsAllCases() {
         "arc_chain_param",
         "arc_chain_return_fresh",
         "arc_chain_return_param",
-        "arc_chain_overwrite_middle"];
+        "arc_chain_overwrite_middle",
+        "arc_cast_upcast_fresh",
+        "arc_cast_upcast_param",
+        "arc_cast_roundtrip",
+        "arc_cast_return",
+        "arc_cast_return_param",
+        "arc_cast_call"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

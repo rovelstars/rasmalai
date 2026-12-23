@@ -191,7 +191,7 @@ test fn objectCopiesRequireOwnershipProof() {
     cast.functions.push(mkFn("Main", 1, [new Block([], Terminator.Ret([]))]));
     cast.functions.push(new Function("castReturn", [ty], [ty], ty, false, false, false, false, false, [], false, "", 0, null, [ty, ty], [new Block([Instr.Cast(sp(), 1, 0)], Terminator.Ret([1]))]));
     let rc = emitModule(cast);
-    assert(!rc.ok, "object Cast is still deferred");
+    assert(!rc.ok, "an unproven object Cast must fail loudly");
     assert(containsText(rc.error, "E108: codegen: deferred instruction Cast"), rc.error);
 }
 

@@ -1,0 +1,44 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+fn make(id: Int): Probe {
+    return new Probe(id);
+}
+fn observe(): Void {
+    println!(counter(0));
+}
+class Child extends Probe {
+    init(id: Int) {
+        super(id);
+    }
+}
+fn makeChild(id: Int): Child {
+    return new Child(id);
+}
+fn alias(x: Child): Probe {
+    return x as Probe;
+}
+fn probe(): Void {
+    let x = makeChild(9);
+    let y = alias(x);
+    println!(y.id);
+    observe();
+}
+fn Main(): Int {
+    probe();
+    observe();
+    return 0;
+}

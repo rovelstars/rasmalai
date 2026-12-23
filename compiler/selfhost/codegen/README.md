@@ -147,6 +147,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Const Int/UInt/Bool/Null/Str | T | landed |
 | Const Float | M | landed for F32/F64 bits |
 | Copy, Cast (scalar, same-width) | T | landed; object `Copy` supports proven fresh call moves and retaining copies from direct locals; other heap/Any/float-width copies deferred (M) |
+| Cast (object) | M | concrete class upcasts and downcasts with a proven object move; borrowed parameter upcasts with an adjacent retaining copy or a terminal retain |
 | Arith int Add/Sub/Mul/BitAnd/BitOr/BitXor/Shl/Shr/Zshr | T | landed |
 | Arith Div/Mod int + unsigned | T | landed with LLVM zero/overflow semantics |
 | Fma, Convert | M | landed for scalar float widths and signed/unsigned 64-bit integer conversions |
@@ -299,12 +300,39 @@ ELF `section` and power-of-two `align` are honored.
    overwrite record, but the stock LIR has no `Release` of the middle
    slot on the scope edge. Synthesizing that scope-edge drop is deferred.
 
+   A concrete class `Cast` preserves the object pointer and its runtime
+   class tag. For a tracked source, a false retain fact and a record that
+   the destination holds no old share let the emitter move the share,
+   clear the source, and track the destination. An unchecked fresh call
+   can feed the cast directly if its
+   result is single-use. Cast moves and the following move copies carry
+   the same provenance and return rules as retaining copies. When a cast
+   feeds an assignment into an occupied local, the overwrite record is
+   on the following `Copy`; that copy releases the previous value.
+   The fresh-upcast case destroys the old value before reading the new
+   value outside the source scope. The roundtrip, direct-call and fresh
+   return cases each transfer one share without a retain.
+
+   A borrowed parameter upcast with a false retain fact can feed an
+   adjacent retaining `Copy` when that copy is the temporary's only use.
+   The cast temporary has no drop; the copy adds and releases one share,
+   leaving the caller's reference intact. A direct parameter upcast return
+   has a true cast retain fact and a terminal `Retain`. The emitter acquires
+   one share and transfers it to the caller, matching stock. For the
+   non-returning upcast, stock prints `9`, `0`, `9`, then aborts with
+   `rnx_release on zero count` at the caller's release. This emitter
+   prints `9`, `0`, `0`, `9`, with destruction at the final release.
+
    The staged CLI classifier still routes heap call results and heap
-   copies away from this emitter. Copies without the retain or move
-   proof, object casts, retaining copies of untracked call temporaries,
-   borrowed-source copy returns without a terminal retain,
-   checked calls with object arguments,
-   indirect writes and heap field ARC remain deferred.
+   copies away from this emitter. Casts to or from interface slots,
+   downcasts from untracked sources, casts in checked-call success blocks,
+   and direct casts over an owned value or into a parameter slot remain
+   deferred. Interface calls in the
+   oracle dispatch on the runtime class tag; the cast itself emits no
+   table adjustment. Copies without retain or move proof, retaining
+   copies of untracked call temporaries, borrowed-source returns without
+   a terminal retain, checked calls with object arguments,
+   indirect writes and heap field ARC also remain deferred.
    Source-level bare `throw;` currently lowers as `Throw` of the catch
    binding.
 
