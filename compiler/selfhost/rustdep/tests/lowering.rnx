@@ -162,6 +162,45 @@ fn emptyMono(): Map<String, Array<Array<String>>> {
     return new Map<String, Array<Array<String>>>();
 }
 
+fn symbolFn(fns: Array<BridgeFn>, symbol: String): BridgeFn? {
+    let i = 0;
+    while i < fns.length() {
+        if fns[i].symbol == symbol {
+            return fns[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn tableFixtureTables(): Map<String, Map<String, Map<String, String>>> {
+    let rectCtors = new Map<String, Map<String, String>>();
+    let newMap = new Map<String, String>();
+    newMap.set("new", "fn() -> Self");
+    rectCtors.set("Rect", newMap);
+    let table = new Map<String, Map<String, Map<String, String>>>();
+    table.set("probe", rectCtors);
+    return table;
+}
+
+fn tableFixtureMethods(): Map<String, Map<String, Map<String, String>>> {
+    let rectMethods = new Map<String, Map<String, String>>();
+    let rotateMap = new Map<String, String>();
+    rotateMap.set("rotate", "fn(&mut self, deg: f64)");
+    rectMethods.set("Rect", rotateMap);
+    let table = new Map<String, Map<String, Map<String, String>>>();
+    table.set("probe", rectMethods);
+    return table;
+}
+
+fn tableFixtureExternals(): Map<String, Map<String, String>> {
+    let rectPath = new Map<String, String>();
+    rectPath.set("Rect", "crate::vello_cpu::Rect");
+    let table = new Map<String, Map<String, String>>();
+    table.set("probe", rectPath);
+    return table;
+}
+
 fn emptyExt(): Map<String, Map<String, String>> {
     return new Map<String, Map<String, String>>();
 }
@@ -506,6 +545,46 @@ test fn cExportsFromLoweringEmitsOnlyUsedSymbols() {
     assert(all.text.contains("rnx_probe_double"), "used symbol emitted: " + all.text);
     let none: CExportsResult = cExportsForTest(lowering, items, []);
     assert(!none.text.contains("rnx_probe_double"), "unused symbol withheld");
+}
+
+test fn workspaceOpaqueTablesLowerWithoutThrowing() {
+    let emptyItems: Array<RustItem> = [];
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", emptyItems);
+    let holder: Array<BridgeLowering> = [];
+    try {
+        holder.push(lowerBridgeWorkspace(items, emptyTraits(), emptyMono(), false, false, null, tableFixtureExternals(), tableFixtureTables(), tableFixtureMethods(), [], new Map<String, String>(), 1));
+    } catch (err) {
+        assert(false, "lowering threw: " + (err as String));
+        return;
+    }
+    let core = holder[0].modules.get("probe") as LoweredModuleCore;
+    let ctor = symbolFn(core.fns, "rnx_probe_Rect_new");
+    assert(ctor != null, "ctor fn lowered: " + core.fns.length().toString() + " fns");
+    assert((ctor as BridgeFn).bridgeCode.contains("crate::vello_cpu::Rect::new()"), "ctor bridge: " + (ctor as BridgeFn).bridgeCode);
+    let rotate = symbolFn(core.fns, "rnx_probe_Rect_rotate");
+    assert(rotate != null, "method fn lowered: " + core.fns.length().toString() + " fns");
+    let rectOpaque = core.opaques.get("Rect");
+    assert(rectOpaque != null, "opaque seeded from externals");
+    assert((rectOpaque as OpaqueInfo).rustPath == "crate::vello_cpu::Rect", "opaque rust path: " + (rectOpaque as OpaqueInfo).rustPath);
+    assert(core.unsupported.length() == 0, "no unsupported: " + core.unsupported.length().toString());
+}
+
+test fn workspaceExternalTablesSeedOpaquesWithoutTables() {
+    let emptyItems: Array<RustItem> = [];
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", emptyItems);
+    let holder: Array<BridgeLowering> = [];
+    try {
+        holder.push(lowerBridgeWorkspace(items, emptyTraits(), emptyMono(), false, false, null, tableFixtureExternals(), emptyNested(), emptyNested(), [], new Map<String, String>(), 1));
+    } catch (err) {
+        assert(false, "lowering threw: " + (err as String));
+        return;
+    }
+    let core = holder[0].modules.get("probe") as LoweredModuleCore;
+    let rectOpaque = core.opaques.get("Rect");
+    assert(rectOpaque != null, "external table seeds opaque");
+    assert((rectOpaque as OpaqueInfo).rustPath == "crate::vello_cpu::Rect", "opaque rust path: " + (rectOpaque as OpaqueInfo).rustPath);
 }
 
 test fn filterLoweringExportsKeepsOpaqueDestroyForEmittedClasses() {

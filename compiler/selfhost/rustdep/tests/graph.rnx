@@ -19,7 +19,9 @@ import {
     parseRustGraph,
     rustGraphToRnx,
     defaultRustGraph,
-    BITFLAGS_KEY
+    BITFLAGS_KEY,
+    OPAQUE_CONSTRUCTORS_KEY,
+    OPAQUE_METHODS_KEY
 } from "../lib";
 import { Map } from "@std/collections";
 import { parseProjectConfigText } from "../../modules/project";
@@ -103,6 +105,39 @@ test fn requestsFromConfigResolvesRustDeps() {
     assert(requests[0].descriptor() == "gfx@git:https://example.invalid/gfx#abc123::default:promise", "gfx descriptor");
     assert(requests[1].name == "serde_json", "serde_json second");
     assert(requests[1].descriptor() == "serde_json@crates.io:1.0:trace:no-default:promise", "serde descriptor");
+}
+
+test fn requestsFromConfigDecodesPreEncodedOpaqueTables() {
+    let text = "export default \{ project: \{ name: \"demo\", version: \"0.1.0\" }, entries: \{ main: \"src/main.rnx\" }, dependencies: \{ gfx: \{ rust: \"1.0\", opaquePaths: \{ \"@opaqueConstructors\": \"6:GColor1:28:fromRgba17:fn(r: u8) -> Self3:new12:fn() -> Self\", \"@opaqueMethods\": \"6:GColor1:16:rotate23:fn(&mut self, deg: f64)\" } } } }";
+    let parsed = parseProjectConfigText(text);
+    assert(parsed.isOk(), "config parses");
+    let requests = requestsFromConfig(parsed.unwrap(), "/tmp/pkg");
+    assert(requests.length() == 1, "one request");
+    let request = requests[0];
+    assert(request.opaquePaths.get(OPAQUE_CONSTRUCTORS_KEY) == "6:GColor1:28:fromRgba17:fn(r: u8) -> Self3:new12:fn() -> Self", "constructor key bytes");
+    assert(request.opaquePaths.get(OPAQUE_METHODS_KEY) == "6:GColor1:16:rotate23:fn(&mut self, deg: f64)", "method key bytes");
+    let ctorTable = request.opaqueConstructors();
+    let gcolor = ctorTable.get("GColor") as Map<String, String>;
+    assert(gcolor.get("new") == "fn() -> Self", "ctor roundtrip new");
+    assert(gcolor.get("fromRgba") == "fn(r: u8) -> Self", "ctor roundtrip fromRgba");
+    let methodTable = request.opaqueMethods();
+    let gmethods = methodTable.get("GColor") as Map<String, String>;
+    assert(gmethods.get("rotate") == "fn(&mut self, deg: f64)", "method roundtrip");
+    assert(request.descriptor() == "gfx@crates.io:1.0::default:promise:ctor[GColor.fromRgba]=fn(r: u8) -> Self:ctor[GColor.new]=fn() -> Self:method[GColor.rotate]=fn(&mut self, deg: f64)", "descriptor: " + request.descriptor());
+}
+
+test fn requestsFromConfigOmitsEmptyOpaqueTables() {
+    let text = "export default \{ project: \{ name: \"demo\", version: \"0.1.0\" }, entries: \{ main: \"src/main.rnx\" }, dependencies: \{ gfx: \{ rust: \"1.0\" } } }";
+    let parsed = parseProjectConfigText(text);
+    assert(parsed.isOk(), "config parses");
+    let requests = requestsFromConfig(parsed.unwrap(), "/tmp/pkg");
+    assert(requests.length() == 1, "one request");
+    let request = requests[0];
+    assert(request.opaquePaths.get(OPAQUE_CONSTRUCTORS_KEY) == null, "no constructor key");
+    assert(request.opaquePaths.get(OPAQUE_METHODS_KEY) == null, "no method key");
+    assert(request.opaqueConstructors().keys().length() == 0, "empty constructor table");
+    assert(request.opaqueMethods().keys().length() == 0, "empty method table");
+    assert(request.descriptor() == "gfx@crates.io:1.0::default:promise", "plain descriptor: " + request.descriptor());
 }
 
 test fn parseRustGraphAndVerifyRoundTrip() {

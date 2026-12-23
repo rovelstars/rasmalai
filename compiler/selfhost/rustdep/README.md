@@ -1948,13 +1948,15 @@ Deferred to later Phase 7 slices, with their tests:
 - The `rustdoc.rs` pipeline beyond the Phase 7f narrowed
   core. Ported: `lowerBridgeWorkspace` under an
   identity-prepare gate (single-owner types, no external
-  items, no config opaque tables, no media modules, no main
-  class, no native trace, no cross-module type references,
-  no `parley`, no `Range` references; each condition throws
-  an unsupported error naming it, because the workspace
-  registry canonicalization that handles those cases is not
-  ported), `generateWrappers` only for modules whose lowered
-  type maps are empty (non-empty maps throw; the workspace
+  items, no media modules, no main class, no native trace,
+  no cross-module type references, no `parley`, no `Range`
+  references; each condition throws an unsupported error
+  naming it, because the workspace registry canonicalization
+  that handles those cases is not ported; config opaque path,
+  constructor, and method tables are the exception and flow
+  per module into `collectOpaques` and `lowerItemsWithConfig`
+  instead of throwing), `generateWrappers` only for modules
+  whose lowered type maps are empty (non-empty maps throw; the workspace
   emission wiring that calls the ported `classDeclarations`
   per module is not ported, and the workspace call site of the
   ported `typeDeclarations` is not ported), `cExportsFromLowering` /
@@ -2010,7 +2012,19 @@ Phase 7b deviations, in addition to the deferred list above:
 - The selfhost `modules` config model validates but drops
   config-declared `opaqueConstructors` and `opaqueMethods`, so
   those tables cannot reach requests from a config file on this
-  side. Encoded tables already present in `opaquePaths` work.
+  side. Encoded tables already present in `opaquePaths` work,
+  and now flow through the retired workspace table gates into
+  `collectOpaques` and `lowerItemsWithConfig`. The harvest of
+  the nested config tables into `DepSpec` parallel arrays is
+  blocked by a JIT defect: retaining a text payload extracted
+  from a config map nested two levels below a dependency bag
+  corrupts the heap (`rnx_free size mismatch` or garbage
+  reads), in every extraction and helper shape tried. Keys at
+  any nesting level, constants, and single-level value
+  payloads harvest cleanly; the profiles' own three-level
+  extraction also reads back clean, so the defect is specific
+  to the retained nested-table shape, not to nesting depth
+  alone.
 - `effectiveJobs` has no ambient resolved config to consult:
   explicit `jobs` wins, then `OS.cpuCount()`, then 4. The memory
   cap counts as unset, matching the Rust defaults. Callers with a
@@ -2129,9 +2143,11 @@ Phase 7f deviations, in addition to the deferred list above:
 - `lowerBridgeWorkspace` runs an identity prepare: modules
   lower through the 7c `lowerItems` plus the legacy untyped
   exports and the reconcile pass, with no workspace registry
-  substitutions. The gate that keeps this byte-identical
-  throws an unsupported error for external items, duplicate
-  or cross-module type names, config opaque tables, media
+  substitutions. Modules with constructor or method tables
+  lower through `lowerItemsWithConfig` and feed their
+  per-module externals into `collectOpaques`. The gate that
+  keeps this byte-identical throws an unsupported error for
+  external items, duplicate or cross-module type names, media
   modules, a main class, native trace, `parley`, `Range`
   references, and async-promise mode with async items.
   Within the gate the module order is the sorted map order,

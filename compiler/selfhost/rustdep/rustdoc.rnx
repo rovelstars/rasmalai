@@ -108,6 +108,7 @@ import {
     rnxTypeName
 } from "./types";
 import {
+    AbiLowerPair,
     AbiUnsupportedItem,
     BitFlagsAccessor,
     BitFlagsInfo,
@@ -119,7 +120,8 @@ import {
     collectEnums,
     collectOpaques,
     collectStructs,
-    lowerItems
+    lowerItems,
+    lowerItemsWithConfig
 } from "./abi";
 import {
     CExport,
@@ -2105,32 +2107,6 @@ fn shapeNamedLeaves(shapeIn: TypeShape, out: Set<String>): Void {
     }
 }
 
-fn mapNonEmptyStringGroups(map: Map<String, Map<String, String>>): Bool {
-    let keys = map.sortedKeys();
-    let i = 0;
-    while i < keys.length() {
-        let inner = map.get(keys[i]) as Map<String, String>;
-        if inner.keys().length() != 0 {
-            return true;
-        }
-        i = i + 1;
-    }
-    return false;
-}
-
-fn mapNonEmptyNested(map: Map<String, Map<String, Map<String, String>>>): Bool {
-    let keys = map.sortedKeys();
-    let i = 0;
-    while i < keys.length() {
-        let inner = map.get(keys[i]) as Map<String, Map<String, String>>;
-        if inner.keys().length() != 0 {
-            return true;
-        }
-        i = i + 1;
-    }
-    return false;
-}
-
 fn simpleLowerableTyLocal(ty: RnxTy): Bool {
     let t: RnxTy = ty;
     switch t {
@@ -2234,18 +2210,24 @@ fn reconcileModuleItems(module: String, items: Array<RustItem>, fnNames: Array<S
     }
 }
 
+fn lowerModuleWithTables(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, moduleExt: Map<String, String>?, moduleCtors: Map<String, Map<String, String>>?, moduleMethods: Map<String, Map<String, String>>?): AbiLowerPair {
+    if moduleCtors == null && moduleMethods == null {
+        return lowerItems(module, items, monomorphs);
+    }
+    let extMap = new Map<String, String>();
+    if moduleExt != null {
+        extMap = moduleExt as Map<String, String>;
+    }
+    let ctorMap = new Map<String, Map<String, String>>();
+    if moduleCtors != null {
+        ctorMap = moduleCtors as Map<String, Map<String, String>>;
+    }
+    return lowerItemsWithConfig(module, items, extMap, ctorMap, moduleMethods);
+}
+
 fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, monomorphs: Map<String, Array<Array<String>>>, asyncPromise: Bool, nativeTrace: Bool, mainClass: String?, externals: Map<String, Map<String, String>>, constructors: Map<String, Map<String, Map<String, String>>>, methods: Map<String, Map<String, Map<String, String>>>, mediaModules: Array<String>, moduleCrates: Map<String, String>, jobs: Int): BridgeLowering throws {
     if mediaModules.length() != 0 {
         throw "unsupported: lowerBridgeWorkspace media modules are deferred (media abi profile not ported)";
-    }
-    if mapNonEmptyStringGroups(externals) {
-        throw "unsupported: lowerBridgeWorkspace external (opaque path) tables are deferred (workspace registry not ported)";
-    }
-    if mapNonEmptyNested(constructors) {
-        throw "unsupported: lowerBridgeWorkspace opaque constructor tables are deferred (workspace registry not ported)";
-    }
-    if mapNonEmptyNested(methods) {
-        throw "unsupported: lowerBridgeWorkspace opaque method tables are deferred (workspace registry not ported)";
     }
     if nativeTrace {
         throw "unsupported: lowerBridgeWorkspace nativeTrace=true is deferred (7c narrowed abi has no traced emission)";
@@ -2334,9 +2316,10 @@ fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String,
         }
         let enums3 = collectEnums(module3, moduleItems3);
         let structsPair = collectStructs(module3, moduleItems3, moduleMonos, enums3, null);
-        let opaqueCollect3 = collectOpaques(module3, moduleItems3, structsPair.structs, enums3, moduleMonos, null, null, null);
+        let moduleExt = externals.get(module3);
+        let opaqueCollect3 = collectOpaques(module3, moduleItems3, structsPair.structs, enums3, moduleMonos, moduleExt, null, null);
         let opaques3 = opaqueCollect3.opaques;
-        let lowered3 = lowerItems(module3, moduleItems3, moduleMonos);
+        let lowered3 = lowerModuleWithTables(module3, moduleItems3, moduleMonos, moduleExt, constructors.get(module3), methods.get(module3));
         let untyped: Array<RustItem> = [];
         let ui = 0;
         while ui < moduleItems3.length() {

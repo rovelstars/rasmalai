@@ -3479,6 +3479,20 @@ test fn seededBitflagsSkipTheShapedSite() {
     assert(collect.opaques.sortedKeys().length() == 0, "seeded shaped item skipped: " + collect.opaques.sortedKeys().join(", "));
 }
 
+test fn seededBitflagsSuppressExternalOpaqueSeed() {
+    let externals = new Map<String, String>();
+    externals.set("Flags", "crate::vendor::Flags");
+    let plain = collectOpaques("probe", [], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], externals, null, null);
+    assert(plain.opaques.get("Flags") != null, "unseeded external key seeds an opaque");
+    let flags = new Map<String, BitFlagsInfo>();
+    flags.set("Flags", new BitFlagsInfo("crate::vendor::Flags", RnxTy.U32, []));
+    let state = new AbiState();
+    setSeededBitflags(state, flags);
+    let seeded = collectOpaques("probe", [], new Map<String, StructInfo>(), new Map<String, EnumInfo>(), [], externals, state, null);
+    assert(seeded.opaques.get("Flags") == null, "seeded external key skipped: " + seeded.opaques.sortedKeys().join(", "));
+    assert(seeded.unsupported.length() == 0, "no unsupported: " + unsupportedTexts(seeded.unsupported));
+}
+
 test fn collectStructsPopulatesBitflagsInfo() {
     let perm = item("Perm", "struct Perm", "Permissions.", RustItemKind.Struct);
     perm.shape = TypeShape.BitFlags([], RnxTy.U32, ["READ", "WRITE"]);
