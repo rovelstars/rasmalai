@@ -1,0 +1,1671 @@
+//! x86_64 SysV asm-text emitter (CORE-2a tranche 1): consumes the lir
+//! package `Module` IR and emits GAS intel-syntax text. Slot machine:
+//! every local is an 8-byte stack slot at `[rbp-8*(n+1)]`, params are
+//! spilled from the SysV GP registers or the stack-arg area, calls use
+//! `rdi,rsi,rdx,rcx,r8,r9` plus `push`ed stack args with odd-count
+//! padding. This mirrors the LLVM path's internal ABI (`meta_ty` in
+//! `compiler/llvm/src/codegen/lower_fn.rs`): every non-vector value is
+//! one i64 GP slot. Globals are runtime string structs (the
+//! `declare_strings` layout), static cells, and the entry glue from
+//! `synthesize_glue` (minus the panic-handler/allocator setters).
+//! Tranche-1 coverage and the loud-defer ledger are in `README.md`;
+//! anything outside the subset is an error naming the instruction,
+//! never silently wrong code.
+import {
+    Module,
+    Function,
+    ClassDesc,
+    NamespaceDesc,
+    Block,
+    Instr,
+    Terminator,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    CallTarget,
+    CallData,
+    Span,
+    TAG_I64,
+    TAG_U64,
+    TAG_I8,
+    TAG_F64,
+    TAG_F32,
+    TAG_BOOL,
+    TAG_STR,
+    TAG_NULL,
+    TAG_ANY,
+    TAG_OBJ,
+    TAG_ENUM,
+    TAG_POINTER,
+    TAG_POOL,
+    TAG_VEC4F,
+    TAG_VEC4I,
+    TAG_ARRAY,
+    TAG_TUPLE,
+    TAG_CLOSURE,
+    TAG_GENREF,
+    TAG_RANGE,
+    TAG_ERROR,
+    TAG_VOID,
+    lirTypeTag,
+    objNameOf,
+    enumIdOf,
+    enumMaxPayloads,
+    prettyFieldDesc,
+    prettyNamespaceDesc
+} from "../lir/lib";
+
+export class EmitOut {
+    let ok: Bool;
+    let text: String;
+    let error: String;
+
+    init(ok: Bool, text: String, error: String) {
+        this.ok = ok;
+        this.text = text;
+        this.error = error;
+    }
+}
+
+fn gpReg(i: Int): String {
+    if i == 0 {
+        return "rdi";
+    }
+    if i == 1 {
+        return "rsi";
+    }
+    if i == 2 {
+        return "rdx";
+    }
+    if i == 3 {
+        return "rcx";
+    }
+    if i == 4 {
+        return "r8";
+    }
+    return "r9";
+}
+const HEAP_OBJ_KIND: Int = 3;
+
+fn off(n: Int): Int {
+    return (n + 1) * 8;
+}
+
+fn slot(n: Int): String {
+    return "QWORD PTR [rbp-" + off(n).toString() + "]";
+}
+
+fn shortClassName(name: String): String {
+    let cut = -1;
+    let i = 0;
+    while i < name.length() {
+        if name.charCodeAt(i) == 46 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    return name.slice(cut + 1, name.length());
+}
+
+fn sanitizeLabel(name: String): String {
+    let out = "";
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+        if ok {
+            out = out + name.slice(i, i + 1);
+        } else {
+            out = out + "_";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn validSymbol(name: String): Bool {
+    if name.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn isHeapTag(tag: Int): Bool {
+    return tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_CLOSURE;
+}
+
+fn log2Of(n: Int): Int {
+    let r = 0;
+    let v = n;
+    while v > 1 {
+        v = v / 2;
+        r = r + 1;
+    }
+    return r;
+}
+
+fn isPow2(n: Int): Bool {
+    if n <= 0 {
+        return false;
+    }
+    let v = n;
+    while v > 1 {
+        if v % 2 != 0 {
+            return false;
+        }
+        v = v / 2;
+    }
+    return true;
+}
+
+fn numKindIsFloat(kind: NumKind): Bool {
+    switch kind {
+        case.Float(fk): return true;
+        case.Int: return false;
+        case.UInt: return false;
+    }
+}
+
+fn numKindIsUInt(kind: NumKind): Bool {
+    switch kind {
+        case.UInt: return true;
+        case.Int: return false;
+        case.Float(fk): return false;
+    }
+}
+
+fn constStrText(lit: Lit): String? {
+    switch lit {
+        case.Str(text): return text;
+        case.Int(v): return null;
+        case.UInt(v): return null;
+        case.Bool(b): return null;
+        case.Null: return null;
+        case.Float(v, kind): return null;
+    }
+}
+
+fn containsChar(s: String, ch: Int): Bool {
+    let i = 0;
+    while i < s.length() {
+        if s.charCodeAt(i) == ch {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn utf8Bytes(s: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < s.length() {
+        let cp = s.charCodeAt(i);
+        if cp < 128 {
+            out.push(cp);
+        } else if cp < 2048 {
+            out.push(192 + cp / 64);
+            out.push(128 + cp % 64);
+        } else {
+            out.push(224 + cp / 4096);
+            out.push(128 + (cp / 64) % 64);
+            out.push(128 + cp % 64);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+class Emitter {
+    let m: Module;
+    let out: Array<String>;
+    let strings: Array<String>;
+    let failed: Bool;
+    let errMsg: String;
+    let curFn: Int;
+    let trapLabels: Array<String>;
+    let trapStrs: Array<Int>;
+    let trapStarts: Array<Int>;
+    let trapEnds: Array<Int>;
+    let trapN: Int;
+
+    init(m: Module) {
+        this.m = m;
+        this.out = [];
+        this.strings = [];
+        this.failed = false;
+        this.errMsg = "";
+        this.curFn = -1;
+        this.trapLabels = [];
+        this.trapStrs = [];
+        this.trapStarts = [];
+        this.trapEnds = [];
+        this.trapN = 0;
+    }
+
+    fn line(s: String): Void {
+        this.out.push(s);
+    }
+
+    fn fail(msg: String): Void {
+        if !this.failed {
+            this.failed = true;
+            this.errMsg = msg;
+        }
+    }
+
+    fn deferInstr(name: String, cls: String, why: String): Void {
+        this.fail("E108: codegen: deferred instruction " + name + " (class " + cls + "): " + why);
+    }
+
+    fn strIdx(text: String): Int {
+        let i = 0;
+        while i < this.strings.length() {
+            if this.strings[i] == text {
+                return i;
+            }
+            i = i + 1;
+        }
+        this.strings.push(text);
+        return this.strings.length() - 1;
+    }
+
+    fn fnSym(f: Function): String {
+        if f.asmExport != null {
+            return f.asmExport as String;
+        }
+        return f.name;
+    }
+
+    fn localTy(f: Function, n: Int): LirType {
+        if n >= 0 && n < f.locals.length() {
+            return f.locals[n];
+        }
+        return LirType.I64;
+    }
+
+    fn checkLocal(f: Function, n: Int, what: String): Bool {
+        if n < 0 || n >= f.locals.length() {
+            this.fail("E108: codegen: " + what + " local %" + n.toString() + " out of range in fn " + f.name);
+            return false;
+        }
+        return true;
+    }
+
+    fn loadSlot(reg: String, n: Int): Void {
+        this.line("    mov " + reg + ", " + slot(n));
+    }
+
+    fn storeSlot(n: Int, reg: String): Void {
+        this.line("    mov " + slot(n) + ", " + reg);
+    }
+
+    fn trapLabel(prefix: String, msg: String, start: Int, end: Int): String {
+        let label = ".Lcfn" + this.curFn.toString() + "_" + prefix + this.trapN.toString();
+        this.trapN = this.trapN + 1;
+        this.trapLabels.push(label);
+        this.trapStrs.push(this.strIdx(msg));
+        this.trapStarts.push(start);
+        this.trapEnds.push(end);
+        return label;
+    }
+
+    fn emitCalleeCall(callee: String, args: Array<Int>, dst: Int): Void {
+        let n = args.length();
+        let extra = n - 6;
+        let pad = 0;
+        if extra > 0 && extra % 2 == 1 {
+            pad = 8;
+            this.line("    sub rsp, 8");
+        }
+        if extra < 0 {
+            extra = 0;
+        }
+        let i = n - 1;
+        while i >= 6 {
+            this.line("    push " + slot(args[i]));
+            i = i - 1;
+        }
+        let lim = n;
+        if lim > 6 {
+            lim = 6;
+        }
+        let k = 0;
+        while k < lim {
+            this.loadSlot(gpReg(k), args[k]);
+            k = k + 1;
+        }
+        this.line("    call " + callee);
+        if extra > 0 || pad > 0 {
+            this.line("    add rsp, " + (extra * 8 + pad).toString());
+        }
+        if dst >= 0 {
+            this.storeSlot(dst, "rax");
+        }
+    }
+
+    fn multiSlotTy(ty: LirType): Bool {
+        let tag = lirTypeTag(ty);
+        return tag == TAG_TUPLE || tag == TAG_RANGE || tag == TAG_VEC4F || tag == TAG_VEC4I;
+    }
+
+    fn emitCall(f: Function, cd: CallData): Void {
+        if cd.err != null || cd.errSentinel >= 0 {
+            this.deferInstr("Call(throwing)", "M", "error-slot check after throwing calls is tranche 2");
+            return;
+        }
+        if cd.dsts.length() > 1 {
+            this.deferInstr("Call(multi-dst)", "H", "multi-slot call results need SysV struct classification");
+            return;
+        }
+        let dst = -1;
+        if cd.dsts.length() == 1 {
+            dst = cd.dsts[0];
+            if !this.checkLocal(f, dst, "Call dst") {
+                return;
+            }
+        }
+        let ai = 0;
+        while ai < cd.args.length() {
+            if !this.checkLocal(f, cd.args[ai], "Call arg") {
+                return;
+            }
+            ai = ai + 1;
+        }
+        switch cd.target {
+            case.Fn(id):
+            if id < 0 || id >= this.m.functions.length() {
+                this.fail("E108: codegen: Call Fn id " + id.toString() + " out of range");
+                return;
+            }
+            let callee = this.m.functions[id];
+            if !this.checkCallable(callee, cd) {
+                return;
+            }
+            this.emitCalleeCall(this.fnSym(callee), cd.args, dst);
+            pass;
+            case.Method(klass, mid):
+            if mid < 0 || mid >= this.m.functions.length() {
+                this.fail("E108: codegen: Call Method id " + mid.toString() + " out of range");
+                return;
+            }
+            let mcallee = this.m.functions[mid];
+            if !this.checkCallable(mcallee, cd) {
+                return;
+            }
+            this.emitCalleeCall(this.fnSym(mcallee), cd.args, dst);
+            pass;
+            case.Builtin(name):
+            if !validSymbol(name) {
+                this.fail("E108: codegen: Builtin target `" + name + "` is not a plain symbol (intrinsic mapping is tranche 2)");
+                return;
+            }
+            this.emitCalleeCall(name, cd.args, dst);
+            pass;
+            case.Value(v):
+            this.deferInstr("Call(Value)", "M/H", "closure dispatch (box fid + table + thunks) is tranche 2");
+            pass;
+            case.Dyn(obj, mname):
+            this.deferInstr("Call(Dyn)", "M", "interface vtable dispatch is tranche 2");
+            pass;
+            case.Foreign(lib, sym):
+            this.deferInstr("Call(Foreign)", "M", "true C scalar types are tranche 2");
+            pass;
+        }
+    }
+
+    fn checkCallable(callee: Function, cd: CallData): Bool {
+        let pi = 0;
+        while pi < callee.params.length() {
+            if this.multiSlotTy(callee.params[pi]) {
+                this.deferInstr("Call(multi-slot param)", "H", "fn " + callee.name + " has a Tuple/Range/Vec parameter");
+                return false;
+            }
+            pi = pi + 1;
+        }
+        if this.multiSlotTy(callee.ret) {
+            this.deferInstr("Call(multi-slot ret)", "H", "fn " + callee.name + " has a Tuple/Range/Vec return");
+            return false;
+        }
+        if cd.args.length() != callee.params.length() {
+            this.fail("E108: codegen: call to " + callee.name + " passes " + cd.args.length().toString() + " args, signature takes " + callee.params.length().toString());
+            return false;
+        }
+        if cd.dsts.length() == 1 && lirTypeTag(callee.ret) == TAG_VOID {
+            this.fail("E108: codegen: call to void fn " + callee.name + " has a dst");
+            return false;
+        }
+        return true;
+    }
+
+    fn classDescOf(klass: Int): ClassDesc? {
+        if klass >= 0 && klass < this.m.classes.length() {
+            return this.m.classes[klass];
+        }
+        return null;
+    }
+
+    fn emitObjNew(f: Function, dst: Int, klass: Int, size: Int, span: Span): Void {
+        if !this.checkLocal(f, dst, "ObjNew dst") {
+            return;
+        }
+        if size < 16 {
+            this.fail("E108: codegen: ObjNew size " + size.toString() + " below header size");
+            return;
+        }
+        this.line("    mov edi, " + size.toString());
+        this.line("    mov esi, 8");
+        this.line("    call rnx_alloc");
+        this.storeSlot(dst, "rax");
+        this.loadSlot("rax", dst);
+        this.line("    mov DWORD PTR [rax], 1");
+        this.line("    mov DWORD PTR [rax+4], 0");
+        this.line("    mov QWORD PTR [rax+8], " + (klass + 1).toString());
+        let o = 16;
+        while o < size {
+            this.line("    mov QWORD PTR [rax+" + o.toString() + "], 0");
+            o = o + 8;
+        }
+        let desc = this.classDescOf(klass);
+        let cname = "";
+        if desc != null {
+            cname = shortClassName((desc as ClassDesc).name);
+        }
+        this.line("    mov edi, " + (klass + 1).toString());
+        this.line("    lea rsi, [rip + .Lstr_" + this.strIdx(cname).toString() + "]");
+        this.line("    call rnx_note_type");
+        if desc != null {
+            let d = desc as ClassDesc;
+            this.loadSlot("rdi", dst);
+            this.line("    mov esi, " + HEAP_OBJ_KIND.toString());
+            if d.dtorIdx() >= 0 && d.dtorIdx() < this.m.functions.length() {
+                this.line("    lea rdx, [rip + " + this.fnSym(this.m.functions[d.dtorIdx()]) + "]");
+            } else {
+                this.line("    xor edx, edx");
+            }
+            this.line("    mov ecx, " + size.toString());
+            this.line("    call rnx_heap_track");
+            this.line("    mov edi, " + (klass + 1).toString());
+            this.line("    lea rsi, [rip + .Lstr_" + this.strIdx(prettyFieldDesc(d)).toString() + "]");
+            this.line("    call rnx_note_fields");
+            if this.m.namespaces.has(d.name) {
+                let ns = this.m.namespaces.get(d.name) as NamespaceDesc;
+                this.line("    mov edi, " + (klass + 1).toString());
+                this.line("    lea rsi, [rip + .Lstr_" + this.strIdx(prettyNamespaceDesc(ns)).toString() + "]");
+                this.line("    call rnx_note_namespace");
+            }
+        }
+    }
+
+    fn guardHeapDst(f: Function, n: Int, what: String): Bool {
+        let tag = lirTypeTag(this.localTy(f, n));
+        if isHeapTag(tag) || tag == TAG_ANY {
+            this.deferInstr(what, "M", "retain/release ownership dispatch for heap-typed values is tranche 2");
+            return false;
+        }
+        return true;
+    }
+
+    fn classOfLocal(f: Function, n: Int, what: String): ClassDesc? {
+        let ty = this.localTy(f, n);
+        if lirTypeTag(ty) != TAG_OBJ {
+            this.fail("E108: codegen: " + what + " on non-object local in fn " + f.name);
+            return null;
+        }
+        let name = objNameOf(ty);
+        if !this.m.classIndex.has(name) {
+            this.fail("E108: codegen: " + what + " on unknown class `" + name + "` in fn " + f.name);
+            return null;
+        }
+        let ci = this.m.classIndex.get(name) as Int;
+        if ci < 0 || ci >= this.m.classes.length() {
+            this.fail("E108: codegen: " + what + " class index out of range in fn " + f.name);
+            return null;
+        }
+        return this.m.classes[ci];
+    }
+
+    fn fieldIndexOf(desc: ClassDesc, fieldName: String, what: String): Int {
+        if !desc.fieldIndex.has(fieldName) {
+            this.fail("E108: codegen: " + what + " unknown field `" + fieldName + "` on class " + desc.name);
+            return -1;
+        }
+        return desc.fieldIndex.get(fieldName) as Int;
+    }
+
+    fn emitTrapNull(span: Span, msg: String): Void {
+        let label = this.trapLabel("nz", msg, span.start, span.end);
+        this.line("    cmp rax, 0");
+        this.line("    je " + label);
+    }
+
+    fn emitInstr(f: Function, ins: Instr): Void {
+        if this.failed {
+            return;
+        }
+        switch ins {
+            case.Const(span, dst, lit):
+            if !this.checkLocal(f, dst, "Const dst") {
+                return;
+            }
+            switch lit {
+                case.Int(v):
+                this.line("    mov rax, " + v.toString());
+                this.storeSlot(dst, "rax");
+                pass;
+                case.UInt(v):
+                this.line("    mov rax, " + v.toString());
+                this.storeSlot(dst, "rax");
+                pass;
+                case.Bool(b):
+                if b {
+                    this.line("    mov rax, 1");
+                } else {
+                    this.line("    xor eax, eax");
+                }
+                this.storeSlot(dst, "rax");
+                pass;
+                case.Null:
+                this.line("    xor eax, eax");
+                this.storeSlot(dst, "rax");
+                pass;
+                case.Str(text):
+                this.line("    lea rax, [rip + .Lstr_" + this.strIdx(text).toString() + "]");
+                this.storeSlot(dst, "rax");
+                pass;
+                case.Float(v, kind):
+                this.deferInstr("Const(Float)", "M", "float literals are tranche 2 (float class)");
+                pass;
+            }
+            pass;
+            case.Copy(span, dst, src):
+            this.emitCopyLike(f, dst, src, "Copy");
+            pass;
+            case.Cast(span, dst, src):
+            this.emitCopyLike(f, dst, src, "Cast");
+            pass;
+            case.Convert(span, dst, src, kind):
+            this.deferInstr("Convert", "M", "numeric conversion semantics are tranche 2");
+            pass;
+            case.Arith(span, op, kind, dst, lhs, rhs):
+            this.emitArith(f, span, op, kind, dst, lhs, rhs);
+            pass;
+            case.Fma(span, dst, a, b, c):
+            this.deferInstr("Fma", "M", "float fused multiply-add is tranche 2");
+            pass;
+            case.Cmp(span, op, kind, dst, lhs, rhs):
+            this.emitCmp(f, op, kind, dst, lhs, rhs);
+            pass;
+            case.Not(span, dst, src):
+            if !this.checkLocal(f, dst, "Not dst") || !this.checkLocal(f, src, "Not src") {
+                return;
+            }
+            this.loadSlot("rax", src);
+            this.line("    cmp rax, 0");
+            this.line("    sete al");
+            this.line("    movzx eax, al");
+            this.storeSlot(dst, "rax");
+            pass;
+            case.Neg(span, kind, dst, src):
+            this.emitNeg(f, kind, dst, src);
+            pass;
+            case.Concat(span, dst, lhs, rhs):
+            if !this.checkLocal(f, dst, "Concat dst") || !this.checkLocal(f, lhs, "Concat lhs") || !this.checkLocal(f, rhs, "Concat rhs") {
+                return;
+            }
+            this.loadSlot("rdi", lhs);
+            this.loadSlot("rsi", rhs);
+            this.line("    call rnx_string_concat");
+            this.storeSlot(dst, "rax");
+            pass;
+            case.ToStr(span, dst, src):
+            this.emitToStr(f, dst, src);
+            pass;
+            case.Range(span, dst, lo, hi, inclusive):
+            this.deferInstr("Range", "M", "range record allocation is tranche 2");
+            pass;
+            case.Stride(span, dst, range, step):
+            this.deferInstr("Stride", "M", "range record allocation is tranche 2");
+            pass;
+            case.ArrayNew(span, dst, cap, elemSize):
+            this.deferInstr("ArrayNew", "R", "array runtime substrate is tranche 2");
+            pass;
+            case.ArrayPush(span, arr, value, elemSize):
+            this.deferInstr("ArrayPush", "R", "array runtime substrate is tranche 2");
+            pass;
+            case.ArrayPop(span, dst, arr):
+            this.deferInstr("ArrayPop", "R", "array runtime substrate is tranche 2");
+            pass;
+            case.ArrayLen(span, dst, arr):
+            this.deferInstr("ArrayLen", "R", "array runtime substrate is tranche 2");
+            pass;
+            case.ArrayGet(span, dst, arr, index, elemSize, unchecked):
+            this.deferInstr("ArrayGet", "R", "array runtime substrate is tranche 2");
+            pass;
+            case.ArraySet(span, arr, index, value, elemSize, unchecked):
+            this.deferInstr("ArraySet", "R", "array runtime substrate is tranche 2");
+            pass;
+            case.ObjNew(span, dst, klass, size):
+            this.emitObjNew(f, dst, klass, size, span);
+            pass;
+            case.ObjNewArena(span, dst, arena, klass, size):
+            this.deferInstr("ObjNewArena", "M", "arena allocation is tranche 2");
+            pass;
+            case.StackAlloc(span, dst, klass, size):
+            this.deferInstr("StackAlloc", "M", "stack allocation frame pre-pass is tranche 2");
+            pass;
+            case.EnumNew(span, dst, enu, variant, payload):
+            this.deferInstr("EnumNew", "M", "enum allocation is tranche 2");
+            pass;
+            case.EnumPayload(span, dst, scrut, index):
+            this.emitEnumPayload(f, dst, scrut, index);
+            pass;
+            case.EnumTag(span, dst, scrut):
+            if !this.checkLocal(f, dst, "EnumTag dst") || !this.checkLocal(f, scrut, "EnumTag scrut") {
+                return;
+            }
+            if lirTypeTag(this.localTy(f, scrut)) != TAG_ENUM {
+                this.fail("E108: codegen: EnumTag on non-enum local in fn " + f.name);
+                return;
+            }
+            this.loadSlot("rax", scrut);
+            this.line("    mov rax, QWORD PTR [rax+16]");
+            this.storeSlot(dst, "rax");
+            pass;
+            case.Extract(span, dst, base, index, field):
+            this.deferInstr("Extract", "M", "tuple/record slot layout is tranche 2");
+            pass;
+            case.AddrOf(span, dst, src):
+            if !this.checkLocal(f, dst, "AddrOf dst") || !this.checkLocal(f, src, "AddrOf src") {
+                return;
+            }
+            this.line("    lea rax, [rbp-" + off(src).toString() + "]");
+            this.storeSlot(dst, "rax");
+            pass;
+            case.PtrLoad(span, dst, ptr, vol):
+            this.emitPtrLoad(f, dst, ptr, vol);
+            pass;
+            case.PtrStore(span, ptr, val, vol):
+            this.emitPtrStore(f, ptr, val, vol);
+            pass;
+            case.RangeLo(span, dst, range):
+            this.deferInstr("RangeLo", "M", "range record layout is tranche 2 (LLVM path rejects it too)");
+            pass;
+            case.RangeHi(span, dst, range):
+            this.deferInstr("RangeHi", "M", "range record layout is tranche 2 (LLVM path rejects it too)");
+            pass;
+            case.RangeStep(span, dst, range):
+            this.deferInstr("RangeStep", "M", "range record layout is tranche 2 (LLVM path rejects it too)");
+            pass;
+            case.GetField(span, dst, obj, field):
+            this.emitGetField(f, span, dst, obj, field);
+            pass;
+            case.GetFieldByName(span, dst, obj, fieldName):
+            if !this.checkLocal(f, obj, "GetFieldByName obj") {
+                return;
+            }
+            let gd = this.classOfLocal(f, obj, "GetFieldByName");
+            if gd == null {
+                return;
+            }
+            let gfi = this.fieldIndexOf(gd as ClassDesc, fieldName, "GetFieldByName");
+            if gfi < 0 {
+                return;
+            }
+            this.emitGetField(f, span, dst, obj, gfi);
+            pass;
+            case.SetField(span, obj, field, value):
+            this.emitSetField(f, span, obj, field, value);
+            pass;
+            case.SetFieldByName(span, obj, fieldName, value):
+            if !this.checkLocal(f, obj, "SetFieldByName obj") {
+                return;
+            }
+            let sd = this.classOfLocal(f, obj, "SetFieldByName");
+            if sd == null {
+                return;
+            }
+            let sfi = this.fieldIndexOf(sd as ClassDesc, fieldName, "SetFieldByName");
+            if sfi < 0 {
+                return;
+            }
+            this.emitSetField(f, span, obj, sfi, value);
+            pass;
+            case.ClosureNew(span, dst, func, captures, decay, decayThis):
+            this.deferInstr("ClosureNew", "M", "closure boxes are tranche 2");
+            pass;
+            case.Call(cd):
+            this.emitCall(f, cd);
+            pass;
+            case.GenRefOf(span, dst, obj):
+            this.deferInstr("GenRefOf", "R", "generational references are tranche 2");
+            pass;
+            case.GenRefEmpty(span, dst):
+            this.deferInstr("GenRefEmpty", "R", "generational references are tranche 2");
+            pass;
+            case.GenRefGet(span, dst, gref):
+            this.deferInstr("GenRefGet", "R", "generational references are tranche 2");
+            pass;
+            case.GenRefInvalidate(span, obj):
+            this.deferInstr("GenRefInvalidate", "R", "generational references are tranche 2");
+            pass;
+            case.ThreadSpawn(span, dst, func, closure, retTag):
+            this.deferInstr("ThreadSpawn", "R", "thread substrate is tranche 2");
+            pass;
+            case.ThreadJoin(span, dst, handle):
+            this.deferInstr("ThreadJoin", "R", "thread substrate is tranche 2");
+            pass;
+            case.PoolInit(span, dst, id, workers):
+            this.deferInstr("PoolInit", "R", "thread-pool substrate is tranche 2");
+            pass;
+            case.PoolSubmit(span, dst, pool, func, arg, closure, retTag):
+            this.deferInstr("PoolSubmit", "R", "thread-pool substrate is tranche 2");
+            pass;
+            case.PoolParallelFor(span, pool, start, end, chunk, func, closure):
+            this.deferInstr("PoolParallelFor", "R", "thread-pool substrate is tranche 2");
+            pass;
+            case.PoolJoin(span, pool):
+            this.deferInstr("PoolJoin", "R", "thread-pool substrate is tranche 2");
+            pass;
+            case.PoolShutdown(span, pool):
+            this.deferInstr("PoolShutdown", "R", "thread-pool substrate is tranche 2");
+            pass;
+            case.VecNew(span, dst, kind, x, y, z, w):
+            this.deferInstr("VecNew", "H", "vector values are tranche 2");
+            pass;
+            case.VecSplat(span, dst, kind, val):
+            this.deferInstr("VecSplat", "H", "vector values are tranche 2");
+            pass;
+            case.VecExtract(span, dst, vec, lane):
+            this.deferInstr("VecExtract", "H", "vector values are tranche 2");
+            pass;
+            case.VecInsert(span, dst, vec, lane, val):
+            this.deferInstr("VecInsert", "H", "vector values are tranche 2");
+            pass;
+            case.VecArith(span, dst, op, kind, lhs, rhs):
+            this.deferInstr("VecArith", "H", "vector values are tranche 2");
+            pass;
+            case.VecUnary(span, dst, op, src):
+            this.deferInstr("VecUnary", "H", "vector values are tranche 2");
+            pass;
+            case.VecDot(span, dst, lhs, rhs):
+            this.deferInstr("VecDot", "H", "vector values are tranche 2");
+            pass;
+            case.ReleaseField(span, obj, field, local):
+            this.deferInstr("ReleaseField", "M", "ARC ownership dispatch is tranche 2");
+            pass;
+            case.Retain(span, obj, local):
+            this.deferInstr("Retain", "M", "ARC ownership dispatch is tranche 2");
+            pass;
+            case.Release(span, obj, local):
+            this.deferInstr("Release", "M", "ARC ownership dispatch is tranche 2");
+            pass;
+            case.ReleaseAs(span, obj, klass, local):
+            this.deferInstr("ReleaseAs", "M", "ARC ownership dispatch is tranche 2");
+            pass;
+            case.Defer(span, body):
+            this.deferInstr("Defer", "M", "defer machinery is tranche 2");
+            pass;
+            case.RunDefers(span, keep):
+            this.deferInstr("RunDefers", "M", "defer machinery is tranche 2");
+            pass;
+            case.Assert(span, cond, message):
+            this.deferInstr("Assert", "R", "assert lowering is tranche 2 (LLVM path routes it through builtins)");
+            pass;
+            case.Panic(span, message):
+            this.deferInstr("Panic", "R", "panic lowering is tranche 2 (LLVM path routes it through builtins)");
+            pass;
+            case.StaticLoad(span, dst, slotIndex):
+            if !this.checkLocal(f, dst, "StaticLoad dst") {
+                return;
+            }
+            if slotIndex < 0 || slotIndex >= this.m.statics.length() {
+                this.fail("E108: codegen: StaticLoad slot " + slotIndex.toString() + " out of range");
+                return;
+            }
+            this.line("    mov rax, QWORD PTR [rip + .Lstatic_" + slotIndex.toString() + "]");
+            this.storeSlot(dst, "rax");
+            pass;
+            case.StaticStore(span, slotIndex, src):
+            if !this.checkLocal(f, src, "StaticStore src") {
+                return;
+            }
+            if slotIndex < 0 || slotIndex >= this.m.statics.length() {
+                this.fail("E108: codegen: StaticStore slot " + slotIndex.toString() + " out of range");
+                return;
+            }
+            this.loadSlot("rax", src);
+            this.line("    mov QWORD PTR [rip + .Lstatic_" + slotIndex.toString() + "], rax");
+            pass;
+            case.InlineAsm(data):
+            this.deferInstr("InlineAsm", "H", "inline asm templates are tranche 2");
+            pass;
+            case.AsmLabel(span, name):
+            this.line(".Lcfn" + this.curFn.toString() + "_asm_" + sanitizeLabel(name) + ":");
+            pass;
+        }
+    }
+
+    fn emitCopyLike(f: Function, dst: Int, src: Int, what: String): Void {
+        if !this.checkLocal(f, dst, what + " dst") || !this.checkLocal(f, src, what + " src") {
+            return;
+        }
+        let dt = lirTypeTag(this.localTy(f, dst));
+        let st = lirTypeTag(this.localTy(f, src));
+        if isHeapTag(dt) || isHeapTag(st) || dt == TAG_ANY || st == TAG_ANY || dt == TAG_ERROR || st == TAG_ERROR || dt == TAG_GENREF || st == TAG_GENREF || dt == TAG_TUPLE || st == TAG_TUPLE || dt == TAG_RANGE || st == TAG_RANGE {
+            this.deferInstr(what, "M", "ownership-carrying copy is tranche 2");
+            return;
+        }
+        let df = dt == TAG_F64 || dt == TAG_F32;
+        let sf = st == TAG_F64 || st == TAG_F32;
+        if df != sf || (df && dt != st) {
+            this.deferInstr(what, "M", "float width conversion is tranche 2");
+            return;
+        }
+        if dt == TAG_VEC4F || dt == TAG_VEC4I || st == TAG_VEC4F || st == TAG_VEC4I {
+            this.deferInstr(what, "H", "vector copy is tranche 2");
+            return;
+        }
+        this.loadSlot("rax", src);
+        this.storeSlot(dst, "rax");
+    }
+
+    fn emitArith(f: Function, span: Span, op: ArithOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): Void {
+        if !this.checkLocal(f, dst, "Arith dst") || !this.checkLocal(f, lhs, "Arith lhs") || !this.checkLocal(f, rhs, "Arith rhs") {
+            return;
+        }
+        if numKindIsFloat(kind) {
+            this.deferInstr("Arith(Float)", "M", "float arithmetic is tranche 2");
+            return;
+        }
+        let isUInt = numKindIsUInt(kind);
+        this.loadSlot("rax", lhs);
+        this.loadSlot("rcx", rhs);
+        switch op {
+            case.Add:
+            this.line("    add rax, rcx");
+            pass;
+            case.Sub:
+            this.line("    sub rax, rcx");
+            pass;
+            case.Mul:
+            this.line("    imul rax, rcx");
+            pass;
+            case.BitAnd:
+            this.line("    and rax, rcx");
+            pass;
+            case.BitOr:
+            this.line("    or rax, rcx");
+            pass;
+            case.BitXor:
+            this.line("    xor rax, rcx");
+            pass;
+            case.Shl:
+            this.line("    shl rax, cl");
+            pass;
+            case.Shr:
+            this.line("    sar rax, cl");
+            pass;
+            case.Zshr:
+            this.line("    shr rax, cl");
+            pass;
+            case.Div:
+            this.emitDivMod(span, true, isUInt);
+            pass;
+            case.Mod:
+            this.emitDivMod(span, false, isUInt);
+            pass;
+        }
+        this.storeSlot(dst, "rax");
+    }
+
+    fn emitDivMod(span: Span, isDiv: Bool, isUInt: Bool): Void {
+        let trap = this.trapLabel("tz", "division by zero", span.start, span.end);
+        this.line("    cmp rcx, 0");
+        this.line("    je " + trap);
+        if isUInt {
+            this.line("    xor edx, edx");
+            this.line("    div rcx");
+            if !isDiv {
+                this.line("    mov rax, rdx");
+            }
+            return;
+        }
+        let ok = ".Lcfn" + this.curFn.toString() + "_dv" + this.trapN.toString();
+        let done = ".Lcfn" + this.curFn.toString() + "_dd" + this.trapN.toString();
+        this.line("    cmp rcx, -1");
+        this.line("    jne " + ok);
+        this.line("    mov r8, -9223372036854775808");
+        this.line("    cmp rax, r8");
+        this.line("    jne " + ok);
+        if !isDiv {
+            this.line("    xor eax, eax");
+        }
+        this.line("    jmp " + done);
+        this.line(ok + ":");
+        this.line("    cqo");
+        this.line("    idiv rcx");
+        if !isDiv {
+            this.line("    mov rax, rdx");
+        }
+        this.line(done + ":");
+    }
+
+    fn emitCmp(f: Function, op: CmpOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): Void {
+        if !this.checkLocal(f, dst, "Cmp dst") || !this.checkLocal(f, lhs, "Cmp lhs") || !this.checkLocal(f, rhs, "Cmp rhs") {
+            return;
+        }
+        if numKindIsFloat(kind) {
+            this.deferInstr("Cmp(Float)", "M", "float comparison is tranche 2");
+            return;
+        }
+        let isUInt = numKindIsUInt(kind);
+        this.loadSlot("rax", lhs);
+        this.line("    cmp rax, " + slot(rhs));
+        let cc = "sete";
+        switch op {
+            case.Eq:
+            cc = "sete";
+            pass;
+            case.NotEq:
+            cc = "setne";
+            pass;
+            case.Lt:
+            if isUInt {
+                cc = "setb";
+            } else {
+                cc = "setl";
+            }
+            pass;
+            case.LtEq:
+            if isUInt {
+                cc = "setbe";
+            } else {
+                cc = "setle";
+            }
+            pass;
+            case.Gt:
+            if isUInt {
+                cc = "seta";
+            } else {
+                cc = "setg";
+            }
+            pass;
+            case.GtEq:
+            if isUInt {
+                cc = "setae";
+            } else {
+                cc = "setge";
+            }
+            pass;
+        }
+        this.line("    " + cc + " al");
+        this.line("    movzx eax, al");
+        this.storeSlot(dst, "rax");
+    }
+
+    fn emitNeg(f: Function, kind: NumKind, dst: Int, src: Int): Void {
+        if !this.checkLocal(f, dst, "Neg dst") || !this.checkLocal(f, src, "Neg src") {
+            return;
+        }
+        if numKindIsFloat(kind) {
+            this.deferInstr("Neg(Float)", "M", "float negation is tranche 2");
+            return;
+        }
+        this.loadSlot("rax", src);
+        this.line("    neg rax");
+        this.storeSlot(dst, "rax");
+    }
+
+    fn emitToStr(f: Function, dst: Int, src: Int): Void {
+        if !this.checkLocal(f, dst, "ToStr dst") || !this.checkLocal(f, src, "ToStr src") {
+            return;
+        }
+        let tag = lirTypeTag(this.localTy(f, src));
+        let sym = "";
+        if tag == TAG_I64 || tag == TAG_I8 {
+            sym = "rnx_int_to_str";
+        } else if tag == TAG_U64 {
+            sym = "rnx_uint_to_str";
+        } else if tag == TAG_ANY {
+            sym = "rnx_any_to_str";
+        } else if tag == TAG_F64 || tag == TAG_F32 {
+            this.deferInstr("ToStr(Float)", "M", "float formatting is tranche 2");
+            return;
+        } else {
+            this.fail("E108: codegen: ToStr of non-scalar local in fn " + f.name);
+            return;
+        }
+        this.loadSlot("rdi", src);
+        this.line("    call " + sym);
+        this.storeSlot(dst, "rax");
+    }
+
+    fn emitEnumPayload(f: Function, dst: Int, scrut: Int, index: Int): Void {
+        if !this.checkLocal(f, dst, "EnumPayload dst") || !this.checkLocal(f, scrut, "EnumPayload scrut") {
+            return;
+        }
+        let sty = this.localTy(f, scrut);
+        if lirTypeTag(sty) != TAG_ENUM {
+            this.fail("E108: codegen: EnumPayload on non-enum local in fn " + f.name);
+            return;
+        }
+        let enu = enumIdOf(sty);
+        if enu < 0 || enu >= this.m.enums.length() {
+            this.fail("E108: codegen: EnumPayload unknown enum in fn " + f.name);
+            return;
+        }
+        if index < 0 || index >= enumMaxPayloads(this.m.enums[enu]) {
+            this.fail("E108: codegen: EnumPayload index out of bounds in fn " + f.name);
+            return;
+        }
+        if !this.guardHeapDst(f, dst, "EnumPayload") {
+            return;
+        }
+        this.loadSlot("rax", scrut);
+        this.line("    mov rax, QWORD PTR [rax+" + (24 + index * 8).toString() + "]");
+        this.storeSlot(dst, "rax");
+    }
+
+    fn emitPtrLoad(f: Function, dst: Int, ptr: Int, vol: Bool): Void {
+        if vol {
+            this.deferInstr("PtrLoad(volatile)", "M", "volatile access ordering is tranche 2");
+            return;
+        }
+        if !this.checkLocal(f, dst, "PtrLoad dst") || !this.checkLocal(f, ptr, "PtrLoad ptr") {
+            return;
+        }
+        let tag = lirTypeTag(this.localTy(f, dst));
+        this.loadSlot("rax", ptr);
+        if tag == TAG_BOOL || tag == TAG_I8 {
+            this.line("    movzx eax, BYTE PTR [rax]");
+        } else if tag == TAG_F32 {
+            this.line("    mov eax, DWORD PTR [rax]");
+        } else {
+            this.line("    mov rax, QWORD PTR [rax]");
+        }
+        this.storeSlot(dst, "rax");
+    }
+
+    fn emitPtrStore(f: Function, ptr: Int, val: Int, vol: Bool): Void {
+        if vol {
+            this.deferInstr("PtrStore(volatile)", "M", "volatile access ordering is tranche 2");
+            return;
+        }
+        if !this.checkLocal(f, ptr, "PtrStore ptr") || !this.checkLocal(f, val, "PtrStore val") {
+            return;
+        }
+        let tag = lirTypeTag(this.localTy(f, val));
+        this.loadSlot("rax", ptr);
+        this.loadSlot("rcx", val);
+        if tag == TAG_BOOL || tag == TAG_I8 {
+            this.line("    mov BYTE PTR [rax], cl");
+        } else if tag == TAG_F32 {
+            this.line("    mov DWORD PTR [rax], ecx");
+        } else {
+            this.line("    mov QWORD PTR [rax], rcx");
+        }
+    }
+
+    fn emitGetField(f: Function, span: Span, dst: Int, obj: Int, field: Int): Void {
+        if !this.checkLocal(f, dst, "GetField dst") || !this.checkLocal(f, obj, "GetField obj") {
+            return;
+        }
+        if !this.guardHeapDst(f, dst, "GetField") {
+            return;
+        }
+        this.loadSlot("rax", obj);
+        this.emitTrapNull(span, "field of null");
+        this.line("    mov rax, QWORD PTR [rax+" + (16 + field * 8).toString() + "]");
+        this.storeSlot(dst, "rax");
+    }
+
+    fn emitSetField(f: Function, span: Span, obj: Int, field: Int, value: Int): Void {
+        if !this.checkLocal(f, obj, "SetField obj") || !this.checkLocal(f, value, "SetField value") {
+            return;
+        }
+        let desc = this.classOfLocal(f, obj, "SetField");
+        if desc == null {
+            return;
+        }
+        let d = desc as ClassDesc;
+        if field < 0 || field >= d.fields.length() {
+            this.fail("E108: codegen: SetField bad field index on class " + d.name);
+            return;
+        }
+        let ftag = lirTypeTag(d.fields[field].ty);
+        if isHeapTag(ftag) || ftag == TAG_ANY {
+            this.deferInstr("SetField", "M", "old-value release for heap-typed field is tranche 2");
+            return;
+        }
+        if !this.guardHeapDst(f, value, "SetField") {
+            return;
+        }
+        this.loadSlot("rax", obj);
+        this.emitTrapNull(span, "field-set on null");
+        this.loadSlot("rcx", value);
+        this.line("    mov QWORD PTR [rax+" + (16 + field * 8).toString() + "], rcx");
+    }
+
+    fn emitTerm(f: Function, term: Terminator): Void {
+        if this.failed {
+            return;
+        }
+        switch term {
+            case.Ret(vals):
+            if vals.length > 1 {
+                this.deferInstr("Ret(multi-slot)", "H", "multi-slot returns need SysV classification");
+                return;
+            }
+            if vals.length == 1 {
+                if !this.checkLocal(f, vals[0], "Ret value") {
+                    return;
+                }
+                this.loadSlot("rax", vals[0]);
+            } else {
+                this.line("    xor eax, eax");
+            }
+            this.line("    jmp .Lcfn" + this.curFn.toString() + "_ret");
+            pass;
+            case.Br(bb):
+            this.line("    jmp .Lcfn" + this.curFn.toString() + "_b" + bb.toString());
+            pass;
+            case.BrIf(span, cond, thenBb, elseBb):
+            if !this.checkLocal(f, cond, "BrIf cond") {
+                return;
+            }
+            this.loadSlot("rax", cond);
+            this.line("    cmp rax, 0");
+            this.line("    je .Lcfn" + this.curFn.toString() + "_b" + elseBb.toString());
+            this.line("    jmp .Lcfn" + this.curFn.toString() + "_b" + thenBb.toString());
+            pass;
+            case.BrErr(span, err, catchBb, catchBind, nextBb, depth):
+            this.deferInstr("BrErr", "M", "error-bind branching is tranche 2");
+            pass;
+            case.Switch(span, scrut, cases, defBb):
+            this.deferInstr("Switch", "M", "switch lowering is tranche 2");
+            pass;
+            case.Throw(span, src, catchBind):
+            this.deferInstr("Throw", "M", "throw conversion and catch branching are tranche 2");
+            pass;
+            case.Rethrow(span, catchBb, err, depth):
+            this.deferInstr("Rethrow", "M", "error depth walking is tranche 2");
+            pass;
+            case.Unreachable(span):
+            this.line("    ud2");
+            pass;
+        }
+    }
+
+    fn emitFunction(fi: Int): Void {
+        let f = this.m.functions[fi];
+        this.curFn = fi;
+        this.trapLabels = [];
+        this.trapStrs = [];
+        this.trapStarts = [];
+        this.trapEnds = [];
+        this.trapN = 0;
+        let pi = 0;
+        while pi < f.params.length() {
+            if this.multiSlotTy(f.params[pi]) {
+                this.deferInstr("fn " + f.name, "H", "Tuple/Range/Vec parameters need SysV classification");
+                return;
+            }
+            pi = pi + 1;
+        }
+        if this.multiSlotTy(f.ret) {
+            this.deferInstr("fn " + f.name, "H", "Tuple/Range/Vec returns need SysV classification");
+            return;
+        }
+        if f.naked {
+            this.deferInstr("fn " + f.name, "H", "naked functions need inline asm binding (tranche 2)");
+            return;
+        }
+        if f.targetFeatures.length() > 0 {
+            this.deferInstr("fn " + f.name, "H", "per-function target features need cc flag plumbing (tranche 2)");
+            return;
+        }
+        let sym = this.fnSym(f);
+        if f.section.length() > 0 {
+            if f.section.charCodeAt(0) == 95 || containsChar(f.section, 44) {
+                this.deferInstr("fn " + f.name, "H", "Mach-O/PE section syntax is tranche 2b");
+                return;
+            }
+            this.line("    .section " + f.section + ",\"ax\",@progbits");
+        } else {
+            this.line("    .text");
+        }
+        this.line("    .globl " + sym);
+        this.line("    .type " + sym + ", @function");
+        if f.align > 0 {
+            if !isPow2(f.align) {
+                this.fail("E108: codegen: fn " + f.name + " alignment is not a power of two");
+                return;
+            }
+            this.line("    .p2align " + log2Of(f.align).toString());
+        }
+        this.line(sym + ":");
+        this.line("    .cfi_startproc");
+        this.line("    push rbp");
+        this.line("    .cfi_def_cfa_offset 16");
+        this.line("    .cfi_offset rbp, -16");
+        this.line("    mov rbp, rsp");
+        this.line("    .cfi_def_cfa_register rbp");
+        let nlocals = f.locals.length();
+        let frame = nlocals * 8;
+        frame = ((frame + 15) / 16) * 16;
+        if frame < 16 {
+            frame = 16;
+        }
+        this.line("    sub rsp, " + frame.toString());
+        let np = f.params.length();
+        let p = 0;
+        while p < np && p < 6 {
+            this.line("    mov " + slot(p) + ", " + gpReg(p));
+            p = p + 1;
+        }
+        let sp = 6;
+        while sp < np {
+            this.line("    mov rax, QWORD PTR [rbp+" + (16 + (sp - 6) * 8).toString() + "]");
+            this.line("    mov " + slot(sp) + ", rax");
+            sp = sp + 1;
+        }
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let b: Block = f.blocks[bi];
+            this.line(".Lcfn" + fi.toString() + "_b" + bi.toString() + ":");
+            let ii = 0;
+            while ii < b.instrs.length() {
+                this.emitInstr(f, b.instrs[ii]);
+                if this.failed {
+                    return;
+                }
+                ii = ii + 1;
+            }
+            this.emitTerm(f, b.term);
+            if this.failed {
+                return;
+            }
+            bi = bi + 1;
+        }
+        this.line(".Lcfn" + fi.toString() + "_ret:");
+        this.line("    mov rsp, rbp");
+        this.line("    .cfi_def_cfa_register rsp");
+        this.line("    .cfi_def_cfa_offset 16");
+        this.line("    pop rbp");
+        this.line("    .cfi_restore rbp");
+        this.line("    .cfi_def_cfa_offset 8");
+        this.line("    ret");
+        let ti = 0;
+        while ti < this.trapLabels.length() {
+            this.line(this.trapLabels[ti] + ":");
+            this.line("    lea rdi, [rip + .Lstr_" + this.trapStrs[ti].toString() + "]");
+            this.line("    mov rsi, " + this.trapStarts[ti].toString());
+            this.line("    mov rdx, " + this.trapEnds[ti].toString());
+            this.line("    call rnx_fatal_span");
+            this.line("    xor eax, eax");
+            this.line("    jmp .Lcfn" + fi.toString() + "_ret");
+            ti = ti + 1;
+        }
+        this.line("    .cfi_endproc");
+        this.line("    .size " + sym + ", .-" + sym);
+    }
+
+    fn scanStrings(): Void {
+        this.strIdx("division by zero");
+        this.strIdx("field of null");
+        this.strIdx("field-set on null");
+        let fi = 0;
+        while fi < this.m.functions.length() {
+            let f = this.m.functions[fi];
+            let bi = 0;
+            while bi < f.blocks.length() {
+                let ins = f.blocks[bi].instrs;
+                let ii = 0;
+                while ii < ins.length() {
+                    let cur: Instr = ins[ii];
+                    switch cur {
+                        case.Const(span, dst, lit):
+                        let st = constStrText(lit);
+                        if st != null {
+                            this.strIdx(st as String);
+                        }
+                        pass;
+                        case.ObjNew(span, dst, klass, size):
+                        let desc = this.classDescOf(klass);
+                        if desc != null {
+                            let d = desc as ClassDesc;
+                            this.strIdx(shortClassName(d.name));
+                            this.strIdx(prettyFieldDesc(d));
+                            if this.m.namespaces.has(d.name) {
+                                this.strIdx(prettyNamespaceDesc(this.m.namespaces.get(d.name) as NamespaceDesc));
+                            }
+                        } else {
+                            this.strIdx("");
+                        }
+                        pass;
+                        case.Copy(span2, dst2, src2):
+                        pass;
+                        case.Cast(span2, dst2, src2):
+                        pass;
+                        case.Convert(span2, dst2, src2, kind2):
+                        pass;
+                        case.Arith(span2, op2, kind2, dst2, lhs2, rhs2):
+                        pass;
+                        case.Fma(span2, dst2, a2, b2, c2):
+                        pass;
+                        case.Cmp(span2, op2, kind2, dst2, lhs2, rhs2):
+                        pass;
+                        case.Not(span2, dst2, src2):
+                        pass;
+                        case.Neg(span2, kind2, dst2, src2):
+                        pass;
+                        case.Concat(span2, dst2, lhs2, rhs2):
+                        pass;
+                        case.ToStr(span2, dst2, src2):
+                        pass;
+                        case.Range(span2, dst2, lo2, hi2, inc2):
+                        pass;
+                        case.Stride(span2, dst2, range2, step2):
+                        pass;
+                        case.ArrayNew(span2, dst2, cap2, es2):
+                        pass;
+                        case.ArrayPush(span2, arr2, val2, es2):
+                        pass;
+                        case.ArrayPop(span2, dst2, arr2):
+                        pass;
+                        case.ArrayLen(span2, dst2, arr2):
+                        pass;
+                        case.ArrayGet(span2, dst2, arr2, idx2, es2, unc2):
+                        pass;
+                        case.ArraySet(span2, arr2, idx2, val2, es2, unc2):
+                        pass;
+                        case.ObjNewArena(span2, dst2, arena2, klass2, size2):
+                        pass;
+                        case.StackAlloc(span2, dst2, klass2, size2):
+                        pass;
+                        case.EnumNew(span2, dst2, enu2, var2, payload2):
+                        pass;
+                        case.EnumPayload(span2, dst2, scrut2, idx2):
+                        pass;
+                        case.EnumTag(span2, dst2, scrut2):
+                        pass;
+                        case.Extract(span2, dst2, base2, idx2, field2):
+                        pass;
+                        case.AddrOf(span2, dst2, src2):
+                        pass;
+                        case.PtrLoad(span2, dst2, ptr2, vol2):
+                        pass;
+                        case.PtrStore(span2, ptr2, val2, vol2):
+                        pass;
+                        case.RangeLo(span2, dst2, range2):
+                        pass;
+                        case.RangeHi(span2, dst2, range2):
+                        pass;
+                        case.RangeStep(span2, dst2, range2):
+                        pass;
+                        case.GetField(span2, dst2, obj2, field2):
+                        pass;
+                        case.GetFieldByName(span2, dst2, obj2, field2):
+                        pass;
+                        case.SetField(span2, obj2, field2, val2):
+                        pass;
+                        case.SetFieldByName(span2, obj2, field2, val2):
+                        pass;
+                        case.ClosureNew(span2, dst2, func2, caps2, dec2, decThis2):
+                        pass;
+                        case.Call(cd2):
+                        pass;
+                        case.GenRefOf(span2, dst2, obj2):
+                        pass;
+                        case.GenRefEmpty(span2, dst2):
+                        pass;
+                        case.GenRefGet(span2, dst2, gref2):
+                        pass;
+                        case.GenRefInvalidate(span2, obj2):
+                        pass;
+                        case.ThreadSpawn(span2, dst2, func2, clo2, retTag2):
+                        pass;
+                        case.PoolInit(span2, dst2, id2, workers2):
+                        pass;
+                        case.ThreadJoin(span2, dst2, handle2):
+                        pass;
+                        case.PoolSubmit(span2, dst2, pool2, func2, arg2, clo2, retTag2):
+                        pass;
+                        case.PoolParallelFor(span2, pool2, start2, end2, chunk2, func2, clo2):
+                        pass;
+                        case.PoolJoin(span2, pool2):
+                        pass;
+                        case.PoolShutdown(span2, pool2):
+                        pass;
+                        case.VecNew(span2, dst2, kind2, x2, y2, z2, w2):
+                        pass;
+                        case.VecSplat(span2, dst2, kind2, val2):
+                        pass;
+                        case.VecExtract(span2, dst2, vec2, lane2):
+                        pass;
+                        case.VecInsert(span2, dst2, vec2, lane2, val2):
+                        pass;
+                        case.VecArith(span2, dst2, op2, kind2, lhs2, rhs2):
+                        pass;
+                        case.VecUnary(span2, dst2, op2, src2):
+                        pass;
+                        case.VecDot(span2, dst2, lhs2, rhs2):
+                        pass;
+                        case.ReleaseField(span2, obj2, field2, local2):
+                        pass;
+                        case.Retain(span2, obj2, local2):
+                        pass;
+                        case.Release(span2, obj2, local2):
+                        pass;
+                        case.ReleaseAs(span2, obj2, klass2, local2):
+                        pass;
+                        case.Defer(span2, body2):
+                        pass;
+                        case.RunDefers(span2, keep2):
+                        pass;
+                        case.Assert(span2, cond2, msg2):
+                        pass;
+                        case.Panic(span2, msg2):
+                        pass;
+                        case.StaticLoad(span2, dst2, slot2):
+                        pass;
+                        case.StaticStore(span2, slot2, src2):
+                        pass;
+                        case.InlineAsm(data2):
+                        pass;
+                        case.AsmLabel(span2, name2):
+                    }
+                    ii = ii + 1;
+                }
+                bi = bi + 1;
+            }
+            fi = fi + 1;
+        }
+    }
+
+    fn emitStringsAndStatics(): Void {
+        if this.strings.length > 0 {
+            this.line("    .section .rodata");
+            let si = 0;
+            while si < this.strings.length() {
+                let text = this.strings[si];
+                let bytes = utf8Bytes(text);
+                let ascii = true;
+                let bi2 = 0;
+                while bi2 < bytes.length() {
+                    if bytes[bi2] >= 128 {
+                        ascii = false;
+                    }
+                    bi2 = bi2 + 1;
+                }
+                this.line("    .p2align 3");
+                this.line(".Lstr_" + si.toString() + ":");
+                this.line("    .long -1");
+                if ascii {
+                    this.line("    .long 1");
+                } else {
+                    this.line("    .long 2");
+                }
+                this.line("    .quad 0");
+                this.line("    .quad " + bytes.length().toString());
+                this.line("    .quad " + (text.length() + 1).toString());
+                let parts: Array<String> = [];
+                let bj = 0;
+                while bj < bytes.length() {
+                    parts.push(bytes[bj].toString());
+                    bj = bj + 1;
+                }
+                parts.push("0");
+                this.line("    .byte " + parts.join(","));
+                si = si + 1;
+            }
+        }
+        if this.m.statics.length() > 0 {
+            this.line("    .section .bss");
+            let ci = 0;
+            while ci < this.m.statics.length() {
+                this.line("    .p2align 3");
+                this.line(".Lstatic_" + ci.toString() + ":");
+                this.line("    .zero 8");
+                ci = ci + 1;
+            }
+        }
+    }
+
+    fn emitGlue(entrySym: String): Void {
+        this.line("    .text");
+        this.line("    .globl __rnx_closure_init");
+        this.line("    .type __rnx_closure_init, @function");
+        this.line("__rnx_closure_init:");
+        this.line("    .cfi_startproc");
+        this.line("    push rbp");
+        this.line("    .cfi_def_cfa_offset 16");
+        this.line("    .cfi_offset rbp, -16");
+        this.line("    mov rbp, rsp");
+        this.line("    .cfi_def_cfa_register rbp");
+        this.line("    mov rsp, rbp");
+        this.line("    .cfi_def_cfa_register rsp");
+        this.line("    .cfi_def_cfa_offset 16");
+        this.line("    pop rbp");
+        this.line("    .cfi_restore rbp");
+        this.line("    .cfi_def_cfa_offset 8");
+        this.line("    ret");
+        this.line("    .cfi_endproc");
+        this.line("    .size __rnx_closure_init, .-__rnx_closure_init");
+        this.line("    .text");
+        this.line("    .globl rnx_entry_main");
+        this.line("    .type rnx_entry_main, @function");
+        this.line("rnx_entry_main:");
+        this.line("    .cfi_startproc");
+        this.line("    push rbp");
+        this.line("    .cfi_def_cfa_offset 16");
+        this.line("    .cfi_offset rbp, -16");
+        this.line("    mov rbp, rsp");
+        this.line("    .cfi_def_cfa_register rbp");
+        this.line("    call " + entrySym);
+        this.line("    mov rsp, rbp");
+        this.line("    .cfi_def_cfa_register rsp");
+        this.line("    .cfi_def_cfa_offset 16");
+        this.line("    pop rbp");
+        this.line("    .cfi_restore rbp");
+        this.line("    .cfi_def_cfa_offset 8");
+        this.line("    ret");
+        this.line("    .cfi_endproc");
+        this.line("    .size rnx_entry_main, .-rnx_entry_main");
+        this.line("    .text");
+        this.line("    .globl main");
+        this.line("    .type main, @function");
+        this.line("main:");
+        this.line("    .cfi_startproc");
+        this.line("    push rbp");
+        this.line("    .cfi_def_cfa_offset 16");
+        this.line("    .cfi_offset rbp, -16");
+        this.line("    mov rbp, rsp");
+        this.line("    .cfi_def_cfa_register rbp");
+        this.line("    push rbx");
+        this.line("    sub rsp, 8");
+        this.line("    call rnx_init");
+        this.line("    call __rnx_closure_init");
+        this.line("    mov edi, 1");
+        this.line("    call rnx_set_assert_strict");
+        this.line("    call rnx_entry_main");
+        this.line("    mov ebx, eax");
+        this.line("    call rnx_report_fatal");
+        this.line("    test eax, eax");
+        this.line("    jne .Lmain_fatal");
+        this.line("    call rnx_error_take");
+        this.line("    test rax, rax");
+        this.line("    je .Lmain_ok");
+        this.line("    mov rdi, rax");
+        this.line("    call rnx_report_uncaught");
+        this.line("    mov ebx, eax");
+        this.line("    jmp .Lmain_done");
+        this.line(".Lmain_ok:");
+        this.line("    mov eax, ebx");
+        this.line(".Lmain_done:");
+        this.line("    add rsp, 8");
+        this.line("    pop rbx");
+        this.line("    mov rsp, rbp");
+        this.line("    .cfi_def_cfa_register rsp");
+        this.line("    .cfi_def_cfa_offset 16");
+        this.line("    pop rbp");
+        this.line("    .cfi_restore rbp");
+        this.line("    .cfi_def_cfa_offset 8");
+        this.line("    ret");
+        this.line(".Lmain_fatal:");
+        this.line("    mov eax, 1");
+        this.line("    jmp .Lmain_done");
+        this.line("    .cfi_endproc");
+        this.line("    .size main, .-main");
+    }
+
+    fn run(entryName: String): EmitOut {
+        let entrySym = "";
+        let fi = 0;
+        while fi < this.m.functions.length() {
+            if this.m.functions[fi].name == entryName {
+                entrySym = this.fnSym(this.m.functions[fi]);
+            }
+            fi = fi + 1;
+        }
+        if entrySym.length() == 0 {
+            return new EmitOut(false, "", "E108: codegen: no entry function named `" + entryName + "` in module");
+        }
+        this.scanStrings();
+        this.line("    .intel_syntax noprefix");
+        fi = 0;
+        while fi < this.m.functions.length() {
+            this.emitFunction(fi);
+            if this.failed {
+                return new EmitOut(false, "", this.errMsg);
+            }
+            fi = fi + 1;
+        }
+        this.emitGlue(entrySym);
+        this.emitStringsAndStatics();
+        this.line("    .section .note.GNU-stack,\"\",@progbits");
+        return new EmitOut(true, this.out.join("\n") + "\n", "");
+    }
+}
+
+fn emitModule(m: Module): EmitOut {
+    let e = new Emitter(m);
+    return e.run("Main");
+}
+
+fn emitEntryModule(m: Module, entryName: String): EmitOut {
+    let e = new Emitter(m);
+    return e.run(entryName);
+}

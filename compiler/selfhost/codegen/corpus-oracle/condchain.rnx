@@ -1,0 +1,19 @@
+fn cls(x: Int): Int {
+    if x < 0 {
+        return 1;
+    }
+    if x < 10 {
+        return 2;
+    }
+    if x < 100 {
+        return 3;
+    }
+    return 4;
+}
+fn Main(): Int {
+    println!(cls(0 - 5));
+    println!(cls(5));
+    println!(cls(50));
+    println!(cls(500));
+    return 0;
+}

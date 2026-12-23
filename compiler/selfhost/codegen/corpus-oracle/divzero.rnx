@@ -1,0 +1,6 @@
+fn Main(): Int {
+    let z = 0;
+    println!(100 / z);
+    println!(1);
+    return 0;
+}

@@ -1,0 +1,25 @@
+//! CLI driver: `emit <input.lir> <output.s>` (entry name fixed to
+//! `Main`; library callers use `emitEntryModule` for other entries).
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { emitDumpText } from "./lib";
+
+fn Main(): Int {
+    let argv = Env.args();
+    if argv.length() < 3 {
+        eprintln!("usage: emit <input.lir> <output.s>");
+        return 1;
+    }
+    let text = fs.readText(argv[1]).unwrap();
+    let r = emitDumpText(text);
+    if !r.ok {
+        eprintln!(r.error);
+        return 1;
+    }
+    let w = fs.writeText(argv[2], r.text, .Overwrite);
+    if !w.isOk() {
+        eprintln!("write failed");
+        return 1;
+    }
+    return 0;
+}

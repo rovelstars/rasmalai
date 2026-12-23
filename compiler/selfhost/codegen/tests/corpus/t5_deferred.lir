@@ -1,0 +1,14 @@
+module
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64]
+ block 0:
+  VecArith span=0..0 dst=%0 op=Add kind=F lhs=%1 rhs=%2
+  term Ret [%0]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

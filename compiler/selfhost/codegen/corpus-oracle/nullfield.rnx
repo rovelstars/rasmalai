@@ -1,0 +1,11 @@
+class Pt {
+    let x: Int;
+    init(x: Int) {
+        this.x = x;
+    }
+}
+fn Main(): Int {
+    let p: Pt? = null;
+    println!(p.x);
+    return 0;
+}

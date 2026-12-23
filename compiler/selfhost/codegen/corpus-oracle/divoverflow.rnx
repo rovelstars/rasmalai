@@ -1,0 +1,11 @@
+fn Main(): Int {
+    let a = 0 - 9223372036854775807 - 1;
+    println!(a / (0 - 1));
+    println!(a % (0 - 1));
+    println!(a / 1);
+    println!((0 - 7) / 2);
+    println!((0 - 7) % 2);
+    println!(7 / (0 - 2));
+    println!(7 % (0 - 2));
+    return 0;
+}

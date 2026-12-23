@@ -1,0 +1,16 @@
+module
+class 0 name=Pt struct=false tparams=[] fields=[x:i64:false:Pt,y:i64:false:Pt] field_index={x=0,y=1} methods={} deinit=-1 dtor=-1 ifaces=[] parent=-1
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Pt,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Null
+  GetField span=0..0 dst=%1 obj=%0 field=0
+  term Ret [%1]
+class_index={Pt=0}
+interface_index={}
+enum_index={}
+fn_index={Main=0}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

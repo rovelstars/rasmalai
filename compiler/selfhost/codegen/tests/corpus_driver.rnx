@@ -1,0 +1,49 @@
+//! Corpus emission driver: reads every `tests/corpus/*.lir` input
+//! listed here and writes the emitted `.s` next to it under
+//! `CODEGEN_OUT_DIR`. Driven by `tests/run_corpus.sh`, which then
+//! assembles, links, runs, and compares execution against the
+//! `.expected` oracles. The deferred case asserts the loud error.
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { emitDumpText } from "../lib";
+
+fn emitCase(corpusDir: String, outDir: String, name: String): Void {
+    let text = fs.readText(corpusDir + "/" + name + ".lir").unwrap();
+    let r = emitDumpText(text);
+    assert(r.ok, "corpus case " + name + " emits, error: " + r.error);
+    let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
+    assert(w.isOk(), "corpus case " + name + " output written");
+}
+
+test fn corpusEmitsAllCases() {
+    let corpusDir = Env.get("CODEGEN_CORPUS_DIR");
+    let outDir = Env.get("CODEGEN_OUT_DIR");
+    if corpusDir.length() == 0 || outDir.length() == 0 {
+        return;
+    }
+    let cases: Array<String> = [
+        "t1_arith",
+        "t2_loop",
+        "t3_obj",
+        "t4_args",
+        "divzero",
+        "divoverflow",
+        "unsigned",
+        "args89",
+        "deepchain",
+        "condchain",
+        "negconsts",
+        "deadblock",
+        "nullfield"];
+        let i = 0;
+        while i < cases.length() {
+            emitCase(corpusDir, outDir, cases[i]);
+            i = i + 1;
+        }
+    let badText = fs.readText(corpusDir + "/t5_deferred.lir").unwrap();
+    let rb = emitDumpText(badText);
+    assert(!rb.ok, "t5_deferred must fail loud");
+    assert(rb.error.length() > 0, "t5 error recorded: " + rb.error);
+    let w2 = fs.writeText(outDir + "/t5_deferred.err", rb.error + "\n", .Overwrite);
+    assert(w2.isOk(), "t5 error written");
+}

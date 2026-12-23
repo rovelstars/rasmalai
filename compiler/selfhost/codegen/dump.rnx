@@ -1,0 +1,965 @@
+//! Dump-text frontend: parses the canonical LIR dump format (the
+//! `compiler/selfhost/lir/dump.rnx` output) for the tranche-1
+//! instruction subset into the lir `Module` IR, then runs the IR
+//! emitter. Production consumption is the IR itself (`emitModule`);
+//! this parser exists for corpus inputs and for driving the emitter
+//! from dump files. Instructions outside the tranche subset fail
+//! loud here (the IR emitter applies the same ledger to IR inputs).
+import {
+    Module,
+    ClassDesc,
+    FieldDesc,
+    MethodRef,
+    EnumDesc,
+    VariantDesc,
+    Function,
+    Block,
+    Instr,
+    Terminator,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    ConvertKind,
+    FloatKind,
+    CallTarget,
+    CallData,
+    Span,
+    parseI64Text,
+    u64BitsParse
+} from "../lir/lib";
+import { Map } from "@std/collections";
+import {
+    EmitOut,
+    emitModule,
+    emitEntryModule
+} from "./emit";
+
+fn indexOfSub(s: String, sub: String): Int {
+    let n = s.length();
+    let m = sub.length();
+    if m == 0 {
+        return 0;
+    }
+    let i = 0;
+    while i + m <= n {
+        let j = 0;
+        let ok = true;
+        while j < m {
+            if s.charCodeAt(i + j) != sub.charCodeAt(j) {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn lastIndexOfChar(s: String, ch: Int): Int {
+    let cut = -1;
+    let i = 0;
+    while i < s.length() {
+        if s.charCodeAt(i) == ch {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    return cut;
+}
+
+fn ltrim(s: String): String {
+    let i = 0;
+    while i < s.length() && (s.charCodeAt(i) == 32 || s.charCodeAt(i) == 9) {
+        i = i + 1;
+    }
+    return s.slice(i, s.length());
+}
+
+fn fieldAfter(line: String, key: String): String {
+    let pos = indexOfSub(line, key);
+    if pos < 0 {
+        return "";
+    }
+    let start = pos + key.length();
+    let end = start;
+    while end < line.length() && line.charCodeAt(end) != 32 {
+        end = end + 1;
+    }
+    return line.slice(start, end);
+}
+
+fn restAfter(line: String, key: String): String {
+    let pos = indexOfSub(line, key);
+    if pos < 0 {
+        return "";
+    }
+    return line.slice(pos + key.length(), line.length());
+}
+
+fn parseIntSigned(s: String): Int {
+    let r = parseI64Text(s);
+    if r.ok {
+        return r.value;
+    }
+    return 0;
+}
+
+fn localNum(tok: String): Int {
+    if tok.length() > 0 && tok.charCodeAt(0) == 37 {
+        return parseIntSigned(tok.slice(1, tok.length()));
+    }
+    return parseIntSigned(tok);
+}
+
+fn splitTopLevel(s: String, sep: Int): Array<String> {
+    let out: Array<String> = [];
+    if s.length() == 0 {
+        return out;
+    }
+    let depth = 0;
+    let cur = "";
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 40 || c == 91 || c == 123 || c == 60 {
+            depth = depth + 1;
+        }
+        if c == 41 || c == 93 || c == 125 || c == 62 {
+            depth = depth - 1;
+        }
+        if c == sep && depth == 0 {
+            out.push(cur);
+            cur = "";
+        } else {
+            cur = cur + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    out.push(cur);
+    return out;
+}
+
+fn bracketContent(line: String, key: String): String {
+    let pos = indexOfSub(line, key);
+    if pos < 0 {
+        return "";
+    }
+    let i = pos + key.length();
+    while i < line.length() && line.charCodeAt(i) != 91 {
+        i = i + 1;
+    }
+    if i >= line.length() {
+        return "";
+    }
+    let start = i + 1;
+    let depth = 0;
+    let j = start;
+    while j < line.length() {
+        let c = line.charCodeAt(j);
+        if c == 91 || c == 40 || c == 60 {
+            depth = depth + 1;
+        }
+        if c == 41 || c == 62 {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+        }
+        if c == 93 {
+            if depth == 0 {
+                return line.slice(start, j);
+            }
+            depth = depth - 1;
+        }
+        j = j + 1;
+    }
+    return line.slice(start, line.length());
+}
+
+fn braceContent(line: String, key: String): String {
+    let pos = indexOfSub(line, key);
+    if pos < 0 {
+        return "";
+    }
+    let i = pos + key.length();
+    while i < line.length() && line.charCodeAt(i) != 123 {
+        i = i + 1;
+    }
+    if i >= line.length() {
+        return "";
+    }
+    let end = lastIndexOfChar(line, 125);
+    if end < i {
+        return "";
+    }
+    return line.slice(i + 1, end);
+}
+
+fn parseSpan(line: String): Span {
+    let pos = indexOfSub(line, "span=");
+    if pos < 0 {
+        return Span(0, 0);
+    }
+    let rest = line.slice(pos + 5, line.length());
+    let dots = indexOfSub(rest, "..");
+    if dots < 0 {
+        return Span(0, 0);
+    }
+    let a = parseIntSigned(rest.slice(0, dots));
+    let tail = rest.slice(dots + 2, rest.length());
+    let end = 0;
+    while end < tail.length() {
+        let c = tail.charCodeAt(end);
+        if c < 48 || c > 57 {
+            break;
+        }
+        end = end + 1;
+    }
+    return Span(a, parseIntSigned(tail.slice(0, end)));
+}
+
+fn unescapeStr(s: String): String {
+    let out = "";
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 92 && i + 1 < s.length() {
+            let d = s.charCodeAt(i + 1);
+            if d == 110 {
+                out = out + "\n";
+                i = i + 2;
+                continue;
+            }
+            if d == 116 {
+                out = out + "\t";
+                i = i + 2;
+                continue;
+            }
+            if d == 92 {
+                out = out + "\\";
+                i = i + 2;
+                continue;
+            }
+            if d == 34 {
+                out = out + "\"";
+                i = i + 2;
+                continue;
+            }
+        }
+        out = out + s.slice(i, i + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn parseFloatKind(text: String): FloatKind {
+    if text == "fast" || text == "Fast" {
+        return FloatKind.Fast;
+    }
+    return FloatKind.Strict;
+}
+
+fn parseNumKind(text: String): NumKind {
+    if text == "Int" || text == "I64" {
+        return NumKind.Int;
+    }
+    if text == "UInt" || text == "U64" {
+        return NumKind.UInt;
+    }
+    if text.startsWith("Float(") {
+        let inner = text.slice(6, text.length() - 1);
+        return NumKind.Float(parseFloatKind(inner));
+    }
+    return NumKind.Int;
+}
+
+fn parseArithOp(text: String): ArithOp {
+    if text == "Sub" {
+        return ArithOp.Sub;
+    }
+    if text == "Mul" {
+        return ArithOp.Mul;
+    }
+    if text == "Div" {
+        return ArithOp.Div;
+    }
+    if text == "Mod" {
+        return ArithOp.Mod;
+    }
+    if text == "BitAnd" {
+        return ArithOp.BitAnd;
+    }
+    if text == "BitOr" {
+        return ArithOp.BitOr;
+    }
+    if text == "BitXor" {
+        return ArithOp.BitXor;
+    }
+    if text == "Shl" {
+        return ArithOp.Shl;
+    }
+    if text == "Shr" {
+        return ArithOp.Shr;
+    }
+    if text == "Zshr" {
+        return ArithOp.Zshr;
+    }
+    return ArithOp.Add;
+}
+
+fn parseCmpOp(text: String): CmpOp {
+    if text == "NotEq" {
+        return CmpOp.NotEq;
+    }
+    if text == "Lt" {
+        return CmpOp.Lt;
+    }
+    if text == "LtEq" {
+        return CmpOp.LtEq;
+    }
+    if text == "Gt" {
+        return CmpOp.Gt;
+    }
+    if text == "GtEq" {
+        return CmpOp.GtEq;
+    }
+    return CmpOp.Eq;
+}
+
+class DumpParser {
+    let failed: Bool;
+    let errMsg: String;
+    let m: Module;
+
+    init() {
+        this.failed = false;
+        this.errMsg = "";
+        this.m = new Module();
+    }
+
+    fn fail(msg: String): Void {
+        if !this.failed {
+            this.failed = true;
+            this.errMsg = msg;
+        }
+    }
+
+    fn parseType(text: String): LirType {
+        let t = text;
+        if t == "i64" || t == "I64" {
+            return LirType.I64;
+        }
+        if t == "u64" || t == "U64" {
+            return LirType.U64;
+        }
+        if t == "i8" || t == "I8" {
+            return LirType.I8;
+        }
+        if t == "bool" || t == "Bool" {
+            return LirType.Bool;
+        }
+        if t == "str" || t == "Str" {
+            return LirType.Str;
+        }
+        if t == "null" || t == "Null" {
+            return LirType.Null;
+        }
+        if t == "any" || t == "Any" {
+            return LirType.Any;
+        }
+        if t == "void" || t == "Void" {
+            return LirType.Void;
+        }
+        if t == "pool" {
+            return LirType.Pool;
+        }
+        if t == "closure" {
+            return LirType.Closure;
+        }
+        if t == "range" {
+            return LirType.Range;
+        }
+        if t == "error" {
+            return LirType.Error;
+        }
+        if t == "vec4f" || t == "Vec4f" {
+            return LirType.Vec4f;
+        }
+        if t == "vec4i" || t == "Vec4i" {
+            return LirType.Vec4i;
+        }
+        if t == "ptr" {
+            return LirType.Pointer(LirType.I64);
+        }
+        if t.startsWith("f64:") {
+            return LirType.F64(parseFloatKind(t.slice(4, t.length())));
+        }
+        if t.startsWith("f32:") {
+            return LirType.F32(parseFloatKind(t.slice(4, t.length())));
+        }
+        if t.startsWith("obj:") {
+            return LirType.Obj(t.slice(4, t.length()));
+        }
+        if t.startsWith("Obj:") {
+            return LirType.Obj(t.slice(4, t.length()));
+        }
+        if t.startsWith("enum:") {
+            return LirType.Enum(parseIntSigned(t.slice(5, t.length())));
+        }
+        if t.startsWith("genref:") {
+            let rest = t.slice(7, t.length());
+            if rest == "any" {
+                return LirType.GenRef(null);
+            }
+            return LirType.GenRef(rest);
+        }
+        if t.startsWith("array<") && t.endsWith(">") {
+            return LirType.Array(this.parseType(t.slice(6, t.length() - 1)));
+        }
+        if t.startsWith("tuple<") && t.endsWith(">") {
+            let parts = splitTopLevel(t.slice(6, t.length() - 1), 44);
+            let items: Array<LirType> = [];
+            let i = 0;
+            while i < parts.length() {
+                items.push(this.parseType(parts[i]));
+                i = i + 1;
+            }
+            return LirType.Tuple(items);
+        }
+        this.fail("E108: codegen dump parse: unknown type `" + t + "`");
+        return LirType.I64;
+    }
+
+    fn parseTypeList(line: String, key: String): Array<LirType> {
+        let inner = bracketContent(line, key);
+        let out: Array<LirType> = [];
+        if inner.length() == 0 {
+            return out;
+        }
+        let parts = splitTopLevel(inner, 44);
+        let i = 0;
+        while i < parts.length() {
+            out.push(this.parseType(parts[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn parseLocalList(inner: String): Array<Int> {
+        let out: Array<Int> = [];
+        if inner.length() == 0 {
+            return out;
+        }
+        let parts = splitTopLevel(inner, 44);
+        let i = 0;
+        while i < parts.length() {
+            out.push(localNum(parts[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn parseLit(text: String): Lit {
+        if text.startsWith("Int(") {
+            return Lit.Int(parseIntSigned(text.slice(4, text.length() - 1)));
+        }
+        if text.startsWith("UInt(") {
+            let inner = text.slice(5, text.length() - 1);
+            let r = u64BitsParse(inner);
+            if !r.ok {
+                this.fail("E108: codegen dump parse: bad UInt literal `" + inner + "`");
+                return Lit.UInt(0);
+            }
+            return Lit.UInt(r.value);
+        }
+        if text == "Bool(true)" {
+            return Lit.Bool(true);
+        }
+        if text == "Bool(false)" {
+            return Lit.Bool(false);
+        }
+        if text == "Null" {
+            return Lit.Null;
+        }
+        if text.startsWith("Str(") {
+            let q1 = indexOfSub(text, "\"");
+            let q2 = lastIndexOfChar(text, 34);
+            if q1 < 0 || q2 <= q1 {
+                return Lit.Str("");
+            }
+            return Lit.Str(unescapeStr(text.slice(q1 + 1, q2)));
+        }
+        if text.startsWith("Float(") {
+            let inner = text.slice(6, text.length() - 1);
+            let comma = indexOfSub(inner, ",");
+            if comma < 0 {
+                this.fail("E108: codegen dump parse: bad Float literal");
+                return Lit.Float(0.0, FloatKind.Strict);
+            }
+            let bitsText = inner.slice(0, comma);
+            let kindText = inner.slice(comma + 1, inner.length());
+            let r = u64BitsParse(bitsText);
+            let bits = 0;
+            if r.ok {
+                bits = r.value;
+            }
+            return Lit.Float(Float.fromBits(bits), parseFloatKind(kindText));
+        }
+        this.fail("E108: codegen dump parse: unknown literal `" + text + "`");
+        return Lit.Null;
+    }
+
+    fn parseCallTarget(text: String): CallTarget {
+        if text.startsWith("Fn(") {
+            return CallTarget.Fn(parseIntSigned(text.slice(3, text.length() - 1)));
+        }
+        if text.startsWith("Method(") {
+            let inner = text.slice(7, text.length() - 1);
+            let comma = indexOfSub(inner, ",");
+            if comma < 0 {
+                return CallTarget.Method(0, 0);
+            }
+            return CallTarget.Method(parseIntSigned(inner.slice(0, comma)), parseIntSigned(inner.slice(comma + 1, inner.length())));
+        }
+        if text.startsWith("Builtin(") {
+            return CallTarget.Builtin(text.slice(8, text.length() - 1));
+        }
+        if text.startsWith("Value(") {
+            return CallTarget.Value(localNum(text.slice(6, text.length() - 1)));
+        }
+        if text.startsWith("Dyn(") {
+            let inner = text.slice(4, text.length() - 1);
+            let comma = indexOfSub(inner, ",");
+            if comma < 0 {
+                return CallTarget.Dyn(0, inner);
+            }
+            return CallTarget.Dyn(localNum(inner.slice(0, comma)), inner.slice(comma + 1, inner.length()));
+        }
+        if text.startsWith("Foreign(") {
+            let inner = text.slice(8, text.length() - 1);
+            let comma = indexOfSub(inner, ",");
+            if comma < 0 {
+                return CallTarget.Foreign(inner, inner);
+            }
+            return CallTarget.Foreign(inner.slice(0, comma), inner.slice(comma + 1, inner.length()));
+        }
+        this.fail("E108: codegen dump parse: unknown call target `" + text + "`");
+        return CallTarget.Fn(-1);
+    }
+
+    fn parseInstr(text: String): Instr {
+        let sp = parseSpan(text);
+        let dst = localNum(fieldAfter(text, "dst="));
+        if text.startsWith("Const ") {
+            return Instr.Const(sp, dst, this.parseLit(restAfter(text, "lit=")));
+        }
+        if text.startsWith("Copy ") {
+            return Instr.Copy(sp, dst, localNum(fieldAfter(text, "src=")));
+        }
+        if text.startsWith("Cast ") {
+            return Instr.Cast(sp, dst, localNum(fieldAfter(text, "src=")));
+        }
+        if text.startsWith("Convert ") {
+            let kindText = fieldAfter(text, "kind=");
+            let ck: ConvertKind = ConvertKind.FloatToInt;
+            if kindText.startsWith("IntToFloat(") {
+                ck = ConvertKind.IntToFloat(parseFloatKind(kindText.slice(11, kindText.length() - 1)));
+            } else if kindText == "F32ToF64" {
+                ck = ConvertKind.F32ToF64;
+            } else if kindText == "F64ToF32" {
+                ck = ConvertKind.F64ToF32;
+            }
+            return Instr.Convert(sp, dst, localNum(fieldAfter(text, "src=")), ck);
+        }
+        if text.startsWith("Arith ") {
+            return Instr.Arith(sp, parseArithOp(fieldAfter(text, "op=")), parseNumKind(fieldAfter(text, "kind=")), dst, localNum(fieldAfter(text, "lhs=")), localNum(fieldAfter(text, "rhs=")));
+        }
+        if text.startsWith("Cmp ") {
+            return Instr.Cmp(sp, parseCmpOp(fieldAfter(text, "op=")), parseNumKind(fieldAfter(text, "kind=")), dst, localNum(fieldAfter(text, "lhs=")), localNum(fieldAfter(text, "rhs=")));
+        }
+        if text.startsWith("Not ") {
+            return Instr.Not(sp, dst, localNum(fieldAfter(text, "src=")));
+        }
+        if text.startsWith("Neg ") {
+            return Instr.Neg(sp, parseNumKind(fieldAfter(text, "kind=")), dst, localNum(fieldAfter(text, "src=")));
+        }
+        if text.startsWith("Concat ") {
+            return Instr.Concat(sp, dst, localNum(fieldAfter(text, "lhs=")), localNum(fieldAfter(text, "rhs=")));
+        }
+        if text.startsWith("ToStr ") {
+            return Instr.ToStr(sp, dst, localNum(fieldAfter(text, "src=")));
+        }
+        if text.startsWith("ObjNew ") {
+            return Instr.ObjNew(sp, dst, parseIntSigned(fieldAfter(text, "class=")), parseIntSigned(fieldAfter(text, "size=")));
+        }
+        if text.startsWith("EnumTag ") {
+            return Instr.EnumTag(sp, dst, localNum(fieldAfter(text, "scrut=")));
+        }
+        if text.startsWith("EnumPayload ") {
+            return Instr.EnumPayload(sp, dst, localNum(fieldAfter(text, "scrut=")), parseIntSigned(fieldAfter(text, "index=")));
+        }
+        if text.startsWith("AddrOf ") {
+            return Instr.AddrOf(sp, dst, localNum(fieldAfter(text, "src=")));
+        }
+        if text.startsWith("PtrLoad ") {
+            return Instr.PtrLoad(sp, dst, localNum(fieldAfter(text, "ptr=")), fieldAfter(text, "volatile=") == "true");
+        }
+        if text.startsWith("PtrStore ") {
+            return Instr.PtrStore(sp, localNum(fieldAfter(text, "ptr=")), localNum(fieldAfter(text, "val=")), fieldAfter(text, "volatile=") == "true");
+        }
+        if text.startsWith("GetFieldByName ") {
+            return Instr.GetFieldByName(sp, dst, localNum(fieldAfter(text, "obj=")), fieldAfter(text, "field="));
+        }
+        if text.startsWith("GetField ") {
+            return Instr.GetField(sp, dst, localNum(fieldAfter(text, "obj=")), parseIntSigned(fieldAfter(text, "field=")));
+        }
+        if text.startsWith("SetFieldByName ") {
+            return Instr.SetFieldByName(sp, localNum(fieldAfter(text, "obj=")), fieldAfter(text, "field="), localNum(fieldAfter(text, "value=")));
+        }
+        if text.startsWith("SetField ") {
+            return Instr.SetField(sp, localNum(fieldAfter(text, "obj=")), parseIntSigned(fieldAfter(text, "field=")), localNum(fieldAfter(text, "value=")));
+        }
+        if text.startsWith("StaticLoad ") {
+            return Instr.StaticLoad(sp, dst, parseIntSigned(fieldAfter(text, "slot=")));
+        }
+        if text.startsWith("StaticStore ") {
+            return Instr.StaticStore(sp, parseIntSigned(fieldAfter(text, "slot=")), localNum(fieldAfter(text, "src=")));
+        }
+        if text.startsWith("AsmLabel ") {
+            return Instr.AsmLabel(sp, fieldAfter(text, "name="));
+        }
+        if text.startsWith("Call ") {
+            let dsts = this.parseLocalList(bracketContent(text, "dsts="));
+            let args = this.parseLocalList(bracketContent(text, "args="));
+            let errTok = fieldAfter(text, "err=");
+            let target = this.parseCallTarget(fieldAfter(text, "target="));
+            if errTok.startsWith("%") {
+                return Instr.Call(CallData.withErr(sp, dsts, localNum(errTok), target, args));
+            }
+            let cd: CallData = new CallData(sp, dsts, null, target, args);
+            return Instr.Call(cd);
+        }
+        let head = text;
+        let cut = indexOfSub(text, " ");
+        if cut >= 0 {
+            head = text.slice(0, cut);
+        }
+        this.fail("E108: codegen dump parse: deferred instruction " + head + " (dump frontend subset is tranche 1): " + text);
+        return Instr.Const(sp, dst, Lit.Null);
+    }
+
+    fn parseTerm(text: String): Terminator {
+        let t = ltrim(text);
+        if t.startsWith("Ret") {
+            let vals: Array<Int> = [];
+            let inner = bracketContent(t, "Ret ");
+            if inner.length() == 0 && indexOfSub(t, "[") < 0 {
+                return Terminator.Ret(vals);
+            }
+            if inner.length() > 0 {
+                let parts = splitTopLevel(inner, 44);
+                let i = 0;
+                while i < parts.length() {
+                    vals.push(localNum(parts[i]));
+                    i = i + 1;
+                }
+            }
+            return Terminator.Ret(vals);
+        }
+        if t.startsWith("BrIf ") {
+            return Terminator.BrIf(parseSpan(t), localNum(fieldAfter(t, "cond=")), parseIntSigned(fieldAfter(t, "then=")), parseIntSigned(fieldAfter(t, "else=")));
+        }
+        if t.startsWith("Br ") {
+            return Terminator.Br(parseIntSigned(t.slice(3, t.length())));
+        }
+        if t.startsWith("Unreachable") {
+            return Terminator.Unreachable(parseSpan(t));
+        }
+        let head = t;
+        let cut = indexOfSub(t, " ");
+        if cut >= 0 {
+            head = t.slice(0, cut);
+        }
+        this.fail("E108: codegen dump parse: deferred terminator " + head + " (dump frontend subset is tranche 1): " + t);
+        return Terminator.Unreachable(Span(0, 0));
+    }
+
+    fn parseClassLine(line: String): Void {
+        let name = fieldAfter(line, "name=");
+        let isStruct = fieldAfter(line, "struct=") == "true";
+        let fields: Array<FieldDesc> = [];
+        let fieldIndex: Map<String, Int> = new Map<String, Int>();
+        let fieldsInner = bracketContent(line, "fields=");
+        if fieldsInner.length() > 0 {
+            let entries = splitTopLevel(fieldsInner, 44);
+            let i = 0;
+            while i < entries.length() {
+                let entry = entries[i];
+                let c1 = indexOfSub(entry, ":");
+                let cLast = lastIndexOfChar(entry, 58);
+                let beforeLast = entry.slice(0, cLast);
+                let c2 = lastIndexOfChar(beforeLast, 58);
+                let fname = entry.slice(0, c1);
+                let fty = this.parseType(entry.slice(c1 + 1, c2));
+                let priv = entry.slice(c2 + 1, cLast) == "true";
+                let owner = entry.slice(cLast + 1, entry.length());
+                fields.push(new FieldDesc(fname, fty, priv, owner));
+                fieldIndex.set(fname, i);
+                i = i + 1;
+            }
+        }
+        let methods: Map<String, MethodRef> = new Map<String, MethodRef>();
+        let methodsInner = braceContent(line, "methods=");
+        if methodsInner.length() > 0 {
+            let entries = splitTopLevel(methodsInner, 44);
+            let i = 0;
+            while i < entries.length() {
+                let entry = entries[i];
+                let eq = lastIndexOfChar(entry, 61);
+                let mname = entry.slice(0, eq);
+                let rest = entry.slice(eq + 1, entry.length());
+                let cLast = lastIndexOfChar(rest, 58);
+                let beforeLast = rest.slice(0, cLast);
+                let c2 = lastIndexOfChar(beforeLast, 58);
+                let mid = parseIntSigned(rest.slice(0, c2));
+                let priv = rest.slice(c2 + 1, cLast) == "true";
+                let owner = rest.slice(cLast + 1, rest.length());
+                methods.set(mname, new MethodRef(mid, priv, owner));
+                i = i + 1;
+            }
+        }
+        let deinitV = parseIntSigned(fieldAfter(line, "deinit="));
+        let dtorV = parseIntSigned(fieldAfter(line, "dtor="));
+        let parentV = parseIntSigned(fieldAfter(line, "parent="));
+        let ifaces: Array<Int> = [];
+        let ifacesInner = bracketContent(line, "ifaces=");
+        if ifacesInner.length() > 0 {
+            let parts = splitTopLevel(ifacesInner, 44);
+            let i = 0;
+            while i < parts.length() {
+                ifaces.push(parseIntSigned(parts[i]));
+                i = i + 1;
+            }
+        }
+        let deinitOpt: Int? = null;
+        if deinitV >= 0 {
+            deinitOpt = deinitV;
+        }
+        let dtorOpt: Int? = null;
+        if dtorV >= 0 {
+            dtorOpt = dtorV;
+        }
+        let parentOpt: Int? = null;
+        if parentV >= 0 {
+            parentOpt = parentV;
+        }
+        let desc: ClassDesc = new ClassDesc(name, isStruct, [], fields, fieldIndex, methods, deinitOpt, dtorOpt, ifaces, parentOpt);
+        let idx = this.m.classes.length();
+        this.m.classes.push(desc);
+        this.m.classIndex.set(name, idx);
+    }
+
+    fn parseEnumLine(line: String): Void {
+        let name = fieldAfter(line, "name=");
+        let variants: Array<VariantDesc> = [];
+        let variantIndex: Map<String, Int> = new Map<String, Int>();
+        let inner = bracketContent(line, "variants=");
+        if inner.length() > 0 {
+            let entries = splitTopLevel(inner, 44);
+            let i = 0;
+            while i < entries.length() {
+                let entry = entries[i];
+                let paren = indexOfSub(entry, ":(");
+                if paren < 0 {
+                    variants.push(new VariantDesc(entry, []));
+                } else {
+                    let vname = entry.slice(0, paren);
+                    let pInner = entry.slice(paren + 2, entry.length() - 1);
+                    let payload: Array<LirType> = [];
+                    if pInner.length() > 0 {
+                        let parts = splitTopLevel(pInner, 59);
+                        let j = 0;
+                        while j < parts.length() {
+                            payload.push(this.parseType(parts[j]));
+                            j = j + 1;
+                        }
+                    }
+                    variants.push(new VariantDesc(vname, payload));
+                    variantIndex.set(vname, i);
+                    i = i + 1;
+                    continue;
+                }
+                variantIndex.set(entry, i);
+                i = i + 1;
+            }
+        }
+        let dtorV = parseIntSigned(fieldAfter(line, "dtor="));
+        let dtorOpt: Int? = null;
+        if dtorV >= 0 {
+            dtorOpt = dtorV;
+        }
+        let desc: EnumDesc = new EnumDesc(name, variants, variantIndex, dtorOpt);
+        this.m.enums.push(desc);
+        this.m.enumIndex.set(name, this.m.enums.length() - 1);
+    }
+
+    fn parseIndexLine(line: String, key: String, into: Map<String, Int>): Void {
+        let inner = braceContent(line, key);
+        if inner.length() == 0 {
+            return;
+        }
+        let entries = splitTopLevel(inner, 44);
+        let i = 0;
+        while i < entries.length() {
+            let entry = entries[i];
+            let eq = lastIndexOfChar(entry, 61);
+            if eq >= 0 {
+                into.set(entry.slice(0, eq), parseIntSigned(entry.slice(eq + 1, entry.length())));
+            }
+            i = i + 1;
+        }
+    }
+
+    fn ensureBlock(f: Function, idx: Int): Block {
+        while f.blocks.length() <= idx {
+            f.blocks.push(new Block([], Terminator.Unreachable(Span(0, 0))));
+        }
+        return f.blocks[idx];
+    }
+
+    fn run(text: String): Result<Module, String> {
+        let lines = text.split("\n");
+        let cur: Function? = null;
+        let curBlock = -1;
+        let i = 0;
+        while i < lines.length() {
+            let raw = lines[i];
+            let t = ltrim(raw);
+            if this.failed {
+                return Result.Err(this.errMsg);
+            }
+            if t.startsWith("class ") {
+                this.parseClassLine(t);
+            } else if t.startsWith("enum ") {
+                this.parseEnumLine(t);
+            } else if t.startsWith("fn ") {
+                let params = this.parseTypeList(t, "params=");
+                let sigParams = this.parseTypeList(t, "sig_params=");
+                let locals = this.parseTypeList(t, "locals=");
+                let ret = this.parseType(fieldAfter(t, "ret="));
+                let asmTok = fieldAfter(t, "asm_export=");
+                let asmExp: String? = null;
+                if asmTok.length() > 0 && asmTok != "-" {
+                    asmExp = asmTok;
+                }
+                let features: Array<String> = [];
+                let fInner = bracketContent(t, "features=");
+                if fInner.length() > 0 {
+                    let parts = splitTopLevel(fInner, 44);
+                    let j = 0;
+                    while j < parts.length() {
+                        features.push(parts[j]);
+                        j = j + 1;
+                    }
+                }
+                let fnObj: Function = new Function(
+                    fieldAfter(t, "name="),
+                    params,
+                    sigParams,
+                    ret,
+                    fieldAfter(t, "throws=") == "true",
+                    fieldAfter(t, "unsafe=") == "true",
+                    fieldAfter(t, "self=") == "true",
+                    fieldAfter(t, "pub=") == "true",
+                    fieldAfter(t, "closure=") == "true",
+                    features,
+                    fieldAfter(t, "naked=") == "true",
+                    fieldAfter(t, "section="),
+                    parseIntSigned(fieldAfter(t, "align=")),
+                    asmExp,
+                    locals,
+                    []);
+                    this.m.functions.push(fnObj);
+                    this.m.fnIndex.set(fnObj.name, this.m.functions.length() - 1);
+                    cur = fnObj;
+                    curBlock = -1;
+            } else if t.startsWith("block ") && cur != null {
+                let fref = cur as Function;
+                let numText = fieldAfter(t, "block ");
+                let colon = indexOfSub(numText, ":");
+                if colon >= 0 {
+                    numText = numText.slice(0, colon);
+                }
+                curBlock = parseIntSigned(numText);
+                this.ensureBlock(fref, curBlock);
+            } else if t.startsWith("term ") && cur != null {
+                let fref2 = cur as Function;
+                if curBlock >= 0 {
+                    this.ensureBlock(fref2, curBlock).term = this.parseTerm(t.slice(5, t.length()));
+                }
+            } else if t.startsWith("foreign ") || t.startsWith("namespace ") || t.startsWith("interface ") || t.startsWith("receipt ") || t.startsWith("missed ") || t.startsWith("perf ") {
+                cur = null;
+                curBlock = -1;
+            } else if t.length() > 0 && cur != null && curBlock >= 0 && !t.startsWith("class_index=") && !t.startsWith("end") {
+                let fref3 = cur as Function;
+                let blk = this.ensureBlock(fref3, curBlock);
+                blk.instrs.push(this.parseInstr(t));
+            } else if t.startsWith("class_index=") {
+                cur = null;
+                curBlock = -1;
+                this.parseIndexLine(t, "class_index=", this.m.classIndex);
+            } else if t.startsWith("enum_index=") {
+                this.parseIndexLine(t, "enum_index=", this.m.enumIndex);
+            } else if t.startsWith("fn_index=") {
+                this.parseIndexLine(t, "fn_index=", this.m.fnIndex);
+            } else if t.startsWith("statics=") {
+                let inner = bracketContent(t, "statics=");
+                if inner.length() > 0 {
+                    let parts = splitTopLevel(inner, 44);
+                    let j = 0;
+                    while j < parts.length() {
+                        this.m.statics.push(this.parseType(parts[j]));
+                        j = j + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if this.failed {
+            return Result.Err(this.errMsg);
+        }
+        return Result.Ok(this.m);
+    }
+}
+
+fn parseDumpModule(text: String): Result<Module, String> {
+    let p = new DumpParser();
+    return p.run(text);
+}
+
+fn emitDumpText(text: String): EmitOut {
+    let p = new DumpParser();
+    let r = p.run(text);
+    switch r {
+        case.Err(e):
+        return new EmitOut(false, "", e);
+        case.Ok(m):
+        return emitModule(m);
+    }
+}
+
+fn emitDumpEntryText(text: String, entryName: String): EmitOut {
+    let p = new DumpParser();
+    let r = p.run(text);
+    switch r {
+        case.Err(e):
+        return new EmitOut(false, "", e);
+        case.Ok(m):
+        return emitEntryModule(m, entryName);
+    }
+}

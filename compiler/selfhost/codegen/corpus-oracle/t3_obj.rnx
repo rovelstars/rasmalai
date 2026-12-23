@@ -1,0 +1,13 @@
+class Pt {
+    let x: Int;
+    let y: Int;
+    init(x: Int, y: Int) {
+        this.x = x;
+        this.y = y;
+    }
+}
+fn Main(): Int {
+    let p = new Pt(30, 12);
+    println!(p.x * 100 + p.y);
+    return 0;
+}

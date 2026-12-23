@@ -1,0 +1,14 @@
+//! x86_64 asm-text code generation: emits GAS text from the lir IR
+//! `Module` (see `emit.rnx`), with a dump-text frontend for corpus
+//! inputs (see `dump.rnx`). Entry glue, slot-machine frames, and the
+//! loud-defer ledger are documented in `README.md`.
+export {
+    EmitOut,
+    emitModule,
+    emitEntryModule
+} from "./emit";
+export {
+    parseDumpModule,
+    emitDumpText,
+    emitDumpEntryText
+} from "./dump";

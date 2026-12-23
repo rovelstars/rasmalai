@@ -1,0 +1,7 @@
+fn add3(a: Int, b: Int, c: Int): Int {
+    return a * 3 + b - c;
+}
+fn Main(): Int {
+    println!(add3(40, 2, 7) * 10 + 5);
+    return 0;
+}

@@ -1,0 +1,4 @@
+fn Main(): Int {
+    println!(77);
+    return 0;
+}

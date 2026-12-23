@@ -1,0 +1,151 @@
+import {
+    emitModule,
+    emitDumpText
+} from "../lib";
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    Lit,
+    ArithOp,
+    VecOp,
+    VecKind,
+    NumKind,
+    CallTarget,
+    CallData,
+    ClassDesc,
+    FieldDesc,
+    MethodRef,
+    Span
+} from "../../lir/lib";
+import { Map } from "@std/collections";
+
+fn sp(): Span {
+    return Span(0, 0);
+}
+
+fn mkFn(name: String, nlocals: Int, blocks: Array<Block>): Function {
+    let locals: Array<LirType> = [];
+    let i = 0;
+    while i < nlocals {
+        locals.push(LirType.I64);
+        i = i + 1;
+    }
+    let noParams: Array<LirType> = [];
+    let noFeatures: Array<String> = [];
+    return new Function(name, noParams, noParams, LirType.I64, false, false, false, true, false, noFeatures, false, "", 0, null, locals, blocks);
+}
+
+fn containsText(haystack: String, needle: String): Bool {
+    let n = haystack.length();
+    let m = needle.length();
+    let i = 0;
+    while i + m <= n {
+        if haystack.slice(i, i + m) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn constReturnEmitsPrologueAndGlue() {
+    let m = new Module();
+    let instrs: Array<Instr> = [Instr.Const(sp(), 1, Lit.Int(42))];
+    let f = mkFn("Main", 2, [new Block(instrs, Terminator.Ret([1]))]);
+    m.functions.push(f);
+    m.fnIndex.set("Main", 0);
+    let r = emitModule(m);
+    assert(r.ok, "const module emits, error: " + r.error);
+    assert(containsText(r.text, "    .cfi_startproc"), "cfi startproc present");
+    assert(containsText(r.text, "    .cfi_def_cfa_offset 16"), "cfi cfa offset present");
+    assert(containsText(r.text, "    mov rax, 42"), "const 42 materialized");
+    assert(containsText(r.text, "    call rnx_entry_main"), "main glue calls entry wrapper");
+    assert(containsText(r.text, "    call rnx_init"), "main glue calls rnx_init");
+    assert(containsText(r.text, "    call rnx_report_fatal"), "main glue reports fatal");
+    assert(containsText(r.text, ".Lstr_0:"), "string globals emitted");
+}
+
+test fn divEmitsZeroTrapAndMinGuard() {
+    let m = new Module();
+    let instrs: Array<Instr> = [
+        Instr.Const(sp(), 0, Lit.Int(-9223372036854775808)),
+        Instr.Const(sp(), 1, Lit.Int(-1)),
+        Instr.Arith(sp(), ArithOp.Div, NumKind.Int, 2, 0, 1),
+        Instr.Arith(sp(), ArithOp.Mod, NumKind.Int, 3, 0, 1)];
+        let f = mkFn("Main", 4, [new Block(instrs, Terminator.Ret([2]))]);
+        m.functions.push(f);
+        m.fnIndex.set("Main", 0);
+        let r = emitModule(m);
+        assert(r.ok, "div module emits, error: " + r.error);
+        assert(containsText(r.text, "    cmp rcx, 0"), "zero divisor check emitted");
+        assert(containsText(r.text, "    call rnx_fatal_span"), "fatal span trap emitted");
+        assert(containsText(r.text, "    mov r8, -9223372036854775808"), "INT_MIN overflow guard emitted");
+        assert(containsText(r.text, "    idiv rcx"), "signed idiv emitted");
+}
+
+test fn objNewEmitsNoteTypeHeapTrackNoteFields() {
+    let m = new Module();
+    let fields: Array<FieldDesc> = [
+        new FieldDesc("x", LirType.I64, false, "Pt"),
+        new FieldDesc("y", LirType.I64, false, "Pt")];
+        let fieldIndex: Map<String, Int> = new Map<String, Int>();
+        fieldIndex.set("x", 0);
+        fieldIndex.set("y", 1);
+        let methods: Map<String, MethodRef> = new Map<String, MethodRef>();
+        m.classes.push(new ClassDesc("Pt", false, [], fields, fieldIndex, methods, null, null, [], null));
+        m.classIndex.set("Pt", 0);
+        let instrs: Array<Instr> = [Instr.ObjNew(sp(), 0, 0, 32)];
+        let f = mkFn("Main", 1, [new Block(instrs, Terminator.Ret([0]))]);
+        m.functions.push(f);
+        m.fnIndex.set("Main", 0);
+        let r = emitModule(m);
+        assert(r.ok, "objnew module emits, error: " + r.error);
+        assert(containsText(r.text, "    call rnx_alloc"), "alloc call emitted");
+        assert(containsText(r.text, "    call rnx_note_type"), "note_type call emitted");
+        assert(containsText(r.text, "    mov esi, 3"), "HEAP_OBJ kind arg emitted");
+        assert(containsText(r.text, "    call rnx_heap_track"), "heap_track call emitted");
+        assert(containsText(r.text, "    call rnx_note_fields"), "note_fields call emitted");
+}
+
+test fn deferredInstructionsFailLoud() {
+    let m = new Module();
+    let instrs: Array<Instr> = [Instr.VecArith(sp(), 0, VecOp.Add, VecKind.F, 1, 1)];
+    let f = mkFn("Main", 2, [new Block(instrs, Terminator.Ret([0]))]);
+    m.functions.push(f);
+    m.fnIndex.set("Main", 0);
+    let r = emitModule(m);
+    assert(!r.ok, "VecArith must be rejected in tranche 1");
+    assert(containsText(r.error, "VecArith"), "error names VecArith: " + r.error);
+    assert(containsText(r.error, "H"), "error names class H: " + r.error);
+}
+
+test fn throwingCallFailsLoud() {
+    let m = new Module();
+    let callee = mkFn("callee", 1, [new Block([], Terminator.Ret([]))]);
+    let cd = CallData.withErr(sp(), [0], 1, CallTarget.Fn(0), []);
+    let callerInstrs: Array<Instr> = [Instr.Call(cd)];
+    let caller = mkFn("Main", 1, [new Block(callerInstrs, Terminator.Ret([0]))]);
+    m.functions.push(callee);
+    m.functions.push(caller);
+    m.fnIndex.set("Main", 1);
+    m.fnIndex.set("callee", 0);
+    let r = emitModule(m);
+    assert(!r.ok, "throwing call must be rejected in tranche 1");
+    assert(containsText(r.error, "Call(throwing)"), "error names throwing call: " + r.error);
+}
+
+test fn dumpTextEmitsAndDefers() {
+    let good = "module\nfn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64]\n block 0:\n  Const span=0..0 dst=%1 lit=Int(7)\n  term Ret [%1]\nclass_index=\u{7b}\u{7d}\ninterface_index=\u{7b}\u{7d}\nenum_index=\u{7b}\u{7d}\nfn_index=\u{7b}Main=0\u{7d}\nforeign_index=\u{7b}\u{7d}\narray_dtors=\u{7b}\u{7d}\nspecializations=\u{7b}\u{7d}\nstatics=[]\nend\n";
+    let r = emitDumpText(good);
+    assert(r.ok, "dump module emits, error: " + r.error);
+    assert(containsText(r.text, "Main:"), "Main label emitted");
+    assert(containsText(r.text, "    mov rax, 7"), "const from dump emitted");
+    let bad = "module\nfn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64]\n block 0:\n  VecArith span=0..0 dst=%0 op=Add kind=F lhs=%1 rhs=%2\n  term Ret [%0]\nclass_index=\u{7b}\u{7d}\nstatics=[]\nend\n";
+    let rb = emitDumpText(bad);
+    assert(!rb.ok, "VecArith dump must be rejected");
+    assert(containsText(rb.error, "VecArith"), "dump error names VecArith: " + rb.error);
+}

@@ -1,0 +1,35 @@
+module
+fn 0 name=add3 params=[i64,i64,i64] sig_params=[i64,i64,i64] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%5 lit=Int(3)
+  Arith span=0..0 op=Mul kind=Int dst=%3 lhs=%0 rhs=%5
+  Arith span=0..0 op=Add kind=Int dst=%4 lhs=%3 rhs=%1
+  Arith span=0..0 op=Sub kind=Int dst=%4 lhs=%4 rhs=%2
+  term Ret [%4]
+fn 1 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,i64,i64,i64,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%6 lit=Str("\n")
+  Const span=0..0 dst=%7 lit=Int(32)
+  Const span=0..0 dst=%8 lit=Int(1)
+  Const span=0..0 dst=%1 lit=Int(40)
+  Const span=0..0 dst=%2 lit=Int(2)
+  Const span=0..0 dst=%3 lit=Int(7)
+  Call span=0..0 dsts=[%4] err=- target=Fn(0) args=[%1,%2,%3]
+  Const span=0..0 dst=%5 lit=Int(10)
+  Arith span=0..0 op=Mul kind=Int dst=%4 lhs=%4 rhs=%5
+  Const span=0..0 dst=%5 lit=Int(5)
+  Arith span=0..0 op=Add kind=Int dst=%4 lhs=%4 rhs=%5
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%4]
+  Arith span=0..0 op=Add kind=Int dst=%9 lhs=%6 rhs=%7
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%9,%8]
+  Const span=0..0 dst=%0 lit=Int(0)
+  term Ret [%0]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end
