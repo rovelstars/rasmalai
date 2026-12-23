@@ -1987,6 +1987,13 @@ pub unsafe extern "C" fn rnx_error_take_last() -> i64 {
     0
 }
 
+// No ingest producer exists on wasi, so the hosted handle table is always
+// empty here and every release takes the hosted absent-handle branch (0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_record_release(_handle: i64) -> i64 {
+    0
+}
+
 static mut PENDING_ERROR: u64 = 0;
 
 static mut ERROR_NAMES: [(u64, usize, bool); NOTE_CAP] = [(0, 0, false); NOTE_CAP];
