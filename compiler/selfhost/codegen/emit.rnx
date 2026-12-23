@@ -464,7 +464,7 @@ class Emitter {
             if !this.checkLocal(f, cd.args[ai], "Call arg") {
                 return;
             }
-            if throwing && lirTypeTag(this.localTy(f, cd.args[ai])) != TAG_OBJ && !this.checkThrowingCallSlot(f, cd.args[ai]) {
+            if throwing && lirTypeTag(this.localTy(f, cd.args[ai])) != TAG_OBJ && lirTypeTag(this.localTy(f, cd.args[ai])) != TAG_ARRAY && !this.checkThrowingCallSlot(f, cd.args[ai]) {
                 return;
             }
             ai = ai + 1;
@@ -474,6 +474,10 @@ class Emitter {
         }
         if dst >= 0 && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && !freshResult {
             this.deferInstr("Call(object result)", "M", "requires a fresh temporary with one move or discard");
+            return;
+        }
+        if dst >= 0 && this.isAdmittedArraySlot(f, dst) && !freshResult {
+            this.deferInstr("Call(array result)", "M", "requires a fresh temporary with one move or discard");
             return;
         }
         switch cd.target {
@@ -555,6 +559,10 @@ class Emitter {
         }
         if lirTypeTag(callee.ret) == TAG_OBJ && (!freshResult || this.ownsObjectLocal(dst)) {
             this.deferInstr("Call(object result)", "M", "requires a fresh temporary with one move or discard");
+            return false;
+        }
+        if lirTypeTag(callee.ret) == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(callee.ret))) && (!freshResult || this.ownsObjectLocal(dst)) {
+            this.deferInstr("Call(array result)", "M", "requires a fresh temporary with one move or discard");
             return false;
         }
         if dst >= 0 && lirTypeTag(callee.ret) == TAG_VOID {
@@ -1008,10 +1016,10 @@ class Emitter {
             }
             if containsInt(this.arrayStringSlots, obj) {
                 this.releaseArrayStringSlot(obj);
-            } else if this.isArrayLocal(f, obj) && (local || !this.ownsObjectLocal(obj)) {
-                this.deferInstr("Release", "M", "array release requires an owned slot and local=false");
             } else if arc == ARC_DISCARD {
                 this.releaseObjectLocal(obj);
+            } else if this.isArrayLocal(f, obj) && (local || !this.ownsObjectLocal(obj)) {
+                this.deferInstr("Release", "M", "array release requires an owned slot and local=false");
             } else if this.ownsErrorBind(obj) {
                 this.releaseErrorBind(obj);
             } else if this.ownsObjectLocal(obj) {
@@ -2223,6 +2231,10 @@ class Emitter {
                     this.deferInstr("Ret(object result)", "M", "returning a borrowed object requires a terminal retain of the parameter");
                     return;
                 }
+                if lirTypeTag(f.ret) == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(f.ret))) && !retained && keepLocal < f.params.length() {
+                    this.deferInstr("Ret(array result)", "M", "returning a borrowed array requires a terminal retain of the parameter");
+                    return;
+                }
             }
             this.emitExitCleanup(keepLocal);
             if keepLocal >= 0 {
@@ -2768,6 +2780,126 @@ class Emitter {
                         useBlock = next;
                         useIndex = 0;
                         arc = this.planObjectMove(f, next, 0, dst, src, true);
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+            }
+        }
+        if arc != ARC_NONE {
+            plans[bi][ii] = ARC_CALL;
+            plans[useBlock][useIndex] = arc;
+        }
+    }
+
+    fn admittedArrayElemTag(tag: Int): Bool {
+        return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_STR;
+    }
+
+    fn isAdmittedArraySlot(f: Function, slotId: Int): Bool {
+        if slotId < 0 || slotId >= f.locals.length() {
+            return false;
+        }
+        let ty = this.localTy(f, slotId);
+        return lirTypeTag(ty) == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(ty)));
+    }
+
+    fn hasFreshArrayResult(f: Function, cd: CallData, checked: Bool, dst: Int): Bool {
+        let callee = this.directCallId(cd);
+        if callee < 0 || callee >= this.m.functions.length() {
+            return false;
+        }
+        let target = this.m.functions[callee];
+        if target.throwsFlag != checked || lirTypeTag(target.ret) != TAG_ARRAY {
+            return false;
+        }
+        if !this.isAdmittedArraySlot(f, dst) || !lirTypeEq(target.ret, this.localTy(f, dst)) {
+            return false;
+        }
+        if this.arcFacts == null {
+            this.arcFacts = releaseOldSites(this.m, f, [], f.locals.length());
+        }
+        let facts = this.arcFacts as ReleaseOldRes;
+        return callee < facts.fresh.length() && facts.fresh[callee];
+    }
+
+    fn planArrayMove(f: Function, bi: Int, ii: Int, dst: Int, src: Int, allowOverwrite: Bool): Int {
+        if src == dst || dst < f.params.length() || !this.isAdmittedArraySlot(f, dst) {
+            return ARC_NONE;
+        }
+        if src == 0 && !this.isSingleUseTemp(f, src) {
+            return ARC_NONE;
+        }
+        let site = this.objectCopySite(f, bi, ii, dst, false);
+        if site < 0 {
+            return ARC_NONE;
+        }
+        let facts = this.arcFacts as ReleaseOldRes;
+        if facts.siteSafe[site] {
+            if allowOverwrite {
+                return ARC_OVERWRITE;
+            }
+            return ARC_NONE;
+        }
+        return ARC_MOVE;
+    }
+
+    fn planArrayCall(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, cd: CallData): Void {
+        if cd.dsts.length() != 1 {
+            return;
+        }
+        let src = cd.dsts[0];
+        if src < f.params.length() || !this.isAdmittedArraySlot(f, src) {
+            return;
+        }
+        let err = callErrLocal(cd);
+        let checked = err >= 0;
+        if !this.hasFreshArrayResult(f, cd, checked, src) || !this.isSingleUseTemp(f, src) {
+            return;
+        }
+        let block = f.blocks[bi];
+        let useBlock = bi;
+        let useIndex = ii + 1;
+        let arc = ARC_NONE;
+        if useIndex < block.instrs.length() {
+            switch block.instrs[useIndex] {
+                case.Copy(_, dst, input):
+                if !checked && input == src {
+                    arc = this.planArrayMove(f, bi, useIndex, dst, src, true);
+                }
+                pass;
+                case.Release(_, obj, local):
+                if obj == src && !local {
+                    if !checked {
+                        arc = ARC_DISCARD;
+                    } else if useIndex + 1 == block.instrs.length() && this.checkedSuccess(f, block.term, err) >= 0 {
+                        arc = ARC_CHECKED_DISCARD;
+                    }
+                }
+                pass;
+                default:
+                pass;
+            }
+        } else {
+            let next = -1;
+            if checked {
+                next = this.checkedSuccess(f, block.term, err);
+            } else {
+                switch block.term {
+                    case.Br(t):
+                    next = t;
+                    pass;
+                    default: pass;
+                }
+            }
+            if next > 0 && f.blocks[next].instrs.length() > 0 && this.hasSingleIncomingEdge(f, next) {
+                switch f.blocks[next].instrs[0] {
+                    case.Copy(_, dst, input):
+                    if input == src {
+                        useBlock = next;
+                        useIndex = 0;
+                        arc = this.planArrayMove(f, next, 0, dst, src, true);
                     }
                     pass;
                     default:
@@ -4110,6 +4242,41 @@ class Emitter {
         return fresh && this.isSingleUseTemp(f, src) && this.objectCopySite(f, bi, ii, dst, false) >= 0;
     }
 
+    fn stringSlotConstStrOnly(f: Function, slotId: Int): Bool {
+        if !this.isStringLocal(f, slotId) {
+            return false;
+        }
+        let writes = 0;
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                switch instrs[ii] {
+                    case.Const(_, dst, lit):
+                    if dst == slotId {
+                        writes = writes + 1;
+                        switch lit {
+                            case.Str(_): pass;
+                            default: return false;
+                        }
+                    }
+                    pass;
+                    default:
+                    let dsts: Array<Int> = [];
+                    instrDsts(instrs[ii], dsts);
+                    if containsInt(dsts, slotId) {
+                        return false;
+                    }
+                    pass;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        return writes > 0;
+    }
+
     fn admitArrayStringInstr(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int): Void {
         let ins = f.blocks[bi].instrs[ii];
         let slots: Array<Int> = [];
@@ -4155,6 +4322,14 @@ class Emitter {
             pass;
             case.ArrayPush(_, _, _, _): return;
             case.ArraySet(_, _, _, _, _, _): return;
+            case.Arith(_, op, _, dst, lhs, rhs):
+            if op == ArithOp.Add && lirTypeTag(this.localTy(f, dst)) == TAG_I64 && this.stringSlotConstStrOnly(f, lhs) && !this.isStringLocal(f, rhs) {
+                return;
+            }
+            if op == ArithOp.Add && lirTypeTag(this.localTy(f, dst)) == TAG_I64 && this.stringSlotConstStrOnly(f, rhs) && !this.isStringLocal(f, lhs) {
+                return;
+            }
+            pass;
             case.Call(call):
             switch call.target {
                 case.Builtin(name):
@@ -4171,6 +4346,185 @@ class Emitter {
         this.deferInstr("array String slot use", "M", "requires an owned String producer, fresh move, release or supported borrow");
     }
 
+    fn freshArrayArgDrop(f: Function, bi: Int, ii: Int, arg: Int): Int {
+        let instrs = f.blocks[bi].instrs;
+        let drop = -1;
+        let j = ii + 1;
+        while j < instrs.length() {
+            switch instrs[j] {
+                case.Release(_, obj, local):
+                if !local && obj == arg {
+                    drop = j;
+                }
+                pass;
+                default:
+                return -1;
+            }
+            j = j + 1;
+        }
+        if drop < 0 {
+            return -1;
+        }
+        let producer = -1;
+        let mutations = 0;
+        let k = 0;
+        while k < ii {
+            let ins = instrs[k];
+            switch ins {
+                case.ArrayNew(_, dst, _, _):
+                if dst == arg {
+                    if producer >= 0 {
+                        return -1;
+                    }
+                    producer = k;
+                }
+                pass;
+                case.ArrayPush(_, arr, _, _):
+                if arr == arg {
+                    if producer < 0 {
+                        return -1;
+                    }
+                    mutations = mutations + 1;
+                }
+                pass;
+                case.ArraySet(_, arr, _, _, _, _):
+                if arr == arg {
+                    if producer < 0 {
+                        return -1;
+                    }
+                    mutations = mutations + 1;
+                }
+                pass;
+                default:
+                pass;
+            }
+            let reads: Array<Int> = [];
+            instrReads(ins, reads);
+            if containsInt(reads, arg) {
+                switch ins {
+                    case.ArrayPush(_, arr, _, _):
+                    if arr != arg {
+                        return -1;
+                    }
+                    pass;
+                    case.ArraySet(_, arr, _, _, _, _):
+                    if arr != arg {
+                        return -1;
+                    }
+                    pass;
+                    default:
+                    return -1;
+                }
+            }
+            k = k + 1;
+        }
+        if producer < 0 {
+            return -1;
+        }
+        let total = mutations + 2;
+        let writes = 0;
+        let cb = 0;
+        while cb < f.blocks.length() {
+            let binstrs = f.blocks[cb].instrs;
+            let ci = 0;
+            while ci < binstrs.length() {
+                let reads: Array<Int> = [];
+                instrReads(binstrs[ci], reads);
+                let r = 0;
+                while r < reads.length() {
+                    if reads[r] == arg {
+                        total = total - 1;
+                    }
+                    r = r + 1;
+                }
+                let dsts: Array<Int> = [];
+                instrDsts(binstrs[ci], dsts);
+                let w = 0;
+                while w < dsts.length() {
+                    if dsts[w] == arg {
+                        writes = writes + 1;
+                    }
+                    w = w + 1;
+                }
+                ci = ci + 1;
+            }
+            let treads: Array<Int> = [];
+            termReads(f.blocks[cb].term, treads);
+            let tr = 0;
+            while tr < treads.length() {
+                if treads[tr] == arg {
+                    total = total - 1;
+                }
+                tr = tr + 1;
+            }
+            cb = cb + 1;
+        }
+        if total != 0 || writes != 1 {
+            return -1;
+        }
+        return drop;
+    }
+
+    fn admitArrayCall(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, cd: CallData): Void {
+        let involves = false;
+        let ai = 0;
+        while ai < cd.args.length() {
+            involves = involves || this.isAdmittedArraySlot(f, cd.args[ai]);
+            ai = ai + 1;
+        }
+        let di = 0;
+        while di < cd.dsts.length() {
+            involves = involves || this.isAdmittedArraySlot(f, cd.dsts[di]);
+            di = di + 1;
+        }
+        if !involves {
+            return;
+        }
+        let id = this.directCallId(cd);
+        if id < 0 || id >= this.m.functions.length() {
+            this.deferInstr("Call(array)", "M", "array arguments and results require a direct function target");
+            return;
+        }
+        let callee = this.m.functions[id];
+        let checked = callErrLocal(cd) >= 0;
+        if callee.throwsFlag != checked || cd.args.length() != callee.params.length() {
+            this.deferInstr("Call(array)", "M", "requires a signature matching the call shape");
+            return;
+        }
+        if calleeMayConsume(this.m, id) {
+            this.deferInstr("Call(array)", "M", "consuming callees are not proven for array arguments");
+            return;
+        }
+        if cd.dsts.length() == 1 && this.isAdmittedArraySlot(f, cd.dsts[0]) {
+            if plans[bi][ii] != ARC_CALL {
+                this.deferInstr("Call(array result)", "M", "requires a fresh result with one move or discard");
+                return;
+            }
+        }
+        let aj = 0;
+        while aj < cd.args.length() && !this.failed {
+            let arg = cd.args[aj];
+            let param = callee.params[aj];
+            aj = aj + 1;
+            if lirTypeTag(this.localTy(f, arg)) != TAG_ARRAY {
+                continue;
+            }
+            if !this.isAdmittedArraySlot(f, arg) || lirTypeTag(param) != TAG_ARRAY || !lirTypeEq(this.localTy(f, arg), param) {
+                this.deferInstr("Call(array argument)", "M", "requires a matching admitted array parameter");
+                return;
+            }
+            if arg < f.params.length() || this.ownsObjectLocal(arg) {
+                continue;
+            }
+            let drop = this.freshArrayArgDrop(f, bi, ii, arg);
+            if drop < 0 {
+                this.deferInstr("Call(array argument)", "M", "requires a borrowed parameter or tracked slot, or a fresh literal with one later release");
+                return;
+            }
+            plans[bi][drop] = checked? ARC_CHECKED_ARG_DROP: ARC_DISCARD;
+        }
+    }
+
     fn admitArrayInstr(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int): Void {
         let ins = f.blocks[bi].instrs[ii];
         switch ins {
@@ -4181,8 +4535,17 @@ class Emitter {
                 this.objectDrops.push(dst);
             }
             return;
+            case.Call(call):
+            this.admitArrayCall(f, plans, bi, ii, call);
+            return;
             case.Copy(_, dst, src):
             if this.isArrayLocal(f, dst) || this.isArrayLocal(f, src) {
+                if plans[bi][ii] == ARC_MOVE || plans[bi][ii] == ARC_OVERWRITE || plans[bi][ii] == ARC_RETAIN_COPY || plans[bi][ii] == ARC_RETAIN_OVERWRITE {
+                    if !this.ownsObjectLocal(dst) {
+                        this.objectDrops.push(dst);
+                    }
+                    return;
+                }
                 if !this.freshArrayMove(f, bi, ii, dst, src) {
                     this.deferInstr("Copy", "M", "array move requires a fresh literal and a swept move fact");
                     return;
@@ -4191,6 +4554,11 @@ class Emitter {
                 if !this.ownsObjectLocal(dst) {
                     this.objectDrops.push(dst);
                 }
+            }
+            return;
+            case.Retain(_, obj, local):
+            if local || lirTypeTag(f.ret) != TAG_ARRAY || !this.isAdmittedArraySlot(f, obj) || ii + 1 != f.blocks[bi].instrs.length() || !this.hasTerminalRetain(f.blocks[bi], obj) {
+                this.deferInstr("Retain", "M", "array retain requires a terminal retain of a returned array");
             }
             return;
             case.ArrayLen(_, _, _): return;
@@ -4209,11 +4577,85 @@ class Emitter {
         }
     }
 
-    fn planArrays(f: Function, plans: Array<Array<Int>>): Void {
-        if lirTypeTag(f.ret) == TAG_ARRAY {
-            this.deferInstr("Ret", "M", "array result ownership is not proven");
-            return;
+    fn arraySrcChainEligible(f: Function, plans: Array<Array<Int>>, chainMoved: Array<Bool>, src: Int): Bool {
+        if src < 0 || src >= f.locals.length() {
+            return false;
         }
+        if chainMoved[src] {
+            return true;
+        }
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[ii], dsts);
+                if containsInt(dsts, src) {
+                    switch instrs[ii] {
+                        case.ArrayNew(_, _, _, _): pass;
+                        case.Copy(_, _, _): pass;
+                        case.Call(call):
+                        if !(call.dsts.length() == 1 && call.dsts[0] == src && plans[bi][ii] == ARC_CALL) {
+                            return false;
+                        }
+                        pass;
+                        default:
+                        return false;
+                    }
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        return true;
+    }
+
+    fn planArrayMoveChains(f: Function, plans: Array<Array<Int>>): Void {
+        let chainMoved: Array<Bool> = [];
+        let li = 0;
+        while li < f.locals.length() {
+            chainMoved.push(false);
+            li = li + 1;
+        }
+        let changed = true;
+        while changed && !this.failed {
+            changed = false;
+            let bi = 0;
+            while bi < f.blocks.length() && !this.failed {
+                let instrs = f.blocks[bi].instrs;
+                let ii = 0;
+                while ii < instrs.length() && !this.failed {
+                    switch instrs[ii] {
+                        case.Copy(_, dst, src):
+                        if plans[bi][ii] == ARC_NONE && dst >= f.params.length() && this.isAdmittedArraySlot(f, dst) && this.isAdmittedArraySlot(f, src) && lirTypeEq(this.localTy(f, dst), this.localTy(f, src)) && this.arraySrcChainEligible(f, plans, chainMoved, src) {
+                            let arc = this.planArrayMove(f, bi, ii, dst, src, true);
+                            if arc == ARC_NONE && chainMoved[src] {
+                                let site = this.objectCopySite(f, bi, ii, dst, true);
+                                if site >= 0 {
+                                    let facts = this.arcFacts as ReleaseOldRes;
+                                    arc = facts.siteSafe[site]? ARC_RETAIN_OVERWRITE: ARC_RETAIN_COPY;
+                                }
+                            }
+                            if arc != ARC_NONE {
+                                plans[bi][ii] = arc;
+                                if !chainMoved[dst] {
+                                    chainMoved[dst] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    ii = ii + 1;
+                }
+                bi = bi + 1;
+            }
+        }
+    }
+
+    fn planArrays(f: Function, plans: Array<Array<Int>>): Void {
         let hasArrays = false;
         let hasStrings = false;
         for ty in f.locals {
@@ -4229,6 +4671,7 @@ class Emitter {
             this.deferInstr("Defer", "M", "array slot ownership through defers is not proven");
             return;
         }
+        this.planArrayMoveChains(f, plans);
         if hasStrings {
             this.hasStringArrays = true;
             if lirTypeTag(f.ret) == TAG_STR {
@@ -4256,7 +4699,34 @@ class Emitter {
             }
             let slots: Array<Int> = [];
             termReads(block.term, slots);
-            if this.referencesArray(f, slots) {
+            let arrayRet = false;
+            switch block.term {
+                case.Ret(vals):
+                if lirTypeTag(f.ret) == TAG_ARRAY && vals.length() == 1 && this.isAdmittedArraySlot(f, vals[0]) {
+                    arrayRet = true;
+                    let result = vals[0];
+                    if result < f.params.length() {
+                        if this.hasTerminalRetain(block, result) && block.instrs.length() > 0 {
+                            plans[bi][block.instrs.length() - 1] = ARC_RETURN_RETAIN;
+                        } else {
+                            this.deferInstr("Ret(array result)", "M", "returning a borrowed array parameter requires a terminal retain");
+                        }
+                    } else if !this.ownsObjectLocal(result) {
+                        this.deferInstr("Ret(array result)", "M", "requires a tracked array local or a retained parameter");
+                    }
+                }
+                pass;
+                default: pass;
+            }
+            if lirTypeTag(f.ret) == TAG_ARRAY && !arrayRet && !this.failed {
+                switch block.term {
+                    case.Ret(_):
+                    this.deferInstr("Ret(array result)", "M", "array result ownership is not proven");
+                    pass;
+                    default: pass;
+                }
+            }
+            if this.referencesArray(f, slots) && !arrayRet {
                 this.deferInstr("array terminator operand", "M", "array exits and dispatch are not proven");
             }
             if hasStrings {
@@ -4308,6 +4778,7 @@ class Emitter {
                 switch instrs[ai] {
                     case.Call(cd):
                     this.planObjectCall(f, arcPlans, ab, ai, cd);
+                    this.planArrayCall(f, arcPlans, ab, ai, cd);
                     pass;
                     default:
                     pass;

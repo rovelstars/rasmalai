@@ -1,0 +1,10 @@
+fn makeArr(): Array<Int> {
+    let values = [1, 2, 3];
+    return values;
+}
+
+fn Main(): Int {
+    makeArr();
+    println!(5);
+    return 0;
+}

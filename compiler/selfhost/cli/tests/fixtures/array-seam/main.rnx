@@ -21,3 +21,23 @@ fn NestedMain(): Int {
     let values = [["one"], ["two"]];
     return values.length;
 }
+
+fn SumArr(values: Array<Int>): Int {
+    let total = 0;
+    let i = 0;
+    while i < values.length {
+        total = total + values[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn MakeArr(): Array<Int> {
+    let values = [3, 4];
+    return values;
+}
+
+fn CallMain(): Int {
+    let result = MakeArr();
+    return SumArr(result) + SumArr([1, 1]);
+}

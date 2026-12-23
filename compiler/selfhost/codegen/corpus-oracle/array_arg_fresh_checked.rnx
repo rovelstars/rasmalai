@@ -1,0 +1,26 @@
+fn checkedSum(values: Array<Int>, fail: Bool): Int throws {
+    if fail {
+        throw 9;
+    }
+    let total = 0;
+    let i = 0;
+    while i < values.length {
+        total = total + values[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn Main(): Int {
+    try {
+        println!(checkedSum([4, 5], true));
+    } catch (e) {
+        println!(77);
+    }
+    try {
+        println!(checkedSum([4, 5], false));
+    } catch (e) {
+        println!(66);
+    }
+    return 0;
+}

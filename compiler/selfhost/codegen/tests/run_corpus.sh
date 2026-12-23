@@ -47,7 +47,7 @@ largest_ms=0
 for lir in "$CORPUS"/*.lir; do
     name=$(basename "$lir" .lir)
     if [ ! -f "$WORK/$name.s" ]; then
-        if [ "$name" = "t5_deferred" ] || [ "$name" = "arc_field_store_receiver_join_negative" ]; then
+        if [ "$name" = "t5_deferred" ] || [ "$name" = "arc_field_store_receiver_join_negative" ] || [ "$name" = "array_obj_elem" ]; then
             if grep -q "$(cat "$CORPUS/$name.expected_err")" "$WORK/$name.err" 2>/dev/null; then
                 echo "PASS $name (loud defer)"
             else

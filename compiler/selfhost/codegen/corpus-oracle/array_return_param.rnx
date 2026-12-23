@@ -1,0 +1,11 @@
+fn idArr(values: Array<Int>): Array<Int> {
+    return values;
+}
+
+fn Main(): Int {
+    let values = [7, 8];
+    let result = idArr(values);
+    println!(result[0]);
+    println!(values[1]);
+    return 0;
+}

@@ -372,7 +372,17 @@ test fn corpusEmitsAllCases() {
         "array_set_oob",
         "array_string",
         "array_string_get_oob",
-        "array_string_set_oob"];
+        "array_string_set_oob",
+        "array_arg_borrow",
+        "array_arg_fresh",
+        "array_arg_checked",
+        "array_arg_fresh_checked",
+        "array_return_fresh",
+        "array_return_param",
+        "array_result_checked",
+        "array_result_discard",
+        "array_string_arg",
+        "array_string_return"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);
@@ -389,4 +399,9 @@ test fn corpusEmitsAllCases() {
     assert(!jb.ok && jb.error.contains("E108: codegen: deferred instruction SetField"), "join store rejects a receiver write that does not dominate the join");
     let w3 = fs.writeText(outDir + "/arc_field_store_receiver_join_negative.err", jb.error + "\n", .Overwrite);
     assert(w3.isOk(), "join negative error written");
+    let objText = fs.readText(corpusDir + "/array_obj_elem.lir").unwrap();
+    let ob = emitDumpText(objText);
+    assert(!ob.ok && ob.error.contains("deferred instruction ArrayNew"), "object-element arrays stay loud: " + ob.error);
+    let w4 = fs.writeText(outDir + "/array_obj_elem.err", ob.error + "\n", .Overwrite);
+    assert(w4.isOk(), "object-element error written");
 }

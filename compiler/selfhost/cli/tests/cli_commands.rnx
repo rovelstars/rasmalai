@@ -397,11 +397,32 @@ test fn spawnArrayClassificationUsesEmitterOwnershipProof() {
                 Instr.ArrayNew(sp, 0, 0, 8),
                 Instr.Call(new CallData(sp, [], null, CallTarget.Builtin("consume"), [0])),
                 Instr.Const(sp, 2, Lit.Int(0))]));
-                assert(escape.indexOf("array slot use") >= 0, "array call rejected: " + escape);
+                assert(escape.indexOf("Call(array)") >= 0, "array call rejected: " + escape);
                 let deferReason = classifyModule(handedArrayModule(LirType.I64, [
                     Instr.ArrayNew(sp, 0, 0, 8),
                     Instr.Defer(sp, [Instr.Const(sp, 2, Lit.Int(0))])]));
                     assert(deferReason.indexOf("array slot ownership through defers") >= 0, "array defer rejected: " + deferReason);
+}
+
+test fn spawnArraySignatureClassificationUsesEmitterProof() {
+    let sp = unknownSpan();
+    let retBlk = new Block([
+        Instr.ArrayNew(sp, 0, 1, 8),
+        Instr.Const(sp, 1, Lit.Int(7)),
+        Instr.ArrayPush(sp, 0, 1, 8)], Terminator.Ret([0]));
+        let retMod = new Module();
+        retMod.functions.push(new Function("Main", [], [], LirType.Array(LirType.I64), false, false, false, false, false, [], false, "", 0, null, [LirType.Array(LirType.I64), LirType.I64], [retBlk]));
+        assert(classifyModule(retMod) == "", "fresh array return admitted: " + classifyModule(retMod));
+        let parBlk = new Block([
+            Instr.ArrayLen(sp, 1, 0)], Terminator.Ret([1]));
+            let parMod = new Module();
+            parMod.functions.push(new Function("Main", [LirType.Array(LirType.I64)], [LirType.Array(LirType.I64)], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.Array(LirType.I64), LirType.I64], [parBlk]));
+            assert(classifyModule(parMod) == "", "borrowed array parameter admitted: " + classifyModule(parMod));
+            let nestedBlk = new Block([
+                Instr.ArrayNew(sp, 0, 1, 8)], Terminator.Ret([0]));
+                let nestedMod = new Module();
+                nestedMod.functions.push(new Function("Main", [], [], LirType.Array(LirType.Array(LirType.I64)), false, false, false, false, false, [], false, "", 0, null, [LirType.Array(LirType.Array(LirType.I64))], [nestedBlk]));
+                assert(classifyModule(nestedMod) == "unsupported signature type in fn `Main`", "nested array signature rejection: " + classifyModule(nestedMod));
 }
 
 test fn spawnPruneToEntryRemapsCalls() {
@@ -473,6 +494,16 @@ test fn spawnStringArrayReachesLink() {
     let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
     assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "String array reaches link: " + out.code.toString() + " " + out.stderr);
     assert(!fs.exists(reqPath), "String array build emits no seam request");
+}
+
+test fn spawnArrayCallReachesLink() {
+    let dir = scratchDir("spawnarraycall");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn SumArr(values: Array<Int>): Int \{\n    let total = 0;\n    let i = 0;\n    while i < values.length \{ total = total + values[i]; i = i + 1; }\n    return total;\n}\nfn MakeArr(): Array<Int> \{\n    let values = [3, 4];\n    return values;\n}\nfn Main(): Int \{\n    let result = MakeArr();\n    return SumArr(result) + SumArr([1, 1]);\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "array call reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "array call build emits no seam request");
 }
 
 test fn spawnNestedArrayKeepsCore1Seam() {

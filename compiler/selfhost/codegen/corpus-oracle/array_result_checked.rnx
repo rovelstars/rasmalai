@@ -1,0 +1,23 @@
+fn checkedMake(fail: Bool): Array < Int > throws {
+    if fail {
+        throw 9;
+    }
+    let values = [8, 9];
+    return values;
+}
+
+fn Main(): Int {
+    try {
+        let result = checkedMake(false);
+        println!(result[1]);
+    } catch (e) {
+        println!(55);
+    }
+    try {
+        let result = checkedMake(true);
+        println!(result[0]);
+    } catch (e) {
+        println!(66);
+    }
+    return 0;
+}

@@ -1,0 +1,18 @@
+fn sumArr(values: Array<Int>): Int {
+    let total = 0;
+    let i = 0;
+    while i < values.length {
+        total = total + values[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn Main(): Int {
+    let values = [10, 20, 12];
+    println!(sumArr(values));
+    println!(values.length);
+    values[0] = 1;
+    println!(values[0]);
+    return 0;
+}

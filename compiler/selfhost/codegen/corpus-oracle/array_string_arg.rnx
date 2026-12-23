@@ -1,0 +1,17 @@
+fn sumLens(values: Array<String>): Int {
+    let total = 0;
+    let i = 0;
+    while i < values.length {
+        total = total + values[i].length;
+        i = i + 1;
+    }
+    return total;
+}
+
+fn Main(): Int {
+    let first = "ab" + "cd";
+    let values = [first, "xyz"];
+    println!(sumLens(values));
+    println!(values[0].length);
+    return 0;
+}

@@ -1,0 +1,43 @@
+module
+fn 0 name=makeStr params=[] sig_params=[] ret=array<str> throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<str>,array<str>,str,str]
+ block 0:
+  ArrayNew span=0..0 dst=%0 cap=2 elem_size=8
+  Const span=0..0 dst=%2 lit=Str("one")
+  ArrayPush span=0..0 arr=%0 value=%2 elem_size=8
+  Release span=0..0 obj=%2 local=false
+  Const span=0..0 dst=%3 lit=Str("twoo")
+  ArrayPush span=0..0 arr=%0 value=%3 elem_size=8
+  Release span=0..0 obj=%3 local=false
+  Copy span=0..0 dst=%1 src=%0
+  term Ret [%1]
+fn 1 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<str>,array<str>,i64,str,i64,i64,i64,i64,i64,i64,i64,str]
+ block 0:
+  Call span=0..0 dsts=[%0] err=- target=Fn(0) args=[]
+  Copy span=0..0 dst=%1 src=%0
+  Const span=0..0 dst=%2 lit=Int(0)
+  ArrayGet span=0..0 dst=%3 arr=%1 index=%2 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[%4] err=- target=Builtin(rnx_string_len) args=[%3]
+  Release span=0..0 obj=%3 local=false
+  Const span=0..0 dst=%2 lit=Int(1)
+  ArrayGet span=0..0 dst=%3 arr=%1 index=%2 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[%5] err=- target=Builtin(rnx_string_len) args=[%3]
+  Release span=0..0 obj=%3 local=false
+  Arith span=0..0 op=Add kind=Int dst=%6 lhs=%4 rhs=%5
+  Const span=0..0 dst=%7 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%6]
+  Const span=0..0 dst=%11 lit=Str("\n")
+  Const span=0..0 dst=%8 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%9 lhs=%11 rhs=%8
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%9,%7]
+  Release span=0..0 obj=%1 local=false
+  Const span=0..0 dst=%10 lit=Int(0)
+  term Ret [%10]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

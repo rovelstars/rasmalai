@@ -929,7 +929,7 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         }
         let di = 0;
         while di < call.dsts.length() {
-            if heapLocal(f, call.dsts[di]) {
+            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) {
                 return "Call heap result in fn " + f.name;
             }
             di = di + 1;
@@ -937,7 +937,7 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         if throwing {
             let ai = 0;
             while ai < call.args.length() {
-                if heapLocal(f, call.args[ai]) {
+                if heapLocal(f, call.args[ai]) && !admittedArrayLocal(f, call.args[ai]) {
                     return "Call throwing heap arg in fn " + f.name;
                 }
                 let at = localTy(f, call.args[ai]);
@@ -1043,7 +1043,7 @@ fn classifyModuleShape(m: Module): String {
         sigTypes.push(f.ret);
         let ti = 0;
         while ti < sigTypes.length() {
-            if isSigBlockedTy(sigTypes[ti]) {
+            if isSigBlockedTy(sigTypes[ti]) && !isAdmittedArrayTy(sigTypes[ti]) {
                 return "unsupported signature type in fn `" + f.name + "`";
             }
             ti = ti + 1;

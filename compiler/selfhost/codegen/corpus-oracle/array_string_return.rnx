@@ -1,0 +1,10 @@
+fn makeStr(): Array<String> {
+    let values = ["one", "twoo"];
+    return values;
+}
+
+fn Main(): Int {
+    let result = makeStr();
+    println!(result[0].length + result[1].length);
+    return 0;
+}

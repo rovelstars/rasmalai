@@ -232,11 +232,29 @@ Object, nested-array, `Any` and other heap elements stay loud: the
 LLVM object-element replacement routes the old word through
 `rnx_release_array` as if it were an array header, and no corpus
 proof establishes that equivalence for this emitter.
-Packed F32 elements, array copies without a fresh move, array calls
-and results, and functions combining arrays with defers stay loud.
-The staged CLI accepts these scalar- and String-array local
-candidates and uses the emitter's ownership proof before assembling
-or linking them. Array signatures still use the host seam.
+Packed F32 elements, array copies without a fresh move, and functions
+combining arrays with defers stay loud.
+
+Array arguments and results follow the object call planners. A direct
+call may borrow an array parameter or a tracked array local; the
+callee must not consume parameters (`calleeMayConsume`), and the
+parameter type must match. A fresh literal array may pass as an
+argument when its only reads are its own pushes, the call, and one
+later release in the same block; for a checked call that release
+becomes a pre-`BrErr` argument drop, released on both edges, exactly
+as for a fresh object argument. A fresh array result (the callee's
+`releaseOldSites` fresh fact) must be a single-use temporary consumed
+by an adjacent move copy, an adjacent discard release, or the first
+instruction of an exclusive checked-success block. A function may
+return a tracked array local directly, or a borrowed array parameter
+only behind a terminal `Retain` of that parameter, which is the share
+the caller receives. Builtin array results, consuming callees,
+array-typed field stores and `ArrayPop` (the builder lowers pop to
+the `__rnx_array_pop` builtin with an `Any` result, and LLVM has no
+typed ArrayPop lowering) stay loud. The staged CLI accepts these
+scalar- and String-array local and signature candidates and uses the
+emitter's ownership proof before assembling or linking them; array
+signatures with unadmitted element kinds still use the host seam.
 
 ## Tests
 
@@ -265,7 +283,19 @@ or linking them. Array signatures still use the host seam.
   materialized gets, and two replacement retains).
   `array_string_get_oob` and
   `array_string_set_oob` pin the same runtime error and exit status
-  for String elements.
+  for String elements. `array_arg_borrow`, `array_arg_fresh`,
+  `array_arg_checked` and `array_arg_fresh_checked` cover borrowed
+  and fresh-literal array arguments on unchecked and checked calls;
+  the caller keeps reading its array after each call.
+  `array_return_fresh`, `array_return_param`, `array_result_checked`
+  and `array_result_discard` cover fresh, retained-parameter, checked
+  and discarded array results. `array_string_arg` and
+  `array_string_return` cover the same shapes for String elements.
+  `array_obj_elem` pins the object-element stop as a loud defer: both
+  stock backends destroy the three probes in id order (counter 123),
+  which neither the verified forward slot iteration in
+  `heap_destroy`/`rnx_release_array` nor the name-sorted scope
+  releases reproduce, so the proof stays incomplete.
   `switches` uses a frame-backed enum tag in the hand-written dump so
   it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
   covers direct catches and checked-call propagation, and
