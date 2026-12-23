@@ -135,6 +135,17 @@ test fn throwingBuiltinCallFailsLoud() {
     assert(containsText(r.error, "Call(throwing builtin)"), "error names throwing builtin call: " + r.error);
 }
 
+test fn throwingDeferBodyNeedsErrorEdge() {
+    let m = new Module();
+    let cd = CallData.withErr(sp(), [], 1, CallTarget.Fn(0), []);
+    let body: Array<Instr> = [Instr.Call(cd)];
+    let instrs: Array<Instr> = [Instr.Defer(sp(), body), Instr.RunDefers(sp(), 0)];
+    m.functions.push(mkFn("Main", 2, [new Block(instrs, Terminator.Ret([]))]));
+    let r = emitModule(m);
+    assert(!r.ok, "throwing defer body must be rejected");
+    assert(containsText(r.error, "defer bodies have no error branch terminator"), r.error);
+}
+
 test fn dumpTextEmitsAndDefers() {
     let good = "module\nfn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64]\n block 0:\n  Const span=0..0 dst=%1 lit=Int(7)\n  term Ret [%1]\nclass_index=\u{7b}\u{7d}\ninterface_index=\u{7b}\u{7d}\nenum_index=\u{7b}\u{7d}\nfn_index=\u{7b}Main=0\u{7d}\nforeign_index=\u{7b}\u{7d}\narray_dtors=\u{7b}\u{7d}\nspecializations=\u{7b}\u{7d}\nstatics=[]\nend\n";
     let r = emitDumpText(good);

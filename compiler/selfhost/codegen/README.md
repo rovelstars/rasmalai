@@ -71,25 +71,37 @@ tag at byte offset 16. LLVM can use a switch table for these arms; the
 asm emitter uses a comparison chain.
 
 Checked direct calls return in the normal GP slots. The LIR `BrErr`
-terminator drains defers to its recorded depth, consumes
-`rnx_error_take`, stores the payload in the catch binding and chooses
-the catch or success block. It does not branch on the LIR error
-temporary or use `rnx_error_take_last` (which returns a runtime error
+terminator takes the pending payload before draining defers to its
+recorded depth. A deferred call can run its own checked calls without
+consuming the saved payload. `BrErr` then stores the payload in the
+catch binding and chooses the catch or success block. It does not
+branch on the LIR error temporary or use `rnx_error_take_last` (which returns a runtime error
 record handle). A local `Throw` can branch directly to the catch; an
 escaping throw sets the pending slot and returns zero. Catch bindings
 own their payloads: the emitter clears them after explicit release,
 releases overwritten bindings, and drops remaining bindings on
-function exit. Forwarding an existing tagged error retains the
-aligned pointer and preserves its tag. The LLVM `Throw(Error)` path
-passes the raw tagged word to its retain helper and does not drain
-the remaining catch bindings on that exit.
+function exit. Object throws retain the pointer before tagging it.
+Tracked `ObjNew` object slots release the source reference on explicit
+`Release` or function exit. Local catch edges keep those slots live
+until a LIR release or exit; releasing all of them on a local catch
+edge would drop values the handler can still read. The entry path
+releases an uncaught object after reporting it. The runtime report
+already consumes uncaught string payloads.
+
+`Rethrow` drains to its recorded depth and forwards the existing
+binding to its target block. It holds a reference across the drain
+even if a defer releases the binding. LLVM rejects explicit
+`Rethrow`, retains raw tagged words in `Throw(Error)`, and relies on
+LIR cleanup rather than dropping remaining local slots in its
+`Throw` terminator. The emitter masks the tag before retaining.
 
 Functions with defers save the runtime stack length in the frame.
 `Defer` registers a body ID and `RunDefers` pops and dispatches bodies
 in LIFO order until the stack reaches the saved depth plus `keep`.
-The emitter assigns IDs per registration site; LLVM deduplicates
-identical bodies. Bodies run inline with access to the enclosing
-function's slots.
+The emitter plans IDs for nested registration sites and emits one
+shared dispatcher per function. LLVM deduplicates identical
+bodies. An emitted defer body shares the enclosing frame and can
+register and drain further bodies.
 
 Float constants occupy GP slots as bit patterns. Narrow values are
 zero-extended. Scalar conversions use SSE2 and `FloatToInt`
@@ -140,17 +152,17 @@ landed is a loud `E108` naming the instruction and its class.
 | Call Value, Call Dyn, Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
-| Retain/Release/ReleaseAs/ReleaseField | M | only `Release` for owned catch bindings; general ARC dispatch deferred |
+| Retain/Release/ReleaseAs/ReleaseField | M | `Release` for owned catch bindings and tracked `ObjNew` object slots; general ARC dispatch deferred |
 | ArrayNew/Push/Pop/Len/Get/Set | R | deferred |
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
 | ClosureNew | M | deferred |
-| Defer, RunDefers | M | landed for inline bodies using supported instructions |
+| Defer, RunDefers | M | landed for nested bodies using supported instructions |
 | Assert, Panic | R | deferred (LLVM routes these through builtins) |
 | Switch | M | landed for integer, enum, `Is`, and integer `Range` arms |
-| Throw, BrErr | M | landed for integer, bool, string, float, and existing error payloads |
-| Rethrow | M | deferred |
+| Throw, BrErr | M | landed for integer, bool, string, float, tracked object, and existing error payloads |
+| Rethrow | M | landed for in-function targets sharing an owned error binding |
 | InlineAsm | H | deferred |
 
 Function-level gates: `naked` functions, per-function target
@@ -188,6 +200,15 @@ ELF `section` and power-of-two `align` are honored.
   `float_arith` covers both widths, rounding, NaN comparisons,
   signed zero and formatting. `throw_float` checks caught F64 and
   uncaught F32 payload formatting.
+  `object_throw_caught` compares a bare-rethrow oracle with explicit
+  `Rethrow` at two depths. Its emitted destructor counts prove the
+  unrelated object drops on exit, the payload remains alive through
+  both rethrows, and the caught payload drops once when released.
+  It also covers a direct local object catch. `object_throw_uncaught`
+  checks the reported class and exit status. `nested_defers` checks
+  registration and a nested drain that leaves an older defer pending.
+  Its source oracle spells out the inner cleanup in order because
+  a call with its own defer inside that body misdispatches in the JIT.
 - `tests/run_corpus.sh`: emits via `tests/corpus_driver.rnx`, then
   `cc -c`, links `libruntime_native.a`, runs, compares, checks
   `.eh_frame` presence with `readelf`, and reports assemble time for
@@ -196,19 +217,19 @@ ELF `section` and power-of-two `align` are honored.
 
 ## Remaining tranche 2 work
 
-1. Finish error handling: tagging an object pointer is straightforward,
-   but balancing the payload retain against the source local's ownership
-   needs general ARC cleanup. Other throwing targets and heap-typed call
-   slots need dispatch or ABI work. Explicit `Rethrow` needs to drain
-   defers to the recorded depth and preserve ownership of the existing
-   error local across the target edge; LLVM rejects that terminator too.
-   Source-level bare `throw;` currently lowers as `Throw` of the catch binding.
-2. Switch dispatch is covered. Arm bodies still defer heap enum payloads
+1. Throwing defer calls still fail with `E108`. `Instr.Defer` carries
+   `Array<Instr>` with no terminator, catch binding, or continuation
+   for an error edge. Both LIR builders reject a terminating defer
+   body. Supporting this needs a LIR representation and lowering for
+   propagation from the body.
+2. Object slots sourced by heap copies, call results, or arbitrary
+   writes need general ARC tracking; owned slots may only be written
+   by `ObjNew` and released explicitly or on function exit. Other
+   throwing targets and heap-typed call slots still need dispatch or
+   ABI work. Source-level bare `throw;` currently lowers as `Throw`
+   of the catch binding.
+3. Switch dispatch is covered. Arm bodies still defer heap enum payloads
    and narrowing that requires an owning `Any` cast or object retain.
-3. Finish defer bodies: nested registration and nested drains need
-   recursive body planning; throwing calls need an error branch in
-   the body representation. Inline asm is still deferred, and its
-   labels would need per-expansion names.
 4. Finish scalar floats: unsigned conversions and implicit call/return
    width adaptation remain deferred. Explicit `Convert(F32ToF64)` and
    `Convert(F64ToF32)` are already supported. Float remainder is rejected,
@@ -218,5 +239,6 @@ ELF `section` and power-of-two `align` are honored.
 General ARC dispatch, closures and dynamic dispatch, arrays, GenRef,
 thread/pool calls, StackAlloc, EnumNew, ObjNewArena, statics init and
 cross-CGU sharing, panic/allocator setters, multi-slot signatures,
-Vec ops, and InlineAsm are still deferred. Builtin name mapping and
+Vec ops, and InlineAsm are still deferred. Asm labels inside defer
+bodies also remain unsupported. Builtin name mapping and
 CGU/`cc -c` wiring belong to later slices.

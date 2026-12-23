@@ -766,7 +766,7 @@ class DumpParser {
 
     fn parseTerm(text: String): Terminator {
         let t = ltrim(text);
-        if t.startsWith("Ret") {
+        if t.startsWith("Ret ") {
             let vals: Array<Int> = [];
             let inner = bracketContent(t, "Ret ");
             if inner.length() == 0 && indexOfSub(t, "[") < 0 {
@@ -896,6 +896,7 @@ class DumpParser {
         }
         let desc: ClassDesc = new ClassDesc(name, isStruct, [], fields, fieldIndex, methods, deinitOpt, dtorOpt, ifaces, parentOpt);
         desc.parentSentinel = parentV;
+        desc.dtorSentinel = dtorV;
         let idx = this.m.classes.length();
         this.m.classes.push(desc);
         this.m.classIndex.set(name, idx);

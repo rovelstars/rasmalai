@@ -1,0 +1,7 @@
+class Fault {
+    init() {}
+}
+
+fn Main(): Int {
+    throw new Fault();
+}

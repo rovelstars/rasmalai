@@ -43,7 +43,10 @@ test fn corpusEmitsAllCases() {
         "throw_float",
         "float_scalar",
         "float_arith",
-        "defers"];
+        "defers",
+        "nested_defers",
+        "object_throw_caught",
+        "object_throw_uncaught"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

@@ -1,0 +1,12 @@
+fn Main(): Int {
+    defer {
+        println!(10);
+    }
+    defer {
+        println!(20);
+        println!(30);
+        println!(25);
+    }
+    println!(1);
+    return 0;
+}

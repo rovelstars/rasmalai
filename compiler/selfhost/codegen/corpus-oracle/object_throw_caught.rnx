@@ -1,0 +1,33 @@
+class Fault {
+    init() {}
+}
+
+fn fail(): Void throws {
+    throw new Fault();
+}
+
+fn Main(): Int {
+    try {
+        try {
+            fail();
+        } catch (inner) {
+            defer {
+                println!(21);
+            }
+            defer {
+                println!(22);
+            }
+            throw;
+        }
+    } catch (outer) {
+        switch outer {
+            case is Fault:
+            println!(30);
+            return 0;
+            default:
+            println!(99);
+            return 99;
+        }
+    }
+    return 0;
+}

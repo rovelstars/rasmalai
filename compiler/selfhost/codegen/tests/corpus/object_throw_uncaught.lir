@@ -1,0 +1,15 @@
+module
+class 0 name=Fault struct=false tparams=[] fields=[] field_index={} methods={} deinit=-1 dtor=-1 ifaces=[] parent=-1
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Fault]
+ block 0:
+  ObjNew span=0..0 dst=%0 class=0 size=16
+  term Throw span=0..0 src=%0 catch=-
+class_index={Fault=0}
+interface_index={}
+enum_index={}
+fn_index={Main=0}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

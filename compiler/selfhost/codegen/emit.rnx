@@ -249,10 +249,12 @@ class Emitter {
     let trapEnds: Array<Int>;
     let trapN: Int;
     let deferBodies: Array<Array<Instr>>;
+    let deferChildren: Array<Int>;
     let deferId: Int;
     let deferRun: Int;
     let inDefer: Bool;
     let errorBinds: Array<Int>;
+    let objectDrops: Array<Int>;
 
     init(m: Module) {
         this.m = m;
@@ -267,10 +269,12 @@ class Emitter {
         this.trapEnds = [];
         this.trapN = 0;
         this.deferBodies = [];
+        this.deferChildren = [];
         this.deferId = 0;
         this.deferRun = 0;
         this.inDefer = false;
         this.errorBinds = [];
+        this.objectDrops = [];
     }
 
     fn line(s: String): Void {
@@ -327,6 +331,10 @@ class Emitter {
     }
 
     fn storeSlot(n: Int, reg: String): Void {
+        if this.ownsObjectLocal(n) {
+            this.deferInstr("object local write", "M", "owned ObjNew slots require ownership-aware assignment");
+            return;
+        }
         this.line("    mov " + slot(n) + ", " + reg);
     }
 
@@ -518,10 +526,13 @@ class Emitter {
             this.fail("E108: codegen: ObjNew size " + size.toString() + " below header size");
             return;
         }
+        if this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(dst);
+        }
         this.line("    mov edi, " + size.toString());
         this.line("    mov esi, 8");
         this.line("    call rnx_alloc");
-        this.storeSlot(dst, "rax");
+        this.line("    mov " + slot(dst) + ", rax");
         this.loadSlot("rax", dst);
         this.line("    mov DWORD PTR [rax], 1");
         this.line("    mov DWORD PTR [rax+4], 0");
@@ -543,8 +554,16 @@ class Emitter {
             let d = desc as ClassDesc;
             this.loadSlot("rdi", dst);
             this.line("    mov esi, " + HEAP_OBJ_KIND.toString());
-            if d.dtorIdx() >= 0 && d.dtorIdx() < this.m.functions.length() {
-                this.line("    lea rdx, [rip + " + this.fnSym(this.m.functions[d.dtorIdx()]) + "]");
+            let dtor = d.dtorSentinel;
+            if dtor < 0 {
+                dtor = d.dtorIdx();
+            }
+            if dtor >= this.m.functions.length() {
+                this.fail("E108: codegen: ObjNew destructor out of range on class " + d.name);
+                return;
+            }
+            if dtor >= 0 {
+                this.line("    lea rdx, [rip + " + this.fnSym(this.m.functions[dtor]) + "]");
             } else {
                 this.line("    xor edx, edx");
             }
@@ -749,6 +768,10 @@ class Emitter {
             if !this.checkLocal(f, dst, "AddrOf dst") || !this.checkLocal(f, src, "AddrOf src") {
                 return;
             }
+            if this.ownsObjectLocal(src) {
+                this.deferInstr("AddrOf(object local)", "M", "indirect writes to owned slots need ARC tracking");
+                return;
+            }
             this.line("    lea rax, [rbp-" + off(src).toString() + "]");
             this.storeSlot(dst, "rax");
             pass;
@@ -870,6 +893,8 @@ class Emitter {
             case.Release(span, obj, local):
             if this.ownsErrorBind(obj) {
                 this.releaseErrorBind(obj);
+            } else if this.ownsObjectLocal(obj) {
+                this.releaseObjectLocal(obj);
             } else {
                 this.deferInstr("Release", "M", "ARC ownership dispatch is tranche 2");
             }
@@ -878,10 +903,6 @@ class Emitter {
             this.deferInstr("ReleaseAs", "M", "ARC ownership dispatch is tranche 2");
             pass;
             case.Defer(span, body):
-            if this.inDefer {
-                this.deferInstr("Defer(nested body)", "M", "nested defer registration is not implemented");
-                return;
-            }
             this.line("    mov rdi, " + this.deferId.toString());
             this.line("    call rnx_defer_push");
             this.deferId = this.deferId + 1;
@@ -1436,8 +1457,8 @@ class Emitter {
     }
 
     fn emitRunDefers(f: Function, keep: Int): Void {
-        if this.inDefer {
-            this.deferInstr("RunDefers(nested body)", "M", "recursive defer drains are not implemented");
+        if keep < 0 {
+            this.fail("E108: codegen: negative defer depth");
             return;
         }
         if this.deferBodies.length() == 0 {
@@ -1454,17 +1475,30 @@ class Emitter {
         this.line("    cmp rax, rcx");
         this.line("    jbe " + done);
         this.line("    call rnx_defer_pop");
+        this.line("    call .Lcfn" + this.curFn.toString() + "_dispatch_defer");
+        this.line("    jmp " + prefix);
+        this.line(done + ":");
+    }
+
+    fn emitDeferBodies(f: Function): Void {
+        if this.deferBodies.length() == 0 {
+            return;
+        }
+        let prefix = ".Lcfn" + this.curFn.toString() + "_dispatch_defer";
+        this.line(prefix + ":");
         let i = 0;
         while i < this.deferBodies.length() {
             this.line("    cmp rax, " + i.toString());
             this.line("    je " + prefix + "_do" + i.toString());
             i = i + 1;
         }
-        this.line("    jmp " + done);
+        this.line("    ud2");
         this.inDefer = true;
         i = 0;
         while i < this.deferBodies.length() {
             this.line(prefix + "_do" + i.toString() + ":");
+            this.line("    sub rsp, 8");
+            this.deferId = this.deferChildren[i];
             let body = this.deferBodies[i];
             let j = 0;
             while j < body.length() {
@@ -1475,11 +1509,47 @@ class Emitter {
                 }
                 j = j + 1;
             }
-            this.line("    jmp " + prefix);
+            this.line("    add rsp, 8");
+            this.line("    ret");
             i = i + 1;
         }
         this.inDefer = false;
-        this.line(done + ":");
+    }
+
+    fn ownsObjectLocal(localId: Int): Bool {
+        let i = 0;
+        while i < this.objectDrops.length() {
+            if this.objectDrops[i] == localId {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn releaseObjectLocal(localId: Int): Void {
+        this.loadSlot("rdi", localId);
+        this.line("    mov " + slot(localId) + ", 0");
+        this.line("    call rnx_any_release");
+    }
+
+    fn emitExitCleanup(keepLocal: Int): Void {
+        let i = 0;
+        while i < this.errorBinds.length() {
+            let bind = this.errorBinds[i];
+            if bind != keepLocal {
+                this.releaseErrorBind(bind);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < this.objectDrops.length() {
+            let obj = this.objectDrops[i];
+            if obj != keepLocal {
+                this.releaseObjectLocal(obj);
+            }
+            i = i + 1;
+        }
     }
 
     fn releaseErrorBind(localId: Int): Void {
@@ -1513,18 +1583,22 @@ class Emitter {
             return;
         }
         let tag = lirTypeTag(this.localTy(f, src));
-        if tag == TAG_STR || tag == TAG_ERROR {
+        if tag == TAG_STR || tag == TAG_ERROR || tag == TAG_OBJ {
+            if tag == TAG_OBJ && !this.ownsObjectLocal(src) && src >= f.params.length() {
+                this.deferInstr("Throw(object)", "M", "object source ownership requires a tracked ObjNew local or borrowed parameter");
+                return;
+            }
             this.loadSlot("rdi", src);
             if tag == TAG_ERROR {
                 this.line("    and rdi, -2");
             }
             this.line("    call rnx_retain");
             this.loadSlot("rax", src);
+            if tag == TAG_OBJ {
+                this.line("    or rax, 1");
+            }
         } else if tag == TAG_F64 || tag == TAG_F32 {
             this.emitFloatToStr(src, tag);
-        } else if tag == TAG_OBJ {
-            this.deferInstr("Throw(object)", "M", "tagged object payloads need owned-local ARC cleanup");
-            return;
         } else {
             let sym = "";
             if tag == TAG_I64 || tag == TAG_I8 {
@@ -1541,23 +1615,21 @@ class Emitter {
             this.line("    call " + sym);
         }
         let prefix = ".Lcfn" + this.curFn.toString();
+        this.line("    push rax");
+        this.line("    sub rsp, 8");
         if binding != null {
             let cb = binding as CatchBinding;
+            this.emitRunDefers(f, cb.depth);
+            this.line("    add rsp, 8");
+            this.line("    pop rax");
             this.replaceErrorBind(cb.local);
             this.line("    jmp " + prefix + "_b" + cb.bb.toString());
             return;
         }
-        if this.errorBinds.length() > 0 {
-            this.line("    push rax");
-            this.line("    sub rsp, 8");
-            let i = 0;
-            while i < this.errorBinds.length() {
-                this.releaseErrorBind(this.errorBinds[i]);
-                i = i + 1;
-            }
-            this.line("    add rsp, 8");
-            this.line("    pop rax");
-        }
+        this.emitRunDefers(f, 0);
+        this.emitExitCleanup(-1);
+        this.line("    add rsp, 8");
+        this.line("    pop rax");
         this.line("    mov rdi, rax");
         this.line("    call rnx_error_set");
         this.line("    xor eax, eax");
@@ -1719,15 +1791,9 @@ class Emitter {
                 this.deferInstr("Ret(multi-slot)", "H", "multi-slot returns need SysV classification");
                 return;
             }
-            let i = 0;
-            while i < this.errorBinds.length() {
-                let bind = this.errorBinds[i];
-                if vals.length() == 0 || vals[0] != bind {
-                    this.releaseErrorBind(bind);
-                }
-                i = i + 1;
-            }
+            let keepLocal = -1;
             if vals.length == 1 {
+                keepLocal = vals[0];
                 if !this.checkLocal(f, vals[0], "Ret value") {
                     return;
                 }
@@ -1735,7 +1801,10 @@ class Emitter {
                     this.deferInstr("Ret(float-width)", "M", "implicit float-width adaptation at returns is not implemented");
                     return;
                 }
-                this.loadSlot("rax", vals[0]);
+            }
+            this.emitExitCleanup(keepLocal);
+            if keepLocal >= 0 {
+                this.loadSlot("rax", keepLocal);
             } else {
                 this.line("    xor eax, eax");
             }
@@ -1754,8 +1823,12 @@ class Emitter {
             this.line("    jmp .Lcfn" + this.curFn.toString() + "_b" + thenBb.toString());
             pass;
             case.BrErr(span, err, catchBb, catchBind, nextBb, depth):
-            this.emitRunDefers(f, depth);
             this.line("    call rnx_error_take");
+            this.line("    push rax");
+            this.line("    sub rsp, 8");
+            this.emitRunDefers(f, depth);
+            this.line("    add rsp, 8");
+            this.line("    pop rax");
             this.replaceErrorBind(catchBind);
             this.line("    test rax, rax");
             let prefix = ".Lcfn" + this.curFn.toString() + "_b";
@@ -1769,7 +1842,21 @@ class Emitter {
             this.emitThrow(f, src, catchBind);
             pass;
             case.Rethrow(span, catchBb, err, depth):
-            this.deferInstr("Rethrow", "M", "explicit forwarding needs catch-depth draining and catch-slot ownership across the target edge");
+            if catchBb < 0 || catchBb >= f.blocks.length() || !this.ownsErrorBind(err) {
+                this.deferInstr("Rethrow", "M", "forwarding requires an owned catch binding and an in-function target");
+                return;
+            }
+            this.loadSlot("rdi", err);
+            this.line("    and rdi, -2");
+            this.line("    call rnx_retain");
+            this.loadSlot("rax", err);
+            this.line("    push rax");
+            this.line("    sub rsp, 8");
+            this.emitRunDefers(f, depth);
+            this.line("    add rsp, 8");
+            this.line("    pop rax");
+            this.replaceErrorBind(err);
+            this.line("    jmp .Lcfn" + this.curFn.toString() + "_b" + catchBb.toString());
             pass;
             case.Unreachable(span):
             this.line("    ud2");
@@ -1790,6 +1877,31 @@ class Emitter {
         }
     }
 
+    fn planInstrs(f: Function, instrs: Array<Instr>): Void {
+        let i = 0;
+        while i < instrs.length() {
+            switch instrs[i] {
+                case.Defer(_, body):
+                this.deferBodies.push(body);
+                pass;
+                case.ObjNew(_, dst, klass, _):
+                if lirTypeTag(this.localTy(f, dst)) == TAG_OBJ {
+                    if dst < f.params.length() || this.classDescOf(klass) == null {
+                        this.deferInstr("ObjNew(object local)", "M", "ownership requires a non-parameter slot and a tracked class");
+                        return;
+                    }
+                    if !this.ownsObjectLocal(dst) {
+                        this.objectDrops.push(dst);
+                    }
+                }
+                pass;
+                default:
+                pass;
+            }
+            i = i + 1;
+        }
+    }
+
     fn emitFunction(fi: Int): Void {
         let f = this.m.functions[fi];
         this.curFn = fi;
@@ -1799,9 +1911,11 @@ class Emitter {
         this.trapEnds = [];
         this.trapN = 0;
         this.deferBodies = [];
+        this.deferChildren = [];
         this.deferId = 0;
         this.deferRun = 0;
         this.errorBinds = [];
+        this.objectDrops = [];
         let scan = 0;
         while scan < f.blocks.length() {
             let block = f.blocks[scan];
@@ -1821,19 +1935,17 @@ class Emitter {
             if this.failed {
                 return;
             }
-            let instrs = block.instrs;
-            let item = 0;
-            while item < instrs.length() {
-                switch instrs[item] {
-                    case.Defer(_, body):
-                    this.deferBodies.push(body);
-                    pass;
-                    default:
-                    pass;
-                }
-                item = item + 1;
-            }
+            this.planInstrs(f, block.instrs);
             scan = scan + 1;
+        }
+        let bodyId = 0;
+        while bodyId < this.deferBodies.length() && !this.failed {
+            this.deferChildren.push(this.deferBodies.length());
+            this.planInstrs(f, this.deferBodies[bodyId]);
+            bodyId = bodyId + 1;
+        }
+        if this.failed {
+            return;
         }
         let pi = 0;
         while pi < f.params.length() {
@@ -1896,6 +2008,11 @@ class Emitter {
             this.line("    mov " + slot(this.errorBinds[ei]) + ", 0");
             ei = ei + 1;
         }
+        let oi = 0;
+        while oi < this.objectDrops.length() {
+            this.line("    mov " + slot(this.objectDrops[oi]) + ", 0");
+            oi = oi + 1;
+        }
         let np = f.params.length();
         let p = 0;
         while p < np && p < 6 {
@@ -1930,14 +2047,7 @@ class Emitter {
             }
             bi = bi + 1;
         }
-        this.line(".Lcfn" + fi.toString() + "_ret:");
-        this.line("    mov rsp, rbp");
-        this.line("    .cfi_def_cfa_register rsp");
-        this.line("    .cfi_def_cfa_offset 16");
-        this.line("    pop rbp");
-        this.line("    .cfi_restore rbp");
-        this.line("    .cfi_def_cfa_offset 8");
-        this.line("    ret");
+        this.emitDeferBodies(f);
         let ti = 0;
         while ti < this.trapLabels.length() {
             this.line(this.trapLabels[ti] + ":");
@@ -1949,6 +2059,14 @@ class Emitter {
             this.line("    jmp .Lcfn" + fi.toString() + "_ret");
             ti = ti + 1;
         }
+        this.line(".Lcfn" + fi.toString() + "_ret:");
+        this.line("    mov rsp, rbp");
+        this.line("    .cfi_def_cfa_register rsp");
+        this.line("    .cfi_def_cfa_offset 16");
+        this.line("    pop rbp");
+        this.line("    .cfi_restore rbp");
+        this.line("    .cfi_def_cfa_offset 8");
+        this.line("    ret");
         this.line("    .cfi_endproc");
         this.line("    .size " + sym + ", .-" + sym);
     }
@@ -2239,8 +2357,15 @@ class Emitter {
         this.line("    call rnx_error_take");
         this.line("    test rax, rax");
         this.line("    je .Lmain_ok");
+        this.line("    mov QWORD PTR [rsp], rax");
         this.line("    mov rdi, rax");
         this.line("    call rnx_report_uncaught");
+        this.line("    mov rdi, QWORD PTR [rsp]");
+        this.line("    test dil, 1");
+        this.line("    je .Lmain_done");
+        this.line("    mov ebx, eax");
+        this.line("    call rnx_error_release");
+        this.line("    mov eax, ebx");
         this.line("    jmp .Lmain_done");
         this.line(".Lmain_ok:");
         this.line("    mov eax, ebx");

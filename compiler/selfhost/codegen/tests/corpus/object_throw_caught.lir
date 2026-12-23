@@ -1,0 +1,74 @@
+module
+class 0 name=Fault struct=false tparams=[] fields=[] field_index={} methods={} deinit=-1 dtor=0 ifaces=[] parent=-1
+fn 0 name=dropFault params=[obj:Fault] sig_params=[obj:Fault] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Fault,i64,i64]
+ block 0:
+  StaticLoad span=0..0 dst=%1 slot=0
+  Const span=0..0 dst=%2 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%1 lhs=%1 rhs=%2
+  StaticStore span=0..0 slot=0 src=%1
+  term Ret []
+fn 1 name=fail params=[] sig_params=[] ret=void throws=true unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Fault,obj:Fault]
+ block 0:
+  ObjNew span=0..0 dst=%0 class=0 size=16
+  ObjNew span=0..0 dst=%1 class=0 size=16
+  term Throw span=0..0 src=%0 catch=-
+fn 2 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[error,error,obj:Fault,i64,i64]
+ block 0:
+  Call span=0..0 dsts=[] err=%0 target=Fn(1) args=[]
+  term BrErr span=0..0 err=%0 catch=1 bind=%1 next=5 depth=0
+ block 1:
+  Defer span=0..0 body=[Const span=0..0 dst=%4 lit=Int(21) | Call span=0..0 dsts=[] err=- target=Fn(3) args=[%4]]
+  Defer span=0..0 body=[Const span=0..0 dst=%4 lit=Int(22) | Call span=0..0 dsts=[] err=- target=Fn(3) args=[%4] | Release span=0..0 obj=%1 local=false]
+  term Rethrow span=0..0 catch=2 err=%1 depth=1
+ block 2:
+  term Rethrow span=0..0 catch=3 err=%1 depth=0
+ block 3:
+  term Switch span=0..0 scrut=%1 cases=[Is(Fault,%1,Class(0))->4] default=5
+ block 4:
+  StaticLoad span=0..0 dst=%3 slot=0
+  Const span=0..0 dst=%4 lit=Int(1)
+  Cmp span=0..0 op=Eq kind=Int dst=%3 lhs=%3 rhs=%4
+  term BrIf span=0..0 cond=%3 then=6 else=5
+ block 5:
+  Const span=0..0 dst=%4 lit=Int(99)
+  Call span=0..0 dsts=[] err=- target=Fn(3) args=[%4]
+  term Ret [%4]
+ block 6:
+  Release span=0..0 obj=%1 local=false
+  StaticLoad span=0..0 dst=%3 slot=0
+  Const span=0..0 dst=%4 lit=Int(2)
+  Cmp span=0..0 op=Eq kind=Int dst=%3 lhs=%3 rhs=%4
+  term BrIf span=0..0 cond=%3 then=7 else=5
+ block 7:
+  ObjNew span=0..0 dst=%2 class=0 size=16
+  term Throw span=0..0 src=%2 catch=(8,%1,0)
+ block 8:
+  Release span=0..0 obj=%2 local=false
+  Release span=0..0 obj=%1 local=false
+  StaticLoad span=0..0 dst=%3 slot=0
+  Const span=0..0 dst=%4 lit=Int(3)
+  Cmp span=0..0 op=Eq kind=Int dst=%3 lhs=%3 rhs=%4
+  term BrIf span=0..0 cond=%3 then=9 else=5
+ block 9:
+  Const span=0..0 dst=%4 lit=Int(30)
+  Call span=0..0 dsts=[] err=- target=Fn(3) args=[%4]
+  Const span=0..0 dst=%4 lit=Int(0)
+  term Ret [%4]
+fn 3 name=printLine params=[i64] sig_params=[i64] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,i64,i64]
+ block 0:
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
+  Const span=0..0 dst=%1 lit=Str("\n")
+  Const span=0..0 dst=%2 lit=Int(32)
+  Const span=0..0 dst=%3 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%1 rhs=%2
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%2,%3]
+  term Ret []
+class_index={Fault=0}
+interface_index={}
+enum_index={}
+fn_index={Main=2}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[i64]
+end
