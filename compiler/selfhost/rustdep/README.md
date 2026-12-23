@@ -213,9 +213,10 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   path plus re-rendered param type args) at the borrowed, pointer,
   and by-value sites, and the tagged param branch skips to the
   opaque handle when an opaque class twin shares the rust leaf.
-  See Deviations for the narrowed edges. The
-  `facadeSpecializationUnsupported` stays deferred with the
-  rustdoc pipeline. See Deviations for the boundary.
+  See Deviations for the narrowed edges.
+  `facadeSpecializationUnsupported` (the validation over the
+  opaque map) is ported; its rustdoc pipeline call site stays
+  deferred. See Deviations for the boundary.
 - `wrapper.rnx` - the legacy C export lowering from
   `wrapper.rs`: signature-string classification, `CExport`
   records, `bridgeCExports`, and `wrapperRnxSource` text
@@ -1189,6 +1190,52 @@ pre-fix divergence there. The file now carries 188 tests and the
 rustdep suite 471. Perf bytes are unchanged at 1186513 and
 220521.
 
+The RowsResult and facade-validation slice extends the probe with
+`rowsvec`, `buildtuple`, `asyncbuild`, `pairplain`, `rowsnontuple`,
+`nestedtuple`, and `taggedtuple` (120 mirrored fixtures, all
+byte-identical), a copy of the oracle probe crate in
+`target/abi27-out/oracle-probe/`, with dumps in
+`target/abi27-out/evidence-oracle/` (the 7 new cases) and
+`target/abi27-out/evidence-rnx/` (all 120); the 113 prior fixture
+dumps regenerate byte-identical against the untouched
+`target/abi26-out/` baseline. The slice lands the named tuple-result
+synthesis: `namedTupleResultOf` reads the tuple fields from the
+`PTuple`, tuple-element `PPayloadSlice`, and single-tuple-field
+`PTagged` layouts, `tupleResultNameOf` derives the struct name
+(underscore-normalized words capitalized and joined plus `Result`,
+deduplicated against the collected rnx names and the builtin names
+with an index suffix), and the fn-loop trigger `(isMethod ||
+payloadVec)` rewrites the layout rnx type (`Name` for tuples,
+`Array<Name>` for payload vectors) and records the `TupleResultInfo`
+on the BridgeFn. The consumers land at every oracle site: the
+wrapper tuple return constructs the named struct, the payload-slice
+decode uses the name as the element type, the wrapper Tagged arm
+moves onto the faithful `taggedWrapperResultInto` emission with the
+name rewrite (replacing the approximate `taggedReturnWrapper` that
+no fixture exercised), the promise plan carries the name through
+the fulfill expression, and the dump harness renders the
+`tuple_result` Debug field. The slice also ports
+`facadeSpecializationUnsupported` (the specialized facade
+validation: the no-rnx-suffix reason and the one-monomorph-per-rnx
+type collision reason, sorted by module path and name) with two
+tests mirroring the Rust `integer_monomorphs_*` tests; its rustdoc
+pipeline call site stays deferred with the workspace slice. A
+latent divergence the async fixture exposed: the qualified rust
+type text rendered a bare `str` as `&str`, where the oracle's
+`rust_ty_text` renders `str`; the port now matches. Ported
+`#[cfg(test)]` cases added to `tests/abi.rnx`: the payload vector
+rows result, the tuple method result, the promise tuple wrapper,
+the free-function pair negative, the non-tuple vector negative, the
+nested tuple field type, the tagged tuple variant, and the two
+facade monomorph tests (the Rust suite has no dump fixture for the
+named tuple synthesis, so the seven dump cases are port-side pins
+in the Rust test shape, the gate-slice precedent). Pre-fix evidence
+lives in `target/abi27-out/scratch/prefix-evidence/` (HEAD
+`abi.rnx` under the new harness): the tuple and vector cases show
+their pre-fix plain tuple and `Tuple_` element shapes there. The
+file now carries 197 tests and the rustdep suite 480. Perf bytes
+are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -1401,12 +1448,12 @@ Deferred to later Phase 7 slices, with their tests:
   fixed-array, pointer, tuple, and slice-shaped parameters match
   the oracle byte for byte. The named tuple-result synthesis for
   payload-vector results (the `RowsResult`-style declaration
-  rewrite) is also unported, so a `Vec<tuple>` result keeps the
-  plain element type instead of a named struct. The rest of the
-  Category 3 surface stays deferred: `facadeSpecializationUnsupported`
-  and the workspace `type_declarations` / class emission wiring,
-  and the workspace-registry canonicalization and routing
-  that the selfhost config model does not carry. One narrowing
+  rewrite) is ported. The rest of the Category 3 surface stays
+  deferred: the workspace `type_declarations` / class emission
+  wiring, and the workspace-registry canonicalization and routing
+  that the selfhost config model does not carry
+  (`facadeSpecializationUnsupported` is ported as a validation
+  function; its rustdoc pipeline call site stays deferred). One narrowing
   stays inside the landed adapter path: for a generic function
   whose parameters are also callback-bound, hint tuples align
   against the filtered parameter list instead of the oracle's

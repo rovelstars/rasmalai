@@ -39,6 +39,7 @@ import {
     EnumInfo,
     OpaqueInfo,
     StructInfo,
+    TupleResultInfo,
     TypeIdentity,
     slotIsFloat,
     fieldKindDebugText,
@@ -294,6 +295,31 @@ fn optKindDebug(kind: ParamKind?): String {
     return "Some(" + paramKindDebug(kind as ParamKind) + ")";
 }
 
+fn tupleResultDebug(f: BridgeFn): String {
+    if f.tupleResult == null {
+        return "None";
+    }
+    let info = f.tupleResult as TupleResultInfo;
+    let parts: Array<String> = [];
+    let fi = 0;
+    while fi < info.fields.length() {
+        let field = info.fields[fi];
+        let leaf = "";
+        switch field.ty {
+            case.Named(path, _args):
+            if path.length() != 0 {
+                leaf = path[path.length() - 1];
+            }
+            pass;
+            default:
+            leaf = tyText(field.ty);
+        }
+        parts.push("(" + q(field.name) + ", " + q(leaf) + ")");
+        fi = fi + 1;
+    }
+    return "Some(TupleResultInfo \{ name: " + q(info.name) + ", fields: [" + parts.join(", ") + "] })";
+}
+
 fn fnDumpText(f: BridgeFn): String {
     let facadeParts: Array<String> = [];
     let fpi = 0;
@@ -315,7 +341,7 @@ fn fnDumpText(f: BridgeFn): String {
         resultTp = "Some(" + f.facadeResultTypeParam.toString() + ")";
     }
     let parts: Array<String> = [];
-    parts.push("FN symbol=" + f.symbol + " rnx_name=" + f.rnxName + " module_path=" + listDebug(f.modulePath) + " owner=" + optDebug(f.owner) + " doc=" + q(f.doc) + " keep=" + listDebug(f.keepSymbols) + " buffer=" + listDebug(f.bufferTypes) + " plain=" + boolText(f.needsPlainFn) + " async_shim=" + boolText(f.needsAsyncShim) + " static=" + boolText(f.isStatic) + " facade_params=[" + facadeParts.join(", ") + "] facade_tparams=" + tparams + " facade_result_tp=" + resultTp + " facade_result_type=" + f.facadeResultType + " native_alias=" + f.nativeAlias + " native_args=" + listDebug(f.nativeArgs) + " prelude=" + listDebug(f.preludeLines) + " tuple_result=None async_promise=" + boolText(f.isAsyncPromise) + "\n");
+    parts.push("FN symbol=" + f.symbol + " rnx_name=" + f.rnxName + " module_path=" + listDebug(f.modulePath) + " owner=" + optDebug(f.owner) + " doc=" + q(f.doc) + " keep=" + listDebug(f.keepSymbols) + " buffer=" + listDebug(f.bufferTypes) + " plain=" + boolText(f.needsPlainFn) + " async_shim=" + boolText(f.needsAsyncShim) + " static=" + boolText(f.isStatic) + " facade_params=[" + facadeParts.join(", ") + "] facade_tparams=" + tparams + " facade_result_tp=" + resultTp + " facade_result_type=" + f.facadeResultType + " native_alias=" + f.nativeAlias + " native_args=" + listDebug(f.nativeArgs) + " prelude=" + listDebug(f.preludeLines) + " tuple_result=" + tupleResultDebug(f) + " async_promise=" + boolText(f.isAsyncPromise) + "\n");
     parts.push("---import---\n" + f.importLine + "\n");
     parts.push("---bridge_code---\n" + f.bridgeCode + "\n");
     parts.push("---wrapper_body---\n" + f.wrapperBody + "\n");
@@ -1980,6 +2006,10 @@ fn cat3CasesFor(which: String): Array<String> {
         if borrow.length() != 0 {
             return borrow;
         }
+        let tupleCases = cat3TupleResultCasesFor(which);
+        if tupleCases.length() != 0 {
+            return tupleCases;
+        }
         return cat3CallPathCasesFor(which);
     }
     return out;
@@ -2600,12 +2630,93 @@ fn cat3CallPathCasesFor(which: String): Array<String> {
     return out;
 }
 
+fn cat3RectStruct(): RustItem {
+    let rect = item("Rect", "", "", RustItemKind.Struct, null, null);
+    rect.path = ["Rect"];
+    rect.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.F64), new NamedTy("y", RnxTy.F64), new NamedTy("z", RnxTy.F64), new NamedTy("w", RnxTy.F64)], true);
+    return rect;
+}
+
+fn cat3BuilderStruct(): RustItem {
+    let builder = item("Builder", "", "", RustItemKind.Struct, null, null);
+    builder.path = ["Builder"];
+    builder.shape = TypeShape.Struct([], [], false);
+    return builder;
+}
+
+fn cat3PromiseDump(label: String, module: String, items: Array<RustItem>): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + label + " ===\n");
+    let pair = lowerItemsWithPromise(module, items, [], null, true);
+    parts.push("--unsupported " + pair.unsupported.length().toString() + "--\n");
+    let ui = 0;
+    while ui < pair.unsupported.length() {
+        let u = pair.unsupported[ui];
+        ui = ui + 1;
+        parts.push("U " + listDebug(u.modulePath) + " " + u.name + " " + u.reason + "\n");
+    }
+    parts.push("--fns " + pair.fns.length().toString() + "--\n");
+    let fi = 0;
+    while fi < pair.fns.length() {
+        parts.push(fnDumpText(pair.fns[fi]));
+        fi = fi + 1;
+    }
+    parts.push("--opaques--\n");
+    let oi = 0;
+    while oi < pair.opaqueKeys.length() {
+        parts.push("O " + q(pair.opaqueKeys[oi]) + "\n");
+        oi = oi + 1;
+    }
+    return parts.join("");
+}
+
+fn cat3TupleResultCasesFor(which: String): Array<String> {
+    let out: Array<String> = [];
+    if which == "rowsvec" {
+        let rows = item("rows", "", "", RustItemKind.Function, null, sig([], RnxTy.Vec(RnxTy.Tuple([named("Rect"), RnxTy.I64]))));
+        out.push(cat3ModuleDump("rowsvec", "probe", [cat3RectStruct(), rows], [], [], null));
+    } else if which == "buildtuple" {
+        let builder = cat3BuilderStruct();
+        let build = item("build", "", "", RustItemKind.Method, "Builder", sig([new NamedTy("self", RnxTy.Ref(false, named("Self")))], RnxTy.Tuple([named("Builder"), RnxTy.Str])));
+        build.path = ["Builder"];
+        out.push(cat3ModuleDump("buildtuple", "probe", [builder, build], [], [], null));
+    } else if which == "asyncbuild" {
+        let builder = cat3BuilderStruct();
+        let build = item("build", "", "", RustItemKind.Method, "Builder", sig([new NamedTy("x", RnxTy.I32)], RnxTy.Result(RnxTy.Tuple([RnxTy.I32, RnxTy.Str]), named("String"))));
+        build.isAsync = true;
+        build.path = ["Builder"];
+        out.push(cat3PromiseDump("asyncbuild", "probe", [builder, build]));
+    } else if which == "pairplain" {
+        let counter = item("Counter", "", "", RustItemKind.Struct, null, null);
+        counter.path = ["Counter"];
+        counter.shape = TypeShape.Struct([], [], false);
+        let pair = item("pair", "", "", RustItemKind.Function, null, sig([], RnxTy.Tuple([named("Counter"), RnxTy.Str])));
+        out.push(cat3ModuleDump("pairplain", "probe", [counter, pair], [], [], null));
+    } else if which == "rowsnontuple" {
+        let rowsTwo = item("rows_two", "", "", RustItemKind.Function, null, sig([], RnxTy.Vec(named("Rect"))));
+        out.push(cat3ModuleDump("rowsnontuple", "probe", [cat3RectStruct(), rowsTwo], [], [], null));
+    } else if which == "nestedtuple" {
+        let builder = cat3BuilderStruct();
+        let buildPair = item("build_pair", "", "", RustItemKind.Method, "Builder", sig([new NamedTy("self", RnxTy.Ref(false, named("Self")))], RnxTy.Tuple([RnxTy.Tuple([RnxTy.I32, RnxTy.Str]), RnxTy.I64])));
+        buildPair.path = ["Builder"];
+        out.push(cat3ModuleDump("nestedtuple", "probe", [builder, buildPair], [], [], null));
+    } else if which == "taggedtuple" {
+        let builder = cat3BuilderStruct();
+        let row = item("Row", "", "", RustItemKind.Enum, null, null);
+        row.shape = TypeShape.Enum([], [new EnumVariant("Cell", [RnxTy.Tuple([RnxTy.I32, RnxTy.Str])])], new Map<String, Array<String>>());
+        let fetch = item("fetch", "", "", RustItemKind.Method, "Builder", sig([new NamedTy("self", RnxTy.Ref(false, named("Self")))], named("Row")));
+        fetch.path = ["Builder"];
+        out.push(cat3ModuleDump("taggedtuple", "probe", [builder, row, fetch], [], [], null));
+    }
+    return out;
+}
+
 test fn cat3AbiDumpEvidence() {
     let dir = Env.get("RNX_CAT3_DUMP_DIR");
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep", "shapenreach", "ownnonopaque", "ownplatlocal", "ownplatext", "ownstdwrap", "owntwinexempt", "extlife", "ctorreg", "ctorunreach", "extcandreg", "extcandctor", "extstdwrap", "extplatshaped", "shapplatlocal", "shapetwin", "shapecrate", "extstdpre", "shapeskipname", "ownrefdrop", "extlocalcanon", "extaliasreexport", "aliasendskip", "aliasendsuse", "seedskipshaped", "mediaskipowner", "segextname", "valshapeu", "callrouted", "callexternal", "callcanon", "shapejoinext", "ownemptydef"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ctormethod", "ownervalues", "facadesimple", "facadeadapter", "boundfn", "implboundfn", "boundreject", "hintunique", "blanketswap", "blanketrescue", "blanketownerid", "genericowner", "genericsuffix", "genericnolmono", "harvestreg", "harvestunbound", "gatedeep", "gateshallow", "gatenoshape", "resambig", "resalias", "rescanon", "extkeyowner", "extkeysets", "harvestowner", "hintenum", "hintenumnohint", "paramref", "borroot", "borarmb", "bordefref", "traitdrop", "aliasdrop", "traitgen", "routeshaped", "routeref", "routedtwin", "routedtwinext", "routedtwinroute", "routedtwinkeep", "exlookshaped", "exlookref", "errcore", "borzipc", "borrootd", "borzipjoin", "specrouted", "specexlook", "specborzip", "speclocal", "specambig", "specbitflags", "genstandalone", "ownunreach", "owndeep", "shapenreach", "ownnonopaque", "ownplatlocal", "ownplatext", "ownstdwrap", "owntwinexempt", "extlife", "ctorreg", "ctorunreach", "extcandreg", "extcandctor", "extstdwrap", "extplatshaped", "shapplatlocal", "shapetwin", "shapecrate", "extstdpre", "shapeskipname", "ownrefdrop", "extlocalcanon", "extaliasreexport", "aliasendskip", "aliasendsuse", "seedskipshaped", "mediaskipowner", "segextname", "valshapeu", "callrouted", "callexternal", "callcanon", "shapejoinext", "ownemptydef", "rowsvec", "buildtuple", "asyncbuild", "pairplain", "rowsnontuple", "nestedtuple", "taggedtuple"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);

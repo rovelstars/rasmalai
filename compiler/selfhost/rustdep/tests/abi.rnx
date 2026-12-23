@@ -91,7 +91,9 @@ import {
     taggedInfo,
     rustTypeIdentityMatchesOf,
     structLeafIsAmbiguousOf,
-    findOpaquePathHitHintOf
+    findOpaquePathHitHintOf,
+    facadeSpecializationUnsupported,
+    TupleResultInfo
 } from "../abi";
 import {
     Map,
@@ -107,6 +109,9 @@ import {
     tupleKey2,
     tupleKey3
 } from "../types";
+import {
+    tupleResultDeclarationsOf
+} from "../rustdoc";
 
 fn item(name: String, signature: String, doc: String, kind: RustItemKind): RustItem {
     let it = makeRustItem(name, kind);
@@ -3545,4 +3550,190 @@ test fn ownerAliasArmNeedsANonEmptyShapeDefPath() {
     assert(info.rnxName == "Widget", "owner name kept: " + info.rnxName);
     assert(info.rustPath == "crate::probe::Widget", "def path kept: " + info.rustPath);
     assert(info.modulePath.join("::") == "probe::Widget", "module path kept: " + info.modulePath.join("::"));
+}
+
+test fn vecTupleResultSynthesizesRowsResultStruct() {
+    let rect = item("Rect", "", "", RustItemKind.Struct);
+    rect.path = ["Rect"];
+    rect.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.F64), new NamedTy("y", RnxTy.F64), new NamedTy("z", RnxTy.F64), new NamedTy("w", RnxTy.F64)], true);
+    let rows = item("rows", "", "", RustItemKind.Function);
+    rows.typedSignature = sig([], RnxTy.Vec(RnxTy.Tuple([named("Rect"), RnxTy.I64])));
+    let lowered = lowerItems("probe", [rect, rows], []);
+    assert(lowered.unsupported.length() == 0, "unsupported: " + unsupportedTexts(lowered.unsupported));
+    let f = findRnxFn(lowered.fns, "rows");
+    assert(f != null, "rows fn missing");
+    let info = (f as BridgeFn).tupleResult;
+    assert(info != null, "rows tuple result missing");
+    assert((info as TupleResultInfo).name == "RowsResult", "rows result name: " + (info as TupleResultInfo).name);
+    let wrapper = (f as BridgeFn).wrapperBody;
+    assert(wrapper.contains("fn rows(): Array<RowsResult>"), "declared rows type: " + wrapper);
+    assert(wrapper.contains("Array<RowsResult> = []"), "rows out array: " + wrapper);
+    assert(wrapper.contains(".push(RowsResult("), "rows push: " + wrapper);
+    assert(!wrapper.contains(".push(("), "rows plain tuple push gone: " + wrapper);
+    let declarations = tupleResultDeclarationsOf(lowered.fns);
+    assert(declarations.contains("export struct RowsResult"), "rows declaration: " + declarations);
+    assert(declarations.contains("let field0: Rect"), "rows field0: " + declarations);
+    assert(declarations.contains("let field1: Int"), "rows field1: " + declarations);
+}
+
+test fn tupleMethodResultReturnsNamedStruct() {
+    let builder = item("Builder", "", "", RustItemKind.Struct);
+    builder.path = ["Builder"];
+    builder.shape = TypeShape.Struct([], [], false);
+    let build = item("build", "", "", RustItemKind.Method);
+    build.owner = "Builder";
+    build.path = ["Builder"];
+    build.typedSignature = sig([new NamedTy("self", RnxTy.Ref(false, named("Self")))], RnxTy.Tuple([named("Builder"), RnxTy.Str]));
+    let lowered = lowerItems("probe", [builder, build], []);
+    assert(lowered.unsupported.length() == 0, "unsupported: " + unsupportedTexts(lowered.unsupported));
+    let f = findRnxFn(lowered.fns, "build");
+    assert(f != null, "build fn missing");
+    let info = (f as BridgeFn).tupleResult;
+    assert(info != null, "build tuple result missing");
+    assert((info as TupleResultInfo).name == "BuildResult", "build result name: " + (info as TupleResultInfo).name);
+    let wrapper = (f as BridgeFn).wrapperBody;
+    assert(wrapper.contains("fn build(): BuildResult"), "declared build type: " + wrapper);
+    assert(wrapper.contains("return BuildResult("), "build return: " + wrapper);
+    let declarations = tupleResultDeclarationsOf(lowered.fns);
+    assert(declarations.contains("export struct BuildResult \{"), "build declaration: " + declarations);
+    assert(declarations.contains("let field0: Builder"), "build field0: " + declarations);
+    assert(declarations.contains("let field1: String"), "build field1: " + declarations);
+}
+
+test fn asyncResultTupleUsesNamedWrapperType() {
+    let builder = item("Builder", "", "", RustItemKind.Struct);
+    builder.path = ["Builder"];
+    builder.shape = TypeShape.Struct([], [], false);
+    let build = item("build", "", "", RustItemKind.Method);
+    build.owner = "Builder";
+    build.isAsync = true;
+    build.typedSignature = sig([new NamedTy("x", RnxTy.I32)], RnxTy.Result(RnxTy.Tuple([RnxTy.I32, RnxTy.Str]), named("String")));
+    let pair = lowerItemsWithPromise("probe", [builder, build], [], null, true);
+    let f = findRnxFn(pair.fns, "build");
+    assert(f != null, "build fn missing");
+    assert((f as BridgeFn).tupleResult != null, "build tuple result missing");
+    let wrapper = (f as BridgeFn).wrapperBody;
+    assert(wrapper.contains("Promise<BuildResult>"), "promise type: " + wrapper);
+    assert(wrapper.contains("Promise.withResolvers<BuildResult>"), "promise resolvers: " + wrapper);
+    assert(!wrapper.contains("(Int, String)"), "plain tuple gone: " + wrapper);
+    let declarations = tupleResultDeclarationsOf(pair.fns);
+    assert(declarations.contains("export struct BuildResult \{"), "build declaration: " + declarations);
+}
+
+test fn freeFunctionTupleResultStaysAPair() {
+    let counter = item("Counter", "", "", RustItemKind.Struct);
+    counter.path = ["Counter"];
+    counter.shape = TypeShape.Struct([], [], false);
+    let pair = item("pair", "", "", RustItemKind.Function);
+    pair.typedSignature = sig([], RnxTy.Tuple([named("Counter"), RnxTy.Str]));
+    let lowered = lowerItems("probe", [counter, pair], []);
+    assert(lowered.unsupported.length() == 0, "unsupported: " + unsupportedTexts(lowered.unsupported));
+    let f = findRnxFn(lowered.fns, "pair");
+    assert(f != null, "pair fn missing");
+    assert((f as BridgeFn).tupleResult == null, "free function pair result stays plain");
+    let wrapper = (f as BridgeFn).wrapperBody;
+    assert(wrapper.contains("fn pair(): (Counter, String)"), "pair declared type: " + wrapper);
+    assert(wrapper.contains("return ("), "pair tuple return: " + wrapper);
+}
+
+test fn vecNonTupleResultKeepsElementType() {
+    let rect = item("Rect", "", "", RustItemKind.Struct);
+    rect.path = ["Rect"];
+    rect.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.F64), new NamedTy("y", RnxTy.F64), new NamedTy("z", RnxTy.F64), new NamedTy("w", RnxTy.F64)], true);
+    let rowsTwo = item("rows_two", "", "", RustItemKind.Function);
+    rowsTwo.typedSignature = sig([], RnxTy.Vec(named("Rect")));
+    let lowered = lowerItems("probe", [rect, rowsTwo], []);
+    assert(lowered.unsupported.length() == 0, "unsupported: " + unsupportedTexts(lowered.unsupported));
+    let f = findRnxFn(lowered.fns, "rowsTwo");
+    assert(f != null, "rowsTwo fn missing");
+    assert((f as BridgeFn).tupleResult == null, "non-tuple vector keeps plain element type");
+    let wrapper = (f as BridgeFn).wrapperBody;
+    assert(wrapper.contains("Array<Rect>"), "rect array type: " + wrapper);
+    assert(wrapper.contains(".push(Rect("), "rect push: " + wrapper);
+}
+
+test fn nestedTupleResultFieldKeepsTupleType() {
+    let builder = item("Builder", "", "", RustItemKind.Struct);
+    builder.path = ["Builder"];
+    builder.shape = TypeShape.Struct([], [], false);
+    let buildPair = item("build_pair", "", "", RustItemKind.Method);
+    buildPair.owner = "Builder";
+    buildPair.path = ["Builder"];
+    buildPair.typedSignature = sig([new NamedTy("self", RnxTy.Ref(false, named("Self")))], RnxTy.Tuple([RnxTy.Tuple([RnxTy.I32, RnxTy.Str]), RnxTy.I64]));
+    let lowered = lowerItems("probe", [builder, buildPair], []);
+    assert(lowered.unsupported.length() == 0, "unsupported: " + unsupportedTexts(lowered.unsupported));
+    let f = findRnxFn(lowered.fns, "buildPair");
+    assert(f != null, "buildPair fn missing");
+    let info = (f as BridgeFn).tupleResult;
+    assert(info != null, "buildPair tuple result missing");
+    assert((info as TupleResultInfo).name == "BuildPairResult", "buildPair result name: " + (info as TupleResultInfo).name);
+    let declarations = tupleResultDeclarationsOf(lowered.fns);
+    assert(declarations.contains("let field0: (Int, String)"), "nested field0: " + declarations);
+    assert(declarations.contains("let field1: Int"), "field1: " + declarations);
+}
+
+test fn taggedTupleResultNamesTheNestedTuple() {
+    let builder = item("Builder", "", "", RustItemKind.Struct);
+    builder.path = ["Builder"];
+    builder.shape = TypeShape.Struct([], [], false);
+    let row = item("Row", "", "", RustItemKind.Enum);
+    row.shape = TypeShape.Enum([], [new EnumVariant("Cell", [RnxTy.Tuple([RnxTy.I32, RnxTy.Str])])], new Map<String, Array<String>>());
+    let fetch = item("fetch", "", "", RustItemKind.Method);
+    fetch.owner = "Builder";
+    fetch.path = ["Builder"];
+    fetch.typedSignature = sig([new NamedTy("self", RnxTy.Ref(false, named("Self")))], named("Row"));
+    let lowered = lowerItems("probe", [builder, row, fetch], []);
+    assert(lowered.unsupported.length() == 0, "unsupported: " + unsupportedTexts(lowered.unsupported));
+    let f = findRnxFn(lowered.fns, "fetch");
+    assert(f != null, "fetch fn missing");
+    let info = (f as BridgeFn).tupleResult;
+    assert(info != null, "fetch tuple result missing");
+    assert((info as TupleResultInfo).name == "FetchResult", "fetch result name: " + (info as TupleResultInfo).name);
+    let wrapper = (f as BridgeFn).wrapperBody;
+    assert(wrapper.contains("return Row.Cell(FetchResult("), "tagged named tuple: " + wrapper);
+    let declarations = tupleResultDeclarationsOf(lowered.fns);
+    assert(declarations.contains("export struct FetchResult \{"), "fetch declaration: " + declarations);
+}
+
+test fn integerMonomorphsSharingATypeNameStayErased() {
+    let ty = item("Counting", "", "", RustItemKind.Struct);
+    ty.path = ["Counting"];
+    ty.typeParams = ["T"];
+    ty.shape = TypeShape.Struct(["T"], [], false);
+    let ctor = item("new", "", "", RustItemKind.Method);
+    ctor.owner = "Counting";
+    ctor.path = ["Counting"];
+    ctor.typeParams = ["T"];
+    ctor.isGeneric = true;
+    ctor.typedSignature = sig([new NamedTy("value", named("T"))], named("Self"));
+    let lowered = lowerItems("probe", [ty, ctor], [["i64"], ["isize"]]);
+    let unsupported = facadeSpecializationUnsupported(lowered.opaques);
+    assert(unsupported.length() == 2, "collision unsupported: " + unsupportedTexts(unsupported));
+    let ui = 0;
+    while ui < unsupported.length() {
+        assert(unsupported[ui].reason.contains("map to rnx type `Int64`"), "collision reason: " + unsupported[ui].reason);
+        ui = ui + 1;
+    }
+}
+
+test fn integerMonomorphsSelectDistinctSpecializedClasses() {
+    let ty = item("Counting", "", "", RustItemKind.Struct);
+    ty.path = ["Counting"];
+    ty.typeParams = ["T"];
+    ty.genericLifetimes = 1;
+    ty.shape = TypeShape.Struct(["T"], [], false);
+    let ctor = item("new", "", "", RustItemKind.Method);
+    ctor.owner = "Counting";
+    ctor.path = ["Counting"];
+    ctor.typeParams = ["T"];
+    ctor.genericLifetimes = 1;
+    ctor.isGeneric = true;
+    ctor.typedSignature = sig([new NamedTy("value", named("T"))], named("Self"));
+    let lowered = lowerItems("probe", [ty, ctor], [["i32"], ["i64"]]);
+    let unsupported = facadeSpecializationUnsupported(lowered.opaques);
+    assert(unsupported.length() == 0, "distinct monomorphs unsupported: " + unsupportedTexts(unsupported));
+    let classes = classDeclarations(lowered.opaques, lowered.fns, lowered.enums, lowered.structs);
+    assert(classes.contains("export class Counting<T> \{"), "generic class: " + classes);
+    assert(classes.contains("export class CountingInt32"), "int32 class: " + classes);
+    assert(classes.contains("export class CountingInt64"), "int64 class: " + classes);
 }

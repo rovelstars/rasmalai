@@ -3214,6 +3214,253 @@ fn specializedClassnameOf(opaques: Map<String, OpaqueInfo>, rnxName: String): St
     return inf.facadeName + (suffix as String);
 }
 
+fn tupleResultNameOf(rnxName: String, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>): String {
+    let normalized = "";
+    let i = 0;
+    while i < rnxName.length() {
+        let code = rnxName.charCodeAt(i);
+        normalized = normalized + (code == 95? " ": rnxName.slice(i, i + 1));
+        i = i + 1;
+    }
+    let words: Array<String> = [];
+    let cur = "";
+    i = 0;
+    while i < normalized.length() {
+        let code = normalized.charCodeAt(i);
+        if code == 32 || code == 9 || code == 10 || code == 13 {
+            if cur.length() != 0 {
+                words.push(cur);
+                cur = "";
+            }
+        } else {
+            cur = cur + normalized.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    if cur.length() != 0 {
+        words.push(cur);
+    }
+    let base = "";
+    let w = 0;
+    while w < words.length() {
+        base = base + capitalizeWord(words[w]);
+        w = w + 1;
+    }
+    base = base + "Result";
+    let known = new Set<String>();
+    let skeys = structs.sortedKeys();
+    let si = 0;
+    while si < skeys.length() {
+        known.add((structs.get(skeys[si]) as StructInfo).rnxName);
+        si = si + 1;
+    }
+    let ekeys = enums.sortedKeys();
+    let ei = 0;
+    while ei < ekeys.length() {
+        known.add((enums.get(ekeys[ei]) as EnumInfo).rnxName);
+        ei = ei + 1;
+    }
+    let okeys = opaques.sortedKeys();
+    let oi = 0;
+    while oi < okeys.length() {
+        known.add((opaques.get(okeys[oi]) as OpaqueInfo).rnxName);
+        oi = oi + 1;
+    }
+    known.add("Int");
+    known.add("Float");
+    known.add("Bool");
+    known.add("String");
+    known.add("Result");
+    known.add("ByteBuffer");
+    if !known.has(base) {
+        return base;
+    }
+    let index = 2;
+    while index < 65536 {
+        let candidate = base + index.toString();
+        if !known.has(candidate) {
+            return candidate;
+        }
+        index = index + 1;
+    }
+    return base;
+}
+
+fn namedTupleResultOf(rnxName: String, layout: PayloadLayout, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>): TupleResultInfo? {
+    let tag = payloadKindTag(layout.kind);
+    let fields: Array<NamedLayout> = [];
+    if tag == 12 {
+        switch layout.kind {
+            case.PTuple(f): fields = f;
+            pass;
+            default: pass;
+        }
+    } else if tag == 15 {
+        let elem = pPayloadSliceElem(layout.kind);
+        if payloadKindTag(elem.kind) != 12 {
+            return null;
+        }
+        switch elem.kind {
+            case.PTuple(f): fields = f;
+            pass;
+            default: pass;
+        }
+    } else if tag == 8 {
+        let info: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
+        switch layout.kind {
+            case.PTagged(t): info = t;
+            pass;
+            default: pass;
+        }
+        let found = false;
+        let vi = 0;
+        while vi < info.variants.length() && !found {
+            let variant = info.variants[vi];
+            if variant.fields.length() == 1 {
+                let field = variant.fields[0];
+                if payloadKindTag(field.kind) == 12 {
+                    switch field.kind {
+                        case.PTuple(inner): fields = inner;
+                        pass;
+                        default: pass;
+                    }
+                    found = true;
+                }
+            }
+            vi = vi + 1;
+        }
+        if !found {
+            return null;
+        }
+    } else {
+        return null;
+    }
+    if fields.length() == 0 {
+        return null;
+    }
+    let name = tupleResultNameOf(rnxName, structs, enums, opaques);
+    let rendered: Array<NamedTy> = [];
+    let fi = 0;
+    while fi < fields.length() {
+        let spec = specializedClassnameOf(opaques, fields[fi].layout.rnxType);
+        let tyText = spec != null? spec as String: fields[fi].layout.rnxType;
+        rendered.push(new NamedTy("field" + fi.toString(), RnxTy.Named([tyText], [])));
+        fi = fi + 1;
+    }
+    return new TupleResultInfo(name, rendered);
+}
+
+fn facadeUnsupportedLess(a: AbiUnsupportedItem, b: AbiUnsupportedItem): Bool {
+    let ai = 0;
+    while ai < a.modulePath.length() || ai < b.modulePath.length() {
+        let left = ai < a.modulePath.length()? a.modulePath[ai]: "";
+        let right = ai < b.modulePath.length()? b.modulePath[ai]: "";
+        if left != right {
+            return left < right;
+        }
+        ai = ai + 1;
+    }
+    return a.name < b.name;
+}
+
+fn facadeSpecializationUnsupported(opaques: Map<String, OpaqueInfo>): Array<AbiUnsupportedItem> {
+    let keys = opaques.sortedKeys();
+    let out: Array<AbiUnsupportedItem> = [];
+    let groups = new Map<String, Array<OpaqueInfo>>();
+    let ki = 0;
+    while ki < keys.length() {
+        let info = opaques.get(keys[ki]) as OpaqueInfo;
+        ki = ki + 1;
+        if info.facadeName == info.rnxName || info.genericTypes.length() == 0 {
+            continue;
+        }
+        let suffix = facadeSuffixOf(info);
+        if suffix == null {
+            out.push(new AbiUnsupportedItem(info.modulePath, info.rnxName, "specialized facade `" + info.facadeName + "` needs scalar rnx types; monomorph " + info.genericTypes.join(", ") + " has no rnx type suffix"));
+        } else {
+            let gkey = tupleKey2(info.facadeName, suffix as String);
+            let existing = groups.get(gkey);
+            let variants = existing != null? existing as Array<OpaqueInfo>: [];
+            if existing == null {
+                groups.set(gkey, variants);
+            }
+            variants.push(info);
+        }
+    }
+    let gkeys = groups.sortedKeys();
+    let gi = 0;
+    while gi < gkeys.length() {
+        let gkey = gkeys[gi];
+        gi = gi + 1;
+        let variants = groups.get(gkey) as Array<OpaqueInfo>;
+        if variants.length() < 2 {
+            continue;
+        }
+        let sep = gkey.indexOf(KEY_SEP);
+        let facade = gkey.slice(0, sep);
+        let suffix = gkey.slice(sep + 1, gkey.length());
+        let types: Array<String> = [];
+        let vi = 0;
+        while vi < variants.length() {
+            types.push(variants[vi].genericTypes.join(", "));
+            vi = vi + 1;
+        }
+        let sortedTypes: Array<String> = [];
+        let sti = 0;
+        while sti < types.length() {
+            let t = types[sti];
+            sti = sti + 1;
+            let pos = 0;
+            while pos < sortedTypes.length() && sortedTypes[pos] <= t {
+                pos = pos + 1;
+            }
+            let grown: Array<String> = [];
+            let gj = 0;
+            while gj < sortedTypes.length() {
+                if gj == pos {
+                    grown.push(t);
+                }
+                grown.push(sortedTypes[gj]);
+                gj = gj + 1;
+            }
+            if pos == sortedTypes.length {
+                grown.push(t);
+            }
+            sortedTypes = grown;
+        }
+        let reason = "monomorphs " + sortedTypes.join(" and ") + " map to rnx type `" + suffix + "`; declare at most one monomorph per rnx type for specialized facade `" + facade + "`";
+        let vi2 = 0;
+        while vi2 < variants.length() {
+            out.push(new AbiUnsupportedItem(variants[vi2].modulePath, variants[vi2].rnxName, reason));
+            vi2 = vi2 + 1;
+        }
+    }
+    let sorted: Array<AbiUnsupportedItem> = [];
+    let i = 0;
+    while i < out.length() {
+        let entry = out[i];
+        i = i + 1;
+        let pos = 0;
+        while pos < sorted.length() && !facadeUnsupportedLess(entry, sorted[pos]) {
+            pos = pos + 1;
+        }
+        let grown: Array<AbiUnsupportedItem> = [];
+        let j = 0;
+        while j < sorted.length() {
+            if j == pos {
+                grown.push(entry);
+            }
+            grown.push(sorted[j]);
+            j = j + 1;
+        }
+        if pos == sorted.length {
+            grown.push(entry);
+        }
+        sorted = grown;
+    }
+    return sorted;
+}
+
 fn lastDoubleColonIndexOf(text: String): Int {
     let idx = -1;
     let i = 0;
@@ -8764,7 +9011,7 @@ fn rustTyTextOf(ty: RnxTy, indexes: TypeIndexes): String? {
     }
     let tag = tyTag(ty);
     if tag == 15 {
-        return "&str";
+        return "str";
     }
     if tag == 16 {
         return "()";
@@ -11848,14 +12095,19 @@ fn tupleTypeFromText(name: String): String {
     return t;
 }
 
-fn payloadSliceFromRnx(kind: PayloadKind, slot: String, prelude: Array<String>, tmp: String, indexes: TypeIndexes): String {
+fn payloadSliceFromRnx(kind: PayloadKind, slot: String, prelude: Array<String>, tmp: String, indexes: TypeIndexes, tupleResult: TupleResultInfo?): String {
     let elem: PayloadLayout = pPayloadSliceElem(kind);
     let storage = pPayloadSliceStorage(kind);
     let buf = tmp + "_arr_buf";
     let count = tmp + "_arr_len";
     let outVar = tmp + "_arr";
     let idx = tmp + "_arr_i";
-    let elemType = tupleTypeFromText(elem.rnxType);
+    let elemType = "";
+    if tupleResult != null {
+        elemType = (tupleResult as TupleResultInfo).name;
+    } else {
+        elemType = tupleTypeFromText(elem.rnxType);
+    }
     prelude.push("let " + buf + " = new ByteBuffer(" + slot + ")");
     prelude.push("let " + count + " = " + buf + ".length() / 8");
     prelude.push("let " + outVar + ": Array<" + elemType + "> = []");
@@ -11934,7 +12186,7 @@ fn payloadFromRnxSlotOpt(kind: PayloadKind, slot: String, prelude: Array<String>
         return pTupleVecView(kind) + ".fromHandle(" + slot + ")";
     }
     if tag == 15 {
-        return payloadSliceFromRnx(kind, slot, prelude, tmp, indexes);
+        return payloadSliceFromRnx(kind, slot, prelude, tmp, indexes, null);
     }
     return slot;
 }
@@ -12167,93 +12419,6 @@ fn taggedReturnBridge(info: TaggedInfo, call: String): String? {
         arms.push("        " + pattern + " => " + armBody + ",");
     }
     return "    let value = " + call + ";\n    let slots = rnx_bytes_data(out_slots as *mut u8) as *mut i64;\n    let tag: i64 = match value \{\n" + arms.join("\n") + "\n        _ => 0\n    };\n    tag\n";
-}
-
-fn taggedReturnWrapper(info: TaggedInfo, alias: String, nativeArgs: Array<String>, rnxResult: String, isResultForm: Bool): String? {
-    let lines: Array<String> = [];
-    lines.push("    let out_slots = ByteBuffer.allocate(" + (taggedSlotWidth(info) * 8).toString() + ")");
-    lines.push("    let result_tag = 0");
-    lines.push("    unsafe \{ result_tag = " + alias + "(" + nativeArgs.join(", ") + ") }");
-    if isResultForm {
-        let vi = 0;
-        while vi < info.variants.length() {
-            let variant = info.variants[vi];
-            vi = vi + 1;
-            let index = vi - 1;
-            let named: Array<NamedLayout> = [];
-            let fi = 0;
-            while fi < variant.fields.length() {
-                named.push(new NamedLayout("f" + fi.toString(), variant.fields[fi]));
-                fi = fi + 1;
-            }
-            let decodePrelude: Array<String> = [];
-            let args = fieldReadsRnx(named, 0, "__v" + index.toString(), decodePrelude, new TypeIndexes(new Map<String, StructInfo>(), new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>()));
-            let expr = "";
-            if args.length() == 0 {
-                expr = info.rnxName + "." + variant.name;
-            } else {
-                expr = info.rnxName + "." + variant.name + "(" + args.join(", ") + ")";
-            }
-            if index == 0 {
-                lines.push("    if result_tag == 0 \{");
-            } else {
-                lines.push("    else \{");
-            }
-            let di = 0;
-            while di < decodePrelude.length() {
-                lines.push("        " + decodePrelude[di]);
-                di = di + 1;
-            }
-            lines.push("        return " + expr);
-            lines.push("    }");
-        }
-        return lines.join("\n") + "\n";
-    }
-    let defaultDecode: Array<String> = [];
-    let firstVariant = info.variants[0];
-    let firstNamed: Array<NamedLayout> = [];
-    let ffi = 0;
-    while ffi < firstVariant.fields.length() {
-        firstNamed.push(new NamedLayout("f" + ffi.toString(), firstVariant.fields[ffi]));
-        ffi = ffi + 1;
-    }
-    let firstArgs = fieldReadsRnx(firstNamed, 0, "__v0", defaultDecode, new TypeIndexes(new Map<String, StructInfo>(), new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>()));
-    let di2 = 0;
-    while di2 < defaultDecode.length() {
-        lines.push("    " + defaultDecode[di2]);
-        di2 = di2 + 1;
-    }
-    let defaultExpr = info.rnxName + "." + firstVariant.name;
-    if firstArgs.length() != 0 {
-        defaultExpr = defaultExpr + "(" + firstArgs.join(", ") + ")";
-    }
-    lines.push("    let result = " + defaultExpr);
-    let vi2 = 1;
-    while vi2 < info.variants.length() {
-        let variant2 = info.variants[vi2];
-        vi2 = vi2 + 1;
-        let index2 = vi2 - 1;
-        let named2: Array<NamedLayout> = [];
-        let fi2 = 0;
-        while fi2 < variant2.fields.length() {
-            named2.push(new NamedLayout("f" + fi2.toString(), variant2.fields[fi2]));
-            fi2 = fi2 + 1;
-        }
-        let decodePrelude2: Array<String> = [];
-        let args2 = fieldReadsRnx(named2, 0, "__v" + index2.toString(), decodePrelude2, new TypeIndexes(new Map<String, StructInfo>(), new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>()));
-        let ei = 0;
-        while ei < decodePrelude2.length() {
-            lines.push("    " + decodePrelude2[ei]);
-            ei = ei + 1;
-        }
-        let expr2 = info.rnxName + "." + variant2.name;
-        if args2.length() != 0 {
-            expr2 = expr2 + "(" + args2.join(", ") + ")";
-        }
-        lines.push("    if result_tag == " + index2.toString() + " \{ result = " + expr2 + " }");
-    }
-    lines.push("    return result");
-    return lines.join("\n") + "\n";
 }
 
 class AbiLowerPair {
@@ -12584,6 +12749,23 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             return null;
         }
         resultLayout = layout;
+    }
+    let tupleResult: TupleResultInfo? = null;
+    if resultLayout != null {
+        let layT = resultLayout as PayloadLayout;
+        let kindTagT = payloadKindTag(layT.kind);
+        if isMethod || kindTagT == 15 {
+            let infoT = namedTupleResultOf(rnxFunctionName(item.name), layT, structs, enums, opaques);
+            if infoT != null {
+                let infoTT = infoT as TupleResultInfo;
+                if kindTagT == 12 {
+                    resultLayout = new PayloadLayout(layT.kind, infoTT.name);
+                } else if kindTagT == 15 {
+                    resultLayout = new PayloadLayout(layT.kind, "Array<" + infoTT.name + ">");
+                }
+                tupleResult = infoT;
+            }
+        }
     }
     let segments = moduleSegmentsFor(module, item);
     let symbolPathParts = copyList(segments);
@@ -13090,7 +13272,11 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
                     wrapperParts.push("    " + dprelude2[di4] + "\n");
                     di4 = di4 + 1;
                 }
-                wrapperParts.push("    return (" + args4.join(", ") + ")\n");
+                let retTuple = "(" + args4.join(", ") + ")";
+                if tupleResult != null {
+                    retTuple = (tupleResult as TupleResultInfo).name + "(" + args4.join(", ") + ")";
+                }
+                wrapperParts.push("    return " + retTuple + "\n");
             } else if kt3 == 8 {
                 let info2: TaggedInfo = new TaggedInfo("", "", [], new Map<String, Array<String>>(), false);
                 switch lay3.kind {
@@ -13099,24 +13285,11 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
                     default: info2 = info2;
                     pass;
                 }
-                let isResultForm = info2.rnxName == "Result";
-                let taggedWrapper = taggedReturnWrapper(info2, alias, nativeArgsAll, rnxResultType, isResultForm);
-                if taggedWrapper == null {
-                    return null;
-                }
-                let tw = taggedWrapper as String;
-                if tw.startsWith("    let out_slots") {
-                    let skipLines = 3;
-                    let restLines = tw.split("\n");
-                    let rli = skipLines;
-                    while rli < restLines.length() {
-                        if restLines[rli].length() != 0 {
-                            wrapperParts.push(restLines[rli] + "\n");
-                        }
-                        rli = rli + 1;
-                    }
-                } else {
-                    wrapperParts.push(tw);
+                let tlines2 = taggedWrapperResultInto(info2, "out_slots", "result_tag", 0, indexes, true, tupleResult);
+                let tli2 = 0;
+                while tli2 < tlines2.length() {
+                    wrapperParts.push("    " + tlines2[tli2] + "\n");
+                    tli2 = tli2 + 1;
                 }
             }
         }
@@ -13167,7 +13340,7 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             wrapperParts.push("    let raw = 0\n");
             wrapperParts.push("    unsafe \{ raw = " + alias + "(" + callArgsText + ") }\n");
             let decodeLines15: Array<String> = [];
-            let expr15 = payloadSliceFromRnx(lay4.kind, "raw", decodeLines15, "__pv", indexes);
+            let expr15 = payloadSliceFromRnx(lay4.kind, "raw", decodeLines15, "__pv", indexes, tupleResult);
             let dl15 = 0;
             while dl15 < decodeLines15.length() {
                 wrapperParts.push("    " + decodeLines15[dl15] + "\n");
@@ -13245,7 +13418,7 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             reasons.push("async Rust fn needs a supported return type for promise mode");
             return null;
         }
-        let plan = asyncPromisePlan(module, item, symbol, callText, promiseResultTy, resultLayout, promiseWithError, false, null, slotResult, importSlots, state.lifts, state.prelude, state.bridgePrelude, slotParams, facadeParamsText, copyList(state.nativeArgs), alias, enums, structs, opaques, indexes);
+        let plan = asyncPromisePlan(module, item, symbol, callText, promiseResultTy, resultLayout, promiseWithError, false, tupleResult, slotResult, importSlots, state.lifts, state.prelude, state.bridgePrelude, slotParams, facadeParamsText, copyList(state.nativeArgs), alias, enums, structs, opaques, indexes);
         if plan == null {
             reasons.push("async Rust fn return type has no promise lowering");
             return null;
@@ -13278,7 +13451,7 @@ fn buildBridgeFn(module: String, item: RustItem, sig: FnSig, displayName: String
             facadeResultTp = typeParamIndex(origSig.result as RnxTy, item.typeParams);
         }
     }
-    return new BridgeFn(planSymbol, rnxName, segments, loweredOwner, item.doc, planBridgeCode, planImportLine, planWrapperBody, [item.name], bufferSnapshotList, needsPlain, item.isAsync && !promiseAsync, staticMethod, state.facadeParams, facadeTypeParams, facadeResultTp, facadeResultTp >= 0, facadeResultType, alias, nativeArgsAll, state.prelude, null, isAsyncPromise);
+    return new BridgeFn(planSymbol, rnxName, segments, loweredOwner, item.doc, planBridgeCode, planImportLine, planWrapperBody, [item.name], bufferSnapshotList, needsPlain, item.isAsync && !promiseAsync, staticMethod, state.facadeParams, facadeTypeParams, facadeResultTp, facadeResultTp >= 0, facadeResultType, alias, nativeArgsAll, state.prelude, tupleResult, isAsyncPromise);
 }
 
 export class TypeIdentity {
@@ -14409,7 +14582,7 @@ fn asyncPromisePlan(module: String, item: RustItem, symbol: String, invocation: 
         fulfillLines.push("settle.fulfill(" + view14 + ".fromHandle(payload as Int))");
     } else if kindTag == 15 {
         let sliceLines: Array<String> = [];
-        let expr15 = payloadFromRnxSlotOpt(lay.kind, "(payload as Int)", sliceLines, "__pv", indexes);
+        let expr15 = payloadSliceFromRnx(lay.kind, "(payload as Int)", sliceLines, "__pv", indexes, tupleResult);
         sliceLines.push("settle.fulfill(" + expr15 + ")");
         outputTy = rustOutputTy;
         okValue = "rnx_any_box(0, (" + payloadToBits(lay.kind, "value") + ") as u64)";
