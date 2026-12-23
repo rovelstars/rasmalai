@@ -657,8 +657,8 @@ pub fn note_heap(ptr: *mut u8, kind: u64, aux1: u64, aux2: u64) {
     let _ = (aux1, aux2);
 }
 
-pub fn note_array_kind(ptr: *mut u8, kind: u64, aux: u64) {
-    let _ = (ptr, kind, aux);
+pub fn mem_size() -> usize {
+    memory_bytes()
 }
 
 pub fn array_new(initial_cap: usize, elem_size: usize) -> *mut u8 {

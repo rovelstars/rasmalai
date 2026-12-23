@@ -188,6 +188,834 @@ pub extern "C" fn rnx_print_i64(val: i64) {
     let _ = unsafe { __rnx_stdout_write_all(bytes.as_ptr(), bytes.len() as u64) };
 }
 
+// print_val walker (10ci): transcription of the freestanding print_val
+// twin and pretty walker onto this crate's substrate. Scalar tag values
+// are the caller ABI (compiler any_box_tag: uint is 10); boxed and heap
+// dispatch use only this crate's markers (heap.rs) and kinds. Floats use
+// this crate's plain Display rule (wasi::format_f64), with no length cap.
+// The walker always renders plain: path B has no color profile source
+// (see the 10ci README section). Reads through words outside linear
+// memory answer with the walker miss fallback instead of trapping.
+const PRINT_TAG_UINT: u32 = 10;
+
+const PRETTY_MAX_DEPTH: usize = 3;
+const KIND_INT: u64 = 1;
+const KIND_BOOL: u64 = 2;
+const KIND_FLOAT: u64 = 3;
+const KIND_STR: u64 = 4;
+const KIND_ANY: u64 = 5;
+const KIND_ARRAY: u64 = 6;
+const KIND_OBJ: u64 = 7;
+const KIND_ENUM: u64 = 8;
+const KIND_UINT: u64 = 10;
+
+const NOTE_CAP: usize = 128;
+const ARRAY_KIND_CAP: usize = 512;
+
+static mut NOTE_TYPES: [(u64, usize, bool); NOTE_CAP] = [(0, 0, false); NOTE_CAP];
+static mut NOTE_FIELDS: [(u64, usize, bool); NOTE_CAP] = [(0, 0, false); NOTE_CAP];
+static mut NOTE_NAMESPACES: [(u64, usize, bool); NOTE_CAP] = [(0, 0, false); NOTE_CAP];
+static mut NOTE_ENUMS: [(u64, u64, usize, bool); NOTE_CAP] = [(0, 0, 0, false); NOTE_CAP];
+static mut ARRAY_KINDS: [(usize, u64, u64, bool); ARRAY_KIND_CAP] =
+    [(0, 0, 0, false); ARRAY_KIND_CAP];
+
+fn note_desc_copy(desc: u64) -> usize {
+    if desc == 0 {
+        return 0;
+    }
+    let bytes = str_bytes(desc as *const u8);
+    alloc_str_bytes(bytes) as usize
+}
+
+fn note_types() -> &'static mut [(u64, usize, bool); NOTE_CAP] {
+    unsafe { &mut *core::ptr::addr_of_mut!(NOTE_TYPES) }
+}
+
+fn note_fields_table() -> &'static mut [(u64, usize, bool); NOTE_CAP] {
+    unsafe { &mut *core::ptr::addr_of_mut!(NOTE_FIELDS) }
+}
+
+fn note_namespaces() -> &'static mut [(u64, usize, bool); NOTE_CAP] {
+    unsafe { &mut *core::ptr::addr_of_mut!(NOTE_NAMESPACES) }
+}
+
+fn note_enums() -> &'static mut [(u64, u64, usize, bool); NOTE_CAP] {
+    unsafe { &mut *core::ptr::addr_of_mut!(NOTE_ENUMS) }
+}
+
+fn array_kinds() -> &'static mut [(usize, u64, u64, bool); ARRAY_KIND_CAP] {
+    unsafe { &mut *core::ptr::addr_of_mut!(ARRAY_KINDS) }
+}
+
+fn note_insert(table: &mut [(u64, usize, bool)], key: u64, value: usize) {
+    let mut free_at = None;
+    for (i, entry) in table.iter().enumerate() {
+        if entry.2 {
+            if entry.0 == key {
+                return;
+            }
+        } else if free_at.is_none() {
+            free_at = Some(i);
+        }
+    }
+    if let Some(at) = free_at {
+        table[at] = (key, value, true);
+    }
+}
+
+fn note_lookup(table: &[(u64, usize, bool)], key: u64) -> Option<usize> {
+    for entry in table.iter() {
+        if entry.2 && entry.0 == key {
+            return Some(entry.1);
+        }
+    }
+    None
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_note_type(idx: u64, name: u64) {
+    if name == 0 {
+        return;
+    }
+    let copied = note_desc_copy(name);
+    if copied != 0 {
+        note_insert(note_types(), idx, copied);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_note_fields(idx: u64, desc: u64) {
+    if desc == 0 {
+        return;
+    }
+    let copied = note_desc_copy(desc);
+    if copied != 0 {
+        note_insert(note_fields_table(), idx, copied);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_note_namespace(idx: u64, desc: u64) {
+    if desc == 0 {
+        return;
+    }
+    if !str_bytes(desc as *const u8).contains(&b'|') {
+        return;
+    }
+    let copied = note_desc_copy(desc);
+    if copied != 0 {
+        note_insert(note_namespaces(), idx, copied);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_note_enum(_ptr: u64, enu: u64, variant: u64, desc: u64) {
+    if desc == 0 {
+        return;
+    }
+    let copied = note_desc_copy(desc);
+    if copied == 0 {
+        return;
+    }
+    let table = note_enums();
+    let mut free_at = None;
+    for (i, entry) in table.iter().enumerate() {
+        if entry.3 {
+            if entry.0 == enu && entry.1 == variant {
+                return;
+            }
+        } else if free_at.is_none() {
+            free_at = Some(i);
+        }
+    }
+    if let Some(at) = free_at {
+        table[at] = (enu, variant, copied, true);
+    }
+}
+
+fn note_array_kind_store(ptr: usize, kind: u64, aux: u64) {
+    if ptr == 0 {
+        return;
+    }
+    let table = array_kinds();
+    let mut free_at = None;
+    for (i, entry) in table.iter().enumerate() {
+        if entry.3 {
+            if entry.0 == ptr {
+                return;
+            }
+        } else if free_at.is_none() {
+            free_at = Some(i);
+        }
+    }
+    if let Some(at) = free_at {
+        table[at] = (ptr, kind, aux, true);
+    }
+}
+
+fn array_kind_present(ptr: usize) -> bool {
+    if ptr == 0 {
+        return false;
+    }
+    array_kinds().iter().any(|entry| entry.3 && entry.0 == ptr)
+}
+
+fn type_name_ptr_of(idx: u64) -> Option<usize> {
+    note_lookup(note_types(), idx)
+}
+
+fn fields_ptr_of(idx: u64) -> Option<usize> {
+    note_lookup(note_fields_table(), idx)
+}
+
+fn fields_present(idx: u64) -> bool {
+    note_lookup(note_fields_table(), idx).is_some()
+}
+
+fn namespace_ptr_of(idx: u64) -> Option<usize> {
+    note_lookup(note_namespaces(), idx)
+}
+
+fn enum_schema_ptr_of(enu: u64, variant: u64) -> Option<usize> {
+    for entry in note_enums().iter() {
+        if entry.3 && entry.0 == enu && entry.1 == variant {
+            return Some(entry.2);
+        }
+    }
+    None
+}
+
+fn safe_word(ptr: usize, offset: usize) -> Option<u64> {
+    let end = ptr.checked_add(offset)?.checked_add(8)?;
+    if end > mem_size() {
+        return None;
+    }
+    Some(read_u64(ptr as *const u8, offset))
+}
+
+fn safe_str_bytes(ptr: usize) -> Option<&'static [u8]> {
+    if ptr == 0 {
+        return None;
+    }
+    let len = safe_word(ptr, 16)? as usize;
+    let start = ptr.checked_add(STR_HEADER)?;
+    let end = start.checked_add(len)?;
+    if end > mem_size() {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(start as *const u8, len) })
+}
+
+fn obj_class_of(addr: u64) -> u64 {
+    if addr == 0 || any_box_addr(addr).is_some() {
+        return 0;
+    }
+    match safe_word(addr as usize, 8) {
+        Some(word) if word & (1u64 << 63) == 0 => word,
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_obj_class(addr: u64) -> u64 {
+    obj_class_of(addr)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_type_name(idx: u64) -> *mut u8 {
+    match type_name_ptr_of(idx) {
+        Some(ptr) => alloc_str_bytes(str_bytes(ptr as *const u8)),
+        None => alloc_str_bytes(b"Unknown"),
+    }
+}
+
+fn enum_inst_of(ptr: usize) -> Option<(u64, u64)> {
+    let word = safe_word(ptr, 8)?;
+    if word & (1u64 << 63) == 0 {
+        return None;
+    }
+    Some((word & !(1u64 << 63), safe_word(ptr, 16)?))
+}
+
+fn trim_bytes(mut bytes: &[u8]) -> &[u8] {
+    while !bytes.is_empty() && (bytes[0] == b' ' || bytes[0] == b'\t') {
+        bytes = &bytes[1..];
+    }
+    while !bytes.is_empty() && (bytes[bytes.len() - 1] == b' ' || bytes[bytes.len() - 1] == b'\t') {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+fn split_once_byte(bytes: &[u8], sep: u8) -> Option<(&[u8], &[u8])> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == sep {
+            return Some((&bytes[..i], &bytes[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_u64_dec(bytes: &[u8]) -> u64 {
+    let bytes = trim_bytes(bytes);
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut value: u64 = 0;
+    for &digit in bytes {
+        if !digit.is_ascii_digit() {
+            return 0;
+        }
+        value = match value
+            .checked_mul(10)
+            .and_then(|found| found.checked_add((digit - b'0') as u64))
+        {
+            Some(found) => found,
+            None => return 0,
+        };
+    }
+    value
+}
+
+fn parse_i64_dec(bytes: &[u8]) -> i64 {
+    let bytes = trim_bytes(bytes);
+    if bytes.is_empty() {
+        return 0;
+    }
+    let (negative, digits) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else if bytes[0] == b'+' {
+        (false, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    if digits.is_empty() {
+        return 0;
+    }
+    let mut magnitude: u64 = 0;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
+            return 0;
+        }
+        magnitude = match magnitude
+            .checked_mul(10)
+            .and_then(|found| found.checked_add((digit - b'0') as u64))
+        {
+            Some(found) => found,
+            None => return 0,
+        };
+    }
+    if negative {
+        if magnitude == (i64::MAX as u64) + 1 {
+            i64::MIN
+        } else if magnitude <= i64::MAX as u64 {
+            -(magnitude as i64)
+        } else {
+            0
+        }
+    } else if magnitude <= i64::MAX as u64 {
+        magnitude as i64
+    } else {
+        0
+    }
+}
+
+fn unescape_into(out: &mut ByteBuf, bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 >= bytes.len() {
+                out.push_slice(b"\\");
+                return;
+            }
+            match bytes[i + 1] {
+                b'p' => out.push_slice(b"|"),
+                b's' => out.push_slice(b";"),
+                b'c' => out.push_slice(b":"),
+                b'm' => out.push_slice(b","),
+                b'e' => out.push_slice(b"="),
+                b'\\' => out.push_slice(b"\\"),
+                other => {
+                    out.push_slice(b"\\");
+                    out.push_slice(&[other]);
+                }
+            }
+            i += 2;
+        } else {
+            out.push_slice(&bytes[i..i + 1]);
+            i += 1;
+        }
+    }
+}
+
+fn dec_u64_into(out: &mut ByteBuf, mut value: u64) {
+    let mut tmp = [0u8; 20];
+    let mut n = 0;
+    loop {
+        tmp[n] = b'0' + (value % 10) as u8;
+        n += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        out.push_slice(&tmp[n..n + 1]);
+    }
+}
+
+fn dec_i64_into(out: &mut ByteBuf, value: i64) {
+    if value < 0 {
+        out.push_str("-");
+        dec_u64_into(out, value.unsigned_abs());
+    } else {
+        dec_u64_into(out, value as u64);
+    }
+}
+
+struct ByteBufWriter<'a>(&'a mut ByteBuf);
+
+impl core::fmt::Write for ByteBufWriter<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.0.push_slice(text.as_bytes());
+        Ok(())
+    }
+}
+
+fn float_into(out: &mut ByteBuf, value: f64) {
+    let _ = core::fmt::Write::write_fmt(&mut ByteBufWriter(out), format_args!("{value}"));
+}
+
+fn str_payload_into(out: &mut ByteBuf, ptr: usize) {
+    if ptr == 0 {
+        out.push_str("null");
+        return;
+    }
+    match safe_str_bytes(ptr) {
+        Some(bytes) => out.push_lossy(bytes),
+        None => out.push_str("<unknown>"),
+    }
+}
+
+fn field_kind_of(desc: &[u8]) -> (u64, u64) {
+    let desc = trim_bytes(desc);
+    if let Some((_, rest)) = split_once_byte(desc, b':') {
+        if desc.starts_with(b"enum:") {
+            return (KIND_ENUM, parse_u64_dec(trim_bytes(rest)));
+        }
+    }
+    match desc {
+        b"int" => (KIND_INT, 0),
+        b"bool" => (KIND_BOOL, 0),
+        b"float" => (KIND_FLOAT, 0),
+        b"str" => (KIND_STR, 0),
+        b"array" => (KIND_ARRAY, 0),
+        b"obj" => (KIND_OBJ, 0),
+        b"any" => (KIND_ANY, 0),
+        _ => (KIND_ANY, 0),
+    }
+}
+
+fn short_name_of(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|byte| *byte == b'.') {
+        Some(at) => &name[at + 1..],
+        None => name,
+    }
+}
+
+struct PrettyWalk {
+    stack: [usize; 8],
+    len: usize,
+}
+
+impl PrettyWalk {
+    fn contains(&self, key: usize) -> bool {
+        self.stack[..self.len].contains(&key)
+    }
+
+    fn push_key(&mut self, key: usize) {
+        if self.len < self.stack.len() {
+            self.stack[self.len] = key;
+            self.len += 1;
+        }
+    }
+
+    fn pop_key(&mut self) {
+        if self.len > 0 {
+            self.len -= 1;
+        }
+    }
+
+    fn fmt_scalar_box(&mut self, out: &mut ByteBuf, payload: u64, marker: u64) {
+        match marker {
+            ANY_BOX_INT => dec_i64_into(out, payload as i64),
+            ANY_BOX_BOOL => out.push_str(if payload & 1 != 0 { "true" } else { "false" }),
+            ANY_BOX_FLOAT => float_into(out, f64::from_bits(payload)),
+            _ => str_payload_into(out, payload as usize),
+        }
+    }
+
+    fn fmt_elem(&mut self, out: &mut ByteBuf, kind: u64, aux: u64, bits: u64, depth: usize) {
+        match kind {
+            KIND_INT => dec_i64_into(out, bits as i64),
+            KIND_UINT => dec_u64_into(out, bits),
+            KIND_BOOL => out.push_str(if bits & 1 != 0 { "true" } else { "false" }),
+            KIND_FLOAT => float_into(out, f64::from_bits(bits)),
+            KIND_STR => str_payload_into(out, bits as usize),
+            KIND_ARRAY => {
+                if bits == 0 {
+                    out.push_str("null");
+                } else {
+                    self.fmt_array_ptr(out, bits as usize, depth);
+                }
+            }
+            KIND_OBJ => {
+                if bits == 0 {
+                    out.push_str("null");
+                } else {
+                    self.fmt_obj_ptr(out, bits as usize, depth);
+                }
+            }
+            KIND_ENUM => {
+                if bits == 0 {
+                    out.push_str("null");
+                } else {
+                    self.fmt_enum_ptr(out, bits as usize, Some(aux), depth);
+                }
+            }
+            _ => self.fmt_any(out, bits, depth),
+        }
+    }
+
+    fn fmt_any(&mut self, out: &mut ByteBuf, bits: u64, depth: usize) {
+        if bits == 0 {
+            out.push_str("null");
+            return;
+        }
+        if let Some(addr) = any_box_addr(bits) {
+            self.fmt_scalar_box(out, box_payload(addr), bits & ANY_BOX_MASK);
+            return;
+        }
+        if let Some(kind) = heap_kind(bits) {
+            match kind {
+                HEAP_STR => str_payload_into(out, bits as usize),
+                HEAP_ARRAY => self.fmt_array_ptr(out, bits as usize, depth),
+                HEAP_OBJ => self.fmt_obj_ptr(out, bits as usize, depth),
+                HEAP_ENUM => self.fmt_enum_ptr(out, bits as usize, None, depth),
+                _ => out.push_str("<fn>"),
+            }
+            return;
+        }
+        if array_kind_present(bits as usize) {
+            self.fmt_array_ptr(out, bits as usize, depth);
+            return;
+        }
+        if enum_inst_of(bits as usize).is_some() {
+            self.fmt_enum_ptr(out, bits as usize, None, depth);
+            return;
+        }
+        let idx = obj_class_of(bits);
+        if idx == 0 {
+            match safe_str_bytes(bits as usize) {
+                Some(bytes) => out.push_lossy(bytes),
+                None => out.push_str("<unknown>"),
+            }
+        } else if fields_present(idx) {
+            self.fmt_obj_ptr(out, bits as usize, depth);
+        } else {
+            out.push_str("<unknown>");
+        }
+    }
+
+    fn fmt_array_ptr(&mut self, out: &mut ByteBuf, ptr: usize, depth: usize) {
+        if depth >= PRETTY_MAX_DEPTH {
+            out.push_str("...");
+            return;
+        }
+        if self.contains(ptr) {
+            out.push_str("<cycle>");
+            return;
+        }
+        if safe_word(ptr, 16).is_none() {
+            out.push_str("<unknown>");
+            return;
+        }
+        let len = arr_len(ptr as *const u8);
+        self.push_key(ptr);
+        out.push_str("[");
+        for i in 0..len {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let bits = array_get(ptr as *const u8, i, 8);
+            self.fmt_elem(out, KIND_ANY, 0, bits, depth + 1);
+        }
+        out.push_str("]");
+        self.pop_key();
+    }
+
+    fn fmt_obj_ptr(&mut self, out: &mut ByteBuf, ptr: usize, depth: usize) {
+        if depth >= PRETTY_MAX_DEPTH {
+            out.push_str("...");
+            return;
+        }
+        if self.contains(ptr) {
+            out.push_str("<cycle>");
+            return;
+        }
+        let idx = obj_class_of(ptr as u64);
+        if let Some(ns_ptr) = namespace_ptr_of(idx) {
+            self.push_key(ptr);
+            let desc = str_bytes(ns_ptr as *const u8);
+            self.fmt_namespace(out, desc, depth);
+            self.pop_key();
+            return;
+        }
+        match fields_ptr_of(idx) {
+            None => {
+                match type_name_ptr_of(idx) {
+                    Some(name_ptr) => {
+                        out.push_lossy(short_name_of(str_bytes(name_ptr as *const u8)));
+                    }
+                    None => out.push_str("Unknown"),
+                }
+                out.push_str("{...}");
+            }
+            Some(fields_ptr) => {
+                match type_name_ptr_of(idx) {
+                    Some(name_ptr) => {
+                        out.push_lossy(short_name_of(str_bytes(name_ptr as *const u8)));
+                    }
+                    None => out.push_str("Unknown"),
+                }
+                out.push_str("{");
+                self.push_key(ptr);
+                let desc = str_bytes(fields_ptr as *const u8);
+                let mut field_at = 0usize;
+                let mut emitted = 0usize;
+                let mut start = 0usize;
+                let mut index = 0usize;
+                loop {
+                    if index == desc.len() || desc[index] == b',' {
+                        let part = trim_bytes(&desc[start..index]);
+                        if !part.is_empty() {
+                            if emitted > 0 {
+                                out.push_str(", ");
+                            }
+                            emitted += 1;
+                            let (fname, fkind) = match split_once_byte(part, b':') {
+                                Some((name, kind)) => (trim_bytes(name), trim_bytes(kind)),
+                                None => (part, &[] as &[u8]),
+                            };
+                            let slot = safe_word(ptr, 16 + field_at * 8).unwrap_or(0);
+                            out.push_lossy(fname);
+                            out.push_str(": ");
+                            let (kind, aux) = if fkind.is_empty() {
+                                (KIND_ANY, 0)
+                            } else {
+                                field_kind_of(fkind)
+                            };
+                            self.fmt_elem(out, kind, aux, slot, depth + 1);
+                            field_at += 1;
+                        }
+                        if index == desc.len() {
+                            break;
+                        }
+                        start = index + 1;
+                    }
+                    index += 1;
+                }
+                out.push_str("}");
+                self.pop_key();
+            }
+        }
+    }
+
+    fn fmt_namespace(&mut self, out: &mut ByteBuf, desc: &[u8], depth: usize) {
+        if depth >= PRETTY_MAX_DEPTH {
+            out.push_str("...");
+            return;
+        }
+        let Some((alias_raw, rest)) = split_once_byte(desc, b'|') else {
+            out.push_str("<unknown>");
+            return;
+        };
+        out.push_str("[Module ");
+        unescape_into(out, trim_bytes(alias_raw));
+        let has_exports = !trim_bytes(rest).is_empty();
+        if !has_exports {
+            out.push_str("] {}");
+            return;
+        }
+        let mark = out.len;
+        out.push_str("] { ");
+        let mut start = 0usize;
+        let mut index = 0usize;
+        let mut first = true;
+        loop {
+            if index == rest.len() || rest[index] == b',' {
+                let part = trim_bytes(&rest[start..index]);
+                if !part.is_empty() {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    match split_once_byte(part, b':') {
+                        Some((name_raw, kind_raw)) => {
+                            let name = trim_bytes(name_raw);
+                            let kind = trim_bytes(kind_raw);
+                            unescape_into(out, name);
+                            out.push_str(": ");
+                            if kind == b"fn" {
+                                out.push_str("[Function: ");
+                                unescape_into(out, name);
+                                out.push_str("]");
+                            } else if kind == b"class" {
+                                out.push_str("[Class: ");
+                                unescape_into(out, name);
+                                out.push_str("]");
+                            } else if kind == b"enum" {
+                                out.push_str("[Enum: ");
+                                unescape_into(out, name);
+                                out.push_str("]");
+                            } else if kind == b"null" {
+                                out.push_str("null");
+                            } else if let Some(value) = kind.strip_prefix(b"int=") {
+                                dec_i64_into(out, parse_i64_dec(value));
+                            } else if let Some(value) = kind.strip_prefix(b"bool=") {
+                                out.push_str(if trim_bytes(value) == b"true" {
+                                    "true"
+                                } else {
+                                    "false"
+                                });
+                            } else if let Some(value) = kind.strip_prefix(b"float=") {
+                                float_into(out, f64::from_bits(parse_u64_dec(value)));
+                            } else if let Some(value) = kind.strip_prefix(b"str=") {
+                                if value.contains(&b'\\') {
+                                    unescape_into(out, value);
+                                } else {
+                                    out.push_lossy(value);
+                                }
+                            } else {
+                                out.push_str("<unknown>");
+                            }
+                        }
+                        None => out.push_str("<unknown>"),
+                    }
+                }
+                if index == rest.len() {
+                    break;
+                }
+                start = index + 1;
+            }
+            index += 1;
+        }
+        if first {
+            out.len = mark;
+            out.push_str("] {}");
+        } else {
+            out.push_str(" }");
+        }
+    }
+
+    fn fmt_enum_ptr(&mut self, out: &mut ByteBuf, ptr: usize, hint: Option<u64>, depth: usize) {
+        if depth >= PRETTY_MAX_DEPTH {
+            out.push_str("...");
+            return;
+        }
+        if self.contains(ptr) {
+            out.push_str("<cycle>");
+            return;
+        }
+        let variant = safe_word(ptr, 16).unwrap_or(0);
+        let enu = match enum_inst_of(ptr) {
+            Some((found, _)) => found,
+            None => hint.unwrap_or(u64::MAX),
+        };
+        self.push_key(ptr);
+        match enum_schema_ptr_of(enu, variant) {
+            None => out.push_str("Unknown"),
+            Some(schema_ptr) => {
+                let desc = str_bytes(schema_ptr as *const u8);
+                let (name_raw, kinds_raw) = match split_once_byte(desc, b':') {
+                    Some((name, kinds)) => (name, Some(kinds)),
+                    None => (&desc[..], None),
+                };
+                out.push_lossy(short_name_of(trim_bytes(name_raw)));
+                if let Some(kinds) = kinds_raw {
+                    out.push_str("(");
+                    let mut start = 0usize;
+                    let mut index = 0usize;
+                    let mut slot_at = 0usize;
+                    loop {
+                        if index == kinds.len() || kinds[index] == b',' {
+                            if slot_at > 0 {
+                                out.push_str(", ");
+                            }
+                            let kind = trim_bytes(&kinds[start..index]);
+                            let (ekind, aux) = field_kind_of(kind);
+                            let slot = safe_word(ptr, 24 + slot_at * 8).unwrap_or(0);
+                            self.fmt_elem(out, ekind, aux, slot, depth + 1);
+                            slot_at += 1;
+                            if index == kinds.len() {
+                                break;
+                            }
+                            start = index + 1;
+                        }
+                        index += 1;
+                    }
+                    out.push_str(")");
+                }
+            }
+        }
+        self.pop_key();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u64) {
+    let tag = tag as u32;
+    let mut out = ByteBuf::new();
+    match tag {
+        TAG_INT => dec_i64_into(&mut out, bits as i64),
+        PRINT_TAG_UINT => dec_u64_into(&mut out, bits),
+        TAG_BOOL => out.push_str(if bits != 0 { "true" } else { "false" }),
+        TAG_FLOAT => float_into(&mut out, f64::from_bits(bits)),
+        TAG_STR => str_payload_into(&mut out, bits as usize),
+        _ => {
+            if bits == 0 {
+                out.push_str("null");
+            } else if let Some(addr) = any_box_addr(bits) {
+                let payload = box_payload(addr);
+                match bits & ANY_BOX_MASK {
+                    ANY_BOX_INT => dec_i64_into(&mut out, payload as i64),
+                    ANY_BOX_BOOL => out.push_str(if payload != 0 { "true" } else { "false" }),
+                    ANY_BOX_FLOAT => float_into(&mut out, f64::from_bits(payload)),
+                    ANY_BOX_STR => str_payload_into(&mut out, payload as usize),
+                    _ => {
+                        let mut walk = PrettyWalk {
+                            stack: [0; 8],
+                            len: 0,
+                        };
+                        walk.fmt_any(&mut out, bits, 0);
+                    }
+                }
+            } else {
+                let mut walk = PrettyWalk {
+                    stack: [0; 8],
+                    len: 0,
+                };
+                walk.fmt_any(&mut out, bits, 0);
+            }
+        }
+    }
+    let _ = unsafe { __rnx_stdout_write_all(out.ptr, out.len as u64) };
+    out.free();
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_alloc(size: u64, align: u64) -> *mut u8 {
     unsafe { alloc_bytes(size as usize, align as usize) }
@@ -389,7 +1217,7 @@ pub unsafe extern "C" fn rnx_heap_track(ptr: u64, kind: u64, aux1: u64, aux2: u6
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_note_array_kind(ptr: u64, kind: u64, aux: u64) {
-    note_array_kind(ptr as *mut u8, kind, aux);
+    note_array_kind_store(ptr as usize, kind, aux);
 }
 
 #[unsafe(no_mangle)]

@@ -16009,3 +16009,258 @@ slice: the `print_val` walker decision pocket (survey before
 coding, following the 10bv pattern), since the symlink question
 is now closed and the other two items are already decided rather
 than open.
+
+## Slice 10ci: wasm path-B print_val walker (decision recorded before code)
+
+Decision first, code second, per the 10bv pattern. No modeled
+rnx pocket is landed: `RtPrettyPlain` (10ac) already models
+these decisions in rnx for the selfhost side, and the wasm
+crate needs the Rust substrate itself, not a second rnx copy.
+The walker is transcribed from the freestanding walker
+(`freestanding_stub.rs` pretty mod, lines 1164-2012, and its
+print_val twin at 2168-2214) onto path-B substrate, not shared
+by inclusion: the freestanding crate has `alloc`, locks, and
+the hosted collections heap, and the wasi crate has none of
+those (no_std, no alloc, raw `alloc_bytes` heap). A transcription
+keeps the freestanding walker untouched.
+
+### Arm map (hosted print_val to path-B substrate)
+
+The entry point keeps the hosted ABI shape the compiler and
+native-c clients already use: `rnx_print_val(bits: u64, tag)` in
+the wasi crate's u64-parameter convention (the tag is masked to
+u32, as hosted). Output goes through `__rnx_stdout_write_all`
+(10ca), which is `fd_write` on fd 1 in this crate. Two tag
+vocabularies meet here and must not be conflated:
+
+- Scalar tag argument (caller ABI). The compiler passes these
+values (`any_box_tag` in `compiler/lir/src/lower/views.rs:4-14`:
+I64/I8 0, Bool 1, F64/F32 2, Str 3, U64 10). Values 0-3 are
+also this crate's own `TAG_INT/TAG_BOOL/TAG_FLOAT/TAG_STR`
+(`heap.rs:22-25`), derived from the wasi source. Value 10 has
+no heap or box meaning on wasm (the wasi `rnx_any_box` maps
+only tags 0-3 to markers and returns the raw payload for any
+other tag, `lib.rs` rnx_any_box); it is accepted only as the
+scalar uint arm the caller ABI defines.
+- Boxed markers (wasm heap vocabulary). `ANY_BOX_INT` 0b001,
+`ANY_BOX_BOOL` 0b010, `ANY_BOX_FLOAT` 0b011, `ANY_BOX_STR`
+0b100 under mask 0b111 (`heap.rs:27-32`), with membership in
+the crate's box registry (`any_box_addr`, `heap.rs:621-627`).
+There is no uint box and no inline scalar encoding on wasm:
+markers 0, 5, 6, 7 are never boxes here, so a word carrying
+one falls to the pretty arm (the hosted default-arm shape,
+with the wasm marker set substituted). Hosted markers 5
+(uint) and 6/7 (str variants) are not borrowed.
+
+Arms, in order:
+
+| Arm | Hosted/FS shape | Path-B substrate | Status |
+| --- | --- | --- | --- |
+| tag 0 int | signed decimal | `dec_i64` text into `__rnx_stdout_write_all` | landed |
+| tag 10 uint | unsigned decimal | caller-ABI scalar arm only (above) | landed |
+| tag 1 bool | bits nonzero | same | landed |
+| tag 2 float | hosted integral `.1` rule, FS plain Display | path-B rule is plain Rust Display: `wasi::format_f64` is `format_args!("{value}")` (wasi.rs:633-639) and `write_value` already prints boxed floats through it (lib.rs:75-78). The walker formats through the same Display rule into its buffer without the 32-byte cap of `format_f64`, so long spellings (subnormals) survive. Integral floats print as `1`, `0`, `-0`; NaN any payload as `NaN`; infinities as `inf`/`-inf` | landed |
+| tag 3 str | null for 0 bits, else lossy string bytes | lossy maximal-subpart through the crate buffer (`push_lossy` shape, as `rnx_print_str` already does here) | landed |
+| default, bits 0 | `null` | same | landed |
+| default, boxed | re-dispatch on `any_box_tag` payload | re-dispatch on the wasm markers above over `box_payload` (heap.rs:637-639): int/bool/float scalars, str box null for a 0 payload else lossy | landed |
+| default, pretty | `pretty_any_colored(bits, 1)` | plain walker (color decision below), depth cap 3, cycle stack, output buffered then one `__rnx_stdout_write_all` call | landed, plain only |
+
+### Pretty walker substrate map (FS walker call to path-B equivalent)
+
+- `any_box_addr` / box payload: `heap::any_box_addr` +
+  `box_payload` (registry-backed, no inline decode; wasm has
+  no inline words). Equivalent.
+- `heap_kind_of`: `heap::heap_kind` over the KINDS registry
+  (`rnx_heap_track` note, `lib.rs:386-388`). Kinds 1-4 are
+  the same numbers (`HEAP_ARRAY/STR/OBJ/ENUM`, heap.rs:34-37).
+  An unrecognized tracked kind answers `<fn>`, as FS does.
+- `arr_len`, `rnx_array_get(ptr, i, 8)`: `arr_len` and
+  `array_get(..., 8)` in heap.rs. Equivalent for len-bounded
+  reads.
+- `array_kind_of`: the wasi `rnx_note_array_kind` is today a
+  no-op stub (heap.rs:660-662 discards its arguments). The
+  walker only uses presence (the stored kind is ignored
+  there), and tracked arrays already arrive via `heap_kind`.
+  Landed as storage in the same entry point (first-wins,
+  like the other note tables) so the fallback arm ports
+  faithfully; no new symbol.
+- `enum_inst_of`: word at offset 8 with bit 63 set gives
+  (enum index, variant at offset 16). Same compiler-emitted
+  layout on wasm; transcribed with a bounds check (below).
+- `rnx_obj_class`: absent on path B. Hosted reads the word
+  at offset 8 (0 when bit 63 is set, the word is a box, or
+  the pointer is not a plausible heap address,
+  collections.rs:4219). Landed here as `rnx_obj_class(addr)`
+  over the same offset-8 word with the box check against
+  this crate's registry and a linear-memory bounds check in
+  place of the hosted address plausibility checks. The
+  walker uses the same helper internally.
+- `type_name_get`: absent on path B. Hosted `rnx_type_name`
+  answers the noted name or `Unknown` (collections.rs:4553).
+  Landed as `rnx_type_name(idx)` over the new type-name
+  table below, same fallback.
+- `gmap_live_ptr` / `gmap_state().snapshot()`: no equivalent.
+  There is no generic-map state on the wasm heap in this
+  crate (no gmap entry points exist in lib.rs at all). The
+  FS `Map`/`Set` arms are therefore not ported: a `Map` or
+  `Set` object renders through the ordinary object arm
+  (fields when noted, else `Name{...}`). Named gap, deferred
+  with the gmap substrate itself; it affects only the pretty
+  rendering of those two class names on wasm.
+- `fmt_float_into`: the path-B Display rule above (this is
+  the FS plain rule by coincidence of substrate, not by
+  import: both crates format with `{value}`, the hosted
+  integral `.1` rule is not applied on either).
+- String building (`String` out): the crate's `ByteBuf`,
+  flushed once through `__rnx_stdout_write_all`. The walker
+  always renders plain (below), so the FS paint helpers take
+  their identity branch throughout and are not transcribed.
+
+Walker shape kept from FS: depth cap 3 (`...` at depth 3 in
+array/obj/enum arms), the ancestor cycle stack (`<cycle>`),
+`fmt_elem` kind dispatch for noted fields and enum payloads
+(field kinds `int/bool/float/str/array/obj/enum:<aux>/any`,
+anything else falls to `fmt_any`; FS has no `uint` field
+kind and neither does this port), namespace rendering from
+the noted descriptor, and the miss fallbacks: untracked word
+with a class index but no noted fields answers `<unknown>`;
+enum with no noted schema answers `Unknown`; object with a
+class index but no noted fields answers `Name{...}` with
+`Unknown` when no type name is noted. One wasm-only guard:
+reads the FS walker would make through an out-of-linear-memory
+word (a garbage `any` word) answer `<unknown>` here instead of
+trapping the guest. Valid words are unaffected; the walker
+keeps the FS/hosted precondition that `bits` is a real any
+word.
+
+### Note registries on path B
+
+Today only `rnx_note_array_kind` exists (as the no-op above);
+`rnx_note_fields/enum/namespace` and `rnx_note_type` are
+absent, although LLVM codegen already calls all four when a
+wasm product with classes is compiled (codegen mem.rs note
+calls), so those products cannot link against this archive
+today. The obj/enum/namespace walker arms need exactly these
+tables, so they land here, mirroring the hosted/FS semantics:
+first-wins inserts (a second note for the same key is
+ignored, matching the hosted caches and the FS BTreeMap
+inserts), null descriptors ignored, namespace descriptors
+without `|` ignored. Storage is four fixed tables over the
+crate heap holding verbatim copies of the descriptor strings
+the compiler emitted (the same texts `pretty_field_desc` and
+`pretty_namespace_desc` produce); the walker parses on each
+render, so setter and walker cannot disagree on encoding.
+The 10bc desc getters (`__rnx_note_fields_desc` and friends)
+are not landed: no wasm consumer reads them (the section
+below records them as deferred), and storing verbatim makes
+the future re-encode a pure read of the same bytes.
+
+Census additions are therefore exactly: `rnx_print_val`,
+`rnx_note_type`, `rnx_note_fields`, `rnx_note_enum`,
+`rnx_note_namespace`, `rnx_obj_class`, `rnx_type_name`
+(the last two are the table getters the walker and codegen
+both name). Zero losses against the 128-symbol 10cg baseline.
+
+### Color decision
+
+Plain only. The FS walker is colorless by construction
+(`pretty_any_colored` forces `color: false`,
+freestanding_stub.rs:1876-1881, and `__rnx_pretty_color_on`
+answers 0), and this port keeps that shape. A preview1 tty
+probe exists in principle (`fd_fdstat_get` filetype 2,
+character device; the import is already declared in wasi.rs
+for `open_rights`), but hosted color is not tty alone: it is
+the env profile ladder plus a cached tty answer (10ah), and
+no PTY host probe is available in this slice's bounds (Node
+preview1 here is a pipe, which would only ever prove the
+plain arm). Colored output on path B is deferred with its
+profile substrate; the documented limit is that wasm
+`print_val` never emits escape codes.
+
+### Probe plan (10cb harness shape)
+
+Guest under `target/10ci-out/` built like the 10cb/10cg probes
+(rustc object for wasm32-unknown-unknown linked with
+`wasm-ld` against the freshly built archive), run on Node
+preview1 with stdout captured by redirect (print_val writes
+fd 1 directly, so the harness compares the whole stdout byte
+stream against the expected matrix adapted from the FS
+print_val test in freestanding_stub.rs:2438): scalar int
+MIN/MAX/edges, uint edges, bool, float spellings under the
+path-B Display rule (integral, subnormal length, NaN
+payloads, infinities, -0), str valid/empty/null/invalid
+lossy, boxed int/bool/float/str including null payload, every
+unboxed marker word reaching the pretty arm, array (empty,
+mixed, self-cycle, depth cap), object (noted fields, unknown
+class miss, unnoted-fields miss), enum (noted schema, unknown
+schema miss), namespace descriptor, `<fn>` unknown-kind arm,
+and the null words. A Deno spot-check runs the same module
+if its node:wasi harness accepts it cheaply.
+
+### Landed and verified
+
+Files: `compiler/runtime/wasi/src/lib.rs` (the walker, the
+note tables, and `rnx_print_val` after `rnx_print_i64`; the
+existing `rnx_note_array_kind` now stores instead of
+discarding), `compiler/runtime/wasi/src/heap.rs` (the no-op
+array-kind stub replaced by a `mem_size` accessor for the
+walker bounds guard), and this section. No shared file with
+the hosted or freestanding runtimes was touched, so hosted is
+unaffected by construction (the wasi crate is a detached
+no_std crate with its own workspace).
+
+Verification, all bounded under `target/10ci-out/` (logs,
+census, and probe kept; the scratch cargo dir removed):
+
+- Build: wasm32 release exit 0 (`logs/wasi-build2.log`,
+  after a formatting-only pass over the new hunks; the crate
+  carries pre-existing rustfmt drift outside them).
+- Census against the 128-symbol 10cg baseline
+  (`target/10cg-out/logs/symbols-after.txt`): exactly the
+  seven additions named above, zero losses
+  (`logs/census-diff.txt`, 128 to 135 defined
+  `rnx_*`/`__rnx_*` names).
+- Probe (Node preview1, stdout captured by redirect): 60
+  cases byte-identical to the expected matrix
+  (`probe/expected.txt`, md5
+  `996213209377a195b24dc9e824c9ca47` for both files). The
+  matrix adapts the FS print_val test shapes: scalar
+  int/uint/bool edges, float spellings under the path-B
+  Display rule (including the 326-byte subnormal and the
+  309-digit 1e308, which pin the uncapped formatting), str
+  null/empty/lossy, boxed arms for every wasm marker
+  including the absent uint box (a raw `u64::MAX` word
+  answers `<unknown>` through the pretty arm instead of
+  trapping), arrays (mixed, empty, self-cycle, shared
+  non-cycle, depth cap), objects (noted fields with type
+  name, unnoted-fields `Unknown{...}`, unknown-class
+  `<unknown>`, self-referential field cycle), enums (noted
+  payload and unit variants, unknown schema), namespace
+  rendering, tracked-string, and the `<fn>` unknown-kind
+  arm. The same module under Deno 2.9.9 (node:wasi) is
+  byte-identical too, which also confirms the plain-only
+  color decision reads the same on that host.
+
+Deferred, named: colored output (profile ladder plus a PTY
+host probe); the `Map`/`Set` pretty arms (no gmap snapshot
+substrate on path B; those classes render as ordinary
+objects here); the 10bc desc getters
+(`__rnx_note_fields_desc`, `__rnx_note_enum_desc`,
+`__rnx_note_namespace_desc`, `__rnx_heap_kind`,
+`__rnx_any_box_addr`) which no wasm consumer reads yet; and
+the `write_value` placeholders behind `rnx_wasi_println`,
+which are a separate entry point from `print_val` and keep
+their `<array>`/`<object>` answers in this slice.
+
+### Remaining wasm items and next slice
+
+After this slice: the path-A clocks (wasm archive cfg fix,
+already proven on a scratch copy in 10bv), chmod (permanent,
+no preview1 import), the gmap substrate that Map/Set pretty
+and any future generic-map product feature on path B would
+need, and the color profile substrate if colored wasm
+output is ever wanted. Recommended next slice: the two
+proven path-A one-liners from 10bv (the `net_recv_array_impl`
+twin and the clock cfg) in one small runtime slice, since
+they unblock the path-A archive that later wasm questions
+build on.
