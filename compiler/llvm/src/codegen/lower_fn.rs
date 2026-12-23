@@ -222,9 +222,14 @@ pub(super) fn build_module_subset<'ctx>(
         }
     };
     let mut foreigns: BTreeMap<(Arc<str>, Arc<str>), FunctionValue<'ctx>> = BTreeMap::new();
-    let mut foreign_renamed: BTreeSet<Arc<str>> = BTreeSet::new();
+    let mut foreign_symbols = BTreeMap::new();
     for f in &lir.foreign {
-        if !used_foreign.contains(&(f.lib.clone(), f.symbol.clone())) {
+        let key = (f.lib.clone(), f.symbol.clone());
+        if !used_foreign.contains(&key) || foreigns.contains_key(&key) {
+            continue;
+        }
+        if let Some(&fv) = foreign_symbols.get(&f.symbol) {
+            foreigns.insert(key, fv);
             continue;
         }
         let i64t = context.i64_type();
@@ -266,16 +271,14 @@ pub(super) fn build_module_subset<'ctx>(
         // External C declaration: default LLVM calling convention is C,
         // linkage external, so the host linker resolves the symbol from -l libs.
         let fv = module.add_function(&f.symbol, cty, None);
-        foreigns.insert((f.lib.clone(), f.symbol.clone()), fv);
+        foreigns.insert(key, fv);
+        foreign_symbols.insert(f.symbol.clone(), fv);
         let colliding = lir
             .functions
             .iter()
             .position(|u| u.asm_export.as_deref().unwrap_or(&u.name) == &*f.symbol);
         match colliding {
-            Some(ui)
-                if lir.functions[ui].asm_export.is_none()
-                    && foreign_renamed.insert(f.symbol.clone()) =>
-            {
+            Some(ui) if lir.functions[ui].asm_export.is_none() => {
                 let user = funcs[&*lir.functions[ui].name];
                 user.as_global_value()
                     .set_name(&format!("{}.__rnx_user", f.symbol));

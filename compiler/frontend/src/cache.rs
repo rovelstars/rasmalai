@@ -304,7 +304,7 @@ pub fn fingerprint_hex(parts: &[&[u8]]) -> String {
     hex_encode(&hasher.finalize())
 }
 
-pub const CACHE_KEY_FORMAT: u32 = 2;
+pub const CACHE_KEY_FORMAT: u32 = 3;
 // Bump by hand whenever lowering or LIR-emission logic changes what a lowered
 // module contains for the same inputs. Old entries simply never hit again
 // because their key differs; no migration is needed.

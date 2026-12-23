@@ -976,6 +976,51 @@ fn llvm_foreign_identity_library_object_defers_symbol_to_libc() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn llvm_duplicate_foreign_aliases_reference_one_object_symbol() {
+    let mut lir = lir_of(
+        "import { fn bridge_probe(): Int as firstProbe } from native \"bridge\"; \
+         fn Main(): Int { unsafe { return firstProbe(); } }",
+    );
+    assert_eq!(lir.foreign.len(), 1);
+    let mut alias = lir.foreign[0].clone();
+    alias.local = "secondProbe".into();
+    lir.foreign.push(alias);
+
+    let bytes = emit_object(&lir, "foreign-aliases", "Main", OptLevel::Dev, None).unwrap();
+    let dir = scratch_dir("foreign-aliases");
+    let path = dir.join("foreign-aliases.o");
+    std::fs::write(&path, bytes).unwrap();
+    let output = ["objdump", "llvm-objdump"]
+        .iter()
+        .find_map(|tool| {
+            std::process::Command::new(tool)
+                .args(["-t", "-r"])
+                .arg(&path)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        })
+        .expect("objdump or llvm-objdump must read the emitted object");
+    let dump = String::from_utf8(output.stdout).unwrap();
+    let undefined: Vec<_> = dump
+        .lines()
+        .filter(|line| line.contains("*UND*"))
+        .filter_map(|line| line.split_whitespace().last())
+        .filter(|name| name.starts_with("bridge_probe"))
+        .collect();
+    assert_eq!(undefined, ["bridge_probe"]);
+    assert!(dump.lines().any(|line| {
+        let mut columns = line.split_whitespace();
+        columns.next();
+        columns.next().is_some_and(|kind| kind.starts_with("R_"))
+            && columns.next().is_some_and(|target| {
+                target.split(['+', '-']).next() == Some("bridge_probe")
+            })
+    }), "{dump}");
+}
+
+#[test]
 fn llvm_foreign_identity_ir_calls_external_declaration() {
     let lir = lir_of(FOREIGN_IDENTITY);
     let ir = release_ir(&lir, "foreign-identity-ir", None).unwrap_or_else(|e| panic!("{e}"));
