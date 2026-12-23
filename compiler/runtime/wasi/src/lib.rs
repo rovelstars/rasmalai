@@ -1978,7 +1978,13 @@ pub extern "C" fn rnx_report_fatal() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_async_reject(_reason: *const u8, _error: i64) -> i64 {
+pub unsafe extern "C" fn rnx_async_reject(reason: u64, _error: i64) -> i64 {
+    if reason != 0 {
+        let copy = alloc_str_bytes(str_bytes(reason as *const u8));
+        if !copy.is_null() {
+            unsafe { PENDING_ERROR = copy as u64 };
+        }
+    }
     1
 }
 
@@ -1992,6 +1998,366 @@ pub unsafe extern "C" fn rnx_error_take_last() -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_error_record_release(_handle: i64) -> i64 {
     0
+}
+
+// Scheduler, sync-cell, and spawn substrate (hosted scheduler.rs and
+// native/sync.rs semantics on one thread). Preview1 has one thread, so
+// hosted shards, owners, and wake slots collapse: every task's owner is
+// the running thread, a signal can only queue work for a later drain on
+// this thread, and ready order is signal order (the hosted seq order
+// for a single owner). Spawn runs its closure to completion inline; the
+// value and outcome tables keep the hosted join shapes. Timers and
+// native futures have no producer here (see __rnx_future_cancel).
+
+const SYNC_CELL_CAP: usize = 8192;
+static mut SYNC_CELLS: [(i64, i64, bool); SYNC_CELL_CAP] = [(0, 0, false); SYNC_CELL_CAP];
+
+fn sync_cell_ptr(id: i64) -> *mut i64 {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SYNC_CELLS) };
+    let mut free_at = None;
+    for entry in table.iter_mut() {
+        if entry.2 {
+            if entry.0 == id {
+                return &mut entry.1;
+            }
+        } else if free_at.is_none() {
+            free_at = Some(entry);
+        }
+    }
+    match free_at {
+        Some(entry) => {
+            entry.0 = id;
+            entry.1 = 0;
+            entry.2 = true;
+            &mut entry.1
+        }
+        None => fail("sync cell table full"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_atomic_get(id: i64) -> i64 {
+    unsafe { sync_cell_ptr(id).read() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_atomic_set(id: i64, val: i64) {
+    unsafe { sync_cell_ptr(id).write(val) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_atomic_fetch_add(id: i64, delta: i64) -> i64 {
+    let cell = sync_cell_ptr(id);
+    let old = unsafe { cell.read() };
+    unsafe { cell.write(old.wrapping_add(delta)) };
+    old
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_atomic_cas(id: i64, expected: i64, new_val: i64) -> bool {
+    let cell = sync_cell_ptr(id);
+    if unsafe { cell.read() } == expected {
+        unsafe { cell.write(new_val) };
+        true
+    } else {
+        false
+    }
+}
+
+// Hosted evict resets the cell and frees its slot. The hosted mutex and
+// condvar removals stay vacuous here: no @std/sync producer exists on
+// this target, so those tables are never populated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sync_evict(id: i64) {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SYNC_CELLS) };
+    for entry in table.iter_mut() {
+        if entry.2 && entry.0 == id {
+            *entry = (0, 0, false);
+            return;
+        }
+    }
+}
+
+const SCHED_TASK_CAP: usize = 1024;
+const SCHED_READY_CAP: usize = 1024;
+static mut SCHED_TASKS: [(i64, u64, bool, bool); SCHED_TASK_CAP] = [(0, 0, false, false); SCHED_TASK_CAP];
+static mut SCHED_READY: [(i64, u64, u64, i64, i64, bool); SCHED_READY_CAP] =
+    [(0, 0, 0, 0, 0, false); SCHED_READY_CAP];
+static mut SCHED_READY_LEN: usize = 0;
+static mut NEXT_SCHED_ID: i64 = 1;
+
+fn sched_next_id() -> i64 {
+    let cell = unsafe { &mut *core::ptr::addr_of_mut!(NEXT_SCHED_ID) };
+    let id = *cell;
+    *cell = id.wrapping_add(1);
+    id
+}
+
+fn sched_ready_len() -> usize {
+    unsafe { core::ptr::addr_of!(SCHED_READY_LEN).read() }
+}
+
+fn sched_register_task(closure: u64, arity3: bool) -> i64 {
+    if closure == 0 {
+        return -1;
+    }
+    unsafe { rnx_retain(closure as *mut u8) };
+    let id = sched_next_id();
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_TASKS) };
+    for entry in table.iter_mut() {
+        if !entry.3 {
+            *entry = (id, closure, arity3, true);
+            return id;
+        }
+    }
+    fail("scheduler task table full");
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_register(closure: u64) -> i64 {
+    sched_register_task(closure, false)
+}
+
+fn sched_signal_task(task: i64, value: u64, err: i64, error: i64) -> i64 {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_TASKS) };
+    let mut found = None;
+    for entry in table.iter_mut() {
+        if entry.3 && entry.0 == task {
+            found = Some(*entry);
+            *entry = (0, 0, false, false);
+            break;
+        }
+    }
+    let Some((_, box_ptr, arity3, _)) = found else {
+        return -1;
+    };
+    unsafe { rnx_any_retain(value) };
+    let len = sched_ready_len();
+    if len >= SCHED_READY_CAP {
+        fail("scheduler ready table full");
+    }
+    let ready = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_READY) };
+    ready[len] = (task, box_ptr, value, err, error, arity3);
+    unsafe { core::ptr::addr_of_mut!(SCHED_READY_LEN).write(len + 1) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_signal(task: i64, value: u64, err: i64) -> i64 {
+    sched_signal_task(task, value, err, 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_signal_error(task: i64, value: u64, err: i64, error: i64) -> i64 {
+    sched_signal_task(task, value, err, error)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_poke() -> i64 {
+    1
+}
+
+fn sched_ready_pop() -> Option<(u64, u64, i64, i64, bool)> {
+    let len = sched_ready_len();
+    if len == 0 {
+        return None;
+    }
+    let ready = unsafe { &mut *core::ptr::addr_of_mut!(SCHED_READY) };
+    let head = ready[0];
+    let mut i = 1usize;
+    while i < len {
+        ready[i - 1] = ready[i];
+        i += 1;
+    }
+    unsafe { core::ptr::addr_of_mut!(SCHED_READY_LEN).write(len - 1) };
+    Some((head.1, head.2, head.3, head.4, head.5))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_drain(max: i64) -> i64 {
+    let mut count = 0i64;
+    while count < max {
+        let Some((box_ptr, value, err, error, with_error)) = sched_ready_pop() else {
+            break;
+        };
+        let argv = [value, err as u64, error as u64];
+        let argc = if with_error { 3 } else { 2 };
+        unsafe {
+            sched_closure_invoke_many(box_ptr as *mut u8, argv.as_ptr(), argc);
+            rnx_closure_release(box_ptr as *mut u8);
+            rnx_any_release(value);
+        }
+        count += 1;
+    }
+    count
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_wait_activity(timeout_ms: i64) -> i64 {
+    if sched_ready_len() > 0 {
+        return 1;
+    }
+    if timeout_ms < 0 {
+        loop {
+            wasi::sleep_nanos(100_000_000);
+            if sched_ready_len() > 0 {
+                return 1;
+            }
+        }
+    }
+    wasi::sleep_nanos(timeout_ms.saturating_mul(1_000_000) as u64);
+    if sched_ready_len() > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+// Native futures are created only by __rnx_future_start, which has no
+// wasi producer, so every id reaching cancel is unknown here and takes
+// the hosted -1 branch.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_future_cancel(_id: i64) -> i64 {
+    -1
+}
+
+const TAG_GENREF: u64 = 9;
+
+fn closure_code_of(fid: u64) -> Option<u64> {
+    let table = unsafe { &*core::ptr::addr_of!(CLOSURE_CODE) };
+    for entry in table.iter() {
+        if entry.2 && entry.0 == fid {
+            return Some(entry.1);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sched_closure_call(code: u64, words: &[u64]) -> u64 {
+    unsafe {
+        match words.len() {
+            0 => {
+                let f: unsafe extern "C" fn() -> u64 = core::mem::transmute(code as usize);
+                f()
+            }
+            1 => {
+                let f: unsafe extern "C" fn(u64) -> u64 = core::mem::transmute(code as usize);
+                f(words[0])
+            }
+            2 => {
+                let f: unsafe extern "C" fn(u64, u64) -> u64 = core::mem::transmute(code as usize);
+                f(words[0], words[1])
+            }
+            3 => {
+                let f: unsafe extern "C" fn(u64, u64, u64) -> u64 = core::mem::transmute(code as usize);
+                f(words[0], words[1], words[2])
+            }
+            4 => {
+                let f: unsafe extern "C" fn(u64, u64, u64, u64) -> u64 = core::mem::transmute(code as usize);
+                f(words[0], words[1], words[2], words[3])
+            }
+            5 => {
+                let f: unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64 =
+                    core::mem::transmute(code as usize);
+                f(words[0], words[1], words[2], words[3], words[4])
+            }
+            6 => {
+                let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+                    core::mem::transmute(code as usize);
+                f(words[0], words[1], words[2], words[3], words[4], words[5])
+            }
+            7 => {
+                let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                    core::mem::transmute(code as usize);
+                f(words[0], words[1], words[2], words[3], words[4], words[5], words[6])
+            }
+            _ => {
+                let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                    core::mem::transmute(code as usize);
+                f(words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+            }
+        }
+    }
+}
+
+fn sched_closure_invoke_many(box_ptr: *mut u8, argv: *const u64, argc: usize) -> u64 {
+    if box_ptr.is_null() {
+        fail("bad closure");
+    }
+    let ncaps = closure_box_ncaps(box_ptr);
+    if ncaps > 0 {
+        let base = CLOSURE_CAPTURE_BASE + (ncaps - 1).wrapping_mul(16);
+        if read_u64(box_ptr, base) == TAG_GENREF
+            && unsafe { rnx_genref_get_borrowed(read_u64(box_ptr, base + 8)) } == 0
+        {
+            return 0;
+        }
+    }
+    if ncaps > 8 {
+        fail("bad closure");
+    }
+    let fid = read_u64(box_ptr, 8);
+    let Some(code) = closure_code_of(fid) else {
+        fail("unknown closure");
+    };
+    if ncaps + argc > 8 {
+        fail("callback has too many arguments and captures");
+    }
+    if argc > 0 && argv.is_null() {
+        fail("callback argument pointer is null");
+    }
+    let mut full = [0u64; 8];
+    if argc > 0 {
+        full[..argc].copy_from_slice(unsafe { core::slice::from_raw_parts(argv, argc) });
+    }
+    for i in 0..ncaps {
+        let base = CLOSURE_CAPTURE_BASE + i.wrapping_mul(16);
+        let mut val = read_u64(box_ptr, base + 8);
+        if read_u64(box_ptr, base) == TAG_GENREF {
+            val = unsafe { rnx_genref_get_borrowed(val) };
+        }
+        full[argc + i] = val;
+    }
+    sched_closure_call(code, &full[..argc + ncaps])
+}
+
+const THREAD_VALUE_CAP: usize = 512;
+static mut THREAD_VALUES: [(i64, u64, bool); THREAD_VALUE_CAP] = [(0, 0, false); THREAD_VALUE_CAP];
+static mut NEXT_THREAD_ID: i64 = 1;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_spawn_closure(box_ptr: *mut u8, ret_tag: u64) -> i64 {
+    if box_ptr.is_null() {
+        return -1;
+    }
+    unsafe { rnx_retain(box_ptr) };
+    let id_cell = unsafe { &mut *core::ptr::addr_of_mut!(NEXT_THREAD_ID) };
+    let id = *id_cell;
+    *id_cell = id.wrapping_add(1);
+    let out = sched_closure_invoke_many(box_ptr, core::ptr::null(), 0);
+    let boxed = unsafe { rnx_any_box(ret_tag, out) };
+    unsafe { rnx_closure_release(box_ptr) };
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(THREAD_VALUES) };
+    let mut slot = None;
+    for entry in table.iter_mut() {
+        if !entry.2 {
+            slot = Some(entry);
+            break;
+        }
+    }
+    match slot {
+        Some(entry) => *entry = (id, boxed, true),
+        None => {
+            let mut i = 1usize;
+            while i < THREAD_VALUE_CAP {
+                table[i - 1] = table[i];
+                i += 1;
+            }
+            table[THREAD_VALUE_CAP - 1] = (id, boxed, true);
+        }
+    }
+    id
 }
 
 static mut PENDING_ERROR: u64 = 0;

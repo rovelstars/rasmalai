@@ -49,6 +49,11 @@ export {
     ArrayIter
 } from "@std/foundation";
 export { Date } from "@std/time";
+export {
+    Promise,
+    PromiseWithResolvers,
+    PromiseResult
+} from "@std/async";
 
 /** Prints the argument values as one line on standard output.
  *
