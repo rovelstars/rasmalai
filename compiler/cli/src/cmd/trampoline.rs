@@ -97,6 +97,8 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_net_listener_close",
     "rnx_dns_lookup_get",
     "rnx_dns_lookup_error",
+    "rnx_net_listener_accept_wait",
+    "rnx_dns_lookup_wait",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";
@@ -672,6 +674,12 @@ mod tests {
                 "{name} import must survive filtering"
             );
         }
+        for name in ["__rnx_reactor_park_accept", "__rnx_reactor_park_dns"] {
+            assert!(
+                out.contains(&format!("fn {name}(")),
+                "{name} import must survive filtering"
+            );
+        }
         for name in [
             "rnx_net_recv_get",
             "rnx_net_recv_array",
@@ -682,6 +690,8 @@ mod tests {
             "rnx_net_listener_close",
             "rnx_dns_lookup_get",
             "rnx_dns_lookup_error",
+            "rnx_net_listener_accept_wait",
+            "rnx_dns_lookup_wait",
         ] {
             assert!(
                 out.contains(&format!("export fn {name}(")),

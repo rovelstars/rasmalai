@@ -53,6 +53,8 @@ __rnx_reactor_cancel_task
 __rnx_reactor_direct_send_buf
 __rnx_reactor_enqueue_bound
 __rnx_reactor_note_error
+__rnx_reactor_park_accept
+__rnx_reactor_park_dns
 __rnx_reactor_pending_fail
 __rnx_reactor_pending_start
 __rnx_reactor_pending_succeed

@@ -2683,6 +2683,25 @@ pub unsafe extern "C" fn __rnx_reactor_table_dns_error(slot: i64) -> *mut u8 {
     alloc_str(&dns_lookup_error(slot))
 }
 
+// Park-on-existing entries: the slot already exists substrate-side
+// (a parked accept slot or a DNS row slot) and only its id crosses
+// this boundary, mirroring the exported wait shapes. Each entry
+// calls the internal wait impl exactly once, never the exported
+// rnx_net_listener_accept_wait / rnx_dns_lookup_wait names: under
+// trampoline weakening those names are wrapper definitions in the
+// same program, so routing through them would recurse wrapper to
+// substrate. The internal impls own the PARK_TIMEOUT re-wait loop;
+// callers must not add a retry of their own.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_park_accept(slot: i64) -> i64 {
+    net_listener_accept_wait(slot)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_park_dns(slot: i64) -> i64 {
+    dns_lookup_wait(slot)
+}
+
 fn set_last_error_forced(inner: &Inner, msg: String) {
     let mut g = inner.last_error.lock().unwrap_or_else(|e| e.into_inner());
     *g = msg;
@@ -5379,5 +5398,76 @@ mod tests {
             native_str(unsafe { __rnx_reactor_table_dns_error(slot3) }),
             "DNS resolution failed"
         );
+    }
+
+    #[test]
+    fn park_existing_accept_and_dns_settle_and_cancel() {
+        let _guard = serial();
+        for bad in [0i64, 1, -1, -7] {
+            assert_eq!(unsafe { __rnx_reactor_park_accept(bad) }, -1, "accept {bad}");
+        }
+        assert_eq!(unsafe { __rnx_reactor_park_dns(-1) }, -1);
+        let r = current_reactor();
+        let bogus = pack_ref(r.id, 999_997);
+        assert_eq!(unsafe { __rnx_reactor_park_accept(bogus) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_park_dns(bogus) }, -1);
+        let slot = dns_lookup_start("127.0.0.1");
+        assert_eq!(unsafe { __rnx_reactor_park_dns(slot) }, 0);
+        assert_eq!(dns_lookup_get(slot), "127.0.0.1");
+        let slot2 = unsafe { __rnx_dns_entry_start() };
+        let parked_dns = std::thread::spawn(move || unsafe { __rnx_reactor_park_dns(slot2) });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot2, alloc_str("127.0.0.1"), std::ptr::null()) },
+            0
+        );
+        assert_eq!(parked_dns.join().unwrap(), 0);
+        assert_eq!(dns_lookup_get(slot2), "127.0.0.1");
+        let slot3 = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(0, slot3, 977_901) }, 0);
+        let cancelled_dns = std::thread::spawn(move || unsafe { __rnx_reactor_park_dns(slot3) });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(977_901) }, 0);
+        assert_eq!(cancelled_dns.join().unwrap(), -4);
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot3, alloc_str("127.0.0.1"), std::ptr::null()) },
+            0
+        );
+        assert_eq!(dns_lookup_get(slot3), "127.0.0.1");
+        let lh = net_listener_bind("127.0.0.1", 0);
+        assert!(lh > 0);
+        let port = net_listener_port(lh);
+        let first = net_listener_accept_start(lh);
+        assert!(first < 0, "expected parked accept, got {first}");
+        let parked_slot = -first;
+        let parked_accept = std::thread::spawn(move || unsafe { __rnx_reactor_park_accept(parked_slot) });
+        std::thread::sleep(Duration::from_millis(100));
+        let ch = net_connect_start("127.0.0.1", port);
+        assert!(ch > 0);
+        assert_eq!(net_connect_wait(ch), 0);
+        let accepted = parked_accept.join().unwrap();
+        assert!(accepted > 0, "accepted={accepted}");
+        assert_eq!(unsafe { __rnx_reactor_park_accept(parked_slot) }, -1);
+        assert_eq!(net_close(ch), 0);
+        assert_eq!(net_close(accepted), 0);
+        assert_eq!(net_listener_close(lh), 0);
+        let lh2 = net_listener_bind("127.0.0.1", 0);
+        assert!(lh2 > 0);
+        let first2 = net_listener_accept_start(lh2);
+        assert!(first2 < 0, "expected parked accept, got {first2}");
+        let parked_slot2 = -first2;
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(1, parked_slot2, 977_902) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(977_902) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_park_accept(parked_slot2) }, -4);
+        assert_eq!(net_listener_close(lh2), 0);
+        let lh3 = net_listener_bind("127.0.0.1", 0);
+        assert!(lh3 > 0);
+        let first3 = net_listener_accept_start(lh3);
+        assert!(first3 < 0, "expected parked accept, got {first3}");
+        let parked_slot3 = -first3;
+        let closed_accept = std::thread::spawn(move || unsafe { __rnx_reactor_park_accept(parked_slot3) });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(net_listener_close(lh3), 0);
+        assert_eq!(closed_accept.join().unwrap(), -1);
     }
 }

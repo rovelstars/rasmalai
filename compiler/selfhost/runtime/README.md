@@ -14671,3 +14671,173 @@ small substrate park entry in the submit_park shape,
 or the poll-driver survey (poll_step/process_pending
 over epoll foreign declarations) that the remaining
 wait and bind classes all ride on.
+
+## Slice 10br: parked waits over park-existing substrate
+
+Survey of the two remaining `reactor-request` records
+against `reactor.rs` (the internal impls), `native/net.rs`
+(the exported shapes), and the stdlib net surface. Both
+waits already take a plain slot id, not a handle and not
+a pointer: the id space is packed (`pack_ref`, slot ids
+from 2) and no slot pointer crosses the C boundary today.
+
+- `dns_lookup_wait(slot_id)` resolves the reactor from
+  the packed id, ensures the reactor thread, clones the
+  `Arc<OpSlot>` out of the DNS row (`conn.dns[slot_id]`),
+  and parks on it with `Op::Dns` and `PARK_TIMEOUT`. A
+  missing row or a poisoned conn lock answers -1. The
+  row stays in the table while parked (only the DNS get
+  and error reads remove it), so `cancel_task_on` finds the slot
+  by task in its DNS scan at any point during the park
+  and settles it -4. The wait binds no task itself; a
+  task arrives only through `bind_dns` before the wait.
+- `net_listener_accept_wait(slot_id)` goes through
+  `parked_wait`: the caller passes the positive parked
+  id (the stdlib negates the `-slot_id` encoding from
+  `accept_start` before calling), ids at or below 1
+  answer -1, and the entry is removed from
+  `parked_slots` before parking, so a second wait on
+  the same slot answers -1 even while the first is
+  parked. It then parks with `Op::Accept` and
+  `PARK_TIMEOUT` on the queued request's slot. Because
+  the parked entry is removed up front, a task cancel
+  that lands after the wait starts is found only while
+  the Accept request is still in the by-handle queue;
+  once the reactor moves it to the parked-accepts queue
+  the cancel scan no longer sees it, and the park ends
+  by readiness, by listener close (-1 through the
+  queued completes), or not at all. A cancel that lands
+  before the wait (the `bind_existing` kind 1 shape)
+  settles -4 deterministically. This asymmetry is the
+  internal semantics, kept as is.
+- `park_timeout` returns the slot result when done and
+  otherwise re-waits the full timeout (5 s) and loops:
+  there is no elapsed or timeout return, and neither
+  wait takes a `timeout_ms` argument or registers a
+  deadline, so no -3 arm exists for these two waits.
+  Poison on the slot lock answers -1. `complete` on a
+  cancelled slot rewrites the result to -4 (first
+  completion wins); `cancel` marks done with -4 and
+  notifies the condvar waiters.
+
+### Landed shape
+
+Substrate (`compiler/runtime`, +2 exports, each with a
+wasm twin in `reactor_wasm.rs` and a freestanding twin
+in `native/freestanding_stub.rs`, registered in
+`host_exports.txt`): `__rnx_reactor_park_accept(slot)`
+and `__rnx_reactor_park_dns(slot)`. Each entry calls
+its internal impl exactly once (`net_listener_accept_wait`
+through `parked_wait`, `dns_lookup_wait`) and never an
+exported covered name, so weakening cannot recurse
+wrapper to substrate (the 10bp audit: the only textual
+callers of the two exported wait names in
+`compiler/runtime/src` are their own `native/net.rs`
+definitions and the interpreter dispatch table). One
+generic park-existing entry was considered and dropped:
+the two impls differ in lookup (parked-slot removal vs
+DNS row clone), invalid arms, and cancel observability,
+and the landed wrappers are one-argument forwards, so a
+kind dispatch would only add an error arm neither body
+has. One new Rust test
+(`park_existing_accept_and_dns_settle_and_cancel`):
+invalid ids (0, 1, negative, bogus packed) answer -1
+with no panic; DNS submit-then-park and park-then-
+complete on a spawned thread both settle 0 with the ip
+row intact; a DNS task cancelled while the park thread
+is parked settles -4 and the late completion still
+lands the ip; a parked accept settles with a live
+handle when the client connects while its thread is
+parked, a second wait on the consumed slot answers -1,
+a task cancelled before the accept wait settles -4,
+and a listener close during the park settles -1.
+
+Wrappers (`trampoline_lowering.rnx`, +2 imports and
+exports): `rnx_net_listener_accept_wait(slot)` and
+`rnx_dns_lookup_wait(slot)` each make exactly one
+substrate call and return it. There is no wrapper-side
+retry: the substrate re-wait loop owns parking, and a
+second call would change observable semantics (the
+accept arm would answer -1 on the removed slot; the
+DNS arm would re-park on a settled slot).
+
+### Probe and cli verdicts
+
+Mixed-link probe (`target/10br-out/probe/main.rnx`,
+raw native-import product, loopback, stock and
+`--trampoline-archive` builds from the rebuilt cli
+binary copied stable before probing): byte-identical,
+exit 42 both, no ephemeral ports printed. Arms:
+invalid waits (-1 for accept 0, 1, and -7; DNS -1 and
+0); a parked accept (bind, accept_start parked,
+connect, accept_wait) lands a handle and a second wait
+on the slot answers -1, then client-to-accepted and
+accepted-to-client single bytes round-trip (65 and
+66); an accept slot bound and cancelled before its
+wait settles -4; DNS submit-then-park settles 0 twice
+(the row survives the wait) with the 9-byte ip and an
+empty second get; a DNS entry completed before its
+wait settles 0; a DNS slot bound and cancelled before
+its wait settles -4 with the late completion still
+landing the 9-byte ip; a DNS entry failed with an
+8-byte error text settles -1 and the error read starts
+with its first byte. Fd counts: start 6, end 10,
+delta 4 in both builds. No timeout arm is probed,
+because neither wait has one (above); the re-wait loop
+itself is pinned by the existing
+`park_timeout_rewaits_past_deadline` Rust test. nm on
+the trampoline probe product shows both covered names
+defined once (T), both park entries T from the
+substrate archive, and the wrapper impls calling the
+park entries directly; nm on the newest
+`libruntime_native.a` shows both park entries T.
+
+Cli: the two symbols join `LOWERING_COVERED` (78 to
+80) with the probe green. The filter test asserts the
+two `__rnx_reactor_park_*` imports and the two exports
+survive filtering. The reactor-bind integration test
+already drives both waits (parked accept round trip,
+DNS slot wait) in stock and trampoline builds with
+identical stdout; it now also asserts both defined
+once. Targeted tiers: runtime named tests 9 passed
+(the new test, `park_timeout_rewaits_past_deadline`,
+`bind_existing_dns_and_parked_slot_settle_and_cancel`,
+`table_getters_preserve_peek_take_and_row_removal`,
+`host_exports_match_runtime_source`,
+`listener_accept_parked_wakes_on_connect`,
+`blocked_accept_parks_until_listener_readable`,
+`dns_entry_start_complete_cancel_and_row_removal_lifecycle`,
+`submit_park_settles_via_readiness_and_write`);
+selfhost `reactorBind` 18, `loweringNet` 10,
+`loweringDns` 2 pass on the stable binary; cli
+`test(trampoline)` 22/22. `rnx fmt --check` is clean
+on the wrapper file; the rustfmt diffs over the
+touched Rust files are the pre-existing file-wide
+drift (reactor.rs and the freestanding module indent),
+with no diff in the new hunks.
+
+Accepted limits, named: the accept cancel-during-park
+race described above is internal behavior, not
+changed here (the deterministic arms are cancel
+before the wait, readiness settle, and listener-close
+-1); neither wait has a caller timeout, so a quiet
+listener or a stuck resolver parks until settle or
+listener close; JIT and interpreter dispatch keep the
+Rust wait impls (linked products only, as before).
+
+Stage B remaining after 10br: accept, handshake, and
+the TLS binds stay permanent substrate
+(try_accept/try_tls execution, rustls); the poll
+driver that settles every queued slot
+(`poll_step`/`process_pending`/`try_request`) stays
+Rust, and with it the reactor thread; the
+`reactor-request` class in `RtTrampolineMap` is now
+fully covered (6 of 6). Everything else classified
+before this slice keeps its verdict.
+
+Recommended next slice: the poll-driver survey
+(`poll_step`/`process_pending`/`try_request` over
+epoll foreign declarations), the last substrate class
+every remaining bind and wait shape rides on, or the
+accept bind over a listener-row substrate entry if
+the parent prefers closing the bind class first.

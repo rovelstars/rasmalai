@@ -475,6 +475,16 @@ pub unsafe extern "C" fn __rnx_reactor_table_dns_error(_slot: i64) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_park_accept(_slot: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_park_dns(_slot: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_reactor_adopt_fd(_fd: i64, _kind: i64) -> i64 {
     -1
 }

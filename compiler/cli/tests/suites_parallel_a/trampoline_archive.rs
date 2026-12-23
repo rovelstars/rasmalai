@@ -463,6 +463,8 @@ fn trampoline_archive_reactor_bind_matches_stock_and_defines_once() {
         "rnx_net_listener_close",
         "rnx_dns_lookup_get",
         "rnx_dns_lookup_error",
+        "rnx_net_listener_accept_wait",
+        "rnx_dns_lookup_wait",
     ] {
         assert_eq!(defined_once(&nm, symbol), 1, "{symbol} defined once");
     }
