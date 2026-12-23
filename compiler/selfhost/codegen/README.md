@@ -582,10 +582,35 @@ ELF `section` and power-of-two `align` are honored.
    release-old. Both traces match stock exactly. A catch inside the
    body that rejoins the latch stays loud: its checked-result
    discard in the cyclic success block traces short of stock from
-   the second iteration. A checked call before the store stays loud
-   too: the store block is then the checked-success block, whose
-   predecessor has no acyclic entry to the loop, and its
-   checked-move copy stays unplanned. A failure that escapes the
+   the second iteration. Stock traces for a pure checked discard in
+   a cyclic success block release once per iteration, so the
+   shortfall is in the emitter's store-shape admission, which the
+   re-entry proof above keeps loud; discard planning is unchanged.
+
+   A checked call before the store also admits when the store sits
+   one instruction after the fresh-move `Copy` in an exclusive
+   checked-success block inside the loop. The block's sole
+   predecessor must end with the planned checked call and branch
+   here on success (its `BrErr` error local matches the call), and
+   a swept non-local release of the source after the store in the
+   same block clears the slot before the latch, so the next
+   iteration's move overwrites a cleared slot. The predecessor is
+   reached only through the cycle, so the loop entry proof admits
+   it when the single receiver write is acyclic and dominates the
+   predecessor (with dominance of the store block by the
+   predecessor already required): every path to the store then
+   passes that one write exactly once before the loop. The error
+   edge proof is unchanged. The
+   `arc_field_store_loop_checked_before_fail1`,
+   `arc_field_store_loop_checked_before_fail2` and
+   `arc_field_store_loop_checked_before_ok2iter` cases cover a
+   failure on the first iteration (field still null at the catch),
+   a failure on the second (the first value still published at the
+   catch), and two successful iterations. All three traces match
+   stock exactly. A receiver written inside the loop stays loud:
+   the write block is in a cycle, so a holder created per iteration
+   does not admit even when its release sits in the success block
+   after the store. A failure that escapes the
    function through a `Throw` catch block stays loud: the checked
    object result has no proven move or discard on that edge.
 

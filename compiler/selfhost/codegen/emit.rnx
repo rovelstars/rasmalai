@@ -3338,8 +3338,8 @@ class Emitter {
         return false;
     }
 
-    // A loop-body store block may sit in a cycle only behind a dominating header entered from outside the cycle, with no receiver release in the body or any ancestor; the first execution then releases a null old field and later executions release the previous iteration's share.
-    fn loopStoreProven(f: Function, bi: Int, obj: Int, value: Int, dom: DominatorTree): Bool {
+    // A loop-body store block may sit in a cycle only behind a dominating header entered from outside the cycle or reached only through the cycle behind the single dominating acyclic receiver write, with no receiver release in the body or any ancestor; the first execution then releases a null old field and later executions release the previous iteration's share.
+    fn loopStoreProven(f: Function, bi: Int, obj: Int, value: Int, writeBlock: Int, dom: DominatorTree): Bool {
         let header = -1;
         let b = 0;
         while b < f.blocks.length() {
@@ -3370,7 +3370,10 @@ class Emitter {
             b = b + 1;
         }
         if !enters {
-            return false;
+            // The single acyclic receiver write dominating the predecessor proves it ran exactly once before the loop, even when the predecessor is reached only through the cycle.
+            if writeBlock < 0 || this.blockInCycle(f, writeBlock) || !dom.dominates(writeBlock, header) {
+                return false;
+            }
         }
         let ancestors = this.blockAncestors(f, bi);
         b = 0;
@@ -3557,15 +3560,105 @@ class Emitter {
         if !dom.dominates(writeBlock, bi) {
             return -1;
         }
-        if inCycle && !this.loopStoreProven(f, bi, obj, value, dom) {
+        if inCycle && !this.loopStoreProven(f, bi, obj, value, writeBlock, dom) {
             return -1;
         }
         return writeBlock;
     }
 
+    // A store one instruction after the checked-move Copy in an exclusive success block: the sole predecessor ends with the planned checked Call and branches here on success, and a swept release of the source in this block clears the slot before any re-entry.
+    fn checkedSuccessStoreProven(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, value: Int): Bool {
+        if bi <= 0 || ii != 1 {
+            return false;
+        }
+        let copyPlan = plans[bi][ii - 1];
+        if copyPlan != ARC_MOVE && copyPlan != ARC_OVERWRITE {
+            return false;
+        }
+        let instrs = f.blocks[bi].instrs;
+        switch instrs[ii - 1] {
+            case.Copy(_, dst, _):
+            if dst != value {
+                return false;
+            }
+            pass;
+            default:
+            return false;
+        }
+        let released = false;
+        let j = ii + 1;
+        while j < instrs.length() {
+            switch instrs[j] {
+                case.Release(_, slotId, local):
+                if slotId == value && !local {
+                    released = true;
+                }
+                pass;
+                default:
+                pass;
+            }
+            j = j + 1;
+        }
+        if !released {
+            return false;
+        }
+        let pred = -1;
+        let incoming = 0;
+        let b = 0;
+        while b < f.blocks.length() {
+            let targets = termTargets(f.blocks[b].term);
+            let t = 0;
+            while t < targets.length() {
+                if targets[t] == bi {
+                    incoming = incoming + 1;
+                    pred = b;
+                }
+                t = t + 1;
+            }
+            b = b + 1;
+        }
+        if incoming != 1 || pred < 0 {
+            return false;
+        }
+        let pblock = f.blocks[pred];
+        if pblock.instrs.length() == 0 || plans[pred][pblock.instrs.length() - 1] != ARC_CALL {
+            return false;
+        }
+        switch pblock.term {
+            case.BrErr(_, actual, catchBb, _, nextBb, _):
+            if nextBb != bi || catchBb < 0 || catchBb >= f.blocks.length() || catchBb == bi {
+                return false;
+            }
+            switch pblock.instrs[pblock.instrs.length() - 1] {
+                case.Call(cd):
+                if cd.dsts.length() != 1 || callErrLocal(cd) != actual {
+                    return false;
+                }
+                switch instrs[ii - 1] {
+                    case.Copy(_, dst2, src2):
+                    if dst2 != value || src2 != cd.dsts[0] {
+                        return false;
+                    }
+                    pass;
+                    default:
+                    return false;
+                }
+                pass;
+                default:
+                return false;
+            }
+            pass;
+            default:
+            return false;
+        }
+        return true;
+    }
+
     fn planFreshFieldStore(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int, field: Int, value: Int): Void {
         let plan = plans[bi];
-        if ii < 2 || plan[ii - 1] != ARC_MOVE || plan[ii - 2] != ARC_CALL ||
+        let sameBlock = ii >= 2 && plan[ii - 1] == ARC_MOVE && plan[ii - 2] == ARC_CALL;
+        let crossBlock = bi > 0 && ii == 1 && this.checkedSuccessStoreProven(f, plans, bi, ii, value);
+        if (!sameBlock && !crossBlock) ||
         obj < f.params.length() || obj >= f.locals.length() || value < 0 || value >= f.locals.length() ||
         !this.ownsObjectLocal(value) ||
         (bi == 0 && !this.receiverUnescapedBeforeStore(f, ii, obj)) {
