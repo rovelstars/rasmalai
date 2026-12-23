@@ -210,6 +210,51 @@ pub unsafe extern "C" fn __rnx_reactor_bind_existing(_kind: i64, _id: i64, _task
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_recv_get(_handle: i64, _idx: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_recv_array(_handle: i64, _n: i64) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_close(_handle: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_error_text(_handle: i64) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_take_error(_handle: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_listener_port(_handle: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_listener_close(_handle: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_dns_get(_slot: i64) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_dns_error(_slot: i64) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_reactor_adopt_fd(_fd: i64, _kind: i64) -> i64 {
     -1
 }

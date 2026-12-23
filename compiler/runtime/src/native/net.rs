@@ -48,20 +48,7 @@ pub unsafe extern "C" fn rnx_net_send_buf(handle: i64, arr: *const u8) -> i64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_net_recv_array(handle: i64, n: i64) -> *mut u8 {
-    use super::collections::{arr_data, arr_write, rnx_array_new};
-    let bytes = reactor::net_recv_take(handle, n);
-    let out = unsafe { rnx_array_new(bytes.len(), 8) };
-    if out.is_null() {
-        return out;
-    }
-    let data = arr_data(out);
-    if !data.is_null() {
-        for (i, b) in bytes.iter().enumerate() {
-            unsafe { (data.add(i * 8) as *mut i64).write_unaligned(*b as i64) };
-        }
-    }
-    arr_write(out, bytes.len(), bytes.len(), data);
-    out
+    reactor::net_recv_array_impl(handle, n)
 }
 
 #[unsafe(no_mangle)]

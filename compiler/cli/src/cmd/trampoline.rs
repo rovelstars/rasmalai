@@ -88,6 +88,15 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_net_recv_or_wait",
     "rnx_net_send_or_wait",
     "rnx_net_send_buf",
+    "rnx_net_recv_get",
+    "rnx_net_recv_array",
+    "rnx_net_close",
+    "rnx_net_error_text",
+    "rnx_net_take_error",
+    "rnx_net_listener_port",
+    "rnx_net_listener_close",
+    "rnx_dns_lookup_get",
+    "rnx_dns_lookup_error",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";
@@ -645,6 +654,38 @@ mod tests {
             assert!(
                 out.contains(&format!("fn {name}(")),
                 "{name} import must survive filtering"
+            );
+        }
+        for name in [
+            "__rnx_reactor_table_recv_get",
+            "__rnx_reactor_table_recv_array",
+            "__rnx_reactor_table_close",
+            "__rnx_reactor_table_error_text",
+            "__rnx_reactor_table_take_error",
+            "__rnx_reactor_table_listener_port",
+            "__rnx_reactor_table_listener_close",
+            "__rnx_reactor_table_dns_get",
+            "__rnx_reactor_table_dns_error",
+        ] {
+            assert!(
+                out.contains(&format!("fn {name}(")),
+                "{name} import must survive filtering"
+            );
+        }
+        for name in [
+            "rnx_net_recv_get",
+            "rnx_net_recv_array",
+            "rnx_net_close",
+            "rnx_net_error_text",
+            "rnx_net_take_error",
+            "rnx_net_listener_port",
+            "rnx_net_listener_close",
+            "rnx_dns_lookup_get",
+            "rnx_dns_lookup_error",
+        ] {
+            assert!(
+                out.contains(&format!("export fn {name}(")),
+                "{name} must survive filtering"
             );
         }
         // bind_dns is covered now that substrate

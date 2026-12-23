@@ -1,4 +1,4 @@
-use super::collections::{bytes_len_impl, bytes_state};
+use super::collections::{arr_data, arr_write, bytes_len_impl, bytes_state, rnx_array_new};
 use super::common::{IntHashMap, IntHashSet, alloc_str, native_str};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -1926,6 +1926,22 @@ pub fn net_recv_take(handle: i64, n: i64) -> Vec<u8> {
     entry.read_buf[..take].to_vec()
 }
 
+pub(crate) fn net_recv_array_impl(handle: i64, n: i64) -> *mut u8 {
+    let bytes = net_recv_take(handle, n);
+    let out = unsafe { rnx_array_new(bytes.len(), 8) };
+    if out.is_null() {
+        return out;
+    }
+    let data = arr_data(out);
+    if !data.is_null() {
+        for (i, b) in bytes.iter().enumerate() {
+            unsafe { (data.add(i * 8) as *mut i64).write_unaligned(*b as i64) };
+        }
+    }
+    arr_write(out, bytes.len(), bytes.len(), data);
+    out
+}
+
 pub fn net_recv_get(handle: i64, idx: i64) -> i64 {
     let r = reactor_for_ref(handle);
     let Some(entry_arc) = table_entry(&r.inner, handle) else { return -1 };
@@ -2616,6 +2632,55 @@ pub unsafe extern "C" fn __rnx_reactor_bind_existing(kind: i64, id: i64, task: i
         1 => bind_slot_task(id, task),
         _ => -1,
     }
+}
+
+// The table getters call the internal impls above, never the exported
+// rnx_net_*/rnx_dns_* names: under trampoline weakening those names are
+// wrapper definitions in the same program, so routing through them would
+// recurse wrapper to substrate. Each getter runs its impl exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_recv_get(handle: i64, idx: i64) -> i64 {
+    net_recv_get(handle, idx)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_recv_array(handle: i64, n: i64) -> *mut u8 {
+    net_recv_array_impl(handle, n)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_close(handle: i64) -> i64 {
+    net_close(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_error_text(handle: i64) -> *mut u8 {
+    alloc_str(&net_error_text(handle))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_take_error(handle: i64) -> i64 {
+    net_take_error(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_listener_port(handle: i64) -> i64 {
+    net_listener_port(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_listener_close(handle: i64) -> i64 {
+    net_listener_close(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_dns_get(slot: i64) -> *mut u8 {
+    alloc_str(&dns_lookup_get(slot))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_table_dns_error(slot: i64) -> *mut u8 {
+    alloc_str(&dns_lookup_error(slot))
 }
 
 fn set_last_error_forced(inner: &Inner, msg: String) {
@@ -5241,5 +5306,78 @@ mod tests {
         assert_eq!(unsafe { __rnx_reactor_cancel_task(977_804) }, 0);
         assert_eq!(net_listener_accept_wait(parked_slot2), -4);
         assert_eq!(net_listener_close(lh2), 0);
+    }
+
+    #[test]
+    fn table_getters_preserve_peek_take_and_row_removal() {
+        use crate::native::collections::{arr_data, arr_len};
+        use std::io::Write as _;
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        assert_eq!(unsafe { __rnx_reactor_table_take_error(handle) }, 0);
+        server.write_all(b"hi").unwrap();
+        assert_eq!(net_recv_or_wait(handle, 2), 2);
+        assert_eq!(unsafe { __rnx_reactor_table_recv_get(handle, 0) }, b'h' as i64);
+        assert_eq!(unsafe { __rnx_reactor_table_recv_get(handle, 1) }, b'i' as i64);
+        assert_eq!(unsafe { __rnx_reactor_table_recv_get(handle, 2) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_table_recv_get(handle, -1) }, -1);
+        for n in [2i64, 2, 0, -3] {
+            let arr = unsafe { __rnx_reactor_table_recv_array(handle, n) };
+            assert!(!arr.is_null());
+            let want = if n <= 0 { 0 } else { 2 };
+            assert_eq!(arr_len(arr), want);
+            if want == 2 {
+                let data = arr_data(arr);
+                assert_eq!(unsafe { (data as *const i64).read_unaligned() }, b'h' as i64);
+                assert_eq!(unsafe { (data.add(8) as *const i64).read_unaligned() }, b'i' as i64);
+            }
+        }
+        let pending = unsafe { __rnx_reactor_pending_start() };
+        assert_eq!(
+            unsafe { __rnx_reactor_pending_fail(pending, alloc_str("pending boom")) },
+            0
+        );
+        assert_eq!(
+            native_str(unsafe { __rnx_reactor_table_error_text(pending) }),
+            "pending boom"
+        );
+        assert_eq!(native_str(unsafe { __rnx_reactor_table_error_text(pending) }), "");
+        assert_eq!(unsafe { __rnx_reactor_note_error(alloc_str("last boom")) }, 0);
+        assert_eq!(native_str(unsafe { __rnx_reactor_table_error_text(-1) }), "last boom");
+        assert_eq!(native_str(unsafe { __rnx_reactor_table_error_text(-1) }), "");
+        let lh = net_listener_bind("127.0.0.1", 0);
+        assert!(lh > 0);
+        let port = unsafe { __rnx_reactor_table_listener_port(lh) };
+        assert!(port > 0);
+        assert_eq!(port, net_listener_port(lh));
+        assert_eq!(unsafe { __rnx_reactor_table_close(handle) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_table_close(handle) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_table_recv_get(handle, 0) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_table_listener_close(lh) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_table_listener_close(lh) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_table_listener_port(lh) }, -1);
+        let slot = dns_lookup_start("127.0.0.1");
+        assert_eq!(native_str(unsafe { __rnx_reactor_table_dns_get(slot) }), "127.0.0.1");
+        assert_eq!(native_str(unsafe { __rnx_reactor_table_dns_get(slot) }), "");
+        let slot2 = dns_lookup_start("127.0.0.1");
+        assert_eq!(
+            native_str(unsafe { __rnx_reactor_table_dns_error(slot2) }),
+            "DNS resolution failed"
+        );
+        assert_eq!(
+            native_str(unsafe { __rnx_reactor_table_dns_error(slot2) }),
+            "DNS resolution failed"
+        );
+        let slot3 = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot3, std::ptr::null(), alloc_str("dns boom")) },
+            0
+        );
+        assert_eq!(native_str(unsafe { __rnx_reactor_table_dns_error(slot3) }), "dns boom");
+        assert_eq!(
+            native_str(unsafe { __rnx_reactor_table_dns_error(slot3) }),
+            "DNS resolution failed"
+        );
     }
 }

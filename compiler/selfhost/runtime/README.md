@@ -14482,3 +14482,192 @@ arms as the probe gate; or, if the parent prefers
 closing the bind class first, the one-line substrate
 bind_dns internalization (bind_existing kind 0 calling
 the impl directly) followed by covering bind_dns here.
+(The bind_dns internalization landed at HEAD 7b751bf1
+and bind_dns is covered; this slice is the table reads.)
+
+## Slice 10bq: reactor-table 9 reads over accessor substrate
+
+Survey of the nine `reactor-table-*` records (the 10an
+row, the 10bm decisions) against `native/net.rs` (the
+exported `rnx_net_*`/`rnx_dns_*` entries), `reactor.rs`
+(the internal impls and the `Inner` tables), and
+`host_exports.txt`. Every body is a direct read or
+removal on Rust-owned state a wrapper cannot see:
+the socket table (`read_buf`, `error`, `closed`, the
+stream), the listener table, the DNS slot table, the
+pending-DNS rows, and the last-error slot. There is no
+direct-wrapper case: no body is already thin over an
+exported substrate entry (the one exported entry the
+trampoline already consumed, `rnx_net_error_text` for
+the last-error take in the resolve helper, is itself
+one of the nine and is covered here). Exact internal
+semantics, verified in the Rust text:
+
+- `net_recv_get` peeks `read_buf[idx]` under the entry
+  lock (missing/closed/poison all answer -1; a negative
+  index wraps to a huge usize and misses).
+- `net_recv_take` (behind `rnx_net_recv_array`) copies
+  the `read_buf` prefix of length clamped `n` without
+  draining it: repeated takes return the same bytes
+  until the next Read execution replaces the buffer.
+  The 10bm no-drain arm is the real semantics, not a
+  sim artifact. The array is then built substrate-side
+  (`rnx_array_new(len, 8)`, i64 slots, `arr_write`).
+- `net_take_error` consumes the stream error
+  (`TcpStream::take_error` under the entry and stream
+  locks; missing/closed/poison answer -1) and on error
+  writes `connect failed: {e}` into the entry error
+  slot and answers the raw OS code (or -2).
+- `net_error_text` is take-once at three levels: the
+  entry error (`mem::take`), then the pending-DNS row
+  (`mem::take` on `Some(msg)`), then, for a negative
+  handle, the reactor last-error slot. A second read
+  answers empty.
+- `net_close` removes the table row first, then
+  flushes, deregisters, marks closed, completes every
+  queued slot for the handle at -1, and clears the
+  token; a missing row also drops any pending-DNS row
+  and answers -1. `net_listener_close` removes the
+  listener row, deregisters, completes queued and
+  parked slots at -1, and clears the token.
+- `net_listener_port` peeks `local_addr().port()`
+  under the conn lock (-1 when missing, closed, or
+  poisoned).
+- `dns_lookup_get` and `dns_lookup_error` both remove
+  the DNS row under the conn lock (poison answers the
+  same as missing): get answers the ip or empty,
+  error answers the err or `DNS resolution failed`.
+
+### Landed shape
+
+Substrate (`compiler/runtime`, +9 exports, each with
+a wasm twin in `reactor_wasm.rs` and a freestanding
+twin in `native/freestanding_stub.rs`, registered in
+`host_exports.txt`): `__rnx_reactor_table_recv_get`,
+`__rnx_reactor_table_recv_array`,
+`__rnx_reactor_table_close`,
+`__rnx_reactor_table_error_text`,
+`__rnx_reactor_table_take_error`,
+`__rnx_reactor_table_listener_port`,
+`__rnx_reactor_table_listener_close`,
+`__rnx_reactor_table_dns_get`, and
+`__rnx_reactor_table_dns_error`. Each getter calls
+the internal impl exactly once (`net_recv_get`,
+`net_recv_array_impl`, `net_close`, `net_error_text`,
+`net_take_error`, `net_listener_port`,
+`net_listener_close`, `dns_lookup_get`,
+`dns_lookup_error`) and never an exported covered
+name, so weakening cannot recurse wrapper to
+substrate (the 10bp audit: the only textual callers
+of the nine exported names in `compiler/runtime/src`
+are their own definitions). The array builder was
+extracted from `net.rs` to `net_recv_array_impl` in
+`reactor.rs` so the export and the getter share it;
+poison arms are the impls' own, identical by
+construction. One new Rust test
+(`table_getters_preserve_peek_take_and_row_removal`)
+plants state through the landed substrate paths
+(loopback pair and recv, pending start/fail, note
+error, listener bind, DNS start/complete) and asserts
+the getter truth for all nine, including repeated
+recv takes, take-once texts, and row-removal seconds.
+
+Wrappers (`trampoline_lowering.rnx`, +9 exports plus
+one copy helper): each export calls its getter
+exactly once, with no retry: the destructive reads
+(error_text, DNS get/error, take_error, both closes)
+cannot double-take because there is no second call
+on any path. The three text wrappers copy the
+getter's substrate string into a fresh substrate
+string wrapper-side (`rnx_string_from_utf8` over the
+getter bytes) and free the getter string, so the
+returned string is wrapper-produced; the i64 and
+array wrappers return the getter result directly
+(the array shape stays substrate-built, as in the
+Rust export). The resolve helper's last-error read
+now calls this file's own `rnx_net_error_text`
+export (the import is removed), which reaches the
+getter once: no recursion.
+
+### Probe and cli verdicts
+
+Mixed-link probe (`target/10bq-out/probe/main.rnx`,
+raw native-import product, loopback, stock and
+`--trampoline-archive` builds from the rebuilt stable
+binary, `--debug` both): byte-identical, exit 42
+both, no ephemeral ports printed. Arms: listener
+port peek repeats equal; recv get peeks (65, -1 for
+index 1 and for -1, repeat 65); recv array takes
+twice return the same single byte (no-drain), zero
+and negative takes are empty, and recv get still
+answers 65 afterwards; the next recv execution lands
+66 at index 0 (the reactor Read path, not the take,
+replaces the buffer); live take_error answers 0
+twice; refused connect (listener closed first, then
+connect to its port) answers wait 111, take 0 (the
+connect execution already consumed the stream error
+into the entry slot), error text 49 bytes starting
+99, second text empty, close 0; last-error note then
+error_text(-1) answers 11 bytes starting 116, second
+empty; DNS get answers 9 bytes starting 49, second
+get empty, error on the removed row answers the
+21-byte default; a filler DNS host errors take-once
+(default or worker text, first byte 68 either way)
+then the 21-byte default; closes answer 0 then -1,
+with recv get and listener port -1 after close. Fd
+counts: start 6, end 10, delta 4 in both builds.
+
+Cli: the nine symbols join `LOWERING_COVERED`
+(69 to 78) only after the probe above was green;
+the filter test asserts the nine
+`__rnx_reactor_table_*` imports and the nine exports
+survive filtering. The reactor-bind integration
+test now also drives recv_array (twice, no-drain),
+live take_error, and the DNS second-get/error arms
+on the raw entries, and defines all nine once.
+Targeted tiers: runtime `table_getters` plus
+`host_exports` (and the `bind_existing_dns` and
+refused-111 neighbors by name) pass; selfhost
+`reactorBind` 18, `loweringNet` 10, `loweringDns` 2
+pass on the stable binary; cli `test(trampoline)`
+22/22. `rnx fmt --check` is clean on the wrapper
+file; the rustfmt check over the touched Rust files
+shows no diff in the new hunks (reactor.rs keeps its
+pre-existing drift; the file was not reformatted).
+nm on the trampoline probe product: the nine covered
+names defined once (T), the nine getters resolved T
+from the substrate archive. The 10bm gated decision
+corpus is unchanged (md5
+`0c6939bb225531064074e1f4ec84d731`); no pocket in
+`lib.rnx` changed, because the 10bm table decisions
+already transcribed these semantics.
+
+Accepted limits, named: the getters preserve the
+impls' poison arms (missing-answer defaults), they
+do not force conn/entry locks the way the newer
+substrate entries do, because identical-by-
+construction with the exported bodies is the point
+here; text getter strings are copied wrapper-side,
+so a getter string is freed even if the copy
+allocation answers null (the export then answers
+null, matching the `alloc_str` null arm). JIT and
+interpreter dispatch keep the Rust table impls
+(linked products only, as before).
+
+Stage B remaining after 10bq: accept, handshake,
+and the TLS binds stay permanent substrate
+(try_accept/try_tls execution, rustls); the parked
+waits `rnx_net_listener_accept_wait` and
+`rnx_dns_lookup_wait` stay substrate (they park on
+existing Rust slots; the submit_park wrappers do not
+cover them and no new entry is proposed); the poll
+driver that settles every queued slot stays Rust.
+The `reactor-table` class in `RtTrampolineMap` is
+now fully covered (9 of 9).
+
+Recommended next slice: the parked waits
+(`listener_accept_wait`/`dns_lookup_wait`) over a
+small substrate park entry in the submit_park shape,
+or the poll-driver survey (poll_step/process_pending
+over epoll foreign declarations) that the remaining
+wait and bind classes all ride on.

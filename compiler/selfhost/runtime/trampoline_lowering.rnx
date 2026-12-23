@@ -309,6 +309,24 @@
 //! __rnx_reactor_bind_dns is covered (10bp): substrate
 //! bind_existing kind 0 calls the internal impl directly,
 //! so the weakened wrapper cannot recurse through itself.
+//!
+//! Phase 10bq adds the nine reactor-table reads
+//! (rnx_net_recv_get, rnx_net_recv_array, rnx_net_close,
+//! rnx_net_error_text, rnx_net_take_error,
+//! rnx_net_listener_port, rnx_net_listener_close,
+//! rnx_dns_lookup_get, rnx_dns_lookup_error) over the
+//! __rnx_reactor_table_* substrate getters. Each wrapper
+//! calls its getter exactly once: recv reads peek the
+//! read buffer without draining (repeated takes return
+//! the same prefix), the error_text and DNS reads remove
+//! their row on that single call (a second read is empty
+//! or the DNS default), and the closes go through the
+//! substrate slot completes unchanged. Text returns are
+//! copied into a fresh substrate string wrapper-side and
+//! the getter string is freed. The rnx_net_error_text
+//! import used by the resolve helper is gone: that call
+//! now reaches this file's own export, which reaches the
+//! getter, so there is no recursion path.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -392,9 +410,17 @@ import {
     fn __rnx_reactor_submit_park(op: Int, handle: Int, max: Int, payload: Int, payloadLen: Int): Int,
     fn __rnx_reactor_direct_send_buf(handle: Int, buf: Int, off: Int, len: Int): Int,
     fn __rnx_reactor_bind_existing(kind: Int, id: Int, task: Int): Int,
+    fn __rnx_reactor_table_recv_get(handle: Int, idx: Int): Int,
+    fn __rnx_reactor_table_recv_array(handle: Int, n: Int): Int,
+    fn __rnx_reactor_table_close(handle: Int): Int,
+    fn __rnx_reactor_table_error_text(handle: Int): Int,
+    fn __rnx_reactor_table_take_error(handle: Int): Int,
+    fn __rnx_reactor_table_listener_port(handle: Int): Int,
+    fn __rnx_reactor_table_listener_close(handle: Int): Int,
+    fn __rnx_reactor_table_dns_get(slot: Int): Int,
+    fn __rnx_reactor_table_dns_error(slot: Int): Int,
     fn __rnx_sched_signal(task: Int, value: Int, err: Int): Int,
     fn rnx_any_box(tag: Int, payload: Int): Int,
-    fn rnx_net_error_text(handle: Int): Int,
     fn rnx_mutex_lock(id: Int): Void,
     fn rnx_mutex_unlock(id: Int): Void,
     fn rnx_panic(ptr: Int, len: Int): Void
@@ -8282,4 +8308,81 @@ export fn rnx_net_send_buf(handle: Int, arr: Int): Int {
         free(packed);
     }
     return rc;
+}
+
+fn lowerTableCopyText(src: Int): Int {
+    if src == 0 {
+        return 0;
+    }
+    let len: Int = lowerRawLen(src);
+    let made: Int = unsafe {
+        rnx_string_from_utf8(src + 32, len)
+    };
+    unsafe {
+        lowerStrFree(src);
+    }
+    return made;
+}
+
+export fn rnx_net_recv_get(handle: Int, idx: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_table_recv_get(handle, idx)
+    };
+    return rc;
+}
+
+export fn rnx_net_recv_array(handle: Int, n: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_table_recv_array(handle, n)
+    };
+    return rc;
+}
+
+export fn rnx_net_close(handle: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_table_close(handle)
+    };
+    return rc;
+}
+
+export fn rnx_net_error_text(handle: Int): Int {
+    let src: Int = unsafe {
+        __rnx_reactor_table_error_text(handle)
+    };
+    return lowerTableCopyText(src);
+}
+
+export fn rnx_net_take_error(handle: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_table_take_error(handle)
+    };
+    return rc;
+}
+
+export fn rnx_net_listener_port(handle: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_table_listener_port(handle)
+    };
+    return rc;
+}
+
+export fn rnx_net_listener_close(handle: Int): Int {
+    let rc: Int = unsafe {
+        __rnx_reactor_table_listener_close(handle)
+    };
+    return rc;
+}
+
+export fn rnx_dns_lookup_get(slot: Int): Int {
+    let src: Int = unsafe {
+        __rnx_reactor_table_dns_get(slot)
+    };
+    return lowerTableCopyText(src);
+}
+
+export fn rnx_dns_lookup_error(slot: Int): Int {
+    let src: Int = unsafe {
+        __rnx_reactor_table_dns_error(slot)
+    };
+    return lowerTableCopyText(src);
 }
