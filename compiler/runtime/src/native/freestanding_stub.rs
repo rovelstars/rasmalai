@@ -2015,6 +2015,85 @@ pub unsafe extern "C" fn __rnx_gmap_snapshot(handle: *mut u8) -> *mut u8 {
 pub mod io {
 use alloc::string::ToString;
 
+use super::super::collections::{
+    any_box_addr, rnx_any_unbox, ANY_BOX_BOOL, ANY_BOX_FLOAT, ANY_BOX_INT, ANY_BOX_MASK,
+    ANY_BOX_STR, ANY_BOX_UINT,
+};
+use super::super::common::{
+    fmt_float_into, str_bytes, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_STR, TAG_UINT,
+};
+
+fn dec_u64_str(mut v: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    if v == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while v > 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+fn dec_i64_str(v: i64, buf: &mut [u8; 20]) -> &str {
+    let neg = v < 0;
+    let mut mag = v.unsigned_abs();
+    let mut i = buf.len();
+    if mag == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while mag > 0 {
+            i -= 1;
+            buf[i] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+struct SerialFmt;
+
+impl core::fmt::Write for SerialFmt {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        if serial_write(s.as_bytes()) {
+            Ok(())
+        } else {
+            Err(core::fmt::Error)
+        }
+    }
+}
+
+fn print_str_payload(bits: u64) {
+    if bits == 0 {
+        let _ = serial_write(b"null");
+    } else {
+        let text = alloc::string::String::from_utf8_lossy(str_bytes(bits as *const u8));
+        let _ = serial_write(text.as_bytes());
+    }
+}
+
+fn boxed_tag(any: u64) -> Option<u32> {
+    if any_box_addr(any).is_none() {
+        return None;
+    }
+    match any & ANY_BOX_MASK {
+        ANY_BOX_INT => Some(TAG_INT),
+        ANY_BOX_BOOL => Some(TAG_BOOL),
+        ANY_BOX_FLOAT => Some(TAG_FLOAT),
+        ANY_BOX_STR => Some(TAG_STR),
+        ANY_BOX_UINT => Some(TAG_UINT),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 static SERIAL_CAPTURE: super::super::collections::SpinMutex<alloc::vec::Vec<u8>> =
     super::super::collections::SpinMutex::new(alloc::vec::Vec::new());
@@ -2081,12 +2160,58 @@ pub unsafe extern "C" fn __rnx_stdout_write_all(ptr: *const u8, len: usize) -> i
 pub extern "C" fn rnx_print_i64(val: i64) {
     let _ = serial_write(val.to_string().as_bytes());
 }
-// Stays a no-op: hosted print_val writes integral floats with one
-// decimal and may color the pretty fallback, while the freestanding
-// fmt_float_into drops the decimal and the freestanding pretty walker
-// is always colorless, so no byte-identical composition exists yet.
+// Freestanding twin of hosted rnx_print_val (native/io.rs) over the
+// serial writer. Floats follow the freestanding fmt_float_into rule
+// (plain Display), matching the freestanding pretty walker; the hosted
+// integral {:.1} rule is deliberately not applied here.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) { let _ = (bits, tag); }
+pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) {
+    let mut buf = [0u8; 20];
+    match tag {
+        TAG_INT => {
+            let text = dec_i64_str(bits as i64, &mut buf);
+            let _ = serial_write(text.as_bytes());
+        }
+        TAG_UINT => {
+            let text = dec_u64_str(bits, &mut buf);
+            let _ = serial_write(text.as_bytes());
+        }
+        TAG_BOOL => {
+            let _ = serial_write(if bits != 0 { b"true" } else { b"false" });
+        }
+        TAG_FLOAT => {
+            let _ = fmt_float_into(f64::from_bits(bits), &mut SerialFmt);
+        }
+        TAG_STR => print_str_payload(bits),
+        _ => {
+            if bits == 0 {
+                let _ = serial_write(b"null");
+            } else if let Some(inner) = boxed_tag(bits) {
+                let payload = unsafe { rnx_any_unbox(bits) };
+                match inner {
+                    TAG_INT => {
+                        let text = dec_i64_str(payload as i64, &mut buf);
+                        let _ = serial_write(text.as_bytes());
+                    }
+                    TAG_UINT => {
+                        let text = dec_u64_str(payload, &mut buf);
+                        let _ = serial_write(text.as_bytes());
+                    }
+                    TAG_BOOL => {
+                        let _ = serial_write(if payload != 0 { b"true" } else { b"false" });
+                    }
+                    TAG_STR => print_str_payload(payload),
+                    _ => {
+                        let _ = fmt_float_into(f64::from_bits(payload), &mut SerialFmt);
+                    }
+                }
+            } else {
+                let text = super::pretty::pretty_any_colored(bits, 1);
+                let _ = serial_write(text.as_bytes());
+            }
+        }
+    }
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn rnx_io_warn_missing_arg() {}
 #[unsafe(no_mangle)]
@@ -2307,6 +2432,129 @@ mod tests {
             rnx_print_i64(val);
             assert_eq!(capture_take(), text);
         }
+    }
+
+    #[test]
+    fn print_val_fs_serial_capture_matrix() {
+        use crate::collections::{
+            rnx_any_box, rnx_array_new, rnx_array_push, rnx_heap_track, HEAP_OBJ,
+        };
+        use crate::common::{alloc_str, rnx_alloc, str_alloc, STR_HEADER};
+        use alloc::format;
+
+        let pv = |bits: u64, tag: u32| -> Vec<u8> {
+            unsafe { rnx_print_val(bits, tag) };
+            capture_take()
+        };
+        let _ = capture_take();
+
+        for (v, text) in [
+            (0i64, b"0".to_vec()),
+            (-1, b"-1".to_vec()),
+            (42, b"42".to_vec()),
+            (i64::MAX, b"9223372036854775807".to_vec()),
+            (i64::MIN, b"-9223372036854775808".to_vec()),
+            (i64::MIN + 1, b"-9223372036854775807".to_vec()),
+        ] {
+            assert_eq!(pv(v as u64, crate::common::TAG_INT), text, "int {v}");
+        }
+        for (v, text) in [
+            (0u64, b"0".to_vec()),
+            (7, b"7".to_vec()),
+            (u64::MAX, b"18446744073709551615".to_vec()),
+            (u64::MAX - 1, b"18446744073709551614".to_vec()),
+        ] {
+            assert_eq!(pv(v, crate::common::TAG_UINT), text, "uint {v}");
+        }
+        for (v, text) in [(0u64, b"false".to_vec()), (1, b"true".to_vec()), (2, b"true".to_vec())] {
+            assert_eq!(pv(v, crate::common::TAG_BOOL), text, "bool {v}");
+        }
+
+        let fb = |v: f64| v.to_bits();
+        for (bits, text) in [
+            (fb(0.0), b"0".to_vec()),
+            (fb(-0.0), b"-0".to_vec()),
+            (fb(1.0), b"1".to_vec()),
+            (fb(100.0), b"100".to_vec()),
+            (fb(1.5), b"1.5".to_vec()),
+            (fb(-2.25), b"-2.25".to_vec()),
+            (fb(1e20), b"100000000000000000000".to_vec()),
+            (0x44b52d02c7e14af6u64, b"100000000000000000000000".to_vec()),
+            (0x3ff0000000000001u64, b"1.0000000000000002".to_vec()),
+            (fb(f64::INFINITY), b"inf".to_vec()),
+            (fb(f64::NEG_INFINITY), b"-inf".to_vec()),
+            (fb(f64::NAN), b"NaN".to_vec()),
+            (0xfff8000000000000u64, b"NaN".to_vec()),
+            (0x7ff0000000000001u64, b"NaN".to_vec()),
+            (0xfff0123456789abcu64, b"NaN".to_vec()),
+        ] {
+            assert_eq!(pv(bits, crate::common::TAG_FLOAT), text, "float {bits:#x}");
+        }
+        assert_eq!(
+            pv(fb(1e308), crate::common::TAG_FLOAT),
+            format!("1{}", "0".repeat(308)).into_bytes()
+        );
+        let sub = pv(fb(5e-324), crate::common::TAG_FLOAT);
+        assert_eq!(sub.len(), 326);
+        assert_eq!(&sub[..5], b"0.000");
+        assert_eq!(*sub.last().unwrap(), b'5');
+        assert!(!sub.contains(&b'e') && !sub.contains(&b'E'));
+
+        let tag_str = crate::common::TAG_STR;
+        let tag_ptr = crate::common::TAG_PTR;
+        assert_eq!(pv(alloc_str("hi there") as u64, tag_str), b"hi there".to_vec());
+        assert!(pv(alloc_str("") as u64, tag_str).is_empty());
+        assert_eq!(pv(0, tag_str), b"null".to_vec());
+        let raw = str_alloc(4);
+        assert!(!raw.is_null());
+        unsafe {
+            core::ptr::copy_nonoverlapping([b'a', 0xff, 0xfe, b'b'].as_ptr(), raw.add(STR_HEADER), 4);
+        }
+        assert_eq!(pv(raw as u64, tag_str), b"a\xef\xbf\xbd\xef\xbf\xbdb".to_vec());
+
+        assert_eq!(pv(0, tag_ptr), b"null".to_vec());
+        assert_eq!(pv(0, 999), b"null".to_vec());
+
+        let tag_int = crate::common::TAG_INT;
+        let tag_uint = crate::common::TAG_UINT;
+        let tag_bool = crate::common::TAG_BOOL;
+        let tag_float = crate::common::TAG_FLOAT;
+        assert_eq!(pv(unsafe { rnx_any_box(tag_int, i64::MIN as u64) }, tag_ptr), b"-9223372036854775808".to_vec());
+        assert_eq!(pv(unsafe { rnx_any_box(tag_int, 42) }, tag_ptr), b"42".to_vec());
+        assert_eq!(pv(unsafe { rnx_any_box(tag_uint, u64::MAX) }, tag_ptr), b"18446744073709551615".to_vec());
+        assert_eq!(pv(unsafe { rnx_any_box(tag_bool, 1) }, tag_ptr), b"true".to_vec());
+        assert_eq!(pv(unsafe { rnx_any_box(tag_bool, 0) }, tag_ptr), b"false".to_vec());
+        assert_eq!(pv(unsafe { rnx_any_box(tag_float, fb(2.0)) }, tag_ptr), b"2".to_vec());
+        assert_eq!(pv(unsafe { rnx_any_box(tag_float, fb(1.5)) }, tag_ptr), b"1.5".to_vec());
+        assert_eq!(pv(unsafe { rnx_any_box(tag_float, 0xfff0123456789abc) }, tag_ptr), b"NaN".to_vec());
+        assert_eq!(pv(unsafe { rnx_any_box(tag_str, alloc_str("boxed") as u64) }, tag_ptr), b"boxed".to_vec());
+        assert_eq!(pv(unsafe { rnx_any_box(tag_str, 0) }, tag_ptr), b"null".to_vec());
+
+        let arr = unsafe { rnx_array_new(4, 8) };
+        assert!(!arr.is_null());
+        unsafe {
+            rnx_array_push(arr, rnx_any_box(tag_int, 42), 8);
+            rnx_array_push(arr, rnx_any_box(tag_float, fb(2.5)), 8);
+            rnx_array_push(arr, rnx_any_box(tag_bool, 1), 8);
+            rnx_array_push(arr, rnx_any_box(tag_float, fb(3.0)), 8);
+        }
+        unsafe { crate::pretty::rnx_note_array_kind(arr, 6, 0) };
+        assert_eq!(pv(arr as u64, tag_ptr), b"[42, 2.5, true, 3]".to_vec());
+        let empty = unsafe { rnx_array_new(0, 8) };
+        assert!(!empty.is_null());
+        unsafe { crate::pretty::rnx_note_array_kind(empty, 6, 0) };
+        assert_eq!(pv(empty as u64, tag_ptr), b"[]".to_vec());
+
+        unsafe { crate::pretty::rnx_note_fields(77, alloc_str("x:int,y:float")) };
+        let obj = unsafe { rnx_alloc(64, 8) };
+        assert!(!obj.is_null());
+        unsafe {
+            (obj.add(8) as *mut u64).write_unaligned(77);
+            (obj.add(16) as *mut u64).write_unaligned(42);
+            (obj.add(24) as *mut u64).write_unaligned(fb(3.0));
+            rnx_heap_track(obj, HEAP_OBJ, 0, 0);
+        }
+        assert_eq!(pv(obj as u64, tag_ptr), b"Unknown{x: 42, y: 3}".to_vec());
     }
 }
 }
