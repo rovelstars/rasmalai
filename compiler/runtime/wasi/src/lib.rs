@@ -1774,6 +1774,41 @@ pub unsafe extern "C" fn rnx_any_to_str(any: u64) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_int_to_str(val: i64) -> *mut u8 {
+    let mut out = ByteBuf::new();
+    dec_i64_into(&mut out, val);
+    str_from_buf(&mut out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_uint_to_str(val: u64) -> *mut u8 {
+    let mut out = ByteBuf::new();
+    dec_u64_into(&mut out, val);
+    str_from_buf(&mut out)
+}
+
+// Floats keep the plain Display spelling above, not the hosted integral
+// .1 rule (the 10ci decision), matching rnx_any_to_str.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_float_to_str(bits: u64) -> *mut u8 {
+    let mut out = ByteBuf::new();
+    float_into(&mut out, f64::from_bits(bits));
+    str_from_buf(&mut out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_float32_to_str(v: f32) -> *mut u8 {
+    let mut out = ByteBuf::new();
+    let _ = core::fmt::Write::write_fmt(&mut ByteBufWriter(&mut out), format_args!("{v}"));
+    str_from_buf(&mut out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bool_to_str(val: i64) -> *mut u8 {
+    alloc_str_bytes(if val != 0 { b"true" } else { b"false" })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_alloc(size: u64, align: u64) -> *mut u8 {
     unsafe { alloc_bytes(size as usize, align as usize) }
 }
