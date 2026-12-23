@@ -2227,27 +2227,27 @@ pub unsafe extern "C" fn rnx_clock_wall_ms() -> i64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sleep_nanos(nanos: u64) {}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_open(path: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_file_open(path: *const u8, mode: i64) -> *mut u8 { unsafe { super::fs::ramfs_file_open_impl(path, mode) } }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_close(handle: *mut u8) {}
+pub unsafe extern "C" fn rnx_file_close(handle: *mut u8) { unsafe { super::fs::ramfs_file_close_impl(handle) } }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_io_read_line() -> *mut u8 { core::ptr::null_mut() }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_read_bytes(fhandle: *mut u8, buf: *mut u8, off: i64, len: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_file_read_bytes(fhandle: *mut u8, buf: *mut u8, off: i64, len: i64) -> i64 { unsafe { super::fs::ramfs_file_read_bytes_impl(fhandle, buf, off, len) } }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_write_bytes(fhandle: *mut u8, buf: *mut u8, off: i64, len: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_file_write_bytes(fhandle: *mut u8, buf: *mut u8, off: i64, len: i64) -> i64 { unsafe { super::fs::ramfs_file_write_bytes_impl(fhandle, buf, off, len) } }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_read_text(handle: *mut u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_file_read_text(handle: *mut u8) -> *mut u8 { unsafe { super::fs::ramfs_file_read_text_impl(handle) } }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_read_text_err(handle: *mut u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_file_read_text_err(handle: *mut u8) -> *mut u8 { unsafe { super::fs::ramfs_file_read_text_err_impl(handle) } }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_write_text(handle: *mut u8, text: *const u8) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_file_write_text(handle: *mut u8, text: *const u8) -> i64 { unsafe { super::fs::ramfs_file_write_text_impl(handle, text) } }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_flush(handle: *mut u8) {}
+pub unsafe extern "C" fn rnx_file_flush(handle: *mut u8) { let _ = handle; }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_seek(handle: *mut u8, pos: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_file_seek(handle: *mut u8, pos: i64) -> i64 { super::fs::ramfs_file_seek_impl(handle, pos) }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_file_tell(handle: *mut u8) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_file_tell(handle: *mut u8) -> i64 { super::fs::ramfs_file_tell_impl(handle) }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_file_lock(handle: *mut u8, blocking: i64) -> i64 { let _ = (handle, blocking); -1 }
 #[unsafe(no_mangle)]
@@ -2561,11 +2561,14 @@ mod tests {
 
 #[allow(unused)]
 pub mod fs {
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::super::collections::SpinMutex;
+use super::super::collections::{bytes_len_impl, bytes_state, ByteBufferState, SpinMutex};
+use super::super::common::{alloc_str, native_str, str_bytes};
 
 // Ramfs core storage (10dg, internal only; exported entries wired in 10dh+).
 // D1 hybrid: per-file Vec<u8> via the global allocator under a hard accounted
@@ -2602,29 +2605,70 @@ impl RamfsInode {
     }
 }
 
+pub(crate) struct RamfsNode {
+    pub(crate) kind: RamfsKind,
+    pub(crate) mode: u32,
+    pub(crate) data: Arc<SpinMutex<Vec<u8>>>,
+}
+
+impl RamfsNode {
+    fn file(data: Vec<u8>) -> RamfsNode {
+        RamfsNode {
+            kind: RamfsKind::File,
+            mode: RAMFS_FILE_MODE,
+            data: Arc::new(SpinMutex::new(data)),
+        }
+    }
+
+    fn dir() -> RamfsNode {
+        RamfsNode {
+            kind: RamfsKind::Dir,
+            mode: RAMFS_DIR_MODE,
+            data: Arc::new(SpinMutex::new(Vec::new())),
+        }
+    }
+
+    fn snapshot(&self) -> RamfsInode {
+        RamfsInode {
+            kind: self.kind,
+            mode: self.mode,
+            data: self.data.with(|data| data.clone()),
+        }
+    }
+
+    fn charge(&self, key: &str) -> usize {
+        key.len() + self.data.with(|data| data.len())
+    }
+
+    fn len(&self) -> usize {
+        self.data.with(|data| data.len())
+    }
+}
+
 pub(crate) struct RamfsStore {
-    pub(crate) map: BTreeMap<String, RamfsInode>,
+    pub(crate) map: BTreeMap<String, RamfsNode>,
     pub(crate) bytes_used: usize,
+    detached_bytes: usize,
 }
 
 impl RamfsStore {
     pub(crate) const fn new() -> RamfsStore {
-        RamfsStore { map: BTreeMap::new(), bytes_used: 0 }
+        RamfsStore { map: BTreeMap::new(), bytes_used: 0, detached_bytes: 0 }
     }
 
     fn ensure_root(&mut self) {
         if !self.map.contains_key("/") {
-            self.map.insert(String::from("/"), RamfsInode::dir());
+            self.map.insert(String::from("/"), RamfsNode::dir());
             self.bytes_used += 1;
         }
+    }
+
+    fn total_used(&self) -> usize {
+        self.bytes_used + self.detached_bytes
     }
 }
 
 static RAMFS: SpinMutex<RamfsStore> = SpinMutex::new(RamfsStore::new());
-
-fn ramfs_charge(key: &str, inode: &RamfsInode) -> usize {
-    key.len() + inode.data.len()
-}
 
 // All-or-nothing capacity predicate (D1/D2): true only when replacing
 // replaced_charge accounted bytes with new_charge stays within the cap.
@@ -2693,6 +2737,8 @@ fn ramfs_key_is_normalized(key: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) fn ramfs_reset_for_test() {
+    RAMFS_HANDLES.with_mut(|handles| handles.clear());
+    RAMFS_LAST_FS_ERR.with_mut(|last| *last = None);
     RAMFS.with_mut(|store| {
         *store = RamfsStore::new();
         store.ensure_root();
@@ -2713,7 +2759,7 @@ pub(crate) fn ramfs_get(key: &str) -> Option<RamfsInode> {
     }
     RAMFS.with_mut(|store| {
         store.ensure_root();
-        store.map.get(key).cloned()
+        store.map.get(key).map(|node| node.snapshot())
     })
 }
 
@@ -2727,17 +2773,16 @@ pub(crate) fn ramfs_put_file(key: &str, data: &[u8]) -> bool {
     RAMFS.with_mut(|store| {
         store.ensure_root();
         match store.map.get(key) {
-            Some(inode) if inode.kind == RamfsKind::Dir => false,
-            Some(inode) => {
-                let old_charge = ramfs_charge(key, inode);
+            Some(node) if node.kind == RamfsKind::Dir => false,
+            Some(node) => {
+                let old_charge = node.charge(key);
                 let new_charge = key.len() + data.len();
-                if !ramfs_can_store(store.bytes_used, old_charge, new_charge) {
+                if !ramfs_can_store(store.total_used(), old_charge, new_charge) {
                     return false;
                 }
-                let mode = inode.mode;
                 let base = store.bytes_used - old_charge;
                 store.bytes_used = base + new_charge;
-                store.map.insert(key.to_string(), RamfsInode { kind: RamfsKind::File, mode, data });
+                *node.data.lock() = data;
                 true
             }
             None => {
@@ -2745,11 +2790,11 @@ pub(crate) fn ramfs_put_file(key: &str, data: &[u8]) -> bool {
                     return false;
                 }
                 let new_charge = key.len() + data.len();
-                if !ramfs_can_store(store.bytes_used, 0, new_charge) {
+                if !ramfs_can_store(store.total_used(), 0, new_charge) {
                     return false;
                 }
                 store.bytes_used += new_charge;
-                store.map.insert(key.to_string(), RamfsInode::file(data));
+                store.map.insert(key.to_string(), RamfsNode::file(data));
                 true
             }
         }
@@ -2763,16 +2808,16 @@ pub(crate) fn ramfs_put_dir(key: &str) -> bool {
     RAMFS.with_mut(|store| {
         store.ensure_root();
         match store.map.get(key) {
-            Some(inode) => inode.kind == RamfsKind::Dir,
+            Some(node) => node.kind == RamfsKind::Dir,
             None => {
                 if !ramfs_node_fits(store.map.len()) {
                     return false;
                 }
-                if !ramfs_can_store(store.bytes_used, 0, key.len()) {
+                if !ramfs_can_store(store.total_used(), 0, key.len()) {
                     return false;
                 }
                 store.bytes_used += key.len();
-                store.map.insert(key.to_string(), RamfsInode::dir());
+                store.map.insert(key.to_string(), RamfsNode::dir());
                 true
             }
         }
@@ -2785,11 +2830,479 @@ pub(crate) fn ramfs_remove(key: &str) -> Option<RamfsInode> {
     }
     RAMFS.with_mut(|store| {
         store.ensure_root();
-        let inode = store.map.remove(key)?;
-        let charge = ramfs_charge(key, &inode);
+        let node = store.map.remove(key)?;
+        let charge = node.charge(key);
+        let snapshot = node.snapshot();
         store.bytes_used = store.bytes_used.saturating_sub(charge);
-        Some(inode)
+        if Arc::strong_count(&node.data) > 1 {
+            store.detached_bytes += charge;
+        }
+        Some(snapshot)
     })
+}
+
+pub(crate) const RAMFS_ERR_ENOENT: &str = "No such file or directory (os error 2)";
+pub(crate) const RAMFS_ERR_EEXIST: &str = "File exists (os error 17)";
+pub(crate) const RAMFS_ERR_ENOTDIR: &str = "Not a directory (os error 20)";
+pub(crate) const RAMFS_ERR_EISDIR: &str = "Is a directory (os error 21)";
+pub(crate) const RAMFS_ERR_ENOSPC: &str = "No space left on device (os error 28)";
+pub(crate) const RAMFS_ERR_ENAMETOOLONG: &str = "File name too long (os error 36)";
+
+pub(crate) fn ramfs_error_text(verb: &str, path: &str, reason: &str) -> String {
+    alloc::format!("{verb} failed for `{path}`: {reason}")
+}
+
+fn ramfs_resolve(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() {
+        return Err(RAMFS_ERR_ENOENT);
+    }
+    ramfs_normalize(raw, "/").ok_or(RAMFS_ERR_ENAMETOOLONG)
+}
+
+fn ramfs_parent_reason(store: &RamfsStore, key: &str) -> Option<&'static str> {
+    let parent = match key.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((head, _)) => head,
+    };
+    match store.map.get(parent) {
+        Some(node) if node.kind == RamfsKind::Dir => None,
+        Some(_) => Some(RAMFS_ERR_ENOTDIR),
+        None => Some(RAMFS_ERR_ENOENT),
+    }
+}
+
+pub(crate) struct RamfsHandle {
+    data: Arc<SpinMutex<Vec<u8>>>,
+    path: String,
+    cursor: i64,
+    readable: bool,
+    writable: bool,
+    append: bool,
+}
+
+static RAMFS_HANDLES: SpinMutex<BTreeSet<usize>> = SpinMutex::new(BTreeSet::new());
+
+fn ramfs_handle_live(handle: *mut u8) -> bool {
+    !handle.is_null() && RAMFS_HANDLES.with(|set| set.contains(&(handle as usize)))
+}
+
+fn ramfs_handle_ref(handle: *mut u8) -> Option<&'static mut RamfsHandle> {
+    if !ramfs_handle_live(handle) {
+        return None;
+    }
+    Some(unsafe { &mut *(handle as *mut RamfsHandle) })
+}
+
+struct RamfsHandleSnap {
+    data: Arc<SpinMutex<Vec<u8>>>,
+    path: String,
+    cursor: i64,
+    readable: bool,
+    writable: bool,
+    append: bool,
+}
+
+fn ramfs_handle_snap(handle: *mut u8) -> Option<RamfsHandleSnap> {
+    let h = ramfs_handle_ref(handle)?;
+    Some(RamfsHandleSnap {
+        data: h.data.clone(),
+        path: h.path.clone(),
+        cursor: h.cursor,
+        readable: h.readable,
+        writable: h.writable,
+        append: h.append,
+    })
+}
+
+fn ramfs_handle_set_cursor(handle: *mut u8, cursor: i64) {
+    if let Some(h) = ramfs_handle_ref(handle) {
+        h.cursor = cursor;
+    }
+}
+
+pub(crate) unsafe fn ramfs_file_open_impl(path: *const u8, mode: i64) -> *mut u8 {
+    let raw = native_str(path);
+    let (readable, writable, append, create, truncate, create_new) = match mode {
+        1 => (false, true, false, true, true, false),
+        2 => (false, true, true, true, false, false),
+        3 => (true, true, false, false, false, false),
+        4 => (false, true, false, true, false, true),
+        5 => (false, true, false, true, false, false),
+        _ => (true, false, false, false, false, false),
+    };
+    let key = match ramfs_resolve(&raw) {
+        Ok(key) => key,
+        Err(_) => return core::ptr::null_mut(),
+    };
+    let data = {
+        let mut store = RAMFS.lock();
+        store.ensure_root();
+        match store.map.get(&key) {
+            Some(node) if node.kind == RamfsKind::Dir => return core::ptr::null_mut(),
+            Some(node) => {
+                if create_new {
+                    return core::ptr::null_mut();
+                }
+                let arc = node.data.clone();
+                if truncate {
+                    let old_len = arc.with(|bytes| bytes.len());
+                    if old_len > 0 {
+                        store.bytes_used = store.bytes_used.saturating_sub(old_len);
+                        arc.with_mut(|bytes| bytes.clear());
+                    }
+                }
+                arc
+            }
+            None => {
+                if !create || ramfs_parent_reason(&store, &key).is_some() {
+                    return core::ptr::null_mut();
+                }
+                if !ramfs_node_fits(store.map.len())
+                    || !ramfs_can_store(store.total_used(), 0, key.len())
+                {
+                    return core::ptr::null_mut();
+                }
+                store.bytes_used += key.len();
+                let node = RamfsNode::file(Vec::new());
+                let arc = node.data.clone();
+                store.map.insert(key.clone(), node);
+                arc
+            }
+        }
+    };
+    let boxed = Box::into_raw(Box::new(RamfsHandle {
+        data,
+        path: key,
+        cursor: 0,
+        readable,
+        writable,
+        append,
+    })) as *mut u8;
+    RAMFS_HANDLES.with_mut(|set| {
+        set.insert(boxed as usize);
+    });
+    boxed
+}
+
+pub(crate) unsafe fn ramfs_file_close_impl(handle: *mut u8) {
+    if handle.is_null() {
+        return;
+    }
+    let removed = RAMFS_HANDLES.with_mut(|set| set.remove(&(handle as usize)));
+    if !removed {
+        return;
+    }
+    let boxed = unsafe { Box::from_raw(handle as *mut RamfsHandle) };
+    {
+        let mut store = RAMFS.lock();
+        store.ensure_root();
+        let attached = store
+            .map
+            .get(&boxed.path)
+            .is_some_and(|node| Arc::ptr_eq(&node.data, &boxed.data));
+        if !attached && Arc::strong_count(&boxed.data) == 1 {
+            let charge = boxed.path.len() + boxed.data.with(|bytes| bytes.len());
+            store.detached_bytes = store.detached_bytes.saturating_sub(charge);
+        }
+    }
+    drop(boxed);
+}
+
+fn ramfs_handle_write(handle: *mut u8, bytes: &[u8]) -> i64 {
+    let snap = match ramfs_handle_snap(handle) {
+        Some(snap) => snap,
+        None => return -1,
+    };
+    if bytes.is_empty() {
+        return 0;
+    }
+    if !snap.writable {
+        return -1;
+    }
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    let old_len = snap.data.with(|data| data.len());
+    let pos = if snap.append {
+        old_len
+    } else if snap.cursor > 0 {
+        snap.cursor as usize
+    } else {
+        0
+    };
+    let end = match pos.checked_add(bytes.len()) {
+        Some(end) => end,
+        None => return -1,
+    };
+    let growth = end.saturating_sub(old_len);
+    let attached = store
+        .map
+        .get(&snap.path)
+        .is_some_and(|node| Arc::ptr_eq(&node.data, &snap.data));
+    if attached {
+        let replaced = snap.path.len() + old_len;
+        let new_charge = snap.path.len() + old_len.max(end);
+        if !ramfs_can_store(store.total_used(), replaced, new_charge) {
+            return -1;
+        }
+    } else if !ramfs_can_store(store.total_used(), 0, growth) {
+        return -1;
+    }
+    {
+        let mut data = snap.data.lock();
+        if end > data.len() {
+            data.resize(end, 0);
+        }
+        data[pos..end].copy_from_slice(bytes);
+    }
+    if growth > 0 {
+        if attached {
+            store.bytes_used += growth;
+        } else {
+            store.detached_bytes += growth;
+        }
+    }
+    drop(store);
+    ramfs_handle_set_cursor(handle, i64::try_from(end).unwrap_or(i64::MAX));
+    bytes.len() as i64
+}
+
+pub(crate) fn ramfs_buffer_want(cap: i64, off: i64, len: i64) -> Option<i64> {
+    if off < 0 || off > cap {
+        return None;
+    }
+    let want = if len == -1 { cap - off } else { len };
+    if want < 0 || off.checked_add(want).is_none_or(|end| end > cap) {
+        return None;
+    }
+    Some(want)
+}
+
+fn ramfs_buffer_bounds(buf: *mut u8, off: i64, len: i64) -> i64 {
+    match ramfs_buffer_want(bytes_len_impl(buf), off, len) {
+        Some(want) => want,
+        None => unsafe {
+            super::super::io::rnx_panic(
+                b"byte buffer out of bounds\0".as_ptr(),
+                "byte buffer out of bounds".len(),
+            );
+        },
+    }
+}
+
+pub(crate) unsafe fn ramfs_file_read_bytes_impl(
+    fhandle: *mut u8,
+    buf: *mut u8,
+    off: i64,
+    len: i64,
+) -> i64 {
+    if ramfs_handle_ref(fhandle).is_none() {
+        return -1;
+    }
+    let want = ramfs_buffer_bounds(buf, off, len);
+    if want == 0 {
+        return 0;
+    }
+    let snap = match ramfs_handle_snap(fhandle) {
+        Some(snap) => snap,
+        None => return -1,
+    };
+    if !snap.readable {
+        return -1;
+    }
+    let start = if snap.cursor > 0 { snap.cursor as usize } else { 0 };
+    let copied = {
+        let data = snap.data.lock();
+        if start >= data.len() {
+            0
+        } else {
+            let n = (want as usize).min(data.len() - start);
+            let dst = &mut bytes_state(buf).data[off as usize..(off + want) as usize];
+            dst[..n].copy_from_slice(&data[start..start + n]);
+            n
+        }
+    };
+    if copied > 0 {
+        ramfs_handle_set_cursor(
+            fhandle,
+            snap.cursor.saturating_add(copied as i64),
+        );
+    }
+    copied as i64
+}
+
+pub(crate) unsafe fn ramfs_file_write_bytes_impl(
+    fhandle: *mut u8,
+    buf: *mut u8,
+    off: i64,
+    len: i64,
+) -> i64 {
+    if ramfs_handle_ref(fhandle).is_none() {
+        return -1;
+    }
+    let want = ramfs_buffer_bounds(buf, off, len);
+    if want == 0 {
+        return 0;
+    }
+    let bytes = bytes_state(buf).data[off as usize..(off + want) as usize].to_vec();
+    ramfs_handle_write(fhandle, &bytes)
+}
+
+pub(crate) unsafe fn ramfs_file_read_text_impl(handle: *mut u8) -> *mut u8 {
+    let snap = match ramfs_handle_snap(handle) {
+        Some(snap) if snap.readable => snap,
+        _ => return alloc_str(""),
+    };
+    let start = if snap.cursor > 0 { snap.cursor as usize } else { 0 };
+    let bytes = snap.data.with(|data| {
+        if start >= data.len() {
+            Vec::new()
+        } else {
+            data[start..].to_vec()
+        }
+    });
+    ramfs_handle_set_cursor(handle, i64::try_from(snap.data.with(|data| data.len())).unwrap_or(i64::MAX));
+    match core::str::from_utf8(&bytes) {
+        Ok(text) => alloc_str(text),
+        Err(_) => alloc_str(""),
+    }
+}
+
+pub(crate) unsafe fn ramfs_file_read_text_err_impl(handle: *mut u8) -> *mut u8 {
+    if handle.is_null() {
+        return alloc_str("readText failed: closed handle");
+    }
+    match ramfs_handle_snap(handle) {
+        Some(snap) if snap.readable => alloc_str(""),
+        _ => alloc_str("readText failed: handle not open for reading"),
+    }
+}
+
+pub(crate) unsafe fn ramfs_file_write_text_impl(handle: *mut u8, text: *const u8) -> i64 {
+    if ramfs_handle_ref(handle).is_none() {
+        return -1;
+    }
+    let bytes = str_bytes(text).to_vec();
+    ramfs_handle_write(handle, &bytes)
+}
+
+pub(crate) fn ramfs_file_seek_impl(handle: *mut u8, pos: i64) -> i64 {
+    if pos < 0 || ramfs_handle_ref(handle).is_none() {
+        return -1;
+    }
+    ramfs_handle_set_cursor(handle, pos);
+    0
+}
+
+pub(crate) fn ramfs_file_tell_impl(handle: *mut u8) -> i64 {
+    match ramfs_handle_snap(handle) {
+        Some(snap) => snap.cursor.max(0),
+        None => -1,
+    }
+}
+
+static RAMFS_LAST_FS_ERR: SpinMutex<Option<(String, String, i64, String)>> =
+    SpinMutex::new(None);
+
+fn ramfs_note_fs_err(verb: &str, raw: &str, mode: i64, result: &Result<i64, String>) {
+    let text = match result {
+        Ok(_) => String::new(),
+        Err(text) => text.clone(),
+    };
+    RAMFS_LAST_FS_ERR.with_mut(|last| {
+        *last = Some((verb.to_string(), raw.to_string(), mode, text));
+    });
+}
+
+fn ramfs_cached_fs_err(verb: &str, raw: &str, mode: i64) -> Option<String> {
+    RAMFS_LAST_FS_ERR.with(|last| match last.as_ref() {
+        Some((cached_verb, cached_raw, cached_mode, text))
+            if cached_verb == verb && cached_raw == raw && *cached_mode == mode =>
+        {
+            Some(text.clone())
+        }
+        _ => None,
+    })
+}
+
+fn ramfs_read_data(raw: &str, verb: &str) -> Result<Vec<u8>, String> {
+    let key = ramfs_resolve(raw).map_err(|reason| ramfs_error_text(verb, raw, reason))?;
+    let node_arc = {
+        let mut store = RAMFS.lock();
+        store.ensure_root();
+        match store.map.get(&key) {
+            None => return Err(ramfs_error_text(verb, raw, RAMFS_ERR_ENOENT)),
+            Some(node) if node.kind == RamfsKind::Dir => {
+                return Err(ramfs_error_text(verb, raw, RAMFS_ERR_EISDIR));
+            }
+            Some(node) => node.data.clone(),
+        }
+    };
+    Ok(node_arc.with(|data| data.clone()))
+}
+
+fn ramfs_write_one_shot(
+    raw: &str,
+    data: &[u8],
+    mode: i64,
+    verb: &str,
+    apply: bool,
+) -> Result<i64, String> {
+    let key = ramfs_resolve(raw).map_err(|reason| ramfs_error_text(verb, raw, reason))?;
+    let mut store = RAMFS.lock();
+    store.ensure_root();
+    let existing = store.map.get(&key);
+    if let Some(node) = existing {
+        if node.kind == RamfsKind::Dir {
+            return Err(ramfs_error_text(verb, raw, RAMFS_ERR_EISDIR));
+        }
+        if mode == 0 {
+            return Err(ramfs_error_text(verb, raw, RAMFS_ERR_EEXIST));
+        }
+        let old_len = node.len();
+        let new_len = match mode {
+            1 => old_len.max(data.len()),
+            3 => old_len + data.len(),
+            _ => data.len(),
+        };
+        let replaced = key.len() + old_len;
+        let new_charge = key.len() + new_len;
+        if !ramfs_can_store(store.total_used(), replaced, new_charge) {
+            return Err(ramfs_error_text(verb, raw, RAMFS_ERR_ENOSPC));
+        }
+        if apply {
+            let arc = node.data.clone();
+            {
+                let mut bytes = arc.lock();
+                match mode {
+                    1 => {
+                        if data.len() > bytes.len() {
+                            bytes.resize(data.len(), 0);
+                        }
+                        bytes[..data.len()].copy_from_slice(data);
+                    }
+                    3 => bytes.extend_from_slice(data),
+                    _ => *bytes = data.to_vec(),
+                }
+            }
+            store.bytes_used = store.bytes_used - replaced + new_charge;
+        }
+        return Ok(data.len() as i64);
+    }
+    if let Some(reason) = ramfs_parent_reason(&store, &key) {
+        return Err(ramfs_error_text(verb, raw, reason));
+    }
+    if !ramfs_node_fits(store.map.len()) {
+        return Err(ramfs_error_text(verb, raw, RAMFS_ERR_ENOSPC));
+    }
+    let new_charge = key.len() + data.len();
+    if !ramfs_can_store(store.total_used(), 0, new_charge) {
+        return Err(ramfs_error_text(verb, raw, RAMFS_ERR_ENOSPC));
+    }
+    if apply {
+        store.bytes_used += new_charge;
+        store.map.insert(key, RamfsNode::file(data.to_vec()));
+    }
+    Ok(data.len() as i64)
 }
 
 #[unsafe(no_mangle)]
@@ -2843,21 +3356,92 @@ pub unsafe extern "C" fn rnx_fs_symlink_err(target: *const u8, link: *const u8) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_fsync_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_read_text(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_read_text(path: *const u8) -> *mut u8 {
+    let raw = native_str(path);
+    match ramfs_read_data(&raw, "readText") {
+        Ok(bytes) => match core::str::from_utf8(&bytes) {
+            Ok(text) => alloc_str(text),
+            Err(_) => alloc_str(""),
+        },
+        Err(_) => alloc_str(""),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_read_text_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_read_text_err(path: *const u8) -> *mut u8 {
+    let raw = native_str(path);
+    match ramfs_read_data(&raw, "readText") {
+        Ok(bytes) => {
+            if core::str::from_utf8(&bytes).is_ok() {
+                alloc_str("")
+            } else {
+                alloc_str(&ramfs_error_text(
+                    "readText",
+                    &raw,
+                    "stream did not contain valid UTF-8",
+                ))
+            }
+        }
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_write_text(path: *const u8, text: *const u8, mode: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_fs_write_text(path: *const u8, text: *const u8, mode: i64) -> i64 {
+    let raw = native_str(path);
+    let bytes = str_bytes(text).to_vec();
+    let result = ramfs_write_one_shot(&raw, &bytes, mode, "writeText", true);
+    let out = result.as_ref().map_or(-1, |len| *len);
+    ramfs_note_fs_err("writeText", &raw, mode, &result);
+    out
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_write_text_err(path: *const u8, text: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_write_text_err(path: *const u8, text: *const u8, mode: i64) -> *mut u8 {
+    let raw = native_str(path);
+    if let Some(text) = ramfs_cached_fs_err("writeText", &raw, mode) {
+        return alloc_str(&text);
+    }
+    let bytes = str_bytes(text).to_vec();
+    match ramfs_write_one_shot(&raw, &bytes, mode, "writeText", false) {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_read_bytes(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_read_bytes(path: *const u8) -> *mut u8 {
+    let raw = native_str(path);
+    match ramfs_read_data(&raw, "readBytes") {
+        Ok(data) => Box::into_raw(Box::new(ByteBufferState { data })) as *mut u8,
+        Err(_) => core::ptr::null_mut(),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_read_bytes_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_read_bytes_err(path: *const u8) -> *mut u8 {
+    let raw = native_str(path);
+    match ramfs_read_data(&raw, "readBytes") {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_write_bytes(path: *const u8, buf: *mut u8, mode: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_fs_write_bytes(path: *const u8, buf: *mut u8, mode: i64) -> i64 {
+    let raw = native_str(path);
+    let bytes = bytes_state(buf).data.clone();
+    let result = ramfs_write_one_shot(&raw, &bytes, mode, "writeBytes", true);
+    let out = result.as_ref().map_or(-1, |len| *len);
+    ramfs_note_fs_err("writeBytes", &raw, mode, &result);
+    out
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_fs_write_bytes_err(path: *const u8, buf: *mut u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+pub unsafe extern "C" fn rnx_fs_write_bytes_err(path: *const u8, buf: *mut u8, mode: i64) -> *mut u8 {
+    let raw = native_str(path);
+    if let Some(text) = ramfs_cached_fs_err("writeBytes", &raw, mode) {
+        return alloc_str(&text);
+    }
+    let bytes = bytes_state(buf).data.clone();
+    match ramfs_write_one_shot(&raw, &bytes, mode, "writeBytes", false) {
+        Ok(_) => alloc_str(""),
+        Err(text) => alloc_str(&text),
+    }
+}
 static FS_POOL_DEPTH: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 
 pub(crate) fn fs_pool_depth_apply(current: i64, delta: i64) -> i64 {
@@ -3044,6 +3628,311 @@ mod tests {
         assert_eq!(ramfs_remove("/f"), None);
         assert_eq!(ramfs_remove("/"), None);
         assert!(ramfs_get("/").is_some());
+        ramfs_reset_for_test();
+    }
+
+    fn sptr(text: &str) -> *mut u8 {
+        alloc_str(text)
+    }
+
+    fn stext(ptr: *mut u8) -> String {
+        String::from_utf8_lossy(str_bytes(ptr)).into_owned()
+    }
+
+    fn fopen(path: &str, mode: i64) -> *mut u8 {
+        unsafe { super::super::io::rnx_file_open(sptr(path), mode) }
+    }
+
+    fn fclose(handle: *mut u8) {
+        unsafe { super::super::io::rnx_file_close(handle) }
+    }
+
+    fn byte_buf(data: &[u8]) -> *mut u8 {
+        let buf = crate::collections::bytes_alloc_impl(data.len() as i64);
+        bytes_state(buf).data.copy_from_slice(data);
+        buf
+    }
+
+    fn buf_bytes(buf: *mut u8) -> Vec<u8> {
+        bytes_state(buf).data.clone()
+    }
+
+    #[test]
+    fn ramfs_handle_roundtrip_modes_and_cursors() {
+        ramfs_reset_for_test();
+        unsafe {
+            use super::super::io::{
+                rnx_file_read_bytes, rnx_file_read_text, rnx_file_seek, rnx_file_tell,
+                rnx_file_write_bytes, rnx_file_write_text,
+            };
+            assert!(fopen("/missing", 0).is_null());
+            assert!(fopen("/missing", 3).is_null());
+            let w = fopen("/f", 5);
+            assert!(!w.is_null());
+            assert_eq!(rnx_file_write_text(w, sptr("hello")), 5);
+            assert_eq!(rnx_file_tell(w), 5);
+            assert_eq!(rnx_file_write_text(w, sptr("")), 0);
+            let buf = byte_buf(&[3u8, 4, 5]);
+            assert_eq!(rnx_file_write_bytes(w, buf, 0, -1), 3);
+            assert_eq!(rnx_file_tell(w), 8);
+            assert_eq!(rnx_file_seek(w, 0), 0);
+            let out = byte_buf(&[0u8; 8]);
+            assert_eq!(rnx_file_read_bytes(w, out, 0, -1), -1);
+            fclose(w);
+            let r = fopen("/f", 0);
+            assert!(!r.is_null());
+            assert_eq!(stext(rnx_file_read_text(r)), "hello\u{3}\u{4}\u{5}");
+            assert_eq!(rnx_file_tell(r), 8);
+            assert_eq!(rnx_file_read_bytes(r, out, 0, -1), 0);
+            assert_eq!(rnx_file_write_text(r, sptr("x")), -1);
+            assert_eq!(rnx_file_seek(r, 2), 0);
+            assert_eq!(rnx_file_read_bytes(r, out, 0, 3), 3);
+            assert_eq!(&buf_bytes(out)[..3], b"llo");
+            assert_eq!(rnx_file_tell(r), 5);
+            fclose(r);
+            assert_eq!(ramfs_get("/f").expect("file").data.len(), 8);
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_handle_append_ignores_cursor_and_seek_gap_zero_fills() {
+        ramfs_reset_for_test();
+        unsafe {
+            use super::super::io::{rnx_file_read_text, rnx_file_seek, rnx_file_tell, rnx_file_write_text};
+            assert!(ramfs_put_file("/f", b"abc"));
+            let a = fopen("/f", 2);
+            assert!(!a.is_null());
+            assert_eq!(rnx_file_seek(a, 0), 0);
+            assert_eq!(rnx_file_write_text(a, sptr("d")), 1);
+            assert_eq!(rnx_file_tell(a), 4);
+            fclose(a);
+            let rw = fopen("/f", 3);
+            assert_eq!(rnx_file_seek(rw, 6), 0);
+            assert_eq!(rnx_file_tell(rw), 6);
+            assert_eq!(rnx_file_write_text(rw, sptr("z")), 1);
+            assert_eq!(rnx_file_tell(rw), 7);
+            assert_eq!(rnx_file_seek(rw, 0), 0);
+            let text = stext(rnx_file_read_text(rw));
+            assert_eq!(text.as_bytes(), b"abcd\0\0z");
+            assert_eq!(rnx_file_seek(rw, -1), -1);
+            assert_eq!(rnx_file_tell(rw), 7);
+            fclose(rw);
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_handle_truncate_and_create_new_modes() {
+        ramfs_reset_for_test();
+        unsafe {
+            use super::super::io::rnx_file_write_text;
+            assert!(ramfs_put_file("/f", b"abcdef"));
+            assert!(fopen("/f", 4).is_null());
+            let t = fopen("/f", 1);
+            assert!(!t.is_null());
+            assert_eq!(ramfs_get("/f").expect("file").data.len(), 0);
+            assert_eq!(rnx_file_write_text(t, sptr("xy")), 2);
+            fclose(t);
+            let n = fopen("/g", 4);
+            assert!(!n.is_null());
+            fclose(n);
+            assert_eq!(ramfs_get("/g").expect("file").data.len(), 0);
+            let unknown = fopen("/f", 99);
+            assert!(!unknown.is_null());
+            fclose(unknown);
+            let neg = fopen("/f", -7);
+            assert!(!neg.is_null());
+            fclose(neg);
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_handle_close_double_close_and_foreign_use_after_close() {
+        ramfs_reset_for_test();
+        unsafe {
+            use super::super::io::{
+                rnx_file_read_text, rnx_file_read_text_err, rnx_file_seek, rnx_file_tell,
+                rnx_file_write_text,
+            };
+            assert!(ramfs_put_file("/f", b"data"));
+            let h = fopen("/f", 3);
+            assert!(!h.is_null());
+            fclose(h);
+            fclose(h);
+            fclose(core::ptr::null_mut());
+            assert_eq!(rnx_file_tell(h), -1);
+            assert_eq!(rnx_file_seek(h, 0), -1);
+            assert_eq!(rnx_file_write_text(h, sptr("x")), -1);
+            assert_eq!(stext(rnx_file_read_text(h)), "");
+            assert_eq!(stext(rnx_file_read_text_err(h)), "readText failed: handle not open for reading");
+            assert_eq!(stext(rnx_file_read_text_err(core::ptr::null_mut())), "readText failed: closed handle");
+            let foreign = 0x1234usize as *mut u8;
+            assert_eq!(rnx_file_tell(foreign), -1);
+            fclose(foreign);
+            let w = fopen("/f", 5);
+            assert_eq!(stext(rnx_file_read_text_err(w)), "readText failed: handle not open for reading");
+            fclose(w);
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_two_handles_share_inode_and_unlink_while_open() {
+        ramfs_reset_for_test();
+        unsafe {
+            use super::super::io::{rnx_file_read_text, rnx_file_seek, rnx_file_write_text};
+            let a = fopen("/f", 5);
+            let b = fopen("/f", 3);
+            assert!(!a.is_null() && !b.is_null());
+            assert_eq!(rnx_file_write_text(a, sptr("shared")), 6);
+            assert_eq!(stext(rnx_file_read_text(b)), "shared");
+            let removed = ramfs_remove("/f").expect("removed");
+            assert_eq!(removed.data, b"shared".to_vec());
+            assert_eq!(ramfs_get("/f"), None);
+            assert_eq!(rnx_file_seek(b, 0), 0);
+            assert_eq!(stext(rnx_file_read_text(b)), "shared");
+            assert_eq!(rnx_file_write_text(a, sptr("!")), 1);
+            fclose(a);
+            fclose(b);
+            assert_eq!(ramfs_used_bytes(), 1);
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_one_shot_text_and_bytes_modes() {
+        ramfs_reset_for_test();
+        unsafe {
+            use super::super::io::{rnx_file_close, rnx_file_open};
+            let _ = (rnx_file_close, rnx_file_open);
+            assert_eq!(rnx_fs_write_text(sptr("/f"), sptr("hi"), 2), 2);
+            assert_eq!(stext(rnx_fs_read_text(sptr("/f"))), "hi");
+            assert_eq!(stext(rnx_fs_read_text_err(sptr("/f"))), "");
+            assert_eq!(rnx_fs_write_text(sptr("/f"), sptr("!"), 3), 1);
+            assert_eq!(stext(rnx_fs_read_text(sptr("/f"))), "hi!");
+            assert_eq!(rnx_fs_write_text(sptr("/f"), sptr("X"), 1), 1);
+            assert_eq!(stext(rnx_fs_read_text(sptr("/f"))), "Xi!");
+            assert_eq!(rnx_fs_write_text(sptr("/f"), sptr("new"), 2), 3);
+            assert_eq!(stext(rnx_fs_read_text(sptr("/f"))), "new");
+            assert_eq!(rnx_fs_write_text(sptr("/f"), sptr("dup"), 0), -1);
+            assert_eq!(stext(rnx_fs_read_text(sptr("/f"))), "new");
+            let buf = byte_buf(&[9u8, 8, 7]);
+            assert_eq!(rnx_fs_write_bytes(sptr("/b"), buf, 1), 3);
+            let back = rnx_fs_read_bytes(sptr("/b"));
+            assert!(!back.is_null());
+            assert_eq!(buf_bytes(back), alloc::vec![9u8, 8, 7]);
+            assert_eq!(stext(rnx_fs_read_bytes_err(sptr("/b"))), "");
+            assert_eq!(rnx_fs_write_bytes(sptr("/b"), buf, 3), 3);
+            assert_eq!(stext(rnx_fs_write_bytes_err(sptr("/b"), buf, 3)), "");
+            let back2 = rnx_fs_read_bytes(sptr("/b"));
+            assert_eq!(buf_bytes(back2), alloc::vec![9u8, 8, 7, 9, 8, 7]);
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_one_shot_error_texts_exact_and_no_double_append() {
+        ramfs_reset_for_test();
+        unsafe {
+            assert_eq!(stext(rnx_fs_read_text(sptr("/missing.txt"))), "");
+            assert_eq!(
+                stext(rnx_fs_read_text_err(sptr("/missing.txt"))),
+                "readText failed for `/missing.txt`: No such file or directory (os error 2)"
+            );
+            assert!(rnx_fs_read_bytes(sptr("/missing.txt")).is_null());
+            assert_eq!(
+                stext(rnx_fs_read_bytes_err(sptr("/missing.txt"))),
+                "readBytes failed for `/missing.txt`: No such file or directory (os error 2)"
+            );
+            assert!(ramfs_put_dir("/d"));
+            assert_eq!(
+                stext(rnx_fs_read_text_err(sptr("/d"))),
+                "readText failed for `/d`: Is a directory (os error 21)"
+            );
+            assert_eq!(rnx_fs_write_text(sptr("/d"), sptr("x"), 2), -1);
+            assert_eq!(
+                stext(rnx_fs_write_text_err(sptr("/d"), sptr("x"), 2)),
+                "writeText failed for `/d`: Is a directory (os error 21)"
+            );
+            assert!(fopen("/d", 0).is_null());
+            assert!(fopen("/d", 5).is_null());
+            assert_eq!(
+                stext(rnx_fs_read_text_err(sptr(""))),
+                "readText failed for ``: No such file or directory (os error 2)"
+            );
+            let long = alloc::format!("/{}", "a".repeat(600));
+            assert_eq!(
+                stext(rnx_fs_read_text_err(sptr(&long))),
+                alloc::format!("readText failed for `{long}`: File name too long (os error 36)")
+            );
+            assert_eq!(rnx_fs_write_text(sptr("/f"), sptr("a"), 3), 1);
+            assert_eq!(stext(rnx_fs_write_text_err(sptr("/f"), sptr("a"), 3)), "");
+            assert_eq!(stext(rnx_fs_read_text(sptr("/f"))), "a");
+            assert_eq!(rnx_fs_write_text(sptr("/f"), sptr("b"), 0), -1);
+            assert_eq!(
+                stext(rnx_fs_write_text_err(sptr("/f"), sptr("b"), 0)),
+                "writeText failed for `/f`: File exists (os error 17)"
+            );
+            assert_eq!(stext(rnx_fs_read_text(sptr("/f"))), "a");
+            assert_eq!(rnx_fs_write_text(sptr("/nope/f"), sptr("x"), 2), -1);
+            assert_eq!(
+                stext(rnx_fs_write_text_err(sptr("/nope/f"), sptr("x"), 2)),
+                "writeText failed for `/nope/f`: No such file or directory (os error 2)"
+            );
+        }
+        ramfs_reset_for_test();
+    }
+
+    #[test]
+    fn ramfs_buffer_want_bounds_matrix() {
+        assert_eq!(ramfs_buffer_want(8, 0, -1), Some(8));
+        assert_eq!(ramfs_buffer_want(8, 3, -1), Some(5));
+        assert_eq!(ramfs_buffer_want(8, 8, -1), Some(0));
+        assert_eq!(ramfs_buffer_want(8, 8, 0), Some(0));
+        assert_eq!(ramfs_buffer_want(8, 0, 0), Some(0));
+        assert_eq!(ramfs_buffer_want(8, -1, 1), None);
+        assert_eq!(ramfs_buffer_want(8, 9, 0), None);
+        assert_eq!(ramfs_buffer_want(8, 0, -2), None);
+        assert_eq!(ramfs_buffer_want(8, 7, 2), None);
+        assert_eq!(ramfs_buffer_want(8, 7, 1), Some(1));
+    }
+
+    #[test]
+    fn ramfs_enospc_all_or_nothing_exact_text() {
+        ramfs_reset_for_test();
+        unsafe {
+            use super::super::io::{rnx_file_seek, rnx_file_tell, rnx_file_write_text};
+            assert_eq!(rnx_fs_write_text(sptr("/f"), sptr("abc"), 2), 3);
+            // The host bump arena cannot hold a cap-sized Vec alongside the
+            // test harness, so drive accounted usage to the cap directly;
+            // the pre-check under test is the same one a real fill hits.
+            RAMFS.with_mut(|store| {
+                store.bytes_used = RAMFS_CAP_BYTES;
+            });
+            let h = fopen("/f", 3);
+            assert!(!h.is_null());
+            assert_eq!(rnx_file_write_text(h, sptr("A")), 1);
+            assert_eq!(rnx_file_tell(h), 1);
+            assert_eq!(rnx_file_seek(h, 1000), 0);
+            assert_eq!(rnx_file_write_text(h, sptr("x")), -1);
+            assert_eq!(rnx_file_tell(h), 1000);
+            fclose(h);
+            assert_eq!(ramfs_get("/f").expect("file").data, b"Abc".to_vec());
+            assert_eq!(rnx_fs_write_text(sptr("/f"), sptr("x"), 3), -1);
+            assert_eq!(
+                stext(rnx_fs_write_text_err(sptr("/f"), sptr("x"), 3)),
+                "writeText failed for `/f`: No space left on device (os error 28)"
+            );
+            assert_eq!(ramfs_get("/f").expect("file").data, b"Abc".to_vec());
+            assert_eq!(rnx_fs_write_text(sptr("/g"), sptr("x"), 2), -1);
+            assert_eq!(
+                stext(rnx_fs_write_text_err(sptr("/g"), sptr("x"), 2)),
+                "writeText failed for `/g`: No space left on device (os error 28)"
+            );
+            assert_eq!(ramfs_get("/g"), None);
+        }
         ramfs_reset_for_test();
     }
 
