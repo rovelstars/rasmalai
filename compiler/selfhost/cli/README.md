@@ -667,3 +667,64 @@ All three blockers landed. Evidence is under `target/9c-out/`
   check output needs highlighting in
   `compiler/selfhost/diagnostics/tree_hook.rnx`, which is
   outside this slice.
+
+## CORE-1: seam completion for the opt-in path
+
+The data-only seam is unchanged: in host mode the driver writes
+the rendered `HostRequest` to `RNX_SEAM_REQUEST_OUT` and returns
+71, and the Rust host re-enters the stock dispatch with the
+original argv. There is no host function table; re-entry is
+generic over request kind, so completeness is a driver-side
+routing question. This slice closed the routing gaps:
+
+- `bench` and `timings` now emit a `schedule` request in host
+  mode, like `test`. Both modes keep the `noProjectOutcome`
+  short-circuit. Pure mode still returns the named seam error.
+- The catch-all branch now emits in host mode for every routed
+  command (`transport`, `spawn`, `schedule`, `cpu-features`,
+  and `deferred` kinds from `seamKindFor`), and the
+  no-subcommand stdin-tty case emits `transport` for `repl`.
+  Pure mode is unchanged: exit 1 with the named seam error.
+- `check --expand-macros` emits a `spawn` request in host mode
+  from `driver.rnx`. The expansion dump files
+  (`.rnx-cache/expansions/`) are not produced by the driver
+  check subset, so pure mode keeps the seam error.
+- `check --package` and `lint --package` are pure now. Both
+  resolve the workspace member with the landed modules package
+  (`findWorkspaceRootStrict`, `loadManifest`,
+  `resolveWorkspaceMembers`, `workspaceMemberNamed`) and check
+  or lint the member entry. An unknown member returns
+  `error: error[E108]: unknown workspace member \`name\`` with
+  exit 1, matching stock. With paths present, `--package` is
+  ignored, matching stock.
+- `spec.rnx` gained the `trampoline-archive` build option
+  (with its `RNX_TRAMPOLINE_ARCHIVE` env name), which was
+  missing from `build --help` and from parsing.
+
+Stage 2 (the AOT `tools/hostentry.rnx` binary, invoked with
+the facts protocol from 9c) now behaves as follows per command:
+
+| Class | Commands | Stage-2 result |
+|---|---|---|
+| pure in driver | `--help`, `--version`, `-V`, parse errors, `fmt`, `lint` (incl. `--package`), `check` subset (incl. `--package`), `doc` subset in pure mode, `explain`, `target list` | executes, byte-identical to stock modulo the masked binary-path line |
+| seam, emitted (exit 71 + request file) | `build`, `run` (`codegen`), `test`, `bench`, `timings` (`schedule`), `doc` in host mode (`doc`), `cpu-features`, `check --expand-macros` (`spawn`) | needs a host executor: codegen is the asm-emitter work, `schedule` is the test/bench engine, `cpu-features` needs `__rnx_cpu_features` which non-`@std` packages cannot import |
+| seam, emitted (exit 71) | `repl`, `dev`, `watch`, `lsp`, `mcp`, `node`, mesh, registry and publish families, `sysroot *`, `x`, `task`, `bindgen`, `bridge *`, `setup`, `init`, `cache`, `clean`, `permissions`, `completions`, `pack`, `unpack`, `audit` | transport or driver-logic not ported yet; in the opt-in stock binary these execute through host re-entry byte-identically |
+| pure-mode seam error (no host env) | every row above except the pure row | exit 1, `error[E108]: host seam request ... is not supported in this build` |
+
+Verification for this slice (targeted, no canonical gate):
+a 32-case transcript matrix (stock vs `RNX_SELFHOST_DRIVER=1`
+vs stage 2) matches byte-for-byte on every case except
+`timings` and `cache status` stdout, whose numbers vary
+between two stock runs. Stage-2 seam cases exit 71 with the
+request kinds in the table. `rnx test --project cli` passes
+45 tests (43 existing, 2 new host-mode and `--package` cases).
+The `host_exec` unit tests pass. `rnx check` and `rnx fmt
+--check` are clean on the touched files.
+
+Embed change: yes. `driver.rnx`, `checkdoc.rnx`,
+`commands.rnx`, `spec.rnx`, and `tests/cli_commands.rnx`
+changed, so the embedded selfhost table changes and the
+fixed-point (D-leg) re-verification has to rerun. No Rust
+files changed; `host_exec.rs` re-entry was already generic.
+The user-facing default driver is unchanged: stock stays the
+default until that separate decision.

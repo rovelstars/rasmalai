@@ -407,6 +407,9 @@ fn runCli(input: CliInput): CliOutcome {
     }
     if parsed.chain.length() == 1 {
         if input.stdinTty {
+            if hostMode(input) {
+                return withPrefix(emitHostRequest(input, new HostRequest("transport", "repl", [])), prefix);
+            }
             return withPrefix(unsupportedOutcome(new HostRequest("transport", "repl", [])), prefix);
         }
         return new CliOutcome(2, "", prefix + "No subcommand given. Run `rnx --help` for the command list, or `rnx repl` for a shell.\n");
@@ -417,6 +420,8 @@ fn runCli(input: CliInput): CliOutcome {
         outcome = runFmt(parsed, input.cwd);
     } else if path == "lint" {
         outcome = runLint(parsed, input.cwd, hasEnvInput(input, "NO_COLOR"));
+    } else if path == "check" && hostMode(input) && hasOpt(parsed, "expand_macros") {
+        outcome = emitHostRequest(input, new HostRequest("spawn", "check --expand-macros", ["expand-macros=true"]));
     } else if path == "check" {
         outcome = runCheck(parsed, input.cwd, verbose, quiet);
     } else if path == "doc" && hostMode(input) {
@@ -448,9 +453,13 @@ fn runCli(input: CliInput): CliOutcome {
     } else if path == "bench" || path == "timings" {
         if resolveNoProject(parsed, input.cwd, "path") {
             outcome = noProjectOutcome();
+        } else if hostMode(input) {
+            outcome = emitHostRequest(input, new HostRequest(seamKindFor(path) == "deferred"? "schedule": seamKindFor(path), path, planLines(parsed, leaf)));
         } else {
             outcome = unsupportedOutcome(new HostRequest(seamKindFor(path) == "deferred"? "schedule": seamKindFor(path), path, planLines(parsed, leaf)));
         }
+    } else if hostMode(input) {
+        outcome = emitHostRequest(input, new HostRequest(seamKindFor(path), path, planLines(parsed, leaf)));
     } else {
         outcome = unsupportedOutcome(new HostRequest(seamKindFor(path), path, planLines(parsed, leaf)));
     }

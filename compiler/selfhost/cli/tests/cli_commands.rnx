@@ -164,6 +164,43 @@ test fn hostModeBuildEmitsCodegenRequest() {
     assert(text.indexOf("entry=Main") >= 0, "host build entry line: " + text);
 }
 
+test fn hostModeBenchTimingsAndDeferredEmitRequests() {
+    let dir = scratchDir("hostbench");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    return 0;\n}\n");
+    let benchReq = dir + "/bench-request.txt";
+    let bench = runCli(new CliInput(["rnx", "bench"], dir, false, ["RNX_SELFHOST_DRIVER", "RNX_SEAM_REQUEST_OUT"], ["1", benchReq], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(bench.code == 71 && bench.stdout == "" && bench.stderr == "", "host bench sentinel: " + bench.code.toString() + " " + bench.stderr);
+    let benchText = fs.readText(benchReq).unwrap();
+    assert(benchText.startsWith("host-request kind=schedule\ncommand=bench\n"), "host bench request: " + benchText);
+    let timingsReq = dir + "/timings-request.txt";
+    let timings = runCli(new CliInput(["rnx", "timings"], dir, false, ["RNX_SELFHOST_DRIVER", "RNX_SEAM_REQUEST_OUT"], ["1", timingsReq], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(timings.code == 71, "host timings sentinel: " + timings.code.toString());
+    let timingsText = fs.readText(timingsReq).unwrap();
+    assert(timingsText.startsWith("host-request kind=schedule\ncommand=timings\n"), "host timings request: " + timingsText);
+    let pubReq = dir + "/publish-request.txt";
+    let pubOut = runCli(new CliInput(["rnx", "publish"], dir, false, ["RNX_SELFHOST_DRIVER", "RNX_SEAM_REQUEST_OUT"], ["1", pubReq], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(pubOut.code == 71, "host publish sentinel: " + pubOut.code.toString());
+    let pubReqText = fs.readText(pubReq).unwrap();
+    assert(pubReqText.startsWith("host-request kind=transport\ncommand=publish\n"), "host publish request: " + pubReqText);
+}
+
+test fn checkAndLintPackageWorkspaceMember() {
+    let dir = scratchDir("pkgws");
+    writeProtected(dir + "/Project.config", "export default \{\n    workspace: \{\n        members: [\"alpha\"]\n    }\n}\n");
+    fs.mkdirAll(dir + "/alpha/src");
+    writeProtected(dir + "/alpha/Project.config", "export default \{\n    project: \{\n        name: \"alpha\",\n        version: \"0.1.0\"\n    },\n    entries: \{\n        main: \"src/main.rnx\"\n    }\n}\n");
+    writeText(dir + "/alpha/src/main.rnx", "fn Main(): Int \{\n    return 0;\n}\n");
+    let ok = runCli(new CliInput(["rnx", "check", "--package", "alpha"], dir, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(ok.code == 0 && ok.stderr == "Checked alpha (ok)\n" && ok.stdout == "", "check package: code=" + ok.code.toString() + " err=" + ok.stderr);
+    let missing = runCli(new CliInput(["rnx", "check", "--package", "nosuch"], dir, false, [], [], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(missing.code == 1 && missing.stderr == "error: error[E108]: unknown workspace member `nosuch`\n", "check package missing: " + missing.stderr);
+    let lint = runCli(new CliInput(["rnx", "lint", "--package", "alpha"], dir + "/alpha", false, ["NO_COLOR"], ["1"], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(lint.code == 0 && lint.stderr == "No lint issues found.\n", "lint package: code=" + lint.code.toString() + " err=" + lint.stderr);
+    let lintMissing = runCli(new CliInput(["rnx", "lint", "--package", "nosuch"], dir, false, ["NO_COLOR"], ["1"], "rnx", "registry cache", "", "", "", "", "x86_64-unknown-linux-gnu", "llvm23", "/"));
+    assert(lintMissing.code == 1 && lintMissing.stderr == "error: error[E108]: unknown workspace member `nosuch`\n", "lint package missing: " + lintMissing.stderr);
+}
+
 test fn colorAlwaysBogusStyledAndPlainUnstyled() {
     let esc = "\u{1b}";
     let styled = runCli(makeInput(["rnx", "--color=always", "--bogus"], "."));

@@ -12,7 +12,14 @@ import {
     parseConfig,
     writeConfig,
     loadProjectConfig,
-    findProjectRoot
+    loadManifest,
+    findProjectRoot,
+    findWorkspaceRootStrict,
+    resolveWorkspaceMembers,
+    workspaceMemberNamed,
+    WorkspaceConfig,
+    WorkspaceMember,
+    Manifest
 } from "../modules/lib";
 import {
     parseDepLock,
@@ -675,10 +682,40 @@ fn renderLintFinding(d: LintDiagnostic, display: String, line: Int, col: Int, sr
     return parts.join("");
 }
 
+fn lintPackageRootFor(cwd: String, pkg: String): String {
+    let wsNullable = findWorkspaceRootStrict(cwd);
+    if wsNullable == null {
+        return "";
+    }
+    let wsRoot = wsNullable as String;
+    let mRes = loadManifest(wsRoot);
+    if mRes.isErr() || mRes.unwrap() == null {
+        return "";
+    }
+    let mf = mRes.unwrap() as Manifest;
+    if mf.workspace == null {
+        return "";
+    }
+    let membersR = resolveWorkspaceMembers(wsRoot, mf.workspace as WorkspaceConfig);
+    if membersR.isErr() {
+        return "";
+    }
+    let found = workspaceMemberNamed(membersR.unwrap(), pkg);
+    if found == null {
+        return "";
+    }
+    return (found as WorkspaceMember).root;
+}
+
 fn runLint(parsed: ParsedArgs, cwd: String, noColorPresent: Bool): CliOutcome {
     let roots = posAll(parsed, "paths");
-    if hasOpt(parsed, "package") {
-        return unsupportedOutcome(new HostRequest("spawn", "lint --package", ["package=" + optVal(parsed, "package")]));
+    if hasOpt(parsed, "package") && roots.length() == 0 {
+        let pkgName = optVal(parsed, "package");
+        let pkgRoot = lintPackageRootFor(cwd, pkgName);
+        if pkgRoot.length() == 0 {
+            return new CliOutcome(1, "", "error: error[E108]: unknown workspace member `" + pkgName + "`\n");
+        }
+        roots = [pkgRoot];
     }
     if roots.length() == 0 {
         roots = [cwd];

@@ -20,8 +20,15 @@ import {
 } from "../diagnostics/lib";
 import {
     loadProjectConfig,
+    loadManifest,
     findProjectRoot,
+    findWorkspaceRootStrict,
+    resolveWorkspaceMembers,
+    workspaceMemberNamed,
     ProjectConfig,
+    WorkspaceConfig,
+    WorkspaceMember,
+    Manifest,
     ModuleGraph
 } from "../modules/lib";
 import {
@@ -231,6 +238,32 @@ fn projectEntryFor(cwd: String): Array<String> {
     return[cfg.mainPath(root), cfg.name];
 }
 
+fn packageEntryFor(cwd: String, pkg: String): Array<String> {
+    let wsNullable = findWorkspaceRootStrict(cwd);
+    if wsNullable == null {
+        return[];
+    }
+    let wsRoot = wsNullable as String;
+    let mRes = loadManifest(wsRoot);
+    if mRes.isErr() || mRes.unwrap() == null {
+        return[];
+    }
+    let mf = mRes.unwrap() as Manifest;
+    if mf.workspace == null {
+        return[];
+    }
+    let membersR = resolveWorkspaceMembers(wsRoot, mf.workspace as WorkspaceConfig);
+    if membersR.isErr() {
+        return[];
+    }
+    let found = workspaceMemberNamed(membersR.unwrap(), pkg);
+    if found == null {
+        return[];
+    }
+    let member = found as WorkspaceMember;
+    return[member.config.mainPath(member.root), member.name];
+}
+
 fn runCheck(parsed: ParsedArgs, cwd: String, verbose: Bool, quiet: Bool): CliOutcome {
     let json = hasOpt(parsed, "json");
     if hasOpt(parsed, "expand_macros") {
@@ -244,11 +277,13 @@ fn runCheck(parsed: ParsedArgs, cwd: String, verbose: Bool, quiet: Bool): CliOut
     let entries: Array<String> = [];
     let names: Array<String> = [];
     if pathArgs.length() == 0 {
-        if hasOpt(parsed, "package") {
-            return unsupportedOutcome(new HostRequest("spawn", "check --package", ["package=" + optVal(parsed, "package")]));
-        }
-        let pe = projectEntryFor(cwd);
+        let usePkg = hasOpt(parsed, "package");
+        let pkgName = usePkg? optVal(parsed, "package"): "";
+        let pe = usePkg? packageEntryFor(cwd, pkgName): projectEntryFor(cwd);
         if pe.length() == 0 {
+            if usePkg {
+                return new CliOutcome(1, "", "error: error[E108]: unknown workspace member `" + pkgName + "`\n");
+            }
             return new CliOutcome(1, "", "error: error[E108]: No file specified and no Project.config found\n");
         }
         entries.push(pe[0]);
