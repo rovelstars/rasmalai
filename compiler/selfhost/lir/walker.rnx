@@ -12646,7 +12646,8 @@ fn lowerDeferStmt(b: Builder, blk: Block, span: Span): Void {
         i = i + 1;
     }
     b.popScope();
-    if b.terminated {
+    // A checked call can leave an unterminated continuation after splitting tmp.
+    if b.terminated || b.blocks.length() != tmp + 1 {
         b.failDiag(b.err(Code.E108, "return/throw/branch inside `defer` pending", span));
         return;
     }

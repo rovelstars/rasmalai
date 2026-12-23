@@ -2633,7 +2633,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             self.lower_stmt(&st.node, st.span)?;
         }
         self.pop_scope();
-        if self.terminated {
+        // A checked call can leave an unterminated continuation after splitting `tmp`.
+        if self.terminated || self.blocks.len() != tmp + 1 {
             return self.fail(self.err(
                 Code::E108,
                 "return/throw/branch inside `defer` pending",

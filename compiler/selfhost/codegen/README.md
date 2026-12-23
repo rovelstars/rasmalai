@@ -173,7 +173,7 @@ landed is a loud `E108` naming the instruction and its class.
 | ThreadSpawn/Join, Pool* | R | deferred |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
 | ClosureNew | M | deferred |
-| Defer, RunDefers | M | landed for nested bodies using supported instructions |
+| Defer, RunDefers | M | landed for nested straight-line bodies; checked calls and terminating bodies fail with `E108` |
 | Assert, Panic | R | deferred (LLVM routes these through builtins) |
 | Switch | M | landed for integer, enum, `Is`, and integer `Range` arms |
 | Throw, BrErr | M | landed for integer, bool, string, float, tracked object, and existing error payloads |
@@ -241,11 +241,12 @@ ELF `section` and power-of-two `align` are honored.
 
 ## Remaining tranche 2 work
 
-1. Throwing defer calls still fail with `E108`. `Instr.Defer` carries
-   `Array<Instr>` with no terminator, catch binding, or continuation
-   for an error edge. Both LIR builders reject a terminating defer
-   body. Supporting this needs a LIR representation and lowering for
-   propagation from the body.
+1. Both LIR builders reject defer bodies with terminators or additional
+  blocks. `Instr.Defer` carries `Array<Instr>` with no terminator, catch
+  binding, or continuation for an error edge. Checked calls used to
+  leave a detached `BrErr` with an invalid target. Supporting abnormal
+  exit from a defer needs a control-flow representation and a rule for
+  which exit wins when a defer interrupts an active return or throw.
 2. General ARC needs ownership analysis before emission. The current
    slot list can drop zero or one owned reference per slot because
    only `ObjNew` writes those slots. Copies need a per-site decision

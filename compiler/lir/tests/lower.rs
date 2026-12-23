@@ -61,6 +61,20 @@ fn switch_try_defer() {
 }
 
 #[test]
+fn defer_rejects_checked_call_control_flow() {
+    let m = support::resolve_for_lowering(
+        r#"fn fail(): Void throws { throw "deferred"; }
+fn Main(): Int {
+    defer { fail(); }
+    return 0;
+}"#,
+    );
+    let err = lower::lower(&m).expect_err("a defer body cannot keep the checked call's CFG");
+    assert_eq!(err.code, diagnostics::Code::E108);
+    assert_eq!(err.message, "return/throw/branch inside `defer` pending");
+}
+
+#[test]
 fn class_init_fields() {
     let m = compile(
         "class P { let x: Int let y: Int = 7 init(x: Int) { this.x = x } fn get(): Int { return this.x } }",

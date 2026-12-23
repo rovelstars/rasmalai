@@ -220,6 +220,13 @@ test fn perfEvidence() {
     }
 }
 
+test fn deferControlFlowRejected() {
+    runFixture("defer_checked_call", "fn fail(): Void throws \{ throw \"deferred\"; }\nfn Main(): Int \{ defer \{ fail(); } return 0; }\n", 1);
+    runFixture("defer_throw_object", "class Fault \{ init() \{} }\nfn Main(): Int \{ defer \{ throw new Fault(); } return 0; }\n", 1);
+    runFixture("defer_return_value", "fn Main(): Int \{ defer \{ return 7; } return 3; }\n", 1);
+    runFixture("defer_nested_throw", "fn Main(): Int \{ defer \{ defer \{ throw \"nested\"; } } return 0; }\n", 1);
+}
+
 test fn loweringFixtures() {
     runFixture("sched_signal_error", "fn signal(task: Int, value: Any, error: Int): Int \{\n    return __rnx_sched_signal_error(task, value, 1, error);\n}\n", 0);
     runFixture("fs_copy_err", "fn copyErr(src: String, dst: String, mode: Int): String \{\n    return __rnx_fs_copy_err(src, dst, mode);\n}\n", 0);
