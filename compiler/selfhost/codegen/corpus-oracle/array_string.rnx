@@ -1,0 +1,8 @@
+fn Main(): Int {
+    let first = "ab" + "cd";
+    let values = [first];
+    values.push("second");
+    let held = values[0];
+    values[0] = "replacement";
+    return held.length + values[0].length + values[1].length + values.length;
+}

@@ -699,9 +699,29 @@ fn isScalarArrayTy(t: LirType): Bool {
     return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64;
 }
 
-fn scalarArrayLocal(f: Function, slot: Int): Bool {
+fn isStringArrayTy(t: LirType): Bool {
+    if lirTypeTag(t) != TAG_ARRAY {
+        return false;
+    }
+    return lirTypeTag(innerOf(t)) == TAG_STR;
+}
+
+fn isAdmittedArrayTy(t: LirType): Bool {
+    return isScalarArrayTy(t) || isStringArrayTy(t);
+}
+
+fn admittedArrayLocal(f: Function, slot: Int): Bool {
     let ty = localTy(f, slot);
-    return ty != null && isScalarArrayTy(ty as LirType);
+    return ty != null && isAdmittedArrayTy(ty as LirType);
+}
+
+fn hasStringArrayLocal(f: Function): Bool {
+    for ty in f.locals {
+        if isStringArrayTy(ty) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn hasArrayLocals(m: Module): Bool {
@@ -746,7 +766,10 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         case.Copy(_, dst, src):
         let dt = localTy(f, dst);
         let st = localTy(f, src);
-        if !inDefer && dt != null && st != null && isScalarArrayTy(dt as LirType) && lirTypeEq(dt as LirType, st as LirType) {
+        if !inDefer && dt != null && st != null && isAdmittedArrayTy(dt as LirType) && lirTypeEq(dt as LirType, st as LirType) {
+            return "";
+        }
+        if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_STR && lirTypeEq(dt as LirType, st as LirType) && hasStringArrayLocal(f) {
             return "";
         }
         if dt != null && st != null && isHeapTy(dt as LirType) {
@@ -793,29 +816,29 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         case.Stride(_, _, _, _):
         return "Stride in fn " + f.name;
         case.ArrayNew(_, dst, _, width):
-        if !inDefer && width == 8 && scalarArrayLocal(f, dst) {
+        if !inDefer && width == 8 && admittedArrayLocal(f, dst) {
             return "";
         }
         return "ArrayNew in fn " + f.name;
         case.ArrayPush(_, arr, _, width):
-        if !inDefer && width == 8 && scalarArrayLocal(f, arr) {
+        if !inDefer && width == 8 && admittedArrayLocal(f, arr) {
             return "";
         }
         return "ArrayPush in fn " + f.name;
         case.ArrayPop(_, _, _):
         return "ArrayPop in fn " + f.name;
         case.ArrayLen(_, _, arr):
-        if !inDefer && scalarArrayLocal(f, arr) {
+        if !inDefer && admittedArrayLocal(f, arr) {
             return "";
         }
         return "ArrayLen in fn " + f.name;
         case.ArrayGet(_, _, arr, _, width, _):
-        if !inDefer && width == 8 && scalarArrayLocal(f, arr) {
+        if !inDefer && width == 8 && admittedArrayLocal(f, arr) {
             return "";
         }
         return "ArrayGet in fn " + f.name;
         case.ArraySet(_, arr, _, _, width, _):
-        if !inDefer && width == 8 && scalarArrayLocal(f, arr) {
+        if !inDefer && width == 8 && admittedArrayLocal(f, arr) {
             return "";
         }
         return "ArraySet in fn " + f.name;
@@ -1027,7 +1050,7 @@ fn classifyModuleShape(m: Module): String {
         }
         ti = 0;
         while ti < f.locals.length() {
-            if isSigBlockedTy(f.locals[ti]) && !isScalarArrayTy(f.locals[ti]) {
+            if isSigBlockedTy(f.locals[ti]) && !isAdmittedArrayTy(f.locals[ti]) {
                 return "unsupported local type in fn `" + f.name + "`";
             }
             ti = ti + 1;

@@ -170,7 +170,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
 | Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots and proven discards, `ReleaseField` for concrete object fields in their registered destructors; general ARC dispatch deferred |
-| ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements |
+| ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements and String elements |
 | ArrayPop | R | deferred; LLVM has no typed instruction lowering |
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
@@ -197,20 +197,46 @@ runtime helpers in place of LLVM's inline fast paths.
 Checked indexes use unsigned bounds, so negative indexes also trap.
 Unchecked access still relies on the LIR bounds proof.
 
+String-element arrays follow the LLVM retain sites. Push retains the
+incoming string before the native push. A get retains the materialized
+word before replacing the destination slot, releasing the word the
+destination previously owned. A set retains the new word, reads the
+old word through the matching (checked or unchecked) get helper,
+publishes the new word, then drops the old array share with
+`rnx_release_str`. That internal old-word release is separate from
+the builder's own materialized get and its swept release, so both
+shares drop exactly once. The tracked allocation registers an
+element destructor that loads the stored pointer from the slot
+address and jumps to `rnx_release_str`: the tracked heap destroy
+path (`compiler/runtime/src/native/collections.rs`, `heap_destroy`)
+passes the address of each element slot, unlike `rnx_release_array`,
+which passes the element value. Releasing the array therefore drops
+one share per remaining element. Non-parameter String slots in a
+String-array function join the tracked slots: string constants,
+concatenations and gets release the previous slot word before
+storing, a fresh same-block producer can move into a slot through a
+single-use swept non-retaining copy, explicit releases clear the
+slot, and exit cleanup drops what remains. String results, other
+String uses (calls other than the length builtin, conversions,
+terminator operands) and copies without that fresh-move proof stay
+loud in such functions.
+
 A fresh literal can move to a non-parameter slot after its same-block
 pushes. The pushes and the copy must be the allocation slot's only
 uses, and `releaseOldSites` must report a non-retaining copy and a
 destination write. Array allocation and move destinations start null.
 Replacing a destination releases its previous share; a move clears the
 source. Explicit swept releases clear the slot, so exit cleanup cannot
-drop it twice. Eight-byte scalar elements never acquire a share; heap
-and `Any` elements, including strings and nested arrays, stay loud
-until their load, replacement, and destructor paths are wired.
+drop it twice. Eight-byte scalar elements never acquire a share.
+Object, nested-array, `Any` and other heap elements stay loud: the
+LLVM object-element replacement routes the old word through
+`rnx_release_array` as if it were an array header, and no corpus
+proof establishes that equivalence for this emitter.
 Packed F32 elements, array copies without a fresh move, array calls
 and results, and functions combining arrays with defers stay loud.
-The staged CLI accepts these scalar-array local candidates and uses
-the emitter's ownership proof before assembling or linking them.
-Array signatures still use the host seam.
+The staged CLI accepts these scalar- and String-array local
+candidates and uses the emitter's ownership proof before assembling
+or linking them. Array signatures still use the host seam.
 
 ## Tests
 
@@ -232,6 +258,14 @@ Array signatures still use the host seam.
   replacement, length, unchecked reads in a bounded loop, and the
   swept release. `array_get_oob` and `array_set_oob` pin the runtime
   error and exit status for negative and upper-bound indexes.
+  `array_string` covers a concatenated element, a push, a checked get
+  held past a checked replacement, an unchecked get, a same-slot
+  unchecked replacement, and length, with the driver asserting the
+  tracked slot destructor and eight retained shares (two pushes, four
+  materialized gets, and two replacement retains).
+  `array_string_get_oob` and
+  `array_string_set_oob` pin the same runtime error and exit status
+  for String elements.
   `switches` uses a frame-backed enum tag in the hand-written dump so
   it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
   covers direct catches and checked-call propagation, and
@@ -727,7 +761,7 @@ Array signatures still use the host seam.
    classification remain deferred. Float remainder is rejected, as
    in LLVM.
 
-General ARC dispatch, closures and dynamic dispatch, heap-element arrays, GenRef,
+General ARC dispatch, closures and dynamic dispatch, object-element arrays, GenRef,
 thread/pool calls, StackAlloc, EnumNew, ObjNewArena, statics init and
 cross-CGU sharing, panic/allocator setters, multi-slot signatures,
 Vec ops, and InlineAsm are still deferred. Asm labels inside defer

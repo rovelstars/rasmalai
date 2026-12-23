@@ -16,3 +16,8 @@ fn HeapMain(): Int {
     let values = ["one", "two"];
     return values.length;
 }
+
+fn NestedMain(): Int {
+    let values = [["one"], ["two"]];
+    return values.length;
+}

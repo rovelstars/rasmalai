@@ -22,6 +22,11 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         let nested = emitDumpText(text.replace("array<i64>", "array<array<i64>>"));
         assert(!nested.ok && nested.error.contains("eight-byte scalar elements"), "nested arrays require element ownership: " + nested.error);
     }
+    if name == "array_string" {
+        assert(r.text.contains("mov edx, 8\n    lea rcx, [rip + .Larray_string_slot_drop]\n    call rnx_heap_track"), "String array tracks eight-byte slots with a destructor");
+        assert(r.text.contains("mov rdi, QWORD PTR [rdi]\n    jmp rnx_release_str"), "array destructor loads the stored pointer");
+        assert(r.text.split("    call rnx_retain\n").length() == 9, "pushes, materialized gets and replacements each retain one share");
+    }
     if name.startsWith("arc_copy_fresh_return") || name == "arc_fresh_source_return_with_copy" {
         let retains = r.text.split("    call rnx_retain\n").length();
         let errorRetains = r.text.split("    and rdi, -2\n    call rnx_retain\n").length();
@@ -364,7 +369,10 @@ test fn corpusEmitsAllCases() {
         "arc_field_load_discarded_defer",
         "array_scalar",
         "array_get_oob",
-        "array_set_oob"];
+        "array_set_oob",
+        "array_string",
+        "array_string_get_oob",
+        "array_string_set_oob"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

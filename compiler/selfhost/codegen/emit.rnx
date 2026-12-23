@@ -55,6 +55,7 @@ import {
     TAG_VOID,
     lirTypeTag,
     lirTypeEq,
+    innerOf,
     objNameOf,
     enumIdOf,
     enumMaxPayloads,
@@ -283,6 +284,9 @@ class Emitter {
     let inDefer: Bool;
     let errorBinds: Array<Int>;
     let objectDrops: Array<Int>;
+    let arrayStringSlots: Array<Int>;
+    let hasStringArrays: Bool;
+    let needsArrayStringDtor: Bool;
     let arcFacts: ReleaseOldRes?;
 
     init(m: Module) {
@@ -304,6 +308,9 @@ class Emitter {
         this.inDefer = false;
         this.errorBinds = [];
         this.objectDrops = [];
+        this.arrayStringSlots = [];
+        this.hasStringArrays = false;
+        this.needsArrayStringDtor = false;
         this.arcFacts = null;
     }
 
@@ -501,7 +508,11 @@ class Emitter {
                 this.fail("E108: codegen: Builtin target `" + name + "` is not a plain symbol (intrinsic mapping is tranche 2)");
                 return;
             }
-            this.emitCalleeCall(f, name, cd.args, [], TAG_VOID, dst);
+            let symbol = name;
+            if this.hasStringArrays && name == "__rnx_string_len" {
+                symbol = "rnx_string_len";
+            }
+            this.emitCalleeCall(f, symbol, cd.args, [], TAG_VOID, dst);
             pass;
             case.Value(v):
             this.deferInstr("Call(Value)", "M/H", "closure dispatch (box fid + table + thunks) is tranche 2");
@@ -678,6 +689,9 @@ class Emitter {
             if !this.checkLocal(f, dst, "Const dst") {
                 return;
             }
+            if containsInt(this.arrayStringSlots, dst) {
+                this.releaseArrayStringSlot(dst);
+            }
             switch lit {
                 case.Int(v):
                 this.line("    mov rax, " + v.toString());
@@ -751,7 +765,11 @@ class Emitter {
             this.loadSlot("rdi", lhs);
             this.loadSlot("rsi", rhs);
             this.line("    call rnx_string_concat");
-            this.storeSlot(dst, "rax");
+            if containsInt(this.arrayStringSlots, dst) {
+                this.storeArrayStringResult(dst, false);
+            } else {
+                this.storeSlot(dst, "rax");
+            }
             pass;
             case.ToStr(span, dst, src):
             this.emitToStr(f, dst, src);
@@ -767,6 +785,11 @@ class Emitter {
             pass;
             case.ArrayPush(span, arr, value, elemSize):
             if this.checkArrayElement(f, "ArrayPush", arr, value, elemSize) {
+                if this.isStringLocal(f, value) {
+                    this.retainObjectLocal(value);
+                    this.loadSlot("rax", arr);
+                    this.emitTrapNull(span, "push to null array");
+                }
                 this.loadSlot("rdi", arr);
                 this.loadSlot("rsi", value);
                 this.line("    mov edx, 8");
@@ -790,20 +813,33 @@ class Emitter {
             pass;
             case.ArrayGet(span, dst, arr, index, elemSize, unchecked):
             if this.checkArrayElement(f, "ArrayGet", arr, dst, elemSize) && this.checkArrayIndex(f, "ArrayGet", index) {
-                this.loadSlot("rdi", arr);
-                this.loadSlot("rsi", index);
-                this.line("    mov edx, 8");
-                this.line("    call " + (unchecked? "rnx_array_get_unchecked": "rnx_array_get"));
-                this.storeSlot(dst, "rax");
+                this.emitArrayRead(arr, index, unchecked);
+                if this.isStringLocal(f, dst) {
+                    this.storeArrayStringResult(dst, true);
+                } else {
+                    this.storeSlot(dst, "rax");
+                }
             }
             pass;
             case.ArraySet(span, arr, index, value, elemSize, unchecked):
             if this.checkArrayElement(f, "ArraySet", arr, value, elemSize) && this.checkArrayIndex(f, "ArraySet", index) {
+                let stringValue = this.isStringLocal(f, value);
+                if stringValue {
+                    this.retainObjectLocal(value);
+                    this.emitArrayRead(arr, index, unchecked);
+                    this.line("    sub rsp, 16");
+                    this.line("    mov QWORD PTR [rsp], rax");
+                }
                 this.loadSlot("rdi", arr);
                 this.loadSlot("rsi", index);
                 this.loadSlot("rdx", value);
                 this.line("    mov ecx, 8");
                 this.line("    call " + (unchecked? "rnx_array_set_unchecked": "rnx_array_set"));
+                if stringValue {
+                    this.line("    mov rdi, QWORD PTR [rsp]");
+                    this.line("    add rsp, 16");
+                    this.line("    call rnx_release_str");
+                }
             }
             pass;
             case.ObjNew(span, dst, klass, size):
@@ -970,7 +1006,9 @@ class Emitter {
             if arc == ARC_CHECKED_DISCARD || arc == ARC_CHECKED_ARG_DROP {
                 return;
             }
-            if this.isArrayLocal(f, obj) && (local || !this.ownsObjectLocal(obj)) {
+            if containsInt(this.arrayStringSlots, obj) {
+                this.releaseArrayStringSlot(obj);
+            } else if this.isArrayLocal(f, obj) && (local || !this.ownsObjectLocal(obj)) {
                 this.deferInstr("Release", "M", "array release requires an owned slot and local=false");
             } else if arc == ARC_DISCARD {
                 this.releaseObjectLocal(obj);
@@ -1039,6 +1077,13 @@ class Emitter {
             return;
         }
         if arc != ARC_NONE {
+            if containsInt(this.arrayStringSlots, dst) && arc == ARC_MOVE {
+                this.releaseArrayStringSlot(dst);
+                this.loadSlot("rax", src);
+                this.line("    mov " + slot(src) + ", 0");
+                this.storeSlot(dst, "rax");
+                return;
+            }
             let move = arc == ARC_MOVE || arc == ARC_OVERWRITE;
             if arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE {
                 this.retainObjectLocal(src);
@@ -1078,6 +1123,36 @@ class Emitter {
         return localId >= 0 && localId < f.locals.length() && lirTypeTag(this.localTy(f, localId)) == TAG_ARRAY;
     }
 
+    fn isStringLocal(f: Function, localId: Int): Bool {
+        return localId >= 0 && localId < f.locals.length() && lirTypeTag(this.localTy(f, localId)) == TAG_STR;
+    }
+
+    fn emitArrayRead(arr: Int, index: Int, unchecked: Bool): Void {
+        this.loadSlot("rdi", arr);
+        this.loadSlot("rsi", index);
+        this.line("    mov edx, 8");
+        this.line("    call " + (unchecked? "rnx_array_get_unchecked": "rnx_array_get"));
+    }
+
+    fn releaseArrayStringSlot(dst: Int): Void {
+        this.loadSlot("rdi", dst);
+        this.line("    mov " + slot(dst) + ", 0");
+        this.line("    call rnx_release_str");
+    }
+
+    fn storeArrayStringResult(dst: Int, retain: Bool): Void {
+        this.line("    sub rsp, 16");
+        this.line("    mov QWORD PTR [rsp], rax");
+        if retain {
+            this.line("    mov rdi, rax");
+            this.line("    call rnx_retain");
+        }
+        this.releaseArrayStringSlot(dst);
+        this.line("    mov rax, QWORD PTR [rsp]");
+        this.line("    add rsp, 16");
+        this.storeSlot(dst, "rax");
+    }
+
     fn arrayElement(f: Function, op: String, arr: Int, elemSize: Int): LirType? {
         if !this.checkLocal(f, arr, op + " array") {
             return null;
@@ -1086,7 +1161,7 @@ class Emitter {
         switch ty {
             case.Array(elem):
             let tag = lirTypeTag(elem);
-            if elemSize == 8 && (tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64) {
+            if elemSize == 8 && (tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_STR) {
                 if arr >= f.params.length() && !this.ownsObjectLocal(arr) {
                     this.deferInstr(op, "R", "array slot has no owned producer");
                     return null;
@@ -1096,7 +1171,7 @@ class Emitter {
             pass;
             default: pass;
         }
-        this.deferInstr(op, "R", "requires an array with eight-byte scalar elements");
+        this.deferInstr(op, "R", "requires an array with eight-byte scalar elements or String");
         return null;
     }
 
@@ -1141,7 +1216,12 @@ class Emitter {
         this.line("    mov rdi, rax");
         this.line("    mov esi, 1");
         this.line("    mov edx, 8");
-        this.line("    xor ecx, ecx");
+        if lirTypeTag(elem as LirType) == TAG_STR {
+            this.needsArrayStringDtor = true;
+            this.line("    lea rcx, [rip + .Larray_string_slot_drop]");
+        } else {
+            this.line("    xor ecx, ecx");
+        }
         this.line("    call rnx_heap_track");
         let kind = prettyKindCode(elem as LirType);
         this.loadSlot("rdi", dst);
@@ -1864,6 +1944,9 @@ class Emitter {
                 this.releaseObjectLocal(obj);
             }
             i = i + 1;
+        }
+        for obj in this.arrayStringSlots {
+            this.releaseArrayStringSlot(obj);
         }
     }
 
@@ -4010,6 +4093,84 @@ class Emitter {
         return false;
     }
 
+    fn freshArrayStringMove(f: Function, bi: Int, ii: Int, dst: Int, src: Int): Bool {
+        if ii == 0 || dst == src || !containsInt(this.arrayStringSlots, dst) || !containsInt(this.arrayStringSlots, src) {
+            return false;
+        }
+        let fresh = false;
+        switch f.blocks[bi].instrs[ii - 1] {
+            case.Const(_, slotId, _): fresh = slotId == src;
+            pass;
+            case.Concat(_, slotId, _, _): fresh = slotId == src;
+            pass;
+            case.ArrayGet(_, slotId, _, _, _, _): fresh = slotId == src;
+            pass;
+            default: pass;
+        }
+        return fresh && this.isSingleUseTemp(f, src) && this.objectCopySite(f, bi, ii, dst, false) >= 0;
+    }
+
+    fn admitArrayStringInstr(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int): Void {
+        let ins = f.blocks[bi].instrs[ii];
+        let slots: Array<Int> = [];
+        instrDsts(ins, slots);
+        instrReads(ins, slots);
+        let touchesString = false;
+        for slotId in slots {
+            touchesString = touchesString || this.isStringLocal(f, slotId);
+        }
+        if !touchesString {
+            return;
+        }
+        switch ins {
+            case.Const(_, dst, lit):
+            if containsInt(this.arrayStringSlots, dst) {
+                switch lit {
+                    case.Str(_): return;
+                    case.Null: return;
+                    default: pass;
+                }
+            }
+            pass;
+            case.Concat(_, dst, lhs, rhs):
+            if containsInt(this.arrayStringSlots, dst) && this.isStringLocal(f, lhs) && this.isStringLocal(f, rhs) {
+                return;
+            }
+            pass;
+            case.Copy(_, dst, src):
+            if this.freshArrayStringMove(f, bi, ii, dst, src) {
+                plans[bi][ii] = ARC_MOVE;
+                return;
+            }
+            pass;
+            case.Release(_, obj, _):
+            if containsInt(this.arrayStringSlots, obj) {
+                return;
+            }
+            pass;
+            case.ArrayGet(_, dst, _, _, _, _):
+            if containsInt(this.arrayStringSlots, dst) {
+                return;
+            }
+            pass;
+            case.ArrayPush(_, _, _, _): return;
+            case.ArraySet(_, _, _, _, _, _): return;
+            case.Call(call):
+            switch call.target {
+                case.Builtin(name):
+                if (name == "rnx_string_len" || name == "__rnx_string_len") && call.args.length() == 1 && call.dsts.length() == 1
+                && this.isStringLocal(f, call.args[0]) && lirTypeTag(this.localTy(f, call.dsts[0])) == TAG_I64 {
+                    return;
+                }
+                pass;
+                default: pass;
+            }
+            pass;
+            default: pass;
+        }
+        this.deferInstr("array String slot use", "M", "requires an owned String producer, fresh move, release or supported borrow");
+    }
+
     fn admitArrayInstr(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int): Void {
         let ins = f.blocks[bi].instrs[ii];
         switch ins {
@@ -4054,8 +4215,12 @@ class Emitter {
             return;
         }
         let hasArrays = false;
+        let hasStrings = false;
         for ty in f.locals {
             hasArrays = hasArrays || lirTypeTag(ty) == TAG_ARRAY;
+            if lirTypeTag(ty) == TAG_ARRAY && lirTypeTag(innerOf(ty)) == TAG_STR {
+                hasStrings = true;
+            }
         }
         if !hasArrays {
             return;
@@ -4064,18 +4229,42 @@ class Emitter {
             this.deferInstr("Defer", "M", "array slot ownership through defers is not proven");
             return;
         }
+        if hasStrings {
+            this.hasStringArrays = true;
+            if lirTypeTag(f.ret) == TAG_STR {
+                this.deferInstr("Ret", "M", "String result ownership in an array function is not proven");
+                return;
+            }
+            let li = f.params.length();
+            while li < f.locals.length() {
+                if this.isStringLocal(f, li) {
+                    this.arrayStringSlots.push(li);
+                }
+                li = li + 1;
+            }
+        }
         let bi = 0;
         while bi < f.blocks.length() && !this.failed {
             let block = f.blocks[bi];
             let ii = 0;
             while ii < block.instrs.length() && !this.failed {
                 this.admitArrayInstr(f, plans, bi, ii);
+                if hasStrings && !this.failed {
+                    this.admitArrayStringInstr(f, plans, bi, ii);
+                }
                 ii = ii + 1;
             }
             let slots: Array<Int> = [];
             termReads(block.term, slots);
             if this.referencesArray(f, slots) {
                 this.deferInstr("array terminator operand", "M", "array exits and dispatch are not proven");
+            }
+            if hasStrings {
+                for localId in slots {
+                    if this.isStringLocal(f, localId) {
+                        this.deferInstr("array String terminator operand", "M", "String exits and dispatch are not proven");
+                    }
+                }
             }
             bi = bi + 1;
         }
@@ -4095,6 +4284,8 @@ class Emitter {
         this.deferRun = 0;
         this.errorBinds = [];
         this.objectDrops = [];
+        this.arrayStringSlots = [];
+        this.hasStringArrays = false;
         this.arcFacts = null;
         let arcPlans: Array<Array<Int>> = [];
         let b = 0;
@@ -4250,6 +4441,9 @@ class Emitter {
         while oi < this.objectDrops.length() {
             this.line("    mov " + slot(this.objectDrops[oi]) + ", 0");
             oi = oi + 1;
+        }
+        for dst in this.arrayStringSlots {
+            this.line("    mov " + slot(dst) + ", 0");
         }
         let np = f.params.length();
         let p = 0;
@@ -4662,6 +4856,14 @@ class Emitter {
                 return new EmitOut(false, "", this.errMsg);
             }
             fi = fi + 1;
+        }
+        if this.needsArrayStringDtor {
+            this.line("    .text");
+            this.line(".Larray_string_slot_drop:");
+            this.line("    .cfi_startproc");
+            this.line("    mov rdi, QWORD PTR [rdi]");
+            this.line("    jmp rnx_release_str");
+            this.line("    .cfi_endproc");
         }
         this.emitGlue(entrySym);
         this.emitStringsAndStatics();

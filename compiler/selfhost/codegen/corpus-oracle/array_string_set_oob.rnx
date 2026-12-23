@@ -1,0 +1,5 @@
+fn Main(): Int {
+    let values = ["one"];
+    values[1] = "two";
+    return 0;
+}
