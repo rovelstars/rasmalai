@@ -208,6 +208,18 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         let noRelease = emitDumpText(text.replace("  Release span=0..0 obj=%4 local=false\n", ""));
         assert(!noRelease.ok && noRelease.error.contains("deferred instruction Call"), name + " rejects the escape edge with no discard release");
     }
+    if name == "arc_checked_escape_loop_assigned" {
+        let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%13 src=%10\n", ""));
+        assert(!noMove.ok && noMove.error.contains("deferred instruction Call"), name + " rejects the loop escape edge with no success move");
+    }
+    if name == "arc_checked_escape_loop_discarded" {
+        let noRelease = emitDumpText(text.replace("  Release span=0..0 obj=%10 local=false\n", ""));
+        assert(!noRelease.ok && noRelease.error.contains("deferred instruction Call"), name + " rejects the loop escape edge with no discard release");
+    }
+    if name == "arc_checked_escape_shared_throw" {
+        let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%7 src=%5\n", ""));
+        assert(!noMove.ok && noMove.error.contains("deferred instruction Call"), name + " rejects a shared-escape success edge with no move");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -258,6 +270,9 @@ test fn corpusEmitsAllCases() {
         "arc_checked_escape_assigned",
         "arc_checked_escape_discarded",
         "arc_checked_escape_defer",
+        "arc_checked_escape_loop_assigned",
+        "arc_checked_escape_loop_discarded",
+        "arc_checked_escape_shared_throw",
         "arc_checked_overwrite",
         "arc_discarded",
         "arc_discarded_checked",

@@ -1,0 +1,87 @@
+module
+class 0 name=Probe struct=false tparams=[] fields=[id:i64:false:Probe] field_index={id=0} methods={} deinit=-1 dtor=0 ifaces=[] parent=-1
+fn 0 name=dropProbe params=[obj:Probe] sig_params=[obj:Probe] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe,i64,i64,i64]
+ block 0:
+  GetField span=0..0 dst=%1 obj=%0 field=0
+  StaticLoad span=0..0 dst=%2 slot=0
+  Const span=0..0 dst=%3 lit=Int(10)
+  Arith span=0..0 op=Mul kind=Int dst=%2 lhs=%2 rhs=%3
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%2 rhs=%1
+  StaticStore span=0..0 slot=0 src=%2
+  term Ret []
+fn 1 name=make params=[i64] sig_params=[i64] ret=obj:Probe throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,obj:Probe]
+ block 0:
+  ObjNew span=0..0 dst=%1 class=0 size=24
+  SetField span=0..0 obj=%1 field=0 value=%0
+  term Ret [%1]
+fn 2 name=observe params=[] sig_params=[] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,i64,i64]
+ block 0:
+  StaticLoad span=0..0 dst=%0 slot=0
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
+  Const span=0..0 dst=%1 lit=Str("\n")
+  Const span=0..0 dst=%2 lit=Int(32)
+  Const span=0..0 dst=%3 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%1 rhs=%2
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%2,%3]
+  term Ret []
+fn 3 name=checked params=[i64,bool] sig_params=[i64,bool] ret=obj:Probe throws=true unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,bool,i64,obj:Probe]
+ block 0:
+  term BrIf span=0..0 cond=%1 then=1 else=2
+ block 1:
+  Const span=0..0 dst=%2 lit=Int(9)
+  term Throw span=0..0 src=%2 catch=-
+ block 2:
+  ObjNew span=0..0 dst=%3 class=0 size=24
+  SetField span=0..0 obj=%3 field=0 value=%0
+  term Ret [%3]
+fn 4 name=work params=[i64] sig_params=[i64] ret=void throws=true unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,obj:Probe,obj:Probe,i64,i64,bool,i64,i64,bool,obj:Probe,error,error,obj:Probe,i64,i64]
+ block 0:
+  Const span=0..0 dst=%1 lit=Int(3)
+  Call span=0..0 dsts=[%2] err=- target=Fn(1) args=[%1]
+  Copy span=0..0 dst=%3 src=%2
+  Const span=0..0 dst=%4 lit=Int(0)
+  Copy span=0..0 dst=%5 src=%4
+  term Br 1
+ block 1:
+  Cmp span=0..0 op=Lt kind=Int dst=%6 lhs=%5 rhs=%0
+  term BrIf span=0..0 cond=%6 then=2 else=3
+ block 2:
+  Const span=0..0 dst=%7 lit=Int(9)
+  Const span=0..0 dst=%8 lit=Int(1)
+  Cmp span=0..0 op=Eq kind=Int dst=%9 lhs=%5 rhs=%8
+  Call span=0..0 dsts=[%10] err=%11 target=Fn(3) args=[%7,%9]
+  term BrErr span=0..0 err=%11 catch=5 bind=%12 next=4 depth=0
+ block 3:
+  Release span=0..0 obj=%3 local=false
+  term Ret []
+ block 4:
+  Copy span=0..0 dst=%13 src=%10
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[]
+  Const span=0..0 dst=%14 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%15 lhs=%5 rhs=%14
+  Copy span=0..0 dst=%5 src=%15
+  Release span=0..0 obj=%13 local=false
+  term Br 1
+ block 5:
+  term Throw span=0..0 src=%12 catch=-
+fn 5 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,error,error,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Int(2)
+  Call span=0..0 dsts=[] err=%1 target=Fn(4) args=[%0]
+  term BrErr span=0..0 err=%1 catch=1 bind=%2 next=2 depth=0
+ block 1:
+  Call span=0..0 dsts=[] err=- target=Fn(2) args=[]
+  Const span=0..0 dst=%3 lit=Int(0)
+  term Ret [%3]
+ block 2:
+  Const span=0..0 dst=%3 lit=Int(1)
+  term Ret [%3]
+class_index={Probe=0}
+interface_index={}
+enum_index={}
+fn_index={Main=5}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[i64]
+end

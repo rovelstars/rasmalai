@@ -674,6 +674,24 @@ ELF `section` and power-of-two `align` are honored.
    propagation `Throw` block shared by several `BrErr` terminators
    admits too: the move binding lives in the exclusive success block
    and the other error edges never bind the temporary.
+   The loop-escape shapes keep the same proof. A checked fresh call in
+   a loop body sends failure to the propagation `Throw` block, and the
+   exclusive success block carries the move. Each successful iteration
+   releases the moved local at the swept scope edge, and a failed
+   iteration escapes through the `Throw` cleanup after its drain.
+   `arc_checked_escape_loop_assigned` and
+   `arc_checked_escape_loop_discarded` cover the move and discard
+   forms. Both expect the emitter trace, where the escaping iteration
+   drops the tracked holder; stock skips that drop and prints the
+   lower count, the same missed-drop family. A shared propagation
+   block admits too: two `BrErr` terminators bind the same error local
+   into one `Throw` block, and a move in one exclusive success block
+   still binds because the error edges never bind the temporary. Stock
+   lowering gives each sequential checked call its own propagation
+   block, and the bare-catch rethrow shares a catch trampoline instead
+   of the `Throw` block, so `arc_checked_escape_shared_throw` splices
+   two single-escape lowers into one shared `Throw` block. Its oracle
+   source is the sequential shape, behaviorally equivalent.
 3. Switch dispatch is covered. Arm bodies still defer heap enum payloads
    and narrowing that requires an owning `Any` cast or object retain.
 4. Mixed-width `Copy`/`Cast`, foreign calls and multi-class SysV ABI
