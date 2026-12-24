@@ -1,0 +1,953 @@
+//! aarch64 AAPCS64 scalar-subset asm-text emitter (A2a).
+//!
+//! Consume the sysroot AbiTable rows and the codegen/aarch64/abi.rnx
+//! assignment helpers; no register allocation beyond the single x19 local
+//! pin. Frame rules: stp x29/x30 pair, optional stp x19/x20 callee-saved
+//! pair when a function calls and has at least one GP local (local 0 is
+//! pinned in x19 across calls), locals at [x29-(n+1)*8], stack args at
+//! [sp,#k*8], frame rounded to 16. AAPCS64 has no red zone: every spill
+//! lives inside the frame.
+//!
+//! Div/Mod semantics mirror the LIR contract (REQ-BE-03) as the x86 emitter
+//! does: explicit zero-check branch to a brk fatal block (aarch64 sdiv
+//! returns 0 on divide-by-zero, so the hardware cannot be relied on), plus
+//! the INT64_MIN / -1 guard (result INT64_MIN for div, 0 for mod).
+//!
+//! Subset in: Const (Int/UInt/Bool/Null), Copy, Cast (GP, I8 sign-extend),
+//! Convert (IntToFloat/FloatToInt/F32ToF64/F64ToF32), Arith int ops
+//! (Add/Sub/Mul/BitAnd/BitOr/BitXor/Shl/Zshr/Div/Mod, Int+UInt kinds) and
+//! float ops (Add/Sub/Mul/Div), Cmp (int+uint+float), Not, Neg,
+//! PtrLoad/PtrStore, Call (Fn/Method by name, scalar args per
+//! abiAssignArgs, single result), Terminator Ret/Br/BrIf.
+//! Subset out (loud error): Str/Float literals, Vec4f/Vec4i, Tuple
+//! multi-slot, ObjNew/EnumNew/closure, GetField/SetField, AddrOf,
+//! StaticLoad/Store, Defer/RunDefers, Switch, Throw/Rethrow, GenRef,
+//! Thread/Pool, Dyn/Value/Builtin/Foreign calls, Assert/Panic, InlineAsm.
+import {
+    Instr,
+    Terminator,
+    CallData,
+    CallTarget,
+    Module,
+    Function,
+    LirType,
+    Lit,
+    FloatKind,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    ConvertKind,
+    lirTypeTag,
+    instrTag,
+    callDataOf,
+    TAG_F64,
+    TAG_F32,
+    TAG_I8,
+    TAG_VEC4F,
+    TAG_VEC4I,
+    TAG_TUPLE
+} from "../../lir/lib";
+import {
+    Arch,
+    AbiTable,
+    abiForArch
+} from "../../sysroot/lib";
+import {
+    AbiPlace,
+    abiAssignArgs,
+    abiAssignRet
+} from "./abi";
+
+export class A64Out {
+    let ok: Bool;
+    let text: String;
+    let error: String;
+
+    init(ok: Bool, text: String, error: String) {
+        this.ok = ok;
+        this.text = text;
+        this.error = error;
+    }
+}
+
+fn a64IsGpTag(tag: Int): Bool {
+    if tag == TAG_F64 || tag == TAG_F32 || tag == TAG_VEC4F || tag == TAG_VEC4I || tag == TAG_TUPLE {
+        return false;
+    }
+    return true;
+}
+
+fn a64ImmChunks(v: Int): Array<Int> {
+    let chunks: Array<Int> = [];
+    let shift = 0;
+    let i = 0;
+    while i < 4 {
+        chunks.push((v >> shift) & 0xffff);
+        shift = shift + 16;
+        i = i + 1;
+    }
+    return chunks;
+}
+
+fn a64CondFor(op: CmpOp, isUInt: Bool): String {
+    let scond: Array<String> = ["eq", "ne", "lt", "le", "gt", "ge"];
+    let ucond: Array<String> = ["eq", "ne", "lo", "ls", "hi", "hs"];
+    let idx = 0;
+    switch op {
+        case.Eq: idx = 0;
+        pass;
+        case.NotEq: idx = 1;
+        pass;
+        case.Lt: idx = 2;
+        pass;
+        case.LtEq: idx = 3;
+        pass;
+        case.Gt: idx = 4;
+        pass;
+        case.GtEq: idx = 5;
+        pass;
+    }
+    if isUInt {
+        return ucond[idx];
+    }
+    return scond[idx];
+}
+
+class A64Emitter {
+    let table: AbiTable;
+    let module: Module;
+    let curFn: Int;
+    let trapN: Int;
+    let lines: Array<String>;
+    let ok: Bool;
+    let error: String;
+    let pin19: Bool;
+    let nlocals: Int;
+    let frame: Int;
+    let hasCall: Bool;
+    let trapQueue: Array<String>;
+
+    init(table: AbiTable, module: Module) {
+        this.table = table;
+        this.module = module;
+        this.curFn = 0;
+        this.trapN = 0;
+        this.lines = [];
+        this.ok = true;
+        this.error = "";
+        this.pin19 = false;
+        this.nlocals = 0;
+        this.frame = 0;
+        this.hasCall = false;
+        this.trapQueue = [];
+    }
+
+    fn line(s: String): Void {
+        this.lines.push(s);
+    }
+
+    fn fail(msg: String): Void {
+        if this.ok {
+            this.ok = false;
+            this.error = msg;
+        }
+    }
+
+    fn slotOff(n: Int): Int {
+        return (n + 1) * 8;
+    }
+
+    fn localTy(f: Function, n: Int): LirType {
+        if n >= 0 && n < f.locals.length() {
+            return f.locals[n];
+        }
+        return LirType.I64;
+    }
+
+    fn isPinnedRead(f: Function, local: Int): Bool {
+        return this.pin19 && local == 0 && a64IsGpTag(lirTypeTag(this.localTy(f, 0)));
+    }
+
+    fn loadGp(f: Function, reg: String, local: Int): Void {
+        if this.isPinnedRead(f, local) {
+            this.line("    mov " + reg + ", x19");
+            return;
+        }
+        this.line("    ldr " + reg + ", [x29, #-" + this.slotOff(local).toString() + "]");
+    }
+
+    fn loadFp(f: Function, reg: String, local: Int): Void {
+        this.line("    ldr " + reg + ", [x29, #-" + this.slotOff(local).toString() + "]");
+    }
+
+    fn storeGp(f: Function, local: Int, reg: String): Void {
+        this.line("    str " + reg + ", [x29, #-" + this.slotOff(local).toString() + "]");
+        if this.pin19 && local == 0 && a64IsGpTag(lirTypeTag(this.localTy(f, 0))) {
+            this.line("    mov x19, " + reg);
+        }
+    }
+
+    fn storeFp(f: Function, local: Int, reg: String): Void {
+        this.line("    str " + reg + ", [x29, #-" + this.slotOff(local).toString() + "]");
+    }
+
+    fn emitImmLoad(dst: Int, v: Int): Void {
+        if v == 0 {
+            this.line("    mov x9, xzr");
+            return;
+        }
+        if v > 0 && v < 4096 {
+            this.line("    movz x9, #" + v.toString());
+            return;
+        }
+        if v < 0 && v > -2048 {
+            this.line("    movn x9, xzr, #" + (-v - 1).toString());
+            return;
+        }
+        let chunks = a64ImmChunks(v);
+        this.line("    movz x9, #" + chunks[0].toString());
+        let i = 1;
+        while i < 4 {
+            if chunks[i] != 0 {
+                this.line("    movk x9, #" + chunks[i].toString() + ", lsl #" + (i * 16).toString());
+            }
+            i = i + 1;
+        }
+    }
+
+    fn callArgTypes(f: Function, cd: CallData): Array<LirType> {
+        let tys: Array<LirType> = [];
+        let i = 0;
+        while i < cd.args.length() {
+            tys.push(this.localTy(f, cd.args[i]));
+            i = i + 1;
+        }
+        return tys;
+    }
+
+    fn maxStackIndex(f: Function, cd: CallData): Int {
+        let places = abiAssignArgs(this.table, this.callArgTypes(f, cd));
+        let max = -1;
+        let i = 0;
+        while i < places.length() {
+            if places[i].kind == 2 && places[i].stackIndex > max {
+                max = places[i].stackIndex;
+            }
+            i = i + 1;
+        }
+        return max;
+    }
+
+    fn hasCallScan(f: Function): Bool {
+        let found = false;
+        let bi = 0;
+        while bi < f.blocks.length() && !found {
+            let ii = 0;
+            while ii < f.blocks[bi].instrs.length() {
+                if instrTag(f.blocks[bi].instrs[ii]) == 38 {
+                    found = true;
+                    ii = f.blocks[bi].instrs.length();
+                } else {
+                    ii = ii + 1;
+                }
+            }
+            bi = bi + 1;
+        }
+        return found;
+    }
+
+    fn precomputeFrame(f: Function): Void {
+        this.nlocals = f.locals.length();
+        this.hasCall = this.hasCallScan(f);
+        this.pin19 = this.hasCall && this.nlocals >= 1 && a64IsGpTag(lirTypeTag(this.localTy(f, 0)));
+        let stackBytes = 0;
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let ii = 0;
+            while ii < f.blocks[bi].instrs.length() {
+                let ins = f.blocks[bi].instrs[ii];
+                if instrTag(ins) == 38 {
+                    let cd = callDataOf(ins);
+                    let mx = this.maxStackIndex(f, cd);
+                    if mx >= 0 {
+                        stackBytes = (mx + 1) * 8;
+                    }
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        let raw = this.nlocals * 8 + stackBytes;
+        this.frame = ((raw + 15) / 16) * 16;
+    }
+
+    fn emitConst(f: Function, dst: Int, lit: Lit): Void {
+        switch lit {
+            case.Int(v):
+            this.emitImmLoad(dst, v as Int);
+            pass;
+            case.UInt(v):
+            this.emitImmLoad(dst, v as Int);
+            pass;
+            case.Bool(v):
+            if v {
+                this.line("    movz x9, #1");
+            } else {
+                this.line("    mov x9, xzr");
+            }
+            pass;
+            case.Null:
+            this.line("    mov x9, xzr");
+            pass;
+            case.Float(v, k):
+            this.fail("aarch64 emitter A2a: float literal const needs a literal pool (not in subset)");
+            pass;
+            case.Str(s):
+            this.fail("aarch64 emitter A2a: string literal const needs a data section (not in subset)");
+            pass;
+        }
+        this.storeGp(f, dst, "x9");
+    }
+
+    fn emitArith(f: Function, op: ArithOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): Void {
+        let isFloat = false;
+        switch kind {
+            case.Int: pass;
+            case.UInt: pass;
+            case.Float(k): isFloat = true;
+        }
+        if isFloat {
+            this.loadFp(f, "d0", lhs);
+            this.loadFp(f, "d1", rhs);
+            switch op {
+                case.Add: this.line("    fadd d0, d0, d1");
+                pass;
+                case.Sub: this.line("    fsub d0, d0, d1");
+                pass;
+                case.Mul: this.line("    fmul d0, d0, d1");
+                pass;
+                case.Div: this.line("    fdiv d0, d0, d1");
+                pass;
+                case.Mod: this.fail("aarch64 emitter A2a: mod on float");
+                pass;
+                case.BitAnd: this.fail("aarch64 emitter A2a: bitwise on float");
+                pass;
+                case.BitOr: this.fail("aarch64 emitter A2a: bitwise on float");
+                pass;
+                case.BitXor: this.fail("aarch64 emitter A2a: bitwise on float");
+                pass;
+                case.Shl: this.fail("aarch64 emitter A2a: shift on float");
+                pass;
+                case.Shr: this.fail("aarch64 emitter A2a: shift on float");
+                pass;
+                case.Zshr: this.fail("aarch64 emitter A2a: shift on float");
+                pass;
+            }
+            this.storeFp(f, dst, "d0");
+            return;
+        }
+        this.loadGp(f, "x9", lhs);
+        this.loadGp(f, "x10", rhs);
+        let isDivOp = false;
+        let isModOp = false;
+        switch op {
+            case.Add: this.line("    add x9, x9, x10");
+            pass;
+            case.Sub: this.line("    sub x9, x9, x10");
+            pass;
+            case.Mul: this.line("    mul x9, x9, x10");
+            pass;
+            case.BitAnd: this.line("    and x9, x9, x10");
+            pass;
+            case.BitOr: this.line("    orr x9, x9, x10");
+            pass;
+            case.BitXor: this.line("    eor x9, x9, x10");
+            pass;
+            case.Shl: this.line("    lsl x9, x9, x10");
+            pass;
+            case.Shr: this.line("    asr x9, x9, x10");
+            pass;
+            case.Zshr: this.line("    lsr x9, x9, x10");
+            pass;
+            case.Div: isDivOp = true;
+            pass;
+            case.Mod: isModOp = true;
+            pass;
+        }
+        if isDivOp {
+            this.emitDivMod(f, true, kind, dst, lhs, rhs);
+            return;
+        }
+        if isModOp {
+            this.emitDivMod(f, false, kind, dst, lhs, rhs);
+            return;
+        }
+        this.storeGp(f, dst, "x9");
+    }
+
+    fn emitDivMod(f: Function, isDiv: Bool, kind: NumKind, dst: Int, lhs: Int, rhs: Int): Void {
+        let isUInt = false;
+        switch kind {
+            case.Int: pass;
+            case.UInt: isUInt = true;
+            case.Float(k): pass;
+        }
+        let tz = ".Ltz" + this.curFn.toString() + "_" + this.trapN.toString();
+        this.trapN = this.trapN + 1;
+        this.loadGp(f, "x9", lhs);
+        this.loadGp(f, "x10", rhs);
+        this.line("    cbz x10, " + tz);
+        if isUInt {
+            if isDiv {
+                this.line("    udiv x9, x9, x10");
+            } else {
+                this.line("    udiv x11, x9, x10");
+                this.line("    msub x9, x9, x11, x10");
+            }
+            this.storeGp(f, dst, "x9");
+            return;
+        }
+        this.line("    movn x11, xzr, #0");
+        this.line("    cmp x10, x11");
+        let okLabel = ".Ldv" + this.curFn.toString() + "_" + this.trapN.toString() + "ok";
+        let doneLabel = ".Ldv" + this.curFn.toString() + "_" + this.trapN.toString() + "done";
+        this.line("    b.ne " + okLabel);
+        let chunks = a64ImmChunks(-9223372036854775808);
+        this.line("    movz x12, #" + chunks[0].toString());
+        let ci = 1;
+        while ci < 4 {
+            if chunks[ci] != 0 {
+                this.line("    movk x12, #" + chunks[ci].toString() + ", lsl #" + (ci * 16).toString());
+            }
+            ci = ci + 1;
+        }
+        this.line("    cmp x9, x12");
+        this.line("    b.ne " + okLabel);
+        if isDiv {
+            this.line("    mov x9, x12");
+        } else {
+            this.line("    mov x9, xzr");
+        }
+        this.line("    b " + doneLabel);
+        this.line(okLabel + ":");
+        if isDiv {
+            this.line("    sdiv x9, x9, x10");
+        } else {
+            this.line("    sdiv x11, x9, x10");
+            this.line("    msub x9, x9, x11, x10");
+        }
+        this.line(doneLabel + ":");
+        this.storeGp(f, dst, "x9");
+        this.trapQueue.push(tz);
+    }
+
+    fn emitCmp(f: Function, op: CmpOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): Void {
+        let isUInt = false;
+        switch kind {
+            case.Int: pass;
+            case.UInt: isUInt = true;
+            case.Float(k): pass;
+        }
+        let isFloat = false;
+        switch kind {
+            case.Int: pass;
+            case.UInt: pass;
+            case.Float(k): isFloat = true;
+        }
+        if isFloat {
+            this.loadFp(f, "d0", lhs);
+            this.loadFp(f, "d1", rhs);
+            this.line("    fcmp d0, d1");
+        } else {
+            this.loadGp(f, "x9", lhs);
+            this.loadGp(f, "x10", rhs);
+            this.line("    cmp x9, x10");
+        }
+        let cond = a64CondFor(op, isUInt);
+        this.line("    cset w11, " + cond);
+        this.storeGp(f, dst, "x11");
+    }
+
+    fn emitCall(f: Function, cd: CallData): Void {
+        let name = "";
+        switch cd.target {
+            case.Fn(id):
+            if id >= 0 && id < this.module.functions.length() {
+                name = this.module.functions[id as Int].name;
+            } else {
+                this.fail("aarch64 emitter A2a: call to out-of-range function index");
+            }
+            pass;
+            case.Method(_, mid):
+            if mid >= 0 && mid < this.module.functions.length() {
+                name = this.module.functions[mid as Int].name;
+            } else {
+                this.fail("aarch64 emitter A2a: method call to out-of-range function index");
+            }
+            pass;
+            case.Dyn(_, m):
+            this.fail("aarch64 emitter A2a: dynamic dispatch call (" + m + ") not in subset");
+            pass;
+            case.Value(_):
+            this.fail("aarch64 emitter A2a: indirect value call not in subset");
+            pass;
+            case.Builtin(n):
+            this.fail("aarch64 emitter A2a: builtin call (" + n + ") not in subset");
+            pass;
+            case.Foreign(lib, sym):
+            this.fail("aarch64 emitter A2a: foreign call (" + lib + ":" + sym + ") not in subset");
+            pass;
+        }
+        if !this.ok {
+            return;
+        }
+        let tys = this.callArgTypes(f, cd);
+        let places = abiAssignArgs(this.table, tys);
+        let pi = 0;
+        while pi < places.length() {
+            let p = places[pi];
+            let src = cd.args[pi];
+            if p.kind == 2 {
+                this.loadGp(f, "x9", src);
+                this.line("    str x9, [sp, #" + (p.stackIndex * 8).toString() + "]");
+            } else if p.kind == 1 {
+                let tag = lirTypeTag(this.localTy(f, src));
+                if tag == TAG_F32 {
+                    this.loadFp(f, "s0", src);
+                    this.line("    fmov " + p.reg + ", s0");
+                } else {
+                    this.loadFp(f, "d0", src);
+                    this.line("    fmov " + p.reg + ", d0");
+                }
+            } else {
+                this.loadGp(f, p.reg, src);
+            }
+            pi = pi + 1;
+        }
+        this.line("    bl " + name);
+        if cd.dsts.length() > 0 {
+            let dst = cd.dsts[0];
+            let retTy = LirType.I64;
+            let tid = -1;
+            switch cd.target {
+                case.Fn(id): tid = id as Int;
+                pass;
+                case.Method(_, mid): tid = mid as Int;
+                pass;
+                case.Dyn(_, m): pass;
+                case.Value(_): pass;
+                case.Builtin(n): pass;
+                case.Foreign(lib, sym): pass;
+            }
+            if tid >= 0 && tid < this.module.functions.length() {
+                retTy = this.module.functions[tid].ret;
+            }
+            let retTag = lirTypeTag(retTy);
+            if retTag == TAG_F64 {
+                this.line("    str d0, [x29, #-" + this.slotOff(dst).toString() + "]");
+            } else if retTag == TAG_F32 {
+                this.line("    str s0, [x29, #-" + this.slotOff(dst).toString() + "]");
+            } else {
+                this.storeGp(f, dst, "x0");
+            }
+        }
+    }
+
+    fn emitConvert(f: Function, kind: ConvertKind, dst: Int, src: Int): Void {
+        switch kind {
+            case.IntToFloat(k):
+            this.loadGp(f, "x9", src);
+            switch k {
+                case.Strict:
+                this.line("    scvdf d0, x9");
+                this.storeFp(f, dst, "d0");
+                pass;
+                case.Fast:
+                this.line("    scvdf s0, x9");
+                this.storeFp(f, dst, "s0");
+                pass;
+            }
+            pass;
+            case.FloatToInt:
+            let st = lirTypeTag(this.localTy(f, src));
+            if st == TAG_F32 {
+                this.loadFp(f, "s0", src);
+                this.line("    fcvtzs w9, s0");
+            } else {
+                this.loadFp(f, "d0", src);
+                this.line("    fcvtzs x9, d0");
+            }
+            this.storeGp(f, dst, "x9");
+            pass;
+            case.F32ToF64:
+            this.loadFp(f, "s0", src);
+            this.line("    fcvd d0, s0");
+            this.storeFp(f, dst, "d0");
+            pass;
+            case.F64ToF32:
+            this.loadFp(f, "d0", src);
+            this.line("    fcvt s0, d0");
+            this.storeFp(f, dst, "s0");
+            pass;
+        }
+    }
+
+    fn emitInstr(f: Function, ins: Instr): Void {
+        switch ins {
+            case.Const(_, dst, lit):
+            this.emitConst(f, dst, lit);
+            pass;
+            case.Copy(_, dst, src):
+            if this.isPinnedRead(f, src) {
+                this.line("    mov x9, x19");
+            } else {
+                this.loadGp(f, "x9", src);
+            }
+            this.storeGp(f, dst, "x9");
+            pass;
+            case.Cast(_, dst, src):
+            if lirTypeTag(this.localTy(f, src)) == TAG_I8 {
+                this.loadGp(f, "x9", src);
+                this.line("    sxtw x9, w9");
+            } else if this.isPinnedRead(f, src) {
+                this.line("    mov x9, x19");
+            } else {
+                this.loadGp(f, "x9", src);
+            }
+            this.storeGp(f, dst, "x9");
+            pass;
+            case.Convert(_, dst, src, kind):
+            this.emitConvert(f, kind, dst, src);
+            pass;
+            case.Arith(_, op, kind, dst, lhs, rhs):
+            this.emitArith(f, op, kind, dst, lhs, rhs);
+            pass;
+            case.Cmp(_, op, kind, dst, lhs, rhs):
+            this.emitCmp(f, op, kind, dst, lhs, rhs);
+            pass;
+            case.Not(_, dst, src):
+            this.loadGp(f, "x9", src);
+            this.line("    eor w9, w9, #1");
+            this.storeGp(f, dst, "x9");
+            pass;
+            case.Neg(_, kind, dst, src):
+            let isFloat = false;
+            switch kind {
+                case.Int: pass;
+                case.UInt: pass;
+                case.Float(k): isFloat = true;
+            }
+            if isFloat {
+                this.loadFp(f, "d0", src);
+                this.line("    fneg d0, d0");
+                this.storeFp(f, dst, "d0");
+            } else {
+                this.loadGp(f, "x9", src);
+                this.line("    neg x9, x9");
+                this.storeGp(f, dst, "x9");
+            }
+            pass;
+            case.PtrLoad(_, dst, ptr, vol):
+            this.loadGp(f, "x9", ptr);
+            this.line("    ldr x9, [x9]");
+            this.storeGp(f, dst, "x9");
+            pass;
+            case.PtrStore(_, ptr, val, vol):
+            this.loadGp(f, "x9", ptr);
+            this.loadGp(f, "x10", val);
+            this.line("    str x10, [x9]");
+            pass;
+            case.Call(_):
+            let cd = callDataOf(ins);
+            this.emitCall(f, cd);
+            pass;
+            case.Fma(_, dst, a, b, c):
+            this.fail("aarch64 emitter A2a: Fma not in scalar subset");
+            pass;
+            case.Concat(_, dst, lhs, rhs):
+            this.fail("aarch64 emitter A2a: Concat not in scalar subset");
+            pass;
+            case.ToStr(_, dst, src):
+            this.fail("aarch64 emitter A2a: ToStr not in scalar subset");
+            pass;
+            case.Range(_, dst, lo, hi, inclusive):
+            this.fail("aarch64 emitter A2a: Range not in scalar subset");
+            pass;
+            case.Stride(_, dst, rangeLocal, step):
+            this.fail("aarch64 emitter A2a: Stride not in scalar subset");
+            pass;
+            case.ArrayNew(_, dst, cap, elemSize):
+            this.fail("aarch64 emitter A2a: ArrayNew not in scalar subset");
+            pass;
+            case.ArrayPush(_, arr, value, elemSize):
+            this.fail("aarch64 emitter A2a: ArrayPush not in scalar subset");
+            pass;
+            case.ArrayPop(_, dst, arr):
+            this.fail("aarch64 emitter A2a: ArrayPop not in scalar subset");
+            pass;
+            case.ArrayLen(_, dst, arr):
+            this.fail("aarch64 emitter A2a: ArrayLen not in scalar subset");
+            pass;
+            case.ArrayGet(_, dst, arr, index, elemSize, unchecked):
+            this.fail("aarch64 emitter A2a: ArrayGet not in scalar subset");
+            pass;
+            case.ArraySet(_, arr, index, value, elemSize, unchecked):
+            this.fail("aarch64 emitter A2a: ArraySet not in scalar subset");
+            pass;
+            case.ObjNew(_, dst, klass, size):
+            this.fail("aarch64 emitter A2a: ObjNew not in scalar subset");
+            pass;
+            case.ObjNewArena(_, dst, arena, klass, size):
+            this.fail("aarch64 emitter A2a: ObjNewArena not in scalar subset");
+            pass;
+            case.StackAlloc(_, dst, klass, size):
+            this.fail("aarch64 emitter A2a: StackAlloc not in scalar subset");
+            pass;
+            case.EnumNew(_, dst, enu, variant, payload):
+            this.fail("aarch64 emitter A2a: EnumNew not in scalar subset");
+            pass;
+            case.EnumPayload(_, dst, scrut, index):
+            this.fail("aarch64 emitter A2a: EnumPayload not in scalar subset");
+            pass;
+            case.EnumTag(_, dst, scrut):
+            this.fail("aarch64 emitter A2a: EnumTag not in scalar subset");
+            pass;
+            case.Extract(_, dst, base, index, field):
+            this.fail("aarch64 emitter A2a: Extract not in scalar subset");
+            pass;
+            case.AddrOf(_, dst, src):
+            this.fail("aarch64 emitter A2a: AddrOf (adrp pair) not in scalar subset");
+            pass;
+            case.RangeLo(_, dst, rangeLocal):
+            this.fail("aarch64 emitter A2a: RangeLo not in scalar subset");
+            pass;
+            case.RangeHi(_, dst, rangeLocal):
+            this.fail("aarch64 emitter A2a: RangeHi not in scalar subset");
+            pass;
+            case.RangeStep(_, dst, rangeLocal):
+            this.fail("aarch64 emitter A2a: RangeStep not in scalar subset");
+            pass;
+            case.GetField(_, dst, obj, field):
+            this.fail("aarch64 emitter A2a: GetField not in scalar subset");
+            pass;
+            case.GetFieldByName(_, dst, obj, field):
+            this.fail("aarch64 emitter A2a: GetFieldByName not in scalar subset");
+            pass;
+            case.SetField(_, obj, field, value):
+            this.fail("aarch64 emitter A2a: SetField not in scalar subset");
+            pass;
+            case.SetFieldByName(_, obj, field, value):
+            this.fail("aarch64 emitter A2a: SetFieldByName not in scalar subset");
+            pass;
+            case.ClosureNew(_, dst, func, captures, decay, decayThis):
+            this.fail("aarch64 emitter A2a: ClosureNew not in scalar subset");
+            pass;
+            case.GenRefOf(_, dst, obj):
+            this.fail("aarch64 emitter A2a: GenRefOf not in scalar subset");
+            pass;
+            case.GenRefEmpty(_, dst):
+            this.fail("aarch64 emitter A2a: GenRefEmpty not in scalar subset");
+            pass;
+            case.GenRefGet(_, dst, gref):
+            this.fail("aarch64 emitter A2a: GenRefGet not in scalar subset");
+            pass;
+            case.GenRefInvalidate(_, obj):
+            this.fail("aarch64 emitter A2a: GenRefInvalidate not in scalar subset");
+            pass;
+            case.ThreadSpawn(_, dst, func, closure, retTag):
+            this.fail("aarch64 emitter A2a: ThreadSpawn not in scalar subset");
+            pass;
+            case.ThreadJoin(_, dst, handle):
+            this.fail("aarch64 emitter A2a: ThreadJoin not in scalar subset");
+            pass;
+            case.PoolInit(_, dst, idLocal, workers):
+            this.fail("aarch64 emitter A2a: PoolInit not in scalar subset");
+            pass;
+            case.PoolSubmit(_, dst, pool, func, arg, closure, retTag):
+            this.fail("aarch64 emitter A2a: PoolSubmit not in scalar subset");
+            pass;
+            case.PoolParallelFor(_, pool, start, end, chunk, func, closure):
+            this.fail("aarch64 emitter A2a: PoolParallelFor not in scalar subset");
+            pass;
+            case.PoolJoin(_, pool):
+            this.fail("aarch64 emitter A2a: PoolJoin not in scalar subset");
+            pass;
+            case.PoolShutdown(_, pool):
+            this.fail("aarch64 emitter A2a: PoolShutdown not in scalar subset");
+            pass;
+            case.VecNew(_, dst, kind, x, y, z, wLocal):
+            this.fail("aarch64 emitter A2a: VecNew not in scalar subset");
+            pass;
+            case.VecSplat(_, dst, kind, val):
+            this.fail("aarch64 emitter A2a: VecSplat not in scalar subset");
+            pass;
+            case.VecExtract(_, dst, vec, lane):
+            this.fail("aarch64 emitter A2a: VecExtract not in scalar subset");
+            pass;
+            case.VecInsert(_, dst, vec, lane, val):
+            this.fail("aarch64 emitter A2a: VecInsert not in scalar subset");
+            pass;
+            case.VecArith(_, dst, op, kind, lhs, rhs):
+            this.fail("aarch64 emitter A2a: VecArith not in scalar subset");
+            pass;
+            case.VecUnary(_, dst, op, src):
+            this.fail("aarch64 emitter A2a: VecUnary not in scalar subset");
+            pass;
+            case.VecDot(_, dst, lhs, rhs):
+            this.fail("aarch64 emitter A2a: VecDot not in scalar subset");
+            pass;
+            case.ReleaseField(_, obj, field, local):
+            this.fail("aarch64 emitter A2a: ReleaseField not in scalar subset");
+            pass;
+            case.Retain(_, obj, local):
+            this.fail("aarch64 emitter A2a: Retain not in scalar subset");
+            pass;
+            case.Release(_, obj, local):
+            this.fail("aarch64 emitter A2a: Release not in scalar subset");
+            pass;
+            case.ReleaseAs(_, obj, klass, local):
+            this.fail("aarch64 emitter A2a: ReleaseAs not in scalar subset");
+            pass;
+            case.Defer(_, body):
+            this.fail("aarch64 emitter A2a: Defer not in scalar subset");
+            pass;
+            case.RunDefers(_, keep):
+            this.fail("aarch64 emitter A2a: RunDefers not in scalar subset");
+            pass;
+            case.Assert(_, cond, message):
+            this.fail("aarch64 emitter A2a: Assert not in scalar subset");
+            pass;
+            case.Panic(_, message):
+            this.fail("aarch64 emitter A2a: Panic not in scalar subset");
+            pass;
+            case.StaticLoad(_, dst, slot):
+            this.fail("aarch64 emitter A2a: StaticLoad not in scalar subset");
+            pass;
+            case.StaticStore(_, slot, src):
+            this.fail("aarch64 emitter A2a: StaticStore not in scalar subset");
+            pass;
+            case.InlineAsm(data):
+            this.fail("aarch64 emitter A2a: InlineAsm not in scalar subset");
+            pass;
+            case.AsmLabel(_, name):
+            this.fail("aarch64 emitter A2a: AsmLabel not in scalar subset");
+            pass;
+        }
+    }
+
+    fn emitTerm(f: Function, term: Terminator): Void {
+        switch term {
+            case.Ret(vals):
+            if vals.length() > 1 {
+                this.fail("aarch64 emitter A2a: multi-slot return not in scalar subset");
+                return;
+            }
+            if vals.length() == 1 {
+                let v = vals[0];
+                let retTag = lirTypeTag(f.ret);
+                if retTag == TAG_F64 {
+                    this.loadFp(f, "d0", v);
+                } else if retTag == TAG_F32 {
+                    this.loadFp(f, "s0", v);
+                } else {
+                    if this.isPinnedRead(f, v) {
+                        this.line("    mov x0, x19");
+                    } else {
+                        this.loadGp(f, "x0", v);
+                    }
+                }
+            }
+            if this.pin19 {
+                this.line("    ldp x19, x20, [x29]");
+                this.line("    mov sp, x29");
+                this.line("    add sp, sp, #16");
+            } else {
+                this.line("    mov sp, x29");
+            }
+            this.line("    ldp x29, x30, [sp], #16");
+            this.line("    ret");
+            pass;
+            case.Br(bb):
+            this.line("    b .Lbb" + bb.toString());
+            pass;
+            case.BrIf(_, cond, thenBb, elseBb):
+            this.loadGp(f, "w9", cond);
+            this.line("    cbnz w9, .Lbb" + thenBb.toString());
+            this.line("    b .Lbb" + elseBb.toString());
+            pass;
+            case.BrErr(_, err, catchBb, bind, nextBb, depth):
+            this.fail("aarch64 emitter A2a: BrErr not in scalar subset");
+            pass;
+            case.Switch(_, scrut, cases, defaultBb):
+            this.fail("aarch64 emitter A2a: Switch not in scalar subset");
+            pass;
+            case.Throw(_, src, catchOpt):
+            this.fail("aarch64 emitter A2a: Throw not in scalar subset");
+            pass;
+            case.Rethrow(_, catchBb, err, depth):
+            this.fail("aarch64 emitter A2a: Rethrow not in scalar subset");
+            pass;
+            case.Unreachable(_):
+            this.line("    brk #0");
+            pass;
+        }
+    }
+
+    fn emitFunction(f: Function): Void {
+        this.precomputeFrame(f);
+        this.line(".globl " + f.name);
+        this.line(f.name + ":");
+        this.line("    stp x29, x30, [sp, #-16]!");
+        if this.pin19 {
+            this.line("    stp x19, x20, [sp, #-16]!");
+        }
+        this.line("    mov x29, sp");
+        if this.frame > 0 {
+            this.line("    sub sp, sp, #" + this.frame.toString());
+        }
+        let bi = 0;
+        while bi < f.blocks.length() {
+            this.line(".Lbb" + bi.toString() + ":");
+            let ii = 0;
+            while ii < f.blocks[bi].instrs.length() {
+                this.emitInstr(f, f.blocks[bi].instrs[ii]);
+                ii = ii + 1;
+            }
+            this.emitTerm(f, f.blocks[bi].term);
+            bi = bi + 1;
+        }
+        let ti = 0;
+        while ti < this.trapQueue.length() {
+            this.line(this.trapQueue[ti] + ":");
+            this.line("    brk #0");
+            ti = ti + 1;
+        }
+    }
+}
+
+fn emitAarch64ModuleWithTable(m: Module, table: AbiTable): A64Out {
+    let e = new A64Emitter(table, m);
+    let fi = 0;
+    while fi < m.functions.length() && e.ok {
+        e.curFn = fi;
+        e.emitFunction(m.functions[fi]);
+        fi = fi + 1;
+    }
+    let text = "";
+    let li = 0;
+    while li < e.lines.length() {
+        if li > 0 {
+            text = text + "\n";
+        }
+        text = text + e.lines[li];
+        li = li + 1;
+    }
+    if !e.ok {
+        return new A64Out(false, text, e.error);
+    }
+    return new A64Out(true, text, "");
+}
+
+fn emitAarch64Module(m: Module): A64Out {
+    return emitAarch64ModuleWithTable(m, abiForArch(Arch.Aarch64));
+}

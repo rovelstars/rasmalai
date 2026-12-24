@@ -1,0 +1,292 @@
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    Lit,
+    FloatKind,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    ConvertKind,
+    CallData,
+    CallTarget,
+    Span
+} from "../../lir/lib";
+import {
+    Arch,
+    AbiTable
+} from "../../sysroot/lib";
+import {
+    A64Out,
+    emitAarch64Module,
+    emitAarch64ModuleWithTable
+} from "../aarch64/emit";
+
+fn sp(): Span {
+    return Span(0, 0);
+}
+
+fn i64Locals(n: Int): Array<LirType> {
+    let out: Array<LirType> = [];
+    let i = 0;
+    while i < n {
+        out.push(LirType.I64);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mkFn(name: String, params: Array<LirType>, ret: LirType, locals: Array<LirType>, blocks: Array<Block>): Function {
+    let noFeatures: Array<String> = [];
+    return new Function(name, params, params, ret, false, false, false, true, false, noFeatures, false, "", 0, null, locals, blocks);
+}
+
+fn callTo(target: Int, args: Array<Int>, dsts: Array<Int>): Instr {
+    return Instr.Call(new CallData(sp(), dsts, null, CallTarget.Fn(target), args));
+}
+
+fn constInstr(dst: Int, v: Int): Instr {
+    return Instr.Const(sp(), dst, Lit.Int(v));
+}
+
+test fn emptyRetGolden() {
+    let m = new Module();
+    let blocks: Array<Block> = [new Block([], Terminator.Ret([]))];
+    m.functions.push(mkFn("leaf", [], LirType.I64, [], blocks));
+    let out = emitAarch64Module(m);
+    assert(out.ok, "emit ok: " + out.error);
+    let want = ".globl leaf\n"
+    + "leaf:\n"
+    + "    stp x29, x30, [sp, #-16]!\n"
+    + "    mov x29, sp\n"
+    + ".Lbb0:\n"
+    + "    mov sp, x29\n"
+    + "    ldp x29, x30, [sp], #16\n"
+    + "    ret";
+    assert(out.text == want, "empty ret text:\n" + out.text);
+}
+
+test fn constSmallReturnGolden() {
+    let m = new Module();
+    let blocks: Array<Block> = [new Block([constInstr(0, 42)], Terminator.Ret([0]))];
+    m.functions.push(mkFn("k42", [], LirType.I64, i64Locals(1), blocks));
+    let out = emitAarch64Module(m);
+    assert(out.ok, "emit ok: " + out.error);
+    let want = ".globl k42\n"
+    + "k42:\n"
+    + "    stp x29, x30, [sp, #-16]!\n"
+    + "    mov x29, sp\n"
+    + "    sub sp, sp, #16\n"
+    + ".Lbb0:\n"
+    + "    movz x9, #42\n"
+    + "    str x9, [x29, #-8]\n"
+    + "    ldr x0, [x29, #-8]\n"
+    + "    mov sp, x29\n"
+    + "    ldp x29, x30, [sp], #16\n"
+    + "    ret";
+    assert(out.text == want, "const42 text:\n" + out.text);
+}
+
+test fn constBigImmUsesMovzMovkChain() {
+    let m = new Module();
+    let blocks: Array<Block> = [new Block([constInstr(0, 20015998343868)], Terminator.Ret([0]))];
+    m.functions.push(mkFn("bigimm", [], LirType.I64, i64Locals(1), blocks));
+    let out = emitAarch64Module(m);
+    assert(out.ok, "emit ok: " + out.error);
+    assert(containsLines(out, "    movz x9, #39612\n    movk x9, #22136, lsl #16\n    movk x9, #4660, lsl #32"), "movk chain:\n" + out.text);
+}
+
+test fn addWithStackSpillLocalsGolden() {
+    let m = new Module();
+    let instrs: Array<Instr> = [
+        constInstr(0, 1),
+        constInstr(1, 2),
+        Instr.Arith(sp(), ArithOp.Add, NumKind.Int, 2, 0, 1)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([2]))];
+        m.functions.push(mkFn("adder", [], LirType.I64, i64Locals(3), blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        let want = ".globl adder\n"
+    + "adder:\n"
+    + "    stp x29, x30, [sp, #-16]!\n"
+    + "    mov x29, sp\n"
+    + "    sub sp, sp, #32\n"
+    + ".Lbb0:\n"
+    + "    movz x9, #1\n"
+    + "    str x9, [x29, #-8]\n"
+    + "    movz x9, #2\n"
+    + "    str x9, [x29, #-16]\n"
+    + "    ldr x9, [x29, #-8]\n"
+    + "    ldr x10, [x29, #-16]\n"
+    + "    add x9, x9, x10\n"
+    + "    str x9, [x29, #-24]\n"
+    + "    ldr x0, [x29, #-24]\n"
+    + "    mov sp, x29\n"
+    + "    ldp x29, x30, [sp], #16\n"
+    + "    ret";
+    assert(out.text == want, "adder text:\n" + out.text);
+}
+
+fn nineArgModule(): Module {
+    let m = new Module();
+    let instrs: Array<Instr> = [];
+    let v = 1;
+    while v <= 9 {
+        instrs.push(constInstr(v - 1, v));
+        v = v + 1;
+    }
+    let args: Array<Int> = [];
+    let i = 0;
+    while i < 9 {
+        args.push(i);
+        i = i + 1;
+    }
+    instrs.push(callTo(1, args, []));
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([]))];
+    m.functions.push(mkFn("caller9", [], LirType.I64, i64Locals(9), blocks));
+    let sinkBlocks: Array<Block> = [new Block([], Terminator.Ret([]))];
+    let sinkParams = i64Locals(9);
+    m.functions.push(mkFn("sink", sinkParams, LirType.I64, [], sinkBlocks));
+    return m;
+}
+
+test fn nineArgCallPlacementGolden() {
+    let out = emitAarch64Module(nineArgModule());
+    assert(out.ok, "emit ok: " + out.error);
+    assert(containsLines(out, "    stp x19, x20, [sp, #-16]!"), "callee-saved pair saved:\n" + out.text);
+    assert(containsLines(out, "    mov x19, x9"), "local0 pinned to x19:\n" + out.text);
+    assert(containsLines(out, "    mov x0, x19\n    ldr x1, [x29, #-16]\n    ldr x2, [x29, #-24]\n    ldr x3, [x29, #-32]\n    ldr x4, [x29, #-40]\n    ldr x5, [x29, #-48]\n    ldr x6, [x29, #-56]\n    ldr x7, [x29, #-64]\n    ldr x9, [x29, #-72]\n    str x9, [sp, #64]\n    bl sink"), "x0-x7 + stack arg placement:\n" + out.text);
+    assert(containsLines(out, "    sub sp, sp, #144"), "frame 144:\n" + out.text);
+    assert(containsLines(out, "    ldp x19, x20, [x29]\n    mov sp, x29\n    add sp, sp, #16\n    ldp x29, x30, [sp], #16\n    ret"), "callee-saved restore pairing:\n" + out.text);
+}
+
+fn floatMixModule(): Module {
+    let m = new Module();
+    let locals: Array<LirType> = [LirType.I64, LirType.F64(FloatKind.Strict), LirType.I64, LirType.F64(FloatKind.Strict)];
+    let instrs: Array<Instr> = [
+        constInstr(0, 7),
+        Instr.Convert(sp(), 1, 0, ConvertKind.IntToFloat(FloatKind.Strict)),
+        constInstr(2, 8),
+        Instr.Convert(sp(), 3, 2, ConvertKind.IntToFloat(FloatKind.Strict))];
+        instrs.push(callTo(1, [0, 1, 2, 3], []));
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([]))];
+        m.functions.push(mkFn("mixcall", [], LirType.I64, locals, blocks));
+        let sinkParams: Array<LirType> = [LirType.I64, LirType.F64(FloatKind.Strict), LirType.I64, LirType.F64(FloatKind.Strict)];
+        let sinkBlocks: Array<Block> = [new Block([], Terminator.Ret([]))];
+        m.functions.push(mkFn("mixsink", sinkParams, LirType.I64, [], sinkBlocks));
+        return m;
+}
+
+test fn floatMixCallPlacementGolden() {
+    let out = emitAarch64Module(floatMixModule());
+    assert(out.ok, "emit ok: " + out.error);
+    assert(containsLines(out, "    mov x0, x19\n    ldr d0, [x29, #-16]\n    fmov v0, d0\n    ldr x1, [x29, #-24]\n    ldr d0, [x29, #-32]\n    fmov v1, d0\n    bl mixsink"), "x/v interleaved placement:\n" + out.text);
+}
+
+test fn divZeroCheckShapeGolden() {
+    let m = new Module();
+    let instrs: Array<Instr> = [
+        constInstr(0, 6),
+        constInstr(1, 3),
+        Instr.Arith(sp(), ArithOp.Div, NumKind.Int, 2, 0, 1)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([2]))];
+        m.functions.push(mkFn("divfn", [], LirType.I64, i64Locals(3), blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    cbz x10, .Ltz0_0\n    movn x11, xzr, #0\n    cmp x10, x11\n    b.ne .Ldv0_1ok\n    movz x12, #0\n    movk x12, #32768, lsl #48\n    cmp x9, x12\n    b.ne .Ldv0_1ok\n    mov x9, x12\n    b .Ldv0_1done\n.Ldv0_1ok:\n    sdiv x9, x9, x10\n.Ldv0_1done:\n    str x9, [x29, #-24]"), "signed div zero+min guard:\n" + out.text);
+        assert(containsLines(out, ".Ltz0_0:\n    brk #0"), "fatal trap block:\n" + out.text);
+}
+
+test fn udivAndModGolden() {
+    let m = new Module();
+    let instrs: Array<Instr> = [
+        constInstr(0, 6),
+        constInstr(1, 3),
+        Instr.Arith(sp(), ArithOp.Div, NumKind.UInt, 2, 0, 1),
+        Instr.Arith(sp(), ArithOp.Mod, NumKind.Int, 3, 0, 1)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([3]))];
+        m.functions.push(mkFn("modfn", [], LirType.I64, i64Locals(4), blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    cbz x10, .Ltz0_0\n    udiv x9, x9, x10\n    str x9, [x29, #-24]"), "udiv path:\n" + out.text);
+        assert(containsLines(out, "    cbz x10, .Ltz0_1\n    movn x11, xzr, #0\n    cmp x10, x11\n    b.ne .Ldv0_2ok\n    movz x12, #0\n    movk x12, #32768, lsl #48\n    cmp x9, x12\n    b.ne .Ldv0_2ok\n    mov x9, xzr\n    b .Ldv0_2done\n.Ldv0_2ok:\n    sdiv x11, x9, x10\n    msub x9, x9, x11, x10\n.Ldv0_2done:\n    str x9, [x29, #-32]"), "signed mod with msub:\n" + out.text);
+}
+
+test fn cmpBrIfGolden() {
+    let m = new Module();
+    let b0instrs: Array<Instr> = [
+        constInstr(0, 5),
+        constInstr(1, 5),
+        Instr.Cmp(sp(), CmpOp.Eq, NumKind.Int, 2, 0, 1)];
+        let blocks: Array<Block> = [
+            new Block(b0instrs, Terminator.BrIf(sp(), 2, 1, 2)),
+            new Block([], Terminator.Ret([0])),
+            new Block([], Terminator.Ret([]))];
+            m.functions.push(mkFn("cmpfn", [], LirType.I64, i64Locals(3), blocks));
+            let out = emitAarch64Module(m);
+            assert(out.ok, "emit ok: " + out.error);
+            assert(containsLines(out, "    cmp x9, x10\n    cset w11, eq\n    str x11, [x29, #-24]\n    ldr w9, [x29, #-24]\n    cbnz w9, .Lbb1\n    b .Lbb2"), "cmp/cset/branch:\n" + out.text);
+}
+
+test fn floatArithAndCmpGolden() {
+    let m = new Module();
+    let locals: Array<LirType> = [LirType.F64(FloatKind.Strict), LirType.F64(FloatKind.Strict), LirType.F64(FloatKind.Strict)];
+    let instrs: Array<Instr> = [
+        Instr.Arith(sp(), ArithOp.Add, NumKind.Float(FloatKind.Strict), 2, 0, 1),
+        Instr.Cmp(sp(), CmpOp.Eq, NumKind.Float(FloatKind.Strict), 3, 2, 0)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([2]))];
+        m.functions.push(mkFn("faddfn", [], LirType.F64(FloatKind.Strict), locals, blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr d0, [x29, #-8]\n    ldr d1, [x29, #-16]\n    fadd d0, d0, d1\n    str d0, [x29, #-24]"), "fadd path:\n" + out.text);
+        assert(containsLines(out, "    fcmp d0, d1\n    cset w11, eq"), "fcmp path:\n" + out.text);
+}
+
+test fn convertGolden() {
+    let m = new Module();
+    let locals: Array<LirType> = [LirType.F64(FloatKind.Strict), LirType.I64, LirType.F64(FloatKind.Strict)];
+    let instrs: Array<Instr> = [
+        Instr.Convert(sp(), 1, 0, ConvertKind.FloatToInt),
+        Instr.Convert(sp(), 2, 1, ConvertKind.IntToFloat(FloatKind.Strict))];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([2]))];
+        m.functions.push(mkFn("cvtfn", [], LirType.F64(FloatKind.Strict), locals, blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr d0, [x29, #-8]\n    fcvtzs x9, d0\n    str x9, [x29, #-16]\n    ldr x9, [x29, #-16]\n    scvdf d0, x9\n    str d0, [x29, #-24]"), "fcvtzs/scvdf:\n" + out.text);
+}
+
+test fn emitIsDeterministic() {
+    let a = emitAarch64Module(nineArgModule());
+    let b = emitAarch64Module(nineArgModule());
+    assert(a.ok && b.ok, "both ok");
+    assert(a.text == b.text, "emit twice equal");
+}
+
+test fn tableValuesDriveOutput() {
+    let fp: Array<String> = ["B0", "B1", "B2", "B3", "B4", "B5", "B6", "B7"];
+    let gp: Array<String> = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"];
+    let custom = new AbiTable("custom", gp, fp, ["A0"], ["B0"], [], 16, 0, "x29", "x30", 16, 4);
+    let outCustom = emitAarch64ModuleWithTable(floatMixModule(), custom);
+    assert(outCustom.ok, "custom ok: " + outCustom.error);
+    assert(containsLines(outCustom, "    mov A0, x19"), "custom gp reg:\n" + outCustom.text);
+    assert(containsLines(outCustom, "    fmov B0, d0"), "custom fp reg:\n" + outCustom.text);
+    let outDefault = emitAarch64Module(floatMixModule());
+    assert(containsLines(outDefault, "    mov x0, x19"), "default gp reg:\n" + outDefault.text);
+    assert(outCustom.text != outDefault.text, "table change alters output");
+}
+
+fn containsLines(out: A64Out, want: String): Bool {
+    let n = out.text.length();
+    let m = want.length();
+    let i = 0;
+    while i + m <= n {
+        if out.text.slice(i, i + m) == want {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
