@@ -2,7 +2,7 @@ interface Scorer {
     fn score(): Int;
 }
 
-class Alpha : Scorer {
+class Alpha: Scorer {
     let base: Int;
     init(base: Int) {
         this.base = base;
@@ -12,7 +12,7 @@ class Alpha : Scorer {
     }
 }
 
-class Beta : Scorer {
+class Beta: Scorer {
     let base: Int;
     init(base: Int) {
         this.base = base;
@@ -23,7 +23,7 @@ class Beta : Scorer {
 }
 
 fn pick(which: Bool): Int {
-    let s: Scorer = which ? new Alpha(10) : new Beta(10);
+    let s: Scorer = which? new Alpha(10): new Beta(10);
     return s.score();
 }
 

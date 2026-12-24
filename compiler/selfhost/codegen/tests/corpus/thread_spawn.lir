@@ -1,0 +1,111 @@
+module
+enum 0 name=Result variants=[Ok:(any),Err:(str)] variant_index={Ok=0,Err=1} dtor=-1
+fn 0 name=work params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=true features=[] naked=false section= align=0 asm_export=- locals=[i64,i64]
+ block 0:
+  Const span=0..0 dst=%1 lit=Int(42)
+  term Ret [%1]
+fn 1 name=unwrap params=[enum:0] sig_params=[enum:0] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[enum:0,i64,any,str,any,i64,i64,i64]
+ block 0:
+  EnumTag span=0..0 dst=%5 scrut=%0
+  term Switch span=0..0 scrut=%0 cases=[Enum(0,0)->1,Enum(0,1)->2] default=3
+ block 1:
+  EnumPayload span=0..0 dst=%2 scrut=%0 index=0
+  Call span=0..0 dsts=[%1] err=- target=Builtin(__rnx_any_unbox) args=[%2]
+  term Ret [%1]
+ block 2:
+  EnumPayload span=0..0 dst=%4 scrut=%0 index=0
+  Call span=0..0 dsts=[%3] err=- target=Builtin(__rnx_any_unbox_heap) args=[%4]
+  Const span=0..0 dst=%7 lit=Int(-1)
+  term Ret [%7]
+ block 3:
+  Const span=0..0 dst=%6 lit=Int(-1)
+  term Ret [%6]
+fn 2 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[closure,i64,i64,i64,i64,closure,i64,i64,any,str,i64,i64,bool,enum:0,i64,i64,str,i64,i64,closure,i64,i64]
+ block 0:
+  ClosureNew span=0..0 dst=%0 func=0 captures=[] decay=false decay_this=false
+  ThreadSpawn span=0..0 dst=%1 func=-1 closure=%0 ret_tag=0
+  Copy span=0..0 dst=%2 src=%1
+  Const span=0..0 dst=%3 lit=Int(40)
+  Copy span=0..0 dst=%4 src=%3
+  ClosureNew span=0..0 dst=%5 func=3 captures=[%4] decay=false decay_this=false
+  ThreadSpawn span=0..0 dst=%6 func=-1 closure=%5 ret_tag=0
+  Copy span=0..0 dst=%7 src=%6
+  Call span=0..0 dsts=[%8] err=- target=Builtin(__rnx_thread_join_val) args=[%2]
+  Call span=0..0 dsts=[%9] err=- target=Builtin(__rnx_thread_join_err) args=[%2]
+  Call span=0..0 dsts=[%10] err=- target=Builtin(__rnx_string_len) args=[%9]
+  Const span=0..0 dst=%11 lit=Int(0)
+  Cmp span=0..0 op=Eq kind=Int dst=%12 lhs=%10 rhs=%11
+  term BrIf span=0..0 cond=%12 then=1 else=2
+ block 1:
+  EnumNew span=0..0 dst=%13 enum=0 variant=0 payload=[%8]
+  term Br 3
+ block 2:
+  EnumNew span=0..0 dst=%13 enum=0 variant=1 payload=[%9]
+  term Br 3
+ block 3:
+  Call span=0..0 dsts=[%14] err=- target=Fn(1) args=[%13]
+  Const span=0..0 dst=%15 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%14]
+  Const span=0..0 dst=%16 lit=Str("\n")
+  Const span=0..0 dst=%17 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%18 lhs=%16 rhs=%17
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%18,%15]
+  Call span=0..0 dsts=[%8] err=- target=Builtin(__rnx_thread_join_val) args=[%7]
+  Call span=0..0 dsts=[%9] err=- target=Builtin(__rnx_thread_join_err) args=[%7]
+  Call span=0..0 dsts=[%10] err=- target=Builtin(__rnx_string_len) args=[%9]
+  Const span=0..0 dst=%11 lit=Int(0)
+  Cmp span=0..0 op=Eq kind=Int dst=%12 lhs=%10 rhs=%11
+  term BrIf span=0..0 cond=%12 then=4 else=5
+ block 4:
+  EnumNew span=0..0 dst=%13 enum=0 variant=0 payload=[%8]
+  term Br 6
+ block 5:
+  EnumNew span=0..0 dst=%13 enum=0 variant=1 payload=[%9]
+  term Br 6
+ block 6:
+  Call span=0..0 dsts=[%14] err=- target=Fn(1) args=[%13]
+  Const span=0..0 dst=%15 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%14]
+  Const span=0..0 dst=%16 lit=Str("\n")
+  Const span=0..0 dst=%17 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%18 lhs=%16 rhs=%17
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%18,%15]
+  Const span=0..0 dst=%19 lit=Null
+  ThreadSpawn span=0..0 dst=%20 func=-1 closure=%19 ret_tag=0
+  Copy span=0..0 dst=%21 src=%20
+  Call span=0..0 dsts=[%8] err=- target=Builtin(__rnx_thread_join_val) args=[%21]
+  Call span=0..0 dsts=[%9] err=- target=Builtin(__rnx_thread_join_err) args=[%21]
+  Call span=0..0 dsts=[%10] err=- target=Builtin(__rnx_string_len) args=[%9]
+  Const span=0..0 dst=%11 lit=Int(0)
+  Cmp span=0..0 op=Eq kind=Int dst=%12 lhs=%10 rhs=%11
+  term BrIf span=0..0 cond=%12 then=7 else=8
+ block 7:
+  EnumNew span=0..0 dst=%13 enum=0 variant=0 payload=[%8]
+  term Br 9
+ block 8:
+  EnumNew span=0..0 dst=%13 enum=0 variant=1 payload=[%9]
+  term Br 9
+ block 9:
+  Call span=0..0 dsts=[%14] err=- target=Fn(1) args=[%13]
+  Const span=0..0 dst=%15 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%14]
+  Const span=0..0 dst=%16 lit=Str("\n")
+  Const span=0..0 dst=%17 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%18 lhs=%16 rhs=%17
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%18,%15]
+  Const span=0..0 dst=%14 lit=Int(0)
+  term Ret [%14]
+fn 3 name=closure0 params=[i64] sig_params=[i64] ret=i64 throws=false unsafe=false self=false pub=false closure=true features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%1 lit=Int(2)
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%0 rhs=%1
+  term Ret [%2]
+class_index={{}}
+interface_index={}
+enum_index={Result=0}
+fn_index={Main=2}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

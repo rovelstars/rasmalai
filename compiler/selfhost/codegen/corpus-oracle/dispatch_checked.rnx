@@ -2,7 +2,7 @@ interface Risky {
     fn go(): Int throws;
 }
 
-class AlphaGo : Risky {
+class AlphaGo: Risky {
     let base: Int;
     init(base: Int) {
         this.base = base;
@@ -12,7 +12,7 @@ class AlphaGo : Risky {
     }
 }
 
-class BetaGo : Risky {
+class BetaGo: Risky {
     let base: Int;
     init(base: Int) {
         this.base = base;
@@ -26,7 +26,7 @@ class BetaGo : Risky {
 }
 
 fn run(which: Bool, base: Int): Int {
-    let s: Risky = which ? new AlphaGo(base) : new BetaGo(base);
+    let s: Risky = which? new AlphaGo(base): new BetaGo(base);
     try {
         return s.go();
     } catch (e) {

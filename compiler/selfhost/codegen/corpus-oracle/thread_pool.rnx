@@ -1,0 +1,25 @@
+fn work(): Int {
+    return 40 + 2;
+}
+
+fn workArg(x: Int): Int {
+    return x + 1;
+}
+
+fn unwrap(r: Result<Int, String>): Int {
+    switch r {
+        case.Ok(v): return v;
+        case.Err(e): return 0 - 1;
+    }
+}
+
+fn Main(): Int {
+    let pool = ThreadPool.new(2);
+    let ph = pool.submit(work);
+    println!(unwrap(ph.join()));
+    let ph2 = pool.submitArg(workArg, 41);
+    println!(unwrap(ph2.join()));
+    pool.join();
+    pool.shutdown();
+    return 0;
+}

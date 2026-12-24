@@ -1,0 +1,31 @@
+fn workT(): Int {
+    return 40;
+}
+
+fn workArgT(x: Int): Int {
+    return x + 1;
+}
+
+fn unwrapT(r: Result<Int, String>): Int {
+    switch r {
+        case.Ok(v): return v;
+        case.Err(e): return 0 - 1;
+    }
+}
+
+fn ThreadMain(): Int {
+    let pad = 0;
+    let h = Thread.spawn(workT);
+    let h2 = Thread.spawn((): Int => 2);
+    return pad + unwrapT(h.join()) + unwrapT(h2.join());
+}
+
+fn PoolMain(): Int {
+    let pool = ThreadPool.new(2);
+    let ph = pool.submit(workT);
+    let ph2 = pool.submitArg(workArgT, 41);
+    let out = unwrapT(ph.join()) + unwrapT(ph2.join());
+    pool.join();
+    pool.shutdown();
+    return out;
+}

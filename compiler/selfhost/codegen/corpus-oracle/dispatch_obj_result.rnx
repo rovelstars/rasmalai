@@ -20,20 +20,20 @@ interface Factory {
     fn make(): Probe;
 }
 
-class AlphaFactory : Factory {
+class AlphaFactory: Factory {
     fn make(): Probe {
         return new Probe(7);
     }
 }
 
-class BetaFactory : Factory {
+class BetaFactory: Factory {
     fn make(): Probe {
         return new Probe(8);
     }
 }
 
 fn run(which: Bool): Int {
-    let f: Factory = which ? new AlphaFactory() : new BetaFactory();
+    let f: Factory = which? new AlphaFactory(): new BetaFactory();
     let p = f.make();
     return p.id;
 }

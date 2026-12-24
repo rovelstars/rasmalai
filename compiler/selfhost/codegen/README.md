@@ -177,7 +177,7 @@ landed is a loud `E108` naming the instruction and its class.
 | ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements and String elements |
 | ArrayPop | R | deferred (typed instr has no LLVM lowering and no builder emission); the `__rnx_array_pop` builtin shape is landed |
 | GenRefOf/Get/Invalidate/Empty | R | landed via `rnx_genref_create/get/invalidate` (seqlock and pinning live in the runtime; Get retains, Empty is the zero word); GenRef returns deferred (both stock backends reject them as non-scalar) |
-| ThreadSpawn/Join, Pool* | R | deferred |
+| ThreadSpawn/Join, Pool* | R | landed via `rnx_thread_spawn_closure`/`rnx_thread_spawn`, `rnx_thread_join` (builder joins use the `__rnx_thread_join_val`/`join_err` checked pair), `rnx_thread_pool_init/submit_closure/submit_handle/parallel_closure/parallel_for/join/shutdown`, with spawn/submit retaining closure boxes in the runtime; task awaits use `__rnx_task_await_val`/`await_err` |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
 | ClosureNew | M | landed for Int/Bool/String/closure captures; indirect calls via `rnx_closure_invoke_many` with registration in `__rnx_closure_init` |
 | Defer, RunDefers | M | landed for nested straight-line bodies; checked calls and terminating bodies fail with `E108` |
@@ -367,6 +367,10 @@ through Any box/unbox temp releases.
   `range_param` and `range_ret` cover flat tuple and range
   signatures (heap tuple slots follow tempsweep move sites;
   the probe counter reaches 7 at scope exit, as in stock).
+  `thread_spawn`, `thread_pool` and `thread_parallel` cover
+  spawns, pool submits and parallel ranges (spawn joins
+  42/42 plus a null-closure Err arm -1, pool results
+  42/42, atomic counter 40, all deterministic).
   `genref_basic`, `genref_empty`, `genref_cycle` and
   `genref_param` cover generational handles (dead-target
   reads return null; the cyclic pair counters reach 73 in

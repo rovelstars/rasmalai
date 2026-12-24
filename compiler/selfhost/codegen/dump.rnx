@@ -658,6 +658,31 @@ class DumpParser {
         if text.startsWith("GenRefInvalidate ") {
             return Instr.GenRefInvalidate(sp, localNum(fieldAfter(text, "obj=")));
         }
+        if text.startsWith("ThreadSpawn ") {
+            let cloText = fieldAfter(text, "closure=");
+            return Instr.ThreadSpawn(sp, dst, parseIntSigned(fieldAfter(text, "func=")), cloText == "-"? null: localNum(cloText), parseIntSigned(fieldAfter(text, "ret_tag=")));
+        }
+        if text.startsWith("ThreadJoin ") {
+            return Instr.ThreadJoin(sp, dst, localNum(fieldAfter(text, "handle=")));
+        }
+        if text.startsWith("PoolInit ") {
+            return Instr.PoolInit(sp, dst, localNum(fieldAfter(text, "id=")), localNum(fieldAfter(text, "workers=")));
+        }
+        if text.startsWith("PoolSubmit ") {
+            let argText = fieldAfter(text, "arg=");
+            let cloText2 = fieldAfter(text, "closure=");
+            return Instr.PoolSubmit(sp, dst, localNum(fieldAfter(text, "pool=")), parseIntSigned(fieldAfter(text, "func=")), argText == "-"? null: localNum(argText), cloText2 == "-"? null: localNum(cloText2), parseIntSigned(fieldAfter(text, "ret_tag=")));
+        }
+        if text.startsWith("PoolParallelFor ") {
+            let cloText3 = fieldAfter(text, "closure=");
+            return Instr.PoolParallelFor(sp, localNum(fieldAfter(text, "pool=")), localNum(fieldAfter(text, "start=")), localNum(fieldAfter(text, "end=")), localNum(fieldAfter(text, "chunk=")), parseIntSigned(fieldAfter(text, "func=")), cloText3 == "-"? null: localNum(cloText3));
+        }
+        if text.startsWith("PoolJoin ") {
+            return Instr.PoolJoin(sp, localNum(fieldAfter(text, "pool=")));
+        }
+        if text.startsWith("PoolShutdown ") {
+            return Instr.PoolShutdown(sp, localNum(fieldAfter(text, "pool=")));
+        }
         if text.startsWith("AddrOf ") {
             return Instr.AddrOf(sp, dst, localNum(fieldAfter(text, "src=")));
         }

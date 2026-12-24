@@ -197,12 +197,12 @@ fn markInstrRefs(m: Module, reach: Array<Bool>, stack: Array<Int>, ins: Instr) {
             markFn(reach, stack, funcId as Int);
         }
         pass;
-        case.PoolSubmit(_, _, funcId, _, _, _, _):
+        case.PoolSubmit(_, _, _, funcId, _, _, _):
         if funcId != -1 {
             markFn(reach, stack, funcId as Int);
         }
         pass;
-        case.PoolParallelFor(_, _, funcId, _, _, _, _):
+        case.PoolParallelFor(_, _, _, _, _, funcId, _):
         if funcId != -1 {
             markFn(reach, stack, funcId as Int);
         }
@@ -403,18 +403,18 @@ fn remapInstr(ins: Instr, mapArr: Array<Int>): Instr {
             nf = mappedId(mapArr, funcId as Int);
         }
         return Instr.ThreadSpawn(sp, dst, nf, argLocal, extra);
-        case.PoolSubmit(sp, dst, funcId, poolLocal, argLocal, sizeLocal, extra):
+        case.PoolSubmit(sp, dst, poolLocal, funcId, argLocal, closureLocal, extra):
         let nf2 = funcId;
         if funcId != -1 {
             nf2 = mappedId(mapArr, funcId as Int);
         }
-        return Instr.PoolSubmit(sp, dst, nf2, poolLocal, argLocal, sizeLocal, extra);
-        case.PoolParallelFor(sp, dst, funcId, poolLocal, lo, hi, argLocal):
+        return Instr.PoolSubmit(sp, dst, poolLocal, nf2, argLocal, closureLocal, extra);
+        case.PoolParallelFor(sp, poolLocal, startLocal, endLocal, chunkLocal, funcId, closureLocal):
         let nf3 = funcId;
         if funcId != -1 {
             nf3 = mappedId(mapArr, funcId as Int);
         }
-        return Instr.PoolParallelFor(sp, dst, nf3, poolLocal, lo, hi, argLocal);
+        return Instr.PoolParallelFor(sp, poolLocal, startLocal, endLocal, chunkLocal, nf3, closureLocal);
         case.ClosureNew(sp, dst, funcId, caps, decay, decayThis):
         return Instr.ClosureNew(sp, dst, mappedId(mapArr, funcId), caps, decay, decayThis);
         case.Defer(sp, body):
@@ -956,7 +956,7 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
                 return "EnumNew in fn " + f.name;
             }
             let tag = lirTypeTag(ct as LirType);
-            if tag == TAG_ANY || tag == TAG_TUPLE || tag == TAG_RANGE || tag == TAG_VEC4F || tag == TAG_VEC4I || tag == TAG_GENREF || tag == TAG_POOL || tag == TAG_ERROR {
+            if tag == TAG_TUPLE || tag == TAG_RANGE || tag == TAG_VEC4F || tag == TAG_VEC4I || tag == TAG_GENREF || tag == TAG_POOL || tag == TAG_ERROR {
                 return "EnumNew payload in fn " + f.name;
             }
             if tag == TAG_ARRAY && !admittedArrayLocal(f, payload[eci]) {
@@ -1153,7 +1153,7 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         }
         let di = 0;
         while di < call.dsts.length() {
-            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) && !(isEnumLocal(f, call.dsts[di]) && !inDefer) && !(call.dsts.length() > 1 && !inDefer) {
+            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) && !(isEnumLocal(f, call.dsts[di]) && !inDefer) && !(isStringLocalSpawn(f, call.dsts[di]) && !inDefer) && !(call.dsts.length() > 1 && !inDefer) {
                 return "Call heap result in fn " + f.name;
             }
             di = di + 1;
@@ -1180,20 +1180,32 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         return "GenRefGet in fn " + f.name;
         case.GenRefInvalidate(_, _):
         return "GenRefInvalidate in fn " + f.name;
-        case.ThreadSpawn(_, _, _, _, _):
-        return "ThreadSpawn in fn " + f.name;
+        case.ThreadSpawn(_, _, funcId, closureLocal, retTag):
+        if retTag != 0 && retTag != 1 && retTag != 2 && retTag != 3 && retTag != 6 {
+            return "ThreadSpawn ret_tag in fn " + f.name;
+        }
+        if closureLocal == null && funcId != -1 && (funcId < 0 || funcId >= m.functions.length()) {
+            return "ThreadSpawn target in fn " + f.name;
+        }
+        return "";
         case.ThreadJoin(_, _, _):
-        return "ThreadJoin in fn " + f.name;
+        return "";
         case.PoolInit(_, _, _, _):
-        return "PoolInit in fn " + f.name;
-        case.PoolSubmit(_, _, _, _, _, _, _):
-        return "PoolSubmit in fn " + f.name;
-        case.PoolParallelFor(_, _, _, _, _, _, _):
-        return "PoolParallelFor in fn " + f.name;
+        return "";
+        case.PoolSubmit(_, _, _, funcId, _, closureLocal, _):
+        if closureLocal == null && funcId != -1 && (funcId < 0 || funcId >= m.functions.length()) {
+            return "PoolSubmit target in fn " + f.name;
+        }
+        return "";
+        case.PoolParallelFor(_, _, _, _, _, funcId, closureLocal):
+        if closureLocal == null && funcId != -1 && (funcId < 0 || funcId >= m.functions.length()) {
+            return "PoolParallelFor target in fn " + f.name;
+        }
+        return "";
         case.PoolJoin(_, _):
-        return "PoolJoin in fn " + f.name;
+        return "";
         case.PoolShutdown(_, _):
-        return "PoolShutdown in fn " + f.name;
+        return "";
         case.VecNew(_, _, _, _, _, _, _):
         return "VecNew in fn " + f.name;
         case.VecSplat(_, _, _, _):

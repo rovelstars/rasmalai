@@ -1,0 +1,19 @@
+fn work(): Int {
+    return 40 + 2;
+}
+
+fn unwrap(r: Result<Int, String>): Int {
+    switch r {
+        case.Ok(v): return v;
+        case.Err(e): return 0 - 1;
+    }
+}
+
+fn Main(): Int {
+    let h = Thread.spawn(work);
+    let base = 40;
+    let h2 = Thread.spawn((): Int => base + 2);
+    println!(unwrap(h.join()));
+    println!(unwrap(h2.join()));
+    return 0;
+}

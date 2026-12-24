@@ -1,0 +1,63 @@
+module
+class 0 name=std.sync.AtomicInt struct=false tparams=[] fields=[id:i64:false:std.sync.AtomicInt] field_index={id=0} methods={} deinit=-1 dtor=5 ifaces=[] parent=-1
+fn 0 name=std.sync.AtomicInt.init params=[obj:std.sync.AtomicInt,i64] sig_params=[obj:std.sync.AtomicInt,i64] ret=any throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:std.sync.AtomicInt,i64]
+ block 0:
+  SetField span=0..0 obj=%0 field=0 value=%1
+  term Ret [%0]
+fn 1 name=std.sync.AtomicInt.get params=[obj:std.sync.AtomicInt] sig_params=[obj:std.sync.AtomicInt] ret=i64 throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:std.sync.AtomicInt,i64,i64]
+ block 0:
+  GetField span=0..0 dst=%1 obj=%0 field=0
+  Call span=0..0 dsts=[%2] err=- target=Builtin(__rnx_sync_atomic_get) args=[%1]
+  term Ret [%2]
+fn 2 name=std.sync.AtomicInt.fetchAdd params=[obj:std.sync.AtomicInt,i64] sig_params=[obj:std.sync.AtomicInt,i64] ret=i64 throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:std.sync.AtomicInt,i64,i64,i64]
+ block 0:
+  GetField span=0..0 dst=%2 obj=%0 field=0
+  Call span=0..0 dsts=[%3] err=- target=Builtin(__rnx_sync_atomic_fetch_add) args=[%2,%1]
+  term Ret [%3]
+fn 3 name=std.sync.AtomicInt.byId params=[i64] sig_params=[i64] ret=obj:std.sync.AtomicInt throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,obj:std.sync.AtomicInt]
+ block 0:
+  ObjNew span=0..0 dst=%1 class=0 size=24
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%1,%0]
+  term Ret [%1]
+fn 4 name=bump params=[i64] sig_params=[i64] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,obj:std.sync.AtomicInt,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%2 lit=Int(7)
+  Call span=0..0 dsts=[%1] err=- target=Fn(3) args=[%2]
+  Const span=0..0 dst=%4 lit=Int(1)
+  Call span=0..0 dsts=[%3] err=- target=Fn(2) args=[%1,%4]
+  term Ret [%0]
+fn 5 name=__dtor_std.sync.AtomicInt params=[obj:std.sync.AtomicInt] sig_params=[obj:std.sync.AtomicInt] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:std.sync.AtomicInt]
+ block 0:
+  term Ret []
+fn 6 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,pool,pool,i64,i64,i64,null,i64,obj:std.sync.AtomicInt,i64,i64,str,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Int(2)
+  Call span=0..0 dsts=[%1] err=- target=Builtin(__rnx_pool_new) args=[%0]
+  Copy span=0..0 dst=%2 src=%1
+  Const span=0..0 dst=%3 lit=Int(0)
+  Const span=0..0 dst=%4 lit=Int(40)
+  Const span=0..0 dst=%5 lit=Int(10)
+  PoolParallelFor span=0..0 pool=%2 start=%3 end=%4 chunk=%5 func=4 closure=-
+  Const span=0..0 dst=%6 lit=Null
+  Const span=0..0 dst=%7 lit=Int(7)
+  Call span=0..0 dsts=[%8] err=- target=Fn(3) args=[%7]
+  Call span=0..0 dsts=[%9] err=- target=Fn(1) args=[%8]
+  Const span=0..0 dst=%10 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%9]
+  Const span=0..0 dst=%11 lit=Str("\n")
+  Const span=0..0 dst=%12 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%13 lhs=%11 rhs=%12
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%13,%10]
+  PoolShutdown span=0..0 pool=%2
+  Const span=0..0 dst=%6 lit=Null
+  Const span=0..0 dst=%9 lit=Int(0)
+  term Ret [%9]
+class_index={std.sync.AtomicInt=0}
+interface_index={}
+enum_index={Result=0}
+fn_index={Main=6}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

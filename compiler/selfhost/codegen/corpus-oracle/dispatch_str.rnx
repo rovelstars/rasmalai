@@ -2,20 +2,20 @@ interface Namer {
     fn name(): String;
 }
 
-class Alpha : Namer {
+class Alpha: Namer {
     fn name(): String {
         return "alpha";
     }
 }
 
-class Beta : Namer {
+class Beta: Namer {
     fn name(): String {
         return "beta!";
     }
 }
 
 fn pick(which: Bool): String {
-    let s: Namer = which ? new Alpha() : new Beta();
+    let s: Namer = which? new Alpha(): new Beta();
     return s.name();
 }
 

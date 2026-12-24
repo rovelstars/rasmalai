@@ -1,0 +1,14 @@
+import { AtomicInt } from "@std/sync";
+
+fn bump(x: Int): Int {
+    AtomicInt.byId(7).fetchAdd(1);
+    return x;
+}
+
+fn Main(): Int {
+    let pool = ThreadPool.new(2);
+    pool.parallelFor(0, 40, 10, bump);
+    println!(AtomicInt.byId(7).get());
+    pool.shutdown();
+    return 0;
+}

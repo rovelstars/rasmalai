@@ -309,6 +309,7 @@ class Emitter {
     let inDefer: Bool;
     let errorBinds: Array<Int>;
     let objectDrops: Array<Int>;
+    let callArgTemps: Array<Int>;
     let arrayStringSlots: Array<Int>;
     let hasStringArrays: Bool;
     let needsArrayStringDtor: Bool;
@@ -333,6 +334,7 @@ class Emitter {
         this.inDefer = false;
         this.errorBinds = [];
         this.objectDrops = [];
+        this.callArgTemps = [];
         this.arrayStringSlots = [];
         this.hasStringArrays = false;
         this.needsArrayStringDtor = false;
@@ -551,6 +553,16 @@ class Emitter {
                 return;
             }
             this.emitCalleeCall(f, this.fnSym(callee), cd.args, callee.params, flatSig(callee.ret), cd.dsts);
+            if freshResult {
+                let rdi2 = 0;
+                while rdi2 < cd.dsts.length() {
+                    let rdst = cd.dsts[rdi2];
+                    if rdst >= f.params.length() && containsInt(this.callArgTemps, rdst) && !this.ownsObjectLocal(rdst) {
+                        this.objectDrops.push(rdst);
+                    }
+                    rdi2 = rdi2 + 1;
+                }
+            }
             pass;
             case.Method(klass, mid):
             if mid < 0 || mid >= this.m.functions.length() {
@@ -562,6 +574,16 @@ class Emitter {
                 return;
             }
             this.emitCalleeCall(f, this.fnSym(mcallee), cd.args, mcallee.params, flatSig(mcallee.ret), cd.dsts);
+            if freshResult {
+                let rdi3 = 0;
+                while rdi3 < cd.dsts.length() {
+                    let rdst3 = cd.dsts[rdi3];
+                    if rdst3 >= f.params.length() && containsInt(this.callArgTemps, rdst3) && !this.ownsObjectLocal(rdst3) {
+                        this.objectDrops.push(rdst3);
+                    }
+                    rdi3 = rdi3 + 1;
+                }
+            }
             pass;
             case.Builtin(name):
             if throwing {
@@ -600,6 +622,19 @@ class Emitter {
             }
             if name == "__rnx_array_pop" {
                 symbol = "rnx_array_pop";
+            }
+            if name == "__rnx_thread_join_val" || name == "__rnx_thread_join_err" || name == "__rnx_task_await_val" || name == "__rnx_task_await_err" || name == "__rnx_pool_new" || name == "__rnx_sync_atomic_get" || name == "__rnx_sync_atomic_fetch_add" || name == "__rnx_sync_atomic_set" || name == "__rnx_sync_atomic_cas" {
+                let definedHere2 = false;
+                let fi2 = 0;
+                while fi2 < this.m.functions.length() {
+                    if this.fnSym(this.m.functions[fi2]) == name {
+                        definedHere2 = true;
+                    }
+                    fi2 = fi2 + 1;
+                }
+                if !definedHere2 {
+                    symbol = name.slice(2, name.length());
+                }
             }
             this.emitCalleeCall(f, symbol, cd.args, [], [], cd.dsts);
             pass;
@@ -1388,25 +1423,125 @@ class Emitter {
             }
             pass;
             case.ThreadSpawn(span, dst, func, closure, retTag):
-            this.deferInstr("ThreadSpawn", "R", "thread substrate is tranche 2");
+            if this.checkLocal(f, dst, "ThreadSpawn dst") {
+                let cloVal = 0;
+                if closure != null {
+                    cloVal = closure as Int;
+                }
+                if closure != null || func == -1 {
+                    if this.checkLocal(f, cloVal, "ThreadSpawn closure") {
+                        this.loadSlot("rdi", cloVal);
+                        this.line("    mov esi, " + retTag.toString());
+                        this.line("    call rnx_thread_spawn_closure");
+                        this.storeSlot(dst, "rax");
+                    }
+                } else if func >= 0 && func < this.m.functions.length() {
+                    this.line("    lea rdi, [rip + " + this.fnSym(this.m.functions[func]) + "]");
+                    this.line("    xor esi, esi");
+                    this.line("    call rnx_thread_spawn");
+                    this.storeSlot(dst, "rax");
+                } else {
+                    this.fail("E108: codegen: ThreadSpawn without a closure or function in fn " + f.name);
+                }
+            }
             pass;
             case.ThreadJoin(span, dst, handle):
-            this.deferInstr("ThreadJoin", "R", "thread substrate is tranche 2");
+            if this.checkLocal(f, dst, "ThreadJoin dst") && this.checkLocal(f, handle, "ThreadJoin handle") {
+                this.loadSlot("rdi", handle);
+                this.line("    call rnx_thread_join");
+                this.storeSlot(dst, "rax");
+            }
             pass;
             case.PoolInit(span, dst, id, workers):
-            this.deferInstr("PoolInit", "R", "thread-pool substrate is tranche 2");
+            if this.checkLocal(f, dst, "PoolInit dst") && this.checkLocal(f, id, "PoolInit id") && this.checkLocal(f, workers, "PoolInit workers") {
+                this.loadSlot("rdi", id);
+                this.loadSlot("rsi", workers);
+                this.line("    call rnx_thread_pool_init");
+                this.loadSlot("rax", id);
+                this.line("    mov " + slot(dst) + ", rax");
+            }
             pass;
             case.PoolSubmit(span, dst, pool, func, arg, closure, retTag):
-            this.deferInstr("PoolSubmit", "R", "thread-pool substrate is tranche 2");
+            if this.checkLocal(f, dst, "PoolSubmit dst") && this.checkLocal(f, pool, "PoolSubmit pool") {
+                this.loadSlot("rdi", pool);
+                let clo2 = 0;
+                if closure != null {
+                    clo2 = closure as Int;
+                }
+                if closure != null || func == -1 {
+                    if this.checkLocal(f, clo2, "PoolSubmit closure") {
+                        this.loadSlot("rsi", clo2);
+                        if arg != null {
+                            let av = arg as Int;
+                            if this.checkLocal(f, av, "PoolSubmit arg") {
+                                this.loadSlot("rdx", av);
+                                this.line("    mov ecx, 1");
+                            }
+                        } else {
+                            this.line("    xor edx, edx");
+                            this.line("    xor ecx, ecx");
+                        }
+                        this.line("    mov r8d, " + retTag.toString());
+                        this.line("    call rnx_thread_pool_submit_closure");
+                        this.storeSlot(dst, "rax");
+                    }
+                } else if func >= 0 && func < this.m.functions.length() {
+                    this.line("    lea rsi, [rip + " + this.fnSym(this.m.functions[func]) + "]");
+                    if arg != null {
+                        let av2 = arg as Int;
+                        if this.checkLocal(f, av2, "PoolSubmit arg") {
+                            this.loadSlot("rdx", av2);
+                            this.line("    mov ecx, 1");
+                        }
+                    } else {
+                        this.line("    xor edx, edx");
+                        this.line("    xor ecx, ecx");
+                    }
+                    this.line("    mov r8d, " + retTag.toString());
+                    this.line("    call rnx_thread_pool_submit_handle");
+                    this.storeSlot(dst, "rax");
+                } else {
+                    this.fail("E108: codegen: PoolSubmit without a closure or function in fn " + f.name);
+                }
+            }
             pass;
             case.PoolParallelFor(span, pool, start, end, chunk, func, closure):
-            this.deferInstr("PoolParallelFor", "R", "thread-pool substrate is tranche 2");
+            if this.checkLocal(f, pool, "PoolParallelFor pool") && this.checkLocal(f, start, "PoolParallelFor start") && this.checkLocal(f, end, "PoolParallelFor end") && this.checkLocal(f, chunk, "PoolParallelFor chunk") {
+                this.loadSlot("rdi", pool);
+                let clo3 = 0;
+                if closure != null {
+                    clo3 = closure as Int;
+                }
+                if closure != null || func == -1 {
+                    if this.checkLocal(f, clo3, "PoolParallelFor closure") {
+                        this.loadSlot("rsi", clo3);
+                        this.loadSlot("rdx", start);
+                        this.loadSlot("rcx", end);
+                        this.loadSlot("r8", chunk);
+                        this.line("    call rnx_thread_pool_parallel_closure");
+                    }
+                } else if func >= 0 && func < this.m.functions.length() {
+                    this.line("    lea rsi, [rip + " + this.fnSym(this.m.functions[func]) + "]");
+                    this.loadSlot("rdx", start);
+                    this.loadSlot("rcx", end);
+                    this.loadSlot("r8", chunk);
+                    this.line("    call rnx_thread_pool_parallel_for");
+                } else {
+                    this.fail("E108: codegen: PoolParallelFor without a closure or function in fn " + f.name);
+                }
+            }
             pass;
             case.PoolJoin(span, pool):
-            this.deferInstr("PoolJoin", "R", "thread-pool substrate is tranche 2");
+            if this.checkLocal(f, pool, "PoolJoin pool") {
+                this.loadSlot("rdi", pool);
+                this.line("    call rnx_thread_pool_join");
+            }
             pass;
             case.PoolShutdown(span, pool):
-            this.deferInstr("PoolShutdown", "R", "thread-pool substrate is tranche 2");
+            if this.checkLocal(f, pool, "PoolShutdown pool") {
+                this.loadSlot("rdi", pool);
+                this.line("    call rnx_thread_pool_shutdown");
+            }
             pass;
             case.VecNew(span, dst, kind, x, y, z, w):
             this.deferInstr("VecNew", "H", "vector values are tranche 2");
@@ -2160,11 +2295,11 @@ class Emitter {
             let pty = vdesc.payload[pi];
             let ptag = lirTypeTag(pty);
             let heapPayload = ptag == TAG_STR || ptag == TAG_ENUM || ptag == TAG_CLOSURE || ptag == TAG_OBJ || (ptag == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(pty))));
-            if ptag == TAG_ANY || (ptag == TAG_ARRAY && !heapPayload) || ptag == TAG_TUPLE || ptag == TAG_RANGE || ptag == TAG_VEC4F || ptag == TAG_VEC4I || ptag == TAG_GENREF || ptag == TAG_POOL || ptag == TAG_ERROR {
-                this.deferInstr("EnumNew payload", "M", "only scalar, String, object, admitted-array, enum and closure payloads are proven");
+            if (ptag == TAG_ARRAY && !heapPayload) || ptag == TAG_TUPLE || ptag == TAG_RANGE || ptag == TAG_VEC4F || ptag == TAG_VEC4I || ptag == TAG_GENREF || ptag == TAG_POOL || ptag == TAG_ERROR {
+                this.deferInstr("EnumNew payload", "M", "only scalar, String, object, admitted-array, enum, closure and Any payloads are proven");
                 return;
             }
-            if !lirTypeEq(pty, this.localTy(f, c)) {
+            if !lirTypeEq(pty, this.localTy(f, c)) && ptag != TAG_ANY {
                 this.deferInstr("EnumNew payload", "M", "payload slot type does not match the variant");
                 return;
             }
@@ -2191,6 +2326,10 @@ class Emitter {
             let ptag = lirTypeTag(vdesc.payload[pi]);
             if ptag == TAG_STR || ptag == TAG_ENUM || ptag == TAG_CLOSURE || ptag == TAG_OBJ || ptag == TAG_ARRAY {
                 this.retainObjectLocal(c);
+            }
+            if ptag == TAG_ANY {
+                this.loadSlot("rdi", c);
+                this.line("    call rnx_any_retain");
             }
             this.loadSlot("rax", dst);
             this.loadSlot("rcx", c);
@@ -2242,7 +2381,16 @@ class Emitter {
         let dtag = lirTypeTag(this.localTy(f, dst));
         let heapDst = dtag == TAG_OBJ || dtag == TAG_STR || dtag == TAG_ENUM || dtag == TAG_CLOSURE || (dtag == TAG_ARRAY && this.isAdmittedArraySlot(f, dst));
         if dtag == TAG_ANY {
-            this.deferInstr("EnumPayload", "M", "Any payload extraction is not proven");
+            if this.ownsObjectLocal(dst) {
+                this.releaseObjectLocal(dst);
+            }
+            this.loadSlot("rax", scrut);
+            this.line("    mov rax, QWORD PTR [rax+" + (24 + index * 8).toString() + "]");
+            this.line("    mov " + slot(dst) + ", rax");
+            if !f.name.startsWith("__enum_dtor_") {
+                this.loadSlot("rdi", dst);
+                this.line("    call rnx_any_retain");
+            }
             return;
         }
         if !heapDst && !this.guardHeapDst(f, dst, "EnumPayload") {
@@ -3007,6 +3155,11 @@ class Emitter {
                     this.objectDrops.push(dst);
                 }
                 pass;
+                case.EnumPayload(_, dst, _, _):
+                if lirTypeTag(this.localTy(f, dst)) == TAG_ANY && dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                    this.objectDrops.push(dst);
+                }
+                pass;
                 case.Copy(_, dst, _):
                 if i < plan.length() && (plan[i] == ARC_MOVE || plan[i] == ARC_OVERWRITE) && !this.ownsObjectLocal(dst) && lirTypeTag(this.localTy(f, dst)) != TAG_ENUM {
                     this.objectDrops.push(dst);
@@ -3660,6 +3813,8 @@ class Emitter {
             if src >= f.params.length() && lirTypeTag(this.localTy(f, src)) == TAG_OBJ && freshOk && this.isSingleUseTemp(f, src) {
                 let useBlock = bi;
                 let useIndex = -1;
+                let argUse = false;
+                let argConsume = false;
                 let j = ii + 1;
                 let scanning = true;
                 while j < block.instrs.length() && scanning {
@@ -3688,8 +3843,23 @@ class Emitter {
                             scanning = false;
                         }
                         pass;
+                        case.Call(ucd):
+                        if containsInt(ucd.args, src) {
+                            useIndex = j;
+                            argUse = true;
+                            scanning = false;
+                            let uid = this.directCallId(ucd);
+                            if uid >= 0 && calleeMayConsume(this.m, uid) {
+                                argConsume = true;
+                            }
+                        }
+                        pass;
                         default:
-                        scanning = false;
+                        let ureads: Array<Int> = [];
+                        instrReads(block.instrs[j], ureads);
+                        if containsInt(ureads, src) {
+                            scanning = false;
+                        }
                         pass;
                     }
                     j = j + 1;
@@ -3738,6 +3908,12 @@ class Emitter {
                 if arc != ARC_NONE {
                     plans[bi][ii] = ARC_CALL;
                     plans[useBlock][useIndex] = arc;
+                }
+                if argUse && arc == ARC_NONE {
+                    plans[bi][ii] = ARC_CALL;
+                    if !argConsume && !containsInt(this.callArgTemps, src) {
+                        this.callArgTemps.push(src);
+                    }
                 }
             }
             kd = kd + 1;
@@ -6513,6 +6689,7 @@ class Emitter {
         this.deferRun = 0;
         this.errorBinds = [];
         this.objectDrops = [];
+        this.callArgTemps = [];
         this.arrayStringSlots = [];
         this.hasStringArrays = false;
         this.arcFacts = null;

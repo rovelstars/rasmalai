@@ -644,6 +644,16 @@ test fn spawnGenRefReachesLink() {
     assert(!fs.exists(reqPath), "genref build emits no seam request");
 }
 
+test fn spawnThreadReachesLink() {
+    let dir = scratchDir("spawnthread");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn work(): Int \{\n    return 42;\n}\nfn unwrap(r: Result<Int, String>): Int \{\n    switch r \{\n        case.Ok(v): return v;\n        case.Err(e): return 0 - 1;\n    }\n}\nfn Main(): Int \{\n    let h = Thread.spawn(work);\n    return unwrap(h.join());\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "thread reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "thread build emits no seam request");
+}
+
 test fn spawnNestedArrayKeepsCore1Seam() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());
