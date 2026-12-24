@@ -1,0 +1,220 @@
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    CallData,
+    CallTarget,
+    Span,
+    fnSigHash,
+    fnBodyHash,
+    cutoffDependents,
+    cutoffMissSet
+} from "../lib";
+
+fn fnEmpty(name: String): Function {
+    let blocks: Array<Block> = [new Block([], Terminator.Ret([]))];
+    return new Function(name, [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [], blocks);
+}
+
+fn fnCall(name: String, callee: Int): Function {
+    let call = new CallData(Span(0, 0), [], null, CallTarget.Fn(callee), []);
+    let blocks: Array<Block> = [new Block([Instr.Call(call)], Terminator.Ret([]))];
+    return new Function(name, [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [], blocks);
+}
+
+fn chainModule(): Module {
+    let m = new Module();
+    m.functions.push(fnCall("main", 1));
+    m.functions.push(fnCall("add", 2));
+    m.functions.push(fnEmpty("helper"));
+    return m;
+}
+
+test fn chainBodyOnlyMissesOnlyTheFn() {
+    let old = chainModule();
+    let neu = chainModule();
+    let add = neu.functions[1];
+    add.blocks[0].instrs = [Instr.Copy(Span(1, 2), 0, 1)];
+    assert(fnSigHash(old, 0) == fnSigHash(neu, 0), "caller signature cache key matches");
+    assert(fnBodyHash(old.functions[0]) == fnBodyHash(neu.functions[0]), "caller body cache key matches");
+    let misses = cutoffMissSet(old, neu);
+    assert(misses.length() == 1, "one miss entry");
+    assert(misses[0].fi == 1, "miss on add");
+    assert(misses[0].kind == 0, "body-only kind");
+    assert(misses[0].miss.length() == 1 && misses[0].miss[0] == 1, "miss set is add only");
+}
+
+test fn chainSignatureMissesCaller() {
+    let old = chainModule();
+    let neu = chainModule();
+    neu.functions[1].params = [LirType.I64];
+    let misses = cutoffMissSet(old, neu);
+    assert(misses.length() == 1, "one miss entry");
+    assert(misses[0].kind == 1, "signature kind");
+    assert(misses[0].miss.length() == 2 && misses[0].miss[0] == 0 && misses[0].miss[1] == 1, "miss set is main+add sorted");
+}
+
+test fn chainTransitiveDependents() {
+    let old = chainModule();
+    let neu = chainModule();
+    neu.functions[2].ret = LirType.Bool;
+    let misses = cutoffMissSet(old, neu);
+    assert(misses.length() == 1, "one miss entry");
+    let got = misses[0].miss;
+    assert(got.length() == 3 && got[0] == 0 && got[1] == 1 && got[2] == 2, "miss set is main+add+helper");
+}
+
+fn dynModule(): Module {
+    let m = new Module();
+    let runner = fnEmpty("runner");
+    let call = new CallData(Span(0, 0), [], null, CallTarget.Dyn(0, "render"), []);
+    runner.blocks[0].instrs = [Instr.Call(call)];
+    m.functions.push(runner);
+    m.functions.push(fnEmpty("render"));
+    m.functions.push(fnEmpty("other"));
+    return m;
+}
+
+test fn dynEdgesMatchByName() {
+    let deps = cutoffDependents(dynModule(), 1);
+    assert(deps.length() == 2 && deps[0] == 0 && deps[1] == 1, "runner reaches render");
+    let depsOther = cutoffDependents(dynModule(), 2);
+    assert(depsOther.length() == 1 && depsOther[0] == 2, "no edge to other");
+}
+
+fn valueModule(): Module {
+    let m = new Module();
+    let holder = fnEmpty("holder");
+    let call = new CallData(Span(0, 0), [], null, CallTarget.Value(0), []);
+    holder.blocks[0].instrs = [Instr.Call(call)];
+    m.functions.push(holder);
+    m.functions.push(fnEmpty("callee"));
+    return m;
+}
+
+test fn valueEdgesCoverEveryFunction() {
+    let deps = cutoffDependents(valueModule(), 1);
+    assert(deps.length() == 2 && deps[0] == 0 && deps[1] == 1, "holder reaches callee via Value");
+}
+
+test fn cutoffCyclesVisitEachCallerOnce() {
+    let m = new Module();
+    m.functions.push(fnCall("a", 1));
+    m.functions.push(fnCall("b", 0));
+    m.functions.push(fnCall("self", 2));
+    let cycle = cutoffDependents(m, 1);
+    assert(cycle.length() == 2 && cycle[0] == 0 && cycle[1] == 1, "cycle visits a and b once");
+    let selfCall = cutoffDependents(m, 2);
+    assert(selfCall.length() == 1 && selfCall[0] == 2, "self-call visits itself once");
+}
+
+test fn cutoffSignatureReachesIndirectAndCapturedCallers() {
+    let old = dynModule();
+    let neu = dynModule();
+    old.functions.push(closureModule().functions[0]);
+    neu.functions.push(closureModule().functions[0]);
+    let spawn = fnEmpty("spawnCaller");
+    spawn.blocks[0].instrs = [Instr.ThreadSpawn(Span(0, 0), 0, 3, null, 0)];
+    old.functions.push(spawn);
+    neu.functions.push(spawn);
+    neu.functions[1].ret = LirType.Bool;
+    let misses = cutoffMissSet(old, neu);
+    let again = cutoffMissSet(old, neu);
+    assert(misses.length() == 1 && again.length() == 1, "only render changed");
+    let ids = misses[0].miss;
+    let repeated = again[0].miss;
+    assert(ids.length() == 4 && repeated.length() == 4, "exact fan-out");
+    assert(ids[0] == 0 && ids[1] == 1 && ids[2] == 3 && ids[3] == 4, "Dyn, closure and spawn callers");
+    assert(ids[0] == repeated[0] && ids[1] == repeated[1] && ids[2] == repeated[2] && ids[3] == repeated[3], "repeatable order");
+    neu.functions.push(fnEmpty("render"));
+    let secondCandidate = cutoffDependents(neu, 5);
+    assert(secondCandidate.length() == 2 && secondCandidate[0] == 0 && secondCandidate[1] == 5, "Dyn reaches both candidates");
+}
+
+fn spawnModule(): Module {
+    let m = new Module();
+    let runner = fnEmpty("runner");
+    runner.blocks[0].instrs = [Instr.ThreadSpawn(Span(0, 0), 0, 1, null, 0)];
+    m.functions.push(runner);
+    m.functions.push(fnEmpty("spawned"));
+    return m;
+}
+
+test fn threadSpawnEdgeReachesSpawned() {
+    let deps = cutoffDependents(spawnModule(), 1);
+    assert(deps.length() == 2 && deps[0] == 0 && deps[1] == 1, "runner reaches spawned");
+}
+
+fn closureModule(): Module {
+    let m = new Module();
+    let maker = fnEmpty("maker");
+    maker.blocks[0].instrs = [Instr.ClosureNew(Span(0, 0), 0, 1, [], false, false)];
+    m.functions.push(maker);
+    m.functions.push(fnEmpty("captured"));
+    return m;
+}
+
+test fn closureNewEdgeReachesCaptured() {
+    let deps = cutoffDependents(closureModule(), 1);
+    assert(deps.length() == 2 && deps[0] == 0 && deps[1] == 1, "maker reaches captured");
+}
+
+fn methodModule(): Module {
+    let m = new Module();
+    let caller = fnEmpty("caller");
+    let call = new CallData(Span(0, 0), [], null, CallTarget.Method(0, 1), []);
+    caller.blocks[0].instrs = [Instr.Call(call)];
+    m.functions.push(caller);
+    m.functions.push(fnEmpty("method"));
+    return m;
+}
+
+test fn methodEdgeUsesGlobalIndex() {
+    let deps = cutoffDependents(methodModule(), 1);
+    assert(deps.length() == 2 && deps[0] == 0 && deps[1] == 1, "caller reaches method");
+}
+
+fn poolModule(): Module {
+    let m = new Module();
+    let submitter = fnEmpty("submitter");
+    submitter.blocks[0].instrs = [Instr.PoolSubmit(Span(0, 0), 0, 0, 1, null, null, 0)];
+    m.functions.push(submitter);
+    m.functions.push(fnEmpty("worker"));
+    return m;
+}
+
+test fn poolSubmitEdgeReachesWorker() {
+    let deps = cutoffDependents(poolModule(), 1);
+    assert(deps.length() == 2 && deps[0] == 0 && deps[1] == 1, "submitter reaches worker");
+}
+
+fn deferModule(): Module {
+    let m = new Module();
+    let holder = fnEmpty("holder");
+    let inner = new CallData(Span(0, 0), [], null, CallTarget.Fn(1), []);
+    holder.blocks[0].instrs = [Instr.Defer(Span(0, 0), [Instr.Call(inner)])];
+    m.functions.push(holder);
+    m.functions.push(fnEmpty("deferred"));
+    return m;
+}
+
+test fn deferBodyEdgeReachesDeferred() {
+    let deps = cutoffDependents(deferModule(), 1);
+    assert(deps.length() == 2 && deps[0] == 0 && deps[1] == 1, "holder reaches deferred through Defer body");
+}
+
+test fn cutoffDeterminism() {
+    let a = cutoffDependents(chainModule(), 2);
+    let b = cutoffDependents(chainModule(), 2);
+    assert(a.length() == b.length(), "same length");
+    let i = 0;
+    while i < a.length() {
+        assert(a[i] == b[i], "same sorted order");
+        i = i + 1;
+    }
+    let m1 = cutoffMissSet(chainModule(), chainModule());
+    assert(m1.length() == 0, "no changes means no misses");
+}

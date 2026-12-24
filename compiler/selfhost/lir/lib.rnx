@@ -369,7 +369,9 @@ export {
 } from "./redundant_arc";
 export {
     fnHash,
-    moduleSalt
+    moduleSalt,
+    fnSigHash,
+    fnBodyHash
 } from "./codegen_hash";
 export {
     OWN_TOP,
@@ -512,3 +514,8 @@ export {
     dumpDiags,
     diagLine
 } from "./dump";
+export {
+    CutoffMiss,
+    cutoffDependents,
+    cutoffMissSet
+} from "./cutoff";

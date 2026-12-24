@@ -42,6 +42,15 @@ import { Map } from "@std/collections";
 import { ByteBuffer } from "@std/bytes";
 import { sha256Hex } from "@std/crypto";
 import { callErrLocal } from "./reads";
+import {
+    slotReleasableFn,
+    argReleasableFn,
+    heapSlotOwnedTypeOp
+} from "./optpipe";
+import {
+    calleeMayConsumeFunc,
+    returnsFreshOrig
+} from "./tempsweep";
 
 class HashBytes {
     let bytes: Array<Int>;
@@ -1118,7 +1127,7 @@ fn hEnumDtorVal(en: EnumDesc): Int {
     return en.dtor as Int;
 }
 
-fn hFunction(w: HashBytes, f: Function): Void {
+fn hFunctionSig(w: HashBytes, f: Function): Void {
     hStr(w, f.name);
     hU64(w, f.params.length());
     let i = 0;
@@ -1148,8 +1157,11 @@ fn hFunction(w: HashBytes, f: Function): Void {
     hStr(w, f.section);
     hU64(w, f.align);
     hOptStr(w, f.asmExport);
+}
+
+fn hFunctionBody(w: HashBytes, f: Function): Void {
     hU64(w, f.locals.length());
-    i = 0;
+    let i = 0;
     while i < f.locals.length() {
         hTy(w, f.locals[i]);
         i = i + 1;
@@ -1160,6 +1172,26 @@ fn hFunction(w: HashBytes, f: Function): Void {
         hBlock(w, f.blocks[i]);
         i = i + 1;
     }
+}
+
+fn hFunction(w: HashBytes, f: Function): Void {
+    hFunctionSig(w, f);
+    hFunctionBody(w, f);
+}
+
+fn hSigFacts(w: HashBytes, module: Module, f: Function, fi: Int): Void {
+    hU64(w, f.params.length());
+    let pi = 0;
+    while pi < f.params.length() {
+        hBool(w, slotReleasableFn(module, f, pi));
+        hBool(w, argReleasableFn(module, f, pi));
+        hBool(w, heapSlotOwnedTypeOp(module.classIndex, module.classes, f.params[pi]));
+        pi = pi + 1;
+    }
+    hBool(w, calleeMayConsumeFunc(f));
+    let memo: Array<Int> = [];
+    let stack: Array<Int> = [];
+    hBool(w, returnsFreshOrig(module.functions, fi, memo, stack));
 }
 
 fn hMethodRef(w: HashBytes, m: MethodRef): Void {
@@ -1314,6 +1346,21 @@ fn fnHash(f: Function): String {
     let w = new HashBytes();
     hU8(w, 1);
     hFunction(w, f);
+    return hashHexOf(w);
+}
+
+fn fnSigHash(module: Module, fi: Int): String {
+    let w = new HashBytes();
+    hU8(w, 3);
+    hFunctionSig(w, module.functions[fi]);
+    hSigFacts(w, module, module.functions[fi], fi);
+    return hashHexOf(w);
+}
+
+fn fnBodyHash(f: Function): String {
+    let w = new HashBytes();
+    hU8(w, 4);
+    hFunctionBody(w, f);
     return hashHexOf(w);
 }
 

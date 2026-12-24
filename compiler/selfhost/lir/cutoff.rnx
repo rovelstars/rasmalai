@@ -1,0 +1,273 @@
+//! Early-cutoff invalidation analysis (REQ-CACHE-06): call-graph edges over
+//! function indices and reverse reachability for signature-change fan-out.
+//!
+//! Indirect-call rules: `Dyn(obj, method)` treats every function named
+//! `method` as a candidate callee; `Value(l)` treats every function in the
+//! module as a candidate, because a stored function value can be invoked
+//! through any caller. `Method(classId, mid)` carries the callee as a global
+//! function index `mid`, so it is a direct edge.
+import {
+    Instr,
+    CallTarget,
+    CallData,
+    Module,
+    instrTag,
+    callDataOf
+} from "./instr";
+import { Map } from "@std/collections";
+import {
+    fnSigHash,
+    fnBodyHash
+} from "./codegen_hash";
+
+export class CutoffMiss {
+    let fi: Int;
+    let kind: Int;
+    let miss: Array<Int>;
+
+    init(fi: Int, kind: Int, miss: Array<Int>) {
+        this.fi = fi;
+        this.kind = kind;
+        this.miss = miss;
+    }
+}
+
+fn cutoffPushId(out: Array<Int>, id: Int, n: Int): Void {
+    if id < 0 || id >= n {
+        return;
+    }
+    let i = 0;
+    while i < out.length() {
+        if out[i] == id {
+            return;
+        }
+        i = i + 1;
+    }
+    out.push(id);
+}
+
+fn cutoffEdgeTarget(module: Module, tgt: CallTarget, out: Array<Int>): Void {
+    let n = module.functions.length();
+    switch tgt {
+        case.Fn(id):
+        cutoffPushId(out, id, n);
+        pass;
+        case.Method(_, mid):
+        cutoffPushId(out, mid, n);
+        pass;
+        case.Dyn(_, method):
+        let fi = 0;
+        while fi < n {
+            if module.functions[fi].name == method {
+                cutoffPushId(out, fi, n);
+            }
+            fi = fi + 1;
+        }
+        pass;
+        case.Value(_):
+        let vi = 0;
+        while vi < n {
+            cutoffPushId(out, vi, n);
+            vi = vi + 1;
+        }
+        pass;
+        case.Builtin(_):
+        pass;
+        case.Foreign(_, _):
+        pass;
+    }
+    pass;
+}
+
+fn cutoffEdgeInstr(module: Module, ins: Instr, out: Array<Int>): Void {
+    let tag = instrTag(ins);
+    if tag == 38 {
+        let call: CallData = callDataOf(ins);
+        cutoffEdgeTarget(module, call.target, out);
+        return;
+    }
+    switch ins {
+        case.ClosureNew(_, _, funcId, _, _, _):
+        cutoffPushId(out, funcId, module.functions.length());
+        pass;
+        case.ThreadSpawn(_, _, funcId, _, _):
+        cutoffPushId(out, funcId, module.functions.length());
+        pass;
+        case.PoolSubmit(_, _, _, funcId, _, _, _):
+        cutoffPushId(out, funcId, module.functions.length());
+        pass;
+        case.PoolParallelFor(_, _, _, _, _, funcId, _):
+        cutoffPushId(out, funcId, module.functions.length());
+        pass;
+        case.Defer(_, body):
+        let di = 0;
+        while di < body.length() {
+            cutoffEdgeInstr(module, body[di], out);
+            di = di + 1;
+        }
+        pass;
+        case.Const(_, _, _): pass;
+        case.Copy(_, _, _): pass;
+        case.Cast(_, _, _): pass;
+        case.Convert(_, _, _, _): pass;
+        case.Arith(_, _, _, _, _, _): pass;
+        case.Fma(_, _, _, _, _): pass;
+        case.Cmp(_, _, _, _, _, _): pass;
+        case.Not(_, _, _): pass;
+        case.Neg(_, _, _, _): pass;
+        case.Concat(_, _, _, _): pass;
+        case.ToStr(_, _, _): pass;
+        case.Range(_, _, _, _, _): pass;
+        case.Stride(_, _, _, _): pass;
+        case.ArrayNew(_, _, _, _): pass;
+        case.ArrayPush(_, _, _, _): pass;
+        case.ArrayPop(_, _, _): pass;
+        case.ArrayLen(_, _, _): pass;
+        case.ArrayGet(_, _, _, _, _, _): pass;
+        case.ArraySet(_, _, _, _, _, _): pass;
+        case.ObjNew(_, _, _, _): pass;
+        case.ObjNewArena(_, _, _, _, _): pass;
+        case.StackAlloc(_, _, _, _): pass;
+        case.EnumNew(_, _, _, _, _): pass;
+        case.EnumPayload(_, _, _, _): pass;
+        case.EnumTag(_, _, _): pass;
+        case.Extract(_, _, _, _, _): pass;
+        case.AddrOf(_, _, _): pass;
+        case.PtrLoad(_, _, _, _): pass;
+        case.PtrStore(_, _, _, _): pass;
+        case.RangeLo(_, _, _): pass;
+        case.RangeHi(_, _, _): pass;
+        case.RangeStep(_, _, _): pass;
+        case.GetField(_, _, _, _): pass;
+        case.GetFieldByName(_, _, _, _): pass;
+        case.SetField(_, _, _, _): pass;
+        case.SetFieldByName(_, _, _, _): pass;
+        case.Call(_): pass;
+        case.GenRefOf(_, _, _): pass;
+        case.GenRefEmpty(_, _): pass;
+        case.GenRefGet(_, _, _): pass;
+        case.GenRefInvalidate(_, _): pass;
+        case.ThreadJoin(_, _, _): pass;
+        case.PoolInit(_, _, _, _): pass;
+        case.PoolJoin(_, _): pass;
+        case.PoolShutdown(_, _): pass;
+        case.VecNew(_, _, _, _, _, _, _): pass;
+        case.VecSplat(_, _, _, _): pass;
+        case.VecExtract(_, _, _, _): pass;
+        case.VecInsert(_, _, _, _, _): pass;
+        case.VecArith(_, _, _, _, _, _): pass;
+        case.VecUnary(_, _, _, _): pass;
+        case.VecDot(_, _, _, _): pass;
+        case.ReleaseField(_, _, _, _): pass;
+        case.Retain(_, _, _): pass;
+        case.Release(_, _, _): pass;
+        case.ReleaseAs(_, _, _, _): pass;
+        case.RunDefers(_, _): pass;
+        case.Assert(_, _, _): pass;
+        case.Panic(_, _): pass;
+        case.StaticLoad(_, _, _): pass;
+        case.StaticStore(_, _, _): pass;
+        case.InlineAsm(_): pass;
+        case.AsmLabel(_, _): pass;
+    }
+    pass;
+}
+
+fn cutoffCollectEdges(module: Module, fi: Int, out: Array<Int>): Void {
+    let f = module.functions[fi];
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let block = f.blocks[bi];
+        let ii = 0;
+        while ii < block.instrs.length() {
+            cutoffEdgeInstr(module, block.instrs[ii], out);
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+}
+
+fn cutoffDependents(module: Module, fi: Int): Array<Int> {
+    let n = module.functions.length();
+    let callers: Array<Array<Int>> = [];
+    let ci = 0;
+    while ci < n {
+        let empty: Array<Int> = [];
+        callers.push(empty);
+        ci = ci + 1;
+    }
+    let fi0 = 0;
+    while fi0 < n {
+        let edges: Array<Int> = [];
+        cutoffCollectEdges(module, fi0, edges);
+        let ei = 0;
+        while ei < edges.length() {
+            callers[edges[ei]].push(fi0);
+            ei = ei + 1;
+        }
+        fi0 = fi0 + 1;
+    }
+    let visited: Array<Int> = [];
+    let vi = 0;
+    while vi < n {
+        visited.push(0);
+        vi = vi + 1;
+    }
+    let queue: Array<Int> = [];
+    if fi >= 0 && fi < n {
+        visited[fi] = 1;
+        queue.push(fi);
+    }
+    let qi = 0;
+    while qi < queue.length() {
+        let cur = queue[qi];
+        qi = qi + 1;
+        let cl = callers[cur];
+        let cli = 0;
+        while cli < cl.length() {
+            let c = cl[cli];
+            if visited[c] == 0 {
+                visited[c] = 1;
+                queue.push(c);
+            }
+            cli = cli + 1;
+        }
+    }
+    let out: Array<Int> = [];
+    let oi = 0;
+    while oi < n {
+        if visited[oi] == 1 {
+            out.push(oi);
+        }
+        oi = oi + 1;
+    }
+    return out;
+}
+
+fn cutoffMissSet(old: Module, neu: Module): Array<CutoffMiss> {
+    let oldIdx: Map<String, Int> = new Map<String, Int>();
+    let oi = 0;
+    while oi < old.functions.length() {
+        let nm = old.functions[oi].name;
+        if oldIdx.get(nm) == null {
+            oldIdx.set(nm, oi);
+        }
+        oi = oi + 1;
+    }
+    let out: Array<CutoffMiss> = [];
+    let ni = 0;
+    while ni < neu.functions.length() {
+        let ovi = oldIdx.get(neu.functions[ni].name);
+        if ovi != null {
+            let ov = ovi as Int;
+            if fnSigHash(old, ov) != fnSigHash(neu, ni) {
+                out.push(new CutoffMiss(ni, 1, cutoffDependents(neu, ni)));
+            } else if fnBodyHash(old.functions[ov]) != fnBodyHash(neu.functions[ni]) {
+                let single: Array<Int> = [ni];
+                out.push(new CutoffMiss(ni, 0, single));
+            }
+        }
+        ni = ni + 1;
+    }
+    return out;
+}

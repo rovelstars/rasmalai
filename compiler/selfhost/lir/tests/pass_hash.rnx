@@ -24,6 +24,8 @@ import {
     Span,
     fnHash,
     moduleSalt,
+    fnSigHash,
+    fnBodyHash,
     dumpModule
 } from "../lib";
 import { Map } from "@std/collections";
@@ -176,6 +178,74 @@ fn hashKitchen(): Module {
         fidx2.set("kitchen", 0);
         m.fnIndex = fidx2;
         return m;
+}
+
+fn oneFnModule(f: Function): Module {
+    let m = new Module();
+    m.functions.push(f);
+    return m;
+}
+
+test fn sigBodyDigestsAreStableAndDistinct() {
+    let sig = fnSigHash(oneFnModule(hashOneFn()), 0);
+    assert(sig.length() == 64, "sig 64 hex");
+    assert(sig == fnSigHash(oneFnModule(hashOneFn()), 0), "sig stable");
+    let body = fnBodyHash(hashOneFn());
+    assert(body.length() == 64, "body 64 hex");
+    assert(body == fnBodyHash(hashOneFn()), "body stable");
+    assert(sig != body, "sig and body digests differ");
+}
+
+test fn bodyOnlyMutationMovesBodyDigestOnly() {
+    let a = hashOneFn();
+    a.blocks[0].instrs = [Instr.Copy(Span(1, 2), 0, 1)];
+    let b = hashOneFn();
+    b.blocks[0].instrs = [Instr.Copy(Span(1, 2), 0, 2)];
+    assert(fnSigHash(oneFnModule(a), 0) == fnSigHash(oneFnModule(b), 0), "sig unchanged on instr arg edit");
+    assert(fnBodyHash(a) != fnBodyHash(b), "body changed on instr arg edit");
+}
+
+test fn spanOnlyMutationMovesBodyDigestOnly() {
+    let a = hashOneFn();
+    a.blocks[0].instrs = [Instr.Copy(Span(1, 2), 0, 1)];
+    let b = hashOneFn();
+    b.blocks[0].instrs = [Instr.Copy(Span(500, 900), 0, 1)];
+    assert(fnSigHash(oneFnModule(a), 0) == fnSigHash(oneFnModule(b), 0), "sig leak-free across spans");
+    assert(fnBodyHash(a) != fnBodyHash(b), "body covers spans");
+}
+
+test fn paramTypeMutationMovesSigDigestOnly() {
+    let a = hashOneFn();
+    let b = hashOneFn();
+    a.params = [LirType.I64];
+    b.params = [LirType.U64];
+    assert(fnSigHash(oneFnModule(a), 0) != fnSigHash(oneFnModule(b), 0), "param type covered");
+    assert(fnBodyHash(a) == fnBodyHash(b), "body unchanged by param type");
+}
+
+fn heapParamFn(): Function {
+    let blocks: Array<Block> = [new Block([], Terminator.Ret([]))];
+    return new Function("take", [LirType.Obj("C")], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [], blocks);
+}
+
+test fn releasabilitySummaryMovesSigDigestOnly() {
+    let bare = oneFnModule(heapParamFn());
+    let withClass = oneFnModule(heapParamFn());
+    let fields: Array<FieldDesc> = [];
+    let findex = new Map<String, Int>();
+    let methods = new Map<String, MethodRef>();
+    withClass.classes.push(new ClassDesc("C", false, [], fields, findex, methods, null, null, [], null));
+    let cidx = new Map<String, Int>();
+    cidx.set("C", 0);
+    withClass.classIndex = cidx;
+    assert(fnSigHash(bare, 0) != fnSigHash(withClass, 0), "releasability facts covered");
+    assert(fnBodyHash(bare.functions[0]) == fnBodyHash(withClass.functions[0]), "body unchanged by summary");
+}
+
+test fn legacyCombinedHashPinned() {
+    assert(fnHash(hashOneFn()) == "0e4f33ea20df73faeb231cf90e6556cf395ecf686755eac898332b08a1f613ad", "one_fn pin");
+    assert(fnHash(hashKitchen().functions[0]) == "0d6dfe7e6326736d292c2702e7112cac0e69b9a1656bf35ce655cab3139f3015", "kitchen pin");
+    assert(moduleSalt(hashTwoFnModule()) == "a18ffeb0ac6eb7f91dbaf14ed9a7b15086d2ff7641d8d48693a5a8c28304be12", "two_fn salt pin");
 }
 
 test fn hashDumpEvidence() {
