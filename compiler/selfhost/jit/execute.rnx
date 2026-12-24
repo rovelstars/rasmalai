@@ -1,0 +1,107 @@
+import { ByteBuffer } from "@std/bytes";
+import { OS } from "@std/os";
+import {
+    RtExecPocket,
+    __rnx_exec_alloc_rw,
+    __rnx_exec_protect,
+    __rnx_exec_free,
+    __rnx_exec_call0
+} from "../runtime/lib";
+import {
+    StencilUse,
+    composeStencilsAt,
+    stencilSequenceSize
+} from "./patch";
+
+export class ExecStencilPage {
+    let __fid: Int;
+    let __addr: Int;
+    let __size: Int;
+
+    init(fid: Int) {
+        this.__fid = fid;
+        this.__addr = 0;
+        this.__size = 0;
+    }
+
+    fn install(sequence: Array<StencilUse>): Result<Int, String> {
+        if OS.platform() != "linux" || OS.arch() != "x86_64" {
+            return Result.Err("stencil execution requires Linux x86-64");
+        }
+        if this.__size != 0 || this.__fid <= 0 || this.__fid > 4294967295 {
+            return Result.Err("stencil page requires a fresh reserved closure ID");
+        }
+        let size = stencilSequenceSize(sequence);
+        if size == 0 {
+            return Result.Err("empty stencil program");
+        }
+        let addr = __rnx_exec_alloc_rw(size);
+        if addr == 0 {
+            return Result.Err("stencil page allocation failed");
+        }
+        switch composeStencilsAt(sequence, addr) {
+            case.Err(message):
+            __rnx_exec_free(addr, size);
+            return Result.Err(message);
+            case.Ok(bytes):
+            __copy_bytes(addr, bytes);
+            if __rnx_exec_protect(addr, size, RtExecPocket.protRead() | RtExecPocket.protExec()) != 0 {
+                __rnx_exec_free(addr, size);
+                return Result.Err("failed to seal stencil page");
+            }
+            this.__addr = addr;
+            this.__size = size;
+            return Result.Ok(size);
+        }
+    }
+
+    fn replace(sequence: Array<StencilUse>): Result<Int, String> {
+        if this.__addr == 0 {
+            return Result.Err("stencil page is not installed");
+        }
+        switch composeStencilsAt(sequence, this.__addr) {
+            case.Err(message): return Result.Err(message);
+            case.Ok(bytes):
+            if bytes.length() != this.__size {
+                return Result.Err("stencil replacement changes the byte length");
+            }
+            if __rnx_exec_protect(this.__addr, this.__size, RtExecPocket.protRead() | RtExecPocket.protWrite()) != 0 {
+                this.close();
+                return Result.Err("failed to open stencil write window");
+            }
+            __copy_bytes(this.__addr, bytes);
+            if __rnx_exec_protect(this.__addr, this.__size, RtExecPocket.protRead() | RtExecPocket.protExec()) != 0 {
+                this.close();
+                return Result.Err("failed to reseal stencil page");
+            }
+            return Result.Ok(this.__size);
+        }
+    }
+
+    // Code must obey the no-argument C ABI. The dispatcher caches addresses
+    // by fid, so reserve a fresh ID for each mapping and serialize page access.
+    unsafe fn call0(): Result<Int, String> {
+        if this.__addr == 0 {
+            return Result.Err("stencil page is not installed");
+        }
+        return Result.Ok(__rnx_exec_call0(this.__addr, this.__fid));
+    }
+
+    fn close(): Result<Int, String> {
+        if this.__addr == 0 {
+            return Result.Err("stencil page is not installed");
+        }
+        __rnx_exec_free(this.__addr, this.__size);
+        this.__addr = 0;
+        return Result.Ok(this.__size);
+    }
+}
+
+fn __copy_bytes(addr: Int, bytes: ByteBuffer): Void {
+    let size = bytes.length();
+    let i = 0;
+    while i < size {
+        RtExecPocket.putByte(addr, i, bytes.readUInt8(i));
+        i = i + 1;
+    }
+}

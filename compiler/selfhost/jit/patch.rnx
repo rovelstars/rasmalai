@@ -33,6 +33,10 @@ fn __valid_patch(field: PatchField, value: Int): Bool {
         case.Branch: return field.width == 4 && __fits_signed(value, 4);
         case.ModRM: return field.width == 1 && value >= 0xc0 && value <= 0xff;
         case.Lane: return field.width == 1 && value >= 0 && value <= 255;
+        case.CallRelative: return field.width == 4 && __fits_signed(value, 4);
+        case.CallAddress: return field.width == 8 && value > 0;
+        case.StackRegister: return field.width == 1 && value >= 0x84 && value <= 0xbc && value % 8 == 4;
+        case.SetCondition: return field.width == 1 && value >= 0x90 && value <= 0x9f;
     }
 }
 
@@ -84,6 +88,20 @@ fn patchStencil(out: ByteBuffer, start: Int, stencil: Stencil, operands: Array<I
 }
 
 fn composeStencils(sequence: Array<StencilUse>): Result<ByteBuffer, String> {
+    return composeStencilsAt(sequence, 0);
+}
+
+fn stencilSequenceSize(sequence: Array<StencilUse>): Int {
+    let size = 0;
+    let i = 0;
+    while i < sequence.length() {
+        size = size + x64Stencil(sequence[i].op).bytes.length();
+        i = i + 1;
+    }
+    return size;
+}
+
+fn composeStencilsAt(sequence: Array<StencilUse>, base: Int): Result<ByteBuffer, String> {
     let offsets: Array<Int> = [];
     let templates: Array<Stencil> = [];
     let size = 0;
@@ -94,6 +112,9 @@ fn composeStencils(sequence: Array<StencilUse>): Result<ByteBuffer, String> {
         templates.push(stencil);
         size = size + stencil.bytes.length();
         i = i + 1;
+    }
+    if base < 0 || base > 9223372036854775807 - size {
+        return Result.Err("invalid stencil load address");
     }
     let out = ByteBuffer.allocate(size);
     i = 0;
@@ -118,6 +139,18 @@ fn composeStencils(sequence: Array<StencilUse>): Result<ByteBuffer, String> {
                 case.Signed: pass;
                 case.ModRM: pass;
                 case.Lane: pass;
+                case.CallRelative:
+                if base == 0 || value <= 0 {
+                    return Result.Err("relative call requires nonzero code and target addresses");
+                }
+                value = value - (base + offsets[i] + field.offset + field.width);
+                if !__fits_signed(value, 4) {
+                    return Result.Err("relative call target is out of range");
+                }
+                pass;
+                case.CallAddress: pass;
+                case.StackRegister: pass;
+                case.SetCondition: pass;
             }
             resolved.push(value);
             j = j + 1;

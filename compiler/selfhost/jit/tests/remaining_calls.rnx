@@ -1,0 +1,25 @@
+import { OS } from "@std/os";
+import {
+    StencilOp,
+    sysvIntegerCall
+} from "../lib";
+import { callGenRef } from "./call_cases";
+
+test fn foreignStackArgumentsAreReversedAndAligned() {
+    let odd = sysvIntegerCall(1, [1, 2, 3, 4, 5, 6, 7]).unwrap();
+    assert(odd[0].op == StencilOp.ConstI64 && odd[0].operands[0] == 7, "seventh argument uses stack");
+    assert(odd[1].op == StencilOp.PushR10, "one stack argument aligns entry");
+    assert(odd[9].op == StencilOp.DropCallStack && odd[9].operands[0] == 8, "restore odd stack");
+    let even = sysvIntegerCall(1, [1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    assert(even[0].op == StencilOp.PadCallStack, "pad before pushing even stack arguments");
+    assert(even[1].operands[0] == 8 && even[3].operands[0] == 7, "last argument pushed first");
+    assert(even[12].op == StencilOp.DropCallStack && even[12].operands[0] == 24, "restore even stack and pad");
+    assert(sysvIntegerCall(0, []).isErr(), "reject unresolved target");
+}
+
+test fn genRefReturnsTheSameObjectThenInvalidates() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(callGenRef() == 99, "get returns exactly the original address, then null");
+}

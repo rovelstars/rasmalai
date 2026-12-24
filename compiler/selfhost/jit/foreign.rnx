@@ -1,0 +1,37 @@
+import { StencilOp } from "./stencils";
+import { StencilUse } from "./patch";
+
+fn sysvIntegerCall(target: Int, args: Array<Int>): Result<Array<StencilUse>, String> {
+    if target <= 0 {
+        return Result.Err("missing foreign call target");
+    }
+    let registers: Array<StencilOp> = [StencilOp.ArgRdiI64, StencilOp.ArgRsiI64, StencilOp.ArgRdxI64, StencilOp.ArgRcxI64, StencilOp.ArgR8I64, StencilOp.ArgR9I64];
+    let stackCount = args.length() - registers.length();
+    if stackCount < 0 {
+        stackCount = 0;
+    }
+    let padding = 0;
+    let code: Array<StencilUse> = [];
+    if stackCount % 2 == 0 {
+        padding = 8;
+        code.push(new StencilUse(StencilOp.PadCallStack, []));
+    }
+    if stackCount > (2147483647 - padding) / 8 {
+        return Result.Err("foreign call stack frame exceeds imm32");
+    }
+    let i = args.length();
+    while i > registers.length() {
+        i = i - 1;
+        code.push(new StencilUse(StencilOp.ConstI64, [args[i]]));
+        code.push(new StencilUse(StencilOp.PushR10, []));
+    }
+    i = 0;
+    while i < args.length() && i < registers.length() {
+        code.push(new StencilUse(registers[i], [args[i]]));
+        i = i + 1;
+    }
+    code.push(new StencilUse(StencilOp.CallAbsolute, [target]));
+    code.push(new StencilUse(StencilOp.DropCallStack, [padding + stackCount * 8]));
+    code.push(new StencilUse(StencilOp.Ret, []));
+    return Result.Ok(code);
+}

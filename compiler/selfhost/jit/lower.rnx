@@ -1,0 +1,580 @@
+import { Map } from "@std/collections";
+import {
+    ArithOp,
+    CallData,
+    CmpOp,
+    ConvertKind,
+    Function,
+    Instr,
+    LirType,
+    Lit,
+    Module,
+    NumKind,
+    Terminator,
+    lirTypeEq,
+    objNameOf
+} from "../lir/instr";
+import {
+    arithOpText,
+    instrDump,
+    termDump
+} from "../lir/dump";
+import { StencilUse } from "./patch";
+import { StencilOp } from "./stencils";
+
+export class StencilLowerError {
+    let functionName: String;
+    let block: Int;
+    let instruction: Int;
+    let form: String;
+
+    init(functionName: String, block: Int, instruction: Int, form: String) {
+        this.functionName = functionName;
+        this.block = block;
+        this.instruction = instruction;
+        this.form = form;
+    }
+}
+
+// Accepts verified LIR with explicit ownership transitions and native symbol bindings.
+fn lowerStencilFunction(f: Function, module: Module, symbols: Map<String, Int>): Result<Array<StencilUse>, StencilLowerError> {
+    let lower = new __StencilLower(f, module, symbols);
+    lower.run();
+    if lower.errors.length() != 0 {
+        return Result.Err(lower.errors[0]);
+    }
+    return Result.Ok(lower.code);
+}
+
+fn stencilFunctionIssues(f: Function, module: Module, symbols: Map<String, Int>): Array<StencilLowerError> {
+    let lower = new __StencilLower(f, module, symbols);
+    lower.run();
+    return lower.errors;
+}
+
+fn __word(ty: LirType): Bool {
+    switch ty {
+        case.I64: return true;
+        case.U64: return true;
+        case.Bool: return true;
+        case.Pointer(_): return true;
+        default: return false;
+    }
+}
+
+fn __float(ty: LirType): Bool {
+    switch ty {
+        case.F64(_): return true;
+        default: return false;
+    }
+}
+
+fn __genref(ty: LirType): Bool {
+    switch ty {
+        case.GenRef(_): return true;
+        default: return false;
+    }
+}
+
+fn __scalar_array(ty: LirType): Bool {
+    switch ty {
+        case.Array(inner): return lirTypeEq(inner, LirType.I64) || lirTypeEq(inner, LirType.U64);
+        default: return false;
+    }
+}
+
+fn __op_name(text: String): String {
+    let space = text.indexOf(" ");
+    if space < 0 {
+        return text;
+    }
+    return text.slice(0, space);
+}
+
+class __StencilLower {
+    let f: Function;
+    let module: Module;
+    let symbols: Map<String, Int>;
+    let code: Array<StencilUse>;
+    let errors: Array<StencilLowerError>;
+    let labels: Array<Int>;
+    let jumps: Array<Int>;
+    let frame: Int;
+
+    init(f: Function, module: Module, symbols: Map<String, Int>) {
+        this.f = f;
+        this.module = module;
+        this.symbols = symbols;
+        this.code = [];
+        this.errors = [];
+        this.labels = [];
+        this.jumps = [];
+        this.frame = ((16 + f.locals.length() * 8 + 15) / 16) * 16 + 8;
+    }
+
+    fn emit(op: StencilOp, operands: Array<Int>): Void {
+        this.code.push(new StencilUse(op, operands));
+    }
+
+    fn error(block: Int, instruction: Int, form: String): Void {
+        this.errors.push(new StencilLowerError(this.f.name, block, instruction, form));
+    }
+
+    fn local(id: Int): LirType {
+        if id < 0 || id >= this.f.locals.length() {
+            return LirType.Void;
+        }
+        return this.f.locals[id];
+    }
+
+    // All locals have eight-byte stack homes above two outgoing argument slots.
+    // Registers hold only operands and results within one LIR instruction.
+    fn load(id: Int, reg: Int): Void {
+        let op = StencilOp.LoadStackLow;
+        if reg >= 8 {
+            op = StencilOp.LoadStackHigh;
+        }
+        this.emit(op, [132 + (reg % 8) * 8, 16 + id * 8]);
+    }
+
+    fn store(id: Int): Void {
+        this.emit(StencilOp.StoreStackRax, [16 + id * 8]);
+    }
+
+    fn putConstant(id: Int, value: Int): Void {
+        if value >= -2147483648 && value <= 2147483647 {
+            this.emit(StencilOp.ConstI32, [value]);
+            this.store(id);
+            return;
+        }
+        this.emit(StencilOp.ConstI64, [value]);
+        this.emit(StencilOp.MoveR10Rax, []);
+        this.store(id);
+    }
+
+    fn invoke(key: String): Bool {
+        let target = this.symbols.get(key);
+        if target == null || (target as Int) <= 0 {
+            return false;
+        }
+        this.emit(StencilOp.CallAbsolute, [target as Int]);
+        return true;
+    }
+
+    fn runtimeCall(name: String, form: String, result: Int): String {
+        if !this.invoke("runtime:" + name) {
+            return form + ".Unresolved";
+        }
+        if result >= 0 {
+            this.store(result);
+        }
+        return "";
+    }
+
+    fn branch(op: StencilOp, target: Int): Void {
+        this.jumps.push(this.code.length());
+        this.emit(op, [target]);
+    }
+
+    fn literal(dst: Int, lit: Lit): String {
+        let ty = this.local(dst);
+        switch lit {
+            case.Int(value):
+            if lirTypeEq(ty, LirType.I64) {
+                this.putConstant(dst, value);
+                return "";
+            }
+            return "Const.IntType";
+            case.UInt(value):
+            if lirTypeEq(ty, LirType.U64) {
+                this.putConstant(dst, value);
+                return "";
+            }
+            return "Const.UIntType";
+            case.Bool(value):
+            if lirTypeEq(ty, LirType.Bool) {
+                let data = 0;
+                if value {
+                    data = 1;
+                }
+                this.putConstant(dst, data);
+                return "";
+            }
+            return "Const.BoolType";
+            case.Float(value, _):
+            if __float(ty) {
+                this.putConstant(dst, value.toBits());
+                return "";
+            }
+            return "Const.FloatType";
+            case.Null:
+            switch ty {
+                case.Null: pass;
+                case.Obj(_): pass;
+                case.Array(_): pass;
+                case.Pointer(_): pass;
+                case.GenRef(_): pass;
+                default: return "Const.NullType";
+            }
+            this.putConstant(dst, 0);
+            return "";
+            case.Str(_): return "Const.Str";
+        }
+    }
+
+    fn convert(dst: Int, src: Int, kind: ConvertKind): String {
+        switch kind {
+            case.IntToFloat(_):
+            if !lirTypeEq(this.local(src), LirType.I64) || !__float(this.local(dst)) {
+                return "Convert.IntToFloat";
+            }
+            this.load(src, 0);
+            this.emit(StencilOp.IntToFloat, [0xc0]);
+            this.emit(StencilOp.ResultXmm0Rax, []);
+            pass;
+            case.FloatToInt:
+            if !__float(this.local(src)) || !lirTypeEq(this.local(dst), LirType.I64) {
+                return "Convert.FloatToInt";
+            }
+            this.load(src, 10);
+            this.emit(StencilOp.ArgXmm0R10, []);
+            this.emit(StencilOp.FloatToIntSaturating, []);
+            pass;
+            default: return "Convert.FloatWidth";
+        }
+        this.store(dst);
+        return "";
+    }
+
+    fn arithmetic(op: ArithOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): String {
+        let name = "Arith." + arithOpText(op);
+        let ty = LirType.I64;
+        switch kind {
+            case.UInt: ty = LirType.U64;
+            pass;
+            case.Int: pass;
+            case.Float(_): return "Arith.Float";
+        }
+        if !lirTypeEq(ty, this.local(dst)) || !lirTypeEq(ty, this.local(lhs)) || !lirTypeEq(ty, this.local(rhs)) {
+            return name + ".Type";
+        }
+        this.load(lhs, 0);
+        this.load(rhs, 1);
+        switch op {
+            case.Add: this.emit(StencilOp.AddRaxRcx, []);
+            pass;
+            case.Sub: this.emit(StencilOp.SubRaxRcx, []);
+            pass;
+            case.Mul: this.emit(StencilOp.Mul, [0xc1]);
+            pass;
+            default: return name;
+        }
+        this.store(dst);
+        return "";
+    }
+
+    fn compare(op: CmpOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): String {
+        let unsigned = false;
+        let ty = LirType.I64;
+        switch kind {
+            case.UInt: unsigned = true;
+            ty = LirType.U64;
+            pass;
+            case.Int: pass;
+            case.Float(_): return "Cmp.Float";
+        }
+        if !lirTypeEq(this.local(dst), LirType.Bool) || !lirTypeEq(this.local(lhs), ty) || !lirTypeEq(this.local(rhs), ty) {
+            return "Cmp.Type";
+        }
+        let setcc = switch op {
+            case.Eq: 0x94,
+            case.NotEq: 0x95,
+            case.Lt: unsigned? 0x92: 0x9c,
+            case.LtEq: unsigned? 0x96: 0x9e,
+            case.Gt: unsigned? 0x97: 0x9f,
+            case.GtEq: unsigned? 0x93: 0x9d
+        };
+        this.load(lhs, 0);
+        this.load(rhs, 1);
+        this.emit(StencilOp.CmpRaxRcx, []);
+        this.emit(StencilOp.SetCmpRax, [setcc]);
+        this.store(dst);
+        return "";
+    }
+
+    fn release(id: Int, local: Bool): String {
+        let ty = this.local(id);
+        if local {
+            return "Release.Local";
+        }
+        if __scalar_array(ty) {
+            this.load(id, 7);
+            this.emit(StencilOp.ArgRsiI32, [8]);
+            this.emit(StencilOp.ArgRdxI32, [0]);
+            let result = this.runtimeCall("rnx_release_array", "Release", -1);
+            this.putConstant(id, 0);
+            return result;
+        }
+        let name = objNameOf(ty);
+        let classId = this.module.classIndex.get(name);
+        if name == "" || classId == null || (classId as Int) < 0 || (classId as Int) >= this.module.classes.length() {
+            return "Release.Type";
+        }
+        let cls = this.module.classes[classId as Int];
+        if cls.isStruct || cls.dtorIdx() >= 0 || cls.dtorSentinel >= 0 || cls.deinitIdx() >= 0 || cls.deinitSentinel >= 0 {
+            return "Release.Destructor";
+        }
+        this.load(id, 7);
+        this.emit(StencilOp.ArgRsiI64, [16 + cls.fields.length() * 8]);
+        this.emit(StencilOp.ArgRdxI32, [0]);
+        let result = this.runtimeCall("rnx_release", "Release", -1);
+        this.putConstant(id, 0);
+        return result;
+    }
+
+    fn builtin(cd: CallData, name: String): String {
+        if name == "rnx_print_i64" && cd.args.length() == 1 && cd.dsts.length() == 0 && __word(this.local(cd.args[0])) {
+            this.load(cd.args[0], 7);
+            return this.runtimeCall(name, "Call.Builtin." + name, -1);
+        }
+        if name == "rnx_alloc" && cd.args.length() == 2 && cd.dsts.length() == 1 &&
+        __word(this.local(cd.args[0])) && __word(this.local(cd.args[1])) && __word(this.local(cd.dsts[0])) {
+            this.load(cd.args[0], 7);
+            this.load(cd.args[1], 6);
+            return this.runtimeCall(name, "Call.Builtin." + name, cd.dsts[0]);
+        }
+        return "Call.Builtin." + name;
+    }
+
+    fn foreign(cd: CallData, library: String, symbol: String): String {
+        let i = 0;
+        while i < this.module.foreign.length() {
+            let decl = this.module.foreign[i];
+            if decl.lib == library && decl.symbol == symbol {
+                return this.foreignShape(cd, decl.params, decl.ret, library + ":" + symbol);
+            }
+            i = i + 1;
+        }
+        return "Call.Foreign.Declaration";
+    }
+
+    fn foreignShape(cd: CallData, params: Array<LirType>, ret: LirType, key: String): String {
+        if cd.args.length() != params.length() || params.length() > 8 {
+            return "Call.Foreign.Arity";
+        }
+        if lirTypeEq(ret, LirType.Void) {
+            if cd.dsts.length() != 0 {
+                return "Call.Foreign.Return";
+            }
+        } else if cd.dsts.length() != 1 || !lirTypeEq(this.local(cd.dsts[0]), ret) || (!__word(ret) && !__float(ret)) {
+            return "Call.Foreign.Return";
+        }
+        let regs: Array<Int> = [7, 6, 2, 1, 8, 9];
+        let i = 0;
+        let gp = 0;
+        let fp = 0;
+        while i < params.length() {
+            let id = cd.args[i];
+            let ty = params[i];
+            if !lirTypeEq(this.local(id), ty) {
+                return "Call.Foreign.Argument";
+            }
+            if __word(ty) {
+                if gp < regs.length() {
+                    this.load(id, regs[gp]);
+                } else {
+                    this.load(id, 0);
+                    this.emit(StencilOp.StoreStackRax, [(gp - 6) * 8]);
+                }
+                gp = gp + 1;
+            } else if __float(ty) && fp < 2 {
+                this.load(id, 10);
+                if fp == 0 {
+                    this.emit(StencilOp.ArgXmm0R10, []);
+                } else {
+                    this.emit(StencilOp.ArgXmm1R10, []);
+                }
+                fp = fp + 1;
+            } else {
+                return "Call.Foreign.Argument";
+            }
+            i = i + 1;
+        }
+        if !this.invoke(key) {
+            return "Call.Foreign.Unresolved";
+        }
+        if cd.dsts.length() == 1 {
+            if __float(ret) {
+                this.emit(StencilOp.ResultXmm0Rax, []);
+            }
+            this.store(cd.dsts[0]);
+        }
+        return "";
+    }
+
+    fn call(cd: CallData): String {
+        if cd.err != null || cd.errSentinel >= 0 {
+            return "Call.Error";
+        }
+        switch cd.target {
+            case.Builtin(name): return this.builtin(cd, name);
+            case.Foreign(lib, sym): return this.foreign(cd, lib, sym);
+            case.Fn(_): return "Call.Fn";
+            case.Method(_, _): return "Call.Method";
+            case.Dyn(_, _): return "Call.Dyn";
+            case.Value(_): return "Call.Value";
+        }
+    }
+
+    fn instruction(ins: Instr): String {
+        switch ins {
+            case.Const(_, dst, lit): return this.literal(dst, lit);
+            case.Copy(_, dst, src):
+            let ty = this.local(src);
+            if !lirTypeEq(ty, this.local(dst)) || (!__word(ty) && !__float(ty) && !__genref(ty)) {
+                return "Copy.Type";
+            }
+            this.load(src, 0);
+            this.store(dst);
+            return "";
+            case.Convert(_, dst, src, kind): return this.convert(dst, src, kind);
+            case.Arith(_, op, kind, dst, lhs, rhs): return this.arithmetic(op, kind, dst, lhs, rhs);
+            case.Cmp(_, op, kind, dst, lhs, rhs): return this.compare(op, kind, dst, lhs, rhs);
+            case.Call(cd): return this.call(cd);
+            case.Retain(_, id, local):
+            if local || objNameOf(this.local(id)) == "" {
+                return "Retain.Type";
+            }
+            this.load(id, 7);
+            return this.runtimeCall("rnx_retain", "Retain", -1);
+            case.Release(_, id, local): return this.release(id, local);
+            case.ArrayNew(_, dst, cap, width):
+            if width != 8 || cap < 0 || !__scalar_array(this.local(dst)) {
+                return "ArrayNew.Type";
+            }
+            this.emit(StencilOp.ArgRdiI64, [cap]);
+            this.emit(StencilOp.ArgRsiI32, [8]);
+            return this.runtimeCall("rnx_array_new", "ArrayNew", dst);
+            case.ArrayPush(_, arr, value, width):
+            if width != 8 || !__scalar_array(this.local(arr)) || !__word(this.local(value)) {
+                return "ArrayPush.Type";
+            }
+            this.load(arr, 7);
+            this.load(value, 6);
+            this.emit(StencilOp.ArgRdxI32, [8]);
+            return this.runtimeCall("rnx_array_push", "ArrayPush", -1);
+            case.ArrayGet(_, dst, arr, index, width, unchecked):
+            if unchecked || width != 8 || !__scalar_array(this.local(arr)) || !__word(this.local(index)) || !__word(this.local(dst)) {
+                return "ArrayGet.Shape";
+            }
+            this.load(arr, 7);
+            this.load(index, 6);
+            this.emit(StencilOp.ArgRdxI32, [8]);
+            return this.runtimeCall("rnx_array_get", "ArrayGet", dst);
+            case.GenRefOf(_, dst, obj):
+            if !__genref(this.local(dst)) || objNameOf(this.local(obj)) == "" {
+                return "GenRefOf.Type";
+            }
+            this.load(obj, 7);
+            return this.runtimeCall("rnx_genref_create", "GenRefOf", dst);
+            case.GenRefEmpty(_, dst):
+            if !__genref(this.local(dst)) {
+                return "GenRefEmpty.Type";
+            }
+            this.putConstant(dst, 0);
+            return "";
+            case.GenRefGet(_, dst, token):
+            if !__genref(this.local(token)) || objNameOf(this.local(dst)) == "" {
+                return "GenRefGet.Type";
+            }
+            this.load(token, 7);
+            return this.runtimeCall("rnx_genref_get", "GenRefGet", dst);
+            case.GenRefInvalidate(_, obj):
+            if objNameOf(this.local(obj)) == "" {
+                return "GenRefInvalidate.Type";
+            }
+            this.load(obj, 7);
+            return this.runtimeCall("rnx_genref_invalidate", "GenRefInvalidate", -1);
+            default: return __op_name(instrDump(ins));
+        }
+    }
+
+    fn terminator(term: Terminator): String {
+        switch term {
+            case.Ret(values):
+            if values.length() == 0 && lirTypeEq(this.f.ret, LirType.Void) {
+                this.emit(StencilOp.ConstI32, [0]);
+            } else if values.length() == 1 && lirTypeEq(this.local(values[0]), this.f.ret) &&
+            (__word(this.f.ret) || __float(this.f.ret)) {
+                this.load(values[0], 0);
+            } else {
+                return "Ret.Type";
+            }
+            this.emit(StencilOp.DropCallStack, [this.frame]);
+            this.emit(StencilOp.Ret, []);
+            return "";
+            case.Br(target):
+            this.branch(StencilOp.Br, target);
+            return "";
+            case.BrIf(_, cond, yes, no):
+            if !lirTypeEq(this.local(cond), LirType.Bool) {
+                return "BrIf.Condition";
+            }
+            this.load(cond, 0);
+            this.emit(StencilOp.TestRax, []);
+            this.branch(StencilOp.BrIfNotEqual, yes);
+            this.branch(StencilOp.Br, no);
+            return "";
+            default: return __op_name(termDump(term));
+        }
+    }
+
+    fn run(): Void {
+        if this.f.params.length() != 0 || this.f.sigParams.length() != 0 || this.f.methodSelf || this.f.isClosure {
+            this.error(-1, -1, "Function.Parameters");
+        }
+        if this.f.throwsFlag || this.f.naked || this.f.targetFeatures.length() != 0 {
+            this.error(-1, -1, "Function.Abi");
+        }
+        if this.f.locals.length() > 4096 || this.f.blocks.length() == 0 {
+            this.error(-1, -1, "Function.Frame");
+            return;
+        }
+        this.emit(StencilOp.AllocFrame, [this.frame]);
+        this.emit(StencilOp.ConstI32, [0]);
+        let slot = 0;
+        while slot < this.f.locals.length() {
+            this.store(slot);
+            slot = slot + 1;
+        }
+        let b = 0;
+        while b < this.f.blocks.length() {
+            this.labels.push(this.code.length());
+            let block = this.f.blocks[b];
+            let i = 0;
+            while i < block.instrs.length() {
+                let form = this.instruction(block.instrs[i]);
+                if form != "" {
+                    this.error(b, i, form);
+                }
+                i = i + 1;
+            }
+            let form = this.terminator(block.term);
+            if form != "" {
+                this.error(b, i, form);
+            }
+            b = b + 1;
+        }
+        let i = 0;
+        while i < this.jumps.length() {
+            let branch = this.code[this.jumps[i]];
+            let target = branch.operands[0];
+            if target < 0 || target >= this.labels.length() {
+                this.error(-1, -1, "Branch.Target");
+            } else {
+                branch.operands[0] = this.labels[target];
+            }
+            i = i + 1;
+        }
+    }
+}

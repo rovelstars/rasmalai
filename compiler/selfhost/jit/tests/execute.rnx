@@ -1,0 +1,70 @@
+import { OS } from "@std/os";
+import {
+    __rnx_exec_alloc_rw,
+    __rnx_exec_protect
+} from "../../runtime/lib";
+import {
+    ExecStencilPage,
+    StencilOp,
+    StencilUse
+} from "../lib";
+import {
+    execCaseNames,
+    execCaseExpected,
+    executeCases
+} from "./exec_cases";
+
+test fn executeComposedCasesTwice() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    let names = execCaseNames();
+    let expected = execCaseExpected();
+    let actual = executeCases();
+    assert(actual.length() == expected.length(), "case count");
+    let i = 0;
+    while i < expected.length() {
+        assert(actual[i] == expected[i], names[i]);
+        i = i + 1;
+    }
+}
+
+test fn stencilWriteProtectCallPatchAndClose() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    let page = new ExecStencilPage(1179140199);
+    let ret = new StencilUse(StencilOp.Ret, []);
+    assert(unsafe {
+        page.call0().isErr()
+    }, "call before install");
+    assert(page.install([]).isErr(), "zero size");
+    assert(page.install([new StencilUse(StencilOp.ConstI32, [42]), ret]).isOk(), "install 42");
+    assert(unsafe {
+        page.call0().unwrap()
+    } == 42, "RX yields 42");
+    assert(page.replace([ret]).isErr(), "reject change in length");
+    assert(unsafe {
+        page.call0().unwrap()
+    } == 42, "invalid replacement leaves old code intact");
+    assert(page.replace([new StencilUse(StencilOp.ConstI32, [7]), ret]).isOk(), "replace with 7");
+    assert(unsafe {
+        page.call0().unwrap()
+    } == 7, "resealed page yields 7");
+    assert(page.close().isOk(), "release page");
+    assert(page.close().isErr(), "double close");
+    assert(unsafe {
+        page.call0().isErr()
+    }, "call after close");
+    assert(page.install([ret]).isErr(), "closed ID cannot be installed again");
+}
+
+test fn pocketRejectsInvalidAllocationAndProtection() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(__rnx_exec_alloc_rw(0) == 0, "zero allocation");
+    assert(__rnx_exec_protect(0, 4096, 5) == -1, "null address");
+    assert(__rnx_exec_protect(12345, 4096, 5) == -1, "unaligned address");
+    assert(__rnx_exec_protect(12345, 0, 5) == -1, "zero protection length");
+}

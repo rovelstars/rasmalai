@@ -1,0 +1,105 @@
+import { Map } from "@std/collections";
+import {
+    ArithOp,
+    Block,
+    CallData,
+    CallTarget,
+    CmpOp,
+    ConvertKind,
+    FloatKind,
+    ForeignFn,
+    Function,
+    Instr,
+    LirType,
+    Lit,
+    Module,
+    NumKind,
+    Terminator
+} from "../../lir/instr";
+import { Span } from "../../diagnostics/lib";
+import {
+    ExecStencilPage,
+    lowerStencilFunction
+} from "../lib";
+import { __runtime_symbol } from "./call_cases";
+
+fn lowerFixture(name: String, locals: Array<LirType>, blocks: Array<Block>): Function {
+    return new Function(name, [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+fn loopFixture(): Function {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let locals: Array<LirType> = [i64, i64, i64, i64, LirType.Bool, i64];
+    let blocks: Array<Block> = [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(1)), Instr.Const(s, 1, Lit.Int(0)),
+            Instr.Const(s, 2, Lit.Int(1)), Instr.Const(s, 3, Lit.Int(4))], Terminator.Br(1)),
+        new Block([Instr.Cmp(s, CmpOp.LtEq, NumKind.Int, 4, 0, 3)], Terminator.BrIf(s, 4, 2, 3)),
+        new Block([
+            Instr.Arith(s, ArithOp.Mul, NumKind.Int, 5, 0, 0),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 1, 1, 5),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 0, 0, 2)], Terminator.Br(1)),
+        new Block([Instr.Copy(s, 5, 1)], Terminator.Ret([5]))];
+        return lowerFixture("loop", locals, blocks);
+}
+
+fn floatFixture(value: Float): Function {
+    let s = Span(0, 0);
+    let f64 = LirType.F64(FloatKind.Strict);
+    let blocks: Array<Block> = [
+        new Block([
+            Instr.Const(s, 0, Lit.Float(value, FloatKind.Strict)),
+            Instr.Convert(s, 1, 0, ConvertKind.FloatToInt)], Terminator.Ret([1]))];
+            return lowerFixture("float", [f64, LirType.I64], blocks);
+}
+
+fn arrayFixture(): Function {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let blocks: Array<Block> = [
+        new Block([
+            Instr.Const(s, 3, Lit.Int(40)),
+            Instr.ArrayNew(s, 0, 0, 8),
+            Instr.Const(s, 1, Lit.Int(47)),
+            Instr.ArrayPush(s, 0, 1, 8),
+            Instr.Const(s, 1, Lit.Int(0)),
+            Instr.ArrayGet(s, 2, 0, 1, 8, false),
+            Instr.Release(s, 0, false),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 2, 2, 3)], Terminator.Ret([2]))];
+            return lowerFixture("array", [LirType.Array(i64), i64, i64, i64], blocks);
+}
+
+fn foreignFixture(module: Module): Function {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let params: Array<LirType> = [i64, i64, i64, i64, i64, i64, i64, i64];
+    module.foreign.push(new ForeignFn("stencil_sum8", "stencilabi", "stencil_sum8", params, i64));
+    let body: Array<Instr> = [
+        Instr.Const(s, 0, Lit.Int(1)), Instr.Const(s, 1, Lit.Int(2)),
+        Instr.Const(s, 2, Lit.Int(3)), Instr.Const(s, 3, Lit.Int(4)),
+        Instr.Const(s, 4, Lit.Int(5)), Instr.Const(s, 5, Lit.Int(6)),
+        Instr.Const(s, 6, Lit.Int(7)), Instr.Const(s, 7, Lit.Int(8)),
+        Instr.Call(new CallData(s, [0], null, CallTarget.Foreign("stencilabi", "stencil_sum8"), [0, 1, 2, 3, 4, 5, 6, 7]))];
+        return lowerFixture("foreign", params, [new Block(body, Terminator.Ret([0]))]);
+}
+
+fn arraySymbols(): Map<String, Int> {
+    let symbols = new Map<String, Int>();
+    symbols.set("runtime:rnx_array_new", __runtime_symbol("rnx_array_new"));
+    symbols.set("runtime:rnx_array_push", __runtime_symbol("rnx_array_push"));
+    symbols.set("runtime:rnx_array_get", __runtime_symbol("rnx_array_get"));
+    symbols.set("runtime:rnx_release_array", __runtime_symbol("rnx_release_array"));
+    return symbols;
+}
+
+fn runLowered(f: Function, module: Module, symbols: Map<String, Int>, fid: Int): Int {
+    let page = new ExecStencilPage(fid);
+    let uses = lowerStencilFunction(f, module, symbols).unwrap();
+    assert(page.install(uses).isOk(), "install lowered function");
+    let value = unsafe {
+        page.call0().unwrap()
+    };
+    assert(page.close().isOk(), "close lowered function");
+    return value;
+}

@@ -8,5 +8,13 @@ export {
 export {
     StencilUse,
     patchStencil,
-    composeStencils
+    composeStencils,
+    composeStencilsAt
 } from "./patch";
+export { ExecStencilPage } from "./execute";
+export { sysvIntegerCall } from "./foreign";
+export {
+    StencilLowerError,
+    lowerStencilFunction,
+    stencilFunctionIssues
+} from "./lower";

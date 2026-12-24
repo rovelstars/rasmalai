@@ -1,0 +1,180 @@
+import { ByteBuffer } from "@std/bytes";
+import {
+    ExecStencilPage,
+    StencilOp,
+    StencilUse
+} from "../lib";
+
+import {
+    fn dlsym(handle: Int, name: Int): Int,
+    fn rnx_debug_live_count(): Int
+} from native "c";
+
+fn __runtime_symbol(name: String): Int {
+    let bytes = ByteBuffer.allocate(name.length() + 1);
+    let end = bytes.writeString(0, name);
+    bytes.writeUInt8(end, 0);
+    let addr = unsafe {
+        dlsym(0, bytes.address())
+    };
+    assert(addr != 0, "missing runtime symbol: " + name);
+    return addr;
+}
+
+fn __fixed(op: StencilOp): StencilUse {
+    return new StencilUse(op, []);
+}
+
+fn __arg(op: StencilOp, value: Int): StencilUse {
+    return new StencilUse(op, [value]);
+}
+
+fn __call(name: String): StencilUse {
+    return __arg(StencilOp.CallAbsolute, __runtime_symbol(name));
+}
+
+fn __finish_allocation(code: Array<StencilUse>, branch: Int): Void {
+    code.push(__fixed(StencilOp.ReloadStackRax));
+    code[branch].operands[0] = code.length();
+    code.push(__fixed(StencilOp.LeaveCallFrame));
+    code.push(__fixed(StencilOp.Ret));
+}
+
+fn __object(field: Int): Array<StencilUse> {
+    return[
+        __fixed(StencilOp.EnterCallFrame),
+        __arg(StencilOp.ArgRdiI32, 24),
+        __arg(StencilOp.ArgRsiI32, 8),
+        __call("rnx_alloc"),
+        __fixed(StencilOp.TestRax),
+        __arg(StencilOp.BrIfEqual, 0),
+        new StencilUse(StencilOp.StoreRaxI32, [0, 1]),
+        new StencilUse(StencilOp.StoreRaxI32, [8, 1]),
+        new StencilUse(StencilOp.StoreRaxI32, [16, field]),
+        __fixed(StencilOp.SpillRax)];
+}
+
+fn __release_object(code: Array<StencilUse>): Void {
+    code.push(__fixed(StencilOp.ReloadRax));
+    code.push(__fixed(StencilOp.ArgRdiRax));
+    code.push(__arg(StencilOp.ArgRsiI32, 24));
+    code.push(__arg(StencilOp.ArgRdxI32, 0));
+    code.push(__call("rnx_release"));
+}
+
+fn __run(code: Array<StencilUse>, fid: Int): Int {
+    let page = new ExecStencilPage(fid);
+    assert(page.install(code).isOk(), "install runtime calls");
+    let before = unsafe {
+        rnx_debug_live_count()
+    };
+    let value = unsafe {
+        page.call0().unwrap()
+    };
+    let after = unsafe {
+        rnx_debug_live_count()
+    };
+    assert(page.close().isOk(), "close call stencil page");
+    assert(before == after, "runtime calls balance live allocations");
+    return value;
+}
+
+fn callObjectAndArc(): Int {
+    let code = __object(73);
+    code.push(__fixed(StencilOp.ArgRdiRax));
+    code.push(__call("rnx_retain"));
+    code.push(__fixed(StencilOp.ReloadRax));
+    code.push(__arg(StencilOp.LoadRax, 0));
+    code.push(__arg(StencilOp.CmpI8, 2));
+    let badRetain = code.length();
+    code.push(__arg(StencilOp.BrIfNotEqual, 0));
+    __release_object(code);
+    code.push(__fixed(StencilOp.ReloadRax));
+    code.push(__arg(StencilOp.LoadRax, 0));
+    code.push(__arg(StencilOp.CmpI8, 1));
+    let badRelease = code.length();
+    code.push(__arg(StencilOp.BrIfNotEqual, 0));
+    code.push(__fixed(StencilOp.ReloadRax));
+    code.push(__arg(StencilOp.LoadRax, 16));
+    code.push(__arg(StencilOp.Br, code.length() + 2));
+    code[badRetain].operands[0] = code.length();
+    code[badRelease].operands[0] = code.length();
+    code.push(__arg(StencilOp.ConstI32, -1));
+    code.push(__fixed(StencilOp.StackArgRax));
+    __release_object(code);
+    __finish_allocation(code, 5);
+    return __run(code, 1179140300);
+}
+
+fn callArrayPushGet(): Int {
+    let code: Array<StencilUse> = [
+        __fixed(StencilOp.EnterCallFrame),
+        __arg(StencilOp.ArgRdiI32, 0),
+        __arg(StencilOp.ArgRsiI32, 8),
+        __call("rnx_array_new"),
+        __fixed(StencilOp.TestRax),
+        __arg(StencilOp.BrIfEqual, 0),
+        __fixed(StencilOp.SpillRax),
+        __fixed(StencilOp.ArgRdiRax),
+        __arg(StencilOp.ArgRsiI32, 87),
+        __arg(StencilOp.ArgRdxI32, 8),
+        __call("rnx_array_push"),
+        __fixed(StencilOp.ReloadRax),
+        __fixed(StencilOp.ArgRdiRax),
+        __arg(StencilOp.ArgRsiI32, 0),
+        __arg(StencilOp.ArgRdxI32, 8),
+        __call("rnx_array_get"),
+        __fixed(StencilOp.StackArgRax),
+        __fixed(StencilOp.ReloadRax),
+        __fixed(StencilOp.ArgRdiRax),
+        __arg(StencilOp.ArgRsiI32, 8),
+        __arg(StencilOp.ArgRdxI32, 0),
+        __call("rnx_release_array")];
+        __finish_allocation(code, 5);
+        return __run(code, 1179140301);
+}
+
+fn callPrintInt(): Int {
+    return __run([
+        __fixed(StencilOp.EnterCallFrame),
+        __arg(StencilOp.ArgRdiI32, 321),
+        __call("rnx_print_i64"),
+        __arg(StencilOp.ConstI32, 0),
+        __fixed(StencilOp.LeaveCallFrame),
+        __fixed(StencilOp.Ret)], 1179140302);
+}
+
+fn callGenRef(): Int {
+    let code = __object(99);
+    code.push(__fixed(StencilOp.ArgRdiRax));
+    code.push(__call("rnx_genref_create"));
+    code.push(__fixed(StencilOp.StackArgRax));
+    code.push(__fixed(StencilOp.ArgRdiRax));
+    code.push(__call("rnx_genref_get"));
+    code.push(__fixed(StencilOp.CmpRaxSpill));
+    let wrongIdentity = code.length();
+    code.push(__arg(StencilOp.BrIfNotEqual, 0));
+    __release_object(code);
+    code.push(__fixed(StencilOp.ReloadRax));
+    code.push(__fixed(StencilOp.ArgRdiRax));
+    code.push(__call("rnx_genref_invalidate"));
+    code.push(__fixed(StencilOp.ReloadStackRax));
+    code.push(__fixed(StencilOp.ArgRdiRax));
+    code.push(__call("rnx_genref_get"));
+    code.push(__fixed(StencilOp.TestRax));
+    let liveAfterInvalidation = code.length();
+    code.push(__arg(StencilOp.BrIfNotEqual, 0));
+    code.push(__fixed(StencilOp.ReloadRax));
+    code.push(__arg(StencilOp.LoadRax, 16));
+    let result = code.length();
+    code.push(__arg(StencilOp.Br, 0));
+    code[liveAfterInvalidation].operands[0] = code.length();
+    __release_object(code);
+    code[wrongIdentity].operands[0] = code.length();
+    code.push(__arg(StencilOp.ConstI32, -1));
+    code[result].operands[0] = code.length();
+    code.push(__fixed(StencilOp.StackArgRax));
+    __release_object(code);
+    __finish_allocation(code, 5);
+    return __run(code, 1179140303);
+}

@@ -1,0 +1,99 @@
+import {
+    ExecStencilPage,
+    StencilOp,
+    StencilUse
+} from "../lib";
+
+fn __op(op: StencilOp, operand: Int): StencilUse {
+    return new StencilUse(op, [operand]);
+}
+
+fn __ret(): StencilUse {
+    return new StencilUse(StencilOp.Ret, []);
+}
+
+fn __sum(values: Array<Int>): Array<StencilUse> {
+    let code: Array<StencilUse> = [__op(StencilOp.ConstI32, values[0])];
+    let i = 1;
+    while i < values.length() {
+        code.push(__op(StencilOp.AddI8, values[i]));
+        i = i + 1;
+    }
+    code.push(__ret());
+    return code;
+}
+
+fn __branch(increment: Int): Array<StencilUse> {
+    return[
+        __op(StencilOp.ConstI32, 42),
+        __op(StencilOp.AddI8, increment),
+        __op(StencilOp.CmpI8, 49),
+        __op(StencilOp.BrIfNotEqual, 5),
+        __ret(),
+        __op(StencilOp.ConstI32, 7),
+        __ret()];
+}
+
+fn execCaseNames(): Array<String> {
+    return["t1_arith", "t4_args", "args89.sum8", "args89.sum9", "closure_arg.first", "closure_arg.second", "closure_return.first", "closure_return.second", "closure_param_return.first", "closure_param_return.second", "closure_generic_arg", "skeleton.equal", "skeleton.not_equal"];
+}
+
+fn execCaseExpected(): Array<Int> {
+    return[1155, 280, 360, 450, 15, 25, 8, 9, 11, 21, 42, 49, 7];
+}
+
+fn executeCases(): Array<Int> {
+    let cases: Array<Array<StencilUse>> = [
+        [
+            __op(StencilOp.ConstI32, 3),
+            __op(StencilOp.Copy, 0xc1),
+            __op(StencilOp.ConstI32, 40),
+            __op(StencilOp.Mul, 0xc1),
+            __op(StencilOp.AddI8, 2),
+            __op(StencilOp.SubI8, 7),
+            __op(StencilOp.Copy, 0xc1),
+            __op(StencilOp.ConstI32, 10),
+            __op(StencilOp.Mul, 0xc1),
+            __op(StencilOp.AddI8, 5),
+            __ret()],
+        __sum([10, 20, 30, 40, 50, 60, 70]),
+        __sum([10, 20, 30, 40, 50, 60, 70, 80]),
+        __sum([10, 20, 30, 40, 50, 60, 70, 80, 90]),
+        __sum([10, 5]),
+        __sum([20, 5]),
+        __sum([1, 7]),
+        __sum([2, 7]),
+        __sum([10, 1]),
+        __sum([20, 1]),
+        [
+            __op(StencilOp.ConstI32, 2),
+            __op(StencilOp.Copy, 0xc1),
+            __op(StencilOp.ConstI32, 21),
+            __op(StencilOp.Mul, 0xc1),
+            __ret()],
+        [
+            __op(StencilOp.ConstI32, 42),
+            __op(StencilOp.AddI8, 7),
+            __op(StencilOp.CmpI8, 49),
+            __op(StencilOp.BrIfNotEqual, 5),
+            __ret(),
+            __op(StencilOp.Br, 0)],
+        __branch(8)];
+        let results: Array<Int> = [];
+        let i = 0;
+        while i < cases.length() {
+            let page = new ExecStencilPage(1179140200 + i);
+            assert(page.install(cases[i]).isOk(), "install case");
+            let first = unsafe {
+                page.call0().unwrap()
+            };
+            let second = unsafe {
+                page.call0().unwrap()
+            };
+            assert(page.close().isOk(), "close case");
+            assert(first == second, "repeat call");
+            results.push(first);
+            i = i + 1;
+        }
+    return results;
+}

@@ -1,0 +1,40 @@
+import { OS } from "@std/os";
+import {
+    StencilOp,
+    StencilUse,
+    composeStencils,
+    composeStencilsAt
+} from "../lib";
+import {
+    callObjectAndArc,
+    callArrayPushGet
+} from "./call_cases";
+
+test fn callRelocationUsesNextInstructionAddress() {
+    let calls: Array<StencilUse> = [
+        new StencilUse(StencilOp.EnterCallFrame, []),
+        new StencilUse(StencilOp.CallRel32, [0x2000]),
+        new StencilUse(StencilOp.CallRel32, [0x0ff0])];
+        let bytes = composeStencilsAt(calls, 0x1000).unwrap();
+        assert(bytes.readUInt8(4) == 0xe8 && bytes.readInt32LE(5) == 0x0ff7, "forward call");
+        assert(bytes.readUInt8(9) == 0xe8 && bytes.readInt32LE(10) == -30, "backward call");
+        assert(composeStencils(calls).isErr(), "relocation requires a load address");
+        assert(composeStencilsAt(calls, 0x100000000).isErr(), "distant call must not truncate");
+        assert(composeStencils([new StencilUse(StencilOp.CallAbsolute, [0])]).isErr(), "null call target");
+        let far = composeStencils([new StencilUse(StencilOp.CallAbsolute, [0x1122334455667788])]).unwrap();
+        assert(far.length() == 13 && far.readInt64LE(2) == 0x1122334455667788, "absolute call target");
+}
+
+test fn callStencilsUseRealRuntimeObjects() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(callObjectAndArc() == 73, "object field survives retain and release");
+}
+
+test fn callStencilsPushAndGetScalar() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(callArrayPushGet() == 87, "checked array read after push");
+}
