@@ -733,6 +733,16 @@ test fn spawnPoolReachesLink() {
     assert(!fs.exists(reqPath), "pool build emits no seam request");
 }
 
+test fn spawnVecReachesLink() {
+    let dir = scratchDir("spawnvec");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "import \{ Vec4f } from \"@std/simd\";\nfn Main(): Int \{\n    let a = new Vec4f(1.0, 2.0, 3.0, 4.0);\n    let b = Vec4f.splat(2.0);\n    let c = a + b;\n    return Int(c.x());\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "vec reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "vec build emits no seam request");
+}
+
 test fn spawnNestedArrayReachesLink() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());

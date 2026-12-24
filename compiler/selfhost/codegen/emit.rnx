@@ -28,6 +28,9 @@ import {
     CmpOp,
     NumKind,
     ConvertKind,
+    VecKind,
+    VecOp,
+    VecUnaryOp,
     ForeignFn,
     CallTarget,
     CallData,
@@ -313,6 +316,7 @@ class Emitter {
     let callArgTemps: Array<Int>;
     let arrayStringSlots: Array<Int>;
     let arrayZeroSlots: Array<Int>;
+    let vecSlots: Array<Int>;
     let hasStringArrays: Bool;
     let needsArrayStringDtor: Bool;
     let arcFacts: ReleaseOldRes?;
@@ -339,6 +343,7 @@ class Emitter {
         this.callArgTemps = [];
         this.arrayStringSlots = [];
         this.arrayZeroSlots = [];
+        this.vecSlots = [];
         this.hasStringArrays = false;
         this.needsArrayStringDtor = false;
         this.arcFacts = null;
@@ -433,6 +438,50 @@ class Emitter {
 
     fn emitCalleeCall(f: Function, callee: String, args: Array<Int>, params: Array<LirType>, retSlots: Array<LirType>, dsts: Array<Int>): Void {
         let n = args.length();
+        let hasVecParam = false;
+        let hvp = 0;
+        while hvp < params.length() {
+            let pt = lirTypeTag(params[hvp]);
+            if pt == TAG_VEC4F || pt == TAG_VEC4I {
+                hasVecParam = true;
+            }
+            hvp = hvp + 1;
+        }
+        if hasVecParam {
+            let g = 0;
+            let s = 0;
+            let i = 0;
+            while i < n {
+                let want = lirTypeTag(params[i]);
+                let src = args[i];
+                if want == TAG_VEC4F || want == TAG_VEC4I {
+                    if s >= 8 {
+                        this.deferInstr("Call(Vec arg)", "H", "too many vector arguments for the xmm register file");
+                        return;
+                    }
+                    this.vecLoad("xmm" + s.toString(), src);
+                    s = s + 1;
+                } else if want == TAG_F64 || want == TAG_F32 {
+                    if s >= 8 {
+                        this.deferInstr("Call(Float arg)", "H", "too many float arguments for the xmm register file");
+                        return;
+                    }
+                    this.loadFloat(f, src, "xmm" + s.toString(), want == TAG_F32);
+                    s = s + 1;
+                } else {
+                    if g >= 6 {
+                        this.deferInstr("Call(Int arg)", "H", "too many integer arguments for the GP register file");
+                        return;
+                    }
+                    this.loadCallArg(f, args, params, i, gpReg(g));
+                    g = g + 1;
+                }
+                i = i + 1;
+            }
+            this.line("    call " + callee);
+            this.emitCallDests(f, retSlots, dsts);
+            return;
+        }
         let extra = n - 6;
         let pad = 0;
         if extra > 0 && extra % 2 == 1 {
@@ -461,19 +510,27 @@ class Emitter {
         if extra > 0 || pad > 0 {
             this.line("    add rsp, " + (extra * 8 + pad).toString());
         }
+        this.emitCallDests(f, retSlots, dsts);
+    }
+
+    fn emitCallDests(f: Function, retSlots: Array<LirType>, dsts: Array<Int>): Void {
         let di = 0;
         while di < dsts.length() {
             let dst = dsts[di];
-            let reg = retReg(di);
             let want = lirTypeTag(this.localTy(f, dst));
             let retTag = di < retSlots.length()? lirTypeTag(retSlots[di]): TAG_VOID;
-            if mixedFloatWidths(retTag, want) {
-                if reg != "rax" {
-                    this.line("    mov rax, " + reg);
+            if retTag == TAG_VEC4F || retTag == TAG_VEC4I {
+                this.vecStore(dst, "xmm0");
+            } else {
+                let reg = retReg(di);
+                if mixedFloatWidths(retTag, want) {
+                    if reg != "rax" {
+                        this.line("    mov rax, " + reg);
+                    }
+                    this.convertFloatBits(want == TAG_F32, reg);
                 }
-                this.convertFloatBits(want == TAG_F32, reg);
+                this.storeSlot(dst, reg);
             }
-            this.storeSlot(dst, reg);
             di = di + 1;
         }
     }
@@ -889,22 +946,15 @@ class Emitter {
             this.fail("E108: codegen: call to " + callee.name + " passes " + cd.args.length().toString() + " args, signature takes " + callee.params.length().toString());
             return false;
         }
-        let pi = 0;
-        while pi < callee.params.length() {
-            let ptag = lirTypeTag(callee.params[pi]);
-            if ptag == TAG_VEC4F || ptag == TAG_VEC4I {
-                this.deferInstr("Call(Vec param)", "H", "fn " + callee.name + " has a Vec parameter");
-                return false;
-            }
-            pi = pi + 1;
-        }
         let flatRet = flatSig(callee.ret);
         let ri = 0;
         while ri < flatRet.length() {
             let rtag = lirTypeTag(flatRet[ri]);
             if rtag == TAG_VEC4F || rtag == TAG_VEC4I {
-                this.deferInstr("Call(Vec ret)", "H", "fn " + callee.name + " has a Vec return");
-                return false;
+                if flatRet.length() > 1 {
+                    this.deferInstr("Call(Vec ret)", "H", "fn " + callee.name + " has a multi-slot Vec return");
+                    return false;
+                }
             }
             if rtag == TAG_GENREF {
                 this.deferInstr("Call(GenRef ret)", "H", "fn " + callee.name + " returns a GenRef, rejected by both stock backends as non-scalar");
@@ -1630,25 +1680,25 @@ class Emitter {
             }
             pass;
             case.VecNew(span, dst, kind, x, y, z, w):
-            this.deferInstr("VecNew", "H", "vector values are tranche 2");
+            this.emitVecNew(f, span, dst, kind, x, y, z, w);
             pass;
             case.VecSplat(span, dst, kind, val):
-            this.deferInstr("VecSplat", "H", "vector values are tranche 2");
+            this.emitVecSplat(f, span, dst, kind, val);
             pass;
             case.VecExtract(span, dst, vec, lane):
-            this.deferInstr("VecExtract", "H", "vector values are tranche 2");
+            this.emitVecExtract(f, span, dst, vec, lane);
             pass;
             case.VecInsert(span, dst, vec, lane, val):
-            this.deferInstr("VecInsert", "H", "vector values are tranche 2");
+            this.emitVecInsert(f, span, dst, vec, lane, val);
             pass;
             case.VecArith(span, dst, op, kind, lhs, rhs):
-            this.deferInstr("VecArith", "H", "vector values are tranche 2");
+            this.emitVecArith(f, span, dst, op, kind, lhs, rhs);
             pass;
             case.VecUnary(span, dst, op, src):
-            this.deferInstr("VecUnary", "H", "vector values are tranche 2");
+            this.emitVecUnary(f, span, dst, op, src);
             pass;
             case.VecDot(span, dst, lhs, rhs):
-            this.deferInstr("VecDot", "H", "vector values are tranche 2");
+            this.emitVecDot(f, span, dst, lhs, rhs);
             pass;
             case.ReleaseField(span, obj, field, local):
             this.emitReleaseField(f, obj, field, local);
@@ -1807,7 +1857,20 @@ class Emitter {
             return;
         }
         if dt == TAG_VEC4F || dt == TAG_VEC4I || st == TAG_VEC4F || st == TAG_VEC4I {
-            this.deferInstr(what, "H", "vector copy is tranche 2");
+            if dt == st && (dt == TAG_VEC4F || dt == TAG_VEC4I) {
+                let sh = this.vecHigh(src);
+                let dh = this.vecHigh(dst);
+                if sh < 0 || dh < 0 {
+                    this.deferInstr(what, "H", "vector copy needs planned high slots");
+                    return;
+                }
+                this.loadSlot("rax", src);
+                this.storeSlot(dst, "rax");
+                this.loadSlot("rax", sh);
+                this.storeSlot(dh, "rax");
+                return;
+            }
+            this.deferInstr(what, "H", "mixed vector copy width is not proven");
             return;
         }
         this.loadSlot("rax", src);
@@ -2051,6 +2114,330 @@ class Emitter {
         if reg != "rax" {
             this.line("    mov " + reg + ", rax");
         }
+    }
+
+    fn isVecLocal(f: Function, n: Int): Bool {
+        if n < 0 || n >= f.locals.length() {
+            return false;
+        }
+        let tag = lirTypeTag(f.locals[n]);
+        return tag == TAG_VEC4F || tag == TAG_VEC4I;
+    }
+
+    fn vecHigh(n: Int): Int {
+        if n >= 0 && n < this.vecSlots.length() {
+            return this.vecSlots[n];
+        }
+        return -1;
+    }
+
+    fn slotD(n: Int): String {
+        return "DWORD PTR [rbp-" + off(n).toString() + "]";
+    }
+
+    fn vecLoad(reg: String, n: Int): Void {
+        this.line("    movq " + reg + ", " + slot(n));
+        let hi = this.vecHigh(n);
+        if hi >= 0 {
+            this.line("    movhpd " + reg + ", " + slot(hi));
+        }
+    }
+
+    fn vecStore(n: Int, reg: String): Void {
+        this.line("    movq " + slot(n) + ", " + reg);
+        let hi = this.vecHigh(n);
+        if hi >= 0 {
+            this.line("    pextrq r10, " + reg + ", 1");
+            this.line("    movq " + slot(hi) + ", r10");
+        }
+    }
+
+    fn emitVecNew(f: Function, span: Span, dst: Int, kind: VecKind, x: Int, y: Int, z: Int, w: Int): Void {
+        if !this.checkLocal(f, dst, "VecNew dst") || !this.checkLocal(f, x, "VecNew x") || !this.checkLocal(f, y, "VecNew y") || !this.checkLocal(f, z, "VecNew z") || !this.checkLocal(f, w, "VecNew w") {
+            return;
+        }
+        if kind == VecKind.F {
+            this.loadFloat(f, x, "xmm0", true);
+            this.line("    movd eax, xmm0");
+            this.loadFloat(f, y, "xmm1", true);
+            this.line("    movd ecx, xmm1");
+            this.line("    shl rcx, 32");
+            this.line("    or rax, rcx");
+            this.line("    movq xmm0, rax");
+            this.line("    xor eax, eax");
+            this.loadFloat(f, z, "xmm2", true);
+            this.line("    movd eax, xmm2");
+            this.loadFloat(f, w, "xmm3", true);
+            this.line("    movd ecx, xmm3");
+            this.line("    shl rcx, 32");
+            this.line("    or rax, rcx");
+            this.line("    movq xmm1, rax");
+            this.line("    movlhps xmm0, xmm1");
+        } else {
+            this.line("    mov eax, " + this.slotD(x));
+            this.line("    mov ecx, " + this.slotD(y));
+            this.line("    shl rcx, 32");
+            this.line("    or rax, rcx");
+            this.line("    movq xmm0, rax");
+            this.line("    xor eax, eax");
+            this.line("    mov eax, " + this.slotD(z));
+            this.line("    mov ecx, " + this.slotD(w));
+            this.line("    shl rcx, 32");
+            this.line("    or rax, rcx");
+            this.line("    movq xmm1, rax");
+            this.line("    movlhps xmm0, xmm1");
+        }
+        this.vecStore(dst, "xmm0");
+    }
+
+    fn emitVecSplat(f: Function, span: Span, dst: Int, kind: VecKind, val: Int): Void {
+        if !this.checkLocal(f, dst, "VecSplat dst") || !this.checkLocal(f, val, "VecSplat val") {
+            return;
+        }
+        if kind == VecKind.F {
+            this.loadFloat(f, val, "xmm0", true);
+            this.line("    shufps xmm0, xmm0, 0");
+        } else {
+            this.line("    mov eax, " + this.slotD(val));
+            this.line("    movd xmm0, eax");
+            this.line("    shufps xmm0, xmm0, 0");
+        }
+        this.vecStore(dst, "xmm0");
+    }
+
+    fn emitVecExtract(f: Function, span: Span, dst: Int, vec: Int, lane: Int): Void {
+        if !this.checkLocal(f, dst, "VecExtract dst") || !this.checkLocal(f, vec, "VecExtract vec") || !this.checkLocal(f, lane, "VecExtract lane") {
+            return;
+        }
+        let trap = this.trapLabel("vlane", "vector lane out of range", span.start, span.end);
+        this.loadSlot("rax", lane);
+        this.line("    cmp rax, 4");
+        this.line("    jae " + trap);
+        this.vecLoad("xmm0", vec);
+        this.line("    sub rsp, 16");
+        this.line("    movq QWORD PTR [rsp], xmm0");
+        this.line("    pextrq r10, xmm0, 1");
+        this.line("    movq QWORD PTR [rsp+8], r10");
+        this.line("    mov rdx, rax");
+        this.line("    shl rdx, 2");
+        if lirTypeTag(this.localTy(f, vec)) == TAG_VEC4F {
+            this.line("    mov eax, DWORD PTR [rsp+rdx]");
+            this.line("    add rsp, 16");
+            this.line("    movd xmm0, eax");
+            this.line("    cvtss2sd xmm0, xmm0");
+            this.line("    movq rax, xmm0");
+            this.storeSlot(dst, "rax");
+        } else {
+            this.line("    mov eax, DWORD PTR [rsp+rdx]");
+            this.line("    add rsp, 16");
+            this.line("    movsx rax, eax");
+            this.storeSlot(dst, "rax");
+        }
+    }
+
+    fn emitVecInsert(f: Function, span: Span, dst: Int, vec: Int, lane: Int, val: Int): Void {
+        if !this.checkLocal(f, dst, "VecInsert dst") || !this.checkLocal(f, vec, "VecInsert vec") || !this.checkLocal(f, val, "VecInsert val") {
+            return;
+        }
+        let idx = lane;
+        this.vecLoad("xmm0", vec);
+        this.line("    sub rsp, 16");
+        this.line("    movq QWORD PTR [rsp], xmm0");
+        this.line("    pextrq r10, xmm0, 1");
+        this.line("    movq QWORD PTR [rsp+8], r10");
+        if lirTypeTag(this.localTy(f, vec)) == TAG_VEC4F {
+            this.loadFloat(f, val, "xmm1", true);
+            this.line("    movd eax, xmm1");
+        } else {
+            this.line("    mov eax, " + this.slotD(val));
+        }
+        this.line("    mov DWORD PTR [rsp+" + (idx * 4).toString() + "], eax");
+        this.line("    movq xmm0, QWORD PTR [rsp]");
+        this.line("    movq xmm1, QWORD PTR [rsp+8]");
+        this.line("    add rsp, 16");
+        this.line("    movlhps xmm0, xmm1");
+        this.vecStore(dst, "xmm0");
+    }
+
+    fn emitVecMinNum(): Void {
+        this.line("    movaps xmm2, xmm0");
+        this.line("    cmpps xmm2, xmm1, 1");
+        this.line("    movaps xmm3, xmm1");
+        this.line("    cmpps xmm3, xmm0, 1");
+        this.line("    movaps xmm4, xmm0");
+        this.line("    andps xmm4, xmm2");
+        this.line("    movaps xmm5, xmm1");
+        this.line("    andps xmm5, xmm3");
+        this.line("    orps xmm4, xmm5");
+        this.line("    movaps xmm6, xmm0");
+        this.line("    cmpps xmm6, xmm6, 0");
+        this.line("    movaps xmm7, xmm0");
+        this.line("    andps xmm7, xmm6");
+        this.line("    pcmpeqd xmm8, xmm8");
+        this.line("    andnps xmm8, xmm6");
+        this.line("    movaps xmm9, xmm1");
+        this.line("    andps xmm9, xmm8");
+        this.line("    orps xmm7, xmm9");
+        this.line("    movaps xmm10, xmm2");
+        this.line("    orps xmm10, xmm3");
+        this.line("    pcmpeqd xmm11, xmm11");
+        this.line("    andnps xmm11, xmm10");
+        this.line("    andps xmm7, xmm11");
+        this.line("    orps xmm4, xmm7");
+        this.line("    movaps xmm0, xmm4");
+    }
+
+    fn emitVecMaxNum(): Void {
+        this.line("    movaps xmm2, xmm1");
+        this.line("    cmpps xmm2, xmm0, 1");
+        this.line("    movaps xmm3, xmm0");
+        this.line("    cmpps xmm3, xmm1, 1");
+        this.line("    movaps xmm4, xmm0");
+        this.line("    andps xmm4, xmm2");
+        this.line("    movaps xmm5, xmm1");
+        this.line("    andps xmm5, xmm3");
+        this.line("    orps xmm4, xmm5");
+        this.line("    movaps xmm6, xmm0");
+        this.line("    cmpps xmm6, xmm6, 0");
+        this.line("    movaps xmm7, xmm0");
+        this.line("    andps xmm7, xmm6");
+        this.line("    pcmpeqd xmm8, xmm8");
+        this.line("    andnps xmm8, xmm6");
+        this.line("    movaps xmm9, xmm1");
+        this.line("    andps xmm9, xmm8");
+        this.line("    orps xmm7, xmm9");
+        this.line("    movaps xmm10, xmm2");
+        this.line("    orps xmm10, xmm3");
+        this.line("    pcmpeqd xmm11, xmm11");
+        this.line("    andnps xmm11, xmm10");
+        this.line("    andps xmm7, xmm11");
+        this.line("    orps xmm4, xmm7");
+        this.line("    movaps xmm0, xmm4");
+    }
+
+    fn emitVecIDiv(): Void {
+        this.line("    sub rsp, 48");
+        this.line("    movq QWORD PTR [rsp], xmm0");
+        this.line("    pextrq r10, xmm0, 1");
+        this.line("    movq QWORD PTR [rsp+8], r10");
+        this.line("    movq QWORD PTR [rsp+16], xmm1");
+        this.line("    pextrq r10, xmm1, 1");
+        this.line("    movq QWORD PTR [rsp+24], r10");
+        this.line("    mov eax, DWORD PTR [rsp]");
+        this.line("    cdq");
+        this.line("    idiv DWORD PTR [rsp+16]");
+        this.line("    mov DWORD PTR [rsp+32], eax");
+        this.line("    mov eax, DWORD PTR [rsp+4]");
+        this.line("    cdq");
+        this.line("    idiv DWORD PTR [rsp+20]");
+        this.line("    mov DWORD PTR [rsp+36], eax");
+        this.line("    mov eax, DWORD PTR [rsp+8]");
+        this.line("    cdq");
+        this.line("    idiv DWORD PTR [rsp+24]");
+        this.line("    mov DWORD PTR [rsp+40], eax");
+        this.line("    mov eax, DWORD PTR [rsp+12]");
+        this.line("    cdq");
+        this.line("    idiv DWORD PTR [rsp+28]");
+        this.line("    mov DWORD PTR [rsp+44], eax");
+        this.line("    mov eax, DWORD PTR [rsp+32]");
+        this.line("    mov ecx, DWORD PTR [rsp+36]");
+        this.line("    shl rcx, 32");
+        this.line("    or rax, rcx");
+        this.line("    movq xmm0, rax");
+        this.line("    xor eax, eax");
+        this.line("    mov eax, DWORD PTR [rsp+40]");
+        this.line("    mov ecx, DWORD PTR [rsp+44]");
+        this.line("    shl rcx, 32");
+        this.line("    or rax, rcx");
+        this.line("    movq xmm1, rax");
+        this.line("    add rsp, 48");
+        this.line("    movlhps xmm0, xmm1");
+    }
+
+    fn emitVecArith(f: Function, span: Span, dst: Int, op: VecOp, kind: VecKind, lhs: Int, rhs: Int): Void {
+        if !this.checkLocal(f, dst, "VecArith dst") || !this.checkLocal(f, lhs, "VecArith lhs") || !this.checkLocal(f, rhs, "VecArith rhs") {
+            return;
+        }
+        this.vecLoad("xmm0", lhs);
+        this.vecLoad("xmm1", rhs);
+        if kind == VecKind.F {
+            if op == VecOp.Add {
+                this.line("    addps xmm0, xmm1");
+            } else if op == VecOp.Sub {
+                this.line("    subps xmm0, xmm1");
+            } else if op == VecOp.Mul {
+                this.line("    mulps xmm0, xmm1");
+            } else if op == VecOp.Div {
+                this.line("    divps xmm0, xmm1");
+            } else if op == VecOp.Min {
+                this.emitVecMinNum();
+            } else if op == VecOp.Max {
+                this.emitVecMaxNum();
+            }
+        } else {
+            if op == VecOp.Add {
+                this.line("    paddd xmm0, xmm1");
+            } else if op == VecOp.Sub {
+                this.line("    psubd xmm0, xmm1");
+            } else if op == VecOp.Mul {
+                this.line("    pmulld xmm0, xmm1");
+            } else if op == VecOp.Div {
+                this.emitVecIDiv();
+            } else if op == VecOp.Min {
+                this.line("    pcmpgtd xmm2, xmm1, xmm0");
+                this.line("    movaps xmm3, xmm0");
+                this.line("    andps xmm3, xmm2");
+                this.line("    movaps xmm4, xmm1");
+                this.line("    andnps xmm4, xmm2");
+                this.line("    orps xmm3, xmm4");
+                this.line("    movaps xmm0, xmm3");
+            } else if op == VecOp.Max {
+                this.line("    pcmpgtd xmm2, xmm0, xmm1");
+                this.line("    movaps xmm3, xmm0");
+                this.line("    andps xmm3, xmm2");
+                this.line("    movaps xmm4, xmm1");
+                this.line("    andnps xmm4, xmm2");
+                this.line("    orps xmm3, xmm4");
+                this.line("    movaps xmm0, xmm3");
+            }
+        }
+        this.vecStore(dst, "xmm0");
+    }
+
+    fn emitVecUnary(f: Function, span: Span, dst: Int, op: VecUnaryOp, src: Int): Void {
+        if !this.checkLocal(f, dst, "VecUnary dst") || !this.checkLocal(f, src, "VecUnary src") {
+            return;
+        }
+        this.vecLoad("xmm0", src);
+        if op == VecUnaryOp.Sqrt {
+            this.line("    sqrtps xmm0, xmm0");
+        }
+        this.vecStore(dst, "xmm0");
+    }
+
+    fn emitVecDot(f: Function, span: Span, dst: Int, lhs: Int, rhs: Int): Void {
+        if !this.checkLocal(f, dst, "VecDot dst") || !this.checkLocal(f, lhs, "VecDot lhs") || !this.checkLocal(f, rhs, "VecDot rhs") {
+            return;
+        }
+        this.vecLoad("xmm0", lhs);
+        this.vecLoad("xmm1", rhs);
+        this.line("    mulps xmm0, xmm1");
+        this.line("    pextrd eax, xmm0, 0");
+        this.line("    pextrd ecx, xmm0, 1");
+        this.line("    pextrd edx, xmm0, 2");
+        this.line("    pextrd esi, xmm0, 3");
+        this.line("    xorps xmm2, xmm2");
+        this.line("    movd xmm3, eax");
+        this.line("    addss xmm2, xmm3");
+        this.line("    movd xmm3, ecx");
+        this.line("    addss xmm2, xmm3");
+        this.line("    movd xmm3, edx");
+        this.line("    addss xmm2, xmm3");
+        this.line("    movd xmm3, esi");
+        this.line("    addss xmm2, xmm3");
+        this.line("    cvtss2sd xmm2, xmm2");
+        this.line("    movq rax, xmm2");
+        this.storeSlot(dst, "rax");
     }
 
     fn emitUIntToFloat(src: Int, narrow: Bool): Void {
@@ -3217,10 +3604,15 @@ class Emitter {
             }
             this.emitExitCleanup(keepLocal);
             if keepLocal >= 0 {
-                this.loadSlot("rax", keepLocal);
-                let want = lirTypeTag(f.ret);
-                if mixedFloatWidths(lirTypeTag(this.localTy(f, keepLocal)), want) {
-                    this.convertFloatBits(want == TAG_F32, "rax");
+                let retTagS = lirTypeTag(f.ret);
+                if retTagS == TAG_VEC4F || retTagS == TAG_VEC4I {
+                    this.vecLoad("xmm0", keepLocal);
+                } else {
+                    this.loadSlot("rax", keepLocal);
+                    let want = lirTypeTag(f.ret);
+                    if mixedFloatWidths(lirTypeTag(this.localTy(f, keepLocal)), want) {
+                        this.convertFloatBits(want == TAG_F32, "rax");
+                    }
                 }
             } else {
                 this.line("    xor eax, eax");
@@ -6762,6 +7154,40 @@ class Emitter {
         }
     }
 
+    fn planVecSlots(f: Function): Void {
+        let n = f.locals.length();
+        this.vecSlots = [];
+        let i = 0;
+        while i < n {
+            this.vecSlots.push(-1);
+            i = i + 1;
+        }
+        let hasVec = false;
+        for ty in f.locals {
+            let tag = lirTypeTag(ty);
+            if tag == TAG_VEC4F || tag == TAG_VEC4I {
+                hasVec = true;
+            }
+        }
+        if !hasVec {
+            return;
+        }
+        let base = n;
+        if this.deferBodies.length() > 0 {
+            base = base + 1;
+        }
+        let k = 0;
+        i = 0;
+        while i < n {
+            let tag = lirTypeTag(this.localTy(f, i));
+            if tag == TAG_VEC4F || tag == TAG_VEC4I {
+                this.vecSlots[i] = base + k;
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+    }
+
     fn planArrays(f: Function, plans: Array<Array<Int>>): Void {
         let hasArrays = false;
         let hasStrings = false;
@@ -6903,6 +7329,7 @@ class Emitter {
         this.callArgTemps = [];
         this.arrayStringSlots = [];
         this.arrayZeroSlots = [];
+        this.vecSlots = [];
         this.hasStringArrays = false;
         this.arcFacts = null;
         let arcPlans: Array<Array<Int>> = [];
@@ -6969,6 +7396,9 @@ class Emitter {
             this.planArrays(f, arcPlans);
         }
         if !this.failed {
+            this.planVecSlots(f);
+        }
+        if !this.failed {
             this.planObjectLocals(f, arcPlans);
         }
         if !this.failed {
@@ -7002,22 +7432,15 @@ class Emitter {
         if this.failed {
             return;
         }
-        let pi = 0;
-        while pi < f.params.length() {
-            let ptag2 = lirTypeTag(f.params[pi]);
-            if ptag2 == TAG_VEC4F || ptag2 == TAG_VEC4I {
-                this.deferInstr("fn " + f.name, "H", "Vec parameters need vector register classification");
-                return;
-            }
-            pi = pi + 1;
-        }
         let flatRetH = flatSig(f.ret);
         let rhi = 0;
         while rhi < flatRetH.length() {
             let rtagH = lirTypeTag(flatRetH[rhi]);
             if rtagH == TAG_VEC4F || rtagH == TAG_VEC4I {
-                this.deferInstr("fn " + f.name, "H", "Vec returns need vector register classification");
-                return;
+                if flatRetH.length() > 1 {
+                    this.deferInstr("fn " + f.name, "H", "multi-slot vector returns need vector register classification");
+                    return;
+                }
             }
             if rtagH == TAG_GENREF {
                 this.deferInstr("fn " + f.name, "H", "GenRef returns are rejected by both stock backends as non-scalar");
@@ -7068,6 +7491,16 @@ class Emitter {
         if this.deferBodies.length() > 0 {
             frame = frame + 8;
         }
+        let vecCount = 0;
+        let vci = 0;
+        while vci < nlocals {
+            let vtag = lirTypeTag(this.localTy(f, vci));
+            if vtag == TAG_VEC4F || vtag == TAG_VEC4I {
+                vecCount = vecCount + 1;
+            }
+            vci = vci + 1;
+        }
+        frame = frame + vecCount * 8;
         frame = ((frame + 15) / 16) * 16;
         if frame < 16 {
             frame = 16;
@@ -7089,17 +7522,75 @@ class Emitter {
         for z in this.arrayZeroSlots {
             this.line("    mov " + slot(z) + ", 0");
         }
-        let np = f.params.length();
-        let p = 0;
-        while p < np && p < 6 {
-            this.line("    mov " + slot(p) + ", " + gpReg(p));
-            p = p + 1;
+        let vzi = 0;
+        while vzi < nlocals {
+            let vtag2 = lirTypeTag(this.localTy(f, vzi));
+            if vtag2 == TAG_VEC4F || vtag2 == TAG_VEC4I {
+                this.line("    mov " + slot(vzi) + ", 0");
+                let vh = this.vecHigh(vzi);
+                if vh >= 0 {
+                    this.line("    mov " + slot(vh) + ", 0");
+                }
+            }
+            vzi = vzi + 1;
         }
-        let sp = 6;
-        while sp < np {
-            this.line("    mov rax, QWORD PTR [rbp+" + (16 + (sp - 6) * 8).toString() + "]");
-            this.line("    mov " + slot(sp) + ", rax");
-            sp = sp + 1;
+        let np = f.params.length();
+        let hasVecParam = false;
+        let hvp = 0;
+        while hvp < np {
+            let hvpt = lirTypeTag(f.params[hvp]);
+            if hvpt == TAG_VEC4F || hvpt == TAG_VEC4I {
+                hasVecParam = true;
+            }
+            hvp = hvp + 1;
+        }
+        if hasVecParam {
+            let g = 0;
+            let s = 0;
+            let p = 0;
+            while p < np {
+                let ptag = lirTypeTag(f.params[p]);
+                if ptag == TAG_VEC4F || ptag == TAG_VEC4I {
+                    if s >= 8 {
+                        this.deferInstr("fn " + f.name, "H", "too many vector parameters for the xmm register file");
+                        return;
+                    }
+                    this.vecStore(p, "xmm" + s.toString());
+                    s = s + 1;
+                } else if ptag == TAG_F64 || ptag == TAG_F32 {
+                    if s >= 8 {
+                        this.deferInstr("fn " + f.name, "H", "too many float parameters for the xmm register file");
+                        return;
+                    }
+                    if ptag == TAG_F64 {
+                        this.line("    movq rax, xmm" + s.toString());
+                    } else {
+                        this.line("    movd eax, xmm" + s.toString());
+                    }
+                    this.storeSlot(p, "rax");
+                    s = s + 1;
+                } else {
+                    if g >= 6 {
+                        this.deferInstr("fn " + f.name, "H", "too many integer parameters for the GP register file");
+                        return;
+                    }
+                    this.line("    mov " + slot(p) + ", " + gpReg(g));
+                    g = g + 1;
+                }
+                p = p + 1;
+            }
+        } else {
+            let p = 0;
+            while p < np && p < 6 {
+                this.line("    mov " + slot(p) + ", " + gpReg(p));
+                p = p + 1;
+            }
+            let sp = 6;
+            while sp < np {
+                this.line("    mov rax, QWORD PTR [rbp+" + (16 + (sp - 6) * 8).toString() + "]");
+                this.line("    mov " + slot(sp) + ", rax");
+                sp = sp + 1;
+            }
         }
         if this.deferBodies.length() > 0 {
             this.line("    call rnx_defer_len");

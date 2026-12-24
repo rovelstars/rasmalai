@@ -112,15 +112,19 @@ test fn objNewEmitsNoteTypeHeapTrackNoteFields() {
 }
 
 test fn deferredInstructionsFailLoud() {
+    let noParams: Array<LirType> = [];
+    let noFeatures: Array<String> = [];
+    let vecLocals: Array<LirType> = [LirType.Vec4f, LirType.Vec4f, LirType.Vec4f];
+    let instrs: Array<Instr> = [Instr.VecArith(sp(), 0, VecOp.Add, VecKind.F, 1, 2)];
+    let f = new Function("Main", noParams, noParams, LirType.I64, false, false, false, true, false, noFeatures, false, "", 0, null, vecLocals, [new Block(instrs, Terminator.Ret([0]))]);
     let m = new Module();
-    let instrs: Array<Instr> = [Instr.VecArith(sp(), 0, VecOp.Add, VecKind.F, 1, 1)];
-    let f = mkFn("Main", 2, [new Block(instrs, Terminator.Ret([0]))]);
     m.functions.push(f);
     m.fnIndex.set("Main", 0);
     let r = emitModule(m);
-    assert(!r.ok, "VecArith must be rejected in tranche 1");
-    assert(containsText(r.error, "VecArith"), "error names VecArith: " + r.error);
-    assert(containsText(r.error, "H"), "error names class H: " + r.error);
+    assert(r.ok, "VecArith on vec locals must emit, error: " + r.error);
+    assert(containsText(r.text, "addps"), "VecArith F emits addps: " + r.text);
+    assert(containsText(r.text, "movhpd"), "vec load emits movhpd: " + r.text);
+    assert(containsText(r.text, "pextrq"), "vec store emits pextrq: " + r.text);
 }
 
 test fn throwingBuiltinCallFailsLoud() {
@@ -212,8 +216,8 @@ test fn dumpTextEmitsAndDefers() {
     assert(r.ok, "dump module emits, error: " + r.error);
     assert(containsText(r.text, "Main:"), "Main label emitted");
     assert(containsText(r.text, "    mov rax, 7"), "const from dump emitted");
-    let bad = "module\nfn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64]\n block 0:\n  VecArith span=0..0 dst=%0 op=Add kind=F lhs=%1 rhs=%2\n  term Ret [%0]\nclass_index=\u{7b}\u{7d}\nstatics=[]\nend\n";
+    let bad = "module\nfn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[vec4f,vec4f,vec4f]\n block 0:\n  VecArith span=0..0 dst=%0 op=Add kind=F lhs=%1 rhs=%2\n  term Ret [%0]\nclass_index=\u{7b}\u{7d}\nstatics=[]\nend\n";
     let rb = emitDumpText(bad);
-    assert(!rb.ok, "VecArith dump must be rejected");
-    assert(containsText(rb.error, "VecArith"), "dump error names VecArith: " + rb.error);
+    assert(rb.ok, "VecArith dump on vec locals must emit, error: " + rb.error);
+    assert(containsText(rb.text, "addps"), "dump VecArith emits addps: " + rb.text);
 }

@@ -347,6 +347,20 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         assert(r.text.contains("call rnx_any_unbox"), "the inline int box unboxes to a scalar");
         assert(r.text.contains("call rnx_any_unbox_heap"), "the string box unboxes to its heap pointer");
     }
+    if name == "vec_ops" {
+        assert(r.text.contains("addps"), "float vector add emits addps");
+        assert(r.text.contains("mulps"), "float vector mul emits mulps");
+        assert(r.text.contains("cmpps"), "float min/max emits cmpps masks");
+        assert(r.text.contains("sqrtps"), "float vector sqrt emits sqrtps");
+        assert(r.text.contains("movlhps"), "vector packing combines the two 64-bit halves");
+        assert(r.text.contains("paddd"), "int vector add emits paddd");
+        assert(r.text.contains("pmulld"), "int vector mul emits pmulld");
+        assert(r.text.contains("idiv"), "int vector div emits per-lane idiv");
+        assert(r.text.contains("pextrd"), "dot extracts lanes with pextrd");
+        assert(r.text.contains("addss"), "dot accumulates lanes with addss");
+        assert(r.text.contains("movhpd"), "vec load reads the high half with movhpd");
+        assert(r.text.contains("pextrq"), "vec store writes the high half with pextrq");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -514,6 +528,7 @@ test fn corpusEmitsAllCases() {
         "array_nested_f32_crash",
         "array_nested_str_arc",
         "array_any_boxing",
+        "vec_ops",
         "dispatch_scalar",
         "dispatch_str",
         "dispatch_obj_result",

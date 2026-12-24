@@ -1,0 +1,28 @@
+import { Vec4f } from "@std/simd";
+import { Vec4i } from "@std/simd";
+
+fn Main(): Int {
+    let a = new Vec4f(1.0, 2.0, 3.0, 4.0);
+    let b = Vec4f.splat(2.0);
+    let c = a + b;
+    let d = c * new Vec4f(2.0, 2.0, 2.0, 2.0);
+    let e = d.min(new Vec4f(10.0, 1.0, 5.0, 0.5));
+    let f = e.max(a);
+    let g = new Vec4f(4.0, 9.0, 16.0, 25.0).sqrt();
+    let h = a.dot(new Vec4f(1.0, 1.0, 1.0, 1.0));
+    let i = new Vec4i(1, 2, 3, 4);
+    let j = Vec4i.splat(5);
+    let k = i + j;
+    let l = k * new Vec4i(2, 2, 2, 2);
+    let m = i.get(2);
+    let n = l / new Vec4i(2, 2, 2, 2);
+    println!(Int(f.x()));
+    println!(Int(g.z()));
+    println!(Int(h));
+    println!(l.x());
+    println!(l.w());
+    println!(m);
+    println!(k.y());
+    println!(n.x());
+    return 0;
+}

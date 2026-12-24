@@ -27,6 +27,9 @@ import {
     CmpOp,
     NumKind,
     ConvertKind,
+    VecKind,
+    VecOp,
+    VecUnaryOp,
     FloatKind,
     CallTarget,
     CallData,
@@ -326,6 +329,32 @@ fn parseArithOp(text: String): ArithOp {
         return ArithOp.Zshr;
     }
     return ArithOp.Add;
+}
+
+fn parseVecKind(text: String): VecKind {
+    if text == "I" {
+        return VecKind.I;
+    }
+    return VecKind.F;
+}
+
+fn parseVecOp(text: String): VecOp {
+    if text == "Sub" {
+        return VecOp.Sub;
+    }
+    if text == "Mul" {
+        return VecOp.Mul;
+    }
+    if text == "Div" {
+        return VecOp.Div;
+    }
+    if text == "Min" {
+        return VecOp.Min;
+    }
+    if text == "Max" {
+        return VecOp.Max;
+    }
+    return VecOp.Add;
 }
 
 fn parseCmpOp(text: String): CmpOp {
@@ -750,6 +779,27 @@ class DumpParser {
             }
             let cd: CallData = new CallData(sp, dsts, null, target, args);
             return Instr.Call(cd);
+        }
+        if text.startsWith("VecNew ") {
+            return Instr.VecNew(sp, localNum(fieldAfter(text, "dst=")), parseVecKind(fieldAfter(text, "kind=")), localNum(fieldAfter(text, "x=")), localNum(fieldAfter(text, "y=")), localNum(fieldAfter(text, "z=")), localNum(fieldAfter(text, "w=")));
+        }
+        if text.startsWith("VecSplat ") {
+            return Instr.VecSplat(sp, localNum(fieldAfter(text, "dst=")), parseVecKind(fieldAfter(text, "kind=")), localNum(fieldAfter(text, "val=")));
+        }
+        if text.startsWith("VecExtract ") {
+            return Instr.VecExtract(sp, localNum(fieldAfter(text, "dst=")), localNum(fieldAfter(text, "vec=")), localNum(fieldAfter(text, "lane=")));
+        }
+        if text.startsWith("VecInsert ") {
+            return Instr.VecInsert(sp, localNum(fieldAfter(text, "dst=")), localNum(fieldAfter(text, "vec=")), parseIntSigned(fieldAfter(text, "lane=")), localNum(fieldAfter(text, "val=")));
+        }
+        if text.startsWith("VecArith ") {
+            return Instr.VecArith(sp, localNum(fieldAfter(text, "dst=")), parseVecOp(fieldAfter(text, "op=")), parseVecKind(fieldAfter(text, "kind=")), localNum(fieldAfter(text, "lhs=")), localNum(fieldAfter(text, "rhs=")));
+        }
+        if text.startsWith("VecUnary ") {
+            return Instr.VecUnary(sp, localNum(fieldAfter(text, "dst=")), VecUnaryOp.Sqrt, localNum(fieldAfter(text, "src=")));
+        }
+        if text.startsWith("VecDot ") {
+            return Instr.VecDot(sp, localNum(fieldAfter(text, "dst=")), localNum(fieldAfter(text, "lhs=")), localNum(fieldAfter(text, "rhs=")));
         }
         let head = text;
         let cut = indexOfSub(text, " ");
