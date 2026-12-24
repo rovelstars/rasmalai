@@ -314,6 +314,7 @@ class Emitter {
     let errorBinds: Array<Int>;
     let objectDrops: Array<Int>;
     let callArgTemps: Array<Int>;
+    let freshObjReturns: Array<Int>;
     let arrayStringSlots: Array<Int>;
     let arrayZeroSlots: Array<Int>;
     let vecSlots: Array<Int>;
@@ -341,6 +342,7 @@ class Emitter {
         this.errorBinds = [];
         this.objectDrops = [];
         this.callArgTemps = [];
+        this.freshObjReturns = [];
         this.arrayStringSlots = [];
         this.arrayZeroSlots = [];
         this.vecSlots = [];
@@ -646,6 +648,9 @@ class Emitter {
                     if rdst >= f.params.length() && containsInt(this.callArgTemps, rdst) && !this.ownsObjectLocal(rdst) {
                         this.objectDrops.push(rdst);
                     }
+                    if lirTypeTag(this.localTy(f, rdst)) == TAG_OBJ && !containsInt(this.freshObjReturns, rdst) {
+                        this.freshObjReturns.push(rdst);
+                    }
                     rdi2 = rdi2 + 1;
                 }
             }
@@ -666,6 +671,9 @@ class Emitter {
                     let rdst3 = cd.dsts[rdi3];
                     if rdst3 >= f.params.length() && containsInt(this.callArgTemps, rdst3) && !this.ownsObjectLocal(rdst3) {
                         this.objectDrops.push(rdst3);
+                    }
+                    if lirTypeTag(this.localTy(f, rdst3)) == TAG_OBJ && !containsInt(this.freshObjReturns, rdst3) {
+                        this.freshObjReturns.push(rdst3);
                     }
                     rdi3 = rdi3 + 1;
                 }
@@ -3048,17 +3056,18 @@ class Emitter {
         if !this.checkLocal(f, dst, "GetField dst") || !this.checkLocal(f, obj, "GetField obj") {
             return;
         }
-        if arc != ARC_FIELD_LOAD && !this.guardHeapDst(f, dst, "GetField") {
-            return;
-        }
         this.loadSlot("rax", obj);
         this.emitTrapNull(span, "field of null");
         this.line("    mov rax, QWORD PTR [rax+" + (16 + field * 8).toString() + "]");
-        if arc == ARC_FIELD_LOAD {
-            this.line("    mov " + slot(dst) + ", rax");
+        this.line("    mov " + slot(dst) + ", rax");
+        let dtag = lirTypeTag(this.localTy(f, dst));
+        if dtag == TAG_ANY {
+            this.line("    mov rdi, rax");
+            this.line("    call rnx_any_retain");
+        } else if arc == ARC_FIELD_LOAD || dtag == TAG_STR || dtag == TAG_ARRAY {
             this.retainObjectLocal(dst);
-        } else {
-            this.storeSlot(dst, "rax");
+        } else if isHeapTag(dtag) {
+            this.deferInstr("GetField", "M", "heap field load into an object destination requires the move-copy ownership proof");
         }
     }
 
@@ -3614,7 +3623,7 @@ class Emitter {
                 if !this.checkLocal(f, vals[0], "Ret value") {
                     return;
                 }
-                if lirTypeTag(f.ret) == TAG_OBJ && !retained && !this.ownsObjectLocal(keepLocal) {
+                if lirTypeTag(f.ret) == TAG_OBJ && !retained && !this.ownsObjectLocal(keepLocal) && !containsInt(this.freshObjReturns, keepLocal) {
                     this.deferInstr("Ret(object result)", "M", "returning a borrowed object requires a terminal retain of the parameter");
                     return;
                 }
@@ -3767,6 +3776,22 @@ class Emitter {
                 case.Copy(_, dst, _):
                 if i < plan.length() && (plan[i] == ARC_MOVE || plan[i] == ARC_OVERWRITE) && !this.ownsObjectLocal(dst) && lirTypeTag(this.localTy(f, dst)) != TAG_ENUM {
                     this.objectDrops.push(dst);
+                }
+                pass;
+                case.GetField(_, dst, _, _):
+                if i < plan.length() && plan[i] != ARC_FIELD_LOAD && dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                    let gtag = lirTypeTag(this.localTy(f, dst));
+                    if isHeapTag(gtag) || gtag == TAG_ANY {
+                        this.objectDrops.push(dst);
+                    }
+                }
+                pass;
+                case.GetFieldByName(_, dst, _, _):
+                if i < plan.length() && plan[i] != ARC_FIELD_LOAD && dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                    let gtag2 = lirTypeTag(this.localTy(f, dst));
+                    if isHeapTag(gtag2) || gtag2 == TAG_ANY {
+                        this.objectDrops.push(dst);
+                    }
                 }
                 pass;
                 default:
@@ -4507,6 +4532,18 @@ class Emitter {
                             default:
                             pass;
                         }
+                    }
+                } else {
+                    switch block.term {
+                        case.Ret(vals):
+                        if vals.length() == 1 && vals[0] == src && lirTypeTag(f.ret) == TAG_OBJ && src >= f.params.length() {
+                            arc = ARC_CALL;
+                            useBlock = bi;
+                            useIndex = ii;
+                        }
+                        pass;
+                        default:
+                        pass;
                     }
                 }
                 if arc != ARC_NONE {
@@ -7352,6 +7389,7 @@ class Emitter {
         this.errorBinds = [];
         this.objectDrops = [];
         this.callArgTemps = [];
+        this.freshObjReturns = [];
         this.arrayStringSlots = [];
         this.arrayZeroSlots = [];
         this.vecSlots = [];

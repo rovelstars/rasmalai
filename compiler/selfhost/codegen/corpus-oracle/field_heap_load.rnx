@@ -1,0 +1,37 @@
+class Probe {
+    let id: Int;
+
+    init(id: Int) {
+        this.id = id;
+    }
+}
+
+class Holder {
+    let name: String;
+    let f: Probe;
+    let count: Int;
+
+    init(name: String, f: Probe, count: Int) {
+        this.name = name;
+        this.f = f;
+        this.count = count;
+    }
+}
+
+fn make(id: Int): Probe {
+    return new Probe(id);
+}
+
+fn makeHolder(count: Int): Holder {
+    let p = make(2);
+    return new Holder("abc", p, count);
+}
+
+fn Main(): Int {
+    let h = makeHolder(7);
+    let n = h.name;
+    let f = h.f;
+    let c = h.count;
+    println!(c);
+    return 0;
+}

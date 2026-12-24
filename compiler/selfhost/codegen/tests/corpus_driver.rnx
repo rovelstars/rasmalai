@@ -384,6 +384,18 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         assert(r.text.contains("xmm0"), "the Vec parameter travels in xmm0");
         assert(r.text.contains("add rsp, 16"), "the caller pops the one spilled argument plus the odd-slot pad");
     }
+    if name == "field_heap_load" {
+        assert(r.text.contains("call rnx_retain"), "the heap-typed field loads and stores retain the loaded/stored value");
+        assert(r.text.contains("QWORD PTR [rax+16]"), "the str field (field 0) loads and stores at offset 16");
+        assert(r.text.contains("QWORD PTR [rax+24]"), "the obj field (field 1) loads and stores at offset 24");
+        assert(r.text.contains("QWORD PTR [rax+32]"), "the scalar field (field 2) loads at offset 32");
+        assert(r.text.contains("call rnx_release_str"), "the str field store releases the old field word through the string path");
+    }
+    if name == "obj_call_return" {
+        assert(r.text.contains("QWORD PTR [rax+16]"), "the i64 field loads at offset 16");
+        assert(r.text.contains("call rnx_any_release"), "the consumer releases the boxed value once");
+        assert(r.text.split("    call rnx_retain\n").length() == 1, "a fresh call result returned directly and moved needs no retain");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -555,6 +567,8 @@ test fn corpusEmitsAllCases() {
         "vec_arr",
         "vec_tup",
         "vec_spill",
+        "field_heap_load",
+        "obj_call_return",
         "dispatch_scalar",
         "dispatch_str",
         "dispatch_obj_result",

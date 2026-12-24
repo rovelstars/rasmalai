@@ -1,0 +1,22 @@
+class Box {
+    let id: Int;
+
+    init(id: Int) {
+        this.id = id;
+    }
+}
+
+fn makeBox(id: Int): Box {
+    return new Box(id);
+}
+
+fn wrap(): Box {
+    return makeBox(5);
+}
+
+fn Main(): Int {
+    let b = wrap();
+    let id = b.id;
+    println!(id);
+    return 0;
+}

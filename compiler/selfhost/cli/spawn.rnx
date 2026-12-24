@@ -1047,12 +1047,12 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         case.RangeStep(_, _, _):
         return "RangeStep in fn " + f.name;
         case.GetField(_, dst, _, _):
-        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !admittedArrayLocal(f, dst) && !isGenRefLocal(f, dst) {
+        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !isGenRefLocal(f, dst) && lirTypeTag(localTy(f, dst)) != TAG_ARRAY {
             return "GetField heap destination in fn " + f.name;
         }
         return "";
         case.GetFieldByName(_, dst, _, _):
-        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !admittedArrayLocal(f, dst) && !isGenRefLocal(f, dst) {
+        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !isGenRefLocal(f, dst) && lirTypeTag(localTy(f, dst)) != TAG_ARRAY {
             return "GetFieldByName heap destination in fn " + f.name;
         }
         return "";
