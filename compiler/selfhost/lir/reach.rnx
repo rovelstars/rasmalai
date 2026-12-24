@@ -403,12 +403,12 @@ fn markIns(st: ReachState, ins: Instr): Bool {
             progress = true;
         }
         pass;
-        case.PoolSubmit(_, _, funcId, _, _, _, _):
+        case.PoolSubmit(_, _, _, funcId, _, _, _):
         if reachMark(st, funcId) {
             progress = true;
         }
         pass;
-        case.PoolParallelFor(_, _, funcId, _, _, _, _):
+        case.PoolParallelFor(_, _, _, _, _, funcId, _):
         if reachMark(st, funcId) {
             progress = true;
         }
@@ -1144,18 +1144,18 @@ fn remapIns(ins: Instr, mapArr: Array<Int>): Instr {
             nf = mapGet(mapArr, funcId);
         }
         return Instr.ThreadSpawn(sp, dst, nf, argLocal, extra);
-        case.PoolSubmit(sp, dst, funcId, poolLocal, argLocal, sizeLocal, extra):
+        case.PoolSubmit(sp, dst, poolLocal, funcId, argLocal, closureLocal, retTag):
         let nf2 = funcId;
         if funcId != -1 {
             nf2 = mapGet(mapArr, funcId);
         }
-        return Instr.PoolSubmit(sp, dst, nf2, poolLocal, argLocal, sizeLocal, extra);
-        case.PoolParallelFor(sp, dst, funcId, poolLocal, lo, hi, argLocal):
+        return Instr.PoolSubmit(sp, dst, poolLocal, nf2, argLocal, closureLocal, retTag);
+        case.PoolParallelFor(sp, poolLocal, startLocal, endLocal, chunkLocal, funcId, closureLocal):
         let nf3 = funcId;
         if funcId != -1 {
             nf3 = mapGet(mapArr, funcId);
         }
-        return Instr.PoolParallelFor(sp, dst, nf3, poolLocal, lo, hi, argLocal);
+        return Instr.PoolParallelFor(sp, poolLocal, startLocal, endLocal, chunkLocal, nf3, closureLocal);
         case.ClosureNew(sp, dst, funcId, caps, decay, decayThis):
         return Instr.ClosureNew(sp, dst, mapGet(mapArr, funcId), caps, decay, decayThis);
         case.Defer(sp, body):

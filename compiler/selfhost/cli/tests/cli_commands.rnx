@@ -723,6 +723,16 @@ test fn spawnThreadReachesLink() {
     assert(!fs.exists(reqPath), "thread build emits no seam request");
 }
 
+test fn spawnPoolReachesLink() {
+    let dir = scratchDir("spawnpool");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn workP(): Int \{\n    return 40;\n}\nfn workArgP(x: Int): Int \{\n    return x + 1;\n}\nfn unwrapP(r: Result<Int, String>): Int \{\n    switch r \{\n        case.Ok(v): return v;\n        case.Err(e): return 0 - 1;\n    }\n}\nfn Main(): Int \{\n    let pool = ThreadPool.new(2);\n    let ph = pool.submit(workP);\n    let ph2 = pool.submitArg(workArgP, 41);\n    let out = unwrapP(ph.join()) + unwrapP(ph2.join());\n    pool.join();\n    pool.shutdown();\n    return out;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "pool reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "pool build emits no seam request");
+}
+
 test fn spawnNestedArrayReachesLink() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());

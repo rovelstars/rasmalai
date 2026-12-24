@@ -782,6 +782,11 @@ fn isStringLocalSpawn(f: Function, slot: Int): Bool {
     return ty != null && lirTypeTag(ty as LirType) == TAG_STR;
 }
 
+fn isPoolLocalSpawn(f: Function, slot: Int): Bool {
+    let ty = localTy(f, slot);
+    return ty != null && lirTypeTag(ty as LirType) == TAG_POOL;
+}
+
 fn isObjLocal(f: Function, slot: Int): Bool {
     let ty = localTy(f, slot);
     return ty != null && lirTypeTag(ty as LirType) == TAG_OBJ;
@@ -877,6 +882,9 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
             return "";
         }
         if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_OBJ && lirTypeTag(st as LirType) == TAG_OBJ {
+            return "";
+        }
+        if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_POOL && lirTypeTag(st as LirType) == TAG_POOL {
             return "";
         }
         if dt != null && st != null && lirTypeTag(dt as LirType) == TAG_GENREF && lirTypeTag(st as LirType) == TAG_GENREF {
@@ -1172,7 +1180,7 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         }
         let di = 0;
         while di < call.dsts.length() {
-            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) && !(isEnumLocal(f, call.dsts[di]) && !inDefer) && !(isStringLocalSpawn(f, call.dsts[di]) && !inDefer) && !(call.dsts.length() > 1 && !inDefer) {
+            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) && !(isEnumLocal(f, call.dsts[di]) && !inDefer) && !(isStringLocalSpawn(f, call.dsts[di]) && !inDefer) && !(isPoolLocalSpawn(f, call.dsts[di]) && !inDefer) && !(call.dsts.length() > 1 && !inDefer) {
                 return "Call heap result in fn " + f.name;
             }
             di = di + 1;
