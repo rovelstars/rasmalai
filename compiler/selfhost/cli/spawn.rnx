@@ -714,15 +714,19 @@ fn sigTypeBlocked(t: LirType): Bool {
     }
     if tag == TAG_TUPLE || tag == TAG_RANGE {
         let slots = flatSig(t);
+        let vecSlots = 0;
         let i = 0;
         while i < slots.length() {
             let stag = lirTypeTag(slots[i]);
-            if stag == TAG_VEC4F || stag == TAG_VEC4I || stag == TAG_GENREF {
+            if stag == TAG_VEC4F || stag == TAG_VEC4I {
+                vecSlots = vecSlots + 1;
+            }
+            if stag == TAG_GENREF {
                 return true;
             }
             i = i + 1;
         }
-        return false;
+        return vecSlots > 1;
     }
     return isSigBlockedTy(t);
 }
@@ -732,7 +736,7 @@ fn isScalarArrayTy(t: LirType): Bool {
         return false;
     }
     let tag = lirTypeTag(innerOf(t));
-    return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_F32 || tag == TAG_ANY;
+    return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_F32 || tag == TAG_ANY || tag == TAG_VEC4F || tag == TAG_VEC4I;
 }
 
 fn isStringArrayTy(t: LirType): Bool {

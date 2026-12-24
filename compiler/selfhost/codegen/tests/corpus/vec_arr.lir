@@ -1,0 +1,98 @@
+module
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,vec4i,array<vec4i>,array<vec4i>,i64,i64,i64,i64,vec4i,null,i64,vec4i,vec4i,i64,i64,i64,i64,vec4i,i64,i64,vec4i,vec4i,vec4i,i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,vec4i,vec4i,i64,i64,i64,i64,i64,vec4i,i64,vec4i,vec4i,i64,i64,str,i64,i64,i64,i64,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Int(1)
+  Const span=0..0 dst=%1 lit=Int(2)
+  Const span=0..0 dst=%2 lit=Int(3)
+  Const span=0..0 dst=%3 lit=Int(4)
+  VecNew span=0..0 dst=%4 kind=I x=%0 y=%1 z=%2 w=%3
+  ArrayNew span=0..0 dst=%5 cap=1 elem_size=8
+  ArrayPush span=0..0 arr=%5 value=%4 elem_size=8
+  Copy span=0..0 dst=%6 src=%5
+  Const span=0..0 dst=7 lit=Int(5)
+  Const span=0..0 dst=8 lit=Int(6)
+  Const span=0..0 dst=9 lit=Int(7)
+  Const span=0..0 dst=10 lit=Int(8)
+  VecNew span=0..0 dst=%11 kind=I x=%7 y=%8 z=%9 w=%10
+  ArrayPush span=0..0 arr=%6 value=%11 elem_size=8
+  Const span=0..0 dst=%12 lit=Null
+  Const span=0..0 dst=%13 lit=Int(0)
+  ArrayGet span=0..0 dst=%14 arr=%6 index=%13 elem_size=8 unchecked=false
+  Copy span=0..0 dst=%15 src=%14
+  Const span=0..0 dst=16 lit=Int(9)
+  Const span=0..0 dst=17 lit=Int(10)
+  Const span=0..0 dst=18 lit=Int(11)
+  Const span=0..0 dst=19 lit=Int(12)
+  VecNew span=0..0 dst=%20 kind=I x=%16 y=%17 z=%18 w=%19
+  Const span=0..0 dst=%21 lit=Int(0)
+  ArraySet span=0..0 arr=%6 index=%21 value=%20 elem_size=8 unchecked=false
+  Const span=0..0 dst=%22 lit=Int(1)
+  ArrayGet span=0..0 dst=%23 arr=%6 index=%22 elem_size=8 unchecked=false
+  Copy span=0..0 dst=%24 src=%23
+  ArrayGet span=0..0 dst=%25 arr=%6 index=%21 elem_size=8 unchecked=false
+  ArrayLen span=0..0 dst=%26 arr=%6
+  Const span=0..0 dst=%27 lit=Int(0)
+  Const span=0..0 dst=%54 lit=Int(1)
+  Const span=0..0 dst=%55 lit=Int(2)
+  Const span=0..0 dst=%56 lit=Int(3)
+  VecExtract span=0..0 dst=%28 vec=%15 lane=%27
+  VecExtract span=0..0 dst=%29 vec=%15 lane=%54
+  VecExtract span=0..0 dst=%30 vec=%15 lane=%55
+  VecExtract span=0..0 dst=%31 vec=%15 lane=%56
+  VecExtract span=0..0 dst=%32 vec=%24 lane=%27
+  VecExtract span=0..0 dst=%33 vec=%24 lane=%54
+  VecExtract span=0..0 dst=%34 vec=%25 lane=%27
+  VecExtract span=0..0 dst=%35 vec=%25 lane=%54
+  ArrayGet span=0..0 dst=%36 arr=%6 index=%21 elem_size=8 unchecked=true
+  Copy span=0..0 dst=%37 src=%36
+  VecExtract span=0..0 dst=%38 vec=%37 lane=%27
+  Const span=0..0 dst=39 lit=Int(11)
+  Const span=0..0 dst=40 lit=Int(12)
+  Const span=0..0 dst=41 lit=Int(13)
+  Const span=0..0 dst=42 lit=Int(14)
+  VecNew span=0..0 dst=%43 kind=I x=%39 y=%40 z=%41 w=%42
+  Const span=0..0 dst=%44 lit=Int(1)
+  ArraySet span=0..0 arr=%6 index=%44 value=%43 elem_size=8 unchecked=true
+  ArrayGet span=0..0 dst=%45 arr=%6 index=%44 elem_size=8 unchecked=true
+  Copy span=0..0 dst=%46 src=%45
+  VecExtract span=0..0 dst=%47 vec=%46 lane=%27
+  VecExtract span=0..0 dst=%48 vec=%46 lane=%54
+  Const span=0..0 dst=%49 lit=Str("\n")
+  Const span=0..0 dst=%50 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%51 lhs=%49 rhs=%50
+  Const span=0..0 dst=%52 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%28]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%29]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%30]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%31]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%32]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%33]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%34]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%35]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%26]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%38]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%47]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%48]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%51,%52]
+  Const span=0..0 dst=%53 lit=Int(0)
+  term Ret [%53]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=0}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

@@ -1,0 +1,13 @@
+import { Vec4f } from "@std/simd";
+
+fn pairVec(): (Vec4f, Int) {
+    let a = new Vec4f(1.0, 2.0, 3.0, 4.0);
+    return (a, 7);
+}
+
+fn Main(): Int {
+    let (v, n) = pairVec();
+    println!(n);
+    println!(Int(v.x()));
+    return 0;
+}

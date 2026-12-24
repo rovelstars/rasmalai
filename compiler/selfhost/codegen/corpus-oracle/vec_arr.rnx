@@ -1,0 +1,26 @@
+import { Vec4i } from "@std/simd";
+
+fn Main(): Int {
+    let xs: Array<Vec4i> = [new Vec4i(1, 2, 3, 4)];
+    xs.push(new Vec4i(5, 6, 7, 8));
+    let v = xs[0];
+    xs[0] = new Vec4i(9, 10, 11, 12);
+    let w = xs[1];
+    let v2 = xs[0];
+    let v3 = xs[0];
+    xs[1] = new Vec4i(11, 12, 13, 14);
+    let w2 = xs[1];
+    println!(v.x());
+    println!(v.y());
+    println!(v.z());
+    println!(v.w());
+    println!(w.x());
+    println!(w.y());
+    println!(v2.x());
+    println!(v2.y());
+    println!(xs.length);
+    println!(v3.x());
+    println!(w2.x());
+    println!(w2.y());
+    return 0;
+}

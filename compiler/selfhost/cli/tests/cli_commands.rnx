@@ -743,6 +743,16 @@ test fn spawnVecReachesLink() {
     assert(!fs.exists(reqPath), "vec build emits no seam request");
 }
 
+test fn spawnVecArrReachesLink() {
+    let dir = scratchDir("spawnvecarr");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "import \{ Vec4i } from \"@std/simd\";\nfn Main(): Int \{\n    let xs: Array<Vec4i> = [new Vec4i(1, 2, 3, 4)];\n    xs.push(new Vec4i(10, 20, 30, 40));\n    let v = xs[0];\n    xs[0] = new Vec4i(7, 8, 9, 10);\n    return v.x() + v.y() + xs.length;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "vec array reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "vec array build emits no seam request");
+}
+
 test fn spawnNestedArrayReachesLink() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());

@@ -361,6 +361,29 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         assert(r.text.contains("movhpd"), "vec load reads the high half with movhpd");
         assert(r.text.contains("pextrq"), "vec store writes the high half with pextrq");
     }
+    if name == "vec_arr" {
+        assert(r.text.contains("mov esi, 8\n    call rnx_array_new"), "vec array allocates eight-byte slots");
+        assert(r.text.contains("call rnx_array_push"), "vec pushes move the low half through the eight-byte runtime slot");
+        assert(r.text.contains("call rnx_array_get"), "checked vec gets materialize the eight-byte slot");
+        assert(r.text.contains("call rnx_array_set"), "vec sets publish the low half");
+        assert(r.text.contains("call rnx_array_get_unchecked"), "unchecked vec gets read the eight-byte slot");
+        assert(r.text.contains("call rnx_array_set_unchecked"), "unchecked vec sets publish the low half");
+        assert(r.text.contains("movhpd"), "vec array reads still load the 16-byte home");
+        assert(r.text.contains("pextrq"), "vec array writes still store the 16-byte home");
+        assert(!r.text.contains("    call rnx_retain\n"), "vec elements are value type: no element retain on pushes, gets or sets");
+    }
+    if name == "vec_tup" {
+        assert(r.text.contains("movhpd"), "the tuple Vec slot loads its 16-byte home");
+        assert(r.text.contains("pextrq"), "the tuple Vec result stores its 16-byte home");
+        assert(r.text.contains("mov rdx, rax"), "the scalar tuple slot returns in rdx alongside the xmm0 Vec lane");
+        assert(r.text.contains("call pairVec") || r.text.contains("call .Lcfn1"), "Main calls pairVec directly");
+    }
+    if name == "vec_spill" {
+        assert(r.text.contains("push rax"), "the seventh integer argument overflows the GP register file onto the stack");
+        assert(r.text.contains("QWORD PTR [rbp+16]"), "the callee reads the spilled integer from the stack");
+        assert(r.text.contains("xmm0"), "the Vec parameter travels in xmm0");
+        assert(r.text.contains("add rsp, 16"), "the caller pops the one spilled argument plus the odd-slot pad");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -529,6 +552,9 @@ test fn corpusEmitsAllCases() {
         "array_nested_str_arc",
         "array_any_boxing",
         "vec_ops",
+        "vec_arr",
+        "vec_tup",
+        "vec_spill",
         "dispatch_scalar",
         "dispatch_str",
         "dispatch_obj_result",
