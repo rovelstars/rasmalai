@@ -1,8 +1,16 @@
-//! Scratch repro for the closure-id stale-dispatch mechanics (Part 7).
-//! Registers fid -> pageA, invokes (caches pageA on this thread), rebinds
-//! fid -> pageB, invokes again: the per-thread CLOSURE_CODE_CACHE hit
-//! returns the OLD address, so the second call runs pageA's code (stale),
-//! not pageB's. A fresh thread with no cache entry for the fid gets pageB.
+//! Closure-id stale-dispatch regression proof (Part 8). Before the Rust
+//! epoch-aware unregister, rebinding a live fid dispatched stale on any thread
+//! that had cached it (the per-thread CLOSURE_CODE_CACHE hit returned the old
+//! address; rnx_closure_register invalidated no cache). retireFid now unregisters
+//! the fid from the substrate registry and bumps the registration epoch, so every
+//! thread's cache is invalidated lazily on its next lookup: a retire-then-rebind
+//! dispatches the FRESH page, and retire-then-invoke (no rebind) hits the pocket
+//! gate (0) or the substrate's loud unknown-closure path.
+//!
+//! rebindRaw/invokeRaw are the substrate-level primitives that bypass the
+//! reservation gate: rebindRaw overwrites the fid -> addr registry entry, and
+//! invokeRaw dispatches a fid through a fresh zero-capture box (epoch-aware
+//! resolve, invoke, release). call0 is the gated path.
 import { RtExecPocket } from "../lib";
 import { Thread } from "@std/sync";
 
@@ -19,48 +27,78 @@ fn reproState(): Array<Int> {
 
 fn workerFreshThread(): Int {
     let st = reproState();
-    return RtExecPocket.call0(st[0], st[1]);
+    return RtExecPocket.invokeRaw(st[1]);
 }
 
-test fn staleRebindSameThread(): Void {
+// Same-thread: bind fid -> pageA and invoke (caches pageA here), retire (which
+// unregisters and bumps the epoch, invalidating this thread's cache), rebind
+// fid -> pageB at the substrate level, invoke again. The epoch mismatch clears
+// the stale cache and refills from the global registry, so the second dispatch
+// runs pageB (222), not the stale pageA (111).
+test fn rebindAfterUnregisterSameThreadFresh(): Void {
     let fid = RtExecPocket.reserveFid();
     let pageA = RtExecPocket.allocRwx(4096);
     let pageB = RtExecPocket.allocRwx(4096);
     putImm(pageA, 111);
     putImm(pageB, 222);
     let r1 = RtExecPocket.call0(pageA, fid);
-    let r2 = RtExecPocket.call0(pageB, fid);
-    println!("same-thread: first=" + r1.toString() + " rebind-second=" + r2.toString());
-    assert(r1 == 111, "first invoke runs pageA code (111)");
-    assert(r2 == 111, "STALE: second invoke still dispatches cached pageA, got " + r2.toString());
+    println!("same-thread: first=" + r1.toString());
+    assert(r1 == 111, "first invoke runs pageA (111)");
+    // Retire: tombstone + unregister (global remove, epoch bump, cache stale).
     RtExecPocket.retireFid(fid);
+    // Rebind fid -> pageB in the global registry (raw, bypassing the gate).
+    RtExecPocket.rebindRaw(fid, pageB);
+    let r2 = RtExecPocket.invokeRaw(fid);
+    println!("same-thread: rebind-after-unregister=" + r2.toString());
+    assert(r2 == 222, "rebind after unregister dispatches fresh pageB (222), got " + r2.toString());
     RtExecPocket.free(pageA, 4096);
     RtExecPocket.free(pageB, 4096);
 }
 
-test fn staleRebindCrossThreadDiverges(): Void {
+// Retire-then-invoke without a rebind: the pocket gate rejects the retired fid
+// with 0 (never dispatches to the unmapped page). At the substrate level the
+// fid is gone from the registry, so a raw invoke would hit the loud
+// unknown-closure panic; the pocket gate short-circuits that to 0.
+test fn retireThenInvokePocketGateZero(): Void {
+    let fid = RtExecPocket.reserveFid();
+    let pageA = RtExecPocket.allocRwx(4096);
+    putImm(pageA, 111);
+    let r1 = RtExecPocket.call0(pageA, fid);
+    assert(r1 == 111, "live fid dispatches pageA (111)");
+    RtExecPocket.retireFid(fid);
+    RtExecPocket.free(pageA, 4096);
+    let r2 = RtExecPocket.call0(pageA, fid);
+    println!("retire-then-invoke gate=" + r2.toString());
+    assert(r2 == 0, "retired fid returns 0 via the pocket gate, got " + r2.toString());
+    assert(RtExecPocket.isRetired(fid), "fid stays tombstoned");
+}
+
+// Cross-thread convergence: after retire (unregister + epoch bump) and a rebind,
+// the main thread's stale cache is invalidated and a fresh thread has no cache,
+// so BOTH dispatch the fresh pageB (222). Before unregister the two diverged
+// (main stale 111, fresh 222); the epoch invalidation converges them.
+test fn crossThreadConvergesAfterUnregister(): Void {
     let fid = RtExecPocket.reserveFid();
     let pageA = RtExecPocket.allocRwx(4096);
     let pageB = RtExecPocket.allocRwx(4096);
     putImm(pageA, 111);
     putImm(pageB, 222);
     let st = reproState();
-    st[0] = pageB;
     st[1] = fid;
-    // Main thread binds fid -> pageA and invokes, caching pageA here.
+    // Main binds fid -> pageA and invokes, caching pageA here.
     let mainFirst = RtExecPocket.call0(pageA, fid);
-    // Rebind fid -> pageB in the global registry (call0 re-registers).
-    let mainSecond = RtExecPocket.call0(pageB, fid);
-    // A fresh thread has no cache entry for fid, so it consults the global
-    // registry and gets pageB (fresh), diverging from the main thread.
-    let t = Thread.spawn(workerFreshThread);
-    let joined = t.join();
-    let fresh = joined.unwrapOr(-1);
-    println!("cross-thread: mainFirst=" + mainFirst.toString() + " mainSecond(stale)=" + mainSecond.toString() + " freshThread=" + fresh.toString());
-    assert(mainFirst == 111, "main first invoke runs pageA");
-    assert(mainSecond == 111, "main thread stale (cached pageA), got " + mainSecond.toString());
-    assert(fresh == 222, "fresh thread sees the rebind (pageB), got " + fresh.toString());
+    assert(mainFirst == 111, "main first invoke runs pageA (111)");
+    // Retire (unregister + epoch bump) then rebind fid -> pageB.
     RtExecPocket.retireFid(fid);
+    RtExecPocket.rebindRaw(fid, pageB);
+    // Main thread: epoch mismatch invalidates its stale cache -> fresh pageB.
+    let mainAfter = RtExecPocket.invokeRaw(fid);
+    // Fresh thread: no cache entry -> global registry -> fresh pageB.
+    let t = Thread.spawn(workerFreshThread);
+    let fresh = t.join().unwrapOr(-1);
+    println!("cross-thread: mainFirst=" + mainFirst.toString() + " mainAfterUnregister=" + mainAfter.toString() + " freshThread=" + fresh.toString());
+    assert(mainAfter == 222, "main thread sees the rebind after unregister (222), got " + mainAfter.toString());
+    assert(fresh == 222, "fresh thread sees the rebind (222), got " + fresh.toString());
     RtExecPocket.free(pageA, 4096);
     RtExecPocket.free(pageB, 4096);
 }

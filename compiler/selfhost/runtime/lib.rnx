@@ -34,6 +34,7 @@ import {
     fn mprotect(addr: Int, len: Int, prot: Int): Int,
     fn munmap(addr: Int, len: Int): Int,
     fn rnx_closure_register(fid: Int, addr: Int): Void,
+    fn rnx_closure_unregister(fid: Int): Void,
     fn rnx_closure_new(fid: Int, ncaps: Int): Int,
     fn rnx_closure_invoke0(box: Int): Int,
     fn rnx_closure_release(box: Int): Int
@@ -31410,16 +31411,22 @@ export class RtExecPocket {
     // The reservation layer hands out monotonic fids that are never reused
     // within the process lifetime, so each exec page keeps its own fid and its
     // address for the page's whole life: no cross-page stale dispatch. Retire
-    // is a logical rnx-side tombstone (the substrate entry leaks, bound stated
-    // below); call0 rejects retired and never-reserved fids, so retire-then-
-    // invoke returns 0 instead of dispatching to unmapped memory.
+    // tombstones the fid rnx-side AND unregisters it from the substrate closure
+    // registry (the Rust epoch-aware rnx_closure_unregister removes the global
+    // fid -> addr entry and bumps the registration epoch, invalidating every
+    // thread's code cache lazily). call0 rejects retired and never-reserved
+    // fids, so retire-then-invoke returns 0 instead of dispatching to unmapped
+    // memory, and retire-then-rebind dispatches the fresh address.
     //
-    // Leak bound: every reserveFid permanently pins one global registry entry
-    // (fid -> addr, ~64 bytes with the BTreeMap node) that is never freed, plus
-    // one per-thread cache entry for each thread that invokes that fid (cleared
-    // only at the substrate's 1024-entry threshold). Retirement does not reclaim
-    // the substrate entry. Bound is O(reserves) global entries for the process
-    // lifetime; real reclamation needs the Rust unregister diff in the report.
+    // Leak bound: the global registry holds one entry per live (reserved, not
+    // retired) fid; retirement reclaims the retired fid's entry via unregister.
+    // The per-thread code cache is invalidated lazily on the next lookup after
+    // an unregister (epoch mismatch -> clear + refill), so retired fids do not
+    // accumulate cache entries either. The residual rnx-side leak is the
+    // tombstone table: one Int per retire (~8 bytes plus array overhead), never
+    // compacted, because call0's isRetired gate needs it to distinguish a
+    // retired fid from a live one. Bound is O(retires) Ints for the process
+    // lifetime.
 
     static fn fidCounter(): AtomicInt {
         return AtomicInt.byId(518000001);
@@ -31440,13 +31447,22 @@ export class RtExecPocket {
         return RtExecPocket.fidCounter().fetchAdd(1) + 1;
     }
 
-    // Logical retirement: tombstone the fid so call0 stops dispatching it. The
-    // substrate entry (fid -> addr) stays; unmap the page separately with free.
+    // Logical retirement: tombstone the fid so call0 stops dispatching it, then
+    // unregister it from the substrate closure registry (removes the global
+    // fid -> addr entry and bumps the registration epoch, invalidating every
+    // thread's code cache lazily). Tombstone-first: the rnx dispatch gate is
+    // closed before the substrate entry is reclaimed, so a concurrent call0 on
+    // the fid returns 0 rather than re-registering it. Unregister of a never-
+    // registered fid is a no-op with no epoch bump (the substrate distinguishes
+    // a real remove from a miss). Unmap the page separately with free.
     static fn retireFid(fid: Int): Void {
         let retired = RtExecPocket.retiredFids();
         RtExecPocket.tombstoneMutex().lock();
         retired.push(fid);
         RtExecPocket.tombstoneMutex().unlock();
+        unsafe {
+            rnx_closure_unregister(fid);
+        }
     }
 
     static fn isRetired(fid: Int): Bool {
@@ -31497,6 +31513,30 @@ export class RtExecPocket {
         if box == 0 {
             return 0;
         }
+        let r: Int = unsafe {
+            rnx_closure_invoke0(box)
+        };
+        unsafe {
+            rnx_closure_release(box);
+        }
+        return r;
+    }
+
+    // Substrate-level primitives that bypass the reservation gate, for the
+    // stale-dispatch regression proof and raw JIT dispatch: rebind a fid to a
+    // new address (rnx_closure_register overwrites), and dispatch a fid through
+    // a fresh zero-capture box (resolve via the per-thread cache / epoch-aware
+    // registry, invoke, release). call0 is the gated path; these are the raw one.
+    static fn rebindRaw(fid: Int, addr: Int): Void {
+        unsafe {
+            rnx_closure_register(fid, addr);
+        }
+    }
+
+    static fn invokeRaw(fid: Int): Int {
+        let box: Int = unsafe {
+            rnx_closure_new(fid, 0)
+        };
         let r: Int = unsafe {
             rnx_closure_invoke0(box)
         };

@@ -4920,26 +4920,50 @@ pub fn rnx_closure_register(fid: u64, addr: usize) {
     CLOSURE_CODE.lock().unwrap_or_else(|e| e.into_inner()).insert(fid, addr);
 }
 
+// Registration epoch, distinct from the residency/JitEpoch tokens above. Bumped
+// only when an unregister actually removes a global entry, so every thread's
+// code cache is invalidated lazily on its next lookup (epoch mismatch -> clear +
+// refill). This makes retire-then-rebind dispatch the fresh address instead of
+// the stale cached one; see rnx_closure_unregister.
+static CLOSURE_REG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_closure_unregister(fid: u64) {
+    let removed = CLOSURE_CODE.lock().unwrap_or_else(|e| e.into_inner()).remove(&fid);
+    if removed.is_some() {
+        CLOSURE_REG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 std::thread_local! {
-    static CLOSURE_CODE_CACHE: std::cell::RefCell<std::collections::BTreeMap<u64, usize>> =
-        std::cell::RefCell::new(std::collections::BTreeMap::new());
+    static CLOSURE_CODE_CACHE: std::cell::RefCell<(u64, std::collections::BTreeMap<u64, usize>)> =
+        const { std::cell::RefCell::new((0, std::collections::BTreeMap::new())) };
 }
 
 pub(crate) fn closure_code(fid: u64) -> Option<usize> {
-    let hit = CLOSURE_CODE_CACHE.with(|c| c.borrow().get(&fid).copied());
+    let cur = CLOSURE_REG_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let hit = CLOSURE_CODE_CACHE.with(|c| {
+        let cell = c.borrow();
+        if cell.0 == cur {
+            cell.1.get(&fid).copied()
+        } else {
+            None
+        }
+    });
     if let Some(code) = hit {
         return Some(code);
     }
     let code = CLOSURE_CODE.lock().unwrap_or_else(|e| e.into_inner()).get(&fid).copied();
-    if let Some(code) = code {
-        CLOSURE_CODE_CACHE.with(|c| {
-            let mut cache = c.borrow_mut();
-            if cache.len() >= 1024 {
-                cache.clear();
-            }
-            cache.insert(fid, code);
-        });
-    }
+    CLOSURE_CODE_CACHE.with(|c| {
+        let mut cell = c.borrow_mut();
+        if cell.0 != cur || cell.1.len() >= 1024 {
+            cell.0 = cur;
+            cell.1.clear();
+        }
+        if let Some(code) = code {
+            cell.1.insert(fid, code);
+        }
+    });
     code
 }
 
@@ -7543,6 +7567,15 @@ pub mod freestanding_floor {
     pub fn rnx_closure_register(fid: u64, addr: usize) {
         CLOSURE_CODE_FS.with_mut(|code| {
             code.insert(fid, addr);
+        });
+    }
+
+    // Freestanding has no per-thread code cache (closure_code reads the map
+    // directly), so unregister only needs the removal; no epoch to bump.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_closure_unregister(fid: u64) {
+        CLOSURE_CODE_FS.with_mut(|code| {
+            code.remove(&fid);
         });
     }
 

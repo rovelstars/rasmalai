@@ -147,6 +147,7 @@ rnx_closure_invoke_many
 rnx_closure_new
 rnx_closure_release
 rnx_closure_set
+rnx_closure_unregister
 rnx_condvar_notify_all
 rnx_condvar_notify_one
 rnx_condvar_wait

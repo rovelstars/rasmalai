@@ -16356,29 +16356,43 @@ global entry and invalidates no thread cache, so rebinding a live fid
 dispatches stale on any thread that already cached it; the repro
 (`tests/closureid_repro.rnx`) shows the same thread returning the old
 page's result after a rebind while a fresh thread sees the new one.
-There is no unregister builtin. `RtExecPocket` therefore adds a
-reservation layer: `reserveFid()` hands out monotonic fids (first is 1)
-that are never reused within the process lifetime, synchronized through
-the `AtomicInt` fetch-add cell (the `@std/sync` precedent), so each exec
-page keeps its own fid for its whole life and there is no cross-page
-stale dispatch. `retireFid(fid)` tombstones the fid in a `Mutex`-guarded
-rnx-side table; `call0` rejects retired and never-reserved fids with 0
-(loud, never stale), so retire-then-invoke never dispatches to unmapped
-memory. Proofs in `tests/closure_reserve.rnx`: two fresh fids and two
-pages interleave correctly; reserves are monotonic and unique and a
-retired fid is not re-handled-out; retire-then-invoke returns 0; 100
-reserves across two threads are all distinct; unreserved fids (zero,
-negative, past the counter) are rejected. Leak bound: every `reserveFid`
-permanently pins one global registry entry (~64 bytes with the BTreeMap
-node) plus one per-thread cache entry for each thread that invokes that
-fid (cleared only at the substrate's 1024-entry threshold); retirement
-does not reclaim the substrate entry, so the bound is O(reserves) global
-entries for the process lifetime. Real reclamation needs a Rust
-`rnx_closure_unregister` builtin with epoch-invalidated caches; the
-exact diff is proposed in `target/stencil-out/REPORT-closureid.md`. No
-new foreign decls were added (the `rnx_closure_*` builtins and the
-`AtomicInt`/`Mutex` imports predate this part), so the trampoline-map
-and foreign-decl census is unchanged.
+`RtExecPocket` adds a reservation layer: `reserveFid()` hands out
+monotonic fids (first is 1) that are never reused within the process
+lifetime, synchronized through the `AtomicInt` fetch-add cell (the
+`@std/sync` precedent), so each exec page keeps its own fid for its whole
+life and there is no cross-page stale dispatch. Proofs in
+`tests/closure_reserve.rnx`: two fresh fids and two pages interleave
+correctly; reserves are monotonic and unique and a retired fid is not
+re-handled-out; retire-then-invoke returns 0; 100 reserves across two
+threads are all distinct; unreserved fids (zero, negative, past the
+counter) are rejected.
+
+Closure-id unregister (Part 8). The substrate gained an epoch-aware
+`rnx_closure_unregister(fid)` (`collections.rs`): it removes the global
+fid -> addr entry and bumps a `CLOSURE_REG_EPOCH` only on a real removal.
+The per-thread `CLOSURE_CODE_CACHE` is now `(fill epoch, map)`;
+`closure_code` keeps the lock-free fast path on an epoch-match hit and,
+on an epoch mismatch or miss, refills from the global registry. So an
+unregister invalidates every thread's cache lazily on its next lookup:
+a retire-then-rebind dispatches the fresh address, and a retired fid with
+no rebind hits the existing loud `unknown closure` panic. `retireFid`
+tombstones the fid rnx-side (under the `Mutex`) and then calls the
+unregister, tombstone-first so the rnx dispatch gate closes before the
+substrate entry is reclaimed; `call0` rejects retired and never-reserved
+fids with 0. The regression proof (`tests/closureid_repro.rnx`) shows the
+same-thread rebind after retire->unregister returning the fresh page (222,
+was stale 111 before the unregister), retire-then-invoke returning 0 via
+the gate, and cross-thread convergence (main thread's stale cache
+invalidated and a fresh thread both dispatch the fresh page). Leak bound:
+the global registry holds one entry per live fid and retirement reclaims
+the retired fid's entry; the per-thread cache is invalidated lazily, so
+retired fids do not accumulate cache entries. The residual rnx-side leak
+is the tombstone table, one Int per retire (~8 bytes plus array overhead),
+never compacted, because `call0`'s `isRetired` gate needs it. The only
+census-adjacent change is the `host_exports.txt` entry for
+`rnx_closure_unregister` (verified by the `host_exports_match_runtime_source`
+cargo test); like the other `rnx_closure_*` builtins it is not a
+trampoline-map or foreign-decl row, so those censuses are unchanged.
 
 Deferred, named: macOS `MAP_JIT` (the pthread JIT write-protect
 toggle) and the Windows `VirtualAlloc` path; Linux x86_64 only in
