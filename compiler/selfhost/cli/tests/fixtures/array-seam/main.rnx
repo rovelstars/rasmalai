@@ -236,3 +236,49 @@ fn VecMain(): Int {
     let v = new Vec4f(3.0, 4.0, 5.0, 6.0);
     return Int(v.get(0));
 }
+
+class CycB {
+    let aRef: GenRef<CycA>;
+    let id: Int;
+    init(a: CycA, id: Int) {
+        this.aRef = GenRef(a);
+        this.id = id;
+    }
+}
+
+class CycA {
+    let b: CycB?;
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+        this.b = null;
+    }
+}
+
+fn runCycleS(): Int {
+    let a = new CycA(7);
+    a.b = new CycB(a, 3);
+    let back = a.b?.aRef.get();
+    if back != null {
+        return back.id * 10 + a.b.id;
+    }
+    return 0 - 1;
+}
+
+fn CycleMain(): Int {
+    return runCycleS();
+}
+
+fn makeWeakG(): GenRef<Probe> {
+    let t = new Probe(1);
+    return GenRef(t);
+}
+
+fn GenRefReturnMain(): Int {
+    let g = makeWeakG();
+    let p = g.get();
+    if p != null {
+        return p.id;
+    }
+    return 0 - 1;
+}

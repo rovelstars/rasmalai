@@ -176,7 +176,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots, proven discards, String slots and Any temps; `ReleaseField` for object, String and admitted-array fields in their registered destructors; general ARC dispatch deferred |
 | ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements and String elements |
 | ArrayPop | R | deferred (typed instr has no LLVM lowering and no builder emission); the `__rnx_array_pop` builtin shape is landed |
-| GenRefOf/Get/Invalidate/Empty | R | deferred |
+| GenRefOf/Get/Invalidate/Empty | R | landed via `rnx_genref_create/get/invalidate` (seqlock and pinning live in the runtime; Get retains, Empty is the zero word); GenRef returns deferred (both stock backends reject them as non-scalar) |
 | ThreadSpawn/Join, Pool* | R | deferred |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
 | ClosureNew | M | landed for Int/Bool/String/closure captures; indirect calls via `rnx_closure_invoke_many` with registration in `__rnx_closure_init` |
@@ -367,6 +367,10 @@ through Any box/unbox temp releases.
   `range_param` and `range_ret` cover flat tuple and range
   signatures (heap tuple slots follow tempsweep move sites;
   the probe counter reaches 7 at scope exit, as in stock).
+  `genref_basic`, `genref_empty`, `genref_cycle` and
+  `genref_param` cover generational handles (dead-target
+  reads return null; the cyclic pair counters reach 73 in
+  the back-edge read and 273 after both destroys).
   `switches` uses a frame-backed enum tag in the hand-written dump so
   it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
   covers direct catches and checked-call propagation, and

@@ -1,0 +1,72 @@
+module
+class 0 name=Node struct=false tparams=[] fields=[value:i64:false:Node] field_index={value=0} methods={} deinit=-1 dtor=2 ifaces=[] parent=-1
+fn 0 name=Node.init params=[obj:Node,i64] sig_params=[obj:Node,i64] ret=any throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Node,i64]
+ block 0:
+  SetField span=0..0 obj=%0 field=0 value=%1
+  term Ret [%0]
+fn 1 name=takeG params=[genref:Node] sig_params=[genref:Node] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[genref:Node,obj:Node,obj:Node,null,bool,i64,i64]
+ block 0:
+  GenRefGet span=0..0 dst=%1 gref=%0
+  Copy span=0..0 dst=%2 src=%1
+  Const span=0..0 dst=%3 lit=Null
+  Cmp span=0..0 op=NotEq kind=Int dst=%4 lhs=%2 rhs=%3
+  term BrIf span=0..0 cond=%4 then=1 else=2
+ block 1:
+  GetField span=0..0 dst=%5 obj=%2 field=0
+  term Ret [%5]
+ block 2:
+  Const span=0..0 dst=%6 lit=Int(-1)
+  term Ret [%6]
+fn 2 name=__dtor_Node params=[obj:Node] sig_params=[obj:Node] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Node]
+ block 0:
+  GenRefInvalidate span=0..0 obj=%0
+  term Ret []
+fn 3 name=probeAlive params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Node,i64,obj:Node,genref:any,genref:Node,i64]
+ block 0:
+  ObjNew span=0..0 dst=%0 class=0 size=24
+  Const span=0..0 dst=%1 lit=Int(41)
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%0,%1]
+  Copy span=0..0 dst=%2 src=%0
+  GenRefOf span=0..0 dst=%3 obj=%2
+  Copy span=0..0 dst=%4 src=%3
+  Call span=0..0 dsts=[%5] err=- target=Fn(1) args=[%4]
+  term Ret [%5]
+fn 4 name=probeDead params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Node,i64,obj:Node,genref:any,genref:Node,null,i64]
+ block 0:
+  ObjNew span=0..0 dst=%0 class=0 size=24
+  Const span=0..0 dst=%1 lit=Int(8)
+  Call span=0..0 dsts=[] err=- target=Fn(0) args=[%0,%1]
+  Copy span=0..0 dst=%2 src=%0
+  GenRefOf span=0..0 dst=%3 obj=%2
+  Copy span=0..0 dst=%4 src=%3
+  Const span=0..0 dst=%5 lit=Null
+  Copy span=0..0 dst=%2 src=%5
+  Call span=0..0 dsts=[%6] err=- target=Fn(1) args=[%4]
+  term Ret [%6]
+fn 5 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,str,i64,i64]
+ block 0:
+  Call span=0..0 dsts=[%0] err=- target=Fn(3) args=[]
+  Const span=0..0 dst=%1 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
+  Const span=0..0 dst=%2 lit=Str("\n")
+  Const span=0..0 dst=%3 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%4 lhs=%2 rhs=%3
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%4,%1]
+  Call span=0..0 dsts=[%0] err=- target=Fn(4) args=[]
+  Const span=0..0 dst=%1 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
+  Const span=0..0 dst=%2 lit=Str("\n")
+  Const span=0..0 dst=%3 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%4 lhs=%2 rhs=%3
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%4,%1]
+  Const span=0..0 dst=%0 lit=Int(0)
+  term Ret [%0]
+class_index={Node=0}
+interface_index={}
+enum_index={}
+fn_index={Main=5}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

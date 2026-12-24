@@ -646,6 +646,18 @@ class DumpParser {
         if text.startsWith("EnumPayload ") {
             return Instr.EnumPayload(sp, dst, localNum(fieldAfter(text, "scrut=")), parseIntSigned(fieldAfter(text, "index=")));
         }
+        if text.startsWith("GenRefOf ") {
+            return Instr.GenRefOf(sp, dst, localNum(fieldAfter(text, "obj=")));
+        }
+        if text.startsWith("GenRefEmpty ") {
+            return Instr.GenRefEmpty(sp, dst);
+        }
+        if text.startsWith("GenRefGet ") {
+            return Instr.GenRefGet(sp, dst, localNum(fieldAfter(text, "gref=")));
+        }
+        if text.startsWith("GenRefInvalidate ") {
+            return Instr.GenRefInvalidate(sp, localNum(fieldAfter(text, "obj=")));
+        }
         if text.startsWith("AddrOf ") {
             return Instr.AddrOf(sp, dst, localNum(fieldAfter(text, "src=")));
         }

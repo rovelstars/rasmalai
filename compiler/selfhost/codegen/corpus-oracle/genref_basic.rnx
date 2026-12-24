@@ -1,0 +1,37 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+
+class Node {
+    let value: Int;
+    init(v: Int) {
+        this.value = v;
+    }
+    deinit {
+        counter(this.value);
+    }
+}
+
+fn Main(): Int {
+    let temp: Node? = new Node(99);
+    let g: GenRef<Node> = GenRef(temp);
+    let p = g.get();
+    if p != null {
+        println!(p.value);
+    }
+    p = null;
+    temp = null;
+    println!(counter(0));
+    let q = g.get();
+    if q == null {
+        println!(0 - 1);
+    } else {
+        println!(q.value);
+    }
+    println!(counter(0));
+    return 0;
+}

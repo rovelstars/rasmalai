@@ -1,0 +1,33 @@
+class Node {
+    let value: Int;
+    init(v: Int) {
+        this.value = v;
+    }
+}
+
+fn takeG(g: GenRef<Node>): Int {
+    let p = g.get();
+    if p != null {
+        return p.value;
+    }
+    return 0 - 1;
+}
+
+fn probeAlive(): Int {
+    let temp = new Node(41);
+    let g: GenRef<Node> = GenRef(temp);
+    return takeG(g);
+}
+
+fn probeDead(): Int {
+    let temp: Node? = new Node(8);
+    let g: GenRef<Node> = GenRef(temp);
+    temp = null;
+    return takeG(g);
+}
+
+fn Main(): Int {
+    println!(probeAlive());
+    println!(probeDead());
+    return 0;
+}

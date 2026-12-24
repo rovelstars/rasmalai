@@ -1,0 +1,25 @@
+class Node {
+    let value: Int;
+    init(v: Int) {
+        this.value = v;
+    }
+}
+
+fn takeG(g: GenRef<Node>): Int {
+    let p = g.get();
+    if p != null {
+        return p.value;
+    }
+    return 0 - 1;
+}
+
+fn Main(): Int {
+    let temp = new Node(41);
+    let g: GenRef<Node> = GenRef(temp);
+    println!(takeG(g));
+    let e = GenRef.empty();
+    println!(takeG(e));
+    let n: GenRef<Node>? = null;
+    println!(takeG(n));
+    return 0;
+}

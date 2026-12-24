@@ -634,6 +634,16 @@ test fn spawnTupleReachesLink() {
     assert(!fs.exists(reqPath), "tuple build emits no seam request");
 }
 
+test fn spawnGenRefReachesLink() {
+    let dir = scratchDir("spawngenref");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "class Probe \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nfn Main(): Int \{\n    let temp = new Probe(5);\n    let g: GenRef<Probe> = GenRef(temp);\n    let p = g.get();\n    if p != null \{\n        return p.id;\n    }\n    return 0 - 1;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "genref reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "genref build emits no seam request");
+}
+
 test fn spawnNestedArrayKeepsCore1Seam() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());

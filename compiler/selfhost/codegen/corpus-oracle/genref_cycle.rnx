@@ -1,0 +1,51 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+
+class B {
+    let aRef: GenRef<Node>;
+    let id: Int;
+    init(a: Node, id: Int) {
+        this.aRef = GenRef(a);
+        this.id = id;
+    }
+    deinit {
+        counter(this.id + 200);
+    }
+}
+
+class Node {
+    let value: Int;
+    let b: B?;
+    init(v: Int) {
+        this.value = v;
+        this.b = null;
+    }
+    deinit {
+        counter(this.value);
+    }
+}
+
+fn runCycle(): Int {
+    let a = new Node(7);
+    a.b = new B(a, 3);
+    let bb = a.b;
+    let out = 0 - 1;
+    if bb != null {
+        let back = bb.aRef.get();
+        if back != null {
+            out = back.value * 10 + bb.id;
+        }
+    }
+    return out;
+}
+
+fn Main(): Int {
+    println!(runCycle());
+    println!(counter(0));
+    return 0;
+}

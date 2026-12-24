@@ -868,6 +868,10 @@ class Emitter {
                 this.deferInstr("Call(Vec ret)", "H", "fn " + callee.name + " has a Vec return");
                 return false;
             }
+            if rtag == TAG_GENREF {
+                this.deferInstr("Call(GenRef ret)", "H", "fn " + callee.name + " returns a GenRef, rejected by both stock backends as non-scalar");
+                return false;
+            }
             ri = ri + 1;
         }
         let expectedDsts = lirTypeTag(callee.ret) == TAG_VOID? 0: flatRet.length();
@@ -1356,16 +1360,32 @@ class Emitter {
             this.emitCall(f, cd, arc == ARC_CALL);
             pass;
             case.GenRefOf(span, dst, obj):
-            this.deferInstr("GenRefOf", "R", "generational references are tranche 2");
+            if this.checkLocal(f, dst, "GenRefOf dst") && this.checkLocal(f, obj, "GenRefOf obj") {
+                this.loadSlot("rdi", obj);
+                this.line("    call rnx_genref_create");
+                this.storeSlot(dst, "rax");
+            }
             pass;
             case.GenRefEmpty(span, dst):
-            this.deferInstr("GenRefEmpty", "R", "generational references are tranche 2");
+            if this.checkLocal(f, dst, "GenRefEmpty dst") {
+                this.line("    mov " + slot(dst) + ", 0");
+            }
             pass;
             case.GenRefGet(span, dst, gref):
-            this.deferInstr("GenRefGet", "R", "generational references are tranche 2");
+            if this.checkLocal(f, dst, "GenRefGet dst") && this.checkLocal(f, gref, "GenRefGet gref") {
+                if this.ownsObjectLocal(dst) {
+                    this.releaseObjectLocal(dst);
+                }
+                this.loadSlot("rdi", gref);
+                this.line("    call rnx_genref_get");
+                this.line("    mov " + slot(dst) + ", rax");
+            }
             pass;
             case.GenRefInvalidate(span, obj):
-            this.deferInstr("GenRefInvalidate", "R", "generational references are tranche 2");
+            if this.checkLocal(f, obj, "GenRefInvalidate obj") {
+                this.loadSlot("rdi", obj);
+                this.line("    call rnx_genref_invalidate");
+            }
             pass;
             case.ThreadSpawn(span, dst, func, closure, retTag):
             this.deferInstr("ThreadSpawn", "R", "thread substrate is tranche 2");
@@ -1530,7 +1550,13 @@ class Emitter {
         }
         let dt = lirTypeTag(this.localTy(f, dst));
         let st = lirTypeTag(this.localTy(f, src));
-        if isHeapTag(dt) || isHeapTag(st) || dt == TAG_ANY || st == TAG_ANY || dt == TAG_ERROR || st == TAG_ERROR || dt == TAG_GENREF || st == TAG_GENREF || dt == TAG_TUPLE || st == TAG_TUPLE || dt == TAG_RANGE || st == TAG_RANGE {
+        if st == TAG_NULL && dt == TAG_OBJ && this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(dst);
+            this.loadSlot("rax", src);
+            this.line("    mov " + slot(dst) + ", rax");
+            return;
+        }
+        if isHeapTag(dt) || isHeapTag(st) || dt == TAG_ANY || st == TAG_ANY || dt == TAG_ERROR || st == TAG_ERROR || dt == TAG_TUPLE || st == TAG_TUPLE || dt == TAG_RANGE || st == TAG_RANGE {
             this.deferInstr(what, "M", "ownership-carrying copy is tranche 2");
             return;
         }
@@ -2976,6 +3002,11 @@ class Emitter {
                     }
                 }
                 pass;
+                case.GenRefGet(_, dst, _):
+                if lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                    this.objectDrops.push(dst);
+                }
+                pass;
                 case.Copy(_, dst, _):
                 if i < plan.length() && (plan[i] == ARC_MOVE || plan[i] == ARC_OVERWRITE) && !this.ownsObjectLocal(dst) && lirTypeTag(this.localTy(f, dst)) != TAG_ENUM {
                     this.objectDrops.push(dst);
@@ -3163,6 +3194,29 @@ class Emitter {
         return false;
     }
 
+    fn genrefGetProducer(f: Function, bi: Int, ii: Int, src: Int): Bool {
+        let instrs = f.blocks[bi].instrs;
+        let j = ii - 1;
+        while j >= 0 {
+            switch instrs[j] {
+                case.GenRefGet(_, dst, _):
+                if dst == src {
+                    return true;
+                }
+                pass;
+                default:
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[j], dsts);
+                if containsInt(dsts, src) {
+                    return false;
+                }
+                pass;
+            }
+            j = j - 1;
+        }
+        return false;
+    }
+
     fn planObjectLocals(f: Function, plans: Array<Array<Int>>): Void {
         let sources: Array<Bool> = [];
         let copies: Array<Bool> = [];
@@ -3193,9 +3247,15 @@ class Emitter {
                 while ii < instrs.length() {
                     switch instrs[ii] {
                         case.Copy(_, dst, src):
-                        if dst != src && dst >= f.params.length() && ((lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ) || (lirTypeTag(this.localTy(f, dst)) == TAG_ENUM && lirTypeTag(this.localTy(f, src)) == TAG_ENUM)) {
+                        if dst != src && dst >= f.params.length() && ((lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ) || (lirTypeTag(this.localTy(f, dst)) == TAG_ENUM && lirTypeTag(this.localTy(f, src)) == TAG_ENUM) || (lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_NULL && (copies[dst] || this.ownsObjectLocal(dst)))) {
+                            if plans[bi][ii] == ARC_NONE && lirTypeTag(this.localTy(f, src)) == TAG_NULL {
+                                plans[bi][ii] = ARC_OVERWRITE;
+                                changed = changed || !copies[dst];
+                                copies[dst] = true;
+                                anyCopies = true;
+                            }
                             let param = src < f.params.length() && lirTypeTag(f.params[src]) == lirTypeTag(this.localTy(f, dst));
-                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || castBorrows[src] || this.ownsObjectLocal(src) || this.enumNewProducer(f, bi, ii, src)) {
+                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || castBorrows[src] || this.ownsObjectLocal(src) || this.enumNewProducer(f, bi, ii, src) || this.genrefGetProducer(f, bi, ii, src)) {
                                 let site = this.objectCopySite(f, bi, ii, dst, true);
                                 if site >= 0 {
                                     let facts = this.arcFacts as ReleaseOldRes;
@@ -3308,6 +3368,14 @@ class Emitter {
                                         }
                                     }
                                 } else if ii > 0 {
+                                    if plans[bi][ii] == ARC_NONE && this.genrefGetProducer(f, bi, ii, src) && this.isSingleUseTemp(f, src) {
+                                        plans[bi][ii] = copies[dst]? ARC_OVERWRITE: ARC_MOVE;
+                                        sources[src] = true;
+                                        changed = changed || !copies[dst] || !castMoves[dst];
+                                        copies[dst] = true;
+                                        castMoves[dst] = true;
+                                        anyCopies = true;
+                                    }
                                     let freshObj = false;
                                     let j = ii - 1;
                                     let scanning = true;
@@ -3319,6 +3387,15 @@ class Emitter {
                                             pass;
                                             case.SetField(_, sobj, _, _):
                                             scanning = sobj == src;
+                                            pass;
+                                            case.Call(ccd):
+                                            if ccd.args.length() > 0 && ccd.args[0] == src && this.directCallId(ccd) >= 0 && this.m.functions[this.directCallId(ccd)].name == objNameOf(this.localTy(f, src)) + ".init" {
+                                                scanning = true;
+                                            } else {
+                                                let jreads2: Array<Int> = [];
+                                                instrReads(instrs[j], jreads2);
+                                                scanning = !containsInt(jreads2, src);
+                                            }
                                             pass;
                                             default:
                                             let jreads: Array<Int> = [];
@@ -3520,6 +3597,9 @@ class Emitter {
                             pass;
                             case.EnumNew(_, edst, _, _, _):
                             freshWrite = edst == dst;
+                            pass;
+                            case.GenRefGet(_, gdst3, _):
+                            freshWrite = gdst3 == dst;
                             pass;
                             case.Copy(_, _, csrc):
                             if ii > 0 {
@@ -4313,6 +4393,28 @@ class Emitter {
         return drops == 1;
     }
 
+    fn destEntryOnly(f: Function, dest: Int): Bool {
+        let defs = 0;
+        let b = 0;
+        while b < f.blocks.length() {
+            let instrs = f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() {
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[i], dsts);
+                if containsInt(dsts, dest) {
+                    if b != 0 {
+                        return false;
+                    }
+                    defs = defs + 1;
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        return defs == 1;
+    }
+
     fn loadReceiverProven(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int): Bool {
         if obj < f.params.length() {
             return lirTypeTag(f.params[obj]) == TAG_OBJ;
@@ -4671,7 +4773,7 @@ class Emitter {
                     }
                     cb = cb + 1;
                 }
-                if reads == 2 && defs == 1 && this.chainReceiverProven(f, bi, ii, obj) {
+                if reads >= 1 && defs == 1 && this.chainReceiverProven(f, bi, ii, obj) {
                     plans[bi][ii] = ARC_FIELD_LOAD;
                     plans[chainRelBlock][chainRel] = ARC_DISCARD;
                     return;
@@ -4726,14 +4828,45 @@ class Emitter {
             isReturn = true;
             dest = temp;
         }
+        let readsOnly = false;
         if dest < 0 && !discard {
-            return;
+            let consumed = false;
+            let cb3 = 0;
+            while cb3 < f.blocks.length() {
+                let cinstrs3 = f.blocks[cb3].instrs;
+                let cj3 = 0;
+                while cj3 < cinstrs3.length() {
+                    switch cinstrs3[cj3] {
+                        case.Copy(_, _, csrc3):
+                        if csrc3 == temp {
+                            consumed = true;
+                        }
+                        pass;
+                        case.Release(_, relObj3, relLocal3):
+                        if relObj3 == temp && !relLocal3 {
+                            consumed = true;
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    cj3 = cj3 + 1;
+                }
+                cb3 = cb3 + 1;
+            }
+            if consumed {
+                return;
+            }
+            readsOnly = true;
+            dest = temp;
         }
-        if !isReturn && !discard && move == ARC_NONE {
+        if !isReturn && !discard && !readsOnly && move == ARC_NONE {
             return;
         }
         // A return-terminated block omits the scope release; with defers present the exit cleanup after the drain is that release.
-        if !isReturn && !discard && !this.ownsObjectLocal(dest) && this.deferBodies.length() == 0 && !this.hasExplicitRelease(f, dest) {
+        if !isReturn && !discard && !readsOnly && move == ARC_NONE && !this.ownsObjectLocal(dest) && this.deferBodies.length() == 0 && !this.hasExplicitRelease(f, dest) {
+            return;
+        }
+        if !isReturn && !discard && !readsOnly && !this.ownsObjectLocal(dest) && this.deferBodies.length() == 0 && !this.hasExplicitRelease(f, dest) && !this.destEntryOnly(f, dest) {
             return;
         }
         if this.deferBodies.length() != 0 {
@@ -5552,7 +5685,7 @@ class Emitter {
         }
         let fty = d.fields[field].ty;
         let ftag = lirTypeTag(fty);
-        if !lirTypeEq(fty, this.localTy(f, value)) {
+        if !lirTypeEq(fty, this.localTy(f, value)) && lirTypeTag(this.localTy(f, value)) != TAG_NULL {
             return;
         }
         if ftag == TAG_OBJ {
@@ -5660,6 +5793,29 @@ class Emitter {
                             case.Builtin(bname):
                             if bname != "__rnx_obj_class" && containsInt(call.args, obj) {
                                 return;
+                            }
+                            pass;
+                            case.Fn(fid):
+                            if containsInt(call.args, obj) {
+                                let initOk = false;
+                                if fid >= 0 && fid < this.m.functions.length() && call.args.length() > 0 && call.args[0] == value {
+                                    let cname = this.m.functions[fid].name;
+                                    let vname = objNameOf(this.localTy(f, value));
+                                    if cname == vname + ".init" {
+                                        let occurrences = 0;
+                                        let ai2 = 0;
+                                        while ai2 < call.args.length() {
+                                            if call.args[ai2] == obj {
+                                                occurrences = occurrences + 1;
+                                            }
+                                            ai2 = ai2 + 1;
+                                        }
+                                        initOk = occurrences == 1;
+                                    }
+                                }
+                                if !initOk {
+                                    return;
+                                }
                             }
                             pass;
                             default:
@@ -6472,6 +6628,10 @@ class Emitter {
             let rtagH = lirTypeTag(flatRetH[rhi]);
             if rtagH == TAG_VEC4F || rtagH == TAG_VEC4I {
                 this.deferInstr("fn " + f.name, "H", "Vec returns need vector register classification");
+                return;
+            }
+            if rtagH == TAG_GENREF {
+                this.deferInstr("fn " + f.name, "H", "GenRef returns are rejected by both stock backends as non-scalar");
                 return;
             }
             rhi = rhi + 1;

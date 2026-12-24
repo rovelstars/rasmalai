@@ -48,6 +48,7 @@ import {
     TAG_VEC4I,
     TAG_CLOSURE,
     TAG_GENREF,
+    TAG_NULL,
     TAG_ENUM,
     TAG_POOL,
     TAG_ERROR,
@@ -705,6 +706,9 @@ fn isSigBlockedTy(t: LirType): Bool {
 
 fn sigTypeBlocked(t: LirType): Bool {
     let tag = lirTypeTag(t);
+    if tag == TAG_GENREF {
+        return false;
+    }
     if tag == TAG_TUPLE || tag == TAG_RANGE {
         let slots = flatSig(t);
         let i = 0;
@@ -742,6 +746,11 @@ fn isAdmittedArrayTy(t: LirType): Bool {
 fn admittedArrayLocal(f: Function, slot: Int): Bool {
     let ty = localTy(f, slot);
     return ty != null && isAdmittedArrayTy(ty as LirType);
+}
+
+fn isGenRefLocal(f: Function, slot: Int): Bool {
+    let ty = localTy(f, slot);
+    return ty != null && lirTypeTag(ty as LirType) == TAG_GENREF;
 }
 
 fn isEnumLocal(f: Function, slot: Int): Bool {
@@ -851,6 +860,12 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_OBJ && lirTypeTag(st as LirType) == TAG_OBJ {
             return "";
         }
+        if dt != null && st != null && lirTypeTag(dt as LirType) == TAG_GENREF && lirTypeTag(st as LirType) == TAG_GENREF {
+            return "";
+        }
+        if dt != null && st != null && lirTypeTag(dt as LirType) == TAG_OBJ && lirTypeTag(st as LirType) == TAG_NULL {
+            return "";
+        }
         if dt != null && st != null && isHeapTy(dt as LirType) {
             return "Copy heap destination in fn " + f.name;
         }
@@ -864,6 +879,9 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         case.Cast(_, dst, src):
         let dt2 = localTy(f, dst);
         let st2 = localTy(f, src);
+        if dt2 != null && st2 != null && lirTypeTag(dt2 as LirType) == TAG_GENREF && lirTypeTag(st2 as LirType) == TAG_GENREF {
+            return "";
+        }
         if dt2 != null && st2 != null && isHeapTy(dt2 as LirType) {
             return "Cast heap destination in fn " + f.name;
         }
@@ -954,6 +972,14 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         return "";
         case.EnumTag(_, _, _):
         return "";
+        case.GenRefOf(_, _, _):
+        return "";
+        case.GenRefEmpty(_, _):
+        return "";
+        case.GenRefGet(_, _, _):
+        return "";
+        case.GenRefInvalidate(_, _):
+        return "";
         case.Extract(_, _, _, _, _):
         return "Extract in fn " + f.name;
         case.AddrOf(_, _, _):
@@ -975,22 +1001,22 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         case.RangeStep(_, _, _):
         return "RangeStep in fn " + f.name;
         case.GetField(_, dst, _, _):
-        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !admittedArrayLocal(f, dst) {
+        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !admittedArrayLocal(f, dst) && !isGenRefLocal(f, dst) {
             return "GetField heap destination in fn " + f.name;
         }
         return "";
         case.GetFieldByName(_, dst, _, _):
-        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !admittedArrayLocal(f, dst) {
+        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !admittedArrayLocal(f, dst) && !isGenRefLocal(f, dst) {
             return "GetFieldByName heap destination in fn " + f.name;
         }
         return "";
         case.SetField(_, _, _, value):
-        if heapLocal(f, value) && !isObjLocal(f, value) && !isStringLocalSpawn(f, value) && !admittedArrayLocal(f, value) {
+        if heapLocal(f, value) && !isObjLocal(f, value) && !isStringLocalSpawn(f, value) && !admittedArrayLocal(f, value) && !isGenRefLocal(f, value) {
             return "SetField heap value in fn " + f.name;
         }
         return "";
         case.SetFieldByName(_, _, _, value):
-        if heapLocal(f, value) && !isObjLocal(f, value) && !isStringLocalSpawn(f, value) && !admittedArrayLocal(f, value) {
+        if heapLocal(f, value) && !isObjLocal(f, value) && !isStringLocalSpawn(f, value) && !admittedArrayLocal(f, value) && !isGenRefLocal(f, value) {
             return "SetFieldByName heap value in fn " + f.name;
         }
         return "";
@@ -1245,6 +1271,14 @@ fn classifyModuleShape(m: Module): String {
             pi = pi + 1;
         }
         sigTypes.push(f.ret);
+        let fretSlots = flatSig(f.ret);
+        let fri = 0;
+        while fri < fretSlots.length() {
+            if lirTypeTag(fretSlots[fri]) == TAG_GENREF {
+                return "unsupported signature type in fn `" + f.name + "`";
+            }
+            fri = fri + 1;
+        }
         let ti = 0;
         while ti < sigTypes.length() {
             if sigTypeBlocked(sigTypes[ti]) && !isAdmittedArrayTy(sigTypes[ti]) && lirTypeTag(sigTypes[ti]) != TAG_CLOSURE {

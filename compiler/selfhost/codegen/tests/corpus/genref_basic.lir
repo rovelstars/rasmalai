@@ -1,0 +1,110 @@
+module
+class 0 name=Node struct=false tparams=[] fields=[value:i64:false:Node] field_index={value=0} methods={} deinit=1 dtor=2 ifaces=[] parent=-1
+fn 0 name=counter params=[i64] sig_params=[i64] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,bool,i64,i64]
+ block 0:
+  StaticLoad span=0..0 dst=%1 slot=0
+  Const span=0..0 dst=%4 lit=Int(0)
+  Cmp span=0..0 op=NotEq kind=Int dst=%2 lhs=%0 rhs=%4
+  term BrIf span=0..0 cond=%2 then=1 else=2
+ block 1:
+  Const span=0..0 dst=%3 lit=Int(10)
+  Arith span=0..0 op=Mul kind=Int dst=%1 lhs=%1 rhs=%3
+  Arith span=0..0 op=Add kind=Int dst=%1 lhs=%1 rhs=%0
+  StaticStore span=0..0 slot=0 src=%1
+  term Br 2
+ block 2:
+  term Ret [%1]
+fn 1 name=Node.deinit params=[obj:Node] sig_params=[obj:Node] ret=void throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Node,i64,i64]
+ block 0:
+  GetField span=0..0 dst=%1 obj=%0 field=0
+  Call span=0..0 dsts=[%2] err=- target=Fn(0) args=[%1]
+  term Ret []
+fn 2 name=__dtor_Node params=[obj:Node] sig_params=[obj:Node] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Node]
+ block 0:
+  Call span=0..0 dsts=[] err=- target=Fn(1) args=[%0]
+  GenRefInvalidate span=0..0 obj=%0
+  term Ret []
+fn 3 name=Node.init params=[obj:Node,i64] sig_params=[obj:Node,i64] ret=any throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Node,i64]
+ block 0:
+  SetField span=0..0 obj=%0 field=0 value=%1
+  term Ret [%0]
+fn 4 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Node,i64,obj:Node,genref:any,genref:Node,obj:Node,obj:Node,null,bool,i64,i64,i64,str,i64,i64,obj:Node]
+ block 0:
+  ObjNew span=0..0 dst=%0 class=0 size=24
+  Const span=0..0 dst=%1 lit=Int(99)
+  Call span=0..0 dsts=[] err=- target=Fn(3) args=[%0,%1]
+  Copy span=0..0 dst=%2 src=%0
+  GenRefOf span=0..0 dst=%3 obj=%2
+  Copy span=0..0 dst=%4 src=%3
+  GenRefGet span=0..0 dst=%5 gref=%4
+  Copy span=0..0 dst=%6 src=%5
+  Const span=0..0 dst=%7 lit=Null
+  Cmp span=0..0 op=NotEq kind=Int dst=%8 lhs=%6 rhs=%7
+  term BrIf span=0..0 cond=%8 then=2 else=3
+ block 2:
+  GetField span=0..0 dst=%9 obj=%6 field=0
+  Const span=0..0 dst=%11 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%9]
+  Const span=0..0 dst=%12 lit=Str("\n")
+  Const span=0..0 dst=%13 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%14 lhs=%12 rhs=%13
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%14,%11]
+  term Br 1
+ block 3:
+  term Br 1
+ block 1:
+  Const span=0..0 dst=%7 lit=Null
+  Copy span=0..0 dst=%6 src=%7
+  Const span=0..0 dst=%7 lit=Null
+  Copy span=0..0 dst=%2 src=%7
+  Const span=0..0 dst=%1 lit=Int(0)
+  Call span=0..0 dsts=[%10] err=- target=Fn(0) args=[%1]
+  Const span=0..0 dst=%11 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%10]
+  Const span=0..0 dst=%12 lit=Str("\n")
+  Const span=0..0 dst=%13 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%14 lhs=%12 rhs=%13
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%14,%11]
+  GenRefGet span=0..0 dst=%15 gref=%4
+  Copy span=0..0 dst=%6 src=%15
+  Const span=0..0 dst=%7 lit=Null
+  Cmp span=0..0 op=Eq kind=Int dst=%8 lhs=%6 rhs=%7
+  term BrIf span=0..0 cond=%8 then=5 else=6
+ block 5:
+  Const span=0..0 dst=%9 lit=Int(-1)
+  Const span=0..0 dst=%11 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%9]
+  Const span=0..0 dst=%12 lit=Str("\n")
+  Const span=0..0 dst=%13 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%14 lhs=%12 rhs=%13
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%14,%11]
+  term Br 4
+ block 6:
+  GetField span=0..0 dst=%9 obj=%6 field=0
+  Const span=0..0 dst=%11 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%9]
+  Const span=0..0 dst=%12 lit=Str("\n")
+  Const span=0..0 dst=%13 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%14 lhs=%12 rhs=%13
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%14,%11]
+  term Br 4
+ block 4:
+  Const span=0..0 dst=%1 lit=Int(0)
+  Call span=0..0 dsts=[%10] err=- target=Fn(0) args=[%1]
+  Const span=0..0 dst=%11 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%10]
+  Const span=0..0 dst=%12 lit=Str("\n")
+  Const span=0..0 dst=%13 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%14 lhs=%12 rhs=%13
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%14,%11]
+  Const span=0..0 dst=%10 lit=Int(0)
+  term Ret [%10]
+class_index={Node=0}
+interface_index={}
+enum_index={}
+fn_index={Main=4}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[i64]
+end
