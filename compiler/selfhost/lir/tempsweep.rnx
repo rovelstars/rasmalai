@@ -39,7 +39,9 @@ import {
     TAG_NULL,
     TAG_I64,
     TAG_I8,
-    TAG_POINTER
+    TAG_POINTER,
+    LOCAL_FRESH_BIT,
+    LOCAL_NOESCAPE_BIT
 } from "./instr";
 import { Map } from "@std/collections";
 import {
@@ -4264,6 +4266,29 @@ fn ownReadBeforeDef(func: Function, fromB: Int, fromI: Int, src: Int): Bool {
     return false;
 }
 
+fn tsSingleDefTs(func: Function, l: Int): Bool {
+    let count = 0;
+    let bi = 0;
+    while bi < func.blocks.length() {
+        let flat = flattenInstrs(func.blocks[bi].instrs);
+        let ii = 0;
+        while ii < flat.length() {
+            let dsts: Array<Int> = [];
+            instrDsts(flat[ii], dsts);
+            let di = 0;
+            while di < dsts.length() {
+                if dsts[di] == l {
+                    count = count + 1;
+                }
+                di = di + 1;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return count == 1;
+}
+
 fn escapingLocalsTs(func: Function, nlocals: Int): Array<Bool> {
     let escaping: Array<Bool> = [];
     let ei = 0;
@@ -4335,6 +4360,7 @@ export class ReleaseOldRes {
     let anyStr: Array<Bool>;
     let retSafe: Array<Array<Int>>;
     let everUnion: Array<Bool>;
+    let entryCats: Array<Int>;
 
     init() {
         this.siteB = [];
@@ -4348,6 +4374,7 @@ export class ReleaseOldRes {
         this.anyStr = [];
         this.retSafe = [];
         this.everUnion = [];
+        this.entryCats = [];
     }
 }
 
@@ -4642,6 +4669,29 @@ fn releaseOldSites(mod: Module, func: Function, stack: Array<Bool>, exitSlotFrom
     }
     let res = new ReleaseOldRes();
     res.fresh = freshFlags;
+    let lf: Array<Int> = [];
+    let li2 = 0;
+    while li2 < nlocals {
+        let entryOwn: Int = inCats[0][li2];
+        let fact: Int = entryOwn;
+        if !tsFlagGet(escaping, li2) {
+            fact = fact + LOCAL_NOESCAPE_BIT;
+            if entryOwn == OWN_NULL && tsSingleDefTs(func, li2) {
+                fact = fact + LOCAL_FRESH_BIT;
+            }
+        }
+        lf.push(fact);
+        li2 = li2 + 1;
+    }
+    func.localFacts = lf;
+    let ec: Array<Int> = [];
+    let ei3 = 0;
+    while ei3 < nlocals {
+        let ec0: Int = inCats[0][ei3];
+        ec.push(ec0);
+        ei3 = ei3 + 1;
+    }
+    res.entryCats = ec;
     let anyStr: Array<Bool> = [];
     let ai0 = 0;
     while ai0 < nlocals {

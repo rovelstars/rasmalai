@@ -335,6 +335,8 @@ export class Function {
     let asmExport: String?;
     let locals: Array<LirType>;
     let blocks: Array<Block>;
+    let instrFlags: Array<Int>;
+    let localFacts: Array<Int>;
 
     init(name: String, params: Array<LirType>, sigParams: Array<LirType>, ret: LirType, throwsFlag: Bool, isUnsafe: Bool, methodSelf: Bool, isPub: Bool, isClosure: Bool, targetFeatures: Array<String>, naked: Bool, section: String, align: Int, asmExport: String?, locals: Array<LirType>, blocks: Array<Block>) {
         this.name = name;
@@ -353,6 +355,8 @@ export class Function {
         this.asmExport = asmExport;
         this.locals = locals;
         this.blocks = blocks;
+        this.instrFlags = [];
+        this.localFacts = [];
     }
 }
 
@@ -1268,6 +1272,85 @@ fn flattenInto(instrs: Array<Instr>, out: Array<Instr>): Void {
         }
         i = i + 1;
     }
+}
+
+export const FLAG_PURE: Int = 1;
+export const LOCAL_OWN_MASK: Int = 7;
+export const LOCAL_FRESH_BIT: Int = 8;
+export const LOCAL_NOESCAPE_BIT: Int = 16;
+
+fn opIsPure(ins: Instr): Bool {
+    let tag = instrTag(ins);
+    return tag == 1 || tag == 2 || tag == 3 || tag == 5 || tag == 6 || tag == 7 || tag == 8 || tag == 9 || tag == 4 || tag == 22;
+}
+
+fn fnFlatInstrs(f: Function): Array<Instr> {
+    let out: Array<Instr> = [];
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let flat = flattenInstrs(f.blocks[bi].instrs);
+        let ii = 0;
+        while ii < flat.length() {
+            out.push(flat[ii]);
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    return out;
+}
+
+fn fnInstrCount(f: Function): Int {
+    let n = 0;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        n = n + f.blocks[bi].instrs.length();
+        bi = bi + 1;
+    }
+    return n;
+}
+
+fn fnHasInstrFacts(f: Function): Bool {
+    return f.instrFlags.length() > 0;
+}
+
+fn fnHasLocalFacts(f: Function): Bool {
+    return f.localFacts.length() > 0;
+}
+
+fn fnInstrFlagAt(f: Function, flat: Int): Int {
+    if flat < 0 || flat >= f.instrFlags.length() {
+        return 0;
+    }
+    let v: Int = f.instrFlags[flat];
+    return v;
+}
+
+fn fnLocalFactAt(f: Function, l: Int): Int {
+    if l < 0 || l >= f.localFacts.length() {
+        return 0;
+    }
+    let v: Int = f.localFacts[l];
+    return v;
+}
+
+fn fnIsPureInstr(f: Function, flat: Int): Bool {
+    let v: Int = fnInstrFlagAt(f, flat);
+    return v % 2 == 1;
+}
+
+fn fnOwnCatOf(f: Function, l: Int): Int {
+    let v: Int = fnLocalFactAt(f, l);
+    return v % 8;
+}
+
+fn fnIsFreshLocal(f: Function, l: Int): Bool {
+    let v: Int = fnLocalFactAt(f, l);
+    return (v / 8) % 2 == 1;
+}
+
+fn fnIsNoEscapeLocal(f: Function, l: Int): Bool {
+    let v: Int = fnLocalFactAt(f, l);
+    return (v / 16) % 2 == 1;
 }
 
 fn isUnionEnum(module: Module, enu: Int): Bool {

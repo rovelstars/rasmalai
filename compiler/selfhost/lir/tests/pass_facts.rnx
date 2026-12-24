@@ -1,0 +1,463 @@
+import {
+    Module,
+    Function,
+    Block,
+    Instr,
+    Terminator,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    ConvertKind,
+    VecKind,
+    VecOp,
+    VecUnaryOp,
+    CallData,
+    CallTarget,
+    ClassDesc,
+    FieldDesc,
+    MethodRef,
+    EnumDesc,
+    VariantDesc,
+    unknownSpan,
+    instrTag,
+    verify,
+    dumpModule,
+    parseDumpModule,
+    optimizeLir,
+    dce,
+    stampPureFacts,
+    opIsPure,
+    fnInstrCount,
+    fnHasInstrFacts,
+    fnHasLocalFacts,
+    fnOwnCatOf,
+    fnIsFreshLocal,
+    fnIsNoEscapeLocal,
+    FLAG_PURE,
+    LOCAL_OWN_MASK,
+    LOCAL_FRESH_BIT,
+    LOCAL_NOESCAPE_BIT,
+    releaseOldSites,
+    OWN_TOP,
+    OWN_UNSAFE,
+    OWN_NULL,
+    OWN_OWNED,
+    OWN_SAFE_MIX
+} from "../lib";
+import { Diagnostic } from "../../diagnostics/lib";
+import { Map } from "@std/collections";
+
+fn fcLocals(): Array<LirType> {
+    let out: Array<LirType> = [];
+    let i = 0;
+    while i < 14 {
+        out.push(LirType.I64);
+        i = i + 1;
+    }
+    out.push(LirType.Array(LirType.I64));
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.Obj("Pt"));
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.Enum(0));
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.Pointer(LirType.I64));
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.Closure);
+    out.push(LirType.I64);
+    out.push(LirType.GenRef(null));
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.Pool);
+    out.push(LirType.Pool);
+    out.push(LirType.Vec4f);
+    out.push(LirType.Vec4f);
+    out.push(LirType.I64);
+    out.push(LirType.Vec4f);
+    out.push(LirType.Vec4f);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    out.push(LirType.I64);
+    return out;
+}
+
+fn fcCensusInstrs(): Array<Instr> {
+    let sp = unknownSpan();
+    let instrs: Array<Instr> = [
+        Instr.Const(sp, 1, Lit.Int(7)),
+        Instr.Copy(sp, 2, 1),
+        Instr.Cast(sp, 3, 2),
+        Instr.Convert(sp, 4, 3, ConvertKind.FloatToInt),
+        Instr.Arith(sp, ArithOp.Add, NumKind.Int, 5, 1, 2),
+        Instr.Fma(sp, 6, 1, 2, 3),
+        Instr.Cmp(sp, CmpOp.Eq, NumKind.Int, 7, 1, 2),
+        Instr.Not(sp, 8, 7),
+        Instr.Neg(sp, NumKind.Int, 9, 5),
+        Instr.Concat(sp, 10, 1, 2),
+        Instr.ToStr(sp, 11, 5),
+        Instr.Range(sp, 12, 5, 9, false),
+        Instr.Stride(sp, 13, 12, 5),
+        Instr.ArrayNew(sp, 14, 4, 8),
+        Instr.ArrayPush(sp, 14, 5, 8),
+        Instr.ArrayPop(sp, 15, 14),
+        Instr.ArrayLen(sp, 16, 14),
+        Instr.ArrayGet(sp, 17, 14, 5, 8, false),
+        Instr.ArraySet(sp, 14, 5, 17, 8, false),
+        Instr.ObjNew(sp, 18, 0, 24),
+        Instr.ObjNewArena(sp, 19, 20, 0, 24),
+        Instr.StackAlloc(sp, 21, 0, 24),
+        Instr.EnumNew(sp, 22, 0, 0, [5]),
+        Instr.EnumPayload(sp, 23, 22, 0),
+        Instr.EnumTag(sp, 24, 22),
+        Instr.Extract(sp, 25, 18, 0, "x"),
+        Instr.AddrOf(sp, 26, 18),
+        Instr.PtrLoad(sp, 27, 26, false),
+        Instr.PtrStore(sp, 26, 27, false),
+        Instr.RangeLo(sp, 28, 12),
+        Instr.RangeHi(sp, 29, 12),
+        Instr.RangeStep(sp, 30, 12),
+        Instr.GetField(sp, 31, 18, 0),
+        Instr.GetFieldByName(sp, 32, 18, "x"),
+        Instr.SetField(sp, 18, 0, 31),
+        Instr.SetFieldByName(sp, 18, "x", 31),
+        Instr.ClosureNew(sp, 33, 1, [], false, false),
+        Instr.Call(new CallData(sp, [34], null, CallTarget.Fn(0), [5])),
+        Instr.GenRefOf(sp, 35, 18),
+        Instr.GenRefEmpty(sp, 36),
+        Instr.GenRefGet(sp, 37, 35),
+        Instr.GenRefInvalidate(sp, 35),
+        Instr.ThreadSpawn(sp, 38, 1, null, 0),
+        Instr.ThreadJoin(sp, 39, 38),
+        Instr.PoolInit(sp, 40, 0, 4),
+        Instr.PoolSubmit(sp, 41, 0, 1, null, null, 0),
+        Instr.PoolParallelFor(sp, 0, 5, 9, 1, 1, null),
+        Instr.PoolJoin(sp, 40),
+        Instr.PoolShutdown(sp, 40),
+        Instr.VecNew(sp, 42, VecKind.F, 5, 5, 5, 5),
+        Instr.VecSplat(sp, 43, VecKind.F, 5),
+        Instr.VecExtract(sp, 44, 42, 0),
+        Instr.VecInsert(sp, 42, 44, 0, 5),
+        Instr.VecArith(sp, 45, VecOp.Add, VecKind.F, 42, 43),
+        Instr.VecUnary(sp, 46, VecUnaryOp.Sqrt, 42),
+        Instr.VecDot(sp, 47, 42, 43),
+        Instr.ReleaseField(sp, 18, 0, false),
+        Instr.Retain(sp, 18, false),
+        Instr.Release(sp, 18, false),
+        Instr.ReleaseAs(sp, 18, 0, false),
+        Instr.Defer(sp, [Instr.Copy(sp, 2, 1)]),
+        Instr.RunDefers(sp, 0),
+        Instr.Assert(sp, 7, 48),
+        Instr.Panic(sp, 48),
+        Instr.StaticLoad(sp, 49, 0),
+        Instr.StaticStore(sp, 0, 49)];
+        return instrs;
+}
+
+fn fcClass(): ClassDesc {
+    let fields: Array<FieldDesc> = [new FieldDesc("x", LirType.I64, false, "Pt")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("x", 0);
+    let methods = new Map<String, MethodRef>();
+    return new ClassDesc("Pt", true, [], fields, fieldIndex, methods, null, null, [], null);
+}
+
+fn fcEnum(): EnumDesc {
+    let variants: Array<VariantDesc> = [new VariantDesc("M", [LirType.I64])];
+    let vIndex = new Map<String, Int>();
+    vIndex.set("M", 0);
+    return new EnumDesc("Maybe", variants, vIndex, -1);
+}
+
+fn fcModule(): Module {
+    let m = new Module();
+    let cd = fcClass();
+    m.classes.push(cd);
+    m.classIndex.set("Pt", 0);
+    let ed = fcEnum();
+    m.enums.push(ed);
+    m.enumIndex.set("Maybe", 0);
+    m.statics = [LirType.I64];
+    let noParams: Array<LirType> = [];
+    let noFeatures: Array<String> = [];
+    let census = new Function("census", noParams, noParams, LirType.I64, false, false, false, false, false, noFeatures, false, "", 0, null, fcLocals(), [new Block(fcCensusInstrs(), Terminator.Ret([49]))]);
+    let callee = new Function("callee", noParams, noParams, LirType.I64, false, false, false, false, false, noFeatures, false, "", 0, null, [LirType.I64], [new Block([Instr.Const(unknownSpan(), 0, Lit.Int(1))], Terminator.Ret([0]))]);
+    m.functions.push(census);
+    m.functions.push(callee);
+    m.fnIndex.set("census", 0);
+    m.fnIndex.set("callee", 1);
+    return m;
+}
+
+fn fcHasDiag(diags: Array<Diagnostic>, needle: String): Bool {
+    let i = 0;
+    while i < diags.length() {
+        if containsStr2(diags[i].message, needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn containsStr2(haystack: String, needle: String): Bool {
+    let n = haystack.length();
+    let m = needle.length();
+    let i = 0;
+    while i + m <= n {
+        if haystack.slice(i, i + m) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn pureStampMatchesOpIsPureCensus() {
+    let m = fcModule();
+    let f = m.functions[0];
+    stampPureFacts(f);
+    let n = fnInstrCount(f);
+    assert(n == 66, "census instr count is 66, got " + n.toString());
+    assert(f.instrFlags.length() == n, "stamp table length matches instr count");
+    let pureCount = 0;
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let ii = 0;
+        while ii < f.blocks[bi].instrs.length() {
+            let ins = f.blocks[bi].instrs[ii];
+            let fl: Int = f.instrFlags[ii];
+            let stamped = fl % 2 == 1;
+            assert(stamped == opIsPure(ins), "stamped PURE bit matches opIsPure at block " + bi.toString() + " instr " + ii.toString());
+            if stamped {
+                pureCount = pureCount + 1;
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    assert(pureCount == 10, "exactly the 10 pure forms are stamped: Const Copy Cast Convert Arith Fma Cmp Not Neg StackAlloc");
+    let diags = verify(m);
+    assert(diags.length() == 0, "stamped census verifies clean, got " + dumpDiags2(diags));
+}
+
+fn dumpDiags2(diags: Array<Diagnostic>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < diags.length() {
+        parts.push(diags[i].message);
+        i = i + 1;
+    }
+    return parts.join(" | ");
+}
+
+test fn verifierRejectsForgedPureOnImpureOp() {
+    let m = fcModule();
+    let f = m.functions[0];
+    stampPureFacts(f);
+    let n = f.instrFlags.length();
+    let i = 0;
+    while i < n {
+        f.instrFlags[i] = 0;
+        i = i + 1;
+    }
+    f.instrFlags[14] = FLAG_PURE;
+    let diags = verify(m);
+    assert(fcHasDiag(diags, "PURE fact stamped on impure instr"), "forged PURE on ArrayPush raises E108, got: " + dumpDiags2(diags));
+}
+
+test fn verifierRejectsBadFactTables() {
+    let m = fcModule();
+    let f = m.functions[0];
+    stampPureFacts(f);
+    f.instrFlags = [0, 0];
+    let diags = verify(m);
+    assert(fcHasDiag(diags, "instr fact table length mismatch"), "short instr fact table raises E108, got: " + dumpDiags2(diags));
+
+    let m2 = fcModule();
+    let f2 = m2.functions[0];
+    stampPureFacts(f2);
+    f2.instrFlags[0] = 2;
+    let diags2 = verify(m2);
+    assert(fcHasDiag(diags2, "unknown instr fact bit"), "reserved instr fact bit raises E108, got: " + dumpDiags2(diags2));
+
+    let m3 = fcModule();
+    let f3 = m3.functions[0];
+    stampPureFacts(f3);
+    releaseOldSites(m3, f3, [], f3.locals.length());
+    f3.localFacts[0] = 6;
+    let diags3 = verify(m3);
+    assert(fcHasDiag(diags3, "OwnCat code out of range"), "OwnCat code 6 raises E108, got: " + dumpDiags2(diags3));
+
+    let m4 = fcModule();
+    let f4 = m4.functions[0];
+    stampPureFacts(f4);
+    releaseOldSites(m4, f4, [], f4.locals.length());
+    f4.localFacts = [OWN_NULL, OWN_NULL];
+    let diags4 = verify(m4);
+    assert(fcHasDiag(diags4, "local fact table length mismatch"), "short local fact table raises E108, got: " + dumpDiags2(diags4));
+
+    let m5 = fcModule();
+    let f5 = m5.functions[0];
+    stampPureFacts(f5);
+    releaseOldSites(m5, f5, [], f5.locals.length());
+    f5.localFacts[1] = 32;
+    let diags5 = verify(m5);
+    assert(fcHasDiag(diags5, "unknown local fact bit"), "reserved local fact bit raises E108, got: " + dumpDiags2(diags5));
+}
+
+fn fcFreshFixture(): Module {
+    let m = fcModule();
+    let noParams: Array<LirType> = [];
+    let noFeatures: Array<String> = [];
+    let locals: Array<LirType> = [LirType.Obj("Pt"), LirType.I64];
+    let blocks: Array<Block> = [new Block([
+        Instr.ObjNew(unknownSpan(), 0, 0, 24),
+        Instr.Const(unknownSpan(), 1, Lit.Int(42))], Terminator.Ret([1]))];
+        let f = new Function("freshFixture", noParams, noParams, LirType.I64, false, false, false, false, false, noFeatures, false, "", 0, null, locals, blocks);
+        m.functions.push(f);
+        m.fnIndex.set("freshFixture", 2);
+        return m;
+}
+
+test fn ownCatStampMatchesLatticeEntryCats() {
+    let m = fcFreshFixture();
+    let f = m.functions[2];
+    let res = releaseOldSites(m, f, [], f.locals.length());
+    assert(res.entryCats.length() == 2, "entryCats has one code per local");
+    assert(res.entryCats[0] == OWN_NULL, "obj local entry category is OWN_NULL");
+    assert(res.entryCats[1] == OWN_UNSAFE, "i64 local entry category is OWN_UNSAFE");
+    assert(fnHasLocalFacts(f), "localFacts stamped by releaseOldSites");
+    assert(f.localFacts[0] == OWN_NULL + LOCAL_NOESCAPE_BIT + LOCAL_FRESH_BIT, "obj local: OWN_NULL + NOESCAPE + FRESH (single def, never read), got " + f.localFacts[0].toString());
+    assert(f.localFacts[1] == OWN_UNSAFE, "returned i64 local: OWN_UNSAFE only (escapes through Ret), got " + f.localFacts[1].toString());
+    assert(fnOwnCatOf(f, 0) == OWN_NULL, "fnOwnCatOf reads the OWN bits");
+    assert(fnIsFreshLocal(f, 0), "fnIsFreshLocal set for the fresh obj local");
+    assert(fnIsNoEscapeLocal(f, 0), "fnIsNoEscapeLocal set for the non-escaping obj local");
+    assert(!fnIsFreshLocal(f, 1), "returned local is not fresh");
+    assert(!fnIsNoEscapeLocal(f, 1), "returned local escapes");
+}
+
+fn fcRoundTripModule(): Module {
+    let m = new Module();
+    let cd = fcClass();
+    m.classes.push(cd);
+    m.classIndex.set("Pt", 0);
+    let noParams: Array<LirType> = [];
+    let noFeatures: Array<String> = [];
+    let locals: Array<LirType> = [LirType.I64, LirType.I64, LirType.Obj("Pt")];
+    let blocks: Array<Block> = [new Block([
+        Instr.Const(unknownSpan(), 0, Lit.Int(7)),
+        Instr.Copy(unknownSpan(), 1, 0),
+        Instr.ObjNew(unknownSpan(), 2, 0, 24),
+        Instr.Release(unknownSpan(), 2, false)], Terminator.Ret([1]))];
+        let f = new Function("rt", noParams, noParams, LirType.I64, false, false, false, false, false, noFeatures, false, "", 0, null, locals, blocks);
+        m.functions.push(f);
+        m.fnIndex.set("rt", 0);
+        return m;
+}
+
+test fn dumpRoundTripPreservesFacts() {
+    let m = fcRoundTripModule();
+    let f = m.functions[0];
+    stampPureFacts(f);
+    releaseOldSites(m, f, [], f.locals.length());
+    let text = dumpModule(m);
+    let parsed = parseDumpModule(text);
+    assert(parsed.isOk(), "dump reparses: " + resultErr(parsed));
+    let m2 = parsed.unwrap();
+    let f2 = m2.functions[0];
+    assert(f2.name == "rt", "function name round-trips");
+    let c2 = m2.classes[0];
+    assert(c2.name == "Pt", "class name round-trips");
+    assert(c2.fields.length() == 1, "field count round-trips");
+    assert(c2.fields[0].name == "x", "field name round-trips");
+    assert(c2.fields[0].owner == "Pt", "field owner round-trips");
+    assert(!c2.fields[0].priv, "field priv round-trips");
+    assert(f2.instrFlags.length() == f.instrFlags.length(), "instrFlags length round-trips");
+    let i = 0;
+    while i < f.instrFlags.length() {
+        assert(f2.instrFlags[i] == f.instrFlags[i], "instrFlags[" + i.toString() + "] round-trips");
+        i = i + 1;
+    }
+    assert(f2.localFacts.length() == f.localFacts.length(), "localFacts length round-trips");
+    let j = 0;
+    while j < f.localFacts.length() {
+        assert(f2.localFacts[j] == f.localFacts[j], "localFacts[" + j.toString() + "] round-trips");
+        j = j + 1;
+    }
+    assert(f2.blocks[0].instrs.length() == 4, "instr count round-trips");
+    assert(instrTag(f2.blocks[0].instrs[2]) == 20, "ObjNew form round-trips");
+    assert(instrTag(f2.blocks[0].instrs[3]) == 59, "Release form round-trips");
+    let diags = verify(m2);
+    assert(diags.length() == 0, "reparsed module verifies clean, got: " + dumpDiags2(diags));
+}
+
+fn resultErr(r: Result<Module, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(_): return "";
+    }
+}
+
+fn fcDceBlocks(): Array<Block> {
+    let sp = unknownSpan();
+    return[new Block([
+        Instr.Const(sp, 0, Lit.Int(7)),
+        Instr.Const(sp, 1, Lit.Int(3)),
+        Instr.Arith(sp, ArithOp.Add, NumKind.Int, 2, 0, 1),
+        Instr.Const(sp, 3, Lit.Int(9))], Terminator.Ret([2]))];
+}
+
+test fn dceReadsStampedBitsInsteadOfRecomputing() {
+    let noParams: Array<LirType> = [];
+    let noFeatures: Array<String> = [];
+    let locals: Array<LirType> = [LirType.I64, LirType.I64, LirType.I64, LirType.I64];
+
+    let fA = new Function("dceA", noParams, noParams, LirType.I64, false, false, false, false, false, noFeatures, false, "", 0, null, locals, fcDceBlocks());
+    let changedA = dce(fA);
+    assert(changedA, "unstamped dce removes the dead pure Const");
+    assert(fA.blocks[0].instrs.length() == 3, "unstamped dce keeps 3 instrs");
+
+    let fB = new Function("dceB", noParams, noParams, LirType.I64, false, false, false, false, false, noFeatures, false, "", 0, null, locals, fcDceBlocks());
+    fB.instrFlags = [FLAG_PURE, FLAG_PURE, FLAG_PURE, 0];
+    let changedB = dce(fB);
+    assert(!changedB, "pre-stamped table claiming the dead Const is impure keeps it");
+    assert(fB.blocks[0].instrs.length() == 4, "stamped dce keeps all 4 instrs");
+
+    let fC = new Function("dceC", noParams, noParams, LirType.I64, false, false, false, false, false, noFeatures, false, "", 0, null, locals, fcDceBlocks());
+    stampPureFacts(fC);
+    let changedC = dce(fC);
+    assert(changedC, "accurate stamp dce removes the dead pure Const");
+    assert(fC.blocks[0].instrs.length() == 3, "stamped dce matches unstamped dce result");
+    assert(!fnHasInstrFacts(fC), "dce clears the table after mutating blocks");
+}
+
+test fn optimizeLirStampsLocalFactsAndVerifiesClean() {
+    let m = fcRoundTripModule();
+    optimizeLir(m, 1, "rt");
+    let f = m.functions[0];
+    assert(fnHasLocalFacts(f), "opt pipeline stamps localFacts via the releaseOldSites hook");
+    assert(f.localFacts.length() == f.locals.length(), "localFacts length matches locals");
+    let i = 0;
+    while i < f.localFacts.length() {
+        let lf: Int = f.localFacts[i];
+        assert(lf % 8 <= OWN_SAFE_MIX, "OwnCat code in range for local " + i.toString());
+        i = i + 1;
+    }
+    let diags = verify(m);
+    assert(diags.length() == 0, "optimized module verifies clean, got: " + dumpDiags2(diags));
+}

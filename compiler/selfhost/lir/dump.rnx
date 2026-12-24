@@ -19,6 +19,7 @@ import {
     CmpOp,
     NumKind,
     ConvertKind,
+    FloatKind,
     VecKind,
     VecOp,
     VecUnaryOp,
@@ -38,6 +39,9 @@ import {
     MissedReduction,
     PerfLint,
     MethodRef,
+    FieldDesc,
+    VariantDesc,
+    ForeignFn,
     NamespaceDesc,
     typeKey,
     boolText,
@@ -497,7 +501,14 @@ fn fnDump(index: Int, f: Function): String {
     if f.asmExport != null {
         asmText = f.asmExport as String;
     }
-    let head = "fn " + index.toString() + " name=" + f.name + " params=" + typeList(f.params) + " sig_params=" + typeList(f.sigParams) + " ret=" + typeKey(f.ret) + " throws=" + boolText(f.throwsFlag) + " unsafe=" + boolText(f.isUnsafe) + " self=" + boolText(f.methodSelf) + " pub=" + boolText(f.isPub) + " closure=" + boolText(f.isClosure) + " features=" + strList(f.targetFeatures) + " naked=" + boolText(f.naked) + " section=" + f.section + " align=" + f.align.toString() + " asm_export=" + asmText + " locals=" + typeList(f.locals);
+    let factText = "";
+    if f.instrFlags.length() > 0 {
+        factText = factText + " instr_flags=" + intList(f.instrFlags);
+    }
+    if f.localFacts.length() > 0 {
+        factText = factText + " local_facts=" + intList(f.localFacts);
+    }
+    let head = "fn " + index.toString() + " name=" + f.name + " params=" + typeList(f.params) + " sig_params=" + typeList(f.sigParams) + " ret=" + typeKey(f.ret) + " throws=" + boolText(f.throwsFlag) + " unsafe=" + boolText(f.isUnsafe) + " self=" + boolText(f.methodSelf) + " pub=" + boolText(f.isPub) + " closure=" + boolText(f.isClosure) + " features=" + strList(f.targetFeatures) + " naked=" + boolText(f.naked) + " section=" + f.section + " align=" + f.align.toString() + " asm_export=" + asmText + " locals=" + typeList(f.locals) + factText;
     let lines: Array<String> = [head];
     let bi = 0;
     while bi < f.blocks.length() {
@@ -621,4 +632,1130 @@ fn diagLine(d: Diagnostic): String {
         out = out + " hint: " + (d.hint as String);
     }
     return out;
+}
+
+fn pdIndexOf(text: String, needle: String): Int {
+    let i = 0;
+    while i + needle.length() <= text.length() {
+        if text.slice(i, i + needle.length()) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pdInt(text: String): Int {
+    let n = 0;
+    let neg = false;
+    let i = 0;
+    if text.length() > 0 && text.slice(0, 1) == "-" {
+        neg = true;
+        i = 1;
+    }
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c >= 48 && c <= 57 {
+            n = n * 10 + (c - 48);
+        }
+        i = i + 1;
+    }
+    if neg {
+        return -n;
+    }
+    return n;
+}
+
+fn pdField(text: String, key: String): String {
+    let idx = pdIndexOf(text, key);
+    if idx < 0 {
+        return "";
+    }
+    let start = idx + key.length();
+    let end = start;
+    while end < text.length() && text.slice(end, end + 1) != " " {
+        end = end + 1;
+    }
+    return text.slice(start, end);
+}
+
+fn pdRest(text: String, key: String): String {
+    let idx = pdIndexOf(text, key);
+    if idx < 0 {
+        return "";
+    }
+    return text.slice(idx + key.length(), text.length());
+}
+
+fn pdBracket(text: String, key: String): String {
+    let idx = pdIndexOf(text, key + "[");
+    if idx < 0 {
+        return "";
+    }
+    let start = idx + key.length() + 1;
+    let nest = 1;
+    let i = start;
+    while i < text.length() {
+        let cc = text.charCodeAt(i);
+        if cc == 91 {
+            nest = nest + 1;
+        }
+        if cc == 93 {
+            nest = nest - 1;
+            if nest == 0 {
+                return text.slice(start, i);
+            }
+        }
+        i = i + 1;
+    }
+    return text.slice(start, text.length());
+}
+
+fn pdLocal(text: String): Int {
+    if text == "-" {
+        return -1;
+    }
+    if text.length() > 0 && text.slice(0, 1) == "%" {
+        return pdInt(text.slice(1, text.length()));
+    }
+    return pdInt(text);
+}
+
+fn pdLocalList(inner: String): Array<Int> {
+    let out: Array<Int> = [];
+    if inner.length() == 0 {
+        return out;
+    }
+    let parts = pdSplit(inner);
+    let i = 0;
+    while i < parts.length() {
+        out.push(pdLocal(parts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pdSplit(inner: String): Array<String> {
+    let out: Array<String> = [];
+    let nest = 0;
+    let start = 0;
+    let i = 0;
+    while i < inner.length() {
+        let cc = inner.charCodeAt(i);
+        if cc == 91 || cc == 40 || cc == 123 {
+            nest = nest + 1;
+        }
+        if cc == 93 || cc == 41 || cc == 125 {
+            nest = nest - 1;
+        }
+        if cc == 44 && nest == 0 {
+            out.push(inner.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out.push(inner.slice(start, inner.length()));
+    return out;
+}
+
+fn text1(s: String, i: Int): String {
+    return s.slice(i, i + 1);
+}
+
+fn pdFloatKind(t: String): FloatKind {
+    if t == "fast" {
+        return FloatKind.Fast;
+    }
+    return FloatKind.Strict;
+}
+
+fn pdType(t: String, errs: Array<String>): LirType {
+    if t == "i64" {
+        return LirType.I64;
+    }
+    if t == "u64" {
+        return LirType.U64;
+    }
+    if t == "i8" {
+        return LirType.I8;
+    }
+    if t == "bool" {
+        return LirType.Bool;
+    }
+    if t == "str" {
+        return LirType.Str;
+    }
+    if t == "null" {
+        return LirType.Null;
+    }
+    if t == "any" {
+        return LirType.Any;
+    }
+    if t == "closure" {
+        return LirType.Closure;
+    }
+    if t == "range" {
+        return LirType.Range;
+    }
+    if t == "error" {
+        return LirType.Error;
+    }
+    if t == "void" {
+        return LirType.Void;
+    }
+    if t == "pool" {
+        return LirType.Pool;
+    }
+    if t == "vec4f" {
+        return LirType.Vec4f;
+    }
+    if t == "vec4i" {
+        return LirType.Vec4i;
+    }
+    if t == "ptr" {
+        return LirType.Pointer(LirType.I64);
+    }
+    if t.startsWith("f64:") {
+        return LirType.F64(pdFloatKind(t.slice(4, t.length())));
+    }
+    if t.startsWith("f32:") {
+        return LirType.F32(pdFloatKind(t.slice(4, t.length())));
+    }
+    if t.startsWith("obj:") {
+        return LirType.Obj(t.slice(4, t.length()));
+    }
+    if t.startsWith("enum:") {
+        return LirType.Enum(pdInt(t.slice(5, t.length())));
+    }
+    if t.startsWith("genref:") {
+        let rest = t.slice(7, t.length());
+        if rest == "any" {
+            return LirType.GenRef(null);
+        }
+        return LirType.GenRef(rest);
+    }
+    if t.startsWith("array<") && t.endsWith(">") {
+        return LirType.Array(pdType(t.slice(6, t.length() - 1), errs));
+    }
+    if t.startsWith("tuple<") && t.endsWith(">") {
+        let items: Array<LirType> = [];
+        let parts = pdSplit(t.slice(6, t.length() - 1));
+        let i = 0;
+        while i < parts.length() {
+            items.push(pdType(parts[i], errs));
+            i = i + 1;
+        }
+        return LirType.Tuple(items);
+    }
+    errs.push("unknown type `" + t + "`");
+    return LirType.I64;
+}
+
+fn pdTypeList(line: String, key: String, errs: Array<String>): Array<LirType> {
+    let inner = pdBracket(line, key);
+    let out: Array<LirType> = [];
+    if inner.length() == 0 {
+        return out;
+    }
+    let parts = pdSplit(inner);
+    let i = 0;
+    while i < parts.length() {
+        out.push(pdType(parts[i], errs));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pdSpan(text: String): Span {
+    let v = pdField(text, "span=");
+    let dots = pdIndexOf(v, "..");
+    if dots < 0 {
+        return Span(0, 0);
+    }
+    return Span(pdInt(v.slice(0, dots)), pdInt(v.slice(dots + 2, v.length())));
+}
+
+fn pdLit(text: String, errs: Array<String>): Lit {
+    if text.startsWith("Int(") {
+        return Lit.Int(pdInt(text.slice(4, text.length() - 1)));
+    }
+    if text.startsWith("UInt(") {
+        return Lit.UInt(pdInt(text.slice(5, text.length() - 1)));
+    }
+    if text == "Bool(true)" {
+        return Lit.Bool(true);
+    }
+    if text == "Bool(false)" {
+        return Lit.Bool(false);
+    }
+    if text == "Null" {
+        return Lit.Null;
+    }
+    if text.startsWith("Str(") {
+        let q1 = pdIndexOf(text, "\"");
+        let q2 = -1;
+        let i = text.length() - 1;
+        while i >= 0 {
+            if text.slice(i, i + 1) == "\"" {
+                q2 = i;
+                break;
+            }
+            i = i - 1;
+        }
+        if q1 < 0 || q2 <= q1 {
+            return Lit.Str("");
+        }
+        return Lit.Str(text.slice(q1 + 1, q2));
+    }
+    if text.startsWith("Float(") {
+        let inner = text.slice(6, text.length() - 1);
+        let comma = pdIndexOf(inner, ",");
+        if comma < 0 {
+            errs.push("bad Float literal `" + text + "`");
+            return Lit.Null;
+        }
+        let bits = pdInt(inner.slice(0, comma));
+        return Lit.Float(Float.fromBits(bits), pdFloatKind(inner.slice(comma + 1, inner.length())));
+    }
+    errs.push("unknown literal `" + text + "`");
+    return Lit.Null;
+}
+
+fn pdCallTarget(text: String, errs: Array<String>): CallTarget {
+    if text.startsWith("Fn(") {
+        return CallTarget.Fn(pdInt(text.slice(3, text.length() - 1)));
+    }
+    if text.startsWith("Method(") {
+        let inner = text.slice(7, text.length() - 1);
+        let comma = pdIndexOf(inner, ",");
+        if comma < 0 {
+            errs.push("bad Method target `" + text + "`");
+            return CallTarget.Fn(-1);
+        }
+        return CallTarget.Method(pdInt(inner.slice(0, comma)), pdInt(inner.slice(comma + 1, inner.length())));
+    }
+    if text.startsWith("Builtin(") {
+        return CallTarget.Builtin(text.slice(8, text.length() - 1));
+    }
+    if text.startsWith("Value(") {
+        return CallTarget.Value(pdLocal(text.slice(6, text.length() - 1)));
+    }
+    if text.startsWith("Dyn(") {
+        let inner = text.slice(4, text.length() - 1);
+        let comma = pdIndexOf(inner, ",");
+        if comma < 0 {
+            errs.push("bad Dyn target `" + text + "`");
+            return CallTarget.Fn(-1);
+        }
+        return CallTarget.Dyn(pdLocal(inner.slice(0, comma)), inner.slice(comma + 1, inner.length()));
+    }
+    if text.startsWith("Foreign(") {
+        let inner = text.slice(8, text.length() - 1);
+        let comma = pdIndexOf(inner, ",");
+        if comma < 0 {
+            errs.push("bad Foreign target `" + text + "`");
+            return CallTarget.Fn(-1);
+        }
+        return CallTarget.Foreign(inner.slice(0, comma), inner.slice(comma + 1, inner.length()));
+    }
+    errs.push("unknown call target `" + text + "`");
+    return CallTarget.Fn(-1);
+}
+
+fn pdArithOp(t: String, errs: Array<String>): ArithOp {
+    if t == "Add" {
+        return ArithOp.Add;
+    }
+    if t == "Sub" {
+        return ArithOp.Sub;
+    }
+    if t == "Mul" {
+        return ArithOp.Mul;
+    }
+    if t == "Div" {
+        return ArithOp.Div;
+    }
+    if t == "Mod" {
+        return ArithOp.Mod;
+    }
+    if t == "BitAnd" {
+        return ArithOp.BitAnd;
+    }
+    if t == "BitOr" {
+        return ArithOp.BitOr;
+    }
+    if t == "BitXor" {
+        return ArithOp.BitXor;
+    }
+    if t == "Shl" {
+        return ArithOp.Shl;
+    }
+    if t == "Shr" {
+        return ArithOp.Shr;
+    }
+    if t == "Zshr" {
+        return ArithOp.Zshr;
+    }
+    errs.push("unknown arith op `" + t + "`");
+    return ArithOp.Add;
+}
+
+fn pdCmpOp(t: String, errs: Array<String>): CmpOp {
+    if t == "Eq" {
+        return CmpOp.Eq;
+    }
+    if t == "NotEq" {
+        return CmpOp.NotEq;
+    }
+    if t == "Lt" {
+        return CmpOp.Lt;
+    }
+    if t == "LtEq" {
+        return CmpOp.LtEq;
+    }
+    if t == "Gt" {
+        return CmpOp.Gt;
+    }
+    if t == "GtEq" {
+        return CmpOp.GtEq;
+    }
+    errs.push("unknown cmp op `" + t + "`");
+    return CmpOp.Eq;
+}
+
+fn pdNumKind(t: String, errs: Array<String>): NumKind {
+    if t == "Int" {
+        return NumKind.Int;
+    }
+    if t == "UInt" {
+        return NumKind.UInt;
+    }
+    if t.startsWith("Float(") {
+        return NumKind.Float(pdFloatKind(t.slice(6, t.length() - 1)));
+    }
+    errs.push("unknown num kind `" + t + "`");
+    return NumKind.Int;
+}
+
+fn pdConvertKind(t: String, errs: Array<String>): ConvertKind {
+    if t.startsWith("IntToFloat(") {
+        return ConvertKind.IntToFloat(pdFloatKind(t.slice(11, t.length() - 1)));
+    }
+    if t == "FloatToInt" {
+        return ConvertKind.FloatToInt;
+    }
+    if t == "F32ToF64" {
+        return ConvertKind.F32ToF64;
+    }
+    if t == "F64ToF32" {
+        return ConvertKind.F64ToF32;
+    }
+    errs.push("unknown convert kind `" + t + "`");
+    return ConvertKind.FloatToInt;
+}
+
+fn pdVecKind(t: String, errs: Array<String>): VecKind {
+    if t == "F" {
+        return VecKind.F;
+    }
+    if t == "I" {
+        return VecKind.I;
+    }
+    errs.push("unknown vec kind `" + t + "`");
+    return VecKind.F;
+}
+
+fn pdVecOp(t: String, errs: Array<String>): VecOp {
+    if t == "Add" {
+        return VecOp.Add;
+    }
+    if t == "Sub" {
+        return VecOp.Sub;
+    }
+    if t == "Mul" {
+        return VecOp.Mul;
+    }
+    if t == "Div" {
+        return VecOp.Div;
+    }
+    if t == "Min" {
+        return VecOp.Min;
+    }
+    if t == "Max" {
+        return VecOp.Max;
+    }
+    errs.push("unknown vec op `" + t + "`");
+    return VecOp.Add;
+}
+
+fn pdInstr(text: String, errs: Array<String>): Instr {
+    let sp = pdSpan(text);
+    let dst = pdLocal(pdField(text, "dst="));
+    if text.startsWith("Const ") {
+        return Instr.Const(sp, dst, pdLit(pdRest(text, "lit="), errs));
+    }
+    if text.startsWith("Copy ") {
+        return Instr.Copy(sp, dst, pdLocal(pdField(text, "src=")));
+    }
+    if text.startsWith("Cast ") {
+        return Instr.Cast(sp, dst, pdLocal(pdField(text, "src=")));
+    }
+    if text.startsWith("Convert ") {
+        return Instr.Convert(sp, dst, pdLocal(pdField(text, "src=")), pdConvertKind(pdField(text, "kind="), errs));
+    }
+    if text.startsWith("Arith ") {
+        return Instr.Arith(sp, pdArithOp(pdField(text, "op="), errs), pdNumKind(pdField(text, "kind="), errs), dst, pdLocal(pdField(text, "lhs=")), pdLocal(pdField(text, "rhs=")));
+    }
+    if text.startsWith("Fma ") {
+        return Instr.Fma(sp, dst, pdLocal(pdField(text, "a=")), pdLocal(pdField(text, "b=")), pdLocal(pdField(text, "c=")));
+    }
+    if text.startsWith("Cmp ") {
+        return Instr.Cmp(sp, pdCmpOp(pdField(text, "op="), errs), pdNumKind(pdField(text, "kind="), errs), dst, pdLocal(pdField(text, "lhs=")), pdLocal(pdField(text, "rhs=")));
+    }
+    if text.startsWith("Not ") {
+        return Instr.Not(sp, dst, pdLocal(pdField(text, "src=")));
+    }
+    if text.startsWith("Neg ") {
+        return Instr.Neg(sp, pdNumKind(pdField(text, "kind="), errs), dst, pdLocal(pdField(text, "src=")));
+    }
+    if text.startsWith("Concat ") {
+        return Instr.Concat(sp, dst, pdLocal(pdField(text, "lhs=")), pdLocal(pdField(text, "rhs=")));
+    }
+    if text.startsWith("ToStr ") {
+        return Instr.ToStr(sp, dst, pdLocal(pdField(text, "src=")));
+    }
+    if text.startsWith("Range ") {
+        return Instr.Range(sp, dst, pdLocal(pdField(text, "lo=")), pdLocal(pdField(text, "hi=")), pdField(text, "inclusive=") == "true");
+    }
+    if text.startsWith("Stride ") {
+        return Instr.Stride(sp, dst, pdLocal(pdField(text, "range=")), pdLocal(pdField(text, "step=")));
+    }
+    if text.startsWith("RangeLo ") {
+        return Instr.RangeLo(sp, dst, pdLocal(pdField(text, "range=")));
+    }
+    if text.startsWith("RangeHi ") {
+        return Instr.RangeHi(sp, dst, pdLocal(pdField(text, "range=")));
+    }
+    if text.startsWith("RangeStep ") {
+        return Instr.RangeStep(sp, dst, pdLocal(pdField(text, "range=")));
+    }
+    if text.startsWith("ArrayNew ") {
+        return Instr.ArrayNew(sp, dst, pdInt(pdField(text, "cap=")), pdInt(pdField(text, "elem_size=")));
+    }
+    if text.startsWith("ArrayPush ") {
+        return Instr.ArrayPush(sp, pdLocal(pdField(text, "arr=")), pdLocal(pdField(text, "value=")), pdInt(pdField(text, "elem_size=")));
+    }
+    if text.startsWith("ArrayPop ") {
+        return Instr.ArrayPop(sp, dst, pdLocal(pdField(text, "arr=")));
+    }
+    if text.startsWith("ArrayLen ") {
+        return Instr.ArrayLen(sp, dst, pdLocal(pdField(text, "arr=")));
+    }
+    if text.startsWith("ArrayGet ") {
+        return Instr.ArrayGet(sp, dst, pdLocal(pdField(text, "arr=")), pdLocal(pdField(text, "index=")), pdInt(pdField(text, "elem_size=")), pdField(text, "unchecked=") == "true");
+    }
+    if text.startsWith("ArraySet ") {
+        return Instr.ArraySet(sp, pdLocal(pdField(text, "arr=")), pdLocal(pdField(text, "index=")), pdLocal(pdField(text, "value=")), pdInt(pdField(text, "elem_size=")), pdField(text, "unchecked=") == "true");
+    }
+    if text.startsWith("ObjNew ") {
+        return Instr.ObjNew(sp, dst, pdInt(pdField(text, "class=")), pdInt(pdField(text, "size=")));
+    }
+    if text.startsWith("ObjNewArena ") {
+        return Instr.ObjNewArena(sp, dst, pdLocal(pdField(text, "arena=")), pdInt(pdField(text, "class=")), pdInt(pdField(text, "size=")));
+    }
+    if text.startsWith("StackAlloc ") {
+        return Instr.StackAlloc(sp, dst, pdInt(pdField(text, "class=")), pdInt(pdField(text, "size=")));
+    }
+    if text.startsWith("EnumNew ") {
+        return Instr.EnumNew(sp, dst, pdInt(pdField(text, "enum=")), pdInt(pdField(text, "variant=")), pdLocalList(pdBracket(text, "payload=")));
+    }
+    if text.startsWith("EnumPayload ") {
+        return Instr.EnumPayload(sp, dst, pdLocal(pdField(text, "scrut=")), pdInt(pdField(text, "index=")));
+    }
+    if text.startsWith("EnumTag ") {
+        return Instr.EnumTag(sp, dst, pdLocal(pdField(text, "scrut=")));
+    }
+    if text.startsWith("Extract ") {
+        return Instr.Extract(sp, dst, pdLocal(pdField(text, "base=")), pdLocal(pdField(text, "index=")), pdField(text, "field="));
+    }
+    if text.startsWith("AddrOf ") {
+        return Instr.AddrOf(sp, dst, pdLocal(pdField(text, "src=")));
+    }
+    if text.startsWith("PtrLoad ") {
+        return Instr.PtrLoad(sp, dst, pdLocal(pdField(text, "ptr=")), pdField(text, "volatile=") == "true");
+    }
+    if text.startsWith("PtrStore ") {
+        return Instr.PtrStore(sp, pdLocal(pdField(text, "ptr=")), pdLocal(pdField(text, "val=")), pdField(text, "volatile=") == "true");
+    }
+    if text.startsWith("GetField ") {
+        return Instr.GetField(sp, dst, pdLocal(pdField(text, "obj=")), pdInt(pdField(text, "field=")));
+    }
+    if text.startsWith("GetFieldByName ") {
+        return Instr.GetFieldByName(sp, dst, pdLocal(pdField(text, "obj=")), pdField(text, "field="));
+    }
+    if text.startsWith("SetField ") {
+        return Instr.SetField(sp, pdLocal(pdField(text, "obj=")), pdInt(pdField(text, "field=")), pdLocal(pdField(text, "value=")));
+    }
+    if text.startsWith("SetFieldByName ") {
+        return Instr.SetFieldByName(sp, pdLocal(pdField(text, "obj=")), pdField(text, "field="), pdLocal(pdField(text, "value=")));
+    }
+    if text.startsWith("ClosureNew ") {
+        return Instr.ClosureNew(sp, dst, pdInt(pdField(text, "func=")), pdLocalList(pdBracket(text, "captures=")), pdField(text, "decay=") == "true", pdField(text, "decay_this=") == "true");
+    }
+    if text.startsWith("Call ") {
+        let errTok = pdField(text, "err=");
+        let hasErr: Int? = null;
+        if errTok.length() > 0 && errTok != "-" {
+            hasErr = pdLocal(errTok);
+        }
+        let dsts = pdLocalList(pdBracket(text, "dsts="));
+        let args = pdLocalList(pdBracket(text, "args="));
+        let tgt = pdCallTarget(pdField(text, "target="), errs);
+        let cd = new CallData(sp, dsts, hasErr, tgt, args);
+        if errTok.length() > 0 && errTok != "-" {
+            cd.errSentinel = pdLocal(errTok);
+        }
+        return Instr.Call(cd);
+    }
+    if text.startsWith("GenRefOf ") {
+        return Instr.GenRefOf(sp, dst, pdLocal(pdField(text, "obj=")));
+    }
+    if text.startsWith("GenRefEmpty ") {
+        return Instr.GenRefEmpty(sp, dst);
+    }
+    if text.startsWith("GenRefGet ") {
+        return Instr.GenRefGet(sp, dst, pdLocal(pdField(text, "gref=")));
+    }
+    if text.startsWith("GenRefInvalidate ") {
+        return Instr.GenRefInvalidate(sp, pdLocal(pdField(text, "obj=")));
+    }
+    if text.startsWith("ThreadSpawn ") {
+        let cloTok = pdField(text, "closure=");
+        let clo: Int? = null;
+        if cloTok.length() > 0 && cloTok != "-" {
+            clo = pdLocal(cloTok);
+        }
+        return Instr.ThreadSpawn(sp, dst, pdInt(pdField(text, "func=")), clo, pdInt(pdField(text, "ret_tag=")));
+    }
+    if text.startsWith("ThreadJoin ") {
+        return Instr.ThreadJoin(sp, dst, pdLocal(pdField(text, "handle=")));
+    }
+    if text.startsWith("PoolInit ") {
+        return Instr.PoolInit(sp, dst, pdInt(pdField(text, "id=")), pdInt(pdField(text, "workers=")));
+    }
+    if text.startsWith("PoolSubmit ") {
+        let argTok = pdField(text, "arg=");
+        let arg: Int? = null;
+        if argTok.length() > 0 && argTok != "-" {
+            arg = pdLocal(argTok);
+        }
+        let cloTok = pdField(text, "closure=");
+        let clo: Int? = null;
+        if cloTok.length() > 0 && cloTok != "-" {
+            clo = pdLocal(cloTok);
+        }
+        return Instr.PoolSubmit(sp, dst, pdInt(pdField(text, "pool=")), pdInt(pdField(text, "func=")), arg, clo, pdInt(pdField(text, "ret_tag=")));
+    }
+    if text.startsWith("PoolParallelFor ") {
+        let cloTok = pdField(text, "closure=");
+        let clo: Int? = null;
+        if cloTok.length() > 0 && cloTok != "-" {
+            clo = pdLocal(cloTok);
+        }
+        return Instr.PoolParallelFor(sp, pdInt(pdField(text, "pool=")), pdLocal(pdField(text, "start=")), pdLocal(pdField(text, "end=")), pdInt(pdField(text, "chunk=")), pdInt(pdField(text, "func=")), clo);
+    }
+    if text.startsWith("PoolJoin ") {
+        return Instr.PoolJoin(sp, pdLocal(pdField(text, "pool=")));
+    }
+    if text.startsWith("PoolShutdown ") {
+        return Instr.PoolShutdown(sp, pdLocal(pdField(text, "pool=")));
+    }
+    if text.startsWith("VecNew ") {
+        return Instr.VecNew(sp, dst, pdVecKind(pdField(text, "kind="), errs), pdLocal(pdField(text, "x=")), pdLocal(pdField(text, "y=")), pdLocal(pdField(text, "z=")), pdLocal(pdField(text, "w=")));
+    }
+    if text.startsWith("VecSplat ") {
+        return Instr.VecSplat(sp, dst, pdVecKind(pdField(text, "kind="), errs), pdLocal(pdField(text, "val=")));
+    }
+    if text.startsWith("VecExtract ") {
+        return Instr.VecExtract(sp, dst, pdLocal(pdField(text, "vec=")), pdInt(pdField(text, "lane=")));
+    }
+    if text.startsWith("VecInsert ") {
+        return Instr.VecInsert(sp, dst, pdLocal(pdField(text, "vec=")), pdInt(pdField(text, "lane=")), pdLocal(pdField(text, "val=")));
+    }
+    if text.startsWith("VecArith ") {
+        return Instr.VecArith(sp, dst, pdVecOp(pdField(text, "op="), errs), pdVecKind(pdField(text, "kind="), errs), pdLocal(pdField(text, "lhs=")), pdLocal(pdField(text, "rhs=")));
+    }
+    if text.startsWith("VecUnary ") {
+        return Instr.VecUnary(sp, dst, VecUnaryOp.Sqrt, pdLocal(pdField(text, "src=")));
+    }
+    if text.startsWith("VecDot ") {
+        return Instr.VecDot(sp, dst, pdLocal(pdField(text, "lhs=")), pdLocal(pdField(text, "rhs=")));
+    }
+    if text.startsWith("ReleaseField ") {
+        return Instr.ReleaseField(sp, pdLocal(pdField(text, "obj=")), pdInt(pdField(text, "field=")), pdField(text, "local=") == "true");
+    }
+    if text.startsWith("Retain ") {
+        return Instr.Retain(sp, pdLocal(pdField(text, "obj=")), pdField(text, "local=") == "true");
+    }
+    if text.startsWith("Release ") {
+        return Instr.Release(sp, pdLocal(pdField(text, "obj=")), pdField(text, "local=") == "true");
+    }
+    if text.startsWith("ReleaseAs ") {
+        return Instr.ReleaseAs(sp, pdLocal(pdField(text, "obj=")), pdInt(pdField(text, "class=")), pdField(text, "local=") == "true");
+    }
+    if text.startsWith("RunDefers ") {
+        return Instr.RunDefers(sp, pdInt(pdField(text, "keep=")));
+    }
+    if text.startsWith("Assert ") {
+        return Instr.Assert(sp, pdLocal(pdField(text, "cond=")), pdLocal(pdField(text, "message=")));
+    }
+    if text.startsWith("Panic ") {
+        return Instr.Panic(sp, pdLocal(pdField(text, "message=")));
+    }
+    if text.startsWith("StaticLoad ") {
+        return Instr.StaticLoad(sp, dst, pdInt(pdField(text, "slot=")));
+    }
+    if text.startsWith("StaticStore ") {
+        return Instr.StaticStore(sp, pdInt(pdField(text, "slot=")), pdLocal(pdField(text, "src=")));
+    }
+    if text.startsWith("Defer ") {
+        let inner = pdBracket(text, "body=");
+        let body: Array<Instr> = [];
+        if inner.length() > 0 {
+            let parts = pdSplitPipe(inner);
+            let i = 0;
+            while i < parts.length() {
+                body.push(pdInstr(ltrimPd(parts[i]), errs));
+                i = i + 1;
+            }
+        }
+        return Instr.Defer(sp, body);
+    }
+    errs.push("unknown instr form `" + text.slice(0, 20) + "`");
+    return Instr.Const(sp, dst, Lit.Null);
+}
+
+fn pdSplitPipe(inner: String): Array<String> {
+    let out: Array<String> = [];
+    let nest = 0;
+    let start = 0;
+    let i = 0;
+    while i < inner.length() {
+        let cc = inner.charCodeAt(i);
+        if cc == 91 || cc == 40 || cc == 123 {
+            nest = nest + 1;
+        }
+        if cc == 93 || cc == 41 || cc == 125 {
+            nest = nest - 1;
+        }
+        if cc == 124 && nest == 0 {
+            out.push(inner.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out.push(inner.slice(start, inner.length()));
+    return out;
+}
+
+fn ltrimPd(s: String): String {
+    let i = 0;
+    while i < s.length() && (s.slice(i, i + 1) == " " || s.slice(i, i + 1) == "\t") {
+        i = i + 1;
+    }
+    return s.slice(i, s.length());
+}
+
+fn pdSwitchPat(t: String, errs: Array<String>): SwitchPat {
+    if t.startsWith("Int(") {
+        return SwitchPat.Int(pdInt(t.slice(4, t.length() - 1)));
+    }
+    if t.startsWith("Enum(") {
+        let inner = t.slice(5, t.length() - 1);
+        let comma = pdIndexOf(inner, ",");
+        return SwitchPat.Enum(pdInt(inner.slice(0, comma)), pdInt(inner.slice(comma + 1, inner.length())));
+    }
+    if t.startsWith("Range(") {
+        let parts = pdSplit(t.slice(6, t.length() - 1));
+        if parts.length != 3 {
+            errs.push("bad Range pattern `" + t + "`");
+            return SwitchPat.Int(0);
+        }
+        return SwitchPat.Range(pdInt(parts[0]), pdInt(parts[1]), parts[2] == "true");
+    }
+    if t.startsWith("Is(") {
+        let inner = t.slice(3, t.length() - 1);
+        let parts = pdSplit(inner);
+        if parts.length() < 3 {
+            errs.push("bad Is pattern `" + t + "`");
+            return SwitchPat.Int(0);
+        }
+        return SwitchPat.Is(parts[0], pdLocal(parts[1]), pdIsDecision(parts[2], errs));
+    }
+    errs.push("unknown switch pattern `" + t + "`");
+    return SwitchPat.Int(0);
+}
+
+fn pdIsDecision(t: String, errs: Array<String>): IsDecision {
+    if t.startsWith("Const(") {
+        return IsDecision.Const(t.slice(6, t.length() - 1) == "true");
+    }
+    if t.startsWith("Tag(") {
+        return IsDecision.Tag(pdInt(t.slice(4, t.length() - 1)));
+    }
+    if t.startsWith("Class(") {
+        return IsDecision.Class(pdInt(t.slice(6, t.length() - 1)));
+    }
+    if t.startsWith("Iface(") {
+        return IsDecision.Iface(pdInt(t.slice(6, t.length() - 1)));
+    }
+    if t.startsWith("EnumVar(") {
+        let inner = t.slice(8, t.length() - 1);
+        let comma = pdIndexOf(inner, ",");
+        return IsDecision.EnumVar(pdInt(inner.slice(0, comma)), pdInt(inner.slice(comma + 1, inner.length())));
+    }
+    errs.push("unknown Is decision `" + t + "`");
+    return IsDecision.Const(false);
+}
+
+fn pdTerm(text: String, errs: Array<String>): Terminator {
+    if text.startsWith("Ret ") {
+        let inner = text.slice(4, text.length());
+        if inner.startsWith("[") && inner.endsWith("]") {
+            inner = inner.slice(1, inner.length() - 1);
+        }
+        return Terminator.Ret(pdLocalList(inner));
+    }
+    if text.startsWith("Br ") {
+        return Terminator.Br(pdInt(text.slice(3, text.length())));
+    }
+    if text.startsWith("BrIf ") {
+        return Terminator.BrIf(pdSpan(text), pdLocal(pdField(text, "cond=")), pdInt(pdField(text, "then=")), pdInt(pdField(text, "else=")));
+    }
+    if text.startsWith("BrErr ") {
+        return Terminator.BrErr(pdSpan(text), pdLocal(pdField(text, "err=")), pdInt(pdField(text, "catch=")), pdLocal(pdField(text, "bind=")), pdInt(pdField(text, "next=")), pdInt(pdField(text, "depth=")));
+    }
+    if text.startsWith("Switch ") {
+        let inner = pdBracket(text, "cases=");
+        let cases: Array<SwitchCase> = [];
+        if inner.length() > 0 {
+            let parts = pdSplit(inner);
+            let i = 0;
+            while i < parts.length() {
+                let arrow = pdIndexOf(parts[i], "->");
+                if arrow >= 0 {
+                    cases.push(new SwitchCase(pdSwitchPat(parts[i].slice(0, arrow), errs), pdInt(parts[i].slice(arrow + 2, parts[i].length()))));
+                } else {
+                    errs.push("bad switch case `" + parts[i] + "`");
+                }
+                i = i + 1;
+            }
+        }
+        return Terminator.Switch(pdSpan(text), pdLocal(pdField(text, "scrut=")), cases, pdInt(pdField(text, "default=")));
+    }
+    if text.startsWith("Throw ") {
+        let cb: CatchBinding? = null;
+        let tok = pdField(text, "catch=");
+        if tok.length() > 0 && tok != "-" {
+            let inner = tok.slice(1, tok.length() - 1);
+            let parts = pdSplit(inner);
+            if parts.length() == 3 {
+                cb = new CatchBinding(pdInt(parts[0]), pdLocal(parts[1]), pdInt(parts[2]));
+            }
+        }
+        return Terminator.Throw(pdSpan(text), pdLocal(pdField(text, "src=")), cb);
+    }
+    if text.startsWith("Rethrow ") {
+        return Terminator.Rethrow(pdSpan(text), pdInt(pdField(text, "catch=")), pdLocal(pdField(text, "err=")), pdInt(pdField(text, "depth=")));
+    }
+    if text.startsWith("Unreachable ") {
+        return Terminator.Unreachable(pdSpan(text));
+    }
+    errs.push("unknown terminator `" + text.slice(0, 20) + "`");
+    return Terminator.Unreachable(pdSpan(text));
+}
+
+fn parseDumpModule(text: String): Result<Module, String> {
+    let errs: Array<String> = [];
+    let m = pdParse(text, errs);
+    if errs.length() > 0 {
+        let msg = "";
+        let i = 0;
+        while i < errs.length() {
+            if i > 0 {
+                msg = msg + "; ";
+            }
+            msg = msg + errs[i];
+            i = i + 1;
+        }
+        return Result.Err(msg);
+    }
+    return Result.Ok(m);
+}
+
+fn pdParse(text: String, errs: Array<String>): Module {
+    let m = new Module();
+    let lines = text.split("\n");
+    let cur: Function? = null;
+    let curBlock: Block? = null;
+    let li = 0;
+    while li < lines.length() {
+        let t = ltrimPd(lines[li]);
+        li = li + 1;
+        if t.length() == 0 || t == "module" || t == "end" {
+            continue;
+        }
+        if t.startsWith("class ") {
+            pdParseClass(m, t, errs);
+            cur = null;
+        } else if t.startsWith("enum ") {
+            pdParseEnum(m, t, errs);
+            cur = null;
+        } else if t.startsWith("interface ") {
+            cur = null;
+        } else if t.startsWith("fn ") {
+            cur = pdParseFn(t, errs);
+            m.functions.push(cur);
+            curBlock = null;
+        } else if t.startsWith("foreign ") {
+            pdParseForeign(m, t, errs);
+            cur = null;
+        } else if t.startsWith("block ") {
+            if cur == null {
+                errs.push("block line without a function");
+            } else {
+                let rest = t.slice(6, t.length());
+                let sp = pdIndexOf(rest, " ");
+                let idx = pdInt(sp < 0? rest: rest.slice(0, sp));
+                while cur.blocks.length() <= idx {
+                    cur.blocks.push(new Block([], Terminator.Unreachable(Span(0, 0))));
+                }
+                curBlock = cur.blocks[idx];
+            }
+        } else if t.startsWith("term ") {
+            if curBlock == null {
+                errs.push("term line without a block");
+            } else {
+                (curBlock as Block).term = pdTerm(t.slice(5, t.length()), errs);
+            }
+        } else if t.startsWith("class_index=") || t.startsWith("enum_index=") || t.startsWith("fn_index=") || t.startsWith("array_dtors=") || t.startsWith("statics=") || t.startsWith("interface_index=") || t.startsWith("foreign_index=") || t.startsWith("specializations=") || t.startsWith("namespace ") || t.startsWith("receipt ") || t.startsWith("missed ") || t.startsWith("perf ") {
+            pdParseTail(m, t, errs);
+            cur = null;
+        } else {
+            if cur == null || curBlock == null {
+                errs.push("instruction line without a block");
+            } else {
+                (curBlock as Block).instrs.push(pdInstr(t, errs));
+            }
+        }
+    }
+    return m;
+}
+
+fn pdParseTail(m: Module, t: String, errs: Array<String>): Void {
+    if t.startsWith("class_index=") {
+        pdIntMapInto(m.classIndex, t.slice(12, t.length()));
+    } else if t.startsWith("enum_index=") {
+        pdIntMapInto(m.enumIndex, t.slice(11, t.length()));
+    } else if t.startsWith("fn_index=") {
+        pdIntMapInto(m.fnIndex, t.slice(9, t.length()));
+    } else if t.startsWith("array_dtors=") {
+        pdIntMapInto(m.arrayDtors, t.slice(12, t.length()));
+    } else if t.startsWith("statics=") {
+        m.statics = pdTypeList(t, "statics=", errs);
+    }
+}
+
+fn pdIntMapInto(map: Map<String, Int>, text: String): Void {
+    let inner = text;
+    if inner.startsWith("\u{7b}") {
+        inner = inner.slice(1, inner.length());
+    }
+    if inner.endsWith("\u{7d}") {
+        inner = inner.slice(0, inner.length() - 1);
+    }
+    if inner.length() == 0 {
+        return;
+    }
+    let parts = inner.split(",");
+    let i = 0;
+    while i < parts.length() {
+        let eq = pdIndexOf(parts[i], "=");
+        if eq >= 0 {
+            map.set(parts[i].slice(0, eq), pdInt(parts[i].slice(eq + 1, parts[i].length())));
+        }
+        i = i + 1;
+    }
+}
+
+fn pdParseFn(t: String, errs: Array<String>): Function {
+    let fName = pdField(t, "name=");
+    let paramList = pdTypeList(t, "params=", errs);
+    let sigParamList = pdTypeList(t, "sig_params=", errs);
+    let retTy = pdType(pdField(t, "ret="), errs);
+    let throwsFlag = pdField(t, "throws=") == "true";
+    let unsafeFlag = pdField(t, "unsafe=") == "true";
+    let selfFlag = pdField(t, "self=") == "true";
+    let pubFlag = pdField(t, "pub=") == "true";
+    let closureFlag = pdField(t, "closure=") == "true";
+    let featInner = pdBracket(t, "features=");
+    let featList: Array<String> = [];
+    if featInner.length() > 0 {
+        let parts = pdSplit(featInner);
+        let i = 0;
+        while i < parts.length() {
+            featList.push(parts[i]);
+            i = i + 1;
+        }
+    }
+    let nakedFlag = pdField(t, "naked=") == "true";
+    let secTok = pdField(t, "section=");
+    let alignVal = pdInt(pdField(t, "align="));
+    let asmTok = pdField(t, "asm_export=");
+    let asmExp: String? = null;
+    if asmTok.length() > 0 && asmTok != "-" {
+        asmExp = asmTok;
+    }
+    let localList = pdTypeList(t, "locals=", errs);
+    let blockList: Array<Block> = [];
+    let f = new Function(fName, paramList, sigParamList, retTy, throwsFlag, unsafeFlag, selfFlag, pubFlag, closureFlag, featList, nakedFlag, secTok, alignVal, asmExp, localList, blockList);
+    let flagInner = pdBracket(t, "instr_flags=");
+    if flagInner.length() > 0 {
+        f.instrFlags = pdLocalList(flagInner);
+    }
+    let factInner = pdBracket(t, "local_facts=");
+    if factInner.length() > 0 {
+        f.localFacts = pdLocalList(factInner);
+    }
+    return f;
+}
+
+fn pdParseClass(m: Module, t: String, errs: Array<String>): Void {
+    let rest = t.slice(6, t.length());
+    let sp = pdIndexOf(rest, " ");
+    let clsIdx = pdInt(sp < 0? rest: rest.slice(0, sp));
+    let clsName = pdField(t, "name=");
+    let structFlag = pdField(t, "struct=") == "true";
+    let tpInner = pdBracket(t, "tparams=");
+    let tpList: Array<String> = [];
+    if tpInner.length() > 0 {
+        let parts = pdSplit(tpInner);
+        let i = 0;
+        while i < parts.length() {
+            tpList.push(parts[i]);
+            i = i + 1;
+        }
+    }
+    let fInner = pdBracket(t, "fields=");
+    let fieldList: Array<FieldDesc> = [];
+    let fIndex = new Map<String, Int>();
+    if fInner.length() > 0 {
+        let parts = pdSplit(fInner);
+        let i = 0;
+        while i < parts.length() {
+            let c1 = pdIndexOf(parts[i], ":");
+            let c2 = pdIndexOf(parts[i].slice(c1 + 1, parts[i].length()), ":");
+            let privTok = parts[i].slice(c1 + 1 + c2 + 1, parts[i].length());
+            let c3 = pdIndexOf(privTok, ":");
+            let fname = parts[i].slice(0, c1);
+            let fty = pdType(parts[i].slice(c1 + 1, c1 + 1 + c2), errs);
+            let fpriv = privTok.slice(0, c3) == "true";
+            let fowner = privTok.slice(c3 + 1, privTok.length());
+            fieldList.push(new FieldDesc(fname, fty, fpriv, fowner));
+            i = i + 1;
+        }
+    }
+    pdIntMapInto(fIndex, pdField(t, "field_index="));
+    let methMap = new Map<String, MethodRef>();
+    let mTok = pdField(t, "methods=");
+    if mTok.length() > 1 {
+        let inner = mTok.slice(1, mTok.length() - 1);
+        if inner.length() > 0 {
+            let parts = pdSplit(inner);
+            let i = 0;
+            while i < parts.length() {
+                let eq = pdIndexOf(parts[i], "=");
+                let key = parts[i].slice(0, eq);
+                let val = parts[i].slice(eq + 1, parts[i].length());
+                let c1 = pdIndexOf(val, ":");
+                let c2 = pdIndexOf(val.slice(c1 + 1, val.length()), ":");
+                let privTok = val.slice(c1 + 1, c1 + 1 + c2);
+                let ownerTok = val.slice(c1 + 1 + c2 + 1, val.length());
+                methMap.set(key, new MethodRef(pdInt(val.slice(0, c1)), privTok == "true", ownerTok));
+                i = i + 1;
+            }
+        }
+    }
+    let deinitTok = pdField(t, "deinit=");
+    let deinitVal: Int? = null;
+    if deinitTok != "-1" && deinitTok.length() > 0 {
+        deinitVal = pdInt(deinitTok);
+    }
+    let dtorTok = pdField(t, "dtor=");
+    let dtorVal: Int? = null;
+    if dtorTok != "-1" && dtorTok.length() > 0 {
+        dtorVal = pdInt(dtorTok);
+    }
+    let ifInner = pdBracket(t, "ifaces=");
+    let ifaceList: Array<Int> = [];
+    if ifInner.length() > 0 {
+        let parts = pdSplit(ifInner);
+        let i = 0;
+        while i < parts.length() {
+            ifaceList.push(pdInt(parts[i]));
+            i = i + 1;
+        }
+    }
+    let parentTok = pdField(t, "parent=");
+    let parentVal: Int? = null;
+    if parentTok != "-1" && parentTok.length() > 0 {
+        parentVal = pdInt(parentTok);
+    }
+    let cd = new ClassDesc(clsName, structFlag, tpList, fieldList, fIndex, methMap, deinitVal, dtorVal, ifaceList, parentVal);
+    m.classes.push(cd);
+    m.classIndex.set(clsName, clsIdx);
+}
+
+fn pdParseEnum(m: Module, t: String, errs: Array<String>): Void {
+    let rest = t.slice(5, t.length());
+    let sp = pdIndexOf(rest, " ");
+    let enumIdx = pdInt(sp < 0? rest: rest.slice(0, sp));
+    let enumName = pdField(t, "name=");
+    let vInner = pdBracket(t, "variants=");
+    let varList: Array<VariantDesc> = [];
+    if vInner.length() > 0 {
+        let parts = pdSplit(vInner);
+        let i = 0;
+        while i < parts.length() {
+            let colon = pdIndexOf(parts[i], ":");
+            let vname = parts[i].slice(0, colon);
+            let pInner = parts[i].slice(colon + 2, parts[i].length() - 1);
+            let payload: Array<LirType> = [];
+            if pInner.length() > 0 {
+                let tp = pInner.split(";");
+                let j = 0;
+                while j < tp.length() {
+                    payload.push(pdType(tp[j], errs));
+                    j = j + 1;
+                }
+            }
+            varList.push(new VariantDesc(vname, payload));
+            i = i + 1;
+        }
+    }
+    let vIdx = new Map<String, Int>();
+    pdIntMapInto(vIdx, pdField(t, "variant_index="));
+    let enumDtor = pdInt(pdField(t, "dtor="));
+    let ed = new EnumDesc(enumName, varList, vIdx, enumDtor);
+    m.enums.push(ed);
+    m.enumIndex.set(enumName, enumIdx);
+}
+
+fn pdParseForeign(m: Module, t: String, errs: Array<String>): Void {
+    let fLocal = pdField(t, "local=");
+    let fLib = pdField(t, "lib=");
+    let fSymbol = pdField(t, "symbol=");
+    let fParams = pdTypeList(t, "params=", errs);
+    let fRet = pdType(pdField(t, "ret="), errs);
+    m.foreign.push(new ForeignFn(fLocal, fLib, fSymbol, fParams, fRet));
 }

@@ -38,6 +38,12 @@ import {
     enumIdOf,
     innerOf,
     containsStr,
+    opIsPure,
+    fnFlatInstrs,
+    fnInstrCount,
+    fnHasInstrFacts,
+    fnIsPureInstr,
+    FLAG_PURE,
     TAG_OBJ,
     TAG_STR,
     TAG_ARRAY,
@@ -99,7 +105,8 @@ import {
     sweepTempsInnerWithFacts,
     consumingBuiltin,
     calleeMayConsume,
-    aliasRoot
+    aliasRoot,
+    releaseOldSites
 } from "./tempsweep";
 import { lintModuleWithCacheGated } from "./perflint";
 import {
@@ -1633,12 +1640,28 @@ fn fmaReassocLoops(f: Function, loops: Array<NaturalLoop>): Bool {
     return changed;
 }
 
-fn opIsPure(ins: Instr): Bool {
-    let tag = instrTag(ins);
-    return tag == 1 || tag == 2 || tag == 3 || tag == 5 || tag == 6 || tag == 7 || tag == 8 || tag == 9 || tag == 4 || tag == 22;
+fn stampPureFacts(f: Function): Void {
+    let flags: Array<Int> = [];
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let ii = 0;
+        while ii < f.blocks[bi].instrs.length() {
+            if opIsPure(f.blocks[bi].instrs[ii]) {
+                flags.push(FLAG_PURE);
+            } else {
+                flags.push(0);
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    f.instrFlags = flags;
 }
 
 fn dce(f: Function): Bool {
+    if !fnHasInstrFacts(f) || f.instrFlags.length() != fnInstrCount(f) {
+        stampPureFacts(f);
+    }
     let readsSet: Array<Bool> = [];
     let bi = 0;
     while bi < f.blocks.length() {
@@ -1675,15 +1698,24 @@ fn dce(f: Function): Bool {
         }
         bi = bi + 1;
     }
+    let bases: Array<Int> = [];
+    let acc = 0;
+    let b0 = 0;
+    while b0 < f.blocks.length() {
+        bases.push(acc);
+        acc = acc + f.blocks[b0].instrs.length();
+        b0 = b0 + 1;
+    }
     let changed = false;
     let bj = 0;
     while bj < f.blocks.length() {
+        let bbase: Int = bases[bj];
         let kept: Array<Instr> = [];
         let ii2 = 0;
         while ii2 < f.blocks[bj].instrs.length() {
             let ins = f.blocks[bj].instrs[ii2];
             let keep = true;
-            if opIsPure(ins) {
+            if fnIsPureInstr(f, bbase + ii2) {
                 let d = instrDst(ins);
                 if d >= 0 {
                     keep = d < readsSet.length() && readsSet[d];
@@ -1700,6 +1732,7 @@ fn dce(f: Function): Bool {
         f.blocks[bj].instrs = kept;
         bj = bj + 1;
     }
+    f.instrFlags = [];
     return changed;
 }
 
@@ -3274,6 +3307,12 @@ fn optimizeLirImpl(module: Module, optLevel: Int, entries: Array<String>, isLibr
     retainLiveRecordsOp(module);
     let lints = lintModuleWithCacheGated(module, slots, perfScan);
     module.perfLints = lints;
+    let fi9 = 0;
+    while fi9 < module.functions.length() {
+        let f9 = module.functions[fi9];
+        releaseOldSites(module, f9, [], f9.locals.length());
+        fi9 = fi9 + 1;
+    }
     return t;
 }
 

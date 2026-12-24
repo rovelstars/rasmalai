@@ -519,3 +519,26 @@ export {
     cutoffDependents,
     cutoffMissSet
 } from "./cutoff";
+export {
+    FLAG_PURE,
+    LOCAL_OWN_MASK,
+    LOCAL_FRESH_BIT,
+    LOCAL_NOESCAPE_BIT,
+    opIsPure,
+    fnFlatInstrs,
+    fnInstrCount,
+    fnHasInstrFacts,
+    fnHasLocalFacts,
+    fnInstrFlagAt,
+    fnLocalFactAt,
+    fnIsPureInstr,
+    fnOwnCatOf,
+    fnIsFreshLocal,
+    fnIsNoEscapeLocal
+} from "./instr";
+export {
+    stampPureFacts
+} from "./optpipe";
+export {
+    parseDumpModule
+} from "./dump";

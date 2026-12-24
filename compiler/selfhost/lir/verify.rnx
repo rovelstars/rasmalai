@@ -26,8 +26,16 @@ import {
     lirTypeTag,
     TAG_TUPLE,
     spanEq,
-    unknownSpan
+    unknownSpan,
+    opIsPure,
+    fnFlatInstrs,
+    fnInstrCount,
+    FLAG_PURE,
+    LOCAL_OWN_MASK,
+    LOCAL_FRESH_BIT,
+    LOCAL_NOESCAPE_BIT
 } from "./instr";
+import { OWN_SAFE_MIX } from "./tempsweep";
 import {
     instrReads,
     termReads
@@ -55,6 +63,7 @@ fn verify(module: Module): Array<Diagnostic> {
             bi = bi + 1;
         }
         checkNoTupleEscape(f, diags);
+        checkFactTable(f, f.name, diags);
         fi = fi + 1;
     }
     return diags;
@@ -83,7 +92,51 @@ fn verifyOne(module: Module, fi: Int): Array<Diagnostic> {
         bi = bi + 1;
     }
     checkNoTupleEscape(f, diags);
+    checkFactTable(f, f.name, diags);
     return diags;
+}
+
+fn checkFactTable(f: Function, fname: String, diags: Array<Diagnostic>): Void {
+    if f.instrFlags.length() > 0 {
+        if f.instrFlags.length() != fnInstrCount(f) {
+            diags.push(new Diagnostic(Code.E108, "instr fact table length mismatch in `" + fname + "`"));
+        } else {
+            let base = 0;
+            let bi = 0;
+            while bi < f.blocks.length() {
+                let ii = 0;
+                while ii < f.blocks[bi].instrs.length() {
+                    let v: Int = f.instrFlags[base + ii];
+                    if v != 0 && v != FLAG_PURE {
+                        diags.push(new Diagnostic(Code.E108, "unknown instr fact bit in `" + fname + "`"));
+                    }
+                    if v % 2 == 1 && !opIsPure(f.blocks[bi].instrs[ii]) {
+                        diags.push(new Diagnostic(Code.E108, "PURE fact stamped on impure instr in `" + fname + "`"));
+                    }
+                    ii = ii + 1;
+                }
+                base = base + f.blocks[bi].instrs.length();
+                bi = bi + 1;
+            }
+        }
+    }
+    if f.localFacts.length() > 0 {
+        if f.localFacts.length() != f.locals.length() {
+            diags.push(new Diagnostic(Code.E108, "local fact table length mismatch in `" + fname + "`"));
+        } else {
+            let i = 0;
+            while i < f.localFacts.length() {
+                let v: Int = f.localFacts[i];
+                if v % 8 > OWN_SAFE_MIX {
+                    diags.push(new Diagnostic(Code.E108, "OwnCat code out of range in `" + fname + "`"));
+                }
+                if v >= 32 {
+                    diags.push(new Diagnostic(Code.E108, "unknown local fact bit in `" + fname + "`"));
+                }
+                i = i + 1;
+            }
+        }
+    }
 }
 
 fn localOk(n: Int, l: Int, ctx: String, fname: String, diags: Array<Diagnostic>): Void {

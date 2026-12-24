@@ -65,7 +65,8 @@ import {
 import { optimizeTailCalls } from "./looptco";
 import {
     sweepSharedFromParts,
-    sweepTempsInnerWithFacts
+    sweepTempsInnerWithFacts,
+    releaseOldSites
 } from "./tempsweep";
 
 fn optimizeLirImplParallel(module: LirModule, optLevel: Int, entry: String, isLibrary: Bool, perfScan: Bool): OptTimings {
@@ -219,6 +220,12 @@ fn optimizeLirImplParallel(module: LirModule, optLevel: Int, entry: String, isLi
     retainLiveRecordsOp(module);
     let lints = lintModuleWithCacheGated(module, slots, perfScan);
     module.perfLints = lints;
+    let fi12 = 0;
+    while fi12 < module.functions.length() {
+        let f12 = module.functions[fi12];
+        releaseOldSites(module, f12, [], f12.locals.length());
+        fi12 = fi12 + 1;
+    }
     return t;
 }
 
