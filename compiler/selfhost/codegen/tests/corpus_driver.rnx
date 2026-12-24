@@ -397,7 +397,9 @@ test fn corpusEmitsAllCases() {
         "store_array_field",
         "panic_if",
         "pop_scalar",
-        "pop_string"];
+        "pop_string",
+        "scope_inner_overwrite",
+        "defer_array"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

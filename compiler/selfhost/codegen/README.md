@@ -234,8 +234,10 @@ Object, nested-array, `Any` and other heap elements stay loud: the
 LLVM object-element replacement routes the old word through
 `rnx_release_array` as if it were an array header, and no corpus
 proof establishes that equivalence for this emitter.
-Packed F32 elements, array copies without a fresh move, and functions
-combining arrays with defers stay loud.
+Packed F32 elements and array copies without a fresh move stay
+loud. Functions combining arrays with defers admit when no defer
+body reads or writes an array or String local; defer bodies run
+before exit cleanup releases those slots, matching stock order.
 
 Array arguments and results follow the object call planners. A direct
 call may borrow an array parameter or a tracked array local; the
@@ -344,6 +346,12 @@ through Any box/unbox temp releases.
   which neither the verified forward slot iteration in
   `heap_destroy`/`rnx_release_array` nor the name-sorted scope
   releases reproduce, so the proof stays incomplete.
+  `scope_inner_overwrite` covers an inner-block assignment into an
+  outer slot (destroy order 6, 8, 6, 86 in stock); the variant
+  without the trailing alias prints counter 68 in stock, an exit
+  release order not derivable from the verified sites, and stays
+  out. `defer_array` covers arrays in a defer function whose body
+  touches no array or String local.
   `switches` uses a frame-backed enum tag in the hand-written dump so
   it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
   covers direct catches and checked-call propagation, and

@@ -135,3 +135,25 @@ fn AssertMain(): Int {
     Assert!(1 == 1, "ok");
     return 0;
 }
+
+fn ticks(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count + 1;
+    }
+    return count;
+}
+
+fn runScope(): Int {
+    let h = new Box(new Probe(1));
+    defer {
+        ticks(1);
+    }
+    let a = [10, 20];
+    return a.length + h.child.id;
+}
+
+fn ScopeMain(): Int {
+    let r = runScope();
+    return r + ticks(0) * 10;
+}

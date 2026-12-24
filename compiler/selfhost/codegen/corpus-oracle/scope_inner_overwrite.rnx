@@ -1,0 +1,39 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+
+fn make(id: Int): Probe {
+    return new Probe(id);
+}
+
+fn innerOverwrite(): Void {
+    let x = make(8);
+    let y = x;
+    let z = y;
+    if x.id > 0 {
+        y = make(6);
+        println!(y.id);
+    }
+    println!(z.id);
+    println!(y.id);
+}
+
+fn Main(): Int {
+    innerOverwrite();
+    println!(counter(0));
+    return 0;
+}

@@ -403,7 +403,11 @@ test fn spawnArrayClassificationUsesEmitterOwnershipProof() {
                 let deferReason = classifyModule(handedArrayModule(LirType.I64, [
                     Instr.ArrayNew(sp, 0, 0, 8),
                     Instr.Defer(sp, [Instr.Const(sp, 2, Lit.Int(0))])]));
-                    assert(deferReason.indexOf("array slot ownership through defers") >= 0, "array defer rejected: " + deferReason);
+                    assert(deferReason == "", "array defer without array touches admitted: " + deferReason);
+                    let deferTouch = classifyModule(handedArrayModule(LirType.I64, [
+                        Instr.ArrayNew(sp, 0, 0, 8),
+                        Instr.Defer(sp, [Instr.ArrayLen(sp, 2, 0)])]));
+                        assert(deferTouch.length() > 0, "array-touching defer rejected: " + deferTouch);
 }
 
 test fn spawnArraySignatureClassificationUsesEmitterProof() {
@@ -588,6 +592,16 @@ test fn spawnAssertKeepsCore1Seam() {
     let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
     assert(out.code == 71 && out.stdout == "" && out.stderr == "", "Assert keeps seam: " + out.code.toString() + " " + out.stderr);
     assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "Assert request keeps codegen shape");
+}
+
+test fn spawnScopeReachesLink() {
+    let dir = scratchDir("spawnscope");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "class Probe \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nclass Box \{\n    let child: Probe;\n    init(c: Probe) \{\n        this.child = c;\n    }\n}\nfn ticks(n: Int): Int \{\n    static let count: Int = 0;\n    if n != 0 \{\n        count = count + 1;\n    }\n    return count;\n}\nfn runScope(): Int \{\n    let h = new Box(new Probe(1));\n    defer \{\n        ticks(1);\n    }\n    let a = [10, 20];\n    return a.length + h.child.id;\n}\nfn Main(): Int \{\n    let r = runScope();\n    return r + ticks(0) * 10;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "scope reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "scope build emits no seam request");
 }
 
 test fn spawnNestedArrayKeepsCore1Seam() {
