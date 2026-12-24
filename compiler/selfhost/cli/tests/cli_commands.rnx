@@ -614,6 +614,16 @@ test fn spawnEnumReachesLink() {
     assert(!fs.exists(reqPath), "enum build emits no seam request");
 }
 
+test fn spawnForeignReachesLink() {
+    let dir = scratchDir("spawnforeign");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "import \{ fn abs(x: Int): Int } from native \"c\"\nfn Main(): Int \{\n    let out = 0;\n    unsafe \{\n        out = abs(0 - 7);\n    }\n    return out;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "foreign reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "foreign build emits no seam request");
+}
+
 test fn spawnNestedArrayKeepsCore1Seam() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());

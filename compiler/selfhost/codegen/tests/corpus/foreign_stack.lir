@@ -1,0 +1,64 @@
+module
+foreign 0 local=sum8 lib=c symbol=sum8 params=[i64,i64,i64,i64,i64,i64,i64,i64] ret=i64
+foreign 1 local=sum7 lib=c symbol=sum7 params=[i64,i64,i64,i64,i64,i64,i64] ret=i64
+fn 0 name=sum8 params=[i64,i64,i64,i64,i64,i64,i64,i64] sig_params=[i64,i64,i64,i64,i64,i64,i64,i64] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,i64,i64,i64,i64]
+ block 0:
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%1
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%2
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%3
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%4
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%5
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%6
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%7
+  term Ret [%0]
+fn 1 name=sum7 params=[i64,i64,i64,i64,i64,i64,i64] sig_params=[i64,i64,i64,i64,i64,i64,i64] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,i64,i64,i64]
+ block 0:
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%1
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%2
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%3
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%4
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%5
+  Arith span=0..0 op=Add kind=Int dst=%0 lhs=%0 rhs=%6
+  term Ret [%0]
+fn 2 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,str,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Int(1)
+  Const span=0..0 dst=%1 lit=Int(2)
+  Const span=0..0 dst=%2 lit=Int(3)
+  Const span=0..0 dst=%3 lit=Int(4)
+  Const span=0..0 dst=%4 lit=Int(5)
+  Const span=0..0 dst=%5 lit=Int(6)
+  Const span=0..0 dst=%6 lit=Int(7)
+  Const span=0..0 dst=%7 lit=Int(8)
+  Call span=0..0 dsts=[%8] err=- target=Foreign(c,sum8) args=[%0,%1,%2,%3,%4,%5,%6,%7]
+  Const span=0..0 dst=%9 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%8]
+  Const span=0..0 dst=%10 lit=Str("\n")
+  Const span=0..0 dst=%11 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%12 lhs=%10 rhs=%11
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%12,%9]
+  Const span=0..0 dst=%0 lit=Int(10)
+  Const span=0..0 dst=%1 lit=Int(20)
+  Const span=0..0 dst=%2 lit=Int(30)
+  Const span=0..0 dst=%3 lit=Int(40)
+  Const span=0..0 dst=%4 lit=Int(50)
+  Const span=0..0 dst=%5 lit=Int(60)
+  Const span=0..0 dst=%6 lit=Int(70)
+  Call span=0..0 dsts=[%8] err=- target=Foreign(c,sum7) args=[%0,%1,%2,%3,%4,%5,%6]
+  Const span=0..0 dst=%9 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%8]
+  Const span=0..0 dst=%10 lit=Str("\n")
+  Const span=0..0 dst=%11 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%12 lhs=%10 rhs=%11
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%12,%9]
+  Const span=0..0 dst=%8 lit=Int(0)
+  term Ret [%8]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=2,sum8=0,sum7=1}
+foreign_index={sum8=0,sum7=1}
+array_dtors={}
+specializations={}
+statics=[]
+end

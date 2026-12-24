@@ -28,6 +28,7 @@ import {
     CmpOp,
     NumKind,
     ConvertKind,
+    ForeignFn,
     CallTarget,
     CallData,
     Span,
@@ -591,8 +592,163 @@ class Emitter {
             this.deferInstr("Call(Dyn)", "M", "interface vtable dispatch is tranche 2");
             pass;
             case.Foreign(lib, sym):
-            this.deferInstr("Call(Foreign)", "M", "true C scalar types are tranche 2");
+            this.emitForeignCall(f, cd, lib, sym);
             pass;
+        }
+    }
+
+    fn emitForeignCall(f: Function, cd: CallData, lib: String, sym: String): Void {
+        if cd.err != null || cd.errSentinel >= 0 {
+            this.deferInstr("Call(Foreign throwing)", "M", "checked foreign calls are not emitted by the builder");
+            return;
+        }
+        if lib != "c" && lib != "m" {
+            this.deferInstr("Call(Foreign)", "M", "the seam link line only propagates libc and libm");
+            return;
+        }
+        if !validSymbol(sym) {
+            this.fail("E108: codegen: Foreign symbol `" + sym + "` is not a plain symbol in fn " + f.name);
+            return;
+        }
+        let decl: ForeignFn? = null;
+        let di = 0;
+        while di < this.m.foreign.length() {
+            let cand = this.m.foreign[di];
+            if cand.lib == lib && cand.symbol == sym {
+                decl = cand;
+            }
+            di = di + 1;
+        }
+        if decl == null {
+            di = 0;
+            while di < this.m.foreign.length() {
+                let cand2 = this.m.foreign[di];
+                if cand2.symbol == sym {
+                    decl = cand2;
+                }
+                di = di + 1;
+            }
+        }
+        if decl == null {
+            this.fail("E108: codegen: unknown foreign `" + sym + "` in fn " + f.name);
+            return;
+        }
+        let fdecl = decl as ForeignFn;
+        if cd.args.length() != fdecl.params.length() {
+            this.fail("E108: codegen: foreign call to `" + sym + "` argument count mismatch in fn " + f.name);
+            return;
+        }
+        let retTag = lirTypeTag(fdecl.ret);
+        let dst = cd.dsts.length() == 1? cd.dsts[0]: -1;
+        if retTag == TAG_VOID {
+            if dst >= 0 {
+                this.fail("E108: codegen: foreign void call with a result in fn " + f.name);
+                return;
+            }
+        } else if retTag != TAG_I64 && retTag != TAG_U64 && retTag != TAG_I8 && retTag != TAG_BOOL && retTag != TAG_F64 && retTag != TAG_F32 {
+            this.deferInstr("Call(Foreign)", "M", "only scalar integer and float foreign returns are proven");
+            return;
+        }
+        if dst >= 0 && (isHeapTag(lirTypeTag(this.localTy(f, dst))) || this.multiSlotTy(this.localTy(f, dst))) {
+            this.deferInstr("Call(Foreign)", "M", "heap and multi-slot foreign results are not proven");
+            return;
+        }
+        let kinds: Array<Int> = [];
+        let regs: Array<Int> = [];
+        let nStack = 0;
+        let gpIdx = 0;
+        let xmmIdx = 0;
+        let i = 0;
+        while i < cd.args.length() {
+            let want = lirTypeTag(fdecl.params[i]);
+            let localTag = lirTypeTag(this.localTy(f, cd.args[i]));
+            if want == TAG_F64 || want == TAG_F32 {
+                if xmmIdx < 8 {
+                    kinds.push(1);
+                    regs.push(xmmIdx);
+                    xmmIdx = xmmIdx + 1;
+                } else {
+                    kinds.push(2);
+                    regs.push(-1);
+                    nStack = nStack + 1;
+                }
+            } else if want == TAG_I64 || want == TAG_U64 || want == TAG_I8 || want == TAG_BOOL {
+                if localTag == TAG_F64 || localTag == TAG_F32 {
+                    this.deferInstr("Call(Foreign)", "M", "float argument for an integer foreign parameter");
+                    return;
+                }
+                if gpIdx < 6 {
+                    kinds.push(0);
+                    regs.push(gpIdx);
+                    gpIdx = gpIdx + 1;
+                } else {
+                    kinds.push(2);
+                    regs.push(-1);
+                    nStack = nStack + 1;
+                }
+            } else {
+                this.deferInstr("Call(Foreign)", "M", "only integer, bool and float foreign parameters are proven");
+                return;
+            }
+            i = i + 1;
+        }
+        let pad = nStack % 2 == 1? 8: 0;
+        if pad > 0 {
+            this.line("    sub rsp, 8");
+        }
+        i = cd.args.length() - 1;
+        while i >= 0 {
+            if kinds[i] == 2 {
+                let want2 = lirTypeTag(fdecl.params[i]);
+                if want2 == TAG_F64 || want2 == TAG_F32 {
+                    this.loadFloat(f, cd.args[i], "xmm0", want2 == TAG_F32);
+                    if want2 == TAG_F32 {
+                        this.line("    movd eax, xmm0");
+                    } else {
+                        this.line("    movq rax, xmm0");
+                    }
+                } else {
+                    this.loadSlot("rax", cd.args[i]);
+                    if want2 == TAG_I8 || want2 == TAG_BOOL {
+                        this.line("    and rax, 255");
+                    }
+                }
+                this.line("    push rax");
+            }
+            i = i - 1;
+        }
+        i = 0;
+        while i < cd.args.length() {
+            if kinds[i] == 0 {
+                let reg = gpReg(regs[i]);
+                this.loadSlot(reg, cd.args[i]);
+                let want3 = lirTypeTag(fdecl.params[i]);
+                if want3 == TAG_I8 || want3 == TAG_BOOL {
+                    this.line("    and " + reg + ", 255");
+                }
+            } else if kinds[i] == 1 {
+                let want4 = lirTypeTag(fdecl.params[i]);
+                this.loadFloat(f, cd.args[i], "xmm" + regs[i].toString(), want4 == TAG_F32);
+            }
+            i = i + 1;
+        }
+        this.line("    call " + sym);
+        if nStack > 0 || pad > 0 {
+            this.line("    add rsp, " + (nStack * 8 + pad).toString());
+        }
+        if dst >= 0 {
+            if retTag == TAG_F64 {
+                this.line("    movq rax, xmm0");
+            } else if retTag == TAG_F32 {
+                this.line("    movd eax, xmm0");
+            } else if retTag == TAG_I8 || retTag == TAG_BOOL {
+                this.line("    movzx eax, al");
+            }
+            let dstTag = lirTypeTag(this.localTy(f, dst));
+            if mixedFloatWidths(retTag, dstTag) {
+                this.convertFloatBits(dstTag == TAG_F32, "rax");
+            }
+            this.storeSlot(dst, "rax");
         }
     }
 

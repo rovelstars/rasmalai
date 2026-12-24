@@ -170,7 +170,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Call throwing Fn/Method | M | landed for plain single-slot values and fresh object results, with `BrErr` routing, including escaping `Throw` catch edges |
 | Call Value | M | landed via `rnx_closure_invoke_many` (tranche 5) |
 | Call Dyn | M | deferred (Any receivers only; LLVM rejects Dyn outright) |
-| Call Foreign | M/H | deferred |
+| Call Foreign | M/H | landed for real SysV scalar signatures from libc/libm: integer/bool/byte params in GP registers, float params in xmm registers, stack spill past six GP or eight xmm args, scalar returns zero-extended or width-adapted as LLVM does; checked foreign calls, Pointer/Any params, other native libs, and defer-body foreign calls deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
 | Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots, proven discards, String slots and Any temps; `ReleaseField` for object, String and admitted-array fields in their registered destructors; general ARC dispatch deferred |
@@ -358,6 +358,11 @@ through Any box/unbox temp releases.
   `EnumNew` with object and String payloads, extraction in switch
   arms, overwrites, and enum returns (stock counters 7, 6, 0 and
   0, 0, 0, 8, 0: boxes and payloads are not released).
+  `foreign_int`, `foreign_float`, `foreign_void` and
+  `foreign_stack` cover real SysV foreign calls (abs/labs,
+  sqrt/ldexp/pow, void srand, and eight/seven-argument calls
+  spilling to the stack; the stack callee is an internal
+  function whose prologue reads SysV locations).
   `switches` uses a frame-backed enum tag in the hand-written dump so
   it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
   covers direct catches and checked-call propagation, and

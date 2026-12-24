@@ -35,6 +35,9 @@ import {
     TAG_I8,
     TAG_BOOL,
     TAG_F64,
+    TAG_F32,
+    TAG_VOID,
+    ForeignFn,
     TAG_OBJ,
     TAG_STR,
     TAG_ARRAY,
@@ -811,7 +814,7 @@ fn heapLocal(f: Function, idx: Int): Bool {
     return isHeapTy(t as LirType);
 }
 
-fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
+fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
     switch ins {
         case.Const(_, _, _):
         return "";
@@ -1018,8 +1021,68 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
                 return "Call Value throwing in fn " + f.name;
             }
             pass;
-            case.Foreign(_, _):
-            return "Call Foreign in fn " + f.name;
+            case.Foreign(flib, fsym):
+            if inDefer {
+                return "Call Foreign in defer body in fn " + f.name;
+            }
+            if throwing {
+                return "Call Foreign throwing in fn " + f.name;
+            }
+            if flib != "c" && flib != "m" {
+                return "Call Foreign lib in fn " + f.name;
+            }
+            let fdecl: ForeignFn? = null;
+            let fdi = 0;
+            while fdi < m.foreign.length() {
+                let fcand = m.foreign[fdi];
+                if fcand.lib == flib && fcand.symbol == fsym {
+                    fdecl = fcand;
+                }
+                fdi = fdi + 1;
+            }
+            if fdecl == null {
+                fdi = 0;
+                while fdi < m.foreign.length() {
+                    let fcand2 = m.foreign[fdi];
+                    if fcand2.symbol == fsym {
+                        fdecl = fcand2;
+                    }
+                    fdi = fdi + 1;
+                }
+            }
+            if fdecl == null {
+                return "Call Foreign unknown in fn " + f.name;
+            }
+            let fd = fdecl as ForeignFn;
+            if call.args.length() != fd.params.length() {
+                return "Call Foreign arity in fn " + f.name;
+            }
+            let fret = lirTypeTag(fd.ret);
+            if fret != TAG_VOID && fret != TAG_I64 && fret != TAG_U64 && fret != TAG_I8 && fret != TAG_BOOL && fret != TAG_F64 && fret != TAG_F32 {
+                return "Call Foreign return in fn " + f.name;
+            }
+            let fai = 0;
+            while fai < call.args.length() {
+                let fwant = lirTypeTag(fd.params[fai]);
+                let faty = localTy(f, call.args[fai]);
+                if faty == null {
+                    return "Call Foreign arg in fn " + f.name;
+                }
+                let fatag = lirTypeTag(faty as LirType);
+                if fwant == TAG_F64 || fwant == TAG_F32 {
+                    if fatag == TAG_STR || fatag == TAG_OBJ || fatag == TAG_ARRAY || fatag == TAG_ENUM || fatag == TAG_CLOSURE || fatag == TAG_ANY {
+                        return "Call Foreign arg in fn " + f.name;
+                    }
+                } else if fwant == TAG_I64 || fwant == TAG_U64 || fwant == TAG_I8 || fwant == TAG_BOOL {
+                    if fatag == TAG_F64 || fatag == TAG_F32 || fatag == TAG_STR || fatag == TAG_OBJ || fatag == TAG_ARRAY || fatag == TAG_ENUM || fatag == TAG_CLOSURE {
+                        return "Call Foreign arg in fn " + f.name;
+                    }
+                } else {
+                    return "Call Foreign param in fn " + f.name;
+                }
+                fai = fai + 1;
+            }
+            pass;
         }
         let di = 0;
         while di < call.dsts.length() {
@@ -1095,7 +1158,7 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         case.Defer(_, body):
         let bi = 0;
         while bi < body.length() {
-            let br = classifyInstr(f, body[bi], true);
+            let br = classifyInstr(m, f, body[bi], true);
             if br.length() > 0 {
                 return br;
             }
@@ -1160,7 +1223,7 @@ fn classifyModuleShape(m: Module): String {
             let blk = f.blocks[bi];
             let ii = 0;
             while ii < blk.instrs.length() {
-                let reason = classifyInstr(f, blk.instrs[ii], false);
+                let reason = classifyInstr(m, f, blk.instrs[ii], false);
                 if reason.length() > 0 {
                     return reason;
                 }

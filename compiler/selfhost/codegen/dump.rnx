@@ -12,6 +12,7 @@ import {
     MethodRef,
     EnumDesc,
     VariantDesc,
+    ForeignFn,
     Function,
     Block,
     Instr,
@@ -1071,7 +1072,18 @@ class DumpParser {
                 if curBlock >= 0 {
                     this.ensureBlock(fref2, curBlock).term = this.parseTerm(t.slice(5, t.length()));
                 }
-            } else if t.startsWith("foreign ") || t.startsWith("namespace ") || t.startsWith("interface ") || t.startsWith("receipt ") || t.startsWith("missed ") || t.startsWith("perf ") {
+            } else if t.startsWith("foreign ") {
+                cur = null;
+                curBlock = -1;
+                let flocal = fieldAfter(t, "local=");
+                let flib = fieldAfter(t, "lib=");
+                let fsym = fieldAfter(t, "symbol=");
+                let fparams = this.parseTypeList(t, "params=");
+                let fret = this.parseType(fieldAfter(t, "ret="));
+                let fdesc = new ForeignFn(flocal, flib, fsym, fparams, fret);
+                this.m.foreignIndex.set(flocal, this.m.foreign.length());
+                this.m.foreign.push(fdesc);
+            } else if t.startsWith("namespace ") || t.startsWith("interface ") || t.startsWith("receipt ") || t.startsWith("missed ") || t.startsWith("perf ") {
                 cur = null;
                 curBlock = -1;
             } else if t.length() > 0 && cur != null && curBlock >= 0 && !t.startsWith("class_index=") && !t.startsWith("end") {

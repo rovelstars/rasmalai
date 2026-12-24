@@ -1,3 +1,8 @@
+import { fn abs(x: Int): Int } from native "c"
+import { fn sqrt(x: Float): Float } from native "m"
+import { fn ldexp(x: Float, n: Int): Float } from native "m"
+import { fn compressBound(sourceLen: Int): Int } from native "z"
+
 fn Main(): Int {
     let row = [2, 3];
     row.push(4);
@@ -181,4 +186,20 @@ fn describeOutcome(r: Outcome): Int {
 
 fn EnumMain(): Int {
     return describeOutcome(makeOutcome(0)) + describeOutcome(makeOutcome(1));
+}
+
+fn ForeignMain(): Int {
+    let out = 0;
+    unsafe {
+        out = abs(0 - 7) + Int(ldexp(1.5, 3)) + Int(sqrt(16.0));
+    }
+    return out;
+}
+
+fn ForeignZMain(): Int {
+    let out = 0;
+    unsafe {
+        out = compressBound(10);
+    }
+    return out;
 }

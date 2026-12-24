@@ -402,7 +402,11 @@ test fn corpusEmitsAllCases() {
         "defer_array",
         "enum_payload_obj",
         "enum_overwrite",
-        "enum_return"];
+        "enum_return",
+        "foreign_int",
+        "foreign_float",
+        "foreign_void",
+        "foreign_stack"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

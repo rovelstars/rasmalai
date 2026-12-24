@@ -1,0 +1,62 @@
+module
+foreign 0 local=sqrt lib=m symbol=sqrt params=[f64:Strict] ret=f64:Strict
+foreign 1 local=ldexp lib=m symbol=ldexp params=[f64:Strict,i64] ret=f64:Strict
+foreign 2 local=pow lib=m symbol=pow params=[f64:Strict,f64:Strict] ret=f64:Strict
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f64:Strict,f64:Strict,f64:Strict,i64,i64,str,i64,i64,i64,str,str,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Float(4611686018427387904,Strict)
+  Call span=0..0 dsts=[%1] err=- target=Foreign(m,sqrt) args=[%0]
+  Const span=0..0 dst=%2 lit=Float(4696837146684686336,Strict)
+  Arith span=0..0 op=Mul kind=Float(Strict) dst=%1 lhs=%1 rhs=%2
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Const span=0..0 dst=%4 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%3]
+  Const span=0..0 dst=%5 lit=Str("\n")
+  Const span=0..0 dst=%6 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%7 lhs=%5 rhs=%6
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%7,%4]
+  Const span=0..0 dst=%0 lit=Float(4609434218613702656,Strict)
+  Const span=0..0 dst=%8 lit=Int(3)
+  Call span=0..0 dsts=[%1] err=- target=Foreign(m,ldexp) args=[%0,%8]
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Const span=0..0 dst=%4 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%3]
+  Const span=0..0 dst=%5 lit=Str("\n")
+  Const span=0..0 dst=%6 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%7 lhs=%5 rhs=%6
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%7,%4]
+  Const span=0..0 dst=%0 lit=Float(4611686018427387904,Strict)
+  Const span=0..0 dst=%2 lit=Float(4621819117588971520,Strict)
+  Call span=0..0 dsts=[%1] err=- target=Foreign(m,pow) args=[%0,%2]
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Const span=0..0 dst=%4 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%3]
+  Const span=0..0 dst=%5 lit=Str("\n")
+  Const span=0..0 dst=%6 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%7 lhs=%5 rhs=%6
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%7,%4]
+  Const span=0..0 dst=%0 lit=Float(4625196817309499392,Strict)
+  Call span=0..0 dsts=[%1] err=- target=Foreign(m,sqrt) args=[%0]
+  Convert span=0..0 dst=%3 src=%1 kind=FloatToInt
+  Const span=0..0 dst=%0 lit=Float(4602678819172646912,Strict)
+  Const span=0..0 dst=%8 lit=Int(1)
+  Call span=0..0 dsts=[%1] err=- target=Foreign(m,ldexp) args=[%0,%8]
+  Convert span=0..0 dst=%8 src=%1 kind=FloatToInt
+  Arith span=0..0 op=Add kind=Int dst=%3 lhs=%3 rhs=%8
+  Const span=0..0 dst=%4 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%3]
+  Const span=0..0 dst=%5 lit=Str("\n")
+  Const span=0..0 dst=%6 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%7 lhs=%5 rhs=%6
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%7,%4]
+  Const span=0..0 dst=%3 lit=Int(0)
+  term Ret [%3]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=0}
+foreign_index={sqrt=0,ldexp=1,pow=2}
+array_dtors={}
+specializations={}
+statics=[]
+end

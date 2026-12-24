@@ -1,0 +1,13 @@
+import { fn sqrt(x: Float): Float } from native "m"
+import { fn ldexp(x: Float, n: Int): Float } from native "m"
+import { fn pow(x: Float, y: Float): Float } from native "m"
+
+fn Main(): Int {
+    unsafe {
+        println!(Int(sqrt(2.0) * 1000000.0));
+        println!(Int(ldexp(1.5, 3)));
+        println!(Int(pow(2.0, 10.0)));
+        println!(Int(sqrt(16.0)) + Int(ldexp(0.5, 1)));
+    }
+    return 0;
+}

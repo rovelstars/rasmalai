@@ -1,0 +1,11 @@
+import { fn abs(x: Int): Int } from native "c"
+import { fn labs(x: Int): Int } from native "c"
+
+fn Main(): Int {
+    unsafe {
+        println!(abs(0 - 42));
+        println!(labs(0 - 123456789));
+        println!(abs(7));
+    }
+    return 0;
+}
