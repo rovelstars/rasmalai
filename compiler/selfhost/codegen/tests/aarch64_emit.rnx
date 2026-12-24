@@ -13,8 +13,15 @@ import {
     ConvertKind,
     CallData,
     CallTarget,
+    ClassDesc,
+    FieldDesc,
+    MethodRef,
     Span
 } from "../../lir/lib";
+import { DumpParser } from "../dump";
+import { Map } from "@std/collections";
+import fs from "@std/fs";
+import { Env } from "@std/env";
 import {
     Arch,
     AbiTable
@@ -276,6 +283,329 @@ test fn tableValuesDriveOutput() {
     let outDefault = emitAarch64Module(floatMixModule());
     assert(containsLines(outDefault, "    mov x0, x19"), "default gp reg:\n" + outDefault.text);
     assert(outCustom.text != outDefault.text, "table change alters output");
+}
+
+fn classCWith(fields: Array<FieldDesc>, fidx: Map<String, Int>, dtor: Int): ClassDesc {
+    let methods = new Map<String, MethodRef>();
+    return new ClassDesc("C", false, [], fields, fidx, methods, null, dtor, [], null);
+}
+
+fn modWithClass(fields: Array<FieldDesc>, fidx: Map<String, Int>, dtor: Int): Module {
+    let m = new Module();
+    let cidx = new Map<String, Int>();
+    cidx.set("C", 0);
+    m.classIndex = cidx;
+    m.classes.push(classCWith(fields, fidx, dtor));
+    return m;
+}
+
+fn fieldX(): Array<FieldDesc> {
+    let fields: Array<FieldDesc> = [new FieldDesc("x", LirType.I64, false, "C")];
+    let fidx = new Map<String, Int>();
+    fidx.set("x", 0);
+    return fields;
+}
+
+fn fieldIdxMap(n: Int): Map<String, Int> {
+    let fidx = new Map<String, Int>();
+    let i = 0;
+    while i < n {
+        fidx.set("f" + i.toString(), i);
+        i = i + 1;
+    }
+    return fidx;
+}
+
+fn fieldsOf(n: Int): Array<FieldDesc> {
+    let fields: Array<FieldDesc> = [];
+    let i = 0;
+    while i < n {
+        fields.push(new FieldDesc("f" + i.toString(), LirType.I64, false, "C"));
+        i = i + 1;
+    }
+    return fields;
+}
+
+test fn objnewShapeGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 24),
+        Instr.GetField(sp(), 1, 0, 0)];
+        let locals: Array<LirType> = [LirType.Obj("C"), LirType.I64];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+        m.functions.push(mkFn("objnewfn", [], LirType.I64, locals, blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    mov w0, #24\n    mov w1, #8\n    bl rnx_alloc\n    str x0, [x29, #-8]\n    mov w2, #1\n    str w2, [x0]\n    str wzr, [x0, #4]\n    mov w2, #1\n    str x2, [x0, #8]\n    str wzr, [x0, #16]\n    ldr x0, [x29, #-8]\n    mov w1, #3\n    mov x2, xzr\n    mov w3, #24\n    bl rnx_heap_track"), "objnew alloc+header+track:\n" + out.text);
+}
+
+test fn objnewBigSizeMovkGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [Instr.ObjNew(sp(), 0, 0, 70000)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
+    m.functions.push(mkFn("bigobj", [], LirType.I64, [LirType.Obj("C")], blocks));
+    let out = emitAarch64Module(m);
+    assert(out.ok, "emit ok: " + out.error);
+    assert(containsLines(out, "    movz w0, #4464\n    movk w0, #1, lsl #16\n    mov w1, #8\n    bl rnx_alloc"), "big size movk chain:\n" + out.text);
+}
+
+test fn objnewDtorSymbolGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), 1);
+    let instrs: Array<Instr> = [Instr.ObjNew(sp(), 0, 0, 24)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
+    m.functions.push(mkFn("dtorholder", [], LirType.I64, [LirType.Obj("C")], blocks));
+    m.functions.push(mkFn("cDtor", [LirType.Obj("C")], LirType.Void, [], [new Block([], Terminator.Ret([]))]));
+    let out = emitAarch64Module(m);
+    assert(out.ok, "emit ok: " + out.error);
+    assert(containsLines(out, "    adrp x2, cDtor\n    add x2, x2, :lo12:cDtor\n    mov w3, #24\n    bl rnx_heap_track"), "dtor symbol addressing:\n" + out.text);
+}
+
+test fn getfieldScalarNullGuardGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 24),
+        Instr.GetField(sp(), 1, 0, 0)];
+        let locals: Array<LirType> = [LirType.Obj("C"), LirType.I64];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+        m.functions.push(mkFn("getter", [], LirType.I64, locals, blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x9, [x29, #-8]\n    cbz x9, .Lnz0_0\n    add x10, x9, #16\n    ldr x0, [x10]\n    str x0, [x29, #-16]"), "null-guarded field load:\n" + out.text);
+        assert(containsLines(out, ".Lnz0_0:\n    brk #0"), "trap block:\n" + out.text);
+}
+
+test fn getfieldLargeOffsetTwoAddGolden() {
+    let m = modWithClass(fieldsOf(601), fieldIdxMap(601), -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 16 + 600 * 8 + 8),
+        Instr.GetField(sp(), 1, 0, 600)];
+        let locals: Array<LirType> = [LirType.Obj("C"), LirType.I64];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+        m.functions.push(mkFn("largegetter", [], LirType.I64, locals, blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    add x10, x9, #2048\n    add x10, x10, #2768\n    ldr x0, [x10]"), "two-add field addressing (off 4816):\n" + out.text);
+}
+
+test fn getfieldAnyRetainGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 24),
+        Instr.GetField(sp(), 1, 0, 0)];
+        let locals: Array<LirType> = [LirType.Obj("C"), LirType.Any];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+        m.functions.push(mkFn("anygetter", [], LirType.Any, locals, blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    mov x0, x0\n    bl rnx_any_retain"), "any field load retains:\n" + out.text);
+}
+
+test fn getfieldStrRetainGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 24),
+        Instr.GetField(sp(), 1, 0, 0)];
+        let locals: Array<LirType> = [LirType.Obj("C"), LirType.Str];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+        m.functions.push(mkFn("strgetter", [], LirType.Str, locals, blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    str x0, [x29, #-16]\n    ldr x0, [x29, #-16]\n    bl rnx_retain"), "string field load retains:\n" + out.text);
+}
+
+test fn setfieldScalarGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 24),
+        constInstr(1, 9),
+        Instr.SetField(sp(), 0, 0, 1),
+        Instr.GetField(sp(), 1, 0, 0)];
+        let locals: Array<LirType> = [LirType.Obj("C"), LirType.I64];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+        m.functions.push(mkFn("setter", [], LirType.I64, locals, blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x9, [x29, #-8]\n    cbz x9, .Lnz0_0\n    add x10, x9, #16\n    ldr x0, [x29, #-16]\n    str x0, [x10]"), "null-guarded field store:\n" + out.text);
+}
+
+test fn setfieldHeapStoreGolden() {
+    let fields: Array<FieldDesc> = [new FieldDesc("child", LirType.Obj("C"), false, "C")];
+    let fidx = new Map<String, Int>();
+    fidx.set("child", 0);
+    let m = modWithClass(fields, fidx, -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 24),
+        Instr.ObjNew(sp(), 1, 0, 24),
+        Instr.SetField(sp(), 0, 0, 1)];
+        let locals: Array<LirType> = [LirType.Obj("C"), LirType.Obj("C")];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
+        m.functions.push(mkFn("heapsetter", [], LirType.I64, locals, blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-16]\n    bl rnx_retain\n    ldr x11, [x29, #-16]\n    ldr x12, [x10]\n    str x11, [x10]\n    mov x0, x12\n    mov w1, #24\n    mov x2, xzr\n    bl rnx_release"), "heap field store retains value and releases old:\n" + out.text);
+}
+
+test fn retainNullShapeGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 24),
+        Instr.Retain(sp(), 0, false)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
+        m.functions.push(mkFn("retainer", [], LirType.I64, [LirType.Obj("C")], blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-8]\n    bl rnx_retain"), "retain shape:\n" + out.text);
+}
+
+test fn releaseOwnedGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 24),
+        Instr.Release(sp(), 0, false)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([]))];
+        m.functions.push(mkFn("releaser", [], LirType.I64, [LirType.Obj("C")], blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-8]\n    str xzr, [x29, #-8]\n    bl rnx_any_release"), "owned release zeroes slot:\n" + out.text);
+}
+
+test fn releaseAnyNoLocalGolden() {
+    let m = new Module();
+    let instrs: Array<Instr> = [Instr.Release(sp(), 0, false)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([]))];
+    m.functions.push(mkFn("anyrelease", [], LirType.I64, [LirType.Any], blocks));
+    let out = emitAarch64Module(m);
+    assert(out.ok, "emit ok: " + out.error);
+    assert(containsLines(out, "    ldr x0, [x29, #-8]\n    str xzr, [x29, #-8]\n    bl rnx_any_release"), "any release without local:\n" + out.text);
+}
+
+test fn releaseAsUnownedLoudGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [Instr.ReleaseAs(sp(), 0, 0, false)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([]))];
+    m.functions.push(mkFn("asreleaser", [], LirType.I64, [LirType.Obj("C")], blocks));
+    let out = emitAarch64Module(m);
+    assert(!out.ok && containsText(out.error, "release-as"), "loud release-as error: " + out.error);
+}
+
+test fn objnewOverwriteReleasesOldGolden() {
+    let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
+    let instrs: Array<Instr> = [
+        Instr.ObjNew(sp(), 0, 0, 24),
+        Instr.ObjNew(sp(), 0, 0, 24)];
+        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
+        m.functions.push(mkFn("overwriter", [], LirType.I64, [LirType.Obj("C")], blocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    bl rnx_any_release\n    mov w0, #24\n    mov w1, #8\n    bl rnx_alloc"), "overwrite releases old before re-alloc:\n" + out.text);
+}
+
+test fn throwIntGolden() {
+    let m = new Module();
+    let instrs: Array<Instr> = [constInstr(0, 7)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Throw(sp(), 0, null))];
+    let noFeatures: Array<String> = [];
+    m.functions.push(new Function("toss", [], [], LirType.I64, false, false, false, true, false, noFeatures, false, "", 0, null, [LirType.I64], blocks));
+    let out = emitAarch64Module(m);
+    assert(out.ok, "emit ok: " + out.error);
+    assert(containsLines(out, "    ldr x0, [x29, #-8]\n    bl rnx_int_to_str\n    str x0, [sp, #-16]!\n    ldr x0, [sp], #16\n    bl rnx_error_set\n    mov x0, xzr\n    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret"), "uncaught int throw:\n" + out.text);
+}
+
+test fn throwCaughtBrErrGolden() {
+    let m = new Module();
+    let noFeatures: Array<String> = [];
+    let throwerBlocks: Array<Block> = [new Block([constInstr(0, 9)], Terminator.Throw(sp(), 0, null))];
+    m.functions.push(new Function("thrower", [], [], LirType.I64, true, false, false, true, false, noFeatures, false, "", 0, null, [LirType.I64], throwerBlocks));
+    let mainInstrs: Array<Instr> = [Instr.Call(new CallData(sp(), [0], 1, CallTarget.Fn(0), []))];
+    let mainBlocks: Array<Block> = [
+        new Block(mainInstrs, Terminator.BrErr(sp(), 1, 1, 2, 2, 0)),
+        new Block([], Terminator.Ret([0])),
+        new Block([], Terminator.Ret([0]))];
+        m.functions.push(new Function("catchmain", [], [], LirType.I64, false, false, false, true, false, noFeatures, false, "", 0, null, [LirType.I64, LirType.I64, LirType.Error], mainBlocks));
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    bl thrower\n    str x0, [x29, #-8]\n    mov x19, x0\n    bl rnx_error_take\n    str x0, [sp, #-16]!\n    ldr x0, [sp], #16\n    str x0, [sp, #-16]!\n    ldr x0, [x29, #-24]\n    bl rnx_error_release\n    str xzr, [x29, #-24]\n    ldr x0, [sp], #16\n    str x0, [x29, #-24]\n    cbnz x0, .Lbb1\n    b .Lbb2"), "checked call + BrErr catch:\n" + out.text);
+}
+
+fn containsText(haystack: String, needle: String): Bool {
+    let n = haystack.length();
+    let m = needle.length();
+    let i = 0;
+    while i + m <= n {
+        if haystack.slice(i, i + m) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn corpusDir(): String {
+    let pwd = Env.get("PWD");
+    let candidates: Array<String> = [
+        "tests/corpus",
+        "compiler/selfhost/codegen/tests/corpus",
+        "codegen/tests/corpus",
+        pwd + "/codegen/tests/corpus",
+        pwd + "/tests/corpus"];
+        let i = 0;
+        while i < candidates.length() {
+            if fs.exists(candidates[i] + "/args89.lir") {
+                return candidates[i];
+            }
+            i = i + 1;
+        }
+    assert(false, "corpus directory not found from PWD " + pwd);
+    return "tests/corpus";
+}
+
+test fn corpusAarch64InProcessRun() {
+    let dir = corpusDir();
+    let listing = fs.readDir(dir);
+    switch listing {
+        case.Ok(entries):
+        let okN = 0;
+        let total = 0;
+        let failed: Array<String> = [];
+        let ei = 0;
+        while ei < entries.length() {
+            let entry = entries[ei];
+            let n = entry.length();
+            if n > 4 && entry.slice(n - 4, n) == ".lir" {
+                total = total + 1;
+                let base = entry.slice(0, n - 4);
+                let readR = fs.readText(dir + "/" + entry);
+                switch readR {
+                    case.Ok(text):
+                    let parsed = new DumpParser().run(text);
+                    switch parsed {
+                        case.Ok(m):
+                        let out = emitAarch64Module(m);
+                        if out.ok {
+                            okN = okN + 1;
+                        } else {
+                            failed.push(base + ": " + out.error);
+                        }
+                        pass;
+                        case.Err(e):
+                        failed.push(base + ": parse " + e);
+                        pass;
+                    }
+                    pass;
+                    case.Err(e):
+                    failed.push(base + ": read " + e);
+                    pass;
+                }
+            }
+            ei = ei + 1;
+        }
+        println!("corpus census: " + okN.toString() + " of " + total.toString() + " emitted");
+        assert(okN == 99, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
+        pass;
+        case.Err(e):
+        assert(false, "corpus readDir failed: " + e);
+        pass;
+    }
 }
 
 fn containsLines(out: A64Out, want: String): Bool {

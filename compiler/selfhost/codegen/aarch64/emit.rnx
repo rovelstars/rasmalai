@@ -37,15 +37,30 @@ import {
     CmpOp,
     NumKind,
     ConvertKind,
+    ClassDesc,
+    CatchBinding,
     lirTypeTag,
     instrTag,
+    instrDsts,
+    releaseOldSites,
     callDataOf,
+    objNameOf,
+    innerOf,
     TAG_F64,
     TAG_F32,
     TAG_I8,
     TAG_VEC4F,
     TAG_VEC4I,
-    TAG_TUPLE
+    TAG_TUPLE,
+    TAG_OBJ,
+    TAG_ENUM,
+    TAG_STR,
+    TAG_ARRAY,
+    TAG_ANY,
+    TAG_ERROR,
+    TAG_I64,
+    TAG_U64,
+    TAG_BOOL
 } from "../../lir/lib";
 import {
     Arch,
@@ -89,6 +104,37 @@ fn a64ImmChunks(v: Int): Array<Int> {
     return chunks;
 }
 
+fn a64HasInt(list: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < list.length() {
+        if list[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn a64Utf8Bytes(s: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < s.length() {
+        let cp = s.charCodeAt(i);
+        if cp < 128 {
+            out.push(cp);
+        } else if cp < 2048 {
+            out.push(192 + cp / 64);
+            out.push(128 + cp % 64);
+        } else {
+            out.push(224 + cp / 4096);
+            out.push(128 + (cp / 64) % 64);
+            out.push(128 + cp % 64);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 fn a64CondFor(op: CmpOp, isUInt: Bool): String {
     let scond: Array<String> = ["eq", "ne", "lt", "le", "gt", "ge"];
     let ucond: Array<String> = ["eq", "ne", "lo", "ls", "hi", "hs"];
@@ -126,6 +172,12 @@ class A64Emitter {
     let frame: Int;
     let hasCall: Bool;
     let trapQueue: Array<String>;
+    let objectDrops: Array<Int>;
+    let strings: Array<String>;
+    let errorBinds: Array<Int>;
+    let deferBodies: Array<Array<Instr>>;
+    let deferId: Int;
+    let deferRun: Int;
 
     init(table: AbiTable, module: Module) {
         this.table = table;
@@ -140,6 +192,12 @@ class A64Emitter {
         this.frame = 0;
         this.hasCall = false;
         this.trapQueue = [];
+        this.objectDrops = [];
+        this.strings = [];
+        this.errorBinds = [];
+        this.deferBodies = [];
+        this.deferId = 0;
+        this.deferRun = 0;
     }
 
     fn line(s: String): Void {
@@ -300,10 +358,24 @@ class A64Emitter {
             this.line("    mov x9, xzr");
             pass;
             case.Float(v, k):
-            this.fail("aarch64 emitter A2a: float literal const needs a literal pool (not in subset)");
+            let bits = v.toBits();
+            if lirTypeTag(this.localTy(f, dst)) == TAG_F32 {
+                bits = Float32(v).toBits();
+            }
+            let bchunks = a64ImmChunks(bits);
+            this.line("    movz x9, #" + bchunks[0].toString());
+            let bc = 1;
+            while bc < 4 {
+                if bchunks[bc] != 0 {
+                    this.line("    movk x9, #" + bchunks[bc].toString() + ", lsl #" + (bc * 16).toString());
+                }
+                bc = bc + 1;
+            }
             pass;
             case.Str(s):
-            this.fail("aarch64 emitter A2a: string literal const needs a data section (not in subset)");
+            let sidx = this.strIdx(s);
+            this.line("    adrp x9, .Lstr_" + sidx.toString());
+            this.line("    add x9, x9, :lo12:.Lstr_" + sidx.toString());
             pass;
         }
         this.storeGp(f, dst, "x9");
@@ -470,6 +542,7 @@ class A64Emitter {
 
     fn emitCall(f: Function, cd: CallData): Void {
         let name = "";
+        let foreignRet: LirType? = null;
         switch cd.target {
             case.Fn(id):
             if id >= 0 && id < this.module.functions.length() {
@@ -492,10 +565,21 @@ class A64Emitter {
             this.fail("aarch64 emitter A2a: indirect value call not in subset");
             pass;
             case.Builtin(n):
-            this.fail("aarch64 emitter A2a: builtin call (" + n + ") not in subset");
+            name = n;
             pass;
             case.Foreign(lib, sym):
-            this.fail("aarch64 emitter A2a: foreign call (" + lib + ":" + sym + ") not in subset");
+            let di = 0;
+            while di < this.module.foreign.length() {
+                let cand = this.module.foreign[di];
+                if cand.lib == lib && cand.symbol == sym {
+                    foreignRet = cand.ret;
+                }
+                di = di + 1;
+            }
+            if foreignRet == null {
+                this.fail("aarch64 emitter A2b: unknown foreign `" + sym + "` in fn " + f.name);
+            }
+            name = sym;
             pass;
         }
         if !this.ok {
@@ -541,6 +625,8 @@ class A64Emitter {
             }
             if tid >= 0 && tid < this.module.functions.length() {
                 retTy = this.module.functions[tid].ret;
+            } else if foreignRet != null {
+                retTy = foreignRet as LirType;
             }
             let retTag = lirTypeTag(retTy);
             if retTag == TAG_F64 {
@@ -549,6 +635,9 @@ class A64Emitter {
                 this.line("    str s0, [x29, #-" + this.slotOff(dst).toString() + "]");
             } else {
                 this.storeGp(f, dst, "x0");
+            }
+            if cd.err == null && this.freshObjectResult(f, cd) && !this.ownsObjectLocal(dst) {
+                this.noteObjectDrop(dst);
             }
         }
     }
@@ -592,18 +681,624 @@ class A64Emitter {
         }
     }
 
+    fn ownsObjectLocal(localId: Int): Bool {
+        let i = 0;
+        while i < this.objectDrops.length() {
+            if this.objectDrops[i] == localId {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn noteObjectDrop(localId: Int): Void {
+        if !this.ownsObjectLocal(localId) {
+            this.objectDrops.push(localId);
+        }
+    }
+
+    fn strIdx(text: String): Int {
+        let i = 0;
+        while i < this.strings.length() {
+            if this.strings[i] == text {
+                return i;
+            }
+            i = i + 1;
+        }
+        this.strings.push(text);
+        return this.strings.length() - 1;
+    }
+
+    fn classDescOf(klass: Int): ClassDesc? {
+        if klass < 0 || klass >= this.module.classes.length() {
+            return null;
+        }
+        return this.module.classes[klass];
+    }
+
+    fn classDtorId(d: ClassDesc): Int {
+        if d.dtorSentinel >= 0 {
+            return d.dtorSentinel;
+        }
+        if d.dtor == null {
+            return -1;
+        }
+        return d.dtor as Int;
+    }
+
+    fn classOfLocal(f: Function, n: Int, what: String): ClassDesc? {
+        let ty = this.localTy(f, n);
+        if lirTypeTag(ty) != TAG_OBJ {
+            this.fail("aarch64 emitter A2b: " + what + " on non-object local in fn " + f.name);
+            return null;
+        }
+        let name = objNameOf(ty);
+        if !this.module.classIndex.has(name) {
+            this.fail("aarch64 emitter A2b: " + what + " on unknown class `" + name + "` in fn " + f.name);
+            return null;
+        }
+        let ci = this.module.classIndex.get(name) as Int;
+        if ci < 0 || ci >= this.module.classes.length() {
+            this.fail("aarch64 emitter A2b: " + what + " class index out of range in fn " + f.name);
+            return null;
+        }
+        return this.module.classes[ci];
+    }
+
+    fn emitTrapNullA64(msg: String): String {
+        let label = ".Lnz" + this.curFn.toString() + "_" + this.trapN.toString();
+        this.trapN = this.trapN + 1;
+        this.trapQueue.push(label);
+        this.line("    cbz x9, " + label);
+        return label;
+    }
+
+    fn emitFieldAddr(f: Function, objReg: String, field: Int): Void {
+        let off = 16 + field * 8;
+        if off <= 4095 {
+            if objReg != "x10" {
+                this.line("    add x10, " + objReg + ", #" + off.toString());
+            }
+            return;
+        }
+        if off <= 6143 {
+            this.line("    add x10, " + objReg + ", #2048");
+            this.line("    add x10, x10, #" + (off - 2048).toString());
+            return;
+        }
+        this.fail("aarch64 emitter A2b: field offset " + off.toString() + " beyond the two-add addressing range");
+    }
+
+    fn retainObjectLocal(f: Function, localId: Int): Void {
+        this.loadGp(f, "x0", localId);
+        this.line("    bl rnx_retain");
+    }
+
+    fn arrayElemWidthA64(inner: LirType): Int {
+        let itag = lirTypeTag(inner);
+        if itag == TAG_F32 || itag == TAG_I8 {
+            return 4;
+        }
+        return 8;
+    }
+
+    fn releaseObjectLocal(f: Function, localId: Int): Void {
+        let ty = this.localTy(f, localId);
+        if lirTypeTag(ty) == TAG_ARRAY {
+            let inner = innerOf(ty);
+            let itag = lirTypeTag(inner);
+            if itag == TAG_ARRAY {
+                this.fail("aarch64 emitter A2b: nested array release deferred");
+                return;
+            }
+            if itag == TAG_OBJ {
+                this.loadGp(f, "x0", localId);
+                this.line("    str xzr, [x29, #-" + this.slotOff(localId).toString() + "]");
+                this.line("    mov w1, #" + this.arrayElemWidthA64(inner).toString());
+                this.line("    adrp x2, rnx_any_release");
+                this.line("    add x2, x2, :lo12:rnx_any_release");
+                this.line("    bl rnx_release_array");
+                return;
+            }
+        }
+        this.loadGp(f, "x0", localId);
+        this.line("    str xzr, [x29, #-" + this.slotOff(localId).toString() + "]");
+        this.line("    bl rnx_any_release");
+    }
+
+    fn emitFieldObjectReleaseA64(ty: LirType): Void {
+        let tag = lirTypeTag(ty);
+        if tag == TAG_STR {
+            this.line("    bl rnx_release_str");
+            return;
+        }
+        if tag == TAG_ARRAY {
+            let itag = lirTypeTag(innerOf(ty));
+            if itag == TAG_I64 || itag == TAG_U64 || itag == TAG_I8 || itag == TAG_F64 || itag == TAG_F32 || itag == TAG_BOOL || itag == TAG_STR {
+                this.line("    bl rnx_any_release");
+            } else {
+                this.fail("aarch64 emitter A2b: array field release requires scalar or String elements");
+            }
+            return;
+        }
+        if tag == TAG_ANY || tag == TAG_OBJ {
+            let name = "";
+            if tag == TAG_OBJ {
+                name = objNameOf(ty);
+            }
+            if tag == TAG_ANY || !this.module.classIndex.has(name) {
+                this.line("    bl rnx_any_release");
+                return;
+            }
+            let ci = this.module.classIndex.get(name) as Int;
+            let desc = this.classDescOf(ci);
+            if desc == null {
+                this.fail("aarch64 emitter A2b: ReleaseField class index out of range");
+                return;
+            }
+            let d = desc as ClassDesc;
+            let dtor = this.classDtorId(d);
+            if dtor >= this.module.functions.length() {
+                this.fail("aarch64 emitter A2b: ReleaseField destructor out of range on class " + d.name);
+                return;
+            }
+            this.line("    mov w1, #" + (16 + d.fields.length() * 8).toString());
+            if dtor < 0 {
+                this.line("    mov x2, xzr");
+            } else {
+                let sym = this.module.functions[dtor].name;
+                this.line("    adrp x2, " + sym);
+                this.line("    add x2, x2, :lo12:" + sym);
+            }
+            this.line("    bl rnx_release");
+            return;
+        }
+    }
+
+    fn emitObjNew(f: Function, dst: Int, klass: Int, size: Int): Void {
+        if size < 16 {
+            this.fail("aarch64 emitter A2b: ObjNew size " + size.toString() + " below header size");
+            return;
+        }
+        if this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(f, dst);
+        }
+        if size < 4096 {
+            this.line("    mov w0, #" + size.toString());
+        } else {
+            let chunks = a64ImmChunks(size);
+            this.line("    movz w0, #" + chunks[0].toString());
+            let ci = 1;
+            while ci < 4 {
+                if chunks[ci] != 0 {
+                    this.line("    movk w0, #" + chunks[ci].toString() + ", lsl #" + (ci * 16).toString());
+                }
+                ci = ci + 1;
+            }
+        }
+        this.line("    mov w1, #8");
+        this.line("    bl rnx_alloc");
+        this.storeGp(f, dst, "x0");
+        this.line("    mov w2, #1");
+        this.line("    str w2, [x0]");
+        this.line("    str wzr, [x0, #4]");
+        this.line("    mov w2, #" + (klass + 1).toString());
+        this.line("    str x2, [x0, #8]");
+        let o = 16;
+        while o < size {
+            this.line("    str wzr, [x0, #" + o.toString() + "]");
+            o = o + 8;
+        }
+        let desc = this.classDescOf(klass);
+        if desc != null {
+            this.loadGp(f, "x0", dst);
+            this.line("    mov w1, #3");
+            let d = desc as ClassDesc;
+            let dtor = this.classDtorId(d);
+            if dtor >= this.module.functions.length() {
+                this.fail("aarch64 emitter A2b: ObjNew destructor out of range on class " + d.name);
+                return;
+            }
+            if dtor >= 0 {
+                let sym = this.module.functions[dtor].name;
+                this.line("    adrp x2, " + sym);
+                this.line("    add x2, x2, :lo12:" + sym);
+            } else {
+                this.line("    mov x2, xzr");
+            }
+            this.line("    mov w3, #" + size.toString());
+            this.line("    bl rnx_heap_track");
+        }
+        if lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && desc != null {
+            this.noteObjectDrop(dst);
+        }
+    }
+
+    fn fieldIndexOf(desc: ClassDesc, fieldName: String, what: String): Int {
+        if !desc.fieldIndex.has(fieldName) {
+            this.fail("aarch64 emitter A2b: " + what + " unknown field `" + fieldName + "` on class " + desc.name);
+            return -1;
+        }
+        return desc.fieldIndex.get(fieldName) as Int;
+    }
+
+    fn emitGetField(f: Function, dst: Int, obj: Int, field: Int): Void {
+        let dtag = lirTypeTag(this.localTy(f, dst));
+        if (dtag == TAG_OBJ || dtag == TAG_ENUM) && this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(f, dst);
+        }
+        this.loadGp(f, "x9", obj);
+        this.emitTrapNullA64("field of null");
+        this.emitFieldAddr(f, "x9", field);
+        this.line("    ldr x0, [x10]");
+        this.storeGp(f, dst, "x0");
+        if dtag == TAG_ANY {
+            this.line("    mov x0, x0");
+            this.line("    bl rnx_any_retain");
+        } else if dtag == TAG_STR || dtag == TAG_ARRAY {
+            this.retainObjectLocal(f, dst);
+        } else if dtag == TAG_OBJ || dtag == TAG_ENUM {
+            if !this.ownsObjectLocal(dst) {
+                this.noteObjectDrop(dst);
+            }
+        }
+    }
+
+    fn emitSetField(f: Function, obj: Int, field: Int, value: Int): Void {
+        let desc = this.classOfLocal(f, obj, "SetField");
+        if desc == null {
+            return;
+        }
+        let d = desc as ClassDesc;
+        if field < 0 || field >= d.fields.length() {
+            this.fail("aarch64 emitter A2b: SetField bad field index on class " + d.name);
+            return;
+        }
+        let ftag = lirTypeTag(d.fields[field].ty);
+        this.loadGp(f, "x9", obj);
+        this.emitTrapNullA64("field-set on null");
+        this.emitFieldAddr(f, "x9", field);
+        if ftag == TAG_OBJ || ftag == TAG_ENUM || ftag == TAG_STR || ftag == TAG_ARRAY || ftag == TAG_ANY {
+            this.retainObjectLocal(f, value);
+            this.loadGp(f, "x11", value);
+            this.ldrFieldOld();
+            this.line("    str x11, [x10]");
+            this.line("    mov x0, x12");
+            this.emitFieldObjectReleaseA64(d.fields[field].ty);
+            return;
+        }
+        this.loadGp(f, "x0", value);
+        this.line("    str x0, [x10]");
+    }
+
+    fn ldrFieldOld(): Void {
+        this.line("    ldr x12, [x10]");
+    }
+
+    fn emitRelease(f: Function, obj: Int, local: Bool): Void {
+        if this.ownsObjectLocal(obj) {
+            this.releaseObjectLocal(f, obj);
+            return;
+        }
+        let tag = lirTypeTag(this.localTy(f, obj));
+        if !local && tag == TAG_ANY {
+            this.loadGp(f, "x0", obj);
+            this.line("    str xzr, [x29, #-" + this.slotOff(obj).toString() + "]");
+            this.line("    bl rnx_any_release");
+            return;
+        }
+        if !local && (tag == TAG_OBJ || tag == TAG_ENUM) && this.slotHasWrite(f, obj) {
+            this.releaseObjectLocal(f, obj);
+            return;
+        }
+        if !local && tag == TAG_STR {
+            this.fail("aarch64 emitter A2b: string-array slot release dispatch deferred (A2c)");
+            return;
+        }
+        if tag == TAG_ARRAY {
+            this.fail("aarch64 emitter A2b: array release deferred (A2c)");
+            return;
+        }
+        this.fail("aarch64 emitter A2b: Release on unowned or borrowed slot needs the fact-consuming arcPlans planner (A2c)");
+        return;
+    }
+
+    fn emitRetain(f: Function, obj: Int, local: Bool): Void {
+        this.retainObjectLocal(f, obj);
+    }
+
+    fn emitReleaseField(f: Function, obj: Int, field: Int, local: Bool): Void {
+        let desc = this.classOfLocal(f, obj, "ReleaseField");
+        if desc == null {
+            return;
+        }
+        let d = desc as ClassDesc;
+        if field < 0 || field >= d.fields.length() {
+            this.fail("aarch64 emitter A2b: ReleaseField bad field index on class " + d.name);
+            return;
+        }
+        let ftag = lirTypeTag(d.fields[field].ty);
+        this.loadGp(f, "x9", obj);
+        this.emitTrapNullA64("release field of null");
+        this.emitFieldAddr(f, "x9", field);
+        this.line("    ldr x0, [x10]");
+        this.line("    str xzr, [x10]");
+        this.emitFieldObjectReleaseA64(d.fields[field].ty);
+    }
+
+    fn slotHasWrite(f: Function, slotId: Int): Bool {
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[ii], dsts);
+                if a64HasInt(dsts, slotId) {
+                    return true;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        return false;
+    }
+
+    fn freshObjectResult(f: Function, cd: CallData): Bool {
+        let callee = -1;
+        switch cd.target {
+            case.Fn(id):
+            callee = id as Int;
+            pass;
+            case.Method(_, id):
+            callee = id as Int;
+            pass;
+            case.Dyn(_, m):
+            pass;
+            case.Value(_):
+            pass;
+            case.Builtin(n):
+            pass;
+            case.Foreign(lib, sym):
+            pass;
+        }
+        if callee < 0 || callee >= this.module.functions.length() {
+            return false;
+        }
+        let target = this.module.functions[callee];
+        let rtag = lirTypeTag(target.ret);
+        if rtag != TAG_OBJ && rtag != TAG_ENUM {
+            return false;
+        }
+        let facts = releaseOldSites(this.module, f, [], f.locals.length());
+        return callee < facts.fresh.length() && facts.fresh[callee];
+    }
+
+    fn emitReleaseAs(f: Function, obj: Int, klass: Int, local: Bool): Void {
+        if !local && (this.ownsObjectLocal(obj) || this.slotHasWrite(f, obj)) {
+            this.releaseObjectLocal(f, obj);
+            return;
+        }
+        this.fail("aarch64 emitter A2b: release-as requires an owned or written slot and local=false");
+    }
+
+    fn ownsErrorBind(localId: Int): Bool {
+        let i = 0;
+        while i < this.errorBinds.length() {
+            if this.errorBinds[i] == localId {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn releaseErrorBind(localId: Int): Void {
+        let f = this.module.functions[this.curFn];
+        this.loadGp(f, "x0", localId);
+        this.line("    bl rnx_error_release");
+        this.line("    str xzr, [x29, #-" + this.slotOff(localId).toString() + "]");
+    }
+
+    fn replaceErrorBind(localId: Int): Void {
+        this.line("    str x0, [sp, #-16]!");
+        this.releaseErrorBind(localId);
+        this.line("    ldr x0, [sp], #16");
+        this.storeGp(this.module.functions[this.curFn], localId, "x0");
+    }
+
+    fn noteErrorBind(f: Function, bind: Int): Void {
+        if bind < 0 || bind >= f.locals.length() {
+            return;
+        }
+        if bind < f.params.length() || lirTypeTag(this.localTy(f, bind)) != TAG_ERROR {
+            this.fail("aarch64 emitter A2b: catch bind must be a non-parameter Error local");
+            return;
+        }
+        if !this.ownsErrorBind(bind) {
+            this.errorBinds.push(bind);
+        }
+    }
+
+    fn emitExitCleanupA64(keep: Int): Void {
+        let f = this.module.functions[this.curFn];
+        let i = 0;
+        while i < this.errorBinds.length() {
+            let bind = this.errorBinds[i];
+            if bind != keep {
+                this.releaseErrorBind(bind);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < this.objectDrops.length() {
+            let obj = this.objectDrops[i];
+            if obj != keep {
+                this.releaseObjectLocal(f, obj);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn emitEpilogue(f: Function): Void {
+        if this.pin19 {
+            this.line("    ldp x19, x20, [x29]");
+            this.line("    mov sp, x29");
+            this.line("    add sp, sp, #16");
+        } else {
+            this.line("    mov sp, x29");
+        }
+        this.line("    ldp x29, x30, [sp], #16");
+        this.line("    ret");
+    }
+
+    fn emitRunDefers(f: Function, keep: Int): Void {
+        if keep < 0 {
+            this.fail("aarch64 emitter A2b: negative defer depth");
+            return;
+        }
+        if this.deferBodies.length() == 0 {
+            return;
+        }
+        let prefix = ".Ldr" + this.curFn.toString() + "_" + this.deferRun.toString();
+        this.deferRun = this.deferRun + 1;
+        this.line(prefix + ":");
+        this.line("    bl rnx_defer_len");
+        let bound = f.locals.length() + keep;
+        if bound < 4096 {
+            this.line("    mov w1, #" + bound.toString());
+        } else {
+            let chunks = a64ImmChunks(bound);
+            this.line("    movz w1, #" + chunks[0].toString());
+            let ci = 1;
+            while ci < 4 {
+                if chunks[ci] != 0 {
+                    this.line("    movk w1, #" + chunks[ci].toString() + ", lsl #" + (ci * 16).toString());
+                }
+                ci = ci + 1;
+            }
+        }
+        this.line("    cmp x0, x1");
+        this.line("    b.hi " + prefix + "_body");
+        this.line("    b " + prefix + "_done");
+        this.line(prefix + "_body:");
+        this.line("    bl rnx_defer_pop");
+        this.line("    bl .Ldisp" + this.curFn.toString());
+        this.line("    b " + prefix);
+        this.line(prefix + "_done:");
+    }
+
+    fn emitDeferDispatch(f: Function): Void {
+        if this.deferBodies.length() == 0 {
+            return;
+        }
+        let prefix = ".Ldisp" + this.curFn.toString();
+        let i = 0;
+        while i < this.deferBodies.length() {
+            this.line("    cmp x0, #" + i.toString());
+            this.line("    b.eq " + prefix + "_do" + i.toString());
+            i = i + 1;
+        }
+        this.line("    brk #0");
+        i = 0;
+        while i < this.deferBodies.length() {
+            this.line(prefix + "_do" + i.toString() + ":");
+            let body = this.deferBodies[i];
+            let j = 0;
+            while j < body.length() {
+                this.emitInstr(f, body[j]);
+                j = j + 1;
+            }
+            this.line("    ret");
+            i = i + 1;
+        }
+    }
+
+    fn emitThrow(f: Function, src: Int, binding: CatchBinding?): Void {
+        let tag = lirTypeTag(this.localTy(f, src));
+        if tag == TAG_STR || tag == TAG_ERROR || tag == TAG_OBJ {
+            if tag == TAG_OBJ && !this.ownsObjectLocal(src) && src >= f.params.length() {
+                this.fail("aarch64 emitter A2b: object throw source ownership requires a tracked ObjNew local or borrowed parameter");
+                return;
+            }
+            this.loadGp(f, "x0", src);
+            if tag == TAG_ERROR {
+                this.line("    and x0, x0, #-2");
+            }
+            this.line("    bl rnx_retain");
+            this.loadGp(f, "x0", src);
+            if tag == TAG_OBJ {
+                this.line("    orr x0, x0, #1");
+            }
+        } else if tag == TAG_F64 || tag == TAG_F32 {
+            if tag == TAG_F32 {
+                this.loadFp(f, "s0", src);
+                this.line("    bl rnx_float32_to_str");
+            } else {
+                this.loadFp(f, "d0", src);
+                this.line("    bl rnx_float_to_str");
+            }
+        } else {
+            let sym = "";
+            if tag == TAG_I64 || tag == TAG_I8 {
+                sym = "rnx_int_to_str";
+            } else if tag == TAG_U64 {
+                sym = "rnx_uint_to_str";
+            } else if tag == TAG_BOOL {
+                sym = "rnx_bool_to_str";
+            } else {
+                this.fail("aarch64 emitter A2b: unsupported throw payload type");
+                return;
+            }
+            this.loadGp(f, "x0", src);
+            this.line("    bl " + sym);
+        }
+        this.line("    str x0, [sp, #-16]!");
+        if binding != null {
+            let cb = binding as CatchBinding;
+            this.emitRunDefers(f, cb.depth);
+            this.line("    ldr x0, [sp], #16");
+            this.replaceErrorBind(cb.local);
+            this.line("    b .Lbb" + cb.bb.toString());
+            return;
+        }
+        this.emitRunDefers(f, 0);
+        this.emitExitCleanupA64(-1);
+        this.line("    ldr x0, [sp], #16");
+        this.line("    bl rnx_error_set");
+        this.line("    mov x0, xzr");
+        this.emitEpilogue(f);
+    }
+
     fn emitInstr(f: Function, ins: Instr): Void {
         switch ins {
             case.Const(_, dst, lit):
             this.emitConst(f, dst, lit);
             pass;
             case.Copy(_, dst, src):
-            if this.isPinnedRead(f, src) {
-                this.line("    mov x9, x19");
+            let dtag2 = lirTypeTag(this.localTy(f, dst));
+            if dtag2 == TAG_OBJ || dtag2 == TAG_ENUM {
+                if this.ownsObjectLocal(dst) {
+                    this.releaseObjectLocal(f, dst);
+                }
+                if this.isPinnedRead(f, src) {
+                    this.line("    mov x9, x19");
+                } else {
+                    this.loadGp(f, "x9", src);
+                }
+                this.storeGp(f, dst, "x9");
+                if !this.ownsObjectLocal(dst) {
+                    this.noteObjectDrop(dst);
+                }
             } else {
-                this.loadGp(f, "x9", src);
+                if this.isPinnedRead(f, src) {
+                    this.line("    mov x9, x19");
+                } else {
+                    this.loadGp(f, "x9", src);
+                }
+                this.storeGp(f, dst, "x9");
             }
-            this.storeGp(f, dst, "x9");
             pass;
             case.Cast(_, dst, src):
             if lirTypeTag(this.localTy(f, src)) == TAG_I8 {
@@ -695,7 +1390,7 @@ class A64Emitter {
             this.fail("aarch64 emitter A2a: ArraySet not in scalar subset");
             pass;
             case.ObjNew(_, dst, klass, size):
-            this.fail("aarch64 emitter A2a: ObjNew not in scalar subset");
+            this.emitObjNew(f, dst, klass, size);
             pass;
             case.ObjNewArena(_, dst, arena, klass, size):
             this.fail("aarch64 emitter A2a: ObjNewArena not in scalar subset");
@@ -728,16 +1423,28 @@ class A64Emitter {
             this.fail("aarch64 emitter A2a: RangeStep not in scalar subset");
             pass;
             case.GetField(_, dst, obj, field):
-            this.fail("aarch64 emitter A2a: GetField not in scalar subset");
+            this.emitGetField(f, dst, obj, field);
             pass;
-            case.GetFieldByName(_, dst, obj, field):
-            this.fail("aarch64 emitter A2a: GetFieldByName not in scalar subset");
+            case.GetFieldByName(_, dst, obj, fieldName):
+            let gd = this.classOfLocal(f, obj, "GetFieldByName");
+            if gd != null {
+                let gfi = this.fieldIndexOf(gd as ClassDesc, fieldName, "GetFieldByName");
+                if gfi >= 0 {
+                    this.emitGetField(f, dst, obj, gfi);
+                }
+            }
             pass;
             case.SetField(_, obj, field, value):
-            this.fail("aarch64 emitter A2a: SetField not in scalar subset");
+            this.emitSetField(f, obj, field, value);
             pass;
-            case.SetFieldByName(_, obj, field, value):
-            this.fail("aarch64 emitter A2a: SetFieldByName not in scalar subset");
+            case.SetFieldByName(_, obj, fieldName, value):
+            let sd = this.classOfLocal(f, obj, "SetFieldByName");
+            if sd != null {
+                let sfi = this.fieldIndexOf(sd as ClassDesc, fieldName, "SetFieldByName");
+                if sfi >= 0 {
+                    this.emitSetField(f, obj, sfi, value);
+                }
+            }
             pass;
             case.ClosureNew(_, dst, func, captures, decay, decayThis):
             this.fail("aarch64 emitter A2a: ClosureNew not in scalar subset");
@@ -797,22 +1504,24 @@ class A64Emitter {
             this.fail("aarch64 emitter A2a: VecDot not in scalar subset");
             pass;
             case.ReleaseField(_, obj, field, local):
-            this.fail("aarch64 emitter A2a: ReleaseField not in scalar subset");
+            this.emitReleaseField(f, obj, field, local);
             pass;
             case.Retain(_, obj, local):
-            this.fail("aarch64 emitter A2a: Retain not in scalar subset");
+            this.emitRetain(f, obj, local);
             pass;
             case.Release(_, obj, local):
-            this.fail("aarch64 emitter A2a: Release not in scalar subset");
+            this.emitRelease(f, obj, local);
             pass;
             case.ReleaseAs(_, obj, klass, local):
-            this.fail("aarch64 emitter A2a: ReleaseAs not in scalar subset");
+            this.emitReleaseAs(f, obj, klass, local);
             pass;
             case.Defer(_, body):
-            this.fail("aarch64 emitter A2a: Defer not in scalar subset");
+            this.line("    mov w0, #" + this.deferId.toString());
+            this.line("    bl rnx_defer_push");
+            this.deferId = this.deferId + 1;
             pass;
             case.RunDefers(_, keep):
-            this.fail("aarch64 emitter A2a: RunDefers not in scalar subset");
+            this.emitRunDefers(f, keep);
             pass;
             case.Assert(_, cond, message):
             this.fail("aarch64 emitter A2a: Assert not in scalar subset");
@@ -821,10 +1530,30 @@ class A64Emitter {
             this.fail("aarch64 emitter A2a: Panic not in scalar subset");
             pass;
             case.StaticLoad(_, dst, slot):
-            this.fail("aarch64 emitter A2a: StaticLoad not in scalar subset");
+            if slot < 0 || slot >= this.module.statics.length() {
+                this.fail("aarch64 emitter A2b: StaticLoad slot " + slot.toString() + " out of range");
+            } else {
+                this.line("    adrp x9, .Lstatic_" + slot.toString());
+                this.line("    add x9, x9, :lo12:.Lstatic_" + slot.toString());
+                this.line("    ldr x0, [x9]");
+                this.storeGp(f, dst, "x0");
+            }
             pass;
             case.StaticStore(_, slot, src):
-            this.fail("aarch64 emitter A2a: StaticStore not in scalar subset");
+            if slot < 0 || slot >= this.module.statics.length() {
+                this.fail("aarch64 emitter A2b: StaticStore slot " + slot.toString() + " out of range");
+            } else {
+                this.line("    adrp x9, .Lstatic_" + slot.toString());
+                this.line("    add x9, x9, :lo12:.Lstatic_" + slot.toString());
+                let stag = lirTypeTag(this.localTy(f, src));
+                if stag == TAG_F64 || stag == TAG_F32 {
+                    this.loadFp(f, "d0", src);
+                    this.line("    str d0, [x9]");
+                } else {
+                    this.loadGp(f, "x0", src);
+                    this.line("    str x0, [x9]");
+                }
+            }
             pass;
             case.InlineAsm(data):
             this.fail("aarch64 emitter A2a: InlineAsm not in scalar subset");
@@ -876,16 +1605,36 @@ class A64Emitter {
             this.line("    b .Lbb" + elseBb.toString());
             pass;
             case.BrErr(_, err, catchBb, bind, nextBb, depth):
-            this.fail("aarch64 emitter A2a: BrErr not in scalar subset");
+            this.line("    bl rnx_error_take");
+            this.line("    str x0, [sp, #-16]!");
+            this.emitRunDefers(f, depth);
+            this.line("    ldr x0, [sp], #16");
+            if bind >= 0 {
+                this.replaceErrorBind(bind);
+            }
+            this.line("    cbnz x0, .Lbb" + catchBb.toString());
+            this.line("    b .Lbb" + nextBb.toString());
             pass;
             case.Switch(_, scrut, cases, defaultBb):
             this.fail("aarch64 emitter A2a: Switch not in scalar subset");
             pass;
             case.Throw(_, src, catchOpt):
-            this.fail("aarch64 emitter A2a: Throw not in scalar subset");
+            this.emitThrow(f, src, catchOpt);
             pass;
             case.Rethrow(_, catchBb, err, depth):
-            this.fail("aarch64 emitter A2a: Rethrow not in scalar subset");
+            if catchBb < 0 || catchBb >= f.blocks.length() || !this.ownsErrorBind(err) {
+                this.fail("aarch64 emitter A2b: rethrow requires an owned catch binding and an in-function target");
+            } else {
+                this.loadGp(f, "x0", err);
+                this.line("    and x0, x0, #-2");
+                this.line("    bl rnx_retain");
+                this.loadGp(f, "x0", err);
+                this.line("    str x0, [sp, #-16]!");
+                this.emitRunDefers(f, depth);
+                this.line("    ldr x0, [sp], #16");
+                this.replaceErrorBind(err);
+                this.line("    b .Lbb" + catchBb.toString());
+            }
             pass;
             case.Unreachable(_):
             this.line("    brk #0");
@@ -893,7 +1642,41 @@ class A64Emitter {
         }
     }
 
+    fn noteFunctionScans(f: Function): Void {
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                switch instrs[ii] {
+                    case.Defer(_, body):
+                    this.deferBodies.push(body);
+                    pass;
+                    default:
+                    pass;
+                }
+                ii = ii + 1;
+            }
+            switch f.blocks[bi].term {
+                case.BrErr(_, _, _, bind, _, _):
+                if bind >= 0 {
+                    this.noteErrorBind(f, bind);
+                }
+                pass;
+                default:
+                pass;
+            }
+            bi = bi + 1;
+        }
+    }
+
     fn emitFunction(f: Function): Void {
+        this.objectDrops = [];
+        this.errorBinds = [];
+        this.deferBodies = [];
+        this.deferId = 0;
+        this.deferRun = 0;
+        this.noteFunctionScans(f);
         this.precomputeFrame(f);
         this.line(".globl " + f.name);
         this.line(f.name + ":");
@@ -916,11 +1699,61 @@ class A64Emitter {
             this.emitTerm(f, f.blocks[bi].term);
             bi = bi + 1;
         }
+        this.emitDeferDispatch(f);
         let ti = 0;
         while ti < this.trapQueue.length() {
             this.line(this.trapQueue[ti] + ":");
             this.line("    brk #0");
             ti = ti + 1;
+        }
+    }
+
+    fn emitDataSections(): Void {
+        if this.strings.length() > 0 {
+            this.line("    .section .rodata");
+            let si = 0;
+            while si < this.strings.length() {
+                let text = this.strings[si];
+                let bytes = a64Utf8Bytes(text);
+                let ascii = true;
+                let bi2 = 0;
+                while bi2 < bytes.length() {
+                    if bytes[bi2] >= 128 {
+                        ascii = false;
+                    }
+                    bi2 = bi2 + 1;
+                }
+                this.line("    .p2align 3");
+                this.line(".Lstr_" + si.toString() + ":");
+                this.line("    .long -1");
+                if ascii {
+                    this.line("    .long 1");
+                } else {
+                    this.line("    .long 2");
+                }
+                this.line("    .quad 0");
+                this.line("    .quad " + bytes.length().toString());
+                this.line("    .quad " + (text.length() + 1).toString());
+                let parts: Array<String> = [];
+                let bj = 0;
+                while bj < bytes.length() {
+                    parts.push(bytes[bj].toString());
+                    bj = bj + 1;
+                }
+                parts.push("0");
+                this.line("    .byte " + parts.join(","));
+                si = si + 1;
+            }
+        }
+        if this.module.statics.length() > 0 {
+            this.line("    .section .bss");
+            let ci = 0;
+            while ci < this.module.statics.length() {
+                this.line("    .p2align 3");
+                this.line(".Lstatic_" + ci.toString() + ":");
+                this.line("    .zero 8");
+                ci = ci + 1;
+            }
         }
     }
 }
@@ -932,6 +1765,9 @@ fn emitAarch64ModuleWithTable(m: Module, table: AbiTable): A64Out {
         e.curFn = fi;
         e.emitFunction(m.functions[fi]);
         fi = fi + 1;
+    }
+    if e.ok {
+        e.emitDataSections();
     }
     let text = "";
     let li = 0;
