@@ -26,6 +26,18 @@ import {
     fn malloc(n: Int): Int,
     fn free(p: Int): Void
 } from native "c";
+// Exec-memory pocket (Mode C JIT substrate): anonymous executable mappings
+// over libc mmap/mprotect/munmap, plus the closure-invoke builtins used to
+// run machine code at a raw address. Pointers cross as Int (10ao convention).
+import {
+    fn mmap(addr: Int, len: Int, prot: Int, flags: Int, fd: Int, off: Int): Int,
+    fn mprotect(addr: Int, len: Int, prot: Int): Int,
+    fn munmap(addr: Int, len: Int): Int,
+    fn rnx_closure_register(fid: Int, addr: Int): Void,
+    fn rnx_closure_new(fid: Int, ncaps: Int): Int,
+    fn rnx_closure_invoke0(box: Int): Int,
+    fn rnx_closure_release(box: Int): Int
+} from native "c";
 
 export class ScanCarry {
     let inString: Bool;
@@ -27892,6 +27904,11 @@ export class RtTrampolineDecl {
 export class RtTrampolineMap {
     static fn all(): Array<RtTrampolineDecl> {
         let out: Array<RtTrampolineDecl> = [];
+        out.push(new RtTrampolineDecl("__rnx_exec_alloc", "direct", "mmap", "libc:mmap"));
+        out.push(new RtTrampolineDecl("__rnx_exec_alloc_rw", "direct", "mmap", "libc:mmap"));
+        out.push(new RtTrampolineDecl("__rnx_exec_call0", "direct", "rnx_closure_register,rnx_closure_new,rnx_closure_invoke0,rnx_closure_release", "runtime-closure-invoke"));
+        out.push(new RtTrampolineDecl("__rnx_exec_free", "direct", "munmap", "libc:munmap"));
+        out.push(new RtTrampolineDecl("__rnx_exec_protect", "direct", "mprotect", "libc:mprotect"));
         out.push(new RtTrampolineDecl("__rnx_reactor_bind_accept", "reactor-bind", "reactor-bind-task-accept", "reactor-bind-task-accept"));
         out.push(new RtTrampolineDecl("__rnx_reactor_bind_connect", "reactor-bind", "reactor-bind-submit-bound-connect", "reactor-bind-submit-bound-connect"));
         out.push(new RtTrampolineDecl("__rnx_reactor_bind_dns", "reactor-bind", "reactor-bind-task-dns", "reactor-bind-task-dns"));
@@ -31254,4 +31271,172 @@ export class RtReactorBind {
         parts.push(bindB.line("wrap handlewrap", hb2, "-"));
         return parts.join("\n") + "\n";
     }
+}
+
+// ---- Exec-memory pocket (Mode C JIT substrate) ----
+//
+// Anonymous executable mappings for the copy-and-patch stencil JIT. The
+// consumer writes machine-code bytes into the mapping, patches immediates,
+// and executes through the closure-invoke builtins (the substrate transmutes
+// the address to an extern "C" fn and calls it). Two allocation shapes:
+//
+//   allocRw + protect: an RW mapping (prot 3) the caller flips to RX (prot 5)
+//     after writing stencils, for W^X discipline. protect() toggles between
+//     RW (3) and RX (5) so a patch window can be opened, written, and
+//     re-sealed. This is the shape the landed stencil consumer uses:
+//     ExecStencilPage in jit/execute.rnx allocates RW, composes stencils,
+//     protects to RX to seal, and on replace opens an RW window, rewrites,
+//     and re-seals.
+//   allocRwx: one RWX mapping (prot R|W|E = 7). Simpler on Linux x86_64
+//     (verified on the VM via the C probe): no protect toggle is needed to
+//     patch an immediate in place. Exposed as the alternative shape; the
+//     landed consumer does not use it.
+//
+// macOS MAP_JIT and the Windows VirtualAlloc path are deferred; the JIT layer
+// raises a loud E108 on non-Linux x86_64 targets. Page size is fixed at 4096
+// (verified via `getconf PAGESIZE` on the VM); sysconf(_SC_PAGESIZE) is the
+// robust alternative if a target ever differs. PROT_READ=1, PROT_WRITE=2,
+// PROT_EXEC=4; MAP_PRIVATE=2, MAP_ANONYMOUS=0x20, so anon flags = 34. mmap
+// returns MAP_FAILED (-1) on failure.
+
+export class RtExecPocket {
+    static fn pageSize(): Int {
+        return 4096;
+    }
+
+    static fn pageRound(n: Int): Int {
+        if n <= 0 {
+            return 0;
+        }
+        return (n + 4095) / 4096 * 4096;
+    }
+
+    static fn protRead(): Int {
+        return 1;
+    }
+
+    static fn protWrite(): Int {
+        return 2;
+    }
+
+    static fn protExec(): Int {
+        return 4;
+    }
+
+    static fn allocRwx(size: Int): Int {
+        if size <= 0 {
+            return 0;
+        }
+        let len: Int = RtExecPocket.pageRound(size);
+        let addr: Int = unsafe {
+            mmap(0, len, 7, 34, -1, 0)
+        };
+        if addr == -1 {
+            return 0;
+        }
+        return addr;
+    }
+
+    static fn allocRw(size: Int): Int {
+        if size <= 0 {
+            return 0;
+        }
+        let len: Int = RtExecPocket.pageRound(size);
+        let addr: Int = unsafe {
+            mmap(0, len, 3, 34, -1, 0)
+        };
+        if addr == -1 {
+            return 0;
+        }
+        return addr;
+    }
+
+    static fn protect(addr: Int, len: Int, prot: Int): Int {
+        if addr == 0 || len <= 0 {
+            return -1;
+        }
+        let rc: Int = unsafe {
+            mprotect(addr, len, prot)
+        };
+        if rc == -1 {
+            return -1;
+        }
+        return 0;
+    }
+
+    static fn free(addr: Int, len: Int): Void {
+        if addr == 0 {
+            return;
+        }
+        unsafe {
+            munmap(addr, len);
+        }
+    }
+
+    static fn putByte(addr: Int, off: Int, v: Int): Void {
+        unsafe {
+            let p = Pointer.fromAddress<Byte>(addr + off);
+            p.write(v & 255);
+        }
+    }
+
+    static fn putImms(addr: Int, off: Int, v: Int): Void {
+        unsafe {
+            let p0 = Pointer.fromAddress<Byte>(addr + off);
+            p0.write(v & 255);
+            let p1 = Pointer.fromAddress<Byte>(addr + off + 1);
+            p1.write((v >> 8) & 255);
+            let p2 = Pointer.fromAddress<Byte>(addr + off + 2);
+            p2.write((v >> 16) & 255);
+            let p3 = Pointer.fromAddress<Byte>(addr + off + 3);
+            p3.write((v >> 24) & 255);
+        }
+    }
+
+    // Run machine code at `code` as a no-argument function returning Int.
+    // Registers fid -> code in the substrate closure-code table, builds a
+    // zero-capture box, invokes it, then releases the box. The substrate
+    // reads the raw fid from the box, resolves the code, transmutes it to an
+    // extern "C" fn() -> u64, and calls (collections.rs closure_call).
+    static fn call0(code: Int, fid: Int): Int {
+        if code == 0 {
+            return 0;
+        }
+        unsafe {
+            rnx_closure_register(fid, code);
+        }
+        let box: Int = unsafe {
+            rnx_closure_new(fid, 0)
+        };
+        if box == 0 {
+            return 0;
+        }
+        let r: Int = unsafe {
+            rnx_closure_invoke0(box)
+        };
+        unsafe {
+            rnx_closure_release(box);
+        }
+        return r;
+    }
+}
+
+export fn __rnx_exec_alloc(size: Int): Int {
+    return RtExecPocket.allocRwx(size);
+}
+
+export fn __rnx_exec_alloc_rw(size: Int): Int {
+    return RtExecPocket.allocRw(size);
+}
+
+export fn __rnx_exec_protect(addr: Int, len: Int, prot: Int): Int {
+    return RtExecPocket.protect(addr, len, prot);
+}
+
+export fn __rnx_exec_free(addr: Int, len: Int): Void {
+    RtExecPocket.free(addr, len);
+}
+
+export fn __rnx_exec_call0(code: Int, fid: Int): Int {
+    return RtExecPocket.call0(code, fid);
 }

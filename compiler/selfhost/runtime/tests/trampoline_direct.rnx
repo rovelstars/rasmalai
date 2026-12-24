@@ -1,5 +1,7 @@
-//! Phase 10ap directed tests: the nine direct-class
-//! trampoline records and the adapted wrapper signatures in
+//! Phase 10ap directed tests: the fourteen direct-class
+//! trampoline records (the nine wrapped in
+//! trampoline_direct.rnx plus the five exec-pocket exports in
+//! lib.rnx) and the adapted wrapper signatures in
 //! trampoline_direct.rnx. The declaration records stay the
 //! source of truth; each adapted signature below is the
 //! record signature under the 10ao conventions only (Int for
@@ -73,7 +75,7 @@ test fn trampolineDirectCount(): Void {
         }
         i = i + 1;
     }
-    assert(direct == 9, "nine direct records");
+    assert(direct == 14, "fourteen direct records");
 }
 
 test fn trampolineDirectTargets(): Void {

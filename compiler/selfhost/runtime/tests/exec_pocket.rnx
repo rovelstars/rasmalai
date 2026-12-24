@@ -1,0 +1,71 @@
+//! Exec-memory pocket proof (Mode C JIT substrate). Allocates an executable
+//! page, writes add-stencil bytes (`mov eax, imm32; ret` = b8 imm32 c3),
+//! executes the stencil through the closure-invoke builtins, patches the
+//! immediate, re-executes, and frees. Covers both allocation shapes (RWX and
+//! RW+protect-to-RX W^X toggle) and the failure cases (zero/negative size,
+//! huge size returning Err not crashing, protect on a null/bogus pointer).
+//!
+//! The execute path: RtExecPocket.call0 registers fid -> code in the
+//! substrate closure-code table (rnx_closure_register), builds a zero-capture
+//! box (rnx_closure_new), invokes it (rnx_closure_invoke0 -> collections.rs
+//! closure_call transmutes the address to an extern "C" fn() -> u64 and
+//! calls), then releases the box. The stencil returns imm32 zero-extended in
+//! rax, which closure_call hands back as the u64 result.
+import { RtExecPocket } from "../lib";
+
+test fn execRwxWriteCallPatchFree(): Void {
+    let addr = RtExecPocket.allocRwx(4096);
+    assert(addr != 0, "rwx alloc returns a mapping");
+    // mov eax, 42; ret = b8 2a 00 00 00 c3
+    RtExecPocket.putByte(addr, 0, 184);
+    RtExecPocket.putImms(addr, 1, 42);
+    RtExecPocket.putByte(addr, 5, 195);
+    let r = RtExecPocket.call0(addr, 1179140097);
+    assert(r == 42, "stencil returns 42");
+    // patch the immediate to 7 in place (RWX: no protect toggle needed).
+    RtExecPocket.putImms(addr, 1, 7);
+    let r2 = RtExecPocket.call0(addr, 1179140097);
+    assert(r2 == 7, "patched stencil returns 7");
+    RtExecPocket.free(addr, 4096);
+}
+
+test fn execWxProtectToggle(): Void {
+    let addr = RtExecPocket.allocRw(4096);
+    assert(addr != 0, "rw alloc returns a mapping");
+    RtExecPocket.putByte(addr, 0, 184);
+    RtExecPocket.putImms(addr, 1, 42);
+    RtExecPocket.putByte(addr, 5, 195);
+    assert(RtExecPocket.protect(addr, 4096, 5) == 0, "protect RX ok");
+    let r = RtExecPocket.call0(addr, 1179140098);
+    assert(r == 42, "RX execute returns 42");
+    // open a write window, patch, re-seal to RX.
+    assert(RtExecPocket.protect(addr, 4096, 3) == 0, "protect RW ok");
+    RtExecPocket.putImms(addr, 1, 7);
+    assert(RtExecPocket.protect(addr, 4096, 5) == 0, "re-protect RX");
+    let r2 = RtExecPocket.call0(addr, 1179140098);
+    assert(r2 == 7, "patched returns 7 after W^X toggle");
+    RtExecPocket.free(addr, 4096);
+}
+
+test fn execPageRoundAndProtConstants(): Void {
+    assert(RtExecPocket.pageSize() == 4096, "page size 4096");
+    assert(RtExecPocket.pageRound(1) == 4096, "1 byte rounds to a page");
+    assert(RtExecPocket.pageRound(4096) == 4096, "one page stays one page");
+    assert(RtExecPocket.pageRound(4097) == 8192, "4097 rounds to two pages");
+    assert(RtExecPocket.protRead() == 1, "PROT_READ=1");
+    assert(RtExecPocket.protWrite() == 2, "PROT_WRITE=2");
+    assert(RtExecPocket.protExec() == 4, "PROT_EXEC=4");
+}
+
+test fn execFailureCases(): Void {
+    assert(RtExecPocket.allocRwx(0) == 0, "zero size returns 0");
+    assert(RtExecPocket.allocRwx(-8) == 0, "negative size returns 0");
+    // 2^62 bytes exceeds x86_64 user VA space -> MAP_FAILED, not a crash.
+    assert(RtExecPocket.allocRwx(4611686018427387904) == 0, "huge size returns 0");
+    assert(RtExecPocket.allocRw(0) == 0, "rw zero size returns 0");
+    assert(RtExecPocket.protect(0, 4096, 5) == -1, "protect null returns -1");
+    assert(RtExecPocket.protect(12345, 4096, 5) == -1, "protect bogus ptr returns -1");
+    assert(RtExecPocket.protect(1179140097, 0, 5) == -1, "protect zero len returns -1");
+    // call0 on a null code returns 0 without invoking.
+    assert(RtExecPocket.call0(0, 1179140099) == 0, "call0 null code returns 0");
+}

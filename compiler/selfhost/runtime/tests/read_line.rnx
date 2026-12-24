@@ -24,7 +24,6 @@ fn bytesOf(text: String): Array<Int> {
     return ByteBuffer.fromString(text).toArray();
 }
 
-
 fn bytesEq(a: Array<Int>, b: Array<Int>): Bool {
     if a.length() != b.length() {
         return false;

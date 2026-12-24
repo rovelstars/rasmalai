@@ -16264,3 +16264,94 @@ proven path-A one-liners from 10bv (the `net_recv_array_impl`
 twin and the clock cfg) in one small runtime slice, since
 they unblock the path-A archive that later wasm questions
 build on.
+
+## Exec-memory pocket: anonymous executable mappings for the Mode C stencil JIT (landed)
+
+Landed disposition, top-down:
+
+1. `RtExecPocket` in `lib.rnx` (appended at end of file,
+   additive) over a second `from native "c"` import block
+   declaring `mmap`, `mprotect`, `munmap` (libc) and the four
+   closure-invoke builtins (`rnx_closure_register`,
+   `rnx_closure_new`, `rnx_closure_invoke0`,
+   `rnx_closure_release`, Rust runtime). Pointers cross as Int
+   per the 10ao convention; every foreign call sits in
+   `unsafe { ... }` (E201 otherwise).
+
+2. Two allocation shapes, both anonymous (`MAP_PRIVATE|MAP_ANON`
+   = 34, addr 0, fd -1, offset 0):
+   - `allocRw(size)` plus `protect(addr, len, prot)`: an RW
+     mapping (prot 3) flipped to RX (prot 5) after the stencils
+     are written, for W^X discipline. `protect` toggles both ways
+     (3 <-> 5) so a patch window opens, gets written, and
+     re-seals. This is the shape the landed stencil consumer
+     uses: `ExecStencilPage` in `jit/execute.rnx` allocates RW,
+     composes stencils, protects to RX to seal, and on replace
+     opens an RW window, rewrites, and re-seals.
+   - `allocRwx(size)`: one RWX mapping, prot 7 (R|W|E). Simpler
+     on Linux x86_64: no protect toggle is needed to patch an
+     immediate in place. Exposed as the alternative shape; the
+     landed consumer does not use it.
+
+   Sizes round up to 4096 (`pageRound`); the page size is fixed
+   at 4096, verified on the VM via `getconf PAGESIZE`
+   (`sysconf(_SC_PAGESIZE)` is the robust alternative if a target
+   ever differs). Non-positive sizes return 0; `mmap` MAP_FAILED
+   (-1) returns 0; `protect` on a null or bogus pointer or a zero
+   length returns -1; `free` on 0 is a no-op.
+
+3. Execute path: `call0(code, fid)` registers fid -> code in the
+   substrate closure-code table (`rnx_closure_register`), builds a
+   zero-capture box (`rnx_closure_new(fid, 0)`), invokes it
+   (`rnx_closure_invoke0` -> `closure_call` in collections.rs,
+   which transmutes the address to an `extern "C" fn() -> u64`
+   and calls), then releases the box. A null code returns 0
+   without invoking. Declaration quirk: the builtin signature
+   table declares `rnx_closure_release` as returning i64 while the
+   Rust function returns void; the rnx decl spells it `: Int` to
+   match the table (E108 otherwise), which is ABI-harmless on
+   x86_64 SystemV.
+
+4. C-ABI exports (snake_case, private per the naming split):
+   `__rnx_exec_alloc`, `__rnx_exec_alloc_rw`, `__rnx_exec_protect`,
+   `__rnx_exec_free`, `__rnx_exec_call0`.
+
+5. Census: five `direct` rows in `RtTrampolineMap` (sorted before
+   the reactor-bind block), corpus `trampoline_corpus.txt` grown
+   to 108 lines, direct count 9 -> 14; pins in
+   `tests/trampoline_map.rnx` and `tests/trampoline_oracle.rnx`
+   amended. The family has no Rust extern definitions, so it stays
+   out of `RtForeignDecls`/`RtFsForeignDecls` (those record symbols
+   with verbatim Rust signatures); the trampoline map is the
+   census for a pure-rnx libc wrapper family, per the `rnx_io_*`
+   precedent.
+
+6. Proof (`tests/exec_pocket.rnx`, four tests, all green on the
+   VM):
+   - RWX shape: alloc 1 page, write `b8 2a 00 00 00 c3`
+     (`mov eax, 42; ret`), call -> 42, patch the immediate to 7
+     in place, call -> 7, munmap.
+   - W^X shape: alloc RW, write the stencil, protect RX, call ->
+     42, protect RW, patch to 7, re-protect RX, call -> 7.
+   - Page rounding and PROT constants (1/2/4, page 4096).
+   - Failure cases: zero and negative size return 0; 2^62 bytes
+     exceeds user VA and returns 0 (MAP_FAILED, not a crash);
+     protect on null/bogus/zero-len returns -1; call0 on null code
+     returns 0.
+
+Header verification against `/usr/include` on the VM (not from
+memory): `mmap`/`munmap`/`mprotect` in `x86_64-linux-gnu/sys/mman.h`
+(`mmap64` under `__USE_FILE_OFFSET64`), PROT_READ=1/PROT_WRITE=2/
+PROT_EXEC=4 and MAP_ANONYMOUS=0x20 in `asm-generic/mman-common.h`,
+MAP_PRIVATE=2 (matches the existing `RtStagebMmap` constants),
+page size 4096 via `getconf PAGESIZE`. This closes the 10am note
+that `mprotect` was verified but unused: `__rnx_exec_protect` is
+its first consumer.
+
+Deferred, named: macOS `MAP_JIT` (the pthread JIT write-protect
+toggle) and the Windows `VirtualAlloc` path; Linux x86_64 only in
+this part, and the Mode C JIT layer should raise a loud E108 on
+other targets. The stageb mmap cluster stays RW-only (prot 3);
+this pocket is the first PROT_EXEC user. Stage-A posture held:
+rnx logic over substrate, no Rust edits, no codegen/lir/frontend/
+cli changes.
