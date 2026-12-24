@@ -171,15 +171,15 @@ landed is a loud `E108` naming the instruction and its class.
 | Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
-| Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots and proven discards, `ReleaseField` for concrete object fields in their registered destructors; general ARC dispatch deferred |
+| Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots, proven discards, String slots and Any temps; `ReleaseField` for object, String and admitted-array fields in their registered destructors; general ARC dispatch deferred |
 | ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements and String elements |
-| ArrayPop | R | deferred; LLVM has no typed instruction lowering |
+| ArrayPop | R | deferred (typed instr has no LLVM lowering and no builder emission); the `__rnx_array_pop` builtin shape is landed |
 | GenRefOf/Get/Invalidate/Empty | R | deferred |
 | ThreadSpawn/Join, Pool* | R | deferred |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
 | ClosureNew | M | landed for Int/Bool/String/closure captures; indirect calls via `rnx_closure_invoke_many` with registration in `__rnx_closure_init` |
 | Defer, RunDefers | M | landed for nested straight-line bodies; checked calls and terminating bodies fail with `E108` |
-| Assert, Panic | R | deferred (LLVM routes these through builtins) |
+| Assert, Panic | R | deferred: no stock backend executes `Instr.Assert` (verified in JIT and LLVM) and `Instr.Panic` has no builder emission site; `PanicIf!` lowers to Throw and is landed |
 | Switch | M | landed for integer, enum, `Is`, and integer `Range` arms |
 | Throw, BrErr | M | landed for integer, bool, string, float, tracked object, and existing error payloads |
 | Rethrow | M | landed for in-function targets sharing an owned error binding |
@@ -250,10 +250,8 @@ by an adjacent move copy, an adjacent discard release, or the first
 instruction of an exclusive checked-success block. A function may
 return a tracked array local directly, or a borrowed array parameter
 only behind a terminal `Retain` of that parameter, which is the share
-the caller receives. Builtin array results, consuming callees,
-array-typed field stores and `ArrayPop` (the builder lowers pop to
-the `__rnx_array_pop` builtin with an `Any` result, and LLVM has no
-typed ArrayPop lowering) stay loud. The staged CLI accepts these
+the caller receives. Builtin array results (other than the pop
+builtin below) and consuming callees stay loud. The staged CLI accepts these
 scalar- and String-array local and signature candidates and uses the
 emitter's ownership proof before assembling or linking them; array
 signatures with unadmitted element kinds still use the host seam.
@@ -289,6 +287,22 @@ results write the shared local directly in each arm (the builder's
 temp-plus-copy shape for heap results is not admitted). Calls on
 `Any` receivers (`CallTarget::Dyn`) stay loud: LLVM rejects Dyn
 in its verify pass, so there is no AOT oracle to match.
+
+Heap field stores generalize past the fresh-receiver rules: any
+store whose value type exactly matches the field type, whose
+class destructor drops the field, with no release of the receiver
+reaching the store and no defer body touching receiver or value,
+emits the store with retain-new and release-old. Multiple store
+sites and parameter receivers are admitted under the same rules;
+the old value is released with the field type's destructor
+(object), `rnx_release_str`, or tracked dispatch for arrays and
+interface-typed fields. `PanicIf!` needs no new lowering (it is a
+conditional Throw). `Instr.Assert` stays loud: neither stock
+backend executes it (verified), so there is no oracle for its
+failure behavior. Typed `ArrayPop` stays loud (no builder
+emission, no LLVM lowering); the builder's `__rnx_array_pop`
+builtin shape is admitted, with the popped word transferred
+through Any box/unbox temp releases.
 
 ## Tests
 

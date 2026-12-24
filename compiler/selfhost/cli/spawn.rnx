@@ -156,11 +156,11 @@ fn markClassDtors(m: Module, reach: Array<Bool>, stack: Array<Int>, classId: Int
         return;
     }
     let cls = m.classes[classId];
-    let dtor = cls.dtorIdx();
+    let dtor = cls.dtorSentinel >= 0? cls.dtorSentinel: cls.dtorIdx();
     if dtor >= 0 {
         markFn(reach, stack, dtor);
     }
-    let deinitId = cls.deinitIdx();
+    let deinitId = cls.deinitSentinel >= 0? cls.deinitSentinel: cls.deinitIdx();
     if deinitId >= 0 {
         markFn(reach, stack, deinitId);
     }
@@ -209,7 +209,8 @@ fn markInstrRefs(m: Module, reach: Array<Bool>, stack: Array<Int>, ins: Instr) {
         pass;
         case.EnumNew(_, _, enumId, _, _):
         if enumId >= 0 && enumId < m.enums.length() {
-            let d = m.enums[enumId].dtorIdx();
+            let en2 = m.enums[enumId];
+            let d = en2.dtorSentinel >= 0? en2.dtorSentinel: en2.dtorIdx();
             if d >= 0 {
                 markFn(reach, stack, d);
             }
@@ -622,17 +623,23 @@ fn pruneModuleToEntry(m: Module, entryName: String): Bool {
             }
             ki = ki + 1;
         }
-        cls.dtor = remapNullable(mapArr, cls.dtorIdx());
-        cls.dtorSentinel = cls.dtorIdx() >= 0? cls.dtorIdx(): -1;
-        cls.deinitFn = remapNullable(mapArr, cls.deinitIdx());
-        cls.deinitSentinel = cls.deinitIdx() >= 0? cls.deinitIdx(): -1;
+        let effDtor = cls.dtorSentinel >= 0? cls.dtorSentinel: cls.dtorIdx();
+        let mappedDtorId = mappedId(mapArr, effDtor);
+        cls.dtor = mappedDtorId >= 0? mappedDtorId: null;
+        cls.dtorSentinel = mappedDtorId;
+        let effDeinit = cls.deinitSentinel >= 0? cls.deinitSentinel: cls.deinitIdx();
+        let mappedDeinitId = mappedId(mapArr, effDeinit);
+        cls.deinitFn = mappedDeinitId >= 0? mappedDeinitId: null;
+        cls.deinitSentinel = mappedDeinitId;
         ci = ci + 1;
     }
     let ei = 0;
     while ei < m.enums.length() {
         let en = m.enums[ei];
-        en.dtor = remapNullable(mapArr, en.dtorIdx());
-        en.dtorSentinel = en.dtorIdx() >= 0? en.dtorIdx(): -1;
+        let effEdtor = en.dtorSentinel >= 0? en.dtorSentinel: en.dtorIdx();
+        let mappedEdtorId = mappedId(mapArr, effEdtor);
+        en.dtor = mappedEdtorId >= 0? mappedEdtorId: null;
+        en.dtorSentinel = mappedEdtorId;
         ei = ei + 1;
     }
     let dkeys = m.arrayDtors.sortedKeys();
@@ -715,13 +722,9 @@ fn admittedArrayLocal(f: Function, slot: Int): Bool {
     return ty != null && isAdmittedArrayTy(ty as LirType);
 }
 
-fn hasStringArrayLocal(f: Function): Bool {
-    for ty in f.locals {
-        if isStringArrayTy(ty) {
-            return true;
-        }
-    }
-    return false;
+fn isStringLocalSpawn(f: Function, slot: Int): Bool {
+    let ty = localTy(f, slot);
+    return ty != null && lirTypeTag(ty as LirType) == TAG_STR;
 }
 
 fn isObjLocal(f: Function, slot: Int): Bool {
@@ -743,6 +746,17 @@ fn hasObjLocals(m: Module): Bool {
 fn closureLocal(f: Function, slot: Int): Bool {
     let ty = localTy(f, slot);
     return ty != null && lirTypeTag(ty as LirType) == TAG_CLOSURE;
+}
+
+fn hasStrLocals(m: Module): Bool {
+    for f in m.functions {
+        for ty in f.locals {
+            if lirTypeTag(ty) == TAG_STR {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 fn hasClosureLocals(m: Module): Bool {
@@ -801,7 +815,7 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         if !inDefer && dt != null && st != null && isAdmittedArrayTy(dt as LirType) && lirTypeEq(dt as LirType, st as LirType) {
             return "";
         }
-        if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_STR && lirTypeEq(dt as LirType, st as LirType) && hasStringArrayLocal(f) {
+        if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_STR && lirTypeEq(dt as LirType, st as LirType) {
             return "";
         }
         if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_CLOSURE && lirTypeEq(dt as LirType, st as LirType) {
@@ -916,22 +930,22 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         case.RangeStep(_, _, _):
         return "RangeStep in fn " + f.name;
         case.GetField(_, dst, _, _):
-        if heapLocal(f, dst) {
+        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !admittedArrayLocal(f, dst) {
             return "GetField heap destination in fn " + f.name;
         }
         return "";
         case.GetFieldByName(_, dst, _, _):
-        if heapLocal(f, dst) {
+        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !admittedArrayLocal(f, dst) {
             return "GetFieldByName heap destination in fn " + f.name;
         }
         return "";
         case.SetField(_, _, _, value):
-        if heapLocal(f, value) {
+        if heapLocal(f, value) && !isObjLocal(f, value) && !isStringLocalSpawn(f, value) && !admittedArrayLocal(f, value) {
             return "SetField heap value in fn " + f.name;
         }
         return "";
         case.SetFieldByName(_, _, _, value):
-        if heapLocal(f, value) {
+        if heapLocal(f, value) && !isObjLocal(f, value) && !isStringLocalSpawn(f, value) && !admittedArrayLocal(f, value) {
             return "SetFieldByName heap value in fn " + f.name;
         }
         return "";
@@ -1040,8 +1054,11 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         return "VecUnary in fn " + f.name;
         case.VecDot(_, _, _, _):
         return "VecDot in fn " + f.name;
-        case.ReleaseField(_, _, _, _):
-        return "ReleaseField in fn " + f.name;
+        case.ReleaseField(_, obj, _, local):
+        if local || !isObjLocal(f, obj) {
+            return "ReleaseField in fn " + f.name;
+        }
+        return "";
         case.Retain(_, _, _):
         return "Retain in fn " + f.name;
         case.Release(_, _, _):
@@ -1155,7 +1172,7 @@ fn classifyModuleShape(m: Module): String {
 
 fn classifyModule(m: Module): String {
     let reason = classifyModuleShape(m);
-    if reason.length() != 0 || (!hasArrayLocals(m) && !hasClosureLocals(m) && !hasObjLocals(m)) {
+    if reason.length() != 0 || (!hasArrayLocals(m) && !hasClosureLocals(m) && !hasObjLocals(m) && !hasStrLocals(m)) {
         return reason;
     }
     return emitEntryModule(m, m.functions[0].name).error;
@@ -1203,7 +1220,7 @@ fn attemptStagedBuild(entryPath: String, entryName: String, archivePath: String,
     }
     let emitted = emitEntryModule(module, entryName);
     if !emitted.ok {
-        if hasArrayLocals(module) || hasClosureLocals(module) || hasObjLocals(module) {
+        if hasArrayLocals(module) || hasClosureLocals(module) || hasObjLocals(module) || hasStrLocals(module) {
             return notAttempted();
         }
         let errText = emitted.error;

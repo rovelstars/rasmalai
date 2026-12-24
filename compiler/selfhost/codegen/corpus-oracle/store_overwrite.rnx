@@ -1,0 +1,53 @@
+fn probeN(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count + 1;
+    }
+    return count;
+}
+
+fn holderN(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count + 1;
+    }
+    return count;
+}
+
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        probeN(1);
+    }
+}
+
+class Holder {
+    let child: Probe;
+    init(c: Probe) {
+        this.child = c;
+    }
+    deinit {
+        holderN(1);
+    }
+}
+
+fn overwrite(h: Holder, v: Probe): Void {
+    h.child = v;
+}
+
+fn run(): Int {
+    let h = new Holder(new Probe(1));
+    overwrite(h, new Probe(2));
+    overwrite(h, new Probe(3));
+    return h.child.id;
+}
+
+fn Main(): Int {
+    println!(run());
+    println!(probeN(0));
+    println!(holderN(0));
+    return 0;
+}

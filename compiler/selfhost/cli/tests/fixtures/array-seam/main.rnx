@@ -70,7 +70,7 @@ interface Scorer {
     fn score(): Int;
 }
 
-class Alpha : Scorer {
+class Alpha: Scorer {
     let base: Int;
     init(base: Int) {
         this.base = base;
@@ -80,7 +80,7 @@ class Alpha : Scorer {
     }
 }
 
-class Beta : Scorer {
+class Beta: Scorer {
     let base: Int;
     init(base: Int) {
         this.base = base;
@@ -103,4 +103,35 @@ fn DispatchMain(): Int {
 fn DynMain(): Int {
     let v: Any = new Alpha(10);
     return v.score();
+}
+
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+}
+
+class Box {
+    let child: Probe;
+    init(c: Probe) {
+        this.child = c;
+    }
+}
+
+fn overwrite(h: Box, v: Probe): Void {
+    h.child = v;
+}
+
+fn StoreMain(): Int {
+    let h = new Box(new Probe(1));
+    overwrite(h, new Probe(2));
+    overwrite(h, new Probe(3));
+    PanicIf!(h.child.id == 0, "bad");
+    return h.child.id;
+}
+
+fn AssertMain(): Int {
+    Assert!(1 == 1, "ok");
+    return 0;
 }

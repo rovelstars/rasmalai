@@ -1,0 +1,6 @@
+fn Main(): Int {
+    println!(1);
+    PanicIf!(true, "kaboom");
+    println!(2);
+    return 0;
+}

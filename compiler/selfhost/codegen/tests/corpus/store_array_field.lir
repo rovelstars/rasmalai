@@ -1,0 +1,77 @@
+module
+class 0 name=Holder struct=false tparams=[] fields=[tags:array<str>:false:Holder] field_index={tags=0} methods={} deinit=-1 dtor=0 ifaces=[] parent=-1
+fn 0 name=dropHolder params=[obj:Holder] sig_params=[obj:Holder] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Holder]
+ block 0:
+  ReleaseField span=0..0 obj=%0 field=0 local=false
+  term Ret []
+fn 1 name=overwrite params=[obj:Holder,array<str>] sig_params=[obj:Holder,array<str>] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Holder,array<str>]
+ block 0:
+  SetField span=0..0 obj=%0 field=0 value=%1
+  term Ret []
+fn 2 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Holder,array<str>,str,array<str>,i64,array<str>,i64,i64,str,i64,i64,i64,array<str>]
+ block 0:
+  ObjNew span=0..0 dst=%0 class=0 size=24
+  ArrayNew span=0..0 dst=%1 cap=1 elem_size=8
+  Const span=0..0 dst=%2 lit=Str("x")
+  ArrayPush span=0..0 arr=%1 value=%2 elem_size=8
+  Release span=0..0 obj=%2 local=false
+  SetField span=0..0 obj=%0 field=0 value=%1
+  Release span=0..0 obj=%1 local=false
+  ArrayNew span=0..0 dst=%3 cap=2 elem_size=8
+  Const span=0..0 dst=%2 lit=Str("aaa")
+  ArrayPush span=0..0 arr=%3 value=%2 elem_size=8
+  Release span=0..0 obj=%2 local=false
+  Const span=0..0 dst=%2 lit=Str("bb")
+  ArrayPush span=0..0 arr=%3 value=%2 elem_size=8
+  Release span=0..0 obj=%2 local=false
+  Call span=0..0 dsts=[] err=- target=Fn(1) args=[%0,%3]
+  Release span=0..0 obj=%3 local=false
+  GetField span=0..0 dst=%5 obj=%0 field=0
+  ArrayLen span=0..0 dst=%4 arr=%5
+  Const span=0..0 dst=%7 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%4]
+  Const span=0..0 dst=%8 lit=Str("\n")
+  Const span=0..0 dst=%9 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%10 lhs=%8 rhs=%9
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%10,%7]
+  Const span=0..0 dst=%6 lit=Int(0)
+  ArrayGet span=0..0 dst=%2 arr=%5 index=%6 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[%4] err=- target=Builtin(rnx_string_len) args=[%2]
+  Const span=0..0 dst=%7 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%4]
+  Const span=0..0 dst=%8 lit=Str("\n")
+  Const span=0..0 dst=%9 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%10 lhs=%8 rhs=%9
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%10,%7]
+  Release span=0..0 obj=%2 local=false
+  Release span=0..0 obj=%5 local=false
+  ArrayNew span=0..0 dst=%3 cap=1 elem_size=8
+  Const span=0..0 dst=%2 lit=Str("z")
+  ArrayPush span=0..0 arr=%3 value=%2 elem_size=8
+  Release span=0..0 obj=%2 local=false
+  Call span=0..0 dsts=[] err=- target=Fn(1) args=[%0,%3]
+  Release span=0..0 obj=%3 local=false
+  GetField span=0..0 dst=%12 obj=%0 field=0
+  Const span=0..0 dst=%6 lit=Int(0)
+  ArrayGet span=0..0 dst=%2 arr=%12 index=%6 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[%4] err=- target=Builtin(rnx_string_len) args=[%2]
+  Const span=0..0 dst=%7 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%4]
+  Const span=0..0 dst=%8 lit=Str("\n")
+  Const span=0..0 dst=%9 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%10 lhs=%8 rhs=%9
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%10,%7]
+  Release span=0..0 obj=%2 local=false
+  Release span=0..0 obj=%12 local=false
+  Release span=0..0 obj=%0 local=false
+  Const span=0..0 dst=%11 lit=Int(0)
+  term Ret [%11]
+class_index={Holder=0}
+interface_index={}
+enum_index={}
+fn_index={Main=2}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

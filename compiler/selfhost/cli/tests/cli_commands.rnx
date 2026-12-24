@@ -570,6 +570,26 @@ test fn spawnDynKeepsCore1Seam() {
     assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "Dyn request keeps codegen shape");
 }
 
+test fn spawnStoreReachesLink() {
+    let dir = scratchDir("spawnstore");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "class Probe \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nclass Holder \{\n    let child: Probe;\n    init(c: Probe) \{\n        this.child = c;\n    }\n}\nfn overwrite(h: Holder, v: Probe): Void \{\n    h.child = v;\n}\nfn Main(): Int \{\n    let h = new Holder(new Probe(1));\n    overwrite(h, new Probe(2));\n    overwrite(h, new Probe(3));\n    PanicIf!(h.child.id == 0, \"bad\");\n    return h.child.id;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "store reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "store build emits no seam request");
+}
+
+test fn spawnAssertKeepsCore1Seam() {
+    let dir = scratchDir("spawnassert");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    Assert!(1 == 1, \"ok\");\n    return 0;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "Assert keeps seam: " + out.code.toString() + " " + out.stderr);
+    assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "Assert request keeps codegen shape");
+}
+
 test fn spawnNestedArrayKeepsCore1Seam() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());

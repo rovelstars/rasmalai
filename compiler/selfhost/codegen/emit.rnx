@@ -535,6 +535,9 @@ class Emitter {
             if name == "__rnx_obj_class" {
                 symbol = "rnx_obj_class";
             }
+            if name == "__rnx_array_pop" {
+                symbol = "rnx_array_pop";
+            }
             this.emitCalleeCall(f, symbol, cd.args, [], TAG_VOID, dst);
             pass;
             case.Value(v):
@@ -1191,6 +1194,10 @@ class Emitter {
                 this.releaseObjectLocal(obj);
             } else if !local && lirTypeTag(this.localTy(f, obj)) == TAG_STR {
                 this.releaseArrayStringSlot(obj);
+            } else if !local && lirTypeTag(this.localTy(f, obj)) == TAG_ANY {
+                this.loadSlot("rdi", obj);
+                this.line("    mov " + slot(obj) + ", 0");
+                this.line("    call rnx_any_release");
             } else if this.isArrayLocal(f, obj) && (local || !this.ownsObjectLocal(obj)) {
                 this.deferInstr("Release", "M", "array release requires an owned slot and local=false");
             } else if this.ownsErrorBind(obj) {
@@ -1217,10 +1224,10 @@ class Emitter {
             this.emitRunDefers(f, keep);
             pass;
             case.Assert(span, cond, message):
-            this.deferInstr("Assert", "R", "assert lowering is tranche 2 (LLVM path routes it through builtins)");
+            this.deferInstr("Assert", "R", "no stock backend executes Instr.Assert (verified unsupported in JIT and LLVM)");
             pass;
             case.Panic(span, message):
-            this.deferInstr("Panic", "R", "panic lowering is tranche 2 (LLVM path routes it through builtins)");
+            this.deferInstr("Panic", "R", "Instr.Panic has no builder emission site; PanicIf lowers to Throw");
             pass;
             case.StaticLoad(span, dst, slotIndex):
             if !this.checkLocal(f, dst, "StaticLoad dst") {
@@ -1987,9 +1994,22 @@ class Emitter {
     }
 
     fn emitFieldObjectRelease(ty: LirType): Void {
+        let tag = lirTypeTag(ty);
+        if tag == TAG_STR {
+            this.line("    call rnx_release_str");
+            return;
+        }
+        if tag == TAG_ARRAY {
+            if this.admittedArrayElemTag(lirTypeTag(innerOf(ty))) {
+                this.line("    call rnx_any_release");
+            } else {
+                this.deferInstr("ReleaseField", "M", "array field release requires scalar or String elements");
+            }
+            return;
+        }
         let name = objNameOf(ty);
         if !this.m.classIndex.has(name) {
-            this.deferInstr("ReleaseField", "M", "requires a concrete object field");
+            this.line("    call rnx_any_release");
             return;
         }
         let desc = this.classDescOf(this.m.classIndex.get(name) as Int);
@@ -2022,7 +2042,7 @@ class Emitter {
         }
         let d = desc as ClassDesc;
         if local || this.inDefer || obj != 0 || this.curFn != this.classDtorId(d) || f.params.length() != 1 ||
-        field < 0 || field >= d.fields.length() || lirTypeTag(d.fields[field].ty) != TAG_OBJ {
+        field < 0 || field >= d.fields.length() || !(lirTypeTag(d.fields[field].ty) == TAG_OBJ || lirTypeTag(d.fields[field].ty) == TAG_STR || (lirTypeTag(d.fields[field].ty) == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(d.fields[field].ty))))) {
             this.deferInstr("ReleaseField", "M", "requires a concrete object field in its registered destructor");
             return;
         }
@@ -2746,34 +2766,7 @@ class Emitter {
                                 } else if castMoves[src] {
                                     plans[bi][ii] = this.planObjectMove(f, bi, ii, dst, src, true);
                                     if plans[bi][ii] == ARC_NONE && copies[src] {
-                                        let defs = 0;
-                                        let pairBack = false;
-                                        let db = 0;
-                                        while db < f.blocks.length() {
-                                            let dinstrs = f.blocks[db].instrs;
-                                            let di2 = 0;
-                                            while di2 < dinstrs.length() {
-                                                let ddsts: Array<Int> = [];
-                                                instrDsts(dinstrs[di2], ddsts);
-                                                if containsInt(ddsts, dst) {
-                                                    defs = defs + 1;
-                                                }
-                                                switch dinstrs[di2] {
-                                                    case.Copy(_, pdst, psrc):
-                                                    if pdst == src && psrc == dst {
-                                                        pairBack = true;
-                                                    }
-                                                    pass;
-                                                    default: pass;
-                                                }
-                                                di2 = di2 + 1;
-                                            }
-                                            db = db + 1;
-                                        }
-                                        let ifaceDst = !this.m.classIndex.has(objNameOf(this.localTy(f, dst)));
-                                        if (defs == 1 || this.ownsObjectLocal(dst) || copies[dst]) && (ifaceDst || pairBack) {
-                                            plans[bi][ii] = ARC_RETAIN_COPY;
-                                        }
+                                        plans[bi][ii] = ARC_RETAIN_COPY;
                                     }
                                     if plans[bi][ii] != ARC_NONE {
                                         sources[src] = true;
@@ -2905,6 +2898,47 @@ class Emitter {
                                             anyCopies = true;
                                         }
                                     }
+                                    if plans[bi][ii] == ARC_NONE {
+                                        let pairBack3 = false;
+                                        let pb3 = 0;
+                                        while pb3 < f.blocks.length() && !pairBack3 {
+                                            let pinstrs3 = f.blocks[pb3].instrs;
+                                            let pi3 = 0;
+                                            while pi3 < pinstrs3.length() && !pairBack3 {
+                                                switch pinstrs3[pi3] {
+                                                    case.Copy(_, pdst, psrc):
+                                                    pairBack3 = pdst == src && psrc == dst;
+                                                    pass;
+                                                    default: pass;
+                                                }
+                                                pi3 = pi3 + 1;
+                                            }
+                                            pb3 = pb3 + 1;
+                                        }
+                                        let ifaceDst3 = !this.m.classIndex.has(objNameOf(this.localTy(f, dst)));
+                                        let srcReads = 0;
+                                        let rb3 = 0;
+                                        while rb3 < f.blocks.length() {
+                                            let rinstrs3 = f.blocks[rb3].instrs;
+                                            let ri3 = 0;
+                                            while ri3 < rinstrs3.length() {
+                                                let rreads3: Array<Int> = [];
+                                                instrReads(rinstrs3[ri3], rreads3);
+                                                if containsInt(rreads3, src) {
+                                                    srcReads = srcReads + 1;
+                                                }
+                                                ri3 = ri3 + 1;
+                                            }
+                                            rb3 = rb3 + 1;
+                                        }
+                                        if (ifaceDst3 || pairBack3) && !(param && srcReads == 1) {
+                                            plans[bi][ii] = ARC_RETAIN_COPY;
+                                            sources[src] = true;
+                                            changed = changed || !copies[dst];
+                                            copies[dst] = true;
+                                            anyCopies = true;
+                                        }
+                                    }
                                 }
                             }
                             let arc = plans[bi][ii];
@@ -2914,11 +2948,15 @@ class Emitter {
                                 changed = true;
                             }
                         }
-                        if dst != src && dst < f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ && plans[bi][ii] == ARC_NONE && castMoves[src] {
+                        if dst != src && dst < f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ && plans[bi][ii] == ARC_NONE && (castMoves[src] || copies[src]) {
                             let fsite = this.objectCopySite(f, bi, ii, dst, false);
                             if fsite >= 0 {
                                 let ffacts = this.arcFacts as ReleaseOldRes;
                                 plans[bi][ii] = ffacts.siteSafe[fsite]? ARC_OVERWRITE: ARC_MOVE;
+                                sources[src] = true;
+                                anyCopies = true;
+                            } else if !this.m.classIndex.has(objNameOf(this.localTy(f, dst))) {
+                                plans[bi][ii] = ARC_RETAIN_COPY;
                                 sources[src] = true;
                                 anyCopies = true;
                             }
@@ -3323,6 +3361,36 @@ class Emitter {
             bi = bi + 1;
         }
         return false;
+    }
+
+    fn planStrCopies(f: Function, plans: Array<Array<Int>>): Void {
+        let bi = 0;
+        while bi < f.blocks.length() && !this.failed {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() && !this.failed {
+                switch instrs[ii] {
+                    case.Copy(_, dst, src):
+                    if plans[bi][ii] == ARC_NONE && src != dst && dst >= f.params.length() && this.isStringLocal(f, dst) && this.isStringLocal(f, src) {
+                        let fsite = this.objectCopySite(f, bi, ii, dst, false);
+                        if fsite >= 0 {
+                            let ffacts = this.arcFacts as ReleaseOldRes;
+                            plans[bi][ii] = ffacts.siteSafe[fsite]? ARC_OVERWRITE: ARC_MOVE;
+                        } else {
+                            let tsite = this.objectCopySite(f, bi, ii, dst, true);
+                            if tsite >= 0 {
+                                let tfacts = this.arcFacts as ReleaseOldRes;
+                                plans[bi][ii] = tfacts.siteSafe[tsite]? ARC_RETAIN_OVERWRITE: ARC_RETAIN_COPY;
+                            }
+                        }
+                    }
+                    pass;
+                    default: pass;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
     }
 
     fn planClosureLocals(f: Function, plans: Array<Array<Int>>): Void {
@@ -3790,7 +3858,7 @@ class Emitter {
             b = b + 1;
         }
         if writes != 1 || writeBlock != 0 {
-            return false;
+            return this.ownsObjectLocal(obj);
         }
         let instrs = f.blocks[0].instrs;
         let plan = plans[0];
@@ -3860,8 +3928,173 @@ class Emitter {
         return false;
     }
 
+    fn planStrFieldLoad(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int, field: Int, temp: Int): Bool {
+        let oty = this.localTy(f, obj);
+        if lirTypeTag(oty) != TAG_OBJ || !this.m.classIndex.has(objNameOf(oty)) {
+            return false;
+        }
+        let desc = this.classDescOf(this.m.classIndex.get(objNameOf(oty)) as Int);
+        if desc == null {
+            return false;
+        }
+        let d = desc as ClassDesc;
+        if field < 0 || field >= d.fields.length() || lirTypeTag(d.fields[field].ty) != TAG_STR {
+            return false;
+        }
+        let instrs = f.blocks[bi].instrs;
+        if ii + 1 >= instrs.length() {
+            return false;
+        }
+        switch instrs[ii + 1] {
+            case.Copy(_, dst, src):
+            if src != temp || dst < f.params.length() || !this.isStringLocal(f, dst) {
+                return false;
+            }
+            let site = this.objectCopySite(f, bi, ii + 1, dst, false);
+            if site < 0 {
+                return false;
+            }
+            if !this.loadReceiverProven(f, plans, bi, ii, obj) {
+                return false;
+            }
+            let facts = this.arcFacts as ReleaseOldRes;
+            plans[bi][ii] = ARC_FIELD_LOAD;
+            plans[bi][ii + 1] = facts.siteSafe[site]? ARC_OVERWRITE: ARC_MOVE;
+            return true;
+            pass;
+            default: pass;
+        }
+        return false;
+    }
+
+    fn planArrayFieldLoad(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int, field: Int, temp: Int): Bool {
+        let oty = this.localTy(f, obj);
+        if lirTypeTag(oty) != TAG_OBJ || !this.m.classIndex.has(objNameOf(oty)) {
+            return false;
+        }
+        let desc = this.classDescOf(this.m.classIndex.get(objNameOf(oty)) as Int);
+        if desc == null {
+            return false;
+        }
+        let d = desc as ClassDesc;
+        if field < 0 || field >= d.fields.length() || !lirTypeEq(d.fields[field].ty, this.localTy(f, temp)) {
+            return false;
+        }
+        let relIdx = -1;
+        let instrs = f.blocks[bi].instrs;
+        let j = ii + 1;
+        while j < instrs.length() {
+            switch instrs[j] {
+                case.Release(_, relObj, relLocal):
+                if relObj == temp && !relLocal && relIdx < 0 {
+                    relIdx = j;
+                }
+                pass;
+                case.ArrayLen(_, _, _):
+                pass;
+                case.ArrayGet(_, _, _, _, _, _):
+                pass;
+                default:
+                let jreads: Array<Int> = [];
+                instrReads(instrs[j], jreads);
+                if containsInt(jreads, temp) {
+                    return false;
+                }
+                pass;
+            }
+            j = j + 1;
+        }
+        if relIdx < 0 {
+            return false;
+        }
+        let reads = 0;
+        let cb = 0;
+        while cb < f.blocks.length() {
+            let binstrs = f.blocks[cb].instrs;
+            let ci = 0;
+            while ci < binstrs.length() {
+                let creads: Array<Int> = [];
+                instrReads(binstrs[ci], creads);
+                let r = 0;
+                while r < creads.length() {
+                    if creads[r] == temp {
+                        reads = reads + 1;
+                    }
+                    r = r + 1;
+                }
+                ci = ci + 1;
+            }
+            cb = cb + 1;
+        }
+        let defs = 0;
+        let db = 0;
+        while db < f.blocks.length() {
+            let dinstrs = f.blocks[db].instrs;
+            let di = 0;
+            while di < dinstrs.length() {
+                let ddsts: Array<Int> = [];
+                instrDsts(dinstrs[di], ddsts);
+                if containsInt(ddsts, temp) {
+                    defs = defs + 1;
+                }
+                di = di + 1;
+            }
+            db = db + 1;
+        }
+        if defs != 1 || !this.loadReceiverProven(f, plans, bi, ii, obj) {
+            return false;
+        }
+        plans[bi][ii] = ARC_FIELD_LOAD;
+        plans[bi][relIdx] = ARC_DISCARD;
+        if !this.ownsObjectLocal(temp) {
+            this.objectDrops.push(temp);
+        }
+        return true;
+    }
+
+    fn chainReceiverProven(f: Function, bi: Int, ii: Int, obj: Int): Bool {
+        if obj < f.params.length() {
+            return lirTypeTag(f.params[obj]) == TAG_OBJ;
+        }
+        let writes = 0;
+        let b = 0;
+        while b < f.blocks.length() {
+            let instrs = f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() {
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[i], dsts);
+                if containsInt(dsts, obj) {
+                    writes = writes + 1;
+                }
+                switch instrs[i] {
+                    case.AddrOf(_, _, src):
+                    if src == obj {
+                        return false;
+                    }
+                    pass;
+                    case.Release(_, relObj, relLocal):
+                    if relObj == obj && !relLocal && (b < bi || (b == bi && i < ii)) {
+                        return false;
+                    }
+                    pass;
+                    default: pass;
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        return writes >= 1;
+    }
+
     fn planFieldLoad(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int, field: Int, temp: Int): Void {
         let plan = plans[bi];
+        if temp >= f.params.length() && lirTypeTag(this.localTy(f, temp)) == TAG_STR && this.planStrFieldLoad(f, plans, bi, ii, obj, field, temp) {
+            return;
+        }
+        if temp >= f.params.length() && lirTypeTag(this.localTy(f, temp)) == TAG_ARRAY && this.isAdmittedArraySlot(f, temp) && this.planArrayFieldLoad(f, plans, bi, ii, obj, field, temp) {
+            return;
+        }
         if temp < f.params.length() || lirTypeTag(this.localTy(f, temp)) != TAG_OBJ {
             return;
         }
@@ -3877,6 +4110,79 @@ class Emitter {
             return;
         }
         let fname = objNameOf(d.fields[field].ty);
+        if this.m.classIndex.has(fname) && objNameOf(this.localTy(f, temp)) == fname {
+            let chainInstrs = f.blocks[bi].instrs;
+            let chainRel = -1;
+            if ii + 1 < chainInstrs.length() {
+                switch chainInstrs[ii + 1] {
+                    case.GetField(_, _, tobj, _):
+                    if tobj == temp {
+                        chainRel = 1;
+                    }
+                    pass;
+                    case.GetFieldByName(_, _, tobj2, _):
+                    if tobj2 == temp {
+                        chainRel = 1;
+                    }
+                    pass;
+                    default: pass;
+                }
+            }
+            let chainRelBlock = -1;
+            if chainRel >= 0 {
+                chainRel = -1;
+                let cb2 = 0;
+                while cb2 < f.blocks.length() && chainRel < 0 {
+                    let cinstrs = f.blocks[cb2].instrs;
+                    let cj = cb2 == bi? ii + 2: 0;
+                    while cj < cinstrs.length() && chainRel < 0 {
+                        switch cinstrs[cj] {
+                            case.Release(_, relObj, relLocal):
+                            if relObj == temp && !relLocal {
+                                chainRel = cj;
+                                chainRelBlock = cb2;
+                            }
+                            pass;
+                            default: pass;
+                        }
+                        cj = cj + 1;
+                    }
+                    cb2 = cb2 + 1;
+                }
+            }
+            if chainRel >= 0 {
+                let reads = 0;
+                let defs = 0;
+                let cb = 0;
+                while cb < f.blocks.length() {
+                    let binstrs = f.blocks[cb].instrs;
+                    let ci = 0;
+                    while ci < binstrs.length() {
+                        let creads: Array<Int> = [];
+                        instrReads(binstrs[ci], creads);
+                        let r = 0;
+                        while r < creads.length() {
+                            if creads[r] == temp {
+                                reads = reads + 1;
+                            }
+                            r = r + 1;
+                        }
+                        let ddsts: Array<Int> = [];
+                        instrDsts(binstrs[ci], ddsts);
+                        if containsInt(ddsts, temp) {
+                            defs = defs + 1;
+                        }
+                        ci = ci + 1;
+                    }
+                    cb = cb + 1;
+                }
+                if reads == 2 && defs == 1 && this.chainReceiverProven(f, bi, ii, obj) {
+                    plans[bi][ii] = ARC_FIELD_LOAD;
+                    plans[chainRelBlock][chainRel] = ARC_DISCARD;
+                    return;
+                }
+            }
+        }
         if !this.m.classIndex.has(fname) || objNameOf(this.localTy(f, temp)) != fname ||
         !this.isSingleUseTemp(f, temp) {
             return;
@@ -4729,6 +5035,179 @@ class Emitter {
         }
     }
 
+    fn planGeneralFieldStore(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, obj: Int, field: Int, value: Int): Void {
+        if plans[bi][ii] != ARC_NONE || obj < 0 || obj >= f.locals.length() || value < 0 || value >= f.locals.length() || obj == value {
+            return;
+        }
+        let oty = this.localTy(f, obj);
+        if lirTypeTag(oty) != TAG_OBJ {
+            return;
+        }
+        let name = objNameOf(oty);
+        if !this.m.classIndex.has(name) {
+            return;
+        }
+        let desc = this.classDescOf(this.m.classIndex.get(name) as Int);
+        if desc == null {
+            return;
+        }
+        let d = desc as ClassDesc;
+        if field < 0 || field >= d.fields.length() {
+            return;
+        }
+        let fty = d.fields[field].ty;
+        let ftag = lirTypeTag(fty);
+        if !lirTypeEq(fty, this.localTy(f, value)) {
+            return;
+        }
+        if ftag == TAG_OBJ {
+            if !this.fieldDropExists(d, field) {
+                return;
+            }
+        } else if ftag == TAG_STR {
+            if !this.fieldDropExists(d, field) {
+                return;
+            }
+        } else if ftag == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(fty))) {
+            if !this.fieldDropExists(d, field) {
+                return;
+            }
+        } else {
+            return;
+        }
+        let sites = 0;
+        let dom = computeDominators(f);
+        let writeBlocks: Array<Int> = [];
+        let sb = 0;
+        while sb < f.blocks.length() {
+            let sinstrs = f.blocks[sb].instrs;
+            let si = 0;
+            while si < sinstrs.length() {
+                let sdsts: Array<Int> = [];
+                instrDsts(sinstrs[si], sdsts);
+                if containsInt(sdsts, obj) {
+                    writeBlocks.push(sb);
+                }
+                switch sinstrs[si] {
+                    case.SetField(_, sobj, sfield, _):
+                    if sobj == obj && sfield == field {
+                        sites = sites + 1;
+                    }
+                    pass;
+                    case.SetFieldByName(_, sobj2, sname, _):
+                    if sobj2 == obj && (!d.fieldIndex.has(sname) || (d.fieldIndex.get(sname) as Int) == field) {
+                        sites = sites + 1;
+                    }
+                    pass;
+                    default: pass;
+                }
+                si = si + 1;
+            }
+            sb = sb + 1;
+        }
+        if sites != 1 {
+            return;
+        }
+        if obj >= f.params.length() {
+            if writeBlocks.length() == 0 {
+                return;
+            }
+            let wb = 0;
+            while wb < writeBlocks.length() {
+                if !dom.dominates(writeBlocks[wb], bi) {
+                    return;
+                }
+                wb = wb + 1;
+            }
+            if this.blockInCycle(f, bi) && !(writeBlocks.length() == 1 && this.loopStoreProven(f, bi, obj, value, writeBlocks[0], dom)) {
+                return;
+            }
+            if bi > 0 && !this.hasSingleIncomingEdge(f, bi) {
+                return;
+            }
+            if bi > 0 {
+                let eb = 0;
+                while eb < f.blocks.length() {
+                    let etargets = termTargets(f.blocks[eb].term);
+                    let et = 0;
+                    while et < etargets.length() {
+                        if etargets[et] == 0 {
+                            return;
+                        }
+                        et = et + 1;
+                    }
+                    eb = eb + 1;
+                }
+            }
+            if this.isCheckedSuccessBlock(f, bi) && !this.checkedSuccessStoreProven(f, plans, bi, ii, value) {
+                return;
+            }
+        }
+        let ancestors = this.blockAncestors(f, bi);
+        let b = 0;
+        while b < f.blocks.length() {
+            if (ancestors[b] && b != bi) || b == bi {
+                let instrs = f.blocks[b].instrs;
+                let limit = instrs.length();
+                if b == bi {
+                    limit = ii;
+                }
+                let i = 0;
+                while i < limit {
+                    switch instrs[i] {
+                        case.Release(_, relObj, _):
+                        if relObj == obj {
+                            return;
+                        }
+                        pass;
+                        case.Call(call):
+                        switch call.target {
+                            case.Builtin(bname):
+                            if bname != "__rnx_obj_class" && containsInt(call.args, obj) {
+                                return;
+                            }
+                            pass;
+                            default:
+                            if containsInt(call.args, obj) {
+                                return;
+                            }
+                            pass;
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    i = i + 1;
+                }
+            }
+            b = b + 1;
+        }
+        if this.deferBodies.length() != 0 {
+            let db = 0;
+            while db < this.deferBodies.length() {
+                let flat = flattenInstrs(this.deferBodies[db]);
+                let fi = 0;
+                while fi < flat.length() {
+                    let reads: Array<Int> = [];
+                    let writes: Array<Int> = [];
+                    instrReads(flat[fi], reads);
+                    instrDsts(flat[fi], writes);
+                    switch flat[fi] {
+                        case.Release(_, relObj2, _):
+                        writes.push(relObj2);
+                        pass;
+                        default: pass;
+                    }
+                    if containsInt(reads, obj) || containsInt(writes, obj) || containsInt(reads, value) || containsInt(writes, value) {
+                        return;
+                    }
+                    fi = fi + 1;
+                }
+                db = db + 1;
+            }
+        }
+        plans[bi][ii] = ARC_FIELD_STORE;
+    }
+
     fn planFieldStores(f: Function, plans: Array<Array<Int>>): Void {
         // Later-block admission is proven per store in planFreshFieldStore.
         let b = 0;
@@ -4739,12 +5218,14 @@ class Emitter {
                 switch instrs[i] {
                     case.SetField(_, obj, field, value):
                     this.planFreshFieldStore(f, plans, b, i, obj, field, value);
+                    this.planGeneralFieldStore(f, plans, b, i, obj, field, value);
                     pass;
                     case.SetFieldByName(_, obj, name, value):
                     if this.checkLocal(f, obj, "SetFieldByName obj") {
                         let d = this.classOfLocal(f, obj, "SetFieldByName");
                         if d != null {
                             this.planFreshFieldStore(f, plans, b, i, obj, this.fieldIndexOf(d as ClassDesc, name, "SetFieldByName"), value);
+                            this.planGeneralFieldStore(f, plans, b, i, obj, this.fieldIndexOf(d as ClassDesc, name, "SetFieldByName"), value);
                         }
                     }
                     pass;
@@ -4901,6 +5382,10 @@ class Emitter {
             case.Call(call):
             switch call.target {
                 case.Builtin(name):
+                if (name == "__rnx_any_unbox" || name == "__rnx_any_unbox_heap" || name == "rnx_any_unbox" || name == "rnx_any_unbox_heap") && call.args.length() == 1 && call.dsts.length() == 1
+                && containsInt(this.arrayStringSlots, call.dsts[0]) {
+                    return;
+                }
                 if (name == "rnx_string_len" || name == "__rnx_string_len") && call.args.length() == 1 && call.dsts.length() == 1
                 && this.isStringLocal(f, call.args[0]) && lirTypeTag(this.localTy(f, call.dsts[0])) == TAG_I64 {
                     return;
@@ -5048,6 +5533,14 @@ class Emitter {
         if !involves {
             return;
         }
+        switch cd.target {
+            case.Builtin(bname):
+            if bname == "__rnx_array_pop" || bname == "rnx_array_pop" {
+                return;
+            }
+            pass;
+            default: pass;
+        }
         let id = this.directCallId(cd);
         if id < 0 || id >= this.m.functions.length() {
             this.deferInstr("Call(array)", "M", "array arguments and results require a direct function target");
@@ -5129,6 +5622,21 @@ class Emitter {
                 this.deferInstr("Retain", "M", "array retain requires a terminal retain of a returned array");
             }
             return;
+            case.GetField(_, dst, _, _):
+            if this.isAdmittedArraySlot(f, dst) {
+                return;
+            }
+            pass;
+            case.SetField(_, _, _, svalue):
+            if this.isAdmittedArraySlot(f, svalue) {
+                return;
+            }
+            pass;
+            case.SetFieldByName(_, _, _, svalue2):
+            if this.isAdmittedArraySlot(f, svalue2) {
+                return;
+            }
+            pass;
             case.ArrayLen(_, _, _): return;
             case.ArrayGet(_, _, _, _, _, _): return;
             case.ArraySet(_, _, _, _, _, _): return;
@@ -5393,6 +5901,9 @@ class Emitter {
         }
         if !this.failed {
             this.planClosureLocals(f, arcPlans);
+        }
+        if !this.failed {
+            this.planStrCopies(f, arcPlans);
         }
         if !this.failed {
             this.planFieldLoads(f, arcPlans);

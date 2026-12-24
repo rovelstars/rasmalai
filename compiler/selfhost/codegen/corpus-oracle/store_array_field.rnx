@@ -1,0 +1,20 @@
+class Holder {
+    let tags: Array<String>;
+    init(t: Array<String>) {
+        this.tags = t;
+    }
+}
+
+fn overwrite(h: Holder, v: Array<String>): Void {
+    h.tags = v;
+}
+
+fn Main(): Int {
+    let h = new Holder(["x"]);
+    overwrite(h, ["aaa", "bb"]);
+    println!(h.tags.length);
+    println!(h.tags[0].length);
+    overwrite(h, ["z"]);
+    println!(h.tags[0].length);
+    return 0;
+}

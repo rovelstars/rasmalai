@@ -1,0 +1,7 @@
+fn Main(): Int {
+    let values = [10, 20, 30];
+    println!(values.pop());
+    println!(values.pop());
+    println!(values.length);
+    return 0;
+}

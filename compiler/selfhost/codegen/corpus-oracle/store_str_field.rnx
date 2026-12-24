@@ -1,0 +1,19 @@
+class Note {
+    let text: String;
+    init(t: String) {
+        this.text = t;
+    }
+}
+
+fn overwrite(n: Note, v: String): Void {
+    n.text = v;
+}
+
+fn Main(): Int {
+    let note = new Note("aa" + "bb");
+    overwrite(note, "cccccc");
+    println!(note.text.length);
+    overwrite(note, "dd");
+    println!(note.text.length);
+    return 0;
+}
