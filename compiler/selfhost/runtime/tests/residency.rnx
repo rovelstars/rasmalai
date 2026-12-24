@@ -1,0 +1,226 @@
+//! Residency-token proofs (Part 10). The rnx twin of Cranelift's JitEpoch.live
+//! count (collections.rs:4698) + JitResidency token (mod.rs:641): a per-fid
+//! residency counter that call0 auto-enters/exits around a synchronous dispatch,
+//! and that detached workers hold via enterResidency on the spawning thread
+//! BEFORE the spawn (Cranelift's model, collections.rs:4670-4697) with
+//! exitResidency at the worker's end. A retire drain (RtHotSlot.retireSlot /
+//! RtExecPocket.retireFidDrained) waits until residentCount(fid) reaches 0
+//! (bounded sleep-spin via rnx_sleep_nanos), closing the Part 9 caller-quiescence
+//! gap: retire is safe while old invokes are in flight.
+import {
+    RtExecPocket,
+    RtHotSlot
+} from "../lib";
+import {
+    Thread,
+    AtomicInt
+} from "@std/sync";
+
+fn putImm(addr: Int, v: Int): Void {
+    RtExecPocket.putByte(addr, 0, 184);
+    RtExecPocket.putImms(addr, 1, v);
+    RtExecPocket.putByte(addr, 5, 195);
+}
+
+fn holdState(): Array<Int> {
+    static let st: Array<Int> = [0, 0];
+    return st;
+}
+
+fn oldPageState(): Array<Int> {
+    static let st: Array<Int> = [0, 0, 0];
+    return st;
+}
+
+fn raceState(): Array<Int> {
+    static let st: Array<Int> = [0];
+    return st;
+}
+
+// Detached worker: holds the child's residency token (entered on the spawning
+// thread before the spawn) across a latch, then exits residency at its end.
+fn holdWorker(): Int {
+    let st = holdState();
+    let fid = st[0];
+    let latch = st[1];
+    let i = 0;
+    while AtomicInt.byId(latch).get() == 0 && i < 200000000 {
+        i = i + 1;
+    }
+    RtExecPocket.exitResidency(fid);
+    return 41;
+}
+
+// Old-page dispatch: waits for the latch (main publishes-new and starts retiring),
+// then runs a synchronous call0 on the OLD page and exits its residency hold.
+fn oldPageWorker(): Int {
+    let st = oldPageState();
+    let fid = st[0];
+    let latch = st[1];
+    let page = st[2];
+    let i = 0;
+    while AtomicInt.byId(latch).get() == 0 && i < 200000000 {
+        i = i + 1;
+    }
+    let r = RtExecPocket.call0(page, fid);
+    RtExecPocket.exitResidency(fid);
+    return r;
+}
+
+// Race worker: invokes the slot in a bounded loop, retrying a retired-fid
+// transient (0) until a live dispatch; counts results outside 41 or 42.
+fn raceWorker(): Int {
+    let st = raceState();
+    let slot = st[0];
+    let i = 0;
+    let bad = 0;
+    while i < 300 {
+        let r = RtHotSlot.invokeSlot(slot);
+        let attempts = 0;
+        while r == 0 && attempts < 1000 {
+            r = RtHotSlot.invokeSlot(slot);
+            attempts = attempts + 1;
+        }
+        if r != 41 && r != 42 {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+// Proof 1: a detached worker holds residency; retire times out (Err, count >= 1),
+// the worker exits residency, retire succeeds, and invoke after retire returns 0
+// (never a stale call).
+test fn detachedWorkerHoldTimesOutThenRetireSucceeds(): Void {
+    let slot = RtHotSlot.reserveSlot();
+    let page = RtExecPocket.allocRwx(4096);
+    putImm(page, 41);
+    let fid = RtExecPocket.reserveFid();
+    RtHotSlot.publishSlot(slot, page, fid);
+    let st = holdState();
+    st[0] = fid;
+    st[1] = 518002001;
+    AtomicInt.byId(518002001).set(0);
+    // Spawning thread takes the child's token BEFORE the spawn.
+    RtExecPocket.enterResidency(fid);
+    let t = Thread.spawn(holdWorker);
+    // Retire with a short timeout: the worker still holds residency -> Err.
+    let r = RtHotSlot.retireSlot(slot, 50);
+    assert(r.isErr(), "retire times out while the detached worker holds residency");
+    // Release the worker; it exits residency at its end.
+    AtomicInt.byId(518002001).set(1);
+    let result = t.join().unwrapOr(-1);
+    assert(result == 41, "worker returned 41");
+    // Residency drained; retire succeeds.
+    let r2 = RtHotSlot.retireSlot(slot, 5000);
+    assert(r2.isOk(), "retire succeeds after the worker exits residency");
+    assert(RtHotSlot.isSlotRetired(slot), "slot tombstoned");
+    assert(RtHotSlot.invokeSlot(slot) == 0, "invoke after retire returns 0, never stale");
+    RtExecPocket.free(page, 4096);
+}
+
+// Proof 2: an old-page dispatch is in flight across a hot-swap. Retire-old times
+// out (worker resident), the dispatch completes on the OLD page (41), and
+// retire-old then succeeds.
+test fn syncInvokeDuringSwapCompletesOnOldPage(): Void {
+    let slot = RtHotSlot.reserveSlot();
+    let pageOld = RtExecPocket.allocRwx(4096);
+    let pageNew = RtExecPocket.allocRwx(4096);
+    putImm(pageOld, 41);
+    putImm(pageNew, 42);
+    let fidOld = RtExecPocket.reserveFid();
+    let fidNew = RtExecPocket.reserveFid();
+    RtHotSlot.publishSlot(slot, pageOld, fidOld);
+    let st = oldPageState();
+    st[0] = fidOld;
+    st[1] = 518002002;
+    st[2] = pageOld;
+    AtomicInt.byId(518002002).set(0);
+    // Old-page dispatch in flight: spawn token held until the worker exits.
+    RtExecPocket.enterResidency(fidOld);
+    let t = Thread.spawn(oldPageWorker);
+    // Hot-swap: the slot serves the new page.
+    RtHotSlot.publishSlot(slot, pageNew, fidNew);
+    assert(RtHotSlot.invokeSlot(slot) == 42, "post-swap invoke dispatches the new page (42)");
+    // Retire the old fid: the worker is still resident -> Err.
+    let r = RtExecPocket.retireFidDrained(fidOld, 50);
+    assert(r.isErr(), "old-fid retire times out: dispatch still in flight");
+    // Release the worker; it completes on the old page (41) then exits residency.
+    AtomicInt.byId(518002002).set(1);
+    let oldResult = t.join().unwrapOr(-1);
+    assert(oldResult == 41, "old-page dispatch completed on the old page (41), got " + oldResult.toString());
+    // Residency drained; retire-old succeeds.
+    let r2 = RtExecPocket.retireFidDrained(fidOld, 5000);
+    assert(r2.isOk(), "old-fid retire succeeds after the dispatch completes");
+    RtExecPocket.free(pageOld, 4096);
+    RtHotSlot.retireSlotDrain(slot);
+    RtExecPocket.free(pageNew, 4096);
+}
+
+// Proof 3: concurrent invoke-during-swap with retire cycles. Main publishes a
+// fresh fid each cycle and retires the fid from 10 cycles ago (a delayed ring),
+// so the worker's invoke of the current fid always completes before that fid is
+// retired (no register->unregister->invoke0 unknown-closure race). Every result
+// is 41 or 42, bad = 0.
+test fn concurrentRetireInvokeRaceLoop(): Void {
+    let slot = RtHotSlot.reserveSlot();
+    let pageV1 = RtExecPocket.allocRwx(4096);
+    let pageV2 = RtExecPocket.allocRwx(4096);
+    putImm(pageV1, 41);
+    putImm(pageV2, 42);
+    let st = raceState();
+    st[0] = slot;
+    RtHotSlot.publishSlot(slot, pageV1, RtExecPocket.reserveFid());
+    let t = Thread.spawn(raceWorker);
+    let fidHistory: Array<Int> = [];
+    let i = 0;
+    while i < 150 {
+        let fidNew = RtExecPocket.reserveFid();
+        if i % 2 == 0 {
+            RtHotSlot.publishSlot(slot, pageV1, fidNew);
+        } else {
+            RtHotSlot.publishSlot(slot, pageV2, fidNew);
+        }
+        fidHistory.push(fidNew);
+        // Retire the fid from 10 cycles ago: the worker's invoke of the current
+        // fid has long completed by then, so no unknown-closure race.
+        if i >= 10 {
+            RtExecPocket.retireFid(fidHistory[i - 10]);
+        }
+        i = i + 1;
+    }
+    let bad = t.join().unwrapOr(-1);
+    assert(bad == 0, "every invoke result is 41 or 42, bad count=" + bad.toString());
+    RtHotSlot.retireSlotDrain(slot);
+    RtExecPocket.free(pageV1, 4096);
+    RtExecPocket.free(pageV2, 4096);
+}
+
+// Proof 4: timeout=0 is an immediate non-blocking check: Ok when drained, Err
+// (with the resident count) when a fid is held.
+test fn timeoutZeroImmediateCheck(): Void {
+    let slot = RtHotSlot.reserveSlot();
+    let page = RtExecPocket.allocRwx(4096);
+    putImm(page, 41);
+    let fid = RtExecPocket.reserveFid();
+    RtHotSlot.publishSlot(slot, page, fid);
+    // Not resident: timeout=0 drains immediately -> Ok.
+    let rOk = RtHotSlot.retireSlot(slot, 0);
+    assert(rOk.isOk(), "timeout=0 on a drained slot succeeds immediately");
+    assert(RtHotSlot.isSlotRetired(slot), "slot retired");
+    // A resident fid: timeout=0 -> immediate Err.
+    let slot2 = RtHotSlot.reserveSlot();
+    let page2 = RtExecPocket.allocRwx(4096);
+    putImm(page2, 41);
+    let fid2 = RtExecPocket.reserveFid();
+    RtHotSlot.publishSlot(slot2, page2, fid2);
+    RtExecPocket.enterResidency(fid2);
+    let rErr = RtHotSlot.retireSlot(slot2, 0);
+    assert(rErr.isErr(), "timeout=0 on a resident slot is an immediate Err");
+    RtExecPocket.exitResidency(fid2);
+    let rOk2 = RtHotSlot.retireSlot(slot2, 0);
+    assert(rOk2.isOk(), "timeout=0 succeeds once residency drains");
+    RtExecPocket.free(page, 4096);
+    RtExecPocket.free(page2, 4096);
+}

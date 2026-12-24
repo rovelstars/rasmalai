@@ -89,7 +89,7 @@ test fn hotSwapPublishThenSwapFresh(): Void {
     // quiescence reached (synchronous invokes done); retire old fid + page.
     RtExecPocket.retireFid(fidV1);
     RtExecPocket.free(pageV1, 4096);
-    RtHotSlot.retireSlot(slot);
+    RtHotSlot.retireSlotDrain(slot);
     RtExecPocket.free(pageV2, 4096);
 }
 
@@ -101,7 +101,7 @@ test fn retireSlotLoudNeverCalls(): Void {
     let fid = RtExecPocket.reserveFid();
     RtHotSlot.publishSlot(slot, page, fid);
     assert(RtHotSlot.invokeSlot(slot) == 41, "live slot dispatches 41");
-    RtHotSlot.retireSlot(slot);
+    RtHotSlot.retireSlotDrain(slot);
     assert(RtHotSlot.isSlotRetired(slot), "slot tombstoned");
     assert(RtHotSlot.invokeSlot(slot) == 0, "retired slot invokeSlot=0, never calls");
     assert(RtHotSlot.loadSlot(slot).isErr(), "retired slot loadSlot is Err");
@@ -134,7 +134,7 @@ test fn concurrentInvokeDuringSwap(): Void {
     }
     let bad = t.join().unwrapOr(-1);
     assert(bad == 0, "every invoke result is 41 or 42, bad count=" + bad.toString());
-    RtHotSlot.retireSlot(slot);
+    RtHotSlot.retireSlotDrain(slot);
     RtExecPocket.retireFid(fidV1);
     RtExecPocket.retireFid(fidV2);
     RtExecPocket.free(pageV1, 4096);
@@ -165,7 +165,7 @@ test fn concurrentSlotReserveUnique(): Void {
         i = i + 1;
     }
     let retired = sink[3];
-    RtHotSlot.retireSlot(retired);
+    RtHotSlot.retireSlotDrain(retired);
     let next = RtHotSlot.reserveSlot();
     assert(next != retired, "retired slot is not re-handled-out");
     assert(next > retired, "reserve advances past the retired slot");

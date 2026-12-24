@@ -37,7 +37,8 @@ import {
     fn rnx_closure_unregister(fid: Int): Void,
     fn rnx_closure_new(fid: Int, ncaps: Int): Int,
     fn rnx_closure_invoke0(box: Int): Int,
-    fn rnx_closure_release(box: Int): Int
+    fn rnx_closure_release(box: Int): Int,
+    fn rnx_sleep_nanos(nanos: Int): Void
 } from native "c";
 
 export class ScanCarry {
@@ -31513,13 +31514,93 @@ export class RtExecPocket {
         if box == 0 {
             return 0;
         }
+        // Synchronous residency hold: the dispatch keeps the page's code mapped
+        // for the duration of the call (the rnx twin of Cranelift's
+        // JitResidency::enter token, mod.rs:641). enterResidency/exitResidency
+        // bracket the invoke so a concurrent retire drain waits for it.
+        RtExecPocket.enterResidency(fid);
         let r: Int = unsafe {
             rnx_closure_invoke0(box)
         };
+        RtExecPocket.exitResidency(fid);
         unsafe {
             rnx_closure_release(box);
         }
         return r;
+    }
+
+    // ---- Per-page residency (Part 10) ----
+    //
+    // A residency counter per fid (the exec page identity), the rnx twin of
+    // Cranelift's JitEpoch.live count (collections.rs:4698). enterResidency
+    // increments, exitResidency decrements; residentCount reads. call0 auto-enters
+    // and exits around a synchronous dispatch, so a synchronous invoke holds
+    // residency(fid) for the duration of the call. Detached workers take the
+    // child's token on the spawning thread BEFORE the spawn (Cranelift's model,
+    // collections.rs:4670-4697) via enterResidency, and exitResidency at the
+    // worker's end. A retire drain waits until residentCount(fid) reaches 0.
+    //
+    // Counting unification: residentCount(fid) = synchronous call0 holds +
+    // detached spawn/worker holds. The Part 9 per-slot inFlight(slot) counter is
+    // retained as the per-slot synchronous diagnostic; it is a distinct key from
+    // the per-fid residency, so a synchronous invoke increments inFlight(slot)
+    // and residency(fid) without double-counting within either counter.
+    //
+    // Cell ids: 518001000 + fid, namespaced away from the exec pocket's
+    // 518000001/2, the slot pocket's 518000010/011/012/013 and 518000100/500/900.
+
+    static fn residencyCell(fid: Int): AtomicInt {
+        return AtomicInt.byId(518001000 + fid);
+    }
+
+    static fn enterResidency(fid: Int): Int {
+        return RtExecPocket.residencyCell(fid).fetchAdd(1);
+    }
+
+    static fn exitResidency(fid: Int): Void {
+        RtExecPocket.residencyCell(fid).fetchAdd(0 - 1);
+    }
+
+    static fn residentCount(fid: Int): Int {
+        return RtExecPocket.residencyCell(fid).get();
+    }
+
+    // Bounded drain: sleep-spin (rnx_sleep_nanos, 1ms steps) re-reading
+    // residentCount(fid) until it reaches 0 or timeoutMs elapses. timeoutMs < 0
+    // blocks until drained (Cranelift-faithful, no timeout). timeoutMs == 0 is an
+    // immediate non-blocking check. Returns the resident count at exit (0 = drained).
+    // The 1ms step matches rnx_sleep_nanos's real scheduler floor, so timeoutMs
+    // maps to wall time. Progress: each iteration either lowers the count (toward
+    // drain) or advances sleptNanos by 1ms (toward the timeout bound), so the loop
+    // is bounded by min(timeout, drain).
+    static fn drainResidency(fid: Int, timeoutMs: Int): Int {
+        let sleptNanos: Int = 0;
+        let stepNanos: Int = 1000000;
+        let limitNanos: Int = timeoutMs * 1000000;
+        let count: Int = RtExecPocket.residentCount(fid);
+        while count > 0 {
+            if timeoutMs >= 0 && sleptNanos >= limitNanos {
+                break;
+            }
+            unsafe {
+                rnx_sleep_nanos(stepNanos);
+            }
+            sleptNanos = sleptNanos + stepNanos;
+            count = RtExecPocket.residentCount(fid);
+        }
+        return count;
+    }
+
+    // Retire a fid after its residency drains: wait for residentCount(fid) == 0
+    // (bounded by timeoutMs), then tombstone + substrate unregister + epoch bump.
+    // Err names the fid and the still-resident count on expiry.
+    static fn retireFidDrained(fid: Int, timeoutMs: Int): Result<Int, String> {
+        let count: Int = RtExecPocket.drainResidency(fid, timeoutMs);
+        if count > 0 {
+            return Result.Err("fid " + fid.toString() + " still resident: count=" + count.toString());
+        }
+        RtExecPocket.retireFid(fid);
+        return Result.Ok(0);
     }
 
     // Substrate-level primitives that bypass the reservation gate, for the
@@ -31649,11 +31730,38 @@ export class RtHotSlot {
         return RtHotSlot.inFlightCell(slot).get();
     }
 
-    // Retire the slot: tombstone it so invokeSlot/loadSlot stop serving it, and
-    // retire the current fid (tombstone + substrate unregister + epoch bump).
-    // Caller quiescence contract: inFlight(slot) == 0 before retiring.
-    static fn retireSlot(slot: Int): Void {
+    // Retire the slot with a residency drain: wait for the current fid's
+    // residentCount to reach 0 (bounded by timeoutMs; timeoutMs < 0 blocks, 0 is
+    // an immediate check), then tombstone the slot and retire the fid (tombstone
+    // + substrate unregister + epoch bump). Err names the slot and the
+    // still-resident count on expiry. This closes the Part 9 caller-quiescence
+    // gap: retire is safe while old invokes are in flight (they complete on the
+    // old page, then the drain sees count 0 and retire proceeds).
+    static fn retireSlot(slot: Int, timeoutMs: Int): Result<Int, String> {
         let fid: Int = RtHotSlot.fidCell(slot).get();
+        if fid != 0 {
+            let count: Int = RtExecPocket.drainResidency(fid, timeoutMs);
+            if count > 0 {
+                return Result.Err("slot " + slot.toString() + " still resident: count=" + count.toString());
+            }
+        }
+        let retired = RtHotSlot.retiredSlots();
+        RtHotSlot.retiredMutex().lock();
+        retired.push(slot);
+        RtHotSlot.retiredMutex().unlock();
+        if fid != 0 {
+            RtExecPocket.retireFid(fid);
+        }
+        return Result.Ok(0);
+    }
+
+    // Blocking retire (Cranelift-faithful Drop semantics, mod.rs:331): drain the
+    // slot's current fid residency with no timeout, then tombstone + retireFid.
+    static fn retireSlotDrain(slot: Int): Void {
+        let fid: Int = RtHotSlot.fidCell(slot).get();
+        if fid != 0 {
+            RtExecPocket.drainResidency(fid, 0 - 1);
+        }
         let retired = RtHotSlot.retiredSlots();
         RtHotSlot.retiredMutex().lock();
         retired.push(slot);

@@ -16422,6 +16422,38 @@ reserved across two threads are unique; the statics carry rules hold. No new
 foreign decls were added (AtomicInt/Mutex/rtSysAlloc/RtExecPocket all predate
 this part), so the census is unchanged.
 
+Residency tokens (Part 10). The exec pocket gains a per-fid residency counter
+(the rnx twin of Cranelift's `JitEpoch.live` count, collections.rs:4698, and
+`JitResidency` token, mod.rs:641): `enterResidency(fid)` / `exitResidency(fid)`
+increment/decrement an `AtomicInt` cell (`518001000 + fid`), `residentCount(fid)`
+reads it. `call0` auto-enters and exits around a synchronous dispatch, so a
+synchronous invoke holds residency(fid) for the duration of the call. Detached
+workers take the child's token on the spawning thread BEFORE the spawn (Cranelift's
+model, collections.rs:4670-4697) via `enterResidency`, and `exitResidency` at the
+worker's end. Counting unification: `residentCount(fid)` = synchronous `call0`
+holds + detached spawn/worker holds; the Part 9 per-slot `inFlight(slot)` counter
+is retained as the per-slot synchronous diagnostic (a distinct key, so no
+double-count within either counter). Retire now drains residency instead of
+requiring caller proof: `RtExecPocket.retireFidDrained(fid, timeoutMs)` and
+`RtHotSlot.retireSlot(slot, timeoutMs)` sleep-spin (via `rnx_sleep_nanos`, 1ms
+steps so `timeoutMs` maps to wall time) re-reading `residentCount(fid)` until it
+reaches 0 or the timeout expires, then tombstone + `retireFid`; `timeoutMs < 0`
+blocks until drained (Cranelift-faithful `Drop` semantics, mod.rs:331), and
+`timeoutMs == 0` is an immediate non-blocking check. `RtHotSlot.retireSlotDrain`
+is the blocking variant. This closes the Part 9 caller-quiescence gap: publish-new
+then retire-old is safe while old invokes are in flight (they complete on the old
+page, the drain sees count 0, then retire unregisters + epoch-bumps and the
+caller frees the page). The drain loop is bounded: each iteration either lowers
+the count or advances the slept-time toward the bound. Proofs in
+`tests/residency.rnx`: a detached worker hold makes retire time out (Err, count
+>= 1) then succeed after the worker exits, with invoke after retire returning 0;
+an old-page dispatch completes on the old page (41) across a hot-swap while
+retire-old times out then succeeds; a concurrent invoke-during-swap loop with
+delayed retire cycles yields only 41 or 42 (bad = 0); timeout=0 is an immediate
+Err when resident and Ok when drained. The only new foreign decl is
+`rnx_sleep_nanos`, which is already in both `RtForeignDecls` and
+`RtTrampolineMap`, so the census is unchanged.
+
 Deferred, named: macOS `MAP_JIT` (the pthread JIT write-protect
 toggle) and the Windows `VirtualAlloc` path; Linux x86_64 only in
 this part, and the Mode C JIT layer should raise a loud E108 on
