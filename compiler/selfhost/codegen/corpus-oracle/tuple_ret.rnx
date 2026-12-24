@@ -1,0 +1,16 @@
+fn divRem(num: Int, den: Int): (Int, Int) {
+    return (num / den, num % den);
+}
+
+fn triple(x: Int): (Int, Int, Int) {
+    return (x, x + 1, x + 2);
+}
+
+fn Main(): Int {
+    let(q, r) = divRem(10, 3);
+    println!(q * 10 + r);
+    println!(divRem(7, 2).1);
+    let(a, b, c) = triple(5);
+    println!(a * 100 + b * 10 + c);
+    return 0;
+}

@@ -1,0 +1,18 @@
+fn countRange(r: Range): Int {
+    let t = 0;
+    for x in r {
+        t = t + x;
+    }
+    return t;
+}
+
+fn makeRange(): Range {
+    return 3..6;
+}
+
+fn Main(): Int {
+    println!(countRange(makeRange()));
+    let r = makeRange();
+    println!(countRange(r));
+    return 0;
+}

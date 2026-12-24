@@ -624,6 +624,16 @@ test fn spawnForeignReachesLink() {
     assert(!fs.exists(reqPath), "foreign build emits no seam request");
 }
 
+test fn spawnTupleReachesLink() {
+    let dir = scratchDir("spawntuple");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn divRem(num: Int, den: Int): (Int, Int) \{\n    return (num / den, num % den);\n}\nfn Main(): Int \{\n    let (q, r) = divRem(10, 3);\n    return q * 10 + r;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "tuple reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "tuple build emits no seam request");
+}
+
 test fn spawnNestedArrayKeepsCore1Seam() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());

@@ -29,6 +29,7 @@ import {
     MethodRef,
     lirTypeEq,
     lirTypeTag,
+    flatSig,
     innerOf,
     TAG_I64,
     TAG_U64,
@@ -702,6 +703,23 @@ fn isSigBlockedTy(t: LirType): Bool {
     return isMultiSlotTy(t) || tag == TAG_ARRAY || tag == TAG_CLOSURE || tag == TAG_GENREF;
 }
 
+fn sigTypeBlocked(t: LirType): Bool {
+    let tag = lirTypeTag(t);
+    if tag == TAG_TUPLE || tag == TAG_RANGE {
+        let slots = flatSig(t);
+        let i = 0;
+        while i < slots.length() {
+            let stag = lirTypeTag(slots[i]);
+            if stag == TAG_VEC4F || stag == TAG_VEC4I || stag == TAG_GENREF {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    return isSigBlockedTy(t);
+}
+
 fn isScalarArrayTy(t: LirType): Bool {
     if lirTypeTag(t) != TAG_ARRAY {
         return false;
@@ -995,7 +1013,30 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         return "";
         case.Call(call):
         if call.dsts.length() > 1 {
-            return "Call multi-dst in fn " + f.name;
+            let multiOk = false;
+            switch call.target {
+                case.Fn(mid):
+                if mid >= 0 && mid < m.functions.length() {
+                    let mflat = flatSig(m.functions[mid].ret);
+                    if mflat.length() == call.dsts.length() && call.dsts.length() <= 7 && !sigTypeBlocked(m.functions[mid].ret) {
+                        multiOk = true;
+                    }
+                }
+                pass;
+                case.Method(_, mid):
+                if mid >= 0 && mid < m.functions.length() {
+                    let mflat2 = flatSig(m.functions[mid].ret);
+                    if mflat2.length() == call.dsts.length() && call.dsts.length() <= 7 && !sigTypeBlocked(m.functions[mid].ret) {
+                        multiOk = true;
+                    }
+                }
+                pass;
+                default:
+                pass;
+            }
+            if !multiOk {
+                return "Call multi-dst in fn " + f.name;
+            }
         }
         let throwing = call.err != null || call.errSentinel >= 0;
         if inDefer && throwing {
@@ -1086,7 +1127,7 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         }
         let di = 0;
         while di < call.dsts.length() {
-            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) && !(isEnumLocal(f, call.dsts[di]) && !inDefer) {
+            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) && !(isEnumLocal(f, call.dsts[di]) && !inDefer) && !(call.dsts.length() > 1 && !inDefer) {
                 return "Call heap result in fn " + f.name;
             }
             di = di + 1;
@@ -1206,14 +1247,14 @@ fn classifyModuleShape(m: Module): String {
         sigTypes.push(f.ret);
         let ti = 0;
         while ti < sigTypes.length() {
-            if isSigBlockedTy(sigTypes[ti]) && !isAdmittedArrayTy(sigTypes[ti]) && lirTypeTag(sigTypes[ti]) != TAG_CLOSURE {
+            if sigTypeBlocked(sigTypes[ti]) && !isAdmittedArrayTy(sigTypes[ti]) && lirTypeTag(sigTypes[ti]) != TAG_CLOSURE {
                 return "unsupported signature type in fn `" + f.name + "`";
             }
             ti = ti + 1;
         }
         ti = 0;
         while ti < f.locals.length() {
-            if isSigBlockedTy(f.locals[ti]) && !isAdmittedArrayTy(f.locals[ti]) && lirTypeTag(f.locals[ti]) != TAG_CLOSURE {
+            if sigTypeBlocked(f.locals[ti]) && !isAdmittedArrayTy(f.locals[ti]) && lirTypeTag(f.locals[ti]) != TAG_CLOSURE {
                 return "unsupported local type in fn `" + f.name + "`";
             }
             ti = ti + 1;
@@ -1231,7 +1272,7 @@ fn classifyModuleShape(m: Module): String {
             }
             switch blk.term {
                 case.Ret(vals):
-                if vals.length() > 1 {
+                if vals.length() > 1 && (lirTypeTag(f.ret) == TAG_VOID || flatSig(f.ret).length() != vals.length() || vals.length() > 7 || sigTypeBlocked(f.ret)) {
                     return "Ret multi-slot in fn `" + f.name + "`";
                 }
                 pass;

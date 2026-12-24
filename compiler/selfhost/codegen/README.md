@@ -164,7 +164,7 @@ landed is a loud `E108` naming the instruction and its class.
 | StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
 | PtrLoad/PtrStore (I8/Bool/F32 widths, zero-extend) | T | landed; volatile deferred (M) |
-| RangeLo/RangeHi/RangeStep, Range, Stride, Extract | M | deferred (the LLVM path rejects these too) |
+| RangeLo/RangeHi/RangeStep, Stride, Extract | M | deferred (the LLVM path rejects these too); Range values as flat four-slot params and returns are landed (builder desugars range loops to scalar blocks) |
 | StaticLoad/StaticStore | T | landed (per-module cells) |
 | Call Fn, Call Method, Call Builtin (plain symbol) | T/R | landed for non-throwing calls with at most one dst; fresh direct object results can move or be discarded |
 | Call throwing Fn/Method | M | landed for plain single-slot values and fresh object results, with `BrErr` routing, including escaping `Throw` catch edges |
@@ -172,7 +172,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Call Dyn | M | deferred (Any receivers only; LLVM rejects Dyn outright) |
 | Call Foreign | M/H | landed for real SysV scalar signatures from libc/libm: integer/bool/byte params in GP registers, float params in xmm registers, stack spill past six GP or eight xmm args, scalar returns zero-extended or width-adapted as LLVM does; checked foreign calls, Pointer/Any params, other native libs, and defer-body foreign calls deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
-| Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
+| Ret multi-slot, Tuple/Range params and returns | H | landed for flat tuple and range signatures up to seven slots (builder already flattens params, call args, destinations and return values; return slots travel in rax, rdx, rcx, r8, r9, r10, r11 in order, checked error exits zero them); Vec params and returns deferred |
 | Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots, proven discards, String slots and Any temps; `ReleaseField` for object, String and admitted-array fields in their registered destructors; general ARC dispatch deferred |
 | ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements and String elements |
 | ArrayPop | R | deferred (typed instr has no LLVM lowering and no builder emission); the `__rnx_array_pop` builtin shape is landed |
@@ -363,6 +363,10 @@ through Any box/unbox temp releases.
   sqrt/ldexp/pow, void srand, and eight/seven-argument calls
   spilling to the stack; the stack callee is an internal
   function whose prologue reads SysV locations).
+  `tuple_ret`, `tuple_param`, `tuple_heap`, `tuple_checked`,
+  `range_param` and `range_ret` cover flat tuple and range
+  signatures (heap tuple slots follow tempsweep move sites;
+  the probe counter reaches 7 at scope exit, as in stock).
   `switches` uses a frame-backed enum tag in the hand-written dump so
   it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
   covers direct catches and checked-call propagation, and

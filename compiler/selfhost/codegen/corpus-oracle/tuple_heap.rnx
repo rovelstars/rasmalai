@@ -1,0 +1,39 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+
+fn makePair(): (Probe, Int) {
+    let p = new Probe(7);
+    return (p, 3);
+}
+
+fn makeLabel(): (String, Int) {
+    return ("abcd", 2);
+}
+
+fn runPair(): Int {
+    let(p, n) = makePair();
+    return p.id * 10 + n;
+}
+
+fn Main(): Int {
+    println!(runPair());
+    let(s, k) = makeLabel();
+    println!(s.length + k);
+    println!(counter(0));
+    return 0;
+}

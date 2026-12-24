@@ -56,6 +56,7 @@ import {
     TAG_VOID,
     lirTypeTag,
     lirTypeEq,
+    flatSig,
     innerOf,
     objNameOf,
     enumIdOf,
@@ -103,6 +104,28 @@ export class EmitOut {
         this.text = text;
         this.error = error;
     }
+}
+
+fn retReg(i: Int): String {
+    if i == 0 {
+        return "rax";
+    }
+    if i == 1 {
+        return "rdx";
+    }
+    if i == 2 {
+        return "rcx";
+    }
+    if i == 3 {
+        return "r8";
+    }
+    if i == 4 {
+        return "r9";
+    }
+    if i == 5 {
+        return "r10";
+    }
+    return "r11";
 }
 
 fn gpReg(i: Int): String {
@@ -403,7 +426,7 @@ class Emitter {
         this.loadSlot(reg, src);
     }
 
-    fn emitCalleeCall(f: Function, callee: String, args: Array<Int>, params: Array<LirType>, ret: Int, dst: Int): Void {
+    fn emitCalleeCall(f: Function, callee: String, args: Array<Int>, params: Array<LirType>, retSlots: Array<LirType>, dsts: Array<Int>): Void {
         let n = args.length();
         let extra = n - 6;
         let pad = 0;
@@ -433,12 +456,20 @@ class Emitter {
         if extra > 0 || pad > 0 {
             this.line("    add rsp, " + (extra * 8 + pad).toString());
         }
-        if dst >= 0 {
+        let di = 0;
+        while di < dsts.length() {
+            let dst = dsts[di];
+            let reg = retReg(di);
             let want = lirTypeTag(this.localTy(f, dst));
-            if mixedFloatWidths(ret, want) {
-                this.convertFloatBits(want == TAG_F32, "rax");
+            let retTag = di < retSlots.length()? lirTypeTag(retSlots[di]): TAG_VOID;
+            if mixedFloatWidths(retTag, want) {
+                if reg != "rax" {
+                    this.line("    mov rax, " + reg);
+                }
+                this.convertFloatBits(want == TAG_F32, reg);
             }
-            this.storeSlot(dst, "rax");
+            this.storeSlot(dst, reg);
+            di = di + 1;
         }
     }
 
@@ -454,15 +485,26 @@ class Emitter {
             return;
         }
         if cd.dsts.length() > 1 {
-            this.deferInstr("Call(multi-dst)", "H", "multi-slot call results need SysV struct classification");
-            return;
-        }
-        let dst = -1;
-        if cd.dsts.length() == 1 {
-            dst = cd.dsts[0];
-            if !this.checkLocal(f, dst, "Call dst") {
+            switch cd.target {
+                case.Fn(_):
+                pass;
+                case.Method(_, _):
+                pass;
+                default:
+                this.deferInstr("Call(multi-dst)", "H", "multi-slot results need a direct function target");
                 return;
             }
+        }
+        let dst = -1;
+        let dci = 0;
+        while dci < cd.dsts.length() {
+            if !this.checkLocal(f, cd.dsts[dci], "Call dst") {
+                return;
+            }
+            dci = dci + 1;
+        }
+        if cd.dsts.length() == 1 {
+            dst = cd.dsts[0];
         }
         let ai = 0;
         while ai < cd.args.length() {
@@ -489,6 +531,15 @@ class Emitter {
             this.deferInstr("Call(closure result)", "M", "requires a fresh temporary with one move or discard");
             return;
         }
+        let hdi = 1;
+        while hdi < cd.dsts.length() {
+            let hdst = cd.dsts[hdi];
+            if !freshResult && (lirTypeTag(this.localTy(f, hdst)) == TAG_OBJ || this.isAdmittedArraySlot(f, hdst) || lirTypeTag(this.localTy(f, hdst)) == TAG_CLOSURE) {
+                this.deferInstr("Call(heap result)", "M", "requires a fresh temporary with one move or discard");
+                return;
+            }
+            hdi = hdi + 1;
+        }
         switch cd.target {
             case.Fn(id):
             if id < 0 || id >= this.m.functions.length() {
@@ -499,7 +550,7 @@ class Emitter {
             if !this.checkCallable(callee, cd, dst, freshResult) {
                 return;
             }
-            this.emitCalleeCall(f, this.fnSym(callee), cd.args, callee.params, lirTypeTag(callee.ret), dst);
+            this.emitCalleeCall(f, this.fnSym(callee), cd.args, callee.params, flatSig(callee.ret), cd.dsts);
             pass;
             case.Method(klass, mid):
             if mid < 0 || mid >= this.m.functions.length() {
@@ -510,7 +561,7 @@ class Emitter {
             if !this.checkCallable(mcallee, cd, dst, freshResult) {
                 return;
             }
-            this.emitCalleeCall(f, this.fnSym(mcallee), cd.args, mcallee.params, lirTypeTag(mcallee.ret), dst);
+            this.emitCalleeCall(f, this.fnSym(mcallee), cd.args, mcallee.params, flatSig(mcallee.ret), cd.dsts);
             pass;
             case.Builtin(name):
             if throwing {
@@ -550,7 +601,7 @@ class Emitter {
             if name == "__rnx_array_pop" {
                 symbol = "rnx_array_pop";
             }
-            this.emitCalleeCall(f, symbol, cd.args, [], TAG_VOID, dst);
+            this.emitCalleeCall(f, symbol, cd.args, [], [], cd.dsts);
             pass;
             case.Value(v):
             if throwing {
@@ -802,14 +853,30 @@ class Emitter {
         }
         let pi = 0;
         while pi < callee.params.length() {
-            if this.multiSlotTy(callee.params[pi]) {
-                this.deferInstr("Call(multi-slot param)", "H", "fn " + callee.name + " has a Tuple/Range/Vec parameter");
+            let ptag = lirTypeTag(callee.params[pi]);
+            if ptag == TAG_VEC4F || ptag == TAG_VEC4I {
+                this.deferInstr("Call(Vec param)", "H", "fn " + callee.name + " has a Vec parameter");
                 return false;
             }
             pi = pi + 1;
         }
-        if this.multiSlotTy(callee.ret) {
-            this.deferInstr("Call(multi-slot ret)", "H", "fn " + callee.name + " has a Tuple/Range/Vec return");
+        let flatRet = flatSig(callee.ret);
+        let ri = 0;
+        while ri < flatRet.length() {
+            let rtag = lirTypeTag(flatRet[ri]);
+            if rtag == TAG_VEC4F || rtag == TAG_VEC4I {
+                this.deferInstr("Call(Vec ret)", "H", "fn " + callee.name + " has a Vec return");
+                return false;
+            }
+            ri = ri + 1;
+        }
+        let expectedDsts = lirTypeTag(callee.ret) == TAG_VOID? 0: flatRet.length();
+        if cd.dsts.length() != expectedDsts && cd.dsts.length() != 0 {
+            this.fail("E108: codegen: call to " + callee.name + " binds " + cd.dsts.length().toString() + " results, signature returns " + expectedDsts.toString());
+            return false;
+        }
+        if expectedDsts > 7 {
+            this.deferInstr("Call(multi-slot ret)", "H", "fn " + callee.name + " returns more slots than the register file");
             return false;
         }
         if lirTypeTag(callee.ret) == TAG_OBJ && (!freshResult || this.ownsObjectLocal(dst)) {
@@ -2403,6 +2470,30 @@ class Emitter {
         this.line("    call rnx_retain");
     }
 
+    fn emitExitCleanupMulti(keeps: Array<Int>): Void {
+        let i = 0;
+        while i < this.errorBinds.length() {
+            let bind = this.errorBinds[i];
+            if !containsInt(keeps, bind) {
+                this.releaseErrorBind(bind);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < this.objectDrops.length() {
+            let obj = this.objectDrops[i];
+            if !containsInt(keeps, obj) {
+                this.releaseObjectLocal(obj);
+            }
+            i = i + 1;
+        }
+        for obj in this.arrayStringSlots {
+            if !containsInt(keeps, obj) {
+                this.releaseArrayStringSlot(obj);
+            }
+        }
+    }
+
     fn emitExitCleanup(keepLocal: Int): Void {
         let i = 0;
         while i < this.errorBinds.length() {
@@ -2506,6 +2597,20 @@ class Emitter {
         this.line("    mov rdi, rax");
         this.line("    call rnx_error_set");
         this.line("    xor eax, eax");
+        let nret = flatSig(f.ret).length();
+        let zri = 1;
+        while lirTypeTag(f.ret) != TAG_VOID && zri < nret && zri < 7 {
+            let zreg = retReg(zri);
+            if zreg == "rdx" {
+                zreg = "edx";
+            } else if zreg == "rcx" {
+                zreg = "ecx";
+            } else {
+                zreg = zreg + "d";
+            }
+            this.line("    xor " + zreg + ", " + zreg);
+            zri = zri + 1;
+        }
         this.line("    jmp " + prefix + "_ret");
     }
 
@@ -2687,7 +2792,47 @@ class Emitter {
         switch term {
             case.Ret(vals):
             if vals.length > 1 {
-                this.deferInstr("Ret(multi-slot)", "H", "multi-slot returns need SysV classification");
+                let flatRet = flatSig(f.ret);
+                if lirTypeTag(f.ret) == TAG_VOID || vals.length != flatRet.length() || vals.length > 7 {
+                    this.fail("E108: codegen: Ret slot count does not match the signature in fn " + f.name);
+                    return;
+                }
+                let vi = 0;
+                while vi < vals.length() {
+                    if !this.checkLocal(f, vals[vi], "Ret value") {
+                        return;
+                    }
+                    let vtag = lirTypeTag(this.localTy(f, vals[vi]));
+                    let slotTag = lirTypeTag(flatRet[vi]);
+                    if slotTag == TAG_VEC4F || slotTag == TAG_VEC4I {
+                        this.deferInstr("Ret(Vec slot)", "H", "Vec return slots are not proven");
+                        return;
+                    }
+                    if isHeapTag(slotTag) && vals[vi] < f.params.length() && !this.ownsObjectLocal(vals[vi]) {
+                        this.deferInstr("Ret(heap result)", "M", "returning a borrowed heap value in a tuple requires ownership proof");
+                        return;
+                    }
+                    if vtag == TAG_VEC4F || vtag == TAG_VEC4I {
+                        this.deferInstr("Ret(Vec value)", "H", "Vec return values are not proven");
+                        return;
+                    }
+                    vi = vi + 1;
+                }
+                this.emitExitCleanupMulti(vals);
+                vi = vals.length() - 1;
+                while vi >= 0 {
+                    let vreg = retReg(vi);
+                    this.loadSlot("rax", vals[vi]);
+                    let wantM = lirTypeTag(flatRet[vi]);
+                    if mixedFloatWidths(lirTypeTag(this.localTy(f, vals[vi])), wantM) {
+                        this.convertFloatBits(wantM == TAG_F32, "rax");
+                    }
+                    if vreg != "rax" {
+                        this.line("    mov " + vreg + ", rax");
+                    }
+                    vi = vi - 1;
+                }
+                this.line("    jmp .Lcfn" + this.curFn.toString() + "_ret");
                 return;
             }
             let keepLocal = -1;
@@ -3425,66 +3570,114 @@ class Emitter {
     }
 
     fn planObjectCall(f: Function, plans: Array<Array<Int>>, bi: Int, ii: Int, cd: CallData): Void {
-        if cd.dsts.length() != 1 {
-            return;
-        }
-        let src = cd.dsts[0];
-        if src < f.params.length() || lirTypeTag(this.localTy(f, src)) != TAG_OBJ {
-            return;
-        }
         let err = callErrLocal(cd);
         let checked = err >= 0;
-        if !this.hasFreshObjectResult(f, cd, checked) || !this.isSingleUseTemp(f, src) {
-            return;
-        }
         let block = f.blocks[bi];
-        let useBlock = bi;
-        let useIndex = ii + 1;
-        let arc = ARC_NONE;
-        if useIndex < block.instrs.length() {
-            switch block.instrs[useIndex] {
-                case.Copy(_, dst, input):
-                if !checked && input == src {
-                    arc = this.planObjectMove(f, bi, useIndex, dst, src, true);
+        let kd = 0;
+        while kd < cd.dsts.length() {
+            let src = cd.dsts[kd];
+            let freshOk = cd.dsts.length() == 1? this.hasFreshCallResult(f, cd, checked): true;
+            if src >= f.params.length() && lirTypeTag(this.localTy(f, src)) == TAG_OBJ && freshOk && this.isSingleUseTemp(f, src) {
+                let useBlock = bi;
+                let useIndex = -1;
+                let j = ii + 1;
+                let scanning = true;
+                while j < block.instrs.length() && scanning {
+                    switch block.instrs[j] {
+                        case.Copy(_, _, input):
+                        if input == src {
+                            useIndex = j;
+                            scanning = false;
+                        } else if !containsInt(cd.dsts, input) {
+                            scanning = false;
+                        }
+                        pass;
+                        case.Release(_, obj, local):
+                        if obj == src && !local {
+                            useIndex = j;
+                            scanning = false;
+                        } else if !containsInt(cd.dsts, obj) {
+                            scanning = false;
+                        }
+                        pass;
+                        case.Cast(_, _, input):
+                        if input == src {
+                            useIndex = j;
+                            scanning = false;
+                        } else if !containsInt(cd.dsts, input) {
+                            scanning = false;
+                        }
+                        pass;
+                        default:
+                        scanning = false;
+                        pass;
+                    }
+                    j = j + 1;
                 }
-                pass;
-                case.Cast(_, dst, input):
-                if !checked && input == src && this.isConcreteObjectCast(f, dst, src) && !this.isCheckedSuccessBlock(f, bi) {
-                    arc = this.planObjectMove(f, bi, useIndex, dst, src, false);
-                }
-                pass;
-                case.Release(_, obj, local):
-                if obj == src && !local {
-                    if !checked {
-                        arc = ARC_DISCARD;
-                    } else if useIndex + 1 == block.instrs.length() && this.checkedSuccess(f, block.term, err) >= 0 {
-                        arc = ARC_CHECKED_DISCARD;
+                let arc = ARC_NONE;
+                if useIndex >= 0 {
+                    switch block.instrs[useIndex] {
+                        case.Copy(_, dst, input):
+                        if !checked && input == src {
+                            arc = this.planObjectMove(f, bi, useIndex, dst, src, true);
+                        }
+                        pass;
+                        case.Cast(_, dst, input):
+                        if !checked && input == src && this.isConcreteObjectCast(f, dst, src) && !this.isCheckedSuccessBlock(f, bi) {
+                            arc = this.planObjectMove(f, bi, useIndex, dst, src, false);
+                        }
+                        pass;
+                        case.Release(_, obj, local):
+                        if obj == src && !local {
+                            if !checked {
+                                arc = ARC_DISCARD;
+                            } else if useIndex + 1 == block.instrs.length() && this.checkedSuccess(f, block.term, err) >= 0 {
+                                arc = ARC_CHECKED_DISCARD;
+                            }
+                        }
+                        pass;
+                        default:
+                        pass;
+                    }
+                } else if checked {
+                    let next = this.checkedSuccess(f, block.term, err);
+                    if next > 0 && f.blocks[next].instrs.length() > 0 && this.hasSingleIncomingEdge(f, next) {
+                        switch f.blocks[next].instrs[0] {
+                            case.Copy(_, dst, input):
+                            if input == src {
+                                useBlock = next;
+                                useIndex = 0;
+                                arc = this.planObjectMove(f, next, 0, dst, src, true);
+                            }
+                            pass;
+                            default:
+                            pass;
+                        }
                     }
                 }
-                pass;
-                default:
-                pass;
-            }
-        } else if checked {
-            let next = this.checkedSuccess(f, block.term, err);
-            if next > 0 && f.blocks[next].instrs.length() > 0 && this.hasSingleIncomingEdge(f, next) {
-                switch f.blocks[next].instrs[0] {
-                    case.Copy(_, dst, input):
-                    if input == src {
-                        useBlock = next;
-                        useIndex = 0;
-                        arc = this.planObjectMove(f, next, 0, dst, src, true);
-                    }
-                    pass;
-                    default:
-                    pass;
+                if arc != ARC_NONE {
+                    plans[bi][ii] = ARC_CALL;
+                    plans[useBlock][useIndex] = arc;
                 }
             }
+            kd = kd + 1;
         }
-        if arc != ARC_NONE {
-            plans[bi][ii] = ARC_CALL;
-            plans[useBlock][useIndex] = arc;
+    }
+
+    fn hasFreshCallResult(f: Function, cd: CallData, checked: Bool): Bool {
+        let callee = this.directCallId(cd);
+        if callee < 0 || callee >= this.m.functions.length() {
+            return false;
         }
+        let target = this.m.functions[callee];
+        if target.throwsFlag != checked {
+            return false;
+        }
+        if this.arcFacts == null {
+            this.arcFacts = releaseOldSites(this.m, f, [], f.locals.length());
+        }
+        let facts = this.arcFacts as ReleaseOldRes;
+        return callee < facts.fresh.length() && facts.fresh[callee];
     }
 
     fn admittedArrayElemTag(tag: Int): Bool {
@@ -6266,14 +6459,25 @@ class Emitter {
         }
         let pi = 0;
         while pi < f.params.length() {
-            if this.multiSlotTy(f.params[pi]) {
-                this.deferInstr("fn " + f.name, "H", "Tuple/Range/Vec parameters need SysV classification");
+            let ptag2 = lirTypeTag(f.params[pi]);
+            if ptag2 == TAG_VEC4F || ptag2 == TAG_VEC4I {
+                this.deferInstr("fn " + f.name, "H", "Vec parameters need vector register classification");
                 return;
             }
             pi = pi + 1;
         }
-        if this.multiSlotTy(f.ret) {
-            this.deferInstr("fn " + f.name, "H", "Tuple/Range/Vec returns need SysV classification");
+        let flatRetH = flatSig(f.ret);
+        let rhi = 0;
+        while rhi < flatRetH.length() {
+            let rtagH = lirTypeTag(flatRetH[rhi]);
+            if rtagH == TAG_VEC4F || rtagH == TAG_VEC4I {
+                this.deferInstr("fn " + f.name, "H", "Vec returns need vector register classification");
+                return;
+            }
+            rhi = rhi + 1;
+        }
+        if lirTypeTag(f.ret) != TAG_VOID && flatRetH.length() > 7 {
+            this.deferInstr("fn " + f.name, "H", "returns need more slots than the register file");
             return;
         }
         if f.naked {

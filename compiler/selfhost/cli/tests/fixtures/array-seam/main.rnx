@@ -1,3 +1,5 @@
+import { Vec4f } from "@std/simd"
+
 import { fn abs(x: Int): Int } from native "c"
 import { fn sqrt(x: Float): Float } from native "m"
 import { fn ldexp(x: Float, n: Int): Float } from native "m"
@@ -202,4 +204,35 @@ fn ForeignZMain(): Int {
         out = compressBound(10);
     }
     return out;
+}
+
+fn divRemT(num: Int, den: Int): (Int, Int) {
+    return (num / den, num % den);
+}
+
+fn sumPairT(p: (Int, Int)): Int {
+    let(a, b) = p;
+    return a * 10 + b;
+}
+
+fn TupleMain(): Int {
+    let(q, r) = divRemT(10, 3);
+    return q * 10 + r + sumPairT((4, 5));
+}
+
+fn countRangeT(r: Range): Int {
+    let t = 0;
+    for x in r {
+        t = t + x;
+    }
+    return t;
+}
+
+fn RangeMain(): Int {
+    return countRangeT(1..5) + countRangeT(2..=4);
+}
+
+fn VecMain(): Int {
+    let v = new Vec4f(3.0, 4.0, 5.0, 6.0);
+    return Int(v.get(0));
 }

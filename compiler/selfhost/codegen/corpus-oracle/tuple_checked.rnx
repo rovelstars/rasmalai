@@ -1,0 +1,21 @@
+fn checkedPair(fail: Bool): (Int, Int) throws {
+    if fail {
+        throw 9;
+    }
+    return (40, 2);
+}
+
+fn probe(flag: Bool): Int {
+    try {
+        let(a, b) = checkedPair(flag);
+        return a + b;
+    } catch (e) {
+        return 0 - 1;
+    }
+}
+
+fn Main(): Int {
+    println!(probe(true));
+    println!(probe(false));
+    return 0;
+}

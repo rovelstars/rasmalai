@@ -1,0 +1,14 @@
+fn countRange(r: Range): Int {
+    let t = 0;
+    for x in r {
+        t = t + x;
+    }
+    return t;
+}
+
+fn Main(): Int {
+    println!(countRange(1..5));
+    println!(countRange(2..=4));
+    println!(countRange(5..1));
+    return 0;
+}

@@ -1,0 +1,63 @@
+module
+class 0 name=Probe struct=false tparams=[] fields=[id:i64:false:Probe] field_index={id=0} methods={} deinit=-1 dtor=0 ifaces=[] parent=-1
+fn 0 name=divRem params=[i64,i64] sig_params=[i64,i64] ret=tuple<i64,i64> throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,tuple<i64,i64>]
+ block 0:
+  Arith span=0..0 op=Div kind=Int dst=%2 lhs=%0 rhs=%1
+  Arith span=0..0 op=Mod kind=Int dst=%3 lhs=%0 rhs=%1
+  term Ret [%2,%3]
+fn 1 name=triple params=[i64] sig_params=[i64] ret=tuple<i64,i64,i64> throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,tuple<i64,i64,i64>]
+ block 0:
+  Const span=0..0 dst=%1 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%0 rhs=%1
+  Arith span=0..0 op=Add kind=Int dst=%3 lhs=%2 rhs=%1
+  term Ret [%0,%2,%3]
+fn 2 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Int(10)
+  Const span=0..0 dst=%1 lit=Int(3)
+  Call span=0..0 dsts=[%2,%3] err=- target=Fn(0) args=[%0,%1]
+  Copy span=0..0 dst=%4 src=%2
+  Copy span=0..0 dst=%5 src=%3
+  Const span=0..0 dst=%6 lit=Int(10)
+  Arith span=0..0 op=Mul kind=Int dst=%7 lhs=%4 rhs=%6
+  Arith span=0..0 op=Add kind=Int dst=%7 lhs=%7 rhs=%5
+  Const span=0..0 dst=%12 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%7]
+  Const span=0..0 dst=%13 lit=Str("\n")
+  Const span=0..0 dst=%14 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%15 lhs=%13 rhs=%14
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%15,%12]
+  Const span=0..0 dst=%0 lit=Int(7)
+  Const span=0..0 dst=%1 lit=Int(2)
+  Call span=0..0 dsts=[%2,%3] err=- target=Fn(0) args=[%0,%1]
+  Const span=0..0 dst=%12 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%3]
+  Const span=0..0 dst=%13 lit=Str("\n")
+  Const span=0..0 dst=%14 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%15 lhs=%13 rhs=%14
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%15,%12]
+  Const span=0..0 dst=%0 lit=Int(5)
+  Call span=0..0 dsts=[%9,%10,%11] err=- target=Fn(1) args=[%0]
+  Const span=0..0 dst=%6 lit=Int(100)
+  Arith span=0..0 op=Mul kind=Int dst=%7 lhs=%9 rhs=%6
+  Const span=0..0 dst=%6 lit=Int(10)
+  Arith span=0..0 op=Mul kind=Int dst=%8 lhs=%10 rhs=%6
+  Arith span=0..0 op=Add kind=Int dst=%7 lhs=%7 rhs=%8
+  Arith span=0..0 op=Add kind=Int dst=%7 lhs=%7 rhs=%11
+  Const span=0..0 dst=%12 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%7]
+  Const span=0..0 dst=%13 lit=Str("\n")
+  Const span=0..0 dst=%14 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%15 lhs=%13 rhs=%14
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%15,%12]
+  Const span=0..0 dst=%0 lit=Int(0)
+  term Ret [%0]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=2}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end
