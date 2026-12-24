@@ -46,7 +46,8 @@ import {
     TAG_GENREF,
     TAG_ENUM,
     TAG_POOL,
-    TAG_ERROR
+    TAG_ERROR,
+    TAG_ANY
 } from "../lir/lib";
 import { emitEntryModule } from "../codegen/lib";
 import {
@@ -722,6 +723,11 @@ fn admittedArrayLocal(f: Function, slot: Int): Bool {
     return ty != null && isAdmittedArrayTy(ty as LirType);
 }
 
+fn isEnumLocal(f: Function, slot: Int): Bool {
+    let ty = localTy(f, slot);
+    return ty != null && lirTypeTag(ty as LirType) == TAG_ENUM;
+}
+
 fn isStringLocalSpawn(f: Function, slot: Int): Bool {
     let ty = localTy(f, slot);
     return ty != null && lirTypeTag(ty as LirType) == TAG_STR;
@@ -900,10 +906,28 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         return "ObjNewArena in fn " + f.name;
         case.StackAlloc(_, _, _, _):
         return "StackAlloc in fn " + f.name;
-        case.EnumNew(_, _, _, _, _):
-        return "EnumNew in fn " + f.name;
+        case.EnumNew(_, _, _, _, payload):
+        if inDefer {
+            return "EnumNew in fn " + f.name;
+        }
+        let eci = 0;
+        while eci < payload.length() {
+            let ct = localTy(f, payload[eci]);
+            if ct == null {
+                return "EnumNew in fn " + f.name;
+            }
+            let tag = lirTypeTag(ct as LirType);
+            if tag == TAG_ANY || tag == TAG_TUPLE || tag == TAG_RANGE || tag == TAG_VEC4F || tag == TAG_VEC4I || tag == TAG_GENREF || tag == TAG_POOL || tag == TAG_ERROR {
+                return "EnumNew payload in fn " + f.name;
+            }
+            if tag == TAG_ARRAY && !admittedArrayLocal(f, payload[eci]) {
+                return "EnumNew payload in fn " + f.name;
+            }
+            eci = eci + 1;
+        }
+        return "";
         case.EnumPayload(_, dst, _, _):
-        if heapLocal(f, dst) {
+        if heapLocal(f, dst) && !isObjLocal(f, dst) && !isStringLocalSpawn(f, dst) && !admittedArrayLocal(f, dst) && !isEnumLocal(f, dst) && !closureLocal(f, dst) {
             return "EnumPayload heap destination in fn " + f.name;
         }
         return "";
@@ -999,7 +1023,7 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         }
         let di = 0;
         while di < call.dsts.length() {
-            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) {
+            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) && !(isEnumLocal(f, call.dsts[di]) && !inDefer) {
                 return "Call heap result in fn " + f.name;
             }
             di = di + 1;

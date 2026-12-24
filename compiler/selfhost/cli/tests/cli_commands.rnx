@@ -604,6 +604,16 @@ test fn spawnScopeReachesLink() {
     assert(!fs.exists(reqPath), "scope build emits no seam request");
 }
 
+test fn spawnEnumReachesLink() {
+    let dir = scratchDir("spawnenum");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "class Probe \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nenum Outcome \{\n    Ok(Probe),\n    Err(String),\n    Empty\n}\nfn makeOutcome(flag: Int): Outcome \{\n    if flag == 0 \{\n        return Outcome.Ok(new Probe(7));\n    }\n    return Outcome.Err(\"baderr\");\n}\nfn describeOutcome(r: Outcome): Int \{\n    switch r \{\n        case.Ok(p): return p.id;\n        case.Err(e): return e.length;\n        case.Empty: return 0 - 1;\n    }\n}\nfn Main(): Int \{\n    return describeOutcome(makeOutcome(0)) + describeOutcome(makeOutcome(1));\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "enum reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "enum build emits no seam request");
+}
+
 test fn spawnNestedArrayKeepsCore1Seam() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());

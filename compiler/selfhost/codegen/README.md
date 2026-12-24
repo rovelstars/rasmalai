@@ -67,8 +67,9 @@ dtor_ptr_or_0, size)` when the class descriptor exists,
 
 Integer and enum switches compare full-width values in arm order and
 jump to the default when none match. A scrutinee of enum type uses the
-tag at byte offset 16. LLVM can use a switch table for these arms; the
-asm emitter uses a comparison chain.
+tag at byte offset 16. A scrutinee that is already a tag local (the
+generated enum destructor shape) is compared directly. LLVM can use a
+switch table for these arms; the asm emitter uses a comparison chain.
 
 Checked direct calls return in the normal GP slots. The LIR `BrErr`
 terminator takes the pending payload before draining defers to its
@@ -158,8 +159,9 @@ landed is a loud `E108` naming the instruction and its class.
 | ToStr (I64/I8/U64/Any/F32/F64 sources) | R | landed |
 | ObjNew (+ note_type/heap_track/note_fields/note_namespace) | M | landed |
 | GetField/SetField, GetFieldByName/SetFieldByName | T/M | landed for scalar fields, a first concrete object store into a fresh receiver with no prior reads, heap loads consumed in the same block (move copy into a non-parameter local, adjacent discard, or direct return) from a parameter or entry-block tracked receiver, including catch-handler, inner-block and exclusive checked-success blocks and functions with defers when no defer body reads the load temporary or destination or writes the temporary, destination or receiver; heap stores admit in defer functions under the same fresh receiver rules when no defer body reads or writes the receiver or the incoming source, and in non-defer multi-block functions under the release-proof rules below, and in later blocks with a single incoming edge under the rules below (including qualifying loop bodies); other heap stores deferred |
-| EnumTag, EnumPayload | T | landed; heap-typed payload deferred (M) |
-| EnumNew, StackAlloc, ObjNewArena | M | deferred |
+| EnumTag, EnumPayload | T/M | landed, including heap payloads (String, object, admitted array, enum, closure payloads retain on extract); Any payloads deferred (M) |
+| EnumNew | M | landed for scalar and heap payloads: `rnx_alloc(24 + max*8, 8)`, `{i32 1, i32 0, i64 enum\|1<<63}` at +8, tag at +16, payloads at +24 with tail slots zeroed, `rnx_heap_track(ptr, 4 /*HEAP_ENUM*/, dtor, size)`, `rnx_note_enum`. Enum boxes are not registered for exit cleanup and copies never release the old share, matching stock (tempsweep emits no releases for enum locals) |
+| StackAlloc, ObjNewArena | M | deferred |
 | AddrOf | T | landed |
 | PtrLoad/PtrStore (I8/Bool/F32 widths, zero-extend) | T | landed; volatile deferred (M) |
 | RangeLo/RangeHi/RangeStep, Range, Stride, Extract | M | deferred (the LLVM path rejects these too) |
@@ -352,6 +354,10 @@ through Any box/unbox temp releases.
   release order not derivable from the verified sites, and stays
   out. `defer_array` covers arrays in a defer function whose body
   touches no array or String local.
+  `enum_payload_obj`, `enum_overwrite` and `enum_return` cover
+  `EnumNew` with object and String payloads, extraction in switch
+  arms, overwrites, and enum returns (stock counters 7, 6, 0 and
+  0, 0, 0, 8, 0: boxes and payloads are not released).
   `switches` uses a frame-backed enum tag in the hand-written dump so
   it can exercise enum dispatch before `EnumNew` lands. `throw_caught`
   covers direct catches and checked-call propagation, and
@@ -841,14 +847,15 @@ through Any box/unbox temp releases.
    of the `Throw` block, so `arc_checked_escape_shared_throw` splices
    two single-escape lowers into one shared `Throw` block. Its oracle
    source is the sequential shape, behaviorally equivalent.
-3. Switch dispatch is covered. Arm bodies still defer heap enum payloads
-   and narrowing that requires an owning `Any` cast or object retain.
+3. Switch dispatch is covered, including heap enum payloads in arm
+   bodies. Narrowing that requires an owning `Any` cast, and `Any`
+   enum payloads, still defer.
 4. Mixed-width `Copy`/`Cast`, foreign calls and multi-class SysV ABI
    classification remain deferred. Float remainder is rejected, as
    in LLVM.
 
 General ARC dispatch, closures and dynamic dispatch, object-element arrays, GenRef,
-thread/pool calls, StackAlloc, EnumNew, ObjNewArena, statics init and
+thread/pool calls, StackAlloc, ObjNewArena, statics init and
 cross-CGU sharing, panic/allocator setters, multi-slot signatures,
 Vec ops, and InlineAsm are still deferred. Asm labels inside defer
 bodies also remain unsupported. Builtin name mapping and

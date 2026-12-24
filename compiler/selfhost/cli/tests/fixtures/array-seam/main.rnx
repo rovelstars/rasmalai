@@ -157,3 +157,28 @@ fn ScopeMain(): Int {
     let r = runScope();
     return r + ticks(0) * 10;
 }
+
+enum Outcome {
+    Ok(Probe),
+    Err(String),
+    Empty
+}
+
+fn makeOutcome(flag: Int): Outcome {
+    if flag == 0 {
+        return Outcome.Ok(new Probe(7));
+    }
+    return Outcome.Err("baderr");
+}
+
+fn describeOutcome(r: Outcome): Int {
+    switch r {
+        case.Ok(p): return p.id;
+        case.Err(e): return e.length;
+        case.Empty: return 0 - 1;
+    }
+}
+
+fn EnumMain(): Int {
+    return describeOutcome(makeOutcome(0)) + describeOutcome(makeOutcome(1));
+}

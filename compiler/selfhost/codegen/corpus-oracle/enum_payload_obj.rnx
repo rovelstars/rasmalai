@@ -1,0 +1,39 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+
+enum Outcome {
+    Ok(Probe),
+    Err(String),
+    Empty
+}
+
+fn run(flag: Int): Int {
+    let r: Outcome = flag == 0? Outcome.Ok(new Probe(7)): Outcome.Err("bad" + "err");
+    switch r {
+        case.Ok(p): return p.id;
+        case.Err(e): return e.length;
+        case.Empty: return 0 - 1;
+    }
+}
+
+fn Main(): Int {
+    println!(run(0));
+    println!(run(1));
+    println!(counter(0));
+    return 0;
+}

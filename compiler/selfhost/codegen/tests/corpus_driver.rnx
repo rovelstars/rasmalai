@@ -399,7 +399,10 @@ test fn corpusEmitsAllCases() {
         "pop_scalar",
         "pop_string",
         "scope_inner_overwrite",
-        "defer_array"];
+        "defer_array",
+        "enum_payload_obj",
+        "enum_overwrite",
+        "enum_return"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

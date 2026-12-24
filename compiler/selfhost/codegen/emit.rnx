@@ -73,6 +73,7 @@ import {
     calleeMayConsume,
     prettyKindCode,
     prettyFieldDesc,
+    prettyVariantDesc,
     prettyNamespaceDesc
 } from "../lir/lib";
 
@@ -520,8 +521,18 @@ class Emitter {
                 return;
             }
             let symbol = name;
-            if this.hasStringArrays && name == "__rnx_string_len" {
-                symbol = "rnx_string_len";
+            if name == "__rnx_string_len" {
+                let definedHere = false;
+                let fi = 0;
+                while fi < this.m.functions.length() {
+                    if this.fnSym(this.m.functions[fi]) == "__rnx_string_len" {
+                        definedHere = true;
+                    }
+                    fi = fi + 1;
+                }
+                if !definedHere {
+                    symbol = "rnx_string_len";
+                }
             }
             if name == "__rnx_any_box" {
                 symbol = "rnx_any_box";
@@ -1034,7 +1045,8 @@ class Emitter {
             this.deferInstr("StackAlloc", "M", "stack allocation frame pre-pass is tranche 2");
             pass;
             case.EnumNew(span, dst, enu, variant, payload):
-            this.deferInstr("EnumNew", "M", "enum allocation is tranche 2");
+            this.emitEnumNew(f, dst, enu, variant, payload);
+            pass;
             pass;
             case.EnumPayload(span, dst, scrut, index):
             this.emitEnumPayload(f, dst, scrut, index);
@@ -1198,6 +1210,8 @@ class Emitter {
                 this.loadSlot("rdi", obj);
                 this.line("    mov " + slot(obj) + ", 0");
                 this.line("    call rnx_any_release");
+            } else if !local && (lirTypeTag(this.localTy(f, obj)) == TAG_OBJ || lirTypeTag(this.localTy(f, obj)) == TAG_ENUM || (lirTypeTag(this.localTy(f, obj)) == TAG_ARRAY && this.isAdmittedArraySlot(f, obj))) && this.slotHasWrite(f, obj) {
+                this.releaseObjectLocal(obj);
             } else if this.isArrayLocal(f, obj) && (local || !this.ownsObjectLocal(obj)) {
                 this.deferInstr("Release", "M", "array release requires an owned slot and local=false");
             } else if this.ownsErrorBind(obj) {
@@ -1870,6 +1884,94 @@ class Emitter {
         this.storeSlot(dst, "rax");
     }
 
+    fn emitEnumNew(f: Function, dst: Int, enu: Int, variant: Int, payload: Array<Int>): Void {
+        if !this.checkLocal(f, dst, "EnumNew dst") {
+            return;
+        }
+        if enu < 0 || enu >= this.m.enums.length() {
+            this.fail("E108: codegen: EnumNew unknown enum in fn " + f.name);
+            return;
+        }
+        let desc = this.m.enums[enu];
+        if variant < 0 || variant >= desc.variants.length() {
+            this.fail("E108: codegen: EnumNew unknown variant in fn " + f.name);
+            return;
+        }
+        let vdesc = desc.variants[variant];
+        if payload.length() != vdesc.payload.length() {
+            this.fail("E108: codegen: EnumNew payload arity in fn " + f.name);
+            return;
+        }
+        let pi = 0;
+        while pi < payload.length() {
+            let c = payload[pi];
+            if !this.checkLocal(f, c, "EnumNew payload") {
+                return;
+            }
+            let pty = vdesc.payload[pi];
+            let ptag = lirTypeTag(pty);
+            let heapPayload = ptag == TAG_STR || ptag == TAG_ENUM || ptag == TAG_CLOSURE || ptag == TAG_OBJ || (ptag == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(pty))));
+            if ptag == TAG_ANY || (ptag == TAG_ARRAY && !heapPayload) || ptag == TAG_TUPLE || ptag == TAG_RANGE || ptag == TAG_VEC4F || ptag == TAG_VEC4I || ptag == TAG_GENREF || ptag == TAG_POOL || ptag == TAG_ERROR {
+                this.deferInstr("EnumNew payload", "M", "only scalar, String, object, admitted-array, enum and closure payloads are proven");
+                return;
+            }
+            if !lirTypeEq(pty, this.localTy(f, c)) {
+                this.deferInstr("EnumNew payload", "M", "payload slot type does not match the variant");
+                return;
+            }
+            pi = pi + 1;
+        }
+        let maxPayloads = enumMaxPayloads(desc);
+        let size = 24 + maxPayloads * 8;
+        if this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(dst);
+        }
+        this.line("    mov edi, " + size.toString());
+        this.line("    mov esi, 8");
+        this.line("    call rnx_alloc");
+        this.line("    mov " + slot(dst) + ", rax");
+        this.line("    mov DWORD PTR [rax], 1");
+        this.line("    mov DWORD PTR [rax+4], 0");
+        let enuWord = 0 - 9223372036854775807 - 1 + enu;
+        this.line("    movabs rcx, " + enuWord.toString());
+        this.line("    mov QWORD PTR [rax+8], rcx");
+        this.line("    mov QWORD PTR [rax+16], " + variant.toString());
+        pi = 0;
+        while pi < payload.length() {
+            let c = payload[pi];
+            let ptag = lirTypeTag(vdesc.payload[pi]);
+            if ptag == TAG_STR || ptag == TAG_ENUM || ptag == TAG_CLOSURE || ptag == TAG_OBJ || ptag == TAG_ARRAY {
+                this.retainObjectLocal(c);
+            }
+            this.loadSlot("rax", dst);
+            this.loadSlot("rcx", c);
+            this.line("    mov QWORD PTR [rax+" + (24 + pi * 8).toString() + "], rcx");
+            pi = pi + 1;
+        }
+        pi = payload.length();
+        while pi < maxPayloads {
+            this.loadSlot("rax", dst);
+            this.line("    mov QWORD PTR [rax+" + (24 + pi * 8).toString() + "], 0");
+            pi = pi + 1;
+        }
+        let dtorId = desc.dtorSentinel >= 0? desc.dtorSentinel: desc.dtorIdx();
+        this.loadSlot("rdi", dst);
+        this.line("    mov esi, 4");
+        if dtorId >= 0 && dtorId < this.m.functions.length() {
+            this.line("    lea rdx, [rip + " + this.fnSym(this.m.functions[dtorId]) + "]");
+        } else {
+            this.line("    xor edx, edx");
+        }
+        this.line("    mov ecx, " + size.toString());
+        this.line("    call rnx_heap_track");
+        let descText = prettyVariantDesc(vdesc);
+        this.loadSlot("rdi", dst);
+        this.line("    mov esi, " + enu.toString());
+        this.line("    mov edx, " + variant.toString());
+        this.line("    lea rcx, [rip + .Lstr_" + this.strIdx(descText).toString() + "]");
+        this.line("    call rnx_note_enum");
+    }
+
     fn emitEnumPayload(f: Function, dst: Int, scrut: Int, index: Int): Void {
         if !this.checkLocal(f, dst, "EnumPayload dst") || !this.checkLocal(f, scrut, "EnumPayload scrut") {
             return;
@@ -1888,12 +1990,24 @@ class Emitter {
             this.fail("E108: codegen: EnumPayload index out of bounds in fn " + f.name);
             return;
         }
-        if !this.guardHeapDst(f, dst, "EnumPayload") {
+        let dtag = lirTypeTag(this.localTy(f, dst));
+        let heapDst = dtag == TAG_OBJ || dtag == TAG_STR || dtag == TAG_ENUM || dtag == TAG_CLOSURE || (dtag == TAG_ARRAY && this.isAdmittedArraySlot(f, dst));
+        if dtag == TAG_ANY {
+            this.deferInstr("EnumPayload", "M", "Any payload extraction is not proven");
             return;
+        }
+        if !heapDst && !this.guardHeapDst(f, dst, "EnumPayload") {
+            return;
+        }
+        if heapDst && this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(dst);
         }
         this.loadSlot("rax", scrut);
         this.line("    mov rax, QWORD PTR [rax+" + (24 + index * 8).toString() + "]");
         this.storeSlot(dst, "rax");
+        if heapDst {
+            this.retainObjectLocal(dst);
+        }
     }
 
     fn emitPtrLoad(f: Function, dst: Int, ptr: Int, vol: Bool): Void {
@@ -2344,7 +2458,9 @@ class Emitter {
                 pass;
                 case.Enum(_, variant):
                 this.loadSlot("rax", scrut);
-                this.line("    mov rax, QWORD PTR [rax+16]");
+                if tag == TAG_ENUM {
+                    this.line("    mov rax, QWORD PTR [rax+16]");
+                }
                 this.emitSwitchEqual(variant, target);
                 pass;
                 case.Is(_, source, decision):
@@ -2560,7 +2676,7 @@ class Emitter {
                 }
                 pass;
                 case.Copy(_, dst, _):
-                if i < plan.length() && (plan[i] == ARC_MOVE || plan[i] == ARC_OVERWRITE) && !this.ownsObjectLocal(dst) {
+                if i < plan.length() && (plan[i] == ARC_MOVE || plan[i] == ARC_OVERWRITE) && !this.ownsObjectLocal(dst) && lirTypeTag(this.localTy(f, dst)) != TAG_ENUM {
                     this.objectDrops.push(dst);
                 }
                 pass;
@@ -2596,7 +2712,8 @@ class Emitter {
     }
 
     fn planObjectMove(f: Function, bi: Int, ii: Int, dst: Int, src: Int, allowOverwrite: Bool): Int {
-        if src == dst || dst < f.params.length() || lirTypeTag(this.localTy(f, dst)) != TAG_OBJ {
+        let dtag2 = lirTypeTag(this.localTy(f, dst));
+        if src == dst || dst < f.params.length() || (dtag2 != TAG_OBJ && dtag2 != TAG_ENUM) || lirTypeTag(this.localTy(f, src)) != dtag2 {
             return ARC_NONE;
         }
         // releaseOldSites can classify slot zero as an alias even when it is read later.
@@ -2610,6 +2727,9 @@ class Emitter {
         let facts = this.arcFacts as ReleaseOldRes;
         if facts.siteSafe[site] {
             if allowOverwrite {
+                if dtag2 == TAG_ENUM {
+                    return ARC_MOVE;
+                }
                 return ARC_OVERWRITE;
             }
             return ARC_NONE;
@@ -2719,6 +2839,29 @@ class Emitter {
         }
     }
 
+    fn enumNewProducer(f: Function, bi: Int, ii: Int, src: Int): Bool {
+        let instrs = f.blocks[bi].instrs;
+        let j = ii - 1;
+        while j >= 0 {
+            switch instrs[j] {
+                case.EnumNew(_, dst, _, _, _):
+                if dst == src {
+                    return true;
+                }
+                pass;
+                default:
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[j], dsts);
+                if containsInt(dsts, src) {
+                    return false;
+                }
+                pass;
+            }
+            j = j - 1;
+        }
+        return false;
+    }
+
     fn planObjectLocals(f: Function, plans: Array<Array<Int>>): Void {
         let sources: Array<Bool> = [];
         let copies: Array<Bool> = [];
@@ -2749,9 +2892,9 @@ class Emitter {
                 while ii < instrs.length() {
                     switch instrs[ii] {
                         case.Copy(_, dst, src):
-                        if dst != src && dst >= f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ {
-                            let param = src < f.params.length() && lirTypeTag(f.params[src]) == TAG_OBJ;
-                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || castBorrows[src] || this.ownsObjectLocal(src)) {
+                        if dst != src && dst >= f.params.length() && ((lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ) || (lirTypeTag(this.localTy(f, dst)) == TAG_ENUM && lirTypeTag(this.localTy(f, src)) == TAG_ENUM)) {
+                            let param = src < f.params.length() && lirTypeTag(f.params[src]) == lirTypeTag(this.localTy(f, dst));
+                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || castBorrows[src] || this.ownsObjectLocal(src) || this.enumNewProducer(f, bi, ii, src)) {
                                 let site = this.objectCopySite(f, bi, ii, dst, true);
                                 if site >= 0 {
                                     let facts = this.arcFacts as ReleaseOldRes;
@@ -3074,6 +3217,9 @@ class Emitter {
                             case.ObjNew(_, _, _, _):
                             freshWrite = true;
                             pass;
+                            case.EnumNew(_, edst, _, _, _):
+                            freshWrite = edst == dst;
+                            pass;
                             case.Copy(_, _, csrc):
                             if ii > 0 {
                                 switch block.instrs[ii - 1] {
@@ -3115,7 +3261,7 @@ class Emitter {
         }
         li = f.params.length();
         while li < copies.length() {
-            if copies[li] && !this.ownsObjectLocal(li) {
+            if copies[li] && !this.ownsObjectLocal(li) && lirTypeTag(this.localTy(f, li)) != TAG_ENUM {
                 this.objectDrops.push(li);
             }
             li = li + 1;

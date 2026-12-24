@@ -633,6 +633,9 @@ class DumpParser {
         if text.startsWith("ObjNew ") {
             return Instr.ObjNew(sp, dst, parseIntSigned(fieldAfter(text, "class=")), parseIntSigned(fieldAfter(text, "size=")));
         }
+        if text.startsWith("EnumNew ") {
+            return Instr.EnumNew(sp, dst, parseIntSigned(fieldAfter(text, "enum=")), parseIntSigned(fieldAfter(text, "variant=")), this.parseLocalList(bracketContent(text, "payload=")));
+        }
         if text.startsWith("ClosureNew ") {
             return Instr.ClosureNew(sp, dst, parseIntSigned(fieldAfter(text, "func=")), this.parseLocalList(bracketContent(text, "captures=")), fieldAfter(text, "decay=") == "true", fieldAfter(text, "decay_this=") == "true");
         }
@@ -969,6 +972,7 @@ class DumpParser {
             dtorOpt = dtorV;
         }
         let desc: EnumDesc = new EnumDesc(name, variants, variantIndex, dtorOpt);
+        desc.dtorSentinel = dtorV;
         this.m.enums.push(desc);
         this.m.enumIndex.set(name, this.m.enums.length() - 1);
     }
