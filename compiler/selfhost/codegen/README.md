@@ -147,7 +147,7 @@ landed is a loud `E108` naming the instruction and its class.
 | --- | --- | --- |
 | Const Int/UInt/Bool/Null/Str | T | landed |
 | Const Float | M | landed for F32/F64 bits |
-| Copy, Cast (scalar, same-width) | T | landed; object `Copy` supports proven fresh call moves and retaining copies from direct locals; other heap/Any/float-width copies deferred (M) |
+| Copy, Cast (scalar, same-width) | T | landed; object `Copy` supports proven fresh call moves and retaining copies from direct locals; `Any`-to-`Any` copies route through `rnx_any_retain`/`rnx_any_release` with the source word spilled across the calls; other heap/float-width copies deferred (M) |
 | Cast (object) | M | concrete class upcasts and downcasts with a proven object move; borrowed parameter upcasts with an adjacent retaining copy or a terminal retain |
 | Arith int Add/Sub/Mul/BitAnd/BitOr/BitXor/Shl/Shr/Zshr | T | landed |
 | Arith Div/Mod int + unsigned | T | landed with LLVM zero/overflow semantics |
@@ -174,7 +174,7 @@ landed is a loud `E108` naming the instruction and its class.
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range params and returns | H | landed for flat tuple and range signatures up to seven slots (builder already flattens params, call args, destinations and return values; return slots travel in rax, rdx, rcx, r8, r9, r10, r11 in order, checked error exits zero them); Vec params and returns deferred |
 | Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots, proven discards, String slots and Any temps; `ReleaseField` for object, String and admitted-array fields in their registered destructors; general ARC dispatch deferred |
-| ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements and String elements |
+| ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements, packed F32 (four-byte stride), String elements, nested arrays (inner retain/release through the synthesized `__arrdtor` destructor), and `Any` elements via the boxing path; object elements stay loud |
 | ArrayPop | R | deferred (typed instr has no LLVM lowering and no builder emission); the `__rnx_array_pop` builtin shape is landed |
 | GenRefOf/Get/Invalidate/Empty | R | landed via `rnx_genref_create/get/invalidate` (seqlock and pinning live in the runtime; Get retains, Empty is the zero word); GenRef returns deferred (both stock backends reject them as non-scalar) |
 | ThreadSpawn/Join, Pool* | R | landed via `rnx_thread_spawn_closure`/`rnx_thread_spawn`, `rnx_thread_join` (builder joins use the `__rnx_thread_join_val`/`join_err` checked pair), `rnx_thread_pool_init/submit_closure/submit_handle/parallel_closure/parallel_for/join/shutdown`, with spawn/submit retaining closure boxes in the runtime; task awaits use `__rnx_task_await_val`/`await_err` |
@@ -231,12 +231,32 @@ uses, and `releaseOldSites` must report a non-retaining copy and a
 destination write. Array allocation and move destinations start null.
 Replacing a destination releases its previous share; a move clears the
 source. Explicit swept releases clear the slot, so exit cleanup cannot
-drop it twice. Eight-byte scalar elements never acquire a share.
-Object, nested-array, `Any` and other heap elements stay loud: the
-LLVM object-element replacement routes the old word through
-`rnx_release_array` as if it were an array header, and no corpus
-proof establishes that equivalence for this emitter.
-Packed F32 elements and array copies without a fresh move stay
+drop it twice. Eight-byte scalar elements never acquire a share. Packed F32 elements
+take the same no-share path with a four-byte stride: `ArrayNew`, push,
+and checked/unchecked get/set pass `elem_size=4`, and the element kind
+record is `(9, 0)` on both backends.
+
+Nested arrays mirror the LLVM retain sites. Push retains the inner
+array before the native push. A get retains the materialized inner
+pointer before replacing the destination slot, releasing the word the
+destination previously owned through `rnx_release_array` with the
+inner element's destructor. A set retains the new inner array, reads
+the old word through the matching get helper, publishes the new word,
+then drops the old share. `ArrayNew` for an array-of-array registers
+the inner array's synthesized `__arrdtor_<id>` destructor (keyed by
+the inner type in `arrayDtors`) as the tracked element destructor, so
+the outer heap destroy releases each inner array exactly once through
+`rnx_release_array`. Nested f32 (`Array<Array<F32>>`) keeps the
+frontend's four-byte outer stride, which truncates inner pointers to
+their low 32 bits; the emitter mirrors the stock core dump (empty
+stdout, exit 139) instead of repairing it. `Any`-element arrays land
+for the boxing path: push, get and set route through `rnx_any_retain`
+and `rnx_any_release`.
+
+Object elements stay loud: the LLVM object-element replacement routes
+the old word through `rnx_release_array` as if it were an array header,
+and no corpus proof establishes that equivalence for this emitter.
+Array copies without a fresh move stay
 loud. Functions combining arrays with defers admit when no defer
 body reads or writes an array or String local; defer bodies run
 before exit cleanup releases those slots, matching stock order.

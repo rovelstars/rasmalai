@@ -1,0 +1,6 @@
+fn Main(): Int {
+    let cube = [[[1, 2]], [[3, 4]]];
+    let total = cube[0][0][0] + cube[0][0][1] + cube[1][0][0] + cube[1][0][1];
+    println!(total);
+    return 0;
+}

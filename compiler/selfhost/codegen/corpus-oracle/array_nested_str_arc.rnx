@@ -1,0 +1,12 @@
+fn Main(): Int {
+    let a = "ab";
+    let b = "cd";
+    let r1: Array<String> = [a + "x"];
+    let r2: Array<String> = [b + "y"];
+    let rows: Array<Array<String>> = [r1, r2];
+    let n = rows[0][0].length + rows[1][0].length;
+    rows[0] = r1;
+    let m = rows[0][0].length + rows[1][0].length;
+    println!(n + m);
+    return 0;
+}

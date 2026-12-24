@@ -1,0 +1,51 @@
+module
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f64:Strict,f32:Strict,f64:Strict,f32:Strict,array<f32:Strict>,array<f32:Strict>,array<array<f32:Strict>>,array<array<f32:Strict>>,i64,i64,array<f32:Strict>,f32:Strict,array<f32:Strict>,f32:Strict,f64:Strict,f64:Strict,f64:Strict,i64,f64:Strict,i64,str,i64,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Float(4609434218613702656,Strict)
+  Convert span=0..0 dst=%1 src=%0 kind=F64ToF32
+  Const span=0..0 dst=%2 lit=Float(4612811918334230528,Strict)
+  Convert span=0..0 dst=%3 src=%2 kind=F64ToF32
+  ArrayNew span=0..0 dst=%4 cap=1 elem_size=4
+  ArrayPush span=0..0 arr=%4 value=%1 elem_size=4
+  ArrayNew span=0..0 dst=%5 cap=1 elem_size=4
+  ArrayPush span=0..0 arr=%5 value=%3 elem_size=4
+  ArrayNew span=0..0 dst=%6 cap=2 elem_size=4
+  ArrayPush span=0..0 arr=%6 value=%4 elem_size=4
+  Release span=0..0 obj=%4 local=false
+  ArrayPush span=0..0 arr=%6 value=%5 elem_size=4
+  Release span=0..0 obj=%5 local=false
+  Copy span=0..0 dst=%7 src=%6
+  Const span=0..0 dst=%8 lit=Int(0)
+  Const span=0..0 dst=%9 lit=Int(1)
+  ArrayGet span=0..0 dst=%10 arr=%7 index=%8 elem_size=4 unchecked=false
+  ArrayGet span=0..0 dst=%11 arr=%10 index=%8 elem_size=4 unchecked=false
+  ArrayGet span=0..0 dst=%12 arr=%7 index=%9 elem_size=4 unchecked=false
+  ArrayGet span=0..0 dst=%13 arr=%12 index=%8 elem_size=4 unchecked=false
+  Convert span=0..0 dst=%14 src=%11 kind=F32ToF64
+  Convert span=0..0 dst=%15 src=%13 kind=F32ToF64
+  Arith span=0..0 op=Add kind=Float(Strict) dst=%16 lhs=%14 rhs=%15
+  Const span=0..0 dst=%17 lit=Int(2)
+  Arith span=0..0 op=Mul kind=Float(Strict) dst=%18 lhs=%16 rhs=%17
+  Convert span=0..0 dst=%19 src=%18 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%19]
+  Const span=0..0 dst=%20 lit=Str("\n")
+  Const span=0..0 dst=%21 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%22 lhs=%20 rhs=%21
+  Const span=0..0 dst=%23 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%22,%23]
+  Release span=0..0 obj=%7 local=false
+  Const span=0..0 dst=%24 lit=Int(0)
+  term Ret [%24]
+fn 1 name=__arrdtor_1 params=[array<f32:Strict>] sig_params=[array<f32:Strict>] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<f32:Strict>]
+ block 0:
+  Release span=0..0 obj=%0 local=false
+  term Ret []
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=0,__arrdtor_1=1}
+foreign_index={}
+array_dtors={array<f32:Strict>=1}
+specializations={}
+statics=[]
+end

@@ -19,8 +19,8 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         assert(!liveSource.ok && liveSource.error.contains("array move requires"), "array source cannot be read after the move");
     }
     if name == "array_get_oob" {
-        let nested = emitDumpText(text.replace("array<i64>", "array<array<i64>>"));
-        assert(!nested.ok && nested.error.contains("eight-byte scalar elements"), "nested arrays require element ownership: " + nested.error);
+        assert(r.text.contains("call rnx_array_get"), "checked get calls the bounds-checking helper");
+        assert(r.text.contains("call rnx_release_array") || r.text.contains("call rnx_any_release"), "the array releases on exit");
     }
     if name == "array_string" {
         assert(r.text.contains("mov edx, 8\n    lea rcx, [rip + .Larray_string_slot_drop]\n    call rnx_heap_track"), "String array tracks eight-byte slots with a destructor");
@@ -284,6 +284,69 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         assert(!r.text.contains("    call rnx_closure_set\n"), "zero-capture boxes store no captures");
         assert(r.text.contains("call rnx_closure_invoke_many"), "monomorphized closure return reaches the indirect call");
     }
+    if name == "array_f32_packed" {
+        assert(r.text.contains("mov esi, 4\n    call rnx_array_new"), "packed f32 literal allocates four-byte slots");
+        assert(r.text.contains("mov edx, 4\n    xor ecx, ecx\n    call rnx_heap_track"), "packed f32 array tracks four-byte slots with no element destructor");
+        assert(r.text.split("    call rnx_array_push\n").length() == 4, "literal pushes plus the growth push each emit one call");
+        assert(r.text.contains("mov edx, 4\n    call rnx_array_push"), "push carries the four-byte stride");
+        assert(r.text.contains("mov edx, 4\n    call rnx_array_get_unchecked"), "loop get reads four-byte slots through the unchecked helper");
+        assert(r.text.contains("mov edx, 4\n    call rnx_array_get\n"), "checked get reads four-byte slots through the checked helper");
+        assert(r.text.contains("mov ecx, 4\n    call rnx_array_set"), "set writes four-byte slots");
+        assert(r.text.contains("movd xmm0, eax"), "f32 slot loads through the narrow float path");
+        assert(r.text.contains("cvtss2sd"), "f32 slot widens for the float add");
+        assert(!r.text.contains("    call rnx_retain\n"), "packed f32 elements are inline with no retain");
+    }
+    if name == "array_nested_i64" {
+        assert(r.text.contains("mov esi, 8\n    call rnx_array_new"), "nested arrays allocate eight-byte inner pointers");
+        assert(r.text.contains("lea rcx, [rip + __arrdtor_1"), "outer allocation registers the inner-array destructor");
+        assert(r.text.contains("call rnx_retain"), "inner-array pushes and get results retain their share");
+        assert(r.text.contains("lea rdx, [rip + __arrdtor_1"), "outer release dispatches the inner-array destructor");
+        assert(r.text.contains("call rnx_release_array"), "nested outer release goes through rnx_release_array");
+        assert(r.text.contains("call rnx_any_release"), "inner scalar-array temps release through the tracked path");
+    }
+    if name == "array_nested_str" {
+        assert(r.text.contains("lea rcx, [rip + __arrdtor_2"), "string-row allocation registers the row destructor");
+        assert(r.text.contains("lea rdx, [rip + __arrdtor_2"), "outer release dispatches the row destructor");
+        assert(r.text.contains("call rnx_release_array"), "nested outer release goes through rnx_release_array");
+        assert(r.text.contains("call rnx_release_str"), "row strings release through the string path");
+        assert(r.text.contains("call rnx_any_release"), "row-array get results release through the tracked path");
+    }
+    if name == "array_triple_i64" {
+        assert(r.text.contains("lea rcx, [rip + __arrdtor_2"), "cube allocation registers the middle-row destructor");
+        assert(r.text.contains("lea rdx, [rip + __arrdtor_2"), "cube release dispatches the middle-row destructor");
+        assert(r.text.contains("lea rdx, [rip + __arrdtor_1"), "middle-row release dispatches the inner-row destructor");
+        assert(r.text.contains("call rnx_release_array"), "nested releases recurse through rnx_release_array");
+        assert(r.text.contains("call rnx_retain"), "middle-row pushes and get results retain their share");
+        assert(r.text.contains("call rnx_any_release"), "inner scalar rows release through the tracked path");
+    }
+    if name == "array_nested_f32_crash" {
+        assert(r.text.contains("mov esi, 4\n    call rnx_array_new"), "nested f32 rows allocate four-byte slots");
+        assert(r.text.contains("lea rcx, [rip + __arrdtor_1"), "outer f32-row allocation registers the row destructor");
+        assert(r.text.contains("mov edx, 4\n    call rnx_array_push"), "row pointers push with the four-byte stride the frontend emits");
+        assert(r.text.contains("call rnx_retain"), "row get results retain their share");
+        assert(r.text.contains("call rnx_any_release"), "row get results release through the tracked path");
+    }
+    if name == "array_nested_str_arc" {
+        assert(r.text.contains("call rnx_string_concat"), "heap strings come from concat");
+        assert(r.text.contains("lea rcx, [rip + __arrdtor_2"), "rows allocation registers the row destructor");
+        assert(r.text.contains("lea rdx, [rip + __arrdtor_2"), "rows release dispatches the row destructor");
+        assert(r.text.contains("call rnx_release_array"), "nested releases and the array-value set old-share release go through rnx_release_array");
+        assert(r.text.contains("call rnx_retain"), "row pushes, get results and the array-value set retain their shares");
+        assert(r.text.contains("call rnx_any_release"), "row get results and the row locals release through the tracked path");
+        assert(r.text.contains("call rnx_release_str"), "heap strings release through the string path");
+    }
+    if name == "array_any_boxing" {
+        assert(r.text.contains("mov esi, 8\n    call rnx_array_new"), "any array allocates eight-byte boxed slots");
+        assert(r.text.contains("call rnx_any_box"), "scalars and strings box through rnx_any_box");
+        assert(r.text.contains("call rnx_string_concat"), "the boxed string is a heap concat result");
+        assert(r.text.contains("call rnx_array_push"), "boxed values push into the any array");
+        assert(r.text.contains("call rnx_array_set"), "the boxed set publishes the new word and releases the old share");
+        assert(r.text.contains("call rnx_array_get"), "checked gets materialize the boxed element");
+        assert(r.text.contains("call rnx_any_retain"), "push, get, set and any copies retain their box share");
+        assert(r.text.contains("call rnx_any_release"), "box locals, get results and the array release through the tracked path");
+        assert(r.text.contains("call rnx_any_unbox"), "the inline int box unboxes to a scalar");
+        assert(r.text.contains("call rnx_any_unbox_heap"), "the string box unboxes to its heap pointer");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -444,6 +507,13 @@ test fn corpusEmitsAllCases() {
         "closure_mixed_capture",
         "closure_generic_arg",
         "closure_generic_ret",
+        "array_f32_packed",
+        "array_nested_i64",
+        "array_nested_str",
+        "array_triple_i64",
+        "array_nested_f32_crash",
+        "array_nested_str_arc",
+        "array_any_boxing",
         "dispatch_scalar",
         "dispatch_str",
         "dispatch_obj_result",

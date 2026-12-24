@@ -1,0 +1,78 @@
+module
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[str,str,str,str,array<str>,array<str>,str,str,array<str>,array<str>,array<array<str>>,array<array<str>>,i64,i64,i64,array<str>,str,i64,array<str>,str,i64,i64,array<str>,array<str>,str,i64,array<str>,str,i64,i64,i64,str,i64,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Str("ab")
+  Const span=0..0 dst=%1 lit=Str("cd")
+  Const span=0..0 dst=%2 lit=Str("x")
+  Concat span=0..0 dst=%3 lhs=%0 rhs=%2
+  ArrayNew span=0..0 dst=%4 cap=1 elem_size=8
+  ArrayPush span=0..0 arr=%4 value=%3 elem_size=8
+  Release span=0..0 obj=%3 local=false
+  Copy span=0..0 dst=%5 src=%4
+  Const span=0..0 dst=%6 lit=Str("y")
+  Concat span=0..0 dst=%7 lhs=%1 rhs=%6
+  ArrayNew span=0..0 dst=%8 cap=1 elem_size=8
+  ArrayPush span=0..0 arr=%8 value=%7 elem_size=8
+  Release span=0..0 obj=%7 local=false
+  Copy span=0..0 dst=%9 src=%8
+  ArrayNew span=0..0 dst=%10 cap=2 elem_size=8
+  ArrayPush span=0..0 arr=%10 value=%5 elem_size=8
+  ArrayPush span=0..0 arr=%10 value=%9 elem_size=8
+  Copy span=0..0 dst=%11 src=%10
+  Const span=0..0 dst=%12 lit=Int(0)
+  Const span=0..0 dst=%13 lit=Int(1)
+  Const span=0..0 dst=%14 lit=Int(0)
+  ArrayGet span=0..0 dst=%15 arr=%11 index=%12 elem_size=8 unchecked=false
+  ArrayGet span=0..0 dst=%16 arr=%15 index=%14 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[%17] err=- target=Builtin(__rnx_string_len) args=[%16]
+  Release span=0..0 obj=%16 local=false
+  Release span=0..0 obj=%15 local=false
+  ArrayGet span=0..0 dst=%18 arr=%11 index=%13 elem_size=8 unchecked=false
+  ArrayGet span=0..0 dst=%19 arr=%18 index=%14 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[%20] err=- target=Builtin(__rnx_string_len) args=[%19]
+  Release span=0..0 obj=%19 local=false
+  Release span=0..0 obj=%18 local=false
+  Arith span=0..0 op=Add kind=Int dst=%21 lhs=%17 rhs=%20
+  ArrayGet span=0..0 dst=%22 arr=%11 index=%12 elem_size=8 unchecked=false
+  ArraySet span=0..0 arr=%11 index=%12 value=%5 elem_size=8 unchecked=false
+  Release span=0..0 obj=%22 local=false
+  Release span=0..0 obj=%5 local=false
+  ArrayGet span=0..0 dst=%23 arr=%11 index=%12 elem_size=8 unchecked=false
+  ArrayGet span=0..0 dst=%24 arr=%23 index=%14 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[%25] err=- target=Builtin(__rnx_string_len) args=[%24]
+  Release span=0..0 obj=%24 local=false
+  Release span=0..0 obj=%23 local=false
+  ArrayGet span=0..0 dst=%26 arr=%11 index=%13 elem_size=8 unchecked=false
+  ArrayGet span=0..0 dst=%27 arr=%26 index=%14 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[%28] err=- target=Builtin(__rnx_string_len) args=[%27]
+  Release span=0..0 obj=%27 local=false
+  Release span=0..0 obj=%26 local=false
+  Arith span=0..0 op=Add kind=Int dst=%29 lhs=%25 rhs=%28
+  Arith span=0..0 op=Add kind=Int dst=%30 lhs=%21 rhs=%29
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%30]
+  Const span=0..0 dst=%31 lit=Str("\n")
+  Const span=0..0 dst=%32 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%33 lhs=%31 rhs=%32
+  Const span=0..0 dst=%34 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%33,%34]
+  Release span=0..0 obj=%9 local=false
+  Release span=0..0 obj=%11 local=false
+  Const span=0..0 dst=%35 lit=Int(0)
+  term Ret [%35]
+fn 1 name=__arrdtor_1 params=[str] sig_params=[str] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[str]
+ block 0:
+  Release span=0..0 obj=%0 local=false
+  term Ret []
+fn 2 name=__arrdtor_2 params=[array<str>] sig_params=[array<str>] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<str>]
+ block 0:
+  Release span=0..0 obj=%0 local=false
+  term Ret []
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=0,__arrdtor_1=1,__arrdtor_2=2}
+foreign_index={}
+array_dtors={str=1,array<str>=2}
+specializations={}
+statics=[]
+end

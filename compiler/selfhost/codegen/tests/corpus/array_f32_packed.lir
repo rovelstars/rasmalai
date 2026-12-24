@@ -1,0 +1,66 @@
+module
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[f64:Strict,f32:Strict,f64:Strict,f32:Strict,array<f32:Strict>,array<f32:Strict>,f64:Strict,f32:Strict,i64,f64:Strict,f64:Strict,i64,i64,i64,f32:Strict,f64:Strict,f64:Strict,i64,i64,f64:Strict,i64,f64:Strict,f32:Strict,i64,i64,f32:Strict,i64,str,i64,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Float(4609434218613702656,Strict)
+  Convert span=0..0 dst=%1 src=%0 kind=F64ToF32
+  Const span=0..0 dst=%2 lit=Float(4612811918334230528,Strict)
+  Convert span=0..0 dst=%3 src=%2 kind=F64ToF32
+  ArrayNew span=0..0 dst=%4 cap=2 elem_size=4
+  ArrayPush span=0..0 arr=%4 value=%1 elem_size=4
+  ArrayPush span=0..0 arr=%4 value=%3 elem_size=4
+  Copy span=0..0 dst=%5 src=%4
+  Const span=0..0 dst=%6 lit=Float(4615063718147915776,Strict)
+  Convert span=0..0 dst=%7 src=%6 kind=F64ToF32
+  ArrayPush span=0..0 arr=%5 value=%7 elem_size=4
+  Const span=0..0 dst=%8 lit=Int(0)
+  Const span=0..0 dst=%9 lit=Float(0,Strict)
+  Copy span=0..0 dst=%10 src=%9
+  Const span=0..0 dst=%11 lit=Int(1)
+  term Br 1
+ block 1:
+  ArrayLen span=0..0 dst=%12 arr=%5
+  Cmp span=0..0 op=Lt kind=Int dst=%13 lhs=%8 rhs=%12
+  term BrIf span=0..0 cond=%13 then=2 else=3
+ block 2:
+  ArrayGet span=0..0 dst=%14 arr=%5 index=%8 elem_size=4 unchecked=true
+  Convert span=0..0 dst=%15 src=%14 kind=F32ToF64
+  Arith span=0..0 op=Add kind=Float(Strict) dst=%16 lhs=%10 rhs=%15
+  Copy span=0..0 dst=%10 src=%16
+  Arith span=0..0 op=Add kind=Int dst=%17 lhs=%8 rhs=%11
+  Copy span=0..0 dst=%8 src=%17
+  term Br 1
+ block 3:
+  Const span=0..0 dst=%18 lit=Int(2)
+  Arith span=0..0 op=Mul kind=Float(Strict) dst=%19 lhs=%10 rhs=%18
+  Convert span=0..0 dst=%20 src=%19 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%20]
+  Const span=0..0 dst=%27 lit=Str("\n")
+  Const span=0..0 dst=%28 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%29 lhs=%27 rhs=%28
+  Const span=0..0 dst=%30 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%29,%30]
+  Const span=0..0 dst=%21 lit=Float(4622100592565682176,Strict)
+  Convert span=0..0 dst=%22 src=%21 kind=F64ToF32
+  Const span=0..0 dst=%23 lit=Int(0)
+  ArraySet span=0..0 arr=%5 index=%23 value=%22 elem_size=4 unchecked=false
+  Const span=0..0 dst=%24 lit=Int(0)
+  ArrayGet span=0..0 dst=%25 arr=%5 index=%24 elem_size=4 unchecked=false
+  Convert span=0..0 dst=%26 src=%25 kind=FloatToInt
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%26]
+  Const span=0..0 dst=%27 lit=Str("\n")
+  Const span=0..0 dst=%28 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%29 lhs=%27 rhs=%28
+  Const span=0..0 dst=%30 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%29,%30]
+  Release span=0..0 obj=%5 local=false
+  Const span=0..0 dst=%31 lit=Int(0)
+  term Ret [%31]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

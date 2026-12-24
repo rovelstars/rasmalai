@@ -1135,6 +1135,8 @@ class DumpParser {
                 this.parseIndexLine(t, "enum_index=", this.m.enumIndex);
             } else if t.startsWith("fn_index=") {
                 this.parseIndexLine(t, "fn_index=", this.m.fnIndex);
+            } else if t.startsWith("array_dtors=") {
+                this.parseIndexLine(t, "array_dtors=", this.m.arrayDtors);
             } else if t.startsWith("statics=") {
                 let inner = bracketContent(t, "statics=");
                 if inner.length() > 0 {

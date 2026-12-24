@@ -729,7 +729,7 @@ fn isScalarArrayTy(t: LirType): Bool {
         return false;
     }
     let tag = lirTypeTag(innerOf(t));
-    return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64;
+    return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_F32 || tag == TAG_ANY;
 }
 
 fn isStringArrayTy(t: LirType): Bool {
@@ -739,8 +739,27 @@ fn isStringArrayTy(t: LirType): Bool {
     return lirTypeTag(innerOf(t)) == TAG_STR;
 }
 
+fn isNestedArrayTy(t: LirType): Bool {
+    if lirTypeTag(t) != TAG_ARRAY {
+        return false;
+    }
+    return lirTypeTag(innerOf(t)) == TAG_ARRAY;
+}
+
 fn isAdmittedArrayTy(t: LirType): Bool {
-    return isScalarArrayTy(t) || isStringArrayTy(t);
+    return isScalarArrayTy(t) || isStringArrayTy(t) || isNestedArrayTy(t);
+}
+
+fn arrayElemWidthOf(t: LirType): Int {
+    let inner = innerOf(t);
+    let itag = lirTypeTag(inner);
+    if itag == TAG_ARRAY {
+        return arrayElemWidthOf(inner);
+    }
+    if itag == TAG_F32 {
+        return 4;
+    }
+    return 8;
 }
 
 fn admittedArrayLocal(f: Function, slot: Int): Bool {
@@ -913,12 +932,12 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         case.Stride(_, _, _, _):
         return "Stride in fn " + f.name;
         case.ArrayNew(_, dst, _, width):
-        if !inDefer && width == 8 && admittedArrayLocal(f, dst) {
+        if !inDefer && admittedArrayLocal(f, dst) && width == arrayElemWidthOf(localTy(f, dst) as LirType) {
             return "";
         }
         return "ArrayNew in fn " + f.name;
         case.ArrayPush(_, arr, _, width):
-        if !inDefer && width == 8 && admittedArrayLocal(f, arr) {
+        if !inDefer && admittedArrayLocal(f, arr) && width == arrayElemWidthOf(localTy(f, arr) as LirType) {
             return "";
         }
         return "ArrayPush in fn " + f.name;
@@ -930,12 +949,12 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         }
         return "ArrayLen in fn " + f.name;
         case.ArrayGet(_, _, arr, _, width, _):
-        if !inDefer && width == 8 && admittedArrayLocal(f, arr) {
+        if !inDefer && admittedArrayLocal(f, arr) && width == arrayElemWidthOf(localTy(f, arr) as LirType) {
             return "";
         }
         return "ArrayGet in fn " + f.name;
         case.ArraySet(_, arr, _, _, width, _):
-        if !inDefer && width == 8 && admittedArrayLocal(f, arr) {
+        if !inDefer && admittedArrayLocal(f, arr) && width == arrayElemWidthOf(localTy(f, arr) as LirType) {
             return "";
         }
         return "ArraySet in fn " + f.name;

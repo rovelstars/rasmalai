@@ -1,0 +1,11 @@
+fn Main(): Int {
+    let xs = [Float32(1.5), Float32(2.5)];
+    xs.push(Float32(3.5));
+    let i = 0;
+    let sum = 0.0;
+    while i < xs.length { sum = sum + xs[i]; i = i + 1; }
+    println!(Int(sum * 2));
+    xs[0] = Float32(10.5);
+    println!(Int(xs[0]));
+    return 0;
+}

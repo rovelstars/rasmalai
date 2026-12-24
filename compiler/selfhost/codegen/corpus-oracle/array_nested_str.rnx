@@ -1,0 +1,7 @@
+fn Main(): Int {
+    let rows = [["ab", "cde"]];
+    println!(rows[0][0].length + rows[0][1].length);
+    rows[0][0] = "zz";
+    println!(rows[0][0].length);
+    return 0;
+}

@@ -1,0 +1,10 @@
+fn Main(): Int {
+    let xs: Array<Any> = [7];
+    xs.push("ab");
+    xs[0] = 42;
+    let a = xs[0];
+    let b = xs[1];
+    println!(a);
+    println!(b);
+    return 0;
+}

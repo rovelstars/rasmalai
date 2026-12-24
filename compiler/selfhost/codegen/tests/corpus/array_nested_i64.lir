@@ -1,0 +1,80 @@
+module
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,array<i64>,i64,i64,array<i64>,array<array<i64>>,array<array<i64>>,i64,i64,i64,i64,i64,array<i64>,i64,i64,i64,i64,i64,i64,i64,i64,array<i64>,i64,i64,i64,array<i64>,i64,i64,str,i64,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Int(1)
+  Const span=0..0 dst=%1 lit=Int(2)
+  ArrayNew span=0..0 dst=%2 cap=2 elem_size=8
+  ArrayPush span=0..0 arr=%2 value=%0 elem_size=8
+  ArrayPush span=0..0 arr=%2 value=%1 elem_size=8
+  Const span=0..0 dst=%3 lit=Int(3)
+  Const span=0..0 dst=%4 lit=Int(4)
+  ArrayNew span=0..0 dst=%5 cap=2 elem_size=8
+  ArrayPush span=0..0 arr=%5 value=%3 elem_size=8
+  ArrayPush span=0..0 arr=%5 value=%4 elem_size=8
+  ArrayNew span=0..0 dst=%6 cap=2 elem_size=8
+  ArrayPush span=0..0 arr=%6 value=%2 elem_size=8
+  Release span=0..0 obj=%2 local=false
+  ArrayPush span=0..0 arr=%6 value=%5 elem_size=8
+  Release span=0..0 obj=%5 local=false
+  Copy span=0..0 dst=%7 src=%6
+  Const span=0..0 dst=%8 lit=Int(0)
+  Const span=0..0 dst=%9 lit=Int(0)
+  Const span=0..0 dst=%10 lit=Int(1)
+  term Br 1
+ block 1:
+  ArrayLen span=0..0 dst=%11 arr=%7
+  Cmp span=0..0 op=Lt kind=Int dst=%12 lhs=%8 rhs=%11
+  term BrIf span=0..0 cond=%12 then=2 else=3
+ block 2:
+  ArrayGet span=0..0 dst=%13 arr=%7 index=%8 elem_size=8 unchecked=true
+  Const span=0..0 dst=%14 lit=Int(0)
+  ArrayGet span=0..0 dst=%15 arr=%13 index=%14 elem_size=8 unchecked=true
+  Const span=0..0 dst=%16 lit=Int(1)
+  ArrayGet span=0..0 dst=%17 arr=%13 index=%16 elem_size=8 unchecked=true
+  Arith span=0..0 op=Add kind=Int dst=%18 lhs=%9 rhs=%15
+  Arith span=0..0 op=Add kind=Int dst=%19 lhs=%18 rhs=%17
+  Copy span=0..0 dst=%9 src=%19
+  Release span=0..0 obj=%13 local=false
+  Arith span=0..0 op=Add kind=Int dst=%20 lhs=%8 rhs=%10
+  Copy span=0..0 dst=%8 src=%20
+  term Br 1
+ block 3:
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%9]
+  Const span=0..0 dst=%29 lit=Str("\n")
+  Const span=0..0 dst=%30 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%31 lhs=%29 rhs=%30
+  Const span=0..0 dst=%32 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%31,%32]
+  Const span=0..0 dst=%21 lit=Int(0)
+  ArrayGet span=0..0 dst=%22 arr=%7 index=%21 elem_size=8 unchecked=false
+  Const span=0..0 dst=%23 lit=Int(1)
+  Const span=0..0 dst=%24 lit=Int(20)
+  ArraySet span=0..0 arr=%22 index=%23 value=%24 elem_size=8 unchecked=false
+  Release span=0..0 obj=%22 local=false
+  Const span=0..0 dst=%25 lit=Int(0)
+  ArrayGet span=0..0 dst=%26 arr=%7 index=%25 elem_size=8 unchecked=false
+  Const span=0..0 dst=%27 lit=Int(1)
+  ArrayGet span=0..0 dst=%28 arr=%26 index=%27 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%28]
+  Const span=0..0 dst=%29 lit=Str("\n")
+  Const span=0..0 dst=%30 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%31 lhs=%29 rhs=%30
+  Const span=0..0 dst=%32 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%31,%32]
+  Release span=0..0 obj=%26 local=false
+  Release span=0..0 obj=%7 local=false
+  Const span=0..0 dst=%33 lit=Int(0)
+  term Ret [%33]
+fn 1 name=__arrdtor_1 params=[array<i64>] sig_params=[array<i64>] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<i64>]
+ block 0:
+  Release span=0..0 obj=%0 local=false
+  term Ret []
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=0,__arrdtor_1=1}
+foreign_index={}
+array_dtors={array<i64>=1}
+specializations={}
+statics=[]
+end

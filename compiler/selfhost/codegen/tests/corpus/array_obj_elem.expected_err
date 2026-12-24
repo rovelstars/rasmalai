@@ -1,1 +1,1 @@
-deferred instruction ArrayNew (class R): requires an array with eight-byte scalar elements or String
+deferred instruction ArrayNew (class R): requires an array with packed scalar, String or nested array elements

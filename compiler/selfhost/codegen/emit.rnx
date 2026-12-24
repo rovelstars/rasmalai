@@ -58,6 +58,7 @@ import {
     lirTypeEq,
     flatSig,
     innerOf,
+    typeKey,
     objNameOf,
     enumIdOf,
     enumMaxPayloads,
@@ -311,6 +312,7 @@ class Emitter {
     let objectDrops: Array<Int>;
     let callArgTemps: Array<Int>;
     let arrayStringSlots: Array<Int>;
+    let arrayZeroSlots: Array<Int>;
     let hasStringArrays: Bool;
     let needsArrayStringDtor: Bool;
     let arcFacts: ReleaseOldRes?;
@@ -336,6 +338,7 @@ class Emitter {
         this.objectDrops = [];
         this.callArgTemps = [];
         this.arrayStringSlots = [];
+        this.arrayZeroSlots = [];
         this.hasStringArrays = false;
         this.needsArrayStringDtor = false;
         this.arcFacts = null;
@@ -1276,10 +1279,15 @@ class Emitter {
                     this.retainObjectLocal(value);
                     this.loadSlot("rax", arr);
                     this.emitTrapNull(span, "push to null array");
+                } else if this.isArrayLocal(f, value) {
+                    this.retainObjectLocal(value);
+                } else if lirTypeTag(this.localTy(f, value)) == TAG_ANY {
+                    this.loadSlot("rdi", value);
+                    this.line("    call rnx_any_retain");
                 }
                 this.loadSlot("rdi", arr);
                 this.loadSlot("rsi", value);
-                this.line("    mov edx, 8");
+                this.line("    mov edx, " + elemSize.toString());
                 this.line("    call rnx_array_push");
             }
             pass;
@@ -1287,7 +1295,7 @@ class Emitter {
             this.deferInstr("ArrayPop", "R", "LLVM has no typed ArrayPop lowering");
             pass;
             case.ArrayLen(span, dst, arr):
-            if this.checkLocal(f, dst, "ArrayLen dst") && this.arrayElement(f, "ArrayLen", arr, 8) != null {
+            if this.checkLocal(f, dst, "ArrayLen dst") && this.arrayElement(f, "ArrayLen", arr, this.arrayElemWidth(this.localTy(f, arr))) != null {
                 if lirTypeTag(this.localTy(f, dst)) != TAG_I64 {
                     this.deferInstr("ArrayLen", "R", "length destination must be Int");
                     return;
@@ -1300,9 +1308,28 @@ class Emitter {
             pass;
             case.ArrayGet(span, dst, arr, index, elemSize, unchecked):
             if this.checkArrayElement(f, "ArrayGet", arr, dst, elemSize) && this.checkArrayIndex(f, "ArrayGet", index) {
-                this.emitArrayRead(arr, index, unchecked);
+                this.emitArrayRead(arr, index, unchecked, elemSize);
                 if this.isStringLocal(f, dst) {
                     this.storeArrayStringResult(dst, true);
+                } else if this.isArrayLocal(f, dst) {
+                    this.storeNestedArrayResult(f, dst);
+                    if dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                        this.objectDrops.push(dst);
+                    }
+                } else if lirTypeTag(this.localTy(f, dst)) == TAG_ANY {
+                    this.line("    sub rsp, 16");
+                    this.line("    mov QWORD PTR [rsp], rax");
+                    this.line("    mov rdi, rax");
+                    this.line("    call rnx_any_retain");
+                    this.loadSlot("rdi", dst);
+                    this.line("    mov " + slot(dst) + ", 0");
+                    this.line("    call rnx_any_release");
+                    this.line("    mov rax, QWORD PTR [rsp]");
+                    this.line("    add rsp, 16");
+                    this.storeSlot(dst, "rax");
+                    if dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                        this.objectDrops.push(dst);
+                    }
                 } else {
                     this.storeSlot(dst, "rax");
                 }
@@ -1311,21 +1338,48 @@ class Emitter {
             case.ArraySet(span, arr, index, value, elemSize, unchecked):
             if this.checkArrayElement(f, "ArraySet", arr, value, elemSize) && this.checkArrayIndex(f, "ArraySet", index) {
                 let stringValue = this.isStringLocal(f, value);
-                if stringValue {
-                    this.retainObjectLocal(value);
-                    this.emitArrayRead(arr, index, unchecked);
+                let arrayValue = this.isArrayLocal(f, value);
+                let anyValue = lirTypeTag(this.localTy(f, value)) == TAG_ANY;
+                if stringValue || arrayValue || anyValue {
+                    if anyValue {
+                        this.loadSlot("rdi", value);
+                        this.line("    call rnx_any_retain");
+                    } else {
+                        this.retainObjectLocal(value);
+                    }
+                    this.emitArrayRead(arr, index, unchecked, elemSize);
                     this.line("    sub rsp, 16");
                     this.line("    mov QWORD PTR [rsp], rax");
                 }
                 this.loadSlot("rdi", arr);
                 this.loadSlot("rsi", index);
                 this.loadSlot("rdx", value);
-                this.line("    mov ecx, 8");
+                this.line("    mov ecx, " + elemSize.toString());
                 this.line("    call " + (unchecked? "rnx_array_set_unchecked": "rnx_array_set"));
                 if stringValue {
                     this.line("    mov rdi, QWORD PTR [rsp]");
                     this.line("    add rsp, 16");
                     this.line("    call rnx_release_str");
+                } else if anyValue {
+                    this.line("    mov rdi, QWORD PTR [rsp]");
+                    this.line("    add rsp, 16");
+                    this.line("    call rnx_any_release");
+                } else if arrayValue {
+                    this.line("    mov rdi, QWORD PTR [rsp]");
+                    this.line("    add rsp, 16");
+                    let inner = innerOf(this.localTy(f, arr));
+                    if lirTypeTag(inner) == TAG_ARRAY {
+                        this.line("    mov esi, " + this.arrayElemWidth(inner).toString());
+                        let dsym = this.arrayDtorSym(inner);
+                        if dsym == null {
+                            this.line("    xor edx, edx");
+                        } else {
+                            this.line("    lea rdx, [rip + " + dsym + "]");
+                        }
+                        this.line("    call rnx_release_array");
+                    } else {
+                        this.line("    call rnx_any_release");
+                    }
                 }
             }
             pass;
@@ -1622,8 +1676,10 @@ class Emitter {
                 this.line("    call rnx_any_release");
             } else if !local && (lirTypeTag(this.localTy(f, obj)) == TAG_OBJ || lirTypeTag(this.localTy(f, obj)) == TAG_ENUM || (lirTypeTag(this.localTy(f, obj)) == TAG_ARRAY && this.isAdmittedArraySlot(f, obj))) && this.slotHasWrite(f, obj) {
                 this.releaseObjectLocal(obj);
-            } else if this.isArrayLocal(f, obj) && (local || !this.ownsObjectLocal(obj)) {
+            } else if this.isArrayLocal(f, obj) && local {
                 this.deferInstr("Release", "M", "array release requires an owned slot and local=false");
+            } else if this.isArrayLocal(f, obj) {
+                this.releaseNestedArray(f, obj);
             } else if this.ownsErrorBind(obj) {
                 this.releaseErrorBind(obj);
             } else if this.ownsObjectLocal(obj) {
@@ -1723,7 +1779,24 @@ class Emitter {
             this.line("    mov " + slot(dst) + ", rax");
             return;
         }
-        if isHeapTag(dt) || isHeapTag(st) || dt == TAG_ANY || st == TAG_ANY || dt == TAG_ERROR || st == TAG_ERROR || dt == TAG_TUPLE || st == TAG_TUPLE || dt == TAG_RANGE || st == TAG_RANGE {
+        if dt == TAG_ANY || st == TAG_ANY {
+            this.loadSlot("rax", src);
+            this.line("    sub rsp, 16");
+            this.line("    mov QWORD PTR [rsp], rax");
+            this.line("    mov rdi, rax");
+            this.line("    call rnx_any_retain");
+            this.loadSlot("rdi", dst);
+            this.line("    mov " + slot(dst) + ", 0");
+            this.line("    call rnx_any_release");
+            this.line("    mov rax, QWORD PTR [rsp]");
+            this.line("    add rsp, 16");
+            this.storeSlot(dst, "rax");
+            if dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                this.objectDrops.push(dst);
+            }
+            return;
+        }
+        if isHeapTag(dt) || isHeapTag(st) || dt == TAG_ERROR || st == TAG_ERROR || dt == TAG_TUPLE || st == TAG_TUPLE || dt == TAG_RANGE || st == TAG_RANGE {
             this.deferInstr(what, "M", "ownership-carrying copy is tranche 2");
             return;
         }
@@ -1749,11 +1822,76 @@ class Emitter {
         return localId >= 0 && localId < f.locals.length() && lirTypeTag(this.localTy(f, localId)) == TAG_STR;
     }
 
-    fn emitArrayRead(arr: Int, index: Int, unchecked: Bool): Void {
+    fn emitArrayRead(arr: Int, index: Int, unchecked: Bool, elemSize: Int): Void {
         this.loadSlot("rdi", arr);
         this.loadSlot("rsi", index);
-        this.line("    mov edx, 8");
+        this.line("    mov edx, " + elemSize.toString());
         this.line("    call " + (unchecked? "rnx_array_get_unchecked": "rnx_array_get"));
+    }
+
+    fn arrayElemWidth(ty: LirType): Int {
+        let inner = innerOf(ty);
+        let itag = lirTypeTag(inner);
+        if itag == TAG_ARRAY {
+            return this.arrayElemWidth(inner);
+        }
+        if itag == TAG_F32 {
+            return 4;
+        }
+        return 8;
+    }
+
+    fn arrayDtorSym(inner: LirType): String? {
+        if lirTypeTag(inner) != TAG_ARRAY {
+            return null;
+        }
+        let key = typeKey(inner);
+        if this.m.arrayDtors.has(key) {
+            let fid = this.m.arrayDtors.get(key) as Int;
+            if fid >= 0 && fid < this.m.functions.length() {
+                return this.fnSym(this.m.functions[fid]);
+            }
+        }
+        return null;
+    }
+
+    fn releaseNestedArray(f: Function, slotId: Int): Void {
+        let inner = innerOf(this.localTy(f, slotId));
+        this.loadSlot("rdi", slotId);
+        this.line("    mov " + slot(slotId) + ", 0");
+        this.line("    mov esi, " + this.arrayElemWidth(inner).toString());
+        let itag = lirTypeTag(inner);
+        if itag == TAG_ARRAY {
+            let dsym = this.arrayDtorSym(inner);
+            if dsym == null {
+                this.line("    xor edx, edx");
+            } else {
+                this.line("    lea rdx, [rip + " + dsym + "]");
+            }
+        } else if itag == TAG_STR {
+            this.line("    lea rdx, [rip + rnx_release_str]");
+        } else {
+            this.line("    xor edx, edx");
+        }
+        this.line("    call rnx_release_array");
+    }
+
+    fn storeNestedArrayResult(f: Function, dst: Int): Void {
+        this.line("    sub rsp, 16");
+        this.line("    mov QWORD PTR [rsp], rax");
+        this.line("    mov rdi, rax");
+        this.line("    call rnx_retain");
+        let inner = innerOf(this.localTy(f, dst));
+        if lirTypeTag(inner) == TAG_ARRAY {
+            this.releaseNestedArray(f, dst);
+        } else {
+            this.loadSlot("rdi", dst);
+            this.line("    mov " + slot(dst) + ", 0");
+            this.line("    call rnx_any_release");
+        }
+        this.line("    mov rax, QWORD PTR [rsp]");
+        this.line("    add rsp, 16");
+        this.storeSlot(dst, "rax");
     }
 
     fn releaseArrayStringSlot(dst: Int): Void {
@@ -1783,7 +1921,10 @@ class Emitter {
         switch ty {
             case.Array(elem):
             let tag = lirTypeTag(elem);
-            if elemSize == 8 && (tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_STR) {
+            let scalar8 = elemSize == 8 && (tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_STR || tag == TAG_ANY);
+            let scalar4 = elemSize == 4 && tag == TAG_F32;
+            let nested = (elemSize == 8 || elemSize == 4) && tag == TAG_ARRAY;
+            if scalar8 || scalar4 || nested {
                 if arr >= f.params.length() && !this.ownsObjectLocal(arr) {
                     this.deferInstr(op, "R", "array slot has no owned producer");
                     return null;
@@ -1793,7 +1934,7 @@ class Emitter {
             pass;
             default: pass;
         }
-        this.deferInstr(op, "R", "requires an array with eight-byte scalar elements or String");
+        this.deferInstr(op, "R", "requires an array with packed scalar, String or nested array elements");
         return null;
     }
 
@@ -1832,15 +1973,23 @@ class Emitter {
         }
         this.releaseObjectLocal(dst);
         this.line("    mov rdi, " + cap.toString());
-        this.line("    mov esi, 8");
+        this.line("    mov esi, " + elemSize.toString());
         this.line("    call rnx_array_new");
         this.line("    mov " + slot(dst) + ", rax");
         this.line("    mov rdi, rax");
         this.line("    mov esi, 1");
-        this.line("    mov edx, 8");
-        if lirTypeTag(elem as LirType) == TAG_STR {
+        this.line("    mov edx, " + elemSize.toString());
+        let etag = lirTypeTag(elem as LirType);
+        if etag == TAG_STR {
             this.needsArrayStringDtor = true;
             this.line("    lea rcx, [rip + .Larray_string_slot_drop]");
+        } else if etag == TAG_ARRAY {
+            let dsym = this.arrayDtorSym(elem as LirType);
+            if dsym == null {
+                this.line("    xor ecx, ecx");
+            } else {
+                this.line("    lea rcx, [rip + " + dsym + "]");
+            }
         } else {
             this.line("    xor ecx, ecx");
         }
@@ -2666,6 +2815,12 @@ class Emitter {
     }
 
     fn releaseObjectLocal(localId: Int): Void {
+        let f = this.m.functions[this.curFn];
+        let ty = this.localTy(f, localId);
+        if lirTypeTag(ty) == TAG_ARRAY && lirTypeTag(innerOf(ty)) == TAG_ARRAY {
+            this.releaseNestedArray(f, localId);
+            return;
+        }
         this.loadSlot("rdi", localId);
         this.line("    mov " + slot(localId) + ", 0");
         this.line("    call rnx_any_release");
@@ -3969,7 +4124,7 @@ class Emitter {
     }
 
     fn admittedArrayElemTag(tag: Int): Bool {
-        return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_STR;
+        return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_STR || tag == TAG_F32 || tag == TAG_ARRAY || tag == TAG_ANY;
     }
 
     fn isAdmittedArraySlot(f: Function, slotId: Int): Bool {
@@ -6509,7 +6664,11 @@ class Emitter {
             }
             pass;
             case.ArrayLen(_, _, _): return;
-            case.ArrayGet(_, _, _, _, _, _): return;
+            case.ArrayGet(_, dst, _, _, _, _):
+            if dst >= f.params.length() && this.isArrayLocal(f, dst) && !containsInt(this.arrayZeroSlots, dst) {
+                this.arrayZeroSlots.push(dst);
+            }
+            return;
             case.ArraySet(_, _, _, _, _, _): return;
             case.ArrayPush(_, _, _, _): return;
             case.ArrayPop(_, _, _): return;
@@ -6611,6 +6770,13 @@ class Emitter {
             if lirTypeTag(ty) == TAG_ARRAY && lirTypeTag(innerOf(ty)) == TAG_STR {
                 hasStrings = true;
             }
+        }
+        let zi = f.params.length();
+        while zi < f.locals.length() {
+            if lirTypeTag(this.localTy(f, zi)) == TAG_ANY && !containsInt(this.arrayZeroSlots, zi) {
+                this.arrayZeroSlots.push(zi);
+            }
+            zi = zi + 1;
         }
         if !hasArrays {
             return;
@@ -6736,6 +6902,7 @@ class Emitter {
         this.objectDrops = [];
         this.callArgTemps = [];
         this.arrayStringSlots = [];
+        this.arrayZeroSlots = [];
         this.hasStringArrays = false;
         this.arcFacts = null;
         let arcPlans: Array<Array<Int>> = [];
@@ -6918,6 +7085,9 @@ class Emitter {
         }
         for dst in this.arrayStringSlots {
             this.line("    mov " + slot(dst) + ", 0");
+        }
+        for z in this.arrayZeroSlots {
+            this.line("    mov " + slot(z) + ", 0");
         }
         let np = f.params.length();
         let p = 0;

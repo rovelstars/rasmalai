@@ -30,7 +30,7 @@ echo "runtime lib: $RNX_RUNTIME_LIB"
 echo "work: $WORK"
 
 emit_run() {
-    (ulimit -v 4194304; timeout 600 "$RNX_BIN" test -p codegen corpusEmits)
+    (ulimit -v 12582912; timeout 600 "$RNX_BIN" test -p codegen corpusEmits)
 }
 (cd "$REPO/compiler/selfhost" && emit_run) > "$WORK/driver.log" 2>&1
 if ! grep -q "1 passed" "$WORK/driver.log"; then

@@ -384,30 +384,47 @@ test fn spawnArrayClassificationUsesEmitterOwnershipProof() {
             strMod.functions.push(new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.Array(LirType.Str), LirType.Array(LirType.Str), LirType.Str, LirType.I64], [strBlk]));
             let heap = classifyModule(strMod);
             assert(heap == "", "String array fresh move admitted: " + heap);
-            let rejected = "unsupported local type in fn `Main`";
-            let nested = classifyModule(handedArrayModule(LirType.Array(LirType.I64), valid));
-            assert(nested == rejected, "nested array rejection: " + nested);
-            let packed = classifyModule(handedArrayModule(LirType.F32(FloatKind.Strict), valid));
-            assert(packed == rejected, "packed array rejection: " + packed);
-            let pop = classifyModule(handedArrayModule(LirType.I64, [Instr.ArrayNew(sp, 0, 1, 8), Instr.ArrayPop(sp, 2, 0)]));
-            assert(pop == "ArrayPop in fn Main", "array pop rejected: " + pop);
-            valid.push(Instr.ArrayLen(sp, 2, 0));
-            let readAfterMove = classifyModule(handedArrayModule(LirType.I64, valid));
-            assert(readAfterMove.indexOf("array move requires") >= 0, "live source rejects move: " + readAfterMove);
+            let nestedBlk = new Block([
+                Instr.ArrayNew(sp, 2, 1, 8),
+                Instr.Const(sp, 3, Lit.Int(7)),
+                Instr.ArrayPush(sp, 2, 3, 8),
+                Instr.ArrayNew(sp, 0, 1, 8),
+                Instr.ArrayPush(sp, 0, 2, 8),
+                Instr.Copy(sp, 1, 0),
+                Instr.ArrayLen(sp, 3, 1),
+                Instr.Release(sp, 1, false)], Terminator.Ret([3]));
+                let nestedMod = new Module();
+                nestedMod.functions.push(new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.Array(LirType.Array(LirType.I64)), LirType.Array(LirType.Array(LirType.I64)), LirType.Array(LirType.I64), LirType.I64], [nestedBlk]));
+                assert(classifyModule(nestedMod) == "", "nested array admitted: " + classifyModule(nestedMod));
+                let packedBlk = new Block([
+                    Instr.ArrayNew(sp, 0, 1, 4),
+                    Instr.Const(sp, 2, Lit.Float(1.5, FloatKind.Strict)),
+                    Instr.ArrayPush(sp, 0, 2, 4),
+                    Instr.Copy(sp, 1, 0),
+                    Instr.ArrayLen(sp, 3, 1),
+                    Instr.Release(sp, 1, false)], Terminator.Ret([3]));
+                    let packedMod = new Module();
+                    packedMod.functions.push(new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.Array(LirType.F32(FloatKind.Strict)), LirType.Array(LirType.F32(FloatKind.Strict)), LirType.F32(FloatKind.Strict), LirType.I64], [packedBlk]));
+                    assert(classifyModule(packedMod) == "", "packed array admitted: " + classifyModule(packedMod));
+                    let pop = classifyModule(handedArrayModule(LirType.I64, [Instr.ArrayNew(sp, 0, 1, 8), Instr.ArrayPop(sp, 2, 0)]));
+                    assert(pop == "ArrayPop in fn Main", "array pop rejected: " + pop);
+                    valid.push(Instr.ArrayLen(sp, 2, 0));
+                    let readAfterMove = classifyModule(handedArrayModule(LirType.I64, valid));
+                    assert(readAfterMove.indexOf("array move requires") >= 0, "live source rejects move: " + readAfterMove);
 
-            let escape = classifyModule(handedArrayModule(LirType.I64, [
-                Instr.ArrayNew(sp, 0, 0, 8),
-                Instr.Call(new CallData(sp, [], null, CallTarget.Builtin("consume"), [0])),
-                Instr.Const(sp, 2, Lit.Int(0))]));
-                assert(escape.indexOf("Call(array)") >= 0, "array call rejected: " + escape);
-                let deferReason = classifyModule(handedArrayModule(LirType.I64, [
-                    Instr.ArrayNew(sp, 0, 0, 8),
-                    Instr.Defer(sp, [Instr.Const(sp, 2, Lit.Int(0))])]));
-                    assert(deferReason == "", "array defer without array touches admitted: " + deferReason);
-                    let deferTouch = classifyModule(handedArrayModule(LirType.I64, [
+                    let escape = classifyModule(handedArrayModule(LirType.I64, [
                         Instr.ArrayNew(sp, 0, 0, 8),
-                        Instr.Defer(sp, [Instr.ArrayLen(sp, 2, 0)])]));
-                        assert(deferTouch.length() > 0, "array-touching defer rejected: " + deferTouch);
+                        Instr.Call(new CallData(sp, [], null, CallTarget.Builtin("consume"), [0])),
+                        Instr.Const(sp, 2, Lit.Int(0))]));
+                        assert(escape.indexOf("Call(array)") >= 0, "array call rejected: " + escape);
+                        let deferReason = classifyModule(handedArrayModule(LirType.I64, [
+                            Instr.ArrayNew(sp, 0, 0, 8),
+                            Instr.Defer(sp, [Instr.Const(sp, 2, Lit.Int(0))])]));
+                            assert(deferReason == "", "array defer without array touches admitted: " + deferReason);
+                            let deferTouch = classifyModule(handedArrayModule(LirType.I64, [
+                                Instr.ArrayNew(sp, 0, 0, 8),
+                                Instr.Defer(sp, [Instr.ArrayLen(sp, 2, 0)])]));
+                                assert(deferTouch.length() > 0, "array-touching defer rejected: " + deferTouch);
 }
 
 test fn spawnArraySignatureClassificationUsesEmitterProof() {
@@ -428,7 +445,7 @@ test fn spawnArraySignatureClassificationUsesEmitterProof() {
                 Instr.ArrayNew(sp, 0, 1, 8)], Terminator.Ret([0]));
                 let nestedMod = new Module();
                 nestedMod.functions.push(new Function("Main", [], [], LirType.Array(LirType.Array(LirType.I64)), false, false, false, false, false, [], false, "", 0, null, [LirType.Array(LirType.Array(LirType.I64))], [nestedBlk]));
-                assert(classifyModule(nestedMod) == "unsupported signature type in fn `Main`", "nested array signature rejection: " + classifyModule(nestedMod));
+                assert(classifyModule(nestedMod) == "", "nested array signature admitted: " + classifyModule(nestedMod));
 }
 
 test fn spawnPruneToEntryRemapsCalls() {
@@ -706,14 +723,44 @@ test fn spawnThreadReachesLink() {
     assert(!fs.exists(reqPath), "thread build emits no seam request");
 }
 
-test fn spawnNestedArrayKeepsCore1Seam() {
+test fn spawnNestedArrayReachesLink() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());
     writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    let values = [[\"one\"], [\"two\"]];\n    return values.length;\n}\n");
     let reqPath = dir + "/request.txt";
     let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
-    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "nested array keeps seam: " + out.code.toString() + " " + out.stderr);
-    assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "nested array request keeps codegen shape");
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "nested array reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "nested array build emits no seam request");
+}
+
+test fn spawnAnyArrayReachesLink() {
+    let dir = scratchDir("spawnanyarray");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    let xs: Array<Any> = [7];\n    xs.push(\"ab\");\n    xs[0] = 42;\n    let a = xs[0];\n    let b = xs[1];\n    return xs.length + (a == null ? 0 : 1) + (b == null ? 0 : 1);\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "any array reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "any array build emits no seam request");
+}
+
+test fn spawnArrayF32ReachesLink() {
+    let dir = scratchDir("spawnf32");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    let xs = [Float32(1.5), Float32(2.5)];\n    xs.push(Float32(3.5));\n    let i = 0;\n    let sum = 0.0;\n    while i < xs.length \{ sum = sum + xs[i]; i = i + 1; }\n    return Int(sum * 2);\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "packed f32 array reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "packed f32 build emits no seam request");
+}
+
+test fn spawnObjectArrayKeepsCore1Seam() {
+    let dir = scratchDir("spawnobjarray");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "class Probe \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nfn Main(): Int \{\n    let values = [new Probe(1)];\n    values.push(new Probe(2));\n    return values[0].id;\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "object-element array keeps seam: " + out.code.toString() + " " + out.stderr);
+    assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "object-element array request keeps codegen shape");
 }
 
 test fn spawnCoverageDeferKeepsCore1Seam() {
