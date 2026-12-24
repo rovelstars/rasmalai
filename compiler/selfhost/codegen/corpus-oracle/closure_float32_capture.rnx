@@ -1,0 +1,7 @@
+fn Main(): Int {
+    let y = Float32(1.25);
+    let h = () => y;
+    let v = h() + 0.0;
+    println!(Int(v));
+    return 0;
+}

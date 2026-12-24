@@ -1,0 +1,7 @@
+fn Main(): Int {
+    let values = [10, 20, 30];
+    let h = () => values[1];
+    println!(h());
+    println!(values.length);
+    return 0;
+}

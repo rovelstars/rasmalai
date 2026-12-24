@@ -1031,7 +1031,7 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
                 return "ClosureNew in fn " + f.name;
             }
             let tag = lirTypeTag(ct as LirType);
-            if tag != TAG_I64 && tag != TAG_I8 && tag != TAG_BOOL && tag != TAG_STR && tag != TAG_CLOSURE {
+            if tag != TAG_I64 && tag != TAG_I8 && tag != TAG_BOOL && tag != TAG_STR && tag != TAG_CLOSURE && tag != TAG_F32 && tag != TAG_F64 && tag != TAG_OBJ && !(tag == TAG_ARRAY && isAdmittedArrayTy(ct as LirType)) {
                 return "ClosureNew capture in fn " + f.name;
             }
             cci = cci + 1;

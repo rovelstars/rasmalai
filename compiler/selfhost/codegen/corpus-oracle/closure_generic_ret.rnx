@@ -1,0 +1,8 @@
+fn makeAdder<T>(n: T): fn(T): T {
+    return (x: T) => x;
+}
+fn Main(): Int {
+    let h = makeAdder(5);
+    println!(h(7));
+    return 0;
+}

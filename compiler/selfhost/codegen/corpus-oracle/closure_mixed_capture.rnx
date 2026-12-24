@@ -1,0 +1,16 @@
+class Tagged {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+}
+fn Main(): Int {
+    let n = 7;
+    let s = "hi";
+    let p = new Tagged(3);
+    let arr = [4, 5];
+    let f = 1.5;
+    let h = () => n + s.length + p.id + arr[1] + Int(f);
+    println!(h());
+    return 0;
+}

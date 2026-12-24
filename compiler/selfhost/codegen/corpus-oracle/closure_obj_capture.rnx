@@ -1,0 +1,31 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+fn observe(): Void {
+    println!(counter(0));
+}
+fn capProbe(id: Int): Int {
+    let obj = new Probe(id);
+    let h = () => obj.id;
+    let v = h();
+    return v;
+}
+fn Main(): Int {
+    let v = capProbe(9);
+    println!(v);
+    observe();
+    return 0;
+}

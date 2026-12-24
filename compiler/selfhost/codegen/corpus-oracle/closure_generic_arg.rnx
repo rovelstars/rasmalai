@@ -1,0 +1,9 @@
+fn pick<T>(f: fn(T): T, x: T): T {
+    return f(x);
+}
+fn Main(): Int {
+    let h = (x: Int) => x * 2;
+    let r = pick(h, 21);
+    println!(r);
+    return 0;
+}

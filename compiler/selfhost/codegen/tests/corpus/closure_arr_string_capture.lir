@@ -1,0 +1,35 @@
+module
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<str>,str,closure,i64,i64,str,i64,i64,i64]
+ block 0:
+  ArrayNew span=0..0 dst=%0 cap=2 elem_size=8
+  Const span=0..0 dst=%1 lit=Str("a")
+  ArrayPush span=0..0 arr=%0 value=%1 elem_size=8
+  Const span=0..0 dst=%1 lit=Str("bb")
+  ArrayPush span=0..0 arr=%0 value=%1 elem_size=8
+  ClosureNew span=0..0 dst=%2 func=1 captures=[%0] decay=false decay_this=false
+  Call span=0..0 dsts=[%3] err=- target=Value(%2) args=[]
+  Const span=0..0 dst=%4 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%3]
+  Const span=0..0 dst=%5 lit=Str("\n")
+  Const span=0..0 dst=%6 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%7 lhs=%5 rhs=%6
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%7,%4]
+  Release span=0..0 obj=%2 local=false
+  Release span=0..0 obj=%0 local=false
+  Const span=0..0 dst=%8 lit=Int(0)
+  term Ret [%8]
+fn 1 name=closure0 params=[array<str>] sig_params=[array<str>] ret=i64 throws=false unsafe=false self=false pub=false closure=true features=[] naked=false section= align=0 asm_export=- locals=[array<str>,i64,str,i64]
+ block 0:
+  Const span=0..0 dst=%1 lit=Int(0)
+  ArrayGet span=0..0 dst=%2 arr=%0 index=%1 elem_size=8 unchecked=false
+  Call span=0..0 dsts=[%3] err=- target=Builtin(rnx_string_len) args=[%2]
+  term Ret [%3]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

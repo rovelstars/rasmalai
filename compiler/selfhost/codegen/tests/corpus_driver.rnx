@@ -236,6 +236,54 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         let noMove = emitDumpText(text.replace("  Copy span=0..0 dst=%7 src=%5\n", ""));
         assert(!noMove.ok && noMove.error.contains("deferred instruction Call"), name + " rejects a shared-escape success edge with no move");
     }
+    if name == "closure_obj_capture" {
+        let retains = r.text.split("    call rnx_retain\n").length() - 1;
+        assert(retains == 1, "object capture retains exactly one share");
+        assert(r.text.contains("    mov edx, 7\n"), "object capture stores the object tag");
+        assert(r.text.contains("    mov r8, 24\n    lea r9, [rip + dropProbe]\n"), "object capture carries the instance size and destructor");
+    }
+    if name == "closure_arr_capture" {
+        let retains = r.text.split("    call rnx_retain\n").length() - 1;
+        assert(retains == 1, "array capture retains exactly one share");
+        assert(r.text.contains("    mov edx, 8\n"), "array capture stores the array tag");
+        assert(r.text.contains("    push 0\n    push 8\n"), "array capture carries the eight-byte element size");
+    }
+    if name == "closure_arr_string_capture" {
+        assert(r.text.contains("    mov edx, 8\n"), "string-array capture stores the array tag");
+        assert(r.text.contains("    push 0\n    push 8\n"), "string-array capture carries the eight-byte element size");
+    }
+    if name == "closure_float_capture" {
+        assert(!r.text.contains("    call rnx_retain\n"), "float capture is inline with no retain");
+        assert(r.text.contains("    mov edx, 2\n"), "float capture stores the float tag");
+        assert(r.text.contains("    movsd xmm0, "), "float64 capture loads through the wide float path");
+        assert(!r.text.contains("    movd "), "float64 capture never touches the narrow float path");
+        assert(!r.text.contains("cvtss2sd"), "float64 capture never narrows");
+    }
+    if name == "closure_float32_capture" {
+        assert(!r.text.contains("    call rnx_retain\n"), "float32 capture is inline with no retain");
+        assert(r.text.contains("    mov edx, 2\n"), "float32 capture stores the float tag");
+        assert(r.text.contains("    movd xmm0, eax"), "float32 capture loads the narrow slot word");
+        assert(r.text.contains("cvtss2sd"), "float32 capture widens for the float add");
+    }
+    if name == "closure_mixed_capture" {
+        let retains = r.text.split("    call rnx_retain\n").length() - 1;
+        assert(retains == 3, "mixed capture retains exactly the String, object and array shares");
+        assert(r.text.contains("    mov edx, 0\n"), "int capture stores the inline tag");
+        assert(r.text.contains("    mov edx, 3\n"), "string capture stores the string tag");
+        assert(r.text.contains("    mov edx, 7\n"), "object capture stores the object tag");
+        assert(r.text.contains("    mov edx, 8\n"), "array capture stores the array tag");
+        assert(r.text.contains("    mov edx, 2\n"), "float capture stores the float tag");
+        assert(r.text.contains("    mov r8, 24\n"), "object capture carries the instance size");
+        assert(r.text.contains("    push 0\n    push 8\n"), "array capture carries the eight-byte element size");
+    }
+    if name == "closure_generic_arg" {
+        assert(r.text.contains("call rnx_closure_invoke_many"), "generic argument closure reaches the indirect call");
+        assert(!r.text.contains("    call rnx_retain\n"), "zero-capture boxes retain nothing");
+    }
+    if name == "closure_generic_ret" {
+        assert(!r.text.contains("    call rnx_closure_set\n"), "zero-capture boxes store no captures");
+        assert(r.text.contains("call rnx_closure_invoke_many"), "monomorphized closure return reaches the indirect call");
+    }
     let w = fs.writeText(outDir + "/" + name + ".s", r.text, .Overwrite);
     assert(w.isOk(), "corpus case " + name + " output written");
 }
@@ -388,6 +436,14 @@ test fn corpusEmitsAllCases() {
         "closure_arg",
         "closure_return",
         "closure_param_return",
+        "closure_obj_capture",
+        "closure_arr_capture",
+        "closure_arr_string_capture",
+        "closure_float_capture",
+        "closure_float32_capture",
+        "closure_mixed_capture",
+        "closure_generic_arg",
+        "closure_generic_ret",
         "dispatch_scalar",
         "dispatch_str",
         "dispatch_obj_result",

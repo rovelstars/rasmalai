@@ -1,0 +1,7 @@
+fn Main(): Int {
+    let x = 2.5;
+    let h = () => x;
+    let v = h() + 0.0;
+    println!(Int(v));
+    return 0;
+}

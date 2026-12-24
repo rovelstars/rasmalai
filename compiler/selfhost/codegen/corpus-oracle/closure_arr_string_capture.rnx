@@ -1,0 +1,6 @@
+fn Main(): Int {
+    let values = ["a", "bb"];
+    let h = () => values[0].length;
+    println!(h());
+    return 0;
+}

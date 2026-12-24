@@ -974,8 +974,8 @@ class Emitter {
                 return;
             }
             let tag = lirTypeTag(this.localTy(f, c));
-            if tag != TAG_I64 && tag != TAG_I8 && tag != TAG_BOOL && tag != TAG_STR && tag != TAG_CLOSURE {
-                this.deferInstr("ClosureNew capture", "M", "only Int, Bool, String and closure captures are proven");
+            if tag != TAG_I64 && tag != TAG_I8 && tag != TAG_BOOL && tag != TAG_STR && tag != TAG_CLOSURE && tag != TAG_F32 && tag != TAG_F64 && tag != TAG_OBJ && !(tag == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(this.localTy(f, c))))) {
+                this.deferInstr("ClosureNew capture", "M", "only Int, Bool, String, closure, float, object and admitted-array captures are proven");
                 return;
             }
             ci = ci + 1;
@@ -996,18 +996,50 @@ class Emitter {
                 rtag = 3;
             } else if tag == TAG_CLOSURE {
                 rtag = 5;
+            } else if tag == TAG_OBJ {
+                rtag = 7;
+            } else if tag == TAG_ARRAY {
+                rtag = 8;
+            } else if tag == TAG_F32 || tag == TAG_F64 {
+                rtag = 2;
             }
-            if rtag != 0 {
+            if tag == TAG_STR || tag == TAG_CLOSURE || tag == TAG_OBJ || tag == TAG_ARRAY {
                 this.retainObjectLocal(c);
             }
             this.loadSlot("rdi", dst);
             this.line("    mov esi, " + ci.toString());
             this.line("    mov edx, " + rtag.toString());
             this.loadSlot("rcx", c);
-            this.line("    xor r8d, r8d");
-            this.line("    xor r9d, r9d");
-            this.line("    push 0");
-            this.line("    push 0");
+            if tag == TAG_OBJ {
+                let desc = this.classOfLocal(f, c, "ClosureNew capture");
+                if desc == null {
+                    return;
+                }
+                let d = desc as ClassDesc;
+                this.line("    mov r8, " + (16 + d.fields.length() * 8).toString());
+                let dtor = this.classDtorId(d);
+                if dtor >= this.m.functions.length() {
+                    this.fail("E108: codegen: ClosureNew capture destructor out of range on class " + d.name);
+                    return;
+                }
+                if dtor >= 0 {
+                    this.line("    lea r9, [rip + " + this.fnSym(this.m.functions[dtor]) + "]");
+                } else {
+                    this.line("    xor r9d, r9d");
+                }
+                this.line("    push 0");
+                this.line("    push 0");
+            } else if tag == TAG_ARRAY {
+                this.line("    xor r8d, r8d");
+                this.line("    xor r9d, r9d");
+                this.line("    push 0");
+                this.line("    push 8");
+            } else {
+                this.line("    xor r8d, r8d");
+                this.line("    xor r9d, r9d");
+                this.line("    push 0");
+                this.line("    push 0");
+            }
             this.line("    call rnx_closure_set");
             this.line("    add rsp, 16");
             ci = ci + 1;
@@ -4164,11 +4196,23 @@ class Emitter {
                         if plans[bi][ii] == ARC_NONE && src != dst && dst >= f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_CLOSURE && lirTypeTag(this.localTy(f, src)) == TAG_CLOSURE {
                             let moveEligible = chainMoved[src] || this.closureCopyProducerPlanned(f, plans, src);
                             if !moveEligible && ii > 0 {
-                                switch instrs[ii - 1] {
-                                    case.ClosureNew(_, ndst, _, _, _, _):
-                                    moveEligible = ndst == src;
-                                    pass;
-                                    default: pass;
+                                let j = ii - 1;
+                                let writer = -1;
+                                while j >= 0 && writer < 0 {
+                                    let wdsts: Array<Int> = [];
+                                    instrDsts(instrs[j], wdsts);
+                                    if containsInt(wdsts, src) {
+                                        writer = j;
+                                    }
+                                    j = j - 1;
+                                }
+                                if writer >= 0 {
+                                    switch instrs[writer] {
+                                        case.ClosureNew(_, ndst, _, _, _, _):
+                                        moveEligible = ndst == src;
+                                        pass;
+                                        default: pass;
+                                    }
                                 }
                             }
                             let retainEligible = moveEligible || chainMoved[src] || this.ownsObjectLocal(src) || (src < f.params.length() && lirTypeTag(f.params[src]) == TAG_CLOSURE);
@@ -6470,6 +6514,7 @@ class Emitter {
             case.ArrayPush(_, _, _, _): return;
             case.ArrayPop(_, _, _): return;
             case.Release(_, _, _): return;
+            case.ClosureNew(_, _, _, _, _, _): return;
             default: pass;
         }
         let slots: Array<Int> = [];

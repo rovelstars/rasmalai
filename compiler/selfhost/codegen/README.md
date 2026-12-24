@@ -179,7 +179,7 @@ landed is a loud `E108` naming the instruction and its class.
 | GenRefOf/Get/Invalidate/Empty | R | landed via `rnx_genref_create/get/invalidate` (seqlock and pinning live in the runtime; Get retains, Empty is the zero word); GenRef returns deferred (both stock backends reject them as non-scalar) |
 | ThreadSpawn/Join, Pool* | R | landed via `rnx_thread_spawn_closure`/`rnx_thread_spawn`, `rnx_thread_join` (builder joins use the `__rnx_thread_join_val`/`join_err` checked pair), `rnx_thread_pool_init/submit_closure/submit_handle/parallel_closure/parallel_for/join/shutdown`, with spawn/submit retaining closure boxes in the runtime; task awaits use `__rnx_task_await_val`/`await_err` |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
-| ClosureNew | M | landed for Int/Bool/String/closure captures; indirect calls via `rnx_closure_invoke_many` with registration in `__rnx_closure_init` |
+| ClosureNew | M | landed for Int/Bool/String/closure/float/object/array captures; indirect calls via `rnx_closure_invoke_many` with registration in `__rnx_closure_init` |
 | Defer, RunDefers | M | landed for nested straight-line bodies; checked calls and terminating bodies fail with `E108` |
 | Assert, Panic | R | deferred: no stock backend executes `Instr.Assert` (verified in JIT and LLVM) and `Instr.Panic` has no builder emission site; `PanicIf!` lowers to Throw and is landed |
 | Switch | M | landed for integer, enum, `Is`, and integer `Range` arms |
@@ -270,11 +270,23 @@ with the explicit arguments on the stack; captures follow them in
 the callee signature, matching the builder layout. Every closure
 function is registered with `rnx_closure_register` from
 `__rnx_closure_init`. Capture types admitted are Int, I8, Bool,
-String and closure (the tag set LLVM accepts without descriptors);
-float, object, array, Any and decayed-this captures stay loud, as
-do checked indirect calls (both stock backends print the thrown
-value as uncaught instead of reaching the handler), generic
-closures, and closures in defer bodies. Closure arguments borrow
+String and closure (the inline and heap tags LLVM accepts without
+descriptors), plus F32/F64 (inline float tag, no retain), objects
+(instance size and class destructor travel in the capture descriptor)
+and admitted-element arrays (eight-byte element size in the
+descriptor; String elements release through the array's tracked
+destructor). Heap captures are retained at capture time and released
+when the box destructor runs; the object corpus case pins the
+destructor order with a static counter. Any, U64, Null, decayed-this
+and unadmitted-element array captures stay loud, as do checked
+indirect calls (both stock backends print the thrown value as
+uncaught instead of reaching the handler) and closures in defer
+bodies. Stock backends reject float captures outright; the AOT
+emitter admits them. Generic closures: the argument shape monomorphizes
+to a plain closure parameter and lands; the return shape with a scalar
+type parameter leaves an `obj:T` parameter whose terminal retain runs
+`rnx_retain` on an inline word, which segfaults at runtime (the stock
+JIT core dumps on the same shape). Closure arguments borrow
 like array arguments; closure results and returns follow the fresh
 move/discard and terminal-retain rules above.
 

@@ -1,0 +1,49 @@
+module
+class 0 name=Tagged struct=false tparams=[] fields=[id:i64:false:Tagged] field_index={id=0} methods={} deinit=-1 dtor=-1 ifaces=[] parent=-1
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,obj:Tagged,i64,i64,i64,array<i64>,f64:Strict,closure,i64,str,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Int(7)
+  Const span=0..0 dst=%1 lit=Str("hi")
+  ObjNew span=0..0 dst=%2 class=0 size=24
+  Const span=0..0 dst=%3 lit=Int(3)
+  SetField span=0..0 obj=%2 field=0 value=%3
+  Const span=0..0 dst=%4 lit=Int(4)
+  Const span=0..0 dst=%5 lit=Int(5)
+  ArrayNew span=0..0 dst=%6 cap=2 elem_size=8
+  ArrayPush span=0..0 arr=%6 value=%4 elem_size=8
+  ArrayPush span=0..0 arr=%6 value=%5 elem_size=8
+  Const span=0..0 dst=%7 lit=Float(4609434218613702656,Strict)
+  ClosureNew span=0..0 dst=%8 func=1 captures=[%0,%1,%2,%6,%7] decay=false decay_this=false
+  Call span=0..0 dsts=[%9] err=- target=Value(%8) args=[]
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%9]
+  Const span=0..0 dst=%10 lit=Str("\n")
+  Const span=0..0 dst=%11 lit=Int(32)
+  Const span=0..0 dst=%12 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%11 lhs=%10 rhs=%11
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%11,%12]
+  Release span=0..0 obj=%8 local=false
+  Release span=0..0 obj=%2 local=false
+  Release span=0..0 obj=%6 local=false
+  Const span=0..0 dst=%13 lit=Int(0)
+  term Ret [%13]
+fn 1 name=closure0 params=[i64,str,obj:Tagged,array<i64>,f64:Strict] sig_params=[i64,str,obj:Tagged,array<i64>,f64:Strict] ret=i64 throws=false unsafe=false self=false pub=false closure=true features=[] naked=false section= align=0 asm_export=- locals=[i64,str,obj:Tagged,array<i64>,f64:Strict,i64,i64,i64,i64,i64,i64,i64,i64,i64]
+ block 0:
+  Call span=0..0 dsts=[%5] err=- target=Builtin(rnx_string_len) args=[%1]
+  Arith span=0..0 op=Add kind=Int dst=%6 lhs=%0 rhs=%5
+  GetField span=0..0 dst=%7 obj=%2 field=0
+  Arith span=0..0 op=Add kind=Int dst=%8 lhs=%6 rhs=%7
+  Const span=0..0 dst=%9 lit=Int(1)
+  ArrayGet span=0..0 dst=%10 arr=%3 index=%9 elem_size=8 unchecked=false
+  Arith span=0..0 op=Add kind=Int dst=%11 lhs=%8 rhs=%10
+  Convert span=0..0 dst=%12 src=%4 kind=FloatToInt
+  Arith span=0..0 op=Add kind=Int dst=%13 lhs=%11 rhs=%12
+  term Ret [%13]
+class_index={Tagged=0}
+interface_index={}
+enum_index={}
+fn_index={Main=0}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end
