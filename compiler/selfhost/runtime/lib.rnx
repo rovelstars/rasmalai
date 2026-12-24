@@ -31547,6 +31547,242 @@ export class RtExecPocket {
     }
 }
 
+// ---- HMR hot-swap slot table pocket (Part 9) ----
+//
+// Mirrors the Cranelift JIT's hot dispatch table (compiler/cranelift/src/jit/
+// mod.rs): a monotonic slot id per function, an atomic address cell published
+// with a Release-equivalent store on hot swap (t[slot].store(addr, Release),
+// mod.rs:497), an Acquire-load at invoke (mod.rs:627/715), and a retire that
+// reclaims the old code once in-flight invokes settle (rnx_jit_module_retire,
+// mod.rs:331, which waits for the epoch's residency count to drain). The exec
+// pocket supplies the code pages and the closure fid; a hot-swapped function is
+// a new exec page plus a NEW reserved fid published into the slot, so dispatch
+// is always fresh (a new fid has no stale per-thread cache entry). Ordering:
+// publish-new THEN retire-old; the caller quiesces (in-flight == 0) before
+// retiring the old page.
+//
+// Slot cells are AtomicInt (SeqCst store/load, stronger than Cranelift's
+// Release/Acquire; on x86_64 a pointer-width atomic store/load is atomic, so a
+// published address is never torn). Slot ids are namespaced away from the exec
+// pocket's 518000001/2/3 cells.
+
+export class RtHotSlot {
+    static fn slotCounter(): AtomicInt {
+        return AtomicInt.byId(518000010);
+    }
+
+    static fn retiredMutex(): Mutex {
+        return Mutex.byId(518000011);
+    }
+
+    static fn retiredSlots(): Array<Int> {
+        static let retired: Array<Int> = [];
+        return retired;
+    }
+
+    // Monotonic slot id, never reused within the process lifetime; first is 1.
+    static fn reserveSlot(): Int {
+        return RtHotSlot.slotCounter().fetchAdd(1) + 1;
+    }
+
+    static fn addrCell(slot: Int): AtomicInt {
+        return AtomicInt.byId(518000100 + slot);
+    }
+
+    static fn fidCell(slot: Int): AtomicInt {
+        return AtomicInt.byId(518000500 + slot);
+    }
+
+    static fn inFlightCell(slot: Int): AtomicInt {
+        return AtomicInt.byId(518000900 + slot);
+    }
+
+    static fn isSlotRetired(slot: Int): Bool {
+        let retired = RtHotSlot.retiredSlots();
+        RtHotSlot.retiredMutex().lock();
+        let i = 0;
+        let found = false;
+        while i < retired.length() {
+            if retired[i] == slot {
+                found = true;
+            }
+            i = i + 1;
+        }
+        RtHotSlot.retiredMutex().unlock();
+        return found;
+    }
+
+    // Publish a code address + its reserved fid into the slot. SeqCst stores
+    // (Release-equivalent-or-stronger). publish-new is the swap; retire the old
+    // page/fid separately after quiescence.
+    static fn publishSlot(slot: Int, addr: Int, fid: Int): Void {
+        RtHotSlot.fidCell(slot).set(fid);
+        RtHotSlot.addrCell(slot).set(addr);
+    }
+
+    // Current code address, or Err if the slot is retired.
+    static fn loadSlot(slot: Int): Result<Int, String> {
+        if RtHotSlot.isSlotRetired(slot) {
+            return Result.Err("slot retired");
+        }
+        return Result.Ok(RtHotSlot.addrCell(slot).get());
+    }
+
+    // Dispatch the slot's current page through the exec pocket: load the
+    // published (addr, fid) and call0(addr, fid). A retired slot returns 0
+    // (never calls). The per-slot in-flight counter tracks synchronous invokes
+    // for the quiescence contract; detached workers are the caller's concern
+    // (the exec pocket has no residency token for them).
+    static fn invokeSlot(slot: Int): Int {
+        if RtHotSlot.isSlotRetired(slot) {
+            return 0;
+        }
+        let fid: Int = RtHotSlot.fidCell(slot).get();
+        let addr: Int = RtHotSlot.addrCell(slot).get();
+        RtHotSlot.inFlightCell(slot).fetchAdd(1);
+        let r: Int = RtExecPocket.call0(addr, fid);
+        RtHotSlot.inFlightCell(slot).fetchAdd(0 - 1);
+        return r;
+    }
+
+    static fn inFlight(slot: Int): Int {
+        return RtHotSlot.inFlightCell(slot).get();
+    }
+
+    // Retire the slot: tombstone it so invokeSlot/loadSlot stop serving it, and
+    // retire the current fid (tombstone + substrate unregister + epoch bump).
+    // Caller quiescence contract: inFlight(slot) == 0 before retiring.
+    static fn retireSlot(slot: Int): Void {
+        let fid: Int = RtHotSlot.fidCell(slot).get();
+        let retired = RtHotSlot.retiredSlots();
+        RtHotSlot.retiredMutex().lock();
+        retired.push(slot);
+        RtHotSlot.retiredMutex().unlock();
+        if fid != 0 {
+            RtExecPocket.retireFid(fid);
+        }
+    }
+}
+
+// ---- Hot-reload statics registry (Part 9) ----
+//
+// Pocket-side piece of intern_statics_for_reload (compiler/cranelift/src/jit/
+// mod.rs:412). Cranelift interns static strings as module DataIds (text-keyed,
+// deduped, compile.rs:2738) and mutable cells positionally (compile.rs:2749);
+// the Mode C stencil JIT has no module data symbols, so this registry maps a
+// static name to an Int cell address from the runtime allocator (rtSysAlloc),
+// carrying state across reload per PLAN §4: unchanged statics keep their cell
+// (state preserved), reshaped statics are fresh-allocated (state reset), added
+// statics are fresh-allocated (zero-initialized), removed statics are dropped.
+// The actual static bytes and the StaticLoad/StaticStore displacement patching
+// are the consumer's (lane D) concern; this is the bounded name->cell registry.
+
+export class RtHotStatics {
+    static fn names(): Array<String> {
+        static let names: Array<String> = [];
+        return names;
+    }
+
+    static fn cells(): Array<Int> {
+        static let cells: Array<Int> = [];
+        return cells;
+    }
+
+    static fn staticsMutex(): Mutex {
+        return Mutex.byId(518000012);
+    }
+
+    static fn indexOf(name: String): Int {
+        let names = RtHotStatics.names();
+        let i = 0;
+        while i < names.length() {
+            if names[i] == name {
+                return i;
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    // Unchanged carry + added: an existing name keeps its cell (state preserved);
+    // a new name is fresh-allocated and zero-initialized.
+    static fn intern(name: String): Int {
+        let names = RtHotStatics.names();
+        let cells = RtHotStatics.cells();
+        RtHotStatics.staticsMutex().lock();
+        let idx: Int = RtHotStatics.indexOf(name);
+        let addr: Int;
+        if idx >= 0 {
+            addr = cells[idx];
+        } else {
+            addr = rtSysAlloc(8, 8);
+            if addr != 0 {
+                unsafe {
+                    Pointer.fromAddress<Int>(addr).write(0);
+                }
+            }
+            names.push(name);
+            cells.push(addr);
+        }
+        RtHotStatics.staticsMutex().unlock();
+        return addr;
+    }
+
+    // Reshaped: fresh-allocate (state reset), replacing the old cell.
+    static fn reshape(name: String): Int {
+        let names = RtHotStatics.names();
+        let cells = RtHotStatics.cells();
+        RtHotStatics.staticsMutex().lock();
+        let addr: Int = rtSysAlloc(8, 8);
+        if addr != 0 {
+            unsafe {
+                Pointer.fromAddress<Int>(addr).write(0);
+            }
+        }
+        let idx: Int = RtHotStatics.indexOf(name);
+        if idx >= 0 {
+            cells[idx] = addr;
+        } else {
+            names.push(name);
+            cells.push(addr);
+        }
+        RtHotStatics.staticsMutex().unlock();
+        return addr;
+    }
+
+    static fn lookup(name: String): Int {
+        let names = RtHotStatics.names();
+        let cells = RtHotStatics.cells();
+        RtHotStatics.staticsMutex().lock();
+        let idx: Int = RtHotStatics.indexOf(name);
+        let addr: Int = 0;
+        if idx >= 0 {
+            addr = cells[idx];
+        }
+        RtHotStatics.staticsMutex().unlock();
+        return addr;
+    }
+
+    // Removed: drop the name's cell.
+    static fn remove(name: String): Void {
+        let names = RtHotStatics.names();
+        let cells = RtHotStatics.cells();
+        RtHotStatics.staticsMutex().lock();
+        let idx: Int = RtHotStatics.indexOf(name);
+        if idx >= 0 {
+            let i: Int = idx;
+            while i < names.length() - 1 {
+                names[i] = names[i + 1];
+                cells[i] = cells[i + 1];
+                i = i + 1;
+            }
+            names.pop();
+            cells.pop();
+        }
+        RtHotStatics.staticsMutex().unlock();
+    }
+}
+
 export fn __rnx_exec_alloc(size: Int): Int {
     return RtExecPocket.allocRwx(size);
 }

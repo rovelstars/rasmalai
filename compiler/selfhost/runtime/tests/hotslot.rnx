@@ -1,0 +1,204 @@
+//! HMR hot-swap slot table proofs (Part 9). Mirrors the Cranelift JIT hot
+//! dispatch table: a monotonic slot id, an atomic address cell published with a
+//! Release-equivalent store on hot swap, an Acquire-load at invoke, and a retire
+//! that reclaims the old code once in-flight invokes settle. A hot-swapped
+//! function is a new exec page plus a NEW reserved fid published into the slot,
+//! so dispatch is always fresh (a new fid has no stale per-thread cache entry).
+//! Ordering: publish-new THEN retire-old; the caller quiesces before retiring.
+//! Also covers the hot-reload statics registry carry rules (PLAN §4).
+import {
+    RtExecPocket,
+    RtHotSlot,
+    RtHotStatics
+} from "../lib";
+import {
+    Thread,
+    Mutex
+} from "@std/sync";
+
+fn putImm(addr: Int, v: Int): Void {
+    RtExecPocket.putByte(addr, 0, 184);
+    RtExecPocket.putImms(addr, 1, v);
+    RtExecPocket.putByte(addr, 5, 195);
+}
+
+fn hotSwapState(): Array<Int> {
+    static let st: Array<Int> = [0, 0];
+    return st;
+}
+
+fn slotSink(): Array<Int> {
+    static let sink: Array<Int> = [];
+    return sink;
+}
+
+// Invoke loop on the shared slot; counts results outside {41, 42}.
+fn invokeWorker(): Int {
+    let st = hotSwapState();
+    let slot = st[0];
+    let i = 0;
+    let bad = 0;
+    while i < 200 {
+        let r = RtHotSlot.invokeSlot(slot);
+        if r != 41 && r != 42 {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+fn slotReserveWorkerA(): Int {
+    return reserveSlots(50);
+}
+
+fn slotReserveWorkerB(): Int {
+    return reserveSlots(50);
+}
+
+fn reserveSlots(count: Int): Int {
+    let sink = slotSink();
+    let i = 0;
+    while i < count {
+        let s = RtHotSlot.reserveSlot();
+        Mutex.byId(518000013).lock();
+        sink.push(s);
+        Mutex.byId(518000013).unlock();
+        i = i + 1;
+    }
+    return count;
+}
+
+// publish v1 -> invokeSlot 41; hot-swap to v2 with a NEW fid -> invokeSlot 42
+// (no stale). Retire the old fid + free the old page after quiescence.
+test fn hotSwapPublishThenSwapFresh(): Void {
+    let slot = RtHotSlot.reserveSlot();
+    let pageV1 = RtExecPocket.allocRwx(4096);
+    let pageV2 = RtExecPocket.allocRwx(4096);
+    putImm(pageV1, 41);
+    putImm(pageV2, 42);
+    let fidV1 = RtExecPocket.reserveFid();
+    RtHotSlot.publishSlot(slot, pageV1, fidV1);
+    let r1 = RtHotSlot.invokeSlot(slot);
+    assert(r1 == 41, "v1 published, invokeSlot=41, got " + r1.toString());
+    // hot-swap: publish v2 with a NEW reserved fid.
+    let fidV2 = RtExecPocket.reserveFid();
+    RtHotSlot.publishSlot(slot, pageV2, fidV2);
+    let r2 = RtHotSlot.invokeSlot(slot);
+    assert(r2 == 42, "hot-swap to v2, invokeSlot=42 (no stale), got " + r2.toString());
+    // quiescence reached (synchronous invokes done); retire old fid + page.
+    RtExecPocket.retireFid(fidV1);
+    RtExecPocket.free(pageV1, 4096);
+    RtHotSlot.retireSlot(slot);
+    RtExecPocket.free(pageV2, 4096);
+}
+
+// retire slot -> invokeSlot 0 (never calls), loadSlot Err, slot tombstoned.
+test fn retireSlotLoudNeverCalls(): Void {
+    let slot = RtHotSlot.reserveSlot();
+    let page = RtExecPocket.allocRwx(4096);
+    putImm(page, 41);
+    let fid = RtExecPocket.reserveFid();
+    RtHotSlot.publishSlot(slot, page, fid);
+    assert(RtHotSlot.invokeSlot(slot) == 41, "live slot dispatches 41");
+    RtHotSlot.retireSlot(slot);
+    assert(RtHotSlot.isSlotRetired(slot), "slot tombstoned");
+    assert(RtHotSlot.invokeSlot(slot) == 0, "retired slot invokeSlot=0, never calls");
+    assert(RtHotSlot.loadSlot(slot).isErr(), "retired slot loadSlot is Err");
+    RtExecPocket.free(page, 4096);
+}
+
+// Concurrent invoke-during-swap: a thread invokes while main swaps N times
+// between two live pages. Every result is in {41, 42}, never torn or other.
+// Both pages and fids stay live throughout the loop; retire happens after.
+test fn concurrentInvokeDuringSwap(): Void {
+    let slot = RtHotSlot.reserveSlot();
+    let pageV1 = RtExecPocket.allocRwx(4096);
+    let pageV2 = RtExecPocket.allocRwx(4096);
+    putImm(pageV1, 41);
+    putImm(pageV2, 42);
+    let fidV1 = RtExecPocket.reserveFid();
+    let fidV2 = RtExecPocket.reserveFid();
+    let st = hotSwapState();
+    st[0] = slot;
+    RtHotSlot.publishSlot(slot, pageV1, fidV1);
+    let t = Thread.spawn(invokeWorker);
+    let i = 0;
+    while i < 100 {
+        if i % 2 == 0 {
+            RtHotSlot.publishSlot(slot, pageV1, fidV1);
+        } else {
+            RtHotSlot.publishSlot(slot, pageV2, fidV2);
+        }
+        i = i + 1;
+    }
+    let bad = t.join().unwrapOr(-1);
+    assert(bad == 0, "every invoke result is 41 or 42, bad count=" + bad.toString());
+    RtHotSlot.retireSlot(slot);
+    RtExecPocket.retireFid(fidV1);
+    RtExecPocket.retireFid(fidV2);
+    RtExecPocket.free(pageV1, 4096);
+    RtExecPocket.free(pageV2, 4096);
+}
+
+// reserveSlot id uniqueness under two threads (AtomicInt fetch-add), and a
+// retired slot is not re-handled-out.
+test fn concurrentSlotReserveUnique(): Void {
+    let sink = slotSink();
+    while sink.length() > 0 {
+        sink.pop();
+    }
+    let t1 = Thread.spawn(slotReserveWorkerA);
+    let t2 = Thread.spawn(slotReserveWorkerB);
+    let j1 = t1.join();
+    let j2 = t2.join();
+    assert(j1.isOk(), "worker A joined");
+    assert(j2.isOk(), "worker B joined");
+    assert(sink.length() == 100, "100 slots reserved across two threads, got " + sink.length().toString());
+    let i = 0;
+    while i < sink.length() {
+        let j = i + 1;
+        while j < sink.length() {
+            assert(sink[i] != sink[j], "duplicate slot id at " + i.toString() + "/" + j.toString());
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let retired = sink[3];
+    RtHotSlot.retireSlot(retired);
+    let next = RtHotSlot.reserveSlot();
+    assert(next != retired, "retired slot is not re-handled-out");
+    assert(next > retired, "reserve advances past the retired slot");
+}
+
+// Statics carry rules (PLAN §4): unchanged carries the cell + value, added gets
+// a fresh zeroed cell, reshaped gets a fresh zeroed cell (state reset), removed
+// is dropped.
+test fn staticsCarryRules(): Void {
+    let a1 = RtHotStatics.intern("s1");
+    assert(a1 != 0, "intern allocates a cell");
+    unsafe {
+        Pointer.fromAddress<Int>(a1).write(100);
+    }
+    let a1b = RtHotStatics.intern("s1");
+    assert(a1b == a1, "unchanged static carries the same cell");
+    let v = unsafe {
+        Pointer.fromAddress<Int>(a1b).read()
+    };
+    assert(v == 100, "unchanged static carries its value, got " + v.toString());
+    let a2 = RtHotStatics.intern("s2");
+    assert(a2 != 0 && a2 != a1, "added static gets a fresh cell");
+    unsafe {
+        Pointer.fromAddress<Int>(a2).write(200);
+    }
+    let a2b = RtHotStatics.reshape("s2");
+    assert(a2b != a2, "reshaped static gets a fresh cell");
+    let v2 = unsafe {
+        Pointer.fromAddress<Int>(a2b).read()
+    };
+    assert(v2 == 0, "reshaped static is zero-initialized, got " + v2.toString());
+    assert(RtHotStatics.lookup("s1") == a1, "lookup s1");
+    assert(RtHotStatics.lookup("s2") == a2b, "lookup s2 after reshape");
+    RtHotStatics.remove("s1");
+    assert(RtHotStatics.lookup("s1") == 0, "removed static dropped");
+}

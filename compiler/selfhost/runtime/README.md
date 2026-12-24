@@ -16394,6 +16394,34 @@ census-adjacent change is the `host_exports.txt` entry for
 cargo test); like the other `rnx_closure_*` builtins it is not a
 trampoline-map or foreign-decl row, so those censuses are unchanged.
 
+HMR hot-swap slot table (Part 9). `RtHotSlot` mirrors the Cranelift JIT's
+hot dispatch table (`compiler/cranelift/src/jit/mod.rs`): `reserveSlot()`
+hands out monotonic, never-reused slot ids (AtomicInt fetch-add, namespaced
+away from the exec pocket's cells); `publishSlot(slot, addr, fid)` stores the
+code address and its reserved fid into per-slot AtomicInt cells (SeqCst
+store, Release-equivalent-or-stronger; on x86_64 a pointer-width atomic
+store/load is atomic, so a published address is never torn); `invokeSlot(slot)`
+loads the published pair and dispatches through `RtExecPocket.call0(addr, fid)`;
+`retireSlot(slot)` tombstones the slot and retires the current fid (substrate
+unregister + epoch bump). A hot-swapped function is a new exec page plus a NEW
+reserved fid published into the slot, so dispatch is always fresh (a new fid has
+no stale per-thread cache entry). Ordering is publish-new THEN retire-old; the
+caller quiesces (a per-slot in-flight counter tracks synchronous invokes;
+`inFlight(slot)` exposes it) before retiring, and detached workers are the
+caller's concern since the exec pocket has no residency token for them. The
+hot-reload statics registry `RtHotStatics` is the pocket-side piece of
+`intern_statics_for_reload`: a name -> Int cell registry allocated from
+`rtSysAlloc` carrying state across reload per PLAN §4 (unchanged statics keep
+their cell and value, reshaped statics are fresh zero-initialized, added
+statics are fresh, removed statics are dropped). The actual static bytes and
+the StaticLoad/StaticStore displacement patching are the consumer's (lane D)
+concern. Proofs in `tests/hotslot.rnx`: publish v1 then hot-swap to v2 returns
+42 with no stale; a concurrent invoke-during-swap loop yields only 41 or 42
+(never torn); retire makes invokeSlot return 0 and loadSlot Err; 100 slot ids
+reserved across two threads are unique; the statics carry rules hold. No new
+foreign decls were added (AtomicInt/Mutex/rtSysAlloc/RtExecPocket all predate
+this part), so the census is unchanged.
+
 Deferred, named: macOS `MAP_JIT` (the pthread JIT write-protect
 toggle) and the Windows `VirtualAlloc` path; Linux x86_64 only in
 this part, and the Mode C JIT layer should raise a loud E108 on
