@@ -1,0 +1,66 @@
+//! Scratch repro for the closure-id stale-dispatch mechanics (Part 7).
+//! Registers fid -> pageA, invokes (caches pageA on this thread), rebinds
+//! fid -> pageB, invokes again: the per-thread CLOSURE_CODE_CACHE hit
+//! returns the OLD address, so the second call runs pageA's code (stale),
+//! not pageB's. A fresh thread with no cache entry for the fid gets pageB.
+import { RtExecPocket } from "../lib";
+import { Thread } from "@std/sync";
+
+fn putImm(addr: Int, v: Int): Void {
+    RtExecPocket.putByte(addr, 0, 184);
+    RtExecPocket.putImms(addr, 1, v);
+    RtExecPocket.putByte(addr, 5, 195);
+}
+
+fn reproState(): Array<Int> {
+    static let st: Array<Int> = [0, 0];
+    return st;
+}
+
+fn workerFreshThread(): Int {
+    let st = reproState();
+    return RtExecPocket.call0(st[0], st[1]);
+}
+
+test fn staleRebindSameThread(): Void {
+    let fid = RtExecPocket.reserveFid();
+    let pageA = RtExecPocket.allocRwx(4096);
+    let pageB = RtExecPocket.allocRwx(4096);
+    putImm(pageA, 111);
+    putImm(pageB, 222);
+    let r1 = RtExecPocket.call0(pageA, fid);
+    let r2 = RtExecPocket.call0(pageB, fid);
+    println!("same-thread: first=" + r1.toString() + " rebind-second=" + r2.toString());
+    assert(r1 == 111, "first invoke runs pageA code (111)");
+    assert(r2 == 111, "STALE: second invoke still dispatches cached pageA, got " + r2.toString());
+    RtExecPocket.retireFid(fid);
+    RtExecPocket.free(pageA, 4096);
+    RtExecPocket.free(pageB, 4096);
+}
+
+test fn staleRebindCrossThreadDiverges(): Void {
+    let fid = RtExecPocket.reserveFid();
+    let pageA = RtExecPocket.allocRwx(4096);
+    let pageB = RtExecPocket.allocRwx(4096);
+    putImm(pageA, 111);
+    putImm(pageB, 222);
+    let st = reproState();
+    st[0] = pageB;
+    st[1] = fid;
+    // Main thread binds fid -> pageA and invokes, caching pageA here.
+    let mainFirst = RtExecPocket.call0(pageA, fid);
+    // Rebind fid -> pageB in the global registry (call0 re-registers).
+    let mainSecond = RtExecPocket.call0(pageB, fid);
+    // A fresh thread has no cache entry for fid, so it consults the global
+    // registry and gets pageB (fresh), diverging from the main thread.
+    let t = Thread.spawn(workerFreshThread);
+    let joined = t.join();
+    let fresh = joined.unwrapOr(-1);
+    println!("cross-thread: mainFirst=" + mainFirst.toString() + " mainSecond(stale)=" + mainSecond.toString() + " freshThread=" + fresh.toString());
+    assert(mainFirst == 111, "main first invoke runs pageA");
+    assert(mainSecond == 111, "main thread stale (cached pageA), got " + mainSecond.toString());
+    assert(fresh == 222, "fresh thread sees the rebind (pageB), got " + fresh.toString());
+    RtExecPocket.retireFid(fid);
+    RtExecPocket.free(pageA, 4096);
+    RtExecPocket.free(pageB, 4096);
+}

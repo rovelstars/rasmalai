@@ -20,12 +20,14 @@ test fn execRwxWriteCallPatchFree(): Void {
     RtExecPocket.putByte(addr, 0, 184);
     RtExecPocket.putImms(addr, 1, 42);
     RtExecPocket.putByte(addr, 5, 195);
-    let r = RtExecPocket.call0(addr, 1179140097);
+    let fid = RtExecPocket.reserveFid();
+    let r = RtExecPocket.call0(addr, fid);
     assert(r == 42, "stencil returns 42");
     // patch the immediate to 7 in place (RWX: no protect toggle needed).
     RtExecPocket.putImms(addr, 1, 7);
-    let r2 = RtExecPocket.call0(addr, 1179140097);
+    let r2 = RtExecPocket.call0(addr, fid);
     assert(r2 == 7, "patched stencil returns 7");
+    RtExecPocket.retireFid(fid);
     RtExecPocket.free(addr, 4096);
 }
 
@@ -36,14 +38,16 @@ test fn execWxProtectToggle(): Void {
     RtExecPocket.putImms(addr, 1, 42);
     RtExecPocket.putByte(addr, 5, 195);
     assert(RtExecPocket.protect(addr, 4096, 5) == 0, "protect RX ok");
-    let r = RtExecPocket.call0(addr, 1179140098);
+    let fid = RtExecPocket.reserveFid();
+    let r = RtExecPocket.call0(addr, fid);
     assert(r == 42, "RX execute returns 42");
     // open a write window, patch, re-seal to RX.
     assert(RtExecPocket.protect(addr, 4096, 3) == 0, "protect RW ok");
     RtExecPocket.putImms(addr, 1, 7);
     assert(RtExecPocket.protect(addr, 4096, 5) == 0, "re-protect RX");
-    let r2 = RtExecPocket.call0(addr, 1179140098);
+    let r2 = RtExecPocket.call0(addr, fid);
     assert(r2 == 7, "patched returns 7 after W^X toggle");
+    RtExecPocket.retireFid(fid);
     RtExecPocket.free(addr, 4096);
 }
 

@@ -31398,8 +31398,94 @@ export class RtExecPocket {
     // zero-capture box, invokes it, then releases the box. The substrate
     // reads the raw fid from the box, resolves the code, transmutes it to an
     // extern "C" fn() -> u64, and calls (collections.rs closure_call).
+    // ---- Closure-id reservation (Part 7) ----
+    //
+    // The substrate closure registry (collections.rs) is a global
+    // Mutex<BTreeMap<u64, usize>> (fid -> code address) plus a per-thread
+    // CLOSURE_CODE_CACHE that closure_code consults first. rnx_closure_register
+    // overwrites the global entry and invalidates no thread cache, so rebinding
+    // a live fid dispatches stale on any thread that already cached it (repro:
+    // tests/closureid_repro.rnx). There is no unregister builtin.
+    //
+    // The reservation layer hands out monotonic fids that are never reused
+    // within the process lifetime, so each exec page keeps its own fid and its
+    // address for the page's whole life: no cross-page stale dispatch. Retire
+    // is a logical rnx-side tombstone (the substrate entry leaks, bound stated
+    // below); call0 rejects retired and never-reserved fids, so retire-then-
+    // invoke returns 0 instead of dispatching to unmapped memory.
+    //
+    // Leak bound: every reserveFid permanently pins one global registry entry
+    // (fid -> addr, ~64 bytes with the BTreeMap node) that is never freed, plus
+    // one per-thread cache entry for each thread that invokes that fid (cleared
+    // only at the substrate's 1024-entry threshold). Retirement does not reclaim
+    // the substrate entry. Bound is O(reserves) global entries for the process
+    // lifetime; real reclamation needs the Rust unregister diff in the report.
+
+    static fn fidCounter(): AtomicInt {
+        return AtomicInt.byId(518000001);
+    }
+
+    static fn tombstoneMutex(): Mutex {
+        return Mutex.byId(518000002);
+    }
+
+    static fn retiredFids(): Array<Int> {
+        static let retired: Array<Int> = [];
+        return retired;
+    }
+
+    // Monotonic fid, never reused within the process lifetime. Thread-safe via
+    // the AtomicInt fetch-add cell (shared registry id); the first fid is 1.
+    static fn reserveFid(): Int {
+        return RtExecPocket.fidCounter().fetchAdd(1) + 1;
+    }
+
+    // Logical retirement: tombstone the fid so call0 stops dispatching it. The
+    // substrate entry (fid -> addr) stays; unmap the page separately with free.
+    static fn retireFid(fid: Int): Void {
+        let retired = RtExecPocket.retiredFids();
+        RtExecPocket.tombstoneMutex().lock();
+        retired.push(fid);
+        RtExecPocket.tombstoneMutex().unlock();
+    }
+
+    static fn isRetired(fid: Int): Bool {
+        let retired = RtExecPocket.retiredFids();
+        RtExecPocket.tombstoneMutex().lock();
+        let i = 0;
+        let found = false;
+        while i < retired.length() {
+            if retired[i] == fid {
+                found = true;
+            }
+            i = i + 1;
+        }
+        RtExecPocket.tombstoneMutex().unlock();
+        return found;
+    }
+
+    // A fid is reserved iff it was handed out by reserveFid: 1..=counter.
+    static fn isReserved(fid: Int): Bool {
+        return fid >= 1 && fid <= RtExecPocket.fidCounter().get();
+    }
+
+    // Run machine code at `code` as a no-argument function returning Int, under
+    // the reservation gate. Rejects code 0, unreserved fids (never handed out
+    // or non-positive), and retired fids with 0 (loud, never stale). Registers
+    // fid -> code, builds a zero-capture box, invokes, releases. The substrate
+    // reads the raw fid from the box, resolves the code (per-thread cache
+    // first), transmutes it to an extern "C" fn() -> u64, and calls.
     static fn call0(code: Int, fid: Int): Int {
         if code == 0 {
+            return 0;
+        }
+        if fid <= 0 {
+            return 0;
+        }
+        if !RtExecPocket.isReserved(fid) {
+            return 0;
+        }
+        if RtExecPocket.isRetired(fid) {
             return 0;
         }
         unsafe {

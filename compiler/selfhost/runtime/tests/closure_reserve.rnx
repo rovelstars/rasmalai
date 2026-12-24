@@ -1,0 +1,152 @@
+//! Closure-id reservation proofs (Part 7). The substrate closure registry is a
+//! global Mutex<BTreeMap> (fid -> code address) plus a per-thread cache that
+//! closure_code consults first; rnx_closure_register overwrites and invalidates
+//! no thread cache, so rebinding a live fid dispatches stale on threads that
+//! already cached it (tests/closureid_repro.rnx). The reservation layer hands
+//! out monotonic, never-reused fids so each exec page keeps its own fid for its
+//! whole life, and call0 rejects retired and never-reserved fids.
+import { RtExecPocket } from "../lib";
+import {
+    Thread,
+    Mutex
+} from "@std/sync";
+
+fn putImm(addr: Int, v: Int): Void {
+    RtExecPocket.putByte(addr, 0, 184);
+    RtExecPocket.putImms(addr, 1, v);
+    RtExecPocket.putByte(addr, 5, 195);
+}
+
+fn reserveSink(): Array<Int> {
+    static let sink: Array<Int> = [];
+    return sink;
+}
+
+fn reserveN(count: Int): Int {
+    let sink = reserveSink();
+    let i = 0;
+    while i < count {
+        let f = RtExecPocket.reserveFid();
+        Mutex.byId(518000003).lock();
+        sink.push(f);
+        Mutex.byId(518000003).unlock();
+        i = i + 1;
+    }
+    return count;
+}
+
+fn reserveWorkerA(): Int {
+    return reserveN(50);
+}
+
+fn reserveWorkerB(): Int {
+    return reserveN(50);
+}
+
+// Two fresh fids, two pages, different code. Interleaved invokes each return
+// their own page's result: distinct fids mean no cross-page stale dispatch.
+test fn reserveTwoFidsInterleavedPages(): Void {
+    let f1 = RtExecPocket.reserveFid();
+    let f2 = RtExecPocket.reserveFid();
+    assert(f1 != f2, "reserved fids are distinct");
+    let pageA = RtExecPocket.allocRwx(4096);
+    let pageB = RtExecPocket.allocRwx(4096);
+    putImm(pageA, 111);
+    putImm(pageB, 222);
+    assert(RtExecPocket.call0(pageA, f1) == 111, "pageA via f1");
+    assert(RtExecPocket.call0(pageB, f2) == 222, "pageB via f2");
+    assert(RtExecPocket.call0(pageA, f1) == 111, "pageA via f1 again");
+    assert(RtExecPocket.call0(pageB, f2) == 222, "pageB via f2 again");
+    RtExecPocket.retireFid(f1);
+    RtExecPocket.retireFid(f2);
+    RtExecPocket.free(pageA, 4096);
+    RtExecPocket.free(pageB, 4096);
+}
+
+// reserveFid is monotonic and never repeats: no reservation-layer entry point
+// rebinds an old fid to a new page, since every hand-out is fresh and strictly
+// increasing. Retiring a fid does not put it back in circulation.
+test fn reserveMonotonicUniqueNoReuse(): Void {
+    let seen: Array<Int> = [];
+    let i = 0;
+    while i < 20 {
+        let f = RtExecPocket.reserveFid();
+        let j = 0;
+        let dup = false;
+        while j < seen.length() {
+            if seen[j] == f {
+                dup = true;
+            }
+            j = j + 1;
+        }
+        assert(!dup, "reserveFid never repeats, got " + f.toString());
+        seen.push(f);
+        i = i + 1;
+    }
+    let k = 1;
+    while k < seen.length() {
+        assert(seen[k] > seen[k - 1], "fids strictly increase");
+        k = k + 1;
+    }
+    let retiredFid = seen[5];
+    RtExecPocket.retireFid(retiredFid);
+    assert(RtExecPocket.isRetired(retiredFid), "retired fid is tombstoned");
+    let next = RtExecPocket.reserveFid();
+    assert(next != retiredFid, "retired fid is not re-handled-out");
+    assert(next > retiredFid, "reserve advances past the retired fid");
+}
+
+// Retire then invoke returns 0 (loud, never stale), even after the page is
+// unmapped: the gate rejects the retired fid before registering/invoke, so the
+// substrate never dispatches to freed memory.
+test fn retireThenInvokeReturnsZero(): Void {
+    let fid = RtExecPocket.reserveFid();
+    let page = RtExecPocket.allocRwx(4096);
+    putImm(page, 111);
+    assert(RtExecPocket.call0(page, fid) == 111, "live fid dispatches the page");
+    RtExecPocket.retireFid(fid);
+    RtExecPocket.free(page, 4096);
+    assert(RtExecPocket.call0(page, fid) == 0, "retired fid dispatches nothing");
+    assert(RtExecPocket.isRetired(fid), "fid stays tombstoned");
+}
+
+// Concurrent reservation from two threads hands out unique fids (the AtomicInt
+// fetch-add cell is the synchronization). 100 reserves across two workers, all
+// distinct and strictly increasing in hand-out order.
+test fn concurrentReserveUniqueFids(): Void {
+    let sink = reserveSink();
+    while sink.length() > 0 {
+        sink.pop();
+    }
+    let t1 = Thread.spawn(reserveWorkerA);
+    let t2 = Thread.spawn(reserveWorkerB);
+    let j1 = t1.join();
+    let j2 = t2.join();
+    assert(j1.isOk(), "worker A joined");
+    assert(j2.isOk(), "worker B joined");
+    assert(sink.length() == 100, "100 reserves across two threads, got " + sink.length().toString());
+    let i = 0;
+    while i < sink.length() {
+        let j = i + 1;
+        while j < sink.length() {
+            assert(sink[i] != sink[j], "duplicate fid across threads at " + i.toString() + "/" + j.toString());
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+// call0 rejects fids that were never reserved: non-positive, and past the
+// monotonic counter. The rejection is 0, not a dispatch to a bogus address.
+test fn call0RejectsUnreservedFid(): Void {
+    let page = RtExecPocket.allocRwx(4096);
+    putImm(page, 111);
+    assert(RtExecPocket.call0(page, 0) == 0, "fid 0 rejected");
+    assert(RtExecPocket.call0(page, -5) == 0, "negative fid rejected");
+    assert(RtExecPocket.call0(page, 4294967296) == 0, "huge unreserved fid rejected");
+    let last = RtExecPocket.reserveFid();
+    assert(RtExecPocket.call0(page, last + 1) == 0, "fid past the counter rejected");
+    assert(RtExecPocket.call0(page, last) == 111, "the reserved fid dispatches");
+    RtExecPocket.retireFid(last);
+    RtExecPocket.free(page, 4096);
+}

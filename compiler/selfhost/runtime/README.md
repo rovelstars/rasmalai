@@ -16348,6 +16348,38 @@ page size 4096 via `getconf PAGESIZE`. This closes the 10am note
 that `mprotect` was verified but unused: `__rnx_exec_protect` is
 its first consumer.
 
+Closure-id reservation (Part 7). The substrate closure registry
+(`collections.rs`) is a global `Mutex<BTreeMap<u64, usize>>` (fid ->
+code address) plus a per-thread `CLOSURE_CODE_CACHE` that
+`closure_code` consults first. `rnx_closure_register` overwrites the
+global entry and invalidates no thread cache, so rebinding a live fid
+dispatches stale on any thread that already cached it; the repro
+(`tests/closureid_repro.rnx`) shows the same thread returning the old
+page's result after a rebind while a fresh thread sees the new one.
+There is no unregister builtin. `RtExecPocket` therefore adds a
+reservation layer: `reserveFid()` hands out monotonic fids (first is 1)
+that are never reused within the process lifetime, synchronized through
+the `AtomicInt` fetch-add cell (the `@std/sync` precedent), so each exec
+page keeps its own fid for its whole life and there is no cross-page
+stale dispatch. `retireFid(fid)` tombstones the fid in a `Mutex`-guarded
+rnx-side table; `call0` rejects retired and never-reserved fids with 0
+(loud, never stale), so retire-then-invoke never dispatches to unmapped
+memory. Proofs in `tests/closure_reserve.rnx`: two fresh fids and two
+pages interleave correctly; reserves are monotonic and unique and a
+retired fid is not re-handled-out; retire-then-invoke returns 0; 100
+reserves across two threads are all distinct; unreserved fids (zero,
+negative, past the counter) are rejected. Leak bound: every `reserveFid`
+permanently pins one global registry entry (~64 bytes with the BTreeMap
+node) plus one per-thread cache entry for each thread that invokes that
+fid (cleared only at the substrate's 1024-entry threshold); retirement
+does not reclaim the substrate entry, so the bound is O(reserves) global
+entries for the process lifetime. Real reclamation needs a Rust
+`rnx_closure_unregister` builtin with epoch-invalidated caches; the
+exact diff is proposed in `target/stencil-out/REPORT-closureid.md`. No
+new foreign decls were added (the `rnx_closure_*` builtins and the
+`AtomicInt`/`Mutex` imports predate this part), so the trampoline-map
+and foreign-decl census is unchanged.
+
 Deferred, named: macOS `MAP_JIT` (the pthread JIT write-protect
 toggle) and the Windows `VirtualAlloc` path; Linux x86_64 only in
 this part, and the Mode C JIT layer should raise a loud E108 on
