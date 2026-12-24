@@ -1,0 +1,77 @@
+import { ByteBuffer } from "@std/bytes";
+import {
+    PatchField,
+    PatchKind,
+    Stencil,
+    StencilOp,
+    StencilUse,
+    composeStencils,
+    patchStencil,
+    x64Stencil
+} from "../lib";
+
+fn __matches(buffer: ByteBuffer, expected: Array<Int>): Bool {
+    if buffer.length() != expected.length() {
+        return false;
+    }
+    let i = 0;
+    while i < expected.length() {
+        if buffer.readUInt8(i) != expected[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn __matches_form(op: StencilOp, operands: Array<Int>, expected: Array<Int>): Bool {
+    let out = ByteBuffer.allocate(expected.length());
+    return patchStencil(out, 0, x64Stencil(op), operands).isOk() && __matches(out, expected);
+}
+
+test fn frozenFormsMatchAssembler() {
+    assert(__matches_form(StencilOp.ConstI64, [0x1122334455667788], [0x49, 0xba, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]), "movabs r10");
+    assert(__matches_form(StencilOp.ConstI32, [123456789], [0x48, 0xc7, 0xc0, 0x15, 0xcd, 0x5b, 0x07]), "mov rax");
+    assert(__matches_form(StencilOp.AddI8, [1], [0x48, 0x83, 0xc0, 1]), "add imm8");
+    assert(__matches_form(StencilOp.AddI32, [2147483647], [0x48, 0x05, 0xff, 0xff, 0xff, 0x7f]), "add imm32");
+    assert(__matches_form(StencilOp.SubI8, [2], [0x48, 0x83, 0xe8, 2]), "sub imm8");
+    assert(__matches_form(StencilOp.SubI32, [0x12345678], [0x48, 0x2d, 0x78, 0x56, 0x34, 0x12]), "sub imm32");
+    assert(__matches_form(StencilOp.Mul, [0xc3], [0x48, 0x0f, 0xaf, 0xc3]), "imul rax, rbx");
+    assert(__matches_form(StencilOp.CmpI8, [3], [0x48, 0x83, 0xf8, 3]), "cmp imm8");
+    assert(__matches_form(StencilOp.CmpI32, [0x77777777], [0x48, 0x3d, 0x77, 0x77, 0x77, 0x77]), "cmp imm32");
+    assert(__matches_form(StencilOp.Copy, [0xe5], [0x48, 0x89, 0xe5]), "mov rbp, rsp");
+    assert(__matches_form(StencilOp.IntToFloat, [0xc0], [0xf2, 0x48, 0x0f, 0x2a, 0xc0]), "cvtsi2sd");
+    assert(__matches_form(StencilOp.FloatToInt, [0xd0], [0xf2, 0x48, 0x0f, 0x2c, 0xd0]), "cvttsd2si");
+    assert(__matches_form(StencilOp.Br, [208], [0xe9, 0xd0, 0, 0, 0]), "jmp rel32");
+    assert(__matches_form(StencilOp.BrIfNotEqual, [-217], [0x0f, 0x85, 0x27, 0xff, 0xff, 0xff]), "jne rel32");
+    assert(__matches_form(StencilOp.Ret, [], [0xc3]), "ret");
+}
+
+test fn patchesAtOffsetAndRejectsInvalidWrites() {
+    let out = ByteBuffer.fromArray([0xaa, 0, 0, 0, 0, 0xbb]);
+    let stencil = x64Stencil(StencilOp.AddI8);
+    assert(patchStencil(out, 1, stencil, [-7]).isOk(), "signed byte patch");
+    let expected: Array<Int> = [0xaa, 0x48, 0x83, 0xc0, 0xf9, 0xbb];
+    assert(__matches(out, expected), "patch stays within the output window");
+    assert(patchStencil(out, -1, stencil, [1]).isErr(), "negative start");
+    assert(patchStencil(out, 3, stencil, [1]).isErr(), "short output");
+    assert(patchStencil(out, 1, stencil, [128]).isErr(), "signed byte overflow");
+    assert(patchStencil(out, 1, stencil, []).isErr(), "missing operand");
+    let bad = new Stencil([0], [new PatchField(1, 1, PatchKind.Lane)]);
+    assert(patchStencil(out, 1, bad, [1]).isErr(), "field exceeds template");
+    assert(__matches(out, expected), "errors leave output intact");
+}
+
+test fn composeIsDeterministic() {
+    let seq: Array<StencilUse> = [
+        new StencilUse(StencilOp.ConstI32, [42]),
+        new StencilUse(StencilOp.AddI8, [7]),
+        new StencilUse(StencilOp.CmpI8, [49]),
+        new StencilUse(StencilOp.BrIfNotEqual, [5]),
+        new StencilUse(StencilOp.Ret, []),
+        new StencilUse(StencilOp.Br, [0])];
+        let expected: Array<Int> = [0x48, 0xc7, 0xc0, 42, 0, 0, 0, 0x48, 0x83, 0xc0, 7, 0x48, 0x83, 0xf8, 49, 0x0f, 0x85, 1, 0, 0, 0, 0xc3, 0xe9, 0xe5, 0xff, 0xff, 0xff];
+        assert(__matches(composeStencils(seq).unwrap(), expected), "first composition");
+        assert(__matches(composeStencils(seq).unwrap(), expected), "second composition");
+        assert(composeStencils([new StencilUse(StencilOp.Br, [1])]).isErr(), "branch outside the sequence");
+}

@@ -1,0 +1,12 @@
+export {
+    StencilOp,
+    PatchKind,
+    PatchField,
+    Stencil,
+    x64Stencil
+} from "./stencils";
+export {
+    StencilUse,
+    patchStencil,
+    composeStencils
+} from "./patch";

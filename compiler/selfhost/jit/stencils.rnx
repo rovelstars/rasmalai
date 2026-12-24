@@ -1,0 +1,66 @@
+export enum StencilOp {
+    ConstI64,
+    ConstI32,
+    AddI8,
+    AddI32,
+    SubI8,
+    SubI32,
+    Mul,
+    CmpI8,
+    CmpI32,
+    Copy,
+    IntToFloat,
+    FloatToInt,
+    Br,
+    BrIfNotEqual,
+    Ret
+}
+
+export enum PatchKind {
+    Signed,
+    Branch,
+    ModRM,
+    Lane
+}
+
+export class PatchField {
+    let offset: Int;
+    let width: Int;
+    let kind: PatchKind;
+
+    init(offset: Int, width: Int, kind: PatchKind) {
+        this.offset = offset;
+        this.width = width;
+        this.kind = kind;
+    }
+}
+
+export class Stencil {
+    let bytes: Array<Int>;
+    let fields: Array<PatchField>;
+
+    init(bytes: Array<Int>, fields: Array<PatchField>) {
+        this.bytes = bytes;
+        this.fields = fields;
+    }
+}
+
+fn x64Stencil(op: StencilOp): Stencil {
+    switch op {
+        case.ConstI64: return new Stencil([0x49, 0xba, 0, 0, 0, 0, 0, 0, 0, 0], [new PatchField(2, 8, PatchKind.Signed)]);
+        case.ConstI32: return new Stencil([0x48, 0xc7, 0xc0, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.Signed)]);
+        case.AddI8: return new Stencil([0x48, 0x83, 0xc0, 0], [new PatchField(3, 1, PatchKind.Signed)]);
+        case.AddI32: return new Stencil([0x48, 0x05, 0, 0, 0, 0], [new PatchField(2, 4, PatchKind.Signed)]);
+        case.SubI8: return new Stencil([0x48, 0x83, 0xe8, 0], [new PatchField(3, 1, PatchKind.Signed)]);
+        case.SubI32: return new Stencil([0x48, 0x2d, 0, 0, 0, 0], [new PatchField(2, 4, PatchKind.Signed)]);
+        case.Mul: return new Stencil([0x48, 0x0f, 0xaf, 0xc0], [new PatchField(3, 1, PatchKind.ModRM)]);
+        case.CmpI8: return new Stencil([0x48, 0x83, 0xf8, 0], [new PatchField(3, 1, PatchKind.Signed)]);
+        case.CmpI32: return new Stencil([0x48, 0x3d, 0, 0, 0, 0], [new PatchField(2, 4, PatchKind.Signed)]);
+        case.Copy: return new Stencil([0x48, 0x89, 0xc0], [new PatchField(2, 1, PatchKind.ModRM)]);
+        case.IntToFloat: return new Stencil([0xf2, 0x48, 0x0f, 0x2a, 0xc0], [new PatchField(4, 1, PatchKind.ModRM)]);
+        case.FloatToInt: return new Stencil([0xf2, 0x48, 0x0f, 0x2c, 0xc0], [new PatchField(4, 1, PatchKind.ModRM)]);
+        case.Br: return new Stencil([0xe9, 0, 0, 0, 0], [new PatchField(1, 4, PatchKind.Branch)]);
+        case.BrIfNotEqual: return new Stencil([0x0f, 0x85, 0, 0, 0, 0], [new PatchField(2, 4, PatchKind.Branch)]);
+        case.Ret: return new Stencil([0xc3], []);
+    }
+}

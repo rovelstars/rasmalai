@@ -1,0 +1,132 @@
+import { ByteBuffer } from "@std/bytes";
+import {
+    StencilOp,
+    PatchKind,
+    PatchField,
+    Stencil,
+    x64Stencil
+} from "./stencils";
+
+export class StencilUse {
+    let op: StencilOp;
+    let operands: Array<Int>;
+
+    init(op: StencilOp, operands: Array<Int>) {
+        this.op = op;
+        this.operands = operands;
+    }
+}
+
+fn __fits_signed(value: Int, width: Int): Bool {
+    if width == 1 {
+        return value >= -128 && value <= 127;
+    }
+    if width == 4 {
+        return value >= -2147483648 && value <= 2147483647;
+    }
+    return width == 8;
+}
+
+fn __valid_patch(field: PatchField, value: Int): Bool {
+    switch field.kind {
+        case.Signed: return __fits_signed(value, field.width);
+        case.Branch: return field.width == 4 && __fits_signed(value, 4);
+        case.ModRM: return field.width == 1 && value >= 0xc0 && value <= 0xff;
+        case.Lane: return field.width == 1 && value >= 0 && value <= 255;
+    }
+}
+
+fn patchStencil(out: ByteBuffer, start: Int, stencil: Stencil, operands: Array<Int>): Result<Int, String> {
+    let size = stencil.bytes.length();
+    if start < 0 || start > out.length() || size > out.length() - start {
+        return Result.Err("stencil exceeds output buffer");
+    }
+    if operands.length() != stencil.fields.length() {
+        return Result.Err("wrong stencil operand count");
+    }
+    let i = 0;
+    while i < size {
+        if stencil.bytes[i] < 0 || stencil.bytes[i] > 255 {
+            return Result.Err("invalid template byte");
+        }
+        i = i + 1;
+    }
+    let end = 0;
+    i = 0;
+    while i < stencil.fields.length() {
+        let field = stencil.fields[i];
+        if field.offset < end || field.offset > size || field.width > size - field.offset || !__valid_patch(field, operands[i]) {
+            return Result.Err("invalid stencil patch field or operand");
+        }
+        end = field.offset + field.width;
+        i = i + 1;
+    }
+    i = 0;
+    while i < size {
+        out.writeUInt8(start + i, stencil.bytes[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < stencil.fields.length() {
+        let field = stencil.fields[i];
+        let offset = start + field.offset;
+        let value = operands[i];
+        if field.width == 8 {
+            out.writeInt64LE(offset, value);
+        } else if field.width == 4 {
+            out.writeInt32LE(offset, value);
+        } else {
+            out.writeUInt8(offset, value & 255);
+        }
+        i = i + 1;
+    }
+    return Result.Ok(start + size);
+}
+
+fn composeStencils(sequence: Array<StencilUse>): Result<ByteBuffer, String> {
+    let offsets: Array<Int> = [];
+    let templates: Array<Stencil> = [];
+    let size = 0;
+    let i = 0;
+    while i < sequence.length() {
+        let stencil = x64Stencil(sequence[i].op);
+        offsets.push(size);
+        templates.push(stencil);
+        size = size + stencil.bytes.length();
+        i = i + 1;
+    }
+    let out = ByteBuffer.allocate(size);
+    i = 0;
+    while i < sequence.length() {
+        let stencil = templates[i];
+        let operands = sequence[i].operands;
+        if operands.length() != stencil.fields.length() {
+            return Result.Err("wrong stencil operand count");
+        }
+        let resolved: Array<Int> = [];
+        let j = 0;
+        while j < stencil.fields.length() {
+            let field = stencil.fields[j];
+            let value = operands[j];
+            switch field.kind {
+                case.Branch:
+                if value < 0 || value >= offsets.length() {
+                    return Result.Err("branch target is not an instruction index");
+                }
+                value = offsets[value] - (offsets[i] + field.offset + field.width);
+                pass;
+                case.Signed: pass;
+                case.ModRM: pass;
+                case.Lane: pass;
+            }
+            resolved.push(value);
+            j = j + 1;
+        }
+        switch patchStencil(out, offsets[i], stencil, resolved) {
+            case.Err(error): return Result.Err(error);
+            case.Ok(_): pass;
+        }
+        i = i + 1;
+    }
+    return Result.Ok(out);
+}
