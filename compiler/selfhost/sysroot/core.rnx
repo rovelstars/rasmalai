@@ -3888,3 +3888,74 @@ fn buildManifestText(target: Target, search: Array<String>, crt: Array<CrtGroup>
     parts.push("}");
     return parts.join("");
 }
+
+export class AbiTable {
+    let name: String;
+    let gpArgRegs: Array<String>;
+    let fpArgRegs: Array<String>;
+    let gpRetRegs: Array<String>;
+    let fpRetRegs: Array<String>;
+    let calleeSaved: Array<String>;
+    let stackAlign: Int;
+    let redZoneBytes: Int;
+    let frameFpReg: String;
+    let frameLrReg: String;
+    let hfaMaxBytes: Int;
+    let hfaMaxElements: Int;
+
+    init(name: String, gpArgRegs: Array<String>, fpArgRegs: Array<String>, gpRetRegs: Array<String>, fpRetRegs: Array<String>, calleeSaved: Array<String>, stackAlign: Int, redZoneBytes: Int, frameFpReg: String, frameLrReg: String, hfaMaxBytes: Int, hfaMaxElements: Int) {
+        this.name = name;
+        this.gpArgRegs = gpArgRegs;
+        this.fpArgRegs = fpArgRegs;
+        this.gpRetRegs = gpRetRegs;
+        this.fpRetRegs = fpRetRegs;
+        this.calleeSaved = calleeSaved;
+        this.stackAlign = stackAlign;
+        this.redZoneBytes = redZoneBytes;
+        this.frameFpReg = frameFpReg;
+        this.frameLrReg = frameLrReg;
+        this.hfaMaxBytes = hfaMaxBytes;
+        this.hfaMaxElements = hfaMaxElements;
+    }
+}
+
+fn sysvAmd64Table(): AbiTable {
+    let fp: Array<String> = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"];
+    return new AbiTable("sysv-amd64",
+        ["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        fp,
+        ["rax", "rdx", "rcx", "r8", "r9", "r10", "r11"],
+        ["xmm0"],
+        ["rbx", "rbp", "r12", "r13", "r14", "r15"],
+        16, 128, "rbp", "", 8, 1);
+}
+
+fn aapcs64Table(): AbiTable {
+    let fp: Array<String> = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"];
+    return new AbiTable("aapcs64",
+        ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+        fp,
+        ["x0"],
+        ["v0"],
+        ["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28"],
+        16, 0, "x29", "x30", 16, 4);
+}
+
+fn wasm32Table(): AbiTable {
+    return new AbiTable("wasm32",
+        [],
+        [],
+        ["i64"],
+        ["f64"],
+        [],
+        8, 0, "", "", 16, 4);
+}
+
+fn abiForArch(arch: Arch): AbiTable {
+    switch arch {
+        case.Arch.X86_64: return sysvAmd64Table();
+        case.Arch.Aarch64: return aapcs64Table();
+        case.Arch.Wasm32: return wasm32Table();
+    }
+    return aapcs64Table();
+}

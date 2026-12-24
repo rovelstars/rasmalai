@@ -228,3 +228,7 @@ export {
     writeCurrentOrThrow,
     writeManifestText
 } from "./core";
+export {
+    AbiTable,
+    abiForArch
+} from "./core";

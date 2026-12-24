@@ -1,0 +1,183 @@
+import {
+    AbiTable,
+    abiForArch,
+    Arch
+} from "../../sysroot/lib";
+import {
+    LirType,
+    FloatKind
+} from "../../lir/lib";
+import {
+    AbiPlace,
+    abiAssignArgs,
+    abiAssignRet
+} from "../aarch64/abi";
+
+fn placeText(p: AbiPlace): String {
+    if p.kind == 0 {
+        return "gp:" + p.reg;
+    }
+    if p.kind == 1 {
+        return "fp:" + p.reg;
+    }
+    return "mem:" + p.stackIndex.toString();
+}
+
+fn placesText(ps: Array<AbiPlace>): String {
+    let out = "";
+    let i = 0;
+    while i < ps.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + placeText(ps[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+test fn aapcs64RowMatchesSurvey() {
+    let t = abiForArch(Arch.Aarch64);
+    assert(t.name == "aapcs64", "name");
+    assert(t.gpArgRegs.length() == 8, "8 gp arg regs");
+    assert(t.gpArgRegs[0] == "x0" && t.gpArgRegs[7] == "x7", "x0-x7");
+    assert(t.fpArgRegs.length() == 8, "8 fp arg regs");
+    assert(t.fpArgRegs[0] == "v0" && t.fpArgRegs[7] == "v7", "v0-v7");
+    assert(t.gpRetRegs.length() == 1 && t.gpRetRegs[0] == "x0", "ret x0");
+    assert(t.fpRetRegs.length() == 1 && t.fpRetRegs[0] == "v0", "ret v0");
+    assert(t.calleeSaved.length() == 10, "10 callee-saved");
+    assert(t.calleeSaved[0] == "x19" && t.calleeSaved[9] == "x28", "x19-x28");
+    assert(t.stackAlign == 16, "16-byte stack align");
+    assert(t.redZoneBytes == 0, "red zone absent");
+    assert(t.frameFpReg == "x29" && t.frameLrReg == "x30", "x29 fp, x30 lr");
+    assert(t.hfaMaxBytes == 16 && t.hfaMaxElements == 4, "HFA 16B / 4 elements");
+}
+
+test fn sysvRowMatchesEmitterHardcode() {
+    let t = abiForArch(Arch.X86_64);
+    assert(t.name == "sysv-amd64", "name");
+    assert(t.gpArgRegs.length() == 6, "6 gp arg regs");
+    assert(t.gpArgRegs[0] == "rdi" && t.gpArgRegs[1] == "rsi" && t.gpArgRegs[5] == "r9", "rdi-r9");
+    assert(t.fpArgRegs.length() == 8 && t.fpArgRegs[0] == "xmm0" && t.fpArgRegs[7] == "xmm7", "xmm0-xmm7");
+    assert(t.gpRetRegs.length() == 7 && t.gpRetRegs[0] == "rax" && t.gpRetRegs[6] == "r11", "ret rax/rdx/rcx/r8-r11");
+    assert(t.fpRetRegs[0] == "xmm0", "ret xmm0");
+    assert(t.calleeSaved.length() == 6 && t.calleeSaved[0] == "rbx" && t.calleeSaved[5] == "r15", "rbx/rbp/r12-r15");
+    assert(t.stackAlign == 16, "16-byte stack align");
+    assert(t.redZoneBytes == 128, "128-byte red zone");
+    assert(t.frameFpReg == "rbp" && t.frameLrReg == "", "rbp frame, no lr");
+    assert(t.hfaMaxBytes == 8 && t.hfaMaxElements == 1, "sysv no HFA split");
+}
+
+test fn argsMixedScalarsUseSeparateCursors() {
+    let t = abiForArch(Arch.Aarch64);
+    let ps = abiAssignArgs(t, [LirType.I64, LirType.F64(FloatKind.Strict), LirType.I64, LirType.F64(FloatKind.Strict), LirType.I64]);
+    assert(placesText(ps) == "gp:x0,fp:v0,gp:x1,fp:v1,gp:x2", "per-class cursors");
+}
+
+test fn argsVec4fIsFloatHfaFourRegisters() {
+    let t = abiForArch(Arch.Aarch64);
+    let ps = abiAssignArgs(t, [LirType.Vec4f]);
+    assert(placesText(ps) == "fp:v0,fp:v1,fp:v2,fp:v3", "4-float HFA");
+}
+
+test fn argsVec4iIsIntegerHfaFourRegisters() {
+    let t = abiForArch(Arch.Aarch64);
+    let ps = abiAssignArgs(t, [LirType.Vec4i]);
+    assert(placesText(ps) == "gp:x0,gp:x1,gp:x2,gp:x3", "4-int HFA");
+}
+
+test fn argsTupleFourIntsIsHfa() {
+    let t = abiForArch(Arch.Aarch64);
+    let ps = abiAssignArgs(t, [LirType.Tuple([LirType.I8, LirType.I8, LirType.I8, LirType.I8])]);
+    assert(placesText(ps) == "gp:x0,gp:x1,gp:x2,gp:x3", "16B int HFA x0-x3");
+}
+
+test fn argsTupleFourFloatsIsHfa() {
+    let t = abiForArch(Arch.Aarch64);
+    let f: LirType = LirType.F32(FloatKind.Strict);
+    let ps = abiAssignArgs(t, [LirType.Tuple([f, f, f, f])]);
+    assert(placesText(ps) == "fp:v0,fp:v1,fp:v2,fp:v3", "16B float HFA v0-v3");
+}
+
+test fn argsTupleHvaSplitsPerClass() {
+    let t = abiForArch(Arch.Aarch64);
+    let ps = abiAssignArgs(t, [LirType.Tuple([LirType.I64, LirType.F64(FloatKind.Strict)])]);
+    assert(placesText(ps) == "gp:x0,fp:v0", "HVA int then float");
+}
+
+test fn argsTupleFiveElementsGoesMemory() {
+    let t = abiForArch(Arch.Aarch64);
+    let ps = abiAssignArgs(t, [LirType.Tuple([LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64])]);
+    assert(ps.length() == 1 && ps[0].kind == 2, "5 elements > 4 -> memory pointer");
+}
+
+test fn argsTupleOver16BytesGoesMemory() {
+    let t = abiForArch(Arch.Aarch64);
+    let ps = abiAssignArgs(t, [LirType.Tuple([LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64])]);
+    assert(ps.length() == 1 && ps[0].kind == 2, "64B > 16B -> memory pointer");
+}
+
+test fn argsNineGpArgsSpillToStack() {
+    let t = abiForArch(Arch.Aarch64);
+    let nine: Array<LirType> = [];
+    let i = 0;
+    while i < 9 {
+        nine.push(LirType.I64);
+        i = i + 1;
+    }
+    let ps = abiAssignArgs(t, nine);
+    assert(placesText(ps) == "gp:x0,gp:x1,gp:x2,gp:x3,gp:x4,gp:x5,gp:x6,gp:x7,mem:8", "x0-x7 then stack");
+}
+
+test fn argsSysvSixGpThenMemory() {
+    let t = abiForArch(Arch.X86_64);
+    let seven: Array<LirType> = [];
+    let i = 0;
+    while i < 7 {
+        seven.push(LirType.I64);
+        i = i + 1;
+    }
+    let ps = abiAssignArgs(t, seven);
+    assert(placesText(ps) == "gp:rdi,gp:rsi,gp:rdx,gp:rcx,gp:r8,gp:r9,mem:6", "sysv 6 gp then stack");
+}
+
+test fn argsSysvMixedScalars() {
+    let t = abiForArch(Arch.X86_64);
+    let ps = abiAssignArgs(t, [LirType.I64, LirType.F64(FloatKind.Strict)]);
+    assert(placesText(ps) == "gp:rdi,fp:xmm0", "sysv scalar split");
+}
+
+test fn argsSysvTupleOver8BytesGoesMemory() {
+    let t = abiForArch(Arch.X86_64);
+    let ps = abiAssignArgs(t, [LirType.Tuple([LirType.I64, LirType.I64])]);
+    assert(ps.length() == 1 && ps[0].kind == 2, "16B > 8B -> memory pointer");
+}
+
+test fn retScalarsAndVectors() {
+    let t = abiForArch(Arch.Aarch64);
+    assert(placesText(abiAssignRet(t, LirType.I64)) == "gp:x0", "int ret x0");
+    assert(placesText(abiAssignRet(t, LirType.F64(FloatKind.Strict))) == "fp:v0", "float ret v0");
+    assert(placesText(abiAssignRet(t, LirType.Vec4f)) == "fp:v0,fp:v1,fp:v2,fp:v3", "vec4f HFA ret");
+    assert(placesText(abiAssignRet(t, LirType.Vec4i)) == "gp:x0,gp:x1,gp:x2,gp:x3", "vec4i HFA ret");
+    assert(placesText(abiAssignRet(t, LirType.Tuple([LirType.I64, LirType.F64(FloatKind.Strict)]))) == "gp:x0,fp:v0", "HVA ret split");
+    let memRet = abiAssignRet(t, LirType.Tuple([LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64]));
+    assert(memRet.length() == 1 && memRet[0].kind == 2 && memRet[0].reg == "x0", "big tuple ret via hidden pointer");
+}
+
+test fn retSysvScalars() {
+    let t = abiForArch(Arch.X86_64);
+    assert(placesText(abiAssignRet(t, LirType.I64)) == "gp:rax", "int ret rax");
+    assert(placesText(abiAssignRet(t, LirType.F64(FloatKind.Strict))) == "fp:xmm0", "float ret xmm0");
+    assert(placesText(abiAssignRet(t, LirType.Vec4f)) == "fp:xmm0", "vec4f ret xmm0 single");
+    let memRet = abiAssignRet(t, LirType.Tuple([LirType.I64, LirType.I64]));
+    assert(memRet.length() == 1 && memRet[0].kind == 2 && memRet[0].reg == "rax", "sysv tuple ret via pointer");
+}
+
+test fn assignmentDeterministic() {
+    let t = abiForArch(Arch.Aarch64);
+    let tys: Array<LirType> = [LirType.I64, LirType.F64(FloatKind.Strict), LirType.Vec4f, LirType.Tuple([LirType.I64, LirType.F64(FloatKind.Strict)]), LirType.Obj("C")];
+    let a = placesText(abiAssignArgs(t, tys));
+    let b = placesText(abiAssignArgs(t, tys));
+    assert(a == b, "same input twice");
+    assert(a == "gp:x0,fp:v0,fp:v1,fp:v2,fp:v3,fp:v4,gp:x1,fp:v5,gp:x2", "golden assignment");
+}
