@@ -93,10 +93,10 @@ fn arraySymbols(): Map<String, Int> {
     return symbols;
 }
 
-fn runLowered(f: Function, module: Module, symbols: Map<String, Int>, fid: Int): Int {
-    let page = new ExecStencilPage(fid);
+fn runLowered(f: Function, module: Module, symbols: Map<String, Int>): Int {
+    let page = new ExecStencilPage();
     let uses = lowerStencilFunction(f, module, symbols).unwrap();
-    assert(page.install(uses).isOk(), "install lowered function");
+    assert(page.installProgram(uses).isOk(), "install lowered function");
     let value = unsafe {
         page.call0().unwrap()
     };

@@ -1,0 +1,110 @@
+import { Map } from "@std/collections";
+import { OS } from "@std/os";
+import {
+    ArithOp,
+    Block,
+    CallData,
+    CallTarget,
+    Instr,
+    LirType,
+    Lit,
+    Module,
+    NumKind,
+    Terminator
+} from "../../lir/instr";
+import { Span } from "../../diagnostics/lib";
+import {
+    StencilOp,
+    StencilProgram,
+    StencilUse,
+    composeStencilProgramAt,
+    lowerStencilFunction
+} from "../lib";
+import { lowerFixture, runLowered } from "./lower_cases";
+import {
+    stringFixture,
+    stringSymbols
+} from "./string_cases";
+
+test fn literalPoolDeduplicatesAndHasDeterministicRipFixups() {
+    let symbols = new Map<String, Int>();
+    symbols.set("runtime:rnx_print_str", 1);
+    let f = stringFixture("\u{03bb}\n");
+    f.locals[4] = LirType.I64;
+    let m = new Module();
+    let first = lowerStencilFunction(f, m, symbols).unwrap();
+    let second = lowerStencilFunction(f, m, symbols).unwrap();
+    assert(first.data.length() == 5, "empty and UTF-8 literal once each");
+    assert(first.data[0] == 0 && first.data[1] == 206 && first.data[2] == 187 && first.data[3] == 10 && first.data[4] == 0, "first-use layout");
+    let a = composeStencilProgramAt(first, 0x1000).unwrap();
+    let b = composeStencilProgramAt(second, 0x9000).unwrap();
+    assert(a.length() == b.length(), "deterministic image size");
+    let i = 0;
+    while i < a.length() {
+        assert(a.readUInt8(i) == b.readUInt8(i), "RIP displacement independent of mapping base");
+        i = i + 1;
+    }
+    let probe = new StencilProgram([new StencilUse(StencilOp.LiteralAddressRax, [1]), new StencilUse(StencilOp.Ret, [])], [0, 88, 0]);
+    let bytes = composeStencilProgramAt(probe, 0).unwrap();
+    assert(bytes.readUInt8(0) == 0x48 && bytes.readInt32LE(3) == 2 && bytes.readUInt8(9) == 88, "lea resolves beyond ret");
+    probe.code[0].operands[0] = 3;
+    assert(composeStencilProgramAt(probe, 0).isErr(), "out-of-pool fixup");
+}
+
+test fn printRejectsUnprovenLengthAndNamesFollowingUnsupportedForm() {
+    let s = Span(0, 0);
+    let symbols = new Map<String, Int>();
+    symbols.set("runtime:rnx_print_str", 1);
+    let m = new Module();
+    let bad = stringFixture("x");
+    bad.blocks[0].instrs[6] = Instr.Const(s, 5, Lit.Int(2));
+    switch lowerStencilFunction(bad, m, symbols) {
+        case.Err(error): assert(error.form == "Call.Builtin.rnx_print_str.Shape", "reject over-read");
+        pass;
+        case.Ok(_): assert(false, "over-read lowered");
+        pass;
+    }
+    let f = stringFixture("x");
+    f.locals.push(LirType.I64);
+    f.blocks[0].instrs.push(Instr.Arith(s, ArithOp.Div, NumKind.Int, 7, 5, 5));
+    switch lowerStencilFunction(f, m, symbols) {
+        case.Err(error): assert(error.form == "Arith.Div", "next unsupported form");
+        pass;
+        case.Ok(_): assert(false, "unsupported division lowered");
+        pass;
+    }
+}
+
+test fn executesEmptyLiteralPrintThroughPocket() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runLowered(stringFixture(""), new Module(), stringSymbols()) == 0, "empty prints complete");
+}
+
+// A Str local that never received a literal holds a dynamic heap header, so
+// the +32 header skip must stay a real add. The declared print length is
+// trusted because the verified LIR pairs it with that pointer.
+test fn dynamicHeaderAddStaysRealArithmetic() {
+    let symbols = new Map<String, Int>();
+    symbols.set("runtime:rnx_print_str", 1);
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let body: Array<Instr> = [
+        Instr.Const(s, 1, Lit.Int(32)),
+        Instr.Arith(s, ArithOp.Add, NumKind.Int, 2, 0, 1),
+        Instr.Const(s, 3, Lit.Int(3)),
+        Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [2, 3]))];
+    let f = lowerFixture("dyn", [LirType.Str, i64, i64, i64], [new Block(body, Terminator.Ret([3]))]);
+    let program = lowerStencilFunction(f, new Module(), symbols).unwrap();
+    let i = 0;
+    let found = false;
+    while i < program.code.length() {
+        if program.code[i].op == StencilOp.AddRaxRcx {
+            found = true;
+        }
+        i = i + 1;
+    }
+    assert(found, "header skip becomes a real add");
+    assert(program.data.length() == 0, "no literal interned");
+}

@@ -1,0 +1,211 @@
+import { ByteBuffer } from "@std/bytes";
+import { Map } from "@std/collections";
+import {
+    ArithOp,
+    Function,
+    Instr,
+    LirType,
+    Lit,
+    NumKind,
+    lirTypeEq
+} from "../lir/instr";
+import { instrDsts } from "../lir/reads";
+
+class __LiteralEntry {
+    let offset: Int;
+    let length: Int;
+
+    init(offset: Int, length: Int) {
+        this.offset = offset;
+        this.length = length;
+    }
+}
+
+class __LiteralSlot {
+    let intState: Int;
+    let intValue: Int;
+    let literalBound: Int;
+    let literalFresh: Bool;
+    let address: Bool;
+    let addressBound: Int;
+    let addressFresh: Bool;
+
+    init() {
+        this.intState = 0;
+        this.intValue = 0;
+        this.literalBound = -1;
+        this.literalFresh = false;
+        this.address = false;
+        this.addressBound = -1;
+        this.addressFresh = false;
+    }
+}
+
+class __LiteralLayout {
+    let slots: Array<__LiteralSlot>;
+    let entries: Map<String, __LiteralEntry>;
+    let data: Array<Int>;
+
+    init() {
+        this.slots = [];
+        this.entries = new Map<String, __LiteralEntry>();
+        this.data = [];
+    }
+
+    fn intern(text: String): __LiteralEntry {
+        let existing = this.entries.get(text);
+        if existing != null {
+            return existing as __LiteralEntry;
+        }
+        let bytes = ByteBuffer.fromString(text);
+        let entry = new __LiteralEntry(this.data.length(), bytes.length());
+        this.entries.set(text, entry);
+        let i = 0;
+        while i < bytes.length() {
+            this.data.push(bytes.readUInt8(i));
+            i = i + 1;
+        }
+        this.data.push(0);
+        return entry;
+    }
+
+    fn valid(id: Int): Bool {
+        return id >= 0 && id < this.slots.length();
+    }
+
+    fn isAddress(id: Int): Bool {
+        return this.valid(id) && this.slots[id].address;
+    }
+
+    fn hasLiteral(id: Int): Bool {
+        return this.valid(id) && this.slots[id].literalBound >= 0;
+    }
+
+    fn isOffset(id: Int): Bool {
+        return this.valid(id) && this.slots[id].intState == 1 && this.slots[id].intValue == 32;
+    }
+
+    fn printLength(addr: Int, len: Int): Int {
+        if !this.isAddress(addr) || !this.slots[addr].addressFresh || !this.valid(len) || this.isAddress(len) || this.slots[len].intState != 1 {
+            return -1;
+        }
+        let size = this.slots[len].intValue;
+        let bound = this.slots[addr].addressBound;
+        if size < 0 || (bound >= 0 && size > bound) {
+            return -1;
+        }
+        return size;
+    }
+
+    fn isFreshLiteral(id: Int): Bool {
+        return this.valid(id) && this.slots[id].literalFresh;
+    }
+
+    fn collectWrites(ins: Instr): Void {
+        switch ins {
+            case.Const(_, dst, lit):
+            if !this.valid(dst) {
+                return;
+            }
+            let slot = this.slots[dst];
+            slot.literalFresh = false;
+            switch lit {
+                case.Int(value):
+                if slot.intState == 0 {
+                    slot.intState = 1;
+                    slot.intValue = value;
+                } else if slot.intValue != value {
+                    slot.intState = 2;
+                }
+                return;
+                case.Str(text):
+                let size = this.intern(text).length;
+                if slot.literalBound < 0 || size < slot.literalBound {
+                    slot.literalBound = size;
+                }
+                slot.literalFresh = true;
+                pass;
+                default: pass;
+            }
+            slot.intState = 2;
+            return;
+            default: pass;
+        }
+        let dsts: Array<Int> = [];
+        instrDsts(ins, dsts);
+        let i = 0;
+        while i < dsts.length() {
+            let id = dsts[i];
+            if this.valid(id) {
+                this.slots[id].intState = 2;
+                this.slots[id].literalFresh = false;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn recordAddress(f: Function): Void {
+        let b = 0;
+        while b < f.blocks.length() {
+            let instructions = f.blocks[b].instrs;
+            let i = 0;
+            while i < instructions.length() {
+                let ins = instructions[i];
+                let marked = false;
+                switch ins {
+                    case.Arith(_, op, kind, dst, lhs, rhs):
+                    if op == ArithOp.Add && kind == NumKind.Int && this.valid(dst) && this.valid(lhs) &&
+                    this.valid(rhs) && this.isOffset(rhs) && lirTypeEq(f.locals[dst], LirType.I64) &&
+                    (this.slots[lhs].literalFresh || lirTypeEq(f.locals[lhs], LirType.Str)) {
+                        let slot = this.slots[dst];
+                        let bound = -1;
+                        if this.slots[lhs].literalFresh {
+                            bound = this.slots[lhs].literalBound;
+                        }
+                        if !slot.address || bound < slot.addressBound {
+                            slot.addressBound = bound;
+                        }
+                        slot.address = true;
+                        slot.addressFresh = true;
+                        marked = true;
+                    }
+                    pass;
+                    default: pass;
+                }
+                if !marked {
+                    let dsts: Array<Int> = [];
+                    instrDsts(ins, dsts);
+                    let j = 0;
+                    while j < dsts.length() {
+                        let id = dsts[j];
+                        if this.valid(id) && this.slots[id].address {
+                            this.slots[id].addressFresh = false;
+                        }
+                        j = j + 1;
+                    }
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+    }
+
+    fn collect(f: Function): Void {
+        let i = 0;
+        while i < f.locals.length() {
+            this.slots.push(new __LiteralSlot());
+            i = i + 1;
+        }
+        let b = 0;
+        while b < f.blocks.length() {
+            let instructions = f.blocks[b].instrs;
+            i = 0;
+            while i < instructions.length() {
+                this.collectWrites(instructions[i]);
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        this.recordAddress(f);
+    }
+}

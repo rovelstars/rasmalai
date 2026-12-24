@@ -19,8 +19,12 @@ import {
     instrDump,
     termDump
 } from "../lir/dump";
-import { StencilUse } from "./patch";
+import {
+    StencilProgram,
+    StencilUse
+} from "./patch";
 import { StencilOp } from "./stencils";
+import { __LiteralLayout } from "./literals";
 
 export class StencilLowerError {
     let functionName: String;
@@ -37,13 +41,13 @@ export class StencilLowerError {
 }
 
 // Accepts verified LIR with explicit ownership transitions and native symbol bindings.
-fn lowerStencilFunction(f: Function, module: Module, symbols: Map<String, Int>): Result<Array<StencilUse>, StencilLowerError> {
+fn lowerStencilFunction(f: Function, module: Module, symbols: Map<String, Int>): Result<StencilProgram, StencilLowerError> {
     let lower = new __StencilLower(f, module, symbols);
     lower.run();
     if lower.errors.length() != 0 {
         return Result.Err(lower.errors[0]);
     }
-    return Result.Ok(lower.code);
+    return Result.Ok(new StencilProgram(lower.code, lower.literals.data));
 }
 
 fn stencilFunctionIssues(f: Function, module: Module, symbols: Map<String, Int>): Array<StencilLowerError> {
@@ -100,6 +104,7 @@ class __StencilLower {
     let labels: Array<Int>;
     let jumps: Array<Int>;
     let frame: Int;
+    let literals: __LiteralLayout;
 
     init(f: Function, module: Module, symbols: Map<String, Int>) {
         this.f = f;
@@ -110,6 +115,7 @@ class __StencilLower {
         this.labels = [];
         this.jumps = [];
         this.frame = ((16 + f.locals.length() * 8 + 15) / 16) * 16 + 8;
+        this.literals = new __LiteralLayout();
     }
 
     fn emit(op: StencilOp, operands: Array<Int>): Void {
@@ -121,10 +127,14 @@ class __StencilLower {
     }
 
     fn local(id: Int): LirType {
-        if id < 0 || id >= this.f.locals.length() {
+        if id < 0 || id >= this.f.locals.length() || this.literals.isAddress(id) {
             return LirType.Void;
         }
-        return this.f.locals[id];
+        let ty = this.f.locals[id];
+        if lirTypeEq(ty, LirType.I64) && this.literals.hasLiteral(id) {
+            return LirType.Str;
+        }
+        return ty;
     }
 
     // All locals have eight-byte stack homes above two outgoing argument slots.
@@ -218,7 +228,13 @@ class __StencilLower {
             }
             this.putConstant(dst, 0);
             return "";
-            case.Str(_): return "Const.Str";
+            case.Str(text):
+            if !lirTypeEq(ty, LirType.Str) {
+                return "Const.StrType";
+            }
+            this.emit(StencilOp.LiteralAddressRax, [this.literals.intern(text).offset]);
+            this.store(dst);
+            return "";
         }
     }
 
@@ -247,6 +263,23 @@ class __StencilLower {
     }
 
     fn arithmetic(op: ArithOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): String {
+        if this.literals.isAddress(dst) {
+            if op != ArithOp.Add || kind != NumKind.Int || !lirTypeEq(this.local(lhs), LirType.Str) || !this.literals.isOffset(rhs) {
+                return "Arith.StringAddress";
+            }
+            if this.literals.isFreshLiteral(lhs) {
+                // The slot already holds the payload address, so the LIR header skip is a copy.
+                this.load(lhs, 0);
+                this.store(dst);
+            } else {
+                // A dynamic Str local holds a heap header; add the header skip for real.
+                this.load(lhs, 0);
+                this.load(rhs, 1);
+                this.emit(StencilOp.AddRaxRcx, []);
+                this.store(dst);
+            }
+            return "";
+        }
         let name = "Arith." + arithOpText(op);
         let ty = LirType.I64;
         switch kind {
@@ -333,6 +366,19 @@ class __StencilLower {
     }
 
     fn builtin(cd: CallData, name: String): String {
+        if name == "rnx_print_str" && cd.args.length() == 2 && cd.dsts.length() == 0 {
+            let length = this.literals.printLength(cd.args[0], cd.args[1]);
+            if length < 0 || !lirTypeEq(this.local(cd.args[1]), LirType.I64) {
+                return "Call.Builtin.rnx_print_str.Shape";
+            }
+            this.load(cd.args[0], 7);
+            if length <= 2147483647 {
+                this.emit(StencilOp.ArgRsiI32, [length]);
+            } else {
+                this.emit(StencilOp.ArgRsiI64, [length]);
+            }
+            return this.runtimeCall(name, "Call.Builtin.rnx_print_str", -1);
+        }
         if name == "rnx_print_i64" && cd.args.length() == 1 && cd.dsts.length() == 0 && __word(this.local(cd.args[0])) {
             this.load(cd.args[0], 7);
             return this.runtimeCall(name, "Call.Builtin." + name, -1);
@@ -540,6 +586,7 @@ class __StencilLower {
             this.error(-1, -1, "Function.Frame");
             return;
         }
+        this.literals.collect(this.f);
         this.emit(StencilOp.AllocFrame, [this.frame]);
         this.emit(StencilOp.ConstI32, [0]);
         let slot = 0;

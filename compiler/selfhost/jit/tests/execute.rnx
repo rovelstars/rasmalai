@@ -33,7 +33,7 @@ test fn stencilWriteProtectCallPatchAndClose() {
     if OS.platform() != "linux" || OS.arch() != "x86_64" {
         return;
     }
-    let page = new ExecStencilPage(1179140199);
+    let page = new ExecStencilPage();
     let ret = new StencilUse(StencilOp.Ret, []);
     assert(unsafe {
         page.call0().isErr()
@@ -57,6 +57,37 @@ test fn stencilWriteProtectCallPatchAndClose() {
         page.call0().isErr()
     }, "call after close");
     assert(page.install([ret]).isErr(), "closed ID cannot be installed again");
+}
+
+// Each page reserves its own monotonic fid, so two pages with different code
+// dispatch independently under interleaved invokes: the jit-level equivalent
+// of the runtime reserveTwoFidsInterleavedPages proof. Rebinding a live fid
+// to another mapping is impossible now that fids come from reserveFid only.
+test fn twoReservedPagesDispatchIndependently() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    let pageA = new ExecStencilPage();
+    let pageB = new ExecStencilPage();
+    assert(pageA.install([new StencilUse(StencilOp.ConstI32, [111]), new StencilUse(StencilOp.Ret, [])]).isOk(), "install page A");
+    assert(pageB.install([new StencilUse(StencilOp.ConstI32, [222]), new StencilUse(StencilOp.Ret, [])]).isOk(), "install page B");
+    assert(unsafe {
+        pageA.call0().unwrap()
+    } == 111, "page A yields 111");
+    assert(unsafe {
+        pageB.call0().unwrap()
+    } == 222, "page B yields 222");
+    assert(unsafe {
+        pageA.call0().unwrap()
+    } == 111, "page A yields 111 again");
+    assert(unsafe {
+        pageB.call0().unwrap()
+    } == 222, "page B yields 222 again");
+    assert(pageA.close().isOk(), "close page A");
+    assert(pageB.close().isOk(), "close page B");
+    assert(unsafe {
+        pageA.call0().isErr()
+    }, "closed page A dispatches nothing");
 }
 
 test fn pocketRejectsInvalidAllocationAndProtection() {

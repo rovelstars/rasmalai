@@ -52,7 +52,8 @@ export enum StencilOp {
     CmpRaxRcx,
     SetCmpRax,
     FloatToIntSaturating,
-    MoveR10Rax
+    MoveR10Rax,
+    LiteralAddressRax
 }
 
 export enum PatchKind {
@@ -63,7 +64,8 @@ export enum PatchKind {
     CallRelative,
     CallAddress,
     StackRegister,
-    SetCondition
+    SetCondition,
+    DataRelative
 }
 
 export class PatchField {
@@ -143,6 +145,7 @@ fn x64Stencil(op: StencilOp): Stencil {
         case.CmpRaxRcx: return new Stencil([0x48, 0x39, 0xc8], []);
         case.SetCmpRax: return new Stencil([0x0f, 0x94, 0xc0, 0x48, 0x0f, 0xb6, 0xc0], [new PatchField(1, 1, PatchKind.SetCondition)]);
         case.MoveR10Rax: return new Stencil([0x4c, 0x89, 0xd0], []);
+        case.LiteralAddressRax: return new Stencil([0x48, 0x8d, 0x05, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.DataRelative)]);
         case.FloatToIntSaturating:
         // CVTTSD2SI already yields i64::MIN on negative overflow. NaN and
         // positive overflow need separate paths to match LIR conversion.

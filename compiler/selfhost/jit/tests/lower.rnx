@@ -30,13 +30,13 @@ test fn lowerRejectsNamedInstructionsAndInvalidBranches() {
         let symbols = new Map<String, Int>();
         switch lowerStencilFunction(f, module, symbols) {
             case.Err(error):
-            assert(error.form == "Const.Str" && error.block == 0 && error.instruction == 0, "typed error location");
+            assert(error.form == "Branch.Target", "typed error location");
             pass;
             case.Ok(_): assert(false, "unsupported code cannot be installed");
             pass;
         }
     let issues = stencilFunctionIssues(f, module, symbols);
-    assert(issues.length() == 2 && issues[1].form == "Branch.Target", "invalid branch reported");
+    assert(issues.length() == 1 && issues[0].form == "Branch.Target", "invalid branch reported");
 }
 
 test fn lowerRunsLoopAndKeepsLocalsAcrossCalls() {
@@ -44,8 +44,8 @@ test fn lowerRunsLoopAndKeepsLocalsAcrossCalls() {
         return;
     }
     let module = new Module();
-    assert(runLowered(loopFixture(), module, new Map<String, Int>(), 1179140350) == 30, "rel32 forward and backward");
-    assert(runLowered(arrayFixture(), module, arraySymbols(), 1179140351) == 87, "spill survives runtime calls");
+    assert(runLowered(loopFixture(), module, new Map<String, Int>()) == 30, "rel32 forward and backward");
+    assert(runLowered(arrayFixture(), module, arraySymbols()) == 87, "spill survives runtime calls");
 }
 
 test fn lowerFloatToIntMatchesSaturation() {
@@ -54,9 +54,9 @@ test fn lowerFloatToIntMatchesSaturation() {
     }
     let module = new Module();
     let symbols = new Map<String, Int>();
-    assert(runLowered(floatFixture(19.75), module, symbols, 1179140352) == 19, "truncate");
-    assert(runLowered(floatFixture(Float.fromBits(0x7ff8000000000000)), module, symbols, 1179140353) == 0, "NaN");
-    assert(runLowered(floatFixture(Float.fromBits(0x7ff0000000000000)), module, symbols, 1179140354) == 9223372036854775807, "positive overflow");
+    assert(runLowered(floatFixture(19.75), module, symbols) == 19, "truncate");
+    assert(runLowered(floatFixture(Float.fromBits(0x7ff8000000000000)), module, symbols) == 0, "NaN");
+    assert(runLowered(floatFixture(Float.fromBits(0x7ff0000000000000)), module, symbols) == 9223372036854775807, "positive overflow");
     let minInt = -9223372036854775807 - 1;
-    assert(runLowered(floatFixture(Float.fromBits(-4503599627370496)), module, symbols, 1179140355) == minInt, "negative overflow");
+    assert(runLowered(floatFixture(Float.fromBits(-4503599627370496)), module, symbols) == minInt, "negative overflow");
 }

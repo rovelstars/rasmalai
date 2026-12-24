@@ -62,8 +62,32 @@ fn __release_object(code: Array<StencilUse>): Void {
     code.push(__call("rnx_release"));
 }
 
-fn __run(code: Array<StencilUse>, fid: Int): Int {
-    let page = new ExecStencilPage(fid);
+fn __pocketWarmSink(): Array<Int> {
+    static let sink: Array<Int> = [];
+    return sink;
+}
+
+// The reservation gate lazily allocates its tombstone array on the first
+// call0 of a process. Warm it once so the live-count balance asserts below
+// measure only the stencil's own runtime calls.
+fn __warmPocket(): Void {
+    let sink = __pocketWarmSink();
+    if sink.length() > 0 {
+        return;
+    }
+    let page = new ExecStencilPage();
+    assert(page.install([new StencilUse(StencilOp.ConstI32, [0]), new StencilUse(StencilOp.Ret, [])]).isOk(), "warm page installs");
+    let value = unsafe {
+        page.call0().unwrap()
+    };
+    assert(value == 0, "warm page yields zero");
+    assert(page.close().isOk(), "warm page closes");
+    sink.push(1);
+}
+
+fn __run(code: Array<StencilUse>): Int {
+    __warmPocket();
+    let page = new ExecStencilPage();
     assert(page.install(code).isOk(), "install runtime calls");
     let before = unsafe {
         rnx_debug_live_count()
@@ -103,7 +127,7 @@ fn callObjectAndArc(): Int {
     code.push(__fixed(StencilOp.StackArgRax));
     __release_object(code);
     __finish_allocation(code, 5);
-    return __run(code, 1179140300);
+    return __run(code);
 }
 
 fn callArrayPushGet(): Int {
@@ -131,7 +155,7 @@ fn callArrayPushGet(): Int {
         __arg(StencilOp.ArgRdxI32, 0),
         __call("rnx_release_array")];
         __finish_allocation(code, 5);
-        return __run(code, 1179140301);
+        return __run(code);
 }
 
 fn callPrintInt(): Int {
@@ -141,7 +165,7 @@ fn callPrintInt(): Int {
         __call("rnx_print_i64"),
         __arg(StencilOp.ConstI32, 0),
         __fixed(StencilOp.LeaveCallFrame),
-        __fixed(StencilOp.Ret)], 1179140302);
+        __fixed(StencilOp.Ret)]);
 }
 
 fn callGenRef(): Int {
@@ -176,5 +200,5 @@ fn callGenRef(): Int {
     code.push(__fixed(StencilOp.StackArgRax));
     __release_object(code);
     __finish_allocation(code, 5);
-    return __run(code, 1179140303);
+    return __run(code);
 }

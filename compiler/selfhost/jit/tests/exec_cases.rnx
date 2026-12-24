@@ -82,7 +82,7 @@ fn executeCases(): Array<Int> {
         let results: Array<Int> = [];
         let i = 0;
         while i < cases.length() {
-            let page = new ExecStencilPage(1179140200 + i);
+            let page = new ExecStencilPage();
             assert(page.install(cases[i]).isOk(), "install case");
             let first = unsafe {
                 page.call0().unwrap()

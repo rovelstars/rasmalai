@@ -17,6 +17,16 @@ export class StencilUse {
     }
 }
 
+export class StencilProgram {
+    let code: Array<StencilUse>;
+    let data: Array<Int>;
+
+    init(code: Array<StencilUse>, data: Array<Int>) {
+        this.code = code;
+        this.data = data;
+    }
+}
+
 fn __fits_signed(value: Int, width: Int): Bool {
     if width == 1 {
         return value >= -128 && value <= 127;
@@ -37,6 +47,7 @@ fn __valid_patch(field: PatchField, value: Int): Bool {
         case.CallAddress: return field.width == 8 && value > 0;
         case.StackRegister: return field.width == 1 && value >= 0x84 && value <= 0xbc && value % 8 == 4;
         case.SetCondition: return field.width == 1 && value >= 0x90 && value <= 0x9f;
+        case.DataRelative: return field.width == 4 && __fits_signed(value, 4);
     }
 }
 
@@ -102,6 +113,23 @@ fn stencilSequenceSize(sequence: Array<StencilUse>): Int {
 }
 
 fn composeStencilsAt(sequence: Array<StencilUse>, base: Int): Result<ByteBuffer, String> {
+    return composeStencilProgramAt(new StencilProgram(sequence, []), base);
+}
+
+fn __data_start(codeSize: Int, dataSize: Int): Int {
+    if dataSize == 0 {
+        return codeSize;
+    }
+    return ((codeSize + 7) / 8) * 8;
+}
+
+fn stencilProgramSize(program: StencilProgram): Int {
+    let dataSize = program.data.length();
+    return __data_start(stencilSequenceSize(program.code), dataSize) + dataSize;
+}
+
+fn composeStencilProgramAt(program: StencilProgram, base: Int): Result<ByteBuffer, String> {
+    let sequence = program.code;
     let offsets: Array<Int> = [];
     let templates: Array<Stencil> = [];
     let size = 0;
@@ -113,10 +141,12 @@ fn composeStencilsAt(sequence: Array<StencilUse>, base: Int): Result<ByteBuffer,
         size = size + stencil.bytes.length();
         i = i + 1;
     }
-    if base < 0 || base > 9223372036854775807 - size {
+    let dataStart = __data_start(size, program.data.length());
+    let totalSize = dataStart + program.data.length();
+    if base < 0 || base > 9223372036854775807 - totalSize {
         return Result.Err("invalid stencil load address");
     }
-    let out = ByteBuffer.allocate(size);
+    let out = ByteBuffer.allocate(totalSize);
     i = 0;
     while i < sequence.length() {
         let stencil = templates[i];
@@ -151,6 +181,12 @@ fn composeStencilsAt(sequence: Array<StencilUse>, base: Int): Result<ByteBuffer,
                 case.CallAddress: pass;
                 case.StackRegister: pass;
                 case.SetCondition: pass;
+                case.DataRelative:
+                if value < 0 || value >= program.data.length() {
+                    return Result.Err("literal offset is outside stencil data");
+                }
+                value = dataStart + value - (offsets[i] + field.offset + field.width);
+                pass;
             }
             resolved.push(value);
             j = j + 1;
@@ -159,6 +195,20 @@ fn composeStencilsAt(sequence: Array<StencilUse>, base: Int): Result<ByteBuffer,
             case.Err(error): return Result.Err(error);
             case.Ok(_): pass;
         }
+        i = i + 1;
+    }
+    i = size;
+    while i < dataStart {
+        out.writeUInt8(i, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < program.data.length() {
+        let byte = program.data[i];
+        if byte < 0 || byte > 255 {
+            return Result.Err("invalid stencil data byte");
+        }
+        out.writeUInt8(dataStart + i, byte);
         i = i + 1;
     }
     return Result.Ok(out);

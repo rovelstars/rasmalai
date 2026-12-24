@@ -1,0 +1,43 @@
+import { Map } from "@std/collections";
+import {
+    ArithOp,
+    Block,
+    CallData,
+    CallTarget,
+    Function,
+    Instr,
+    LirType,
+    Lit,
+    NumKind,
+    Terminator
+} from "../../lir/instr";
+import { Span } from "../../diagnostics/lib";
+import { ByteBuffer } from "@std/bytes";
+import { lowerFixture } from "./lower_cases";
+import { __runtime_symbol } from "./call_cases";
+
+fn stringFixture(text: String): Function {
+    let s = Span(0, 0);
+    let len = ByteBuffer.fromString(text).length();
+    let i64 = LirType.I64;
+    let body: Array<Instr> = [
+        Instr.Const(s, 0, Lit.Str("")),
+        Instr.Const(s, 1, Lit.Int(32)),
+        Instr.Const(s, 2, Lit.Int(0)),
+        Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 0, 1),
+        Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [3, 2])),
+        Instr.Const(s, 4, Lit.Str(text)),
+        Instr.Const(s, 5, Lit.Int(len)),
+        Instr.Arith(s, ArithOp.Add, NumKind.Int, 6, 4, 1),
+        Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [6, 5])),
+        Instr.Const(s, 4, Lit.Str(text)),
+        Instr.Arith(s, ArithOp.Add, NumKind.Int, 6, 4, 1),
+        Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [6, 5]))];
+        return lowerFixture("strings", [LirType.Str, i64, i64, i64, LirType.Str, i64, i64], [new Block(body, Terminator.Ret([2]))]);
+}
+
+fn stringSymbols(): Map<String, Int> {
+    let symbols = new Map<String, Int>();
+    symbols.set("runtime:rnx_print_str", __runtime_symbol("rnx_print_str"));
+    return symbols;
+}

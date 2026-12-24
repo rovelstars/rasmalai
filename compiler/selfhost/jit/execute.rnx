@@ -9,8 +9,9 @@ import {
 } from "../runtime/lib";
 import {
     StencilUse,
-    composeStencilsAt,
-    stencilSequenceSize
+    StencilProgram,
+    composeStencilProgramAt,
+    stencilProgramSize
 } from "./patch";
 
 export class ExecStencilPage {
@@ -18,28 +19,32 @@ export class ExecStencilPage {
     let __addr: Int;
     let __size: Int;
 
-    init(fid: Int) {
-        this.__fid = fid;
+    init() {
+        this.__fid = RtExecPocket.reserveFid();
         this.__addr = 0;
         this.__size = 0;
     }
 
     fn install(sequence: Array<StencilUse>): Result<Int, String> {
+        return this.installProgram(new StencilProgram(sequence, []));
+    }
+
+    fn installProgram(program: StencilProgram): Result<Int, String> {
         if OS.platform() != "linux" || OS.arch() != "x86_64" {
             return Result.Err("stencil execution requires Linux x86-64");
         }
-        if this.__size != 0 || this.__fid <= 0 || this.__fid > 4294967295 {
+        if this.__size != 0 || this.__fid > 4294967295 {
             return Result.Err("stencil page requires a fresh reserved closure ID");
         }
-        let size = stencilSequenceSize(sequence);
-        if size == 0 {
+        if program.code.length() == 0 {
             return Result.Err("empty stencil program");
         }
+        let size = stencilProgramSize(program);
         let addr = __rnx_exec_alloc_rw(size);
         if addr == 0 {
             return Result.Err("stencil page allocation failed");
         }
-        switch composeStencilsAt(sequence, addr) {
+        switch composeStencilProgramAt(program, addr) {
             case.Err(message):
             __rnx_exec_free(addr, size);
             return Result.Err(message);
@@ -56,10 +61,17 @@ export class ExecStencilPage {
     }
 
     fn replace(sequence: Array<StencilUse>): Result<Int, String> {
+        return this.replaceProgram(new StencilProgram(sequence, []));
+    }
+
+    fn replaceProgram(program: StencilProgram): Result<Int, String> {
         if this.__addr == 0 {
             return Result.Err("stencil page is not installed");
         }
-        switch composeStencilsAt(sequence, this.__addr) {
+        if program.code.length() == 0 {
+            return Result.Err("empty stencil program");
+        }
+        switch composeStencilProgramAt(program, this.__addr) {
             case.Err(message): return Result.Err(message);
             case.Ok(bytes):
             if bytes.length() != this.__size {
@@ -78,8 +90,9 @@ export class ExecStencilPage {
         }
     }
 
-    // Code must obey the no-argument C ABI. The dispatcher caches addresses
-    // by fid, so reserve a fresh ID for each mapping and serialize page access.
+    // Code must obey the no-argument C ABI. Each page reserves its own
+    // monotonic fid at creation and retires it on close, so no other page
+    // can ever dispatch this mapping and a closed page dispatches nothing.
     unsafe fn call0(): Result<Int, String> {
         if this.__addr == 0 {
             return Result.Err("stencil page is not installed");
@@ -91,6 +104,7 @@ export class ExecStencilPage {
         if this.__addr == 0 {
             return Result.Err("stencil page is not installed");
         }
+        RtExecPocket.retireFid(this.__fid);
         __rnx_exec_free(this.__addr, this.__size);
         this.__addr = 0;
         return Result.Ok(this.__size);
