@@ -1,0 +1,98 @@
+module
+class 0 name=Probe struct=false tparams=[] fields=[id:i64:false:Probe] field_index={id=0} methods={} deinit=-1 dtor=0 ifaces=[] parent=-1
+interface 0 name=Factory tparams=[] methods=[make:()->obj:Probe:false] method_index={make=0}
+class 1 name=AlphaFactory struct=false tparams=[] fields=[] field_index={} methods={make=2:false:AlphaFactory} deinit=-1 dtor=-1 ifaces=[0] parent=-1
+class 2 name=BetaFactory struct=false tparams=[] fields=[] field_index={} methods={make=3:false:BetaFactory} deinit=-1 dtor=-1 ifaces=[0] parent=-1
+fn 0 name=dropProbe params=[obj:Probe] sig_params=[obj:Probe] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe,i64,i64,i64]
+ block 0:
+  GetField span=0..0 dst=%1 obj=%0 field=0
+  StaticLoad span=0..0 dst=%2 slot=0
+  Const span=0..0 dst=%3 lit=Int(10)
+  Arith span=0..0 op=Mul kind=Int dst=%2 lhs=%2 rhs=%3
+  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%2 rhs=%1
+  StaticStore span=0..0 slot=0 src=%2
+  term Ret []
+fn 1 name=makeProbe params=[i64] sig_params=[i64] ret=obj:Probe throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,obj:Probe]
+ block 0:
+  ObjNew span=0..0 dst=%1 class=0 size=24
+  SetField span=0..0 obj=%1 field=0 value=%0
+  term Ret [%1]
+fn 2 name=AlphaFactory.make params=[obj:AlphaFactory] sig_params=[obj:AlphaFactory] ret=obj:Probe throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:AlphaFactory,obj:Probe,i64]
+ block 0:
+  Const span=0..0 dst=%2 lit=Int(7)
+  ObjNew span=0..0 dst=%1 class=0 size=24
+  SetField span=0..0 obj=%1 field=0 value=%2
+  term Ret [%1]
+fn 3 name=BetaFactory.make params=[obj:BetaFactory] sig_params=[obj:BetaFactory] ret=obj:Probe throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:BetaFactory,obj:Probe,i64]
+ block 0:
+  Const span=0..0 dst=%2 lit=Int(8)
+  ObjNew span=0..0 dst=%1 class=0 size=24
+  SetField span=0..0 obj=%1 field=0 value=%2
+  term Ret [%1]
+fn 4 name=run params=[bool] sig_params=[bool] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[bool,obj:AlphaFactory,obj:Factory,obj:BetaFactory,i64,obj:Probe,obj:Probe,str,i64,obj:Probe]
+ block 0:
+  term BrIf span=0..0 cond=%0 then=1 else=2
+ block 1:
+  ObjNew span=0..0 dst=%1 class=1 size=16
+  Copy span=0..0 dst=%2 src=%1
+  term Br 3
+ block 2:
+  ObjNew span=0..0 dst=%3 class=2 size=16
+  Copy span=0..0 dst=%2 src=%3
+  term Br 3
+ block 3:
+  Call span=0..0 dsts=[%4] err=- target=Builtin(__rnx_obj_class) args=[%2]
+  term Switch span=0..0 scrut=%4 cases=[Int(2)->4,Int(3)->5] default=6
+ block 4:
+  Call span=0..0 dsts=[%6] err=- target=Method(1,2) args=[%2]
+  Copy span=0..0 dst=%5 src=%6
+  term Br 7
+ block 5:
+  Call span=0..0 dsts=[%9] err=- target=Method(2,3) args=[%2]
+  Copy span=0..0 dst=%5 src=%9
+  term Br 7
+ block 6:
+  Const span=0..0 dst=%7 lit=Str("dead object")
+  RunDefers span=0..0 keep=0
+  term Throw span=0..0 src=%7 catch=-
+ block 7:
+  GetField span=0..0 dst=%8 obj=%5 field=0
+  Release span=0..0 obj=%5 local=false
+  Release span=0..0 obj=%2 local=false
+  term Ret [%8]
+fn 5 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[bool,i64,i64,str,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Bool(true)
+  Call span=0..0 dsts=[%1] err=- target=Fn(4) args=[%0]
+  Const span=0..0 dst=%2 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%1]
+  Const span=0..0 dst=%3 lit=Str("\n")
+  Const span=0..0 dst=%4 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%5 lhs=%3 rhs=%4
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%5,%2]
+  Const span=0..0 dst=%0 lit=Bool(false)
+  Call span=0..0 dsts=[%1] err=- target=Fn(4) args=[%0]
+  Const span=0..0 dst=%2 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%1]
+  Const span=0..0 dst=%3 lit=Str("\n")
+  Const span=0..0 dst=%4 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%5 lhs=%3 rhs=%4
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%5,%2]
+  StaticLoad span=0..0 dst=%1 slot=0
+  Const span=0..0 dst=%2 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%1]
+  Const span=0..0 dst=%3 lit=Str("\n")
+  Const span=0..0 dst=%4 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%5 lhs=%3 rhs=%4
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%5,%2]
+  Const span=0..0 dst=%6 lit=Int(0)
+  term Ret [%6]
+class_index={Probe=0,AlphaFactory=1,BetaFactory=2}
+interface_index={Factory=0}
+enum_index={}
+fn_index={Main=5}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[i64]
+end

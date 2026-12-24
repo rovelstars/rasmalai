@@ -1,0 +1,76 @@
+module
+interface 0 name=Namer tparams=[] methods=[name:()->str:false] method_index={name=0}
+class 0 name=Alpha struct=false tparams=[] fields=[] field_index={} methods={name=0:false:Alpha} deinit=-1 dtor=-1 ifaces=[0] parent=-1
+class 1 name=Beta struct=false tparams=[] fields=[] field_index={} methods={name=1:false:Beta} deinit=-1 dtor=-1 ifaces=[0] parent=-1
+fn 0 name=Alpha.name params=[obj:Alpha] sig_params=[obj:Alpha] ret=str throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Alpha,str]
+ block 0:
+  Const span=0..0 dst=%1 lit=Str("alpha")
+  term Ret [%1]
+fn 1 name=Beta.name params=[obj:Beta] sig_params=[obj:Beta] ret=str throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Beta,str]
+ block 0:
+  Const span=0..0 dst=%1 lit=Str("beta!")
+  term Ret [%1]
+fn 2 name=pick params=[bool] sig_params=[bool] ret=str throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[bool,obj:Alpha,obj:Namer,obj:Beta,i64,str,str,str]
+ block 0:
+  term BrIf span=0..0 cond=%0 then=1 else=2
+ block 1:
+  ObjNew span=0..0 dst=%1 class=0 size=16
+  Copy span=0..0 dst=%2 src=%1
+  term Br 3
+ block 2:
+  ObjNew span=0..0 dst=%3 class=1 size=16
+  Copy span=0..0 dst=%2 src=%3
+  term Br 3
+ block 3:
+  Call span=0..0 dsts=[%4] err=- target=Builtin(__rnx_obj_class) args=[%2]
+  term Switch span=0..0 scrut=%4 cases=[Int(1)->4,Int(2)->5] default=6
+ block 4:
+  Call span=0..0 dsts=[%5] err=- target=Method(0,0) args=[%2]
+  term Br 7
+ block 5:
+  Call span=0..0 dsts=[%5] err=- target=Method(1,1) args=[%2]
+  term Br 7
+ block 6:
+  Const span=0..0 dst=%6 lit=Str("dead object")
+  RunDefers span=0..0 keep=0
+  term Throw span=0..0 src=%6 catch=-
+ block 7:
+  Release span=0..0 obj=%2 local=false
+  term Ret [%5]
+fn 3 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[bool,str,i64,i64,str,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Bool(true)
+  Call span=0..0 dsts=[%1] err=- target=Fn(2) args=[%0]
+  Call span=0..0 dsts=[2] err=- target=Builtin(rnx_string_len) args=[%1]
+  Const span=0..0 dst=%4 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%3 lhs=%1 rhs=%4
+  Const span=0..0 dst=%5 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%3,%2]
+  Const span=0..0 dst=%6 lit=Str("\n")
+  Const span=0..0 dst=%3 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%3 lhs=%6 rhs=%3
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%3,%5]
+  Release span=0..0 obj=%1 local=false
+  Const span=0..0 dst=%0 lit=Bool(false)
+  Call span=0..0 dsts=[%1] err=- target=Fn(2) args=[%0]
+  Call span=0..0 dsts=[2] err=- target=Builtin(rnx_string_len) args=[%1]
+  Const span=0..0 dst=%4 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%3 lhs=%1 rhs=%4
+  Const span=0..0 dst=%5 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%3,%2]
+  Const span=0..0 dst=%6 lit=Str("\n")
+  Const span=0..0 dst=%3 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%3 lhs=%6 rhs=%3
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%3,%5]
+  Release span=0..0 obj=%1 local=false
+  Const span=0..0 dst=%7 lit=Int(0)
+  term Ret [%7]
+class_index={Alpha=0,Beta=1}
+interface_index={Namer=0}
+enum_index={}
+fn_index={Main=3}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

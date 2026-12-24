@@ -724,6 +724,22 @@ fn hasStringArrayLocal(f: Function): Bool {
     return false;
 }
 
+fn isObjLocal(f: Function, slot: Int): Bool {
+    let ty = localTy(f, slot);
+    return ty != null && lirTypeTag(ty as LirType) == TAG_OBJ;
+}
+
+fn hasObjLocals(m: Module): Bool {
+    for f in m.functions {
+        for ty in f.locals {
+            if lirTypeTag(ty) == TAG_OBJ {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn closureLocal(f: Function, slot: Int): Bool {
     let ty = localTy(f, slot);
     return ty != null && lirTypeTag(ty as LirType) == TAG_CLOSURE;
@@ -789,6 +805,9 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
             return "";
         }
         if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_CLOSURE && lirTypeEq(dt as LirType, st as LirType) {
+            return "";
+        }
+        if !inDefer && dt != null && st != null && lirTypeTag(dt as LirType) == TAG_OBJ && lirTypeTag(st as LirType) == TAG_OBJ {
             return "";
         }
         if dt != null && st != null && isHeapTy(dt as LirType) {
@@ -1027,8 +1046,11 @@ fn classifyInstr(f: Function, ins: Instr, inDefer: Bool): String {
         return "Retain in fn " + f.name;
         case.Release(_, _, _):
         return "";
-        case.ReleaseAs(_, _, _, _):
-        return "ReleaseAs in fn " + f.name;
+        case.ReleaseAs(_, obj, _, local):
+        if local || !isObjLocal(f, obj) {
+            return "ReleaseAs in fn " + f.name;
+        }
+        return "";
         case.Defer(_, body):
         let bi = 0;
         while bi < body.length() {
@@ -1133,7 +1155,7 @@ fn classifyModuleShape(m: Module): String {
 
 fn classifyModule(m: Module): String {
     let reason = classifyModuleShape(m);
-    if reason.length() != 0 || (!hasArrayLocals(m) && !hasClosureLocals(m)) {
+    if reason.length() != 0 || (!hasArrayLocals(m) && !hasClosureLocals(m) && !hasObjLocals(m)) {
         return reason;
     }
     return emitEntryModule(m, m.functions[0].name).error;
@@ -1181,7 +1203,7 @@ fn attemptStagedBuild(entryPath: String, entryName: String, archivePath: String,
     }
     let emitted = emitEntryModule(module, entryName);
     if !emitted.ok {
-        if hasArrayLocals(module) || hasClosureLocals(module) {
+        if hasArrayLocals(module) || hasClosureLocals(module) || hasObjLocals(module) {
             return notAttempted();
         }
         let errText = emitted.error;

@@ -1,0 +1,78 @@
+module
+interface 0 name=Scorer tparams=[] methods=[score:()->i64:false] method_index={score=0}
+class 0 name=Alpha struct=false tparams=[] fields=[base:i64:false:Alpha] field_index={base=0} methods={score=0:false:Alpha} deinit=-1 dtor=-1 ifaces=[0] parent=-1
+class 1 name=Beta struct=false tparams=[] fields=[base:i64:false:Beta] field_index={base=0} methods={score=1:false:Beta} deinit=-1 dtor=-1 ifaces=[0] parent=-1
+fn 0 name=Alpha.score params=[obj:Alpha] sig_params=[obj:Alpha] ret=i64 throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Alpha,i64,i64]
+ block 0:
+  GetField span=0..0 dst=%1 obj=%0 field=0
+  Const span=0..0 dst=%2 lit=Int(1)
+  Arith span=0..0 op=Add kind=Int dst=%1 lhs=%1 rhs=%2
+  term Ret [%1]
+fn 1 name=Beta.score params=[obj:Beta] sig_params=[obj:Beta] ret=i64 throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Beta,i64,i64]
+ block 0:
+  GetField span=0..0 dst=%1 obj=%0 field=0
+  Const span=0..0 dst=%2 lit=Int(100)
+  Arith span=0..0 op=Add kind=Int dst=%1 lhs=%1 rhs=%2
+  term Ret [%1]
+fn 2 name=pick params=[bool] sig_params=[bool] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[bool,obj:Alpha,obj:Scorer,obj:Beta,i64,i64,str,i64,i64]
+ block 0:
+  term BrIf span=0..0 cond=%0 then=1 else=2
+ block 1:
+  Const span=0..0 dst=%8 lit=Int(10)
+  ObjNew span=0..0 dst=%1 class=0 size=24
+  SetField span=0..0 obj=%1 field=0 value=%8
+  Copy span=0..0 dst=%2 src=%1
+  term Br 3
+ block 2:
+  Const span=0..0 dst=%8 lit=Int(10)
+  ObjNew span=0..0 dst=%3 class=1 size=24
+  SetField span=0..0 obj=%3 field=0 value=%8
+  Copy span=0..0 dst=%2 src=%3
+  term Br 3
+ block 3:
+  Call span=0..0 dsts=[%4] err=- target=Builtin(__rnx_obj_class) args=[%2]
+  term Switch span=0..0 scrut=%4 cases=[Int(1)->4,Int(2)->5] default=6
+ block 4:
+  Call span=0..0 dsts=[%7] err=- target=Method(0,0) args=[%2]
+  Copy span=0..0 dst=%5 src=%7
+  term Br 7
+ block 5:
+  Call span=0..0 dsts=[%7] err=- target=Method(1,1) args=[%2]
+  Copy span=0..0 dst=%5 src=%7
+  term Br 7
+ block 6:
+  Const span=0..0 dst=%6 lit=Str("dead object")
+  RunDefers span=0..0 keep=0
+  term Throw span=0..0 src=%6 catch=-
+ block 7:
+  Release span=0..0 obj=%2 local=false
+  term Ret [%5]
+fn 3 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[bool,i64,i64,str,i64,i64,i64]
+ block 0:
+  Const span=0..0 dst=%0 lit=Bool(true)
+  Call span=0..0 dsts=[%1] err=- target=Fn(2) args=[%0]
+  Const span=0..0 dst=%2 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%1]
+  Const span=0..0 dst=%3 lit=Str("\n")
+  Const span=0..0 dst=%4 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%5 lhs=%3 rhs=%4
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%5,%2]
+  Const span=0..0 dst=%0 lit=Bool(false)
+  Call span=0..0 dsts=[%1] err=- target=Fn(2) args=[%0]
+  Const span=0..0 dst=%2 lit=Int(1)
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%1]
+  Const span=0..0 dst=%3 lit=Str("\n")
+  Const span=0..0 dst=%4 lit=Int(32)
+  Arith span=0..0 op=Add kind=Int dst=%5 lhs=%3 rhs=%4
+  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%5,%2]
+  Const span=0..0 dst=%6 lit=Int(0)
+  term Ret [%6]
+class_index={Alpha=0,Beta=1}
+interface_index={Scorer=0}
+enum_index={}
+fn_index={Main=3}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

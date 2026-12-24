@@ -1,0 +1,34 @@
+interface Scorer {
+    fn score(): Int;
+}
+
+class Alpha : Scorer {
+    let base: Int;
+    init(base: Int) {
+        this.base = base;
+    }
+    fn score(): Int {
+        return this.base + 1;
+    }
+}
+
+class Beta : Scorer {
+    let base: Int;
+    init(base: Int) {
+        this.base = base;
+    }
+    fn score(): Int {
+        return this.base + 100;
+    }
+}
+
+fn pick(which: Bool): Int {
+    let s: Scorer = which ? new Alpha(10) : new Beta(10);
+    return s.score();
+}
+
+fn Main(): Int {
+    println!(pick(true));
+    println!(pick(false));
+    return 0;
+}

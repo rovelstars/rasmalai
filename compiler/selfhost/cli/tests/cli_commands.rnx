@@ -550,6 +550,26 @@ test fn spawnObjCaptureKeepsCore1Seam() {
     assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "object capture request keeps codegen shape");
 }
 
+test fn spawnDispatchReachesLink() {
+    let dir = scratchDir("spawndispatch");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "interface Scorer \{\n    fn score(): Int;\n}\nclass Alpha : Scorer \{\n    let base: Int;\n    init(base: Int) \{\n        this.base = base;\n    }\n    fn score(): Int \{\n        return this.base + 1;\n    }\n}\nclass Beta : Scorer \{\n    let base: Int;\n    init(base: Int) \{\n        this.base = base;\n    }\n    fn score(): Int \{\n        return this.base + 100;\n    }\n}\nfn pick(s: Scorer): Int \{\n    return s.score();\n}\nfn Main(): Int \{\n    let a: Scorer = new Alpha(10);\n    let b: Scorer = new Beta(10);\n    return pick(a) + pick(b);\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "dispatch reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "dispatch build emits no seam request");
+}
+
+test fn spawnDynKeepsCore1Seam() {
+    let dir = scratchDir("spawndyn");
+    writeProtected(dir + "/Project.config", demoConfig());
+    writeText(dir + "/src/main.rnx", "class Alpha \{\n    let base: Int;\n    init(base: Int) \{\n        this.base = base;\n    }\n    fn score(): Int \{\n        return this.base + 1;\n    }\n}\nfn Main(): Int \{\n    let v: Any = new Alpha(10);\n    return v.score();\n}\n");
+    let reqPath = dir + "/request.txt";
+    let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
+    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "Dyn keeps seam: " + out.code.toString() + " " + out.stderr);
+    assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "Dyn request keeps codegen shape");
+}
+
 test fn spawnNestedArrayKeepsCore1Seam() {
     let dir = scratchDir("spawnnestedarray");
     writeProtected(dir + "/Project.config", demoConfig());

@@ -1,0 +1,46 @@
+fn counter(n: Int): Int {
+    static let count: Int = 0;
+    if n != 0 {
+        count = count * 10 + n;
+    }
+    return count;
+}
+
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        counter(this.id);
+    }
+}
+
+interface Factory {
+    fn make(): Probe;
+}
+
+class AlphaFactory : Factory {
+    fn make(): Probe {
+        return new Probe(7);
+    }
+}
+
+class BetaFactory : Factory {
+    fn make(): Probe {
+        return new Probe(8);
+    }
+}
+
+fn run(which: Bool): Int {
+    let f: Factory = which ? new AlphaFactory() : new BetaFactory();
+    let p = f.make();
+    return p.id;
+}
+
+fn Main(): Int {
+    println!(run(true));
+    println!(run(false));
+    println!(counter(0));
+    return 0;
+}

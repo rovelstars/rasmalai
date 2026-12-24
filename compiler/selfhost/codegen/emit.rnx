@@ -532,6 +532,9 @@ class Emitter {
             if name == "__rnx_any_unbox_heap" {
                 symbol = "rnx_any_unbox_heap";
             }
+            if name == "__rnx_obj_class" {
+                symbol = "rnx_obj_class";
+            }
             this.emitCalleeCall(f, symbol, cd.args, [], TAG_VOID, dst);
             pass;
             case.Value(v):
@@ -656,6 +659,24 @@ class Emitter {
             return false;
         }
         return true;
+    }
+
+    fn slotHasWrite(f: Function, slotId: Int): Bool {
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[ii], dsts);
+                if containsInt(dsts, slotId) {
+                    return true;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        return false;
     }
 
     fn emitClosureNew(f: Function, dst: Int, func: Int, captures: Array<Int>, decayThis: Bool): Void {
@@ -1181,7 +1202,11 @@ class Emitter {
             }
             pass;
             case.ReleaseAs(span, obj, klass, local):
-            this.deferInstr("ReleaseAs", "M", "ARC ownership dispatch is tranche 2");
+            if !local && (this.ownsObjectLocal(obj) || this.slotHasWrite(f, obj)) {
+                this.releaseObjectLocal(obj);
+            } else {
+                this.deferInstr("ReleaseAs", "M", "release-as requires an owned slot and local=false");
+            }
             pass;
             case.Defer(span, body):
             this.line("    mov rdi, " + this.deferId.toString());
@@ -2720,12 +2745,165 @@ class Emitter {
                                     anyCopies = true;
                                 } else if castMoves[src] {
                                     plans[bi][ii] = this.planObjectMove(f, bi, ii, dst, src, true);
+                                    if plans[bi][ii] == ARC_NONE && copies[src] {
+                                        let defs = 0;
+                                        let pairBack = false;
+                                        let db = 0;
+                                        while db < f.blocks.length() {
+                                            let dinstrs = f.blocks[db].instrs;
+                                            let di2 = 0;
+                                            while di2 < dinstrs.length() {
+                                                let ddsts: Array<Int> = [];
+                                                instrDsts(dinstrs[di2], ddsts);
+                                                if containsInt(ddsts, dst) {
+                                                    defs = defs + 1;
+                                                }
+                                                switch dinstrs[di2] {
+                                                    case.Copy(_, pdst, psrc):
+                                                    if pdst == src && psrc == dst {
+                                                        pairBack = true;
+                                                    }
+                                                    pass;
+                                                    default: pass;
+                                                }
+                                                di2 = di2 + 1;
+                                            }
+                                            db = db + 1;
+                                        }
+                                        let ifaceDst = !this.m.classIndex.has(objNameOf(this.localTy(f, dst)));
+                                        if (defs == 1 || this.ownsObjectLocal(dst) || copies[dst]) && (ifaceDst || pairBack) {
+                                            plans[bi][ii] = ARC_RETAIN_COPY;
+                                        }
+                                    }
                                     if plans[bi][ii] != ARC_NONE {
                                         sources[src] = true;
                                         changed = changed || !copies[dst] || !castMoves[dst];
                                         copies[dst] = true;
                                         castMoves[dst] = true;
                                         anyCopies = true;
+                                    }
+                                } else if param {
+                                    let hasRestore = false;
+                                    let rb = 0;
+                                    while rb < f.blocks.length() && !hasRestore {
+                                        let rinstrs = f.blocks[rb].instrs;
+                                        let ri = 0;
+                                        while ri < rinstrs.length() && !hasRestore {
+                                            switch rinstrs[ri] {
+                                                case.Copy(_, rdst, rsrc):
+                                                hasRestore = rdst == src && rsrc == dst;
+                                                pass;
+                                                default: pass;
+                                            }
+                                            ri = ri + 1;
+                                        }
+                                        rb = rb + 1;
+                                    }
+                                    let fsite = hasRestore? this.objectCopySite(f, bi, ii, dst, false): -1;
+                                    if fsite >= 0 {
+                                        let ffacts = this.arcFacts as ReleaseOldRes;
+                                        plans[bi][ii] = ffacts.siteSafe[fsite]? ARC_OVERWRITE: ARC_MOVE;
+                                        sources[src] = true;
+                                        changed = changed || !copies[dst] || !castMoves[dst];
+                                        copies[dst] = true;
+                                        castMoves[dst] = true;
+                                        anyCopies = true;
+                                    }
+                                } else if copies[src] {
+                                    let pairBack2 = false;
+                                    let pb = 0;
+                                    while pb < f.blocks.length() && !pairBack2 {
+                                        let pinstrs = f.blocks[pb].instrs;
+                                        let pi = 0;
+                                        while pi < pinstrs.length() && !pairBack2 {
+                                            switch pinstrs[pi] {
+                                                case.Copy(_, pdst, psrc):
+                                                pairBack2 = pdst == src && psrc == dst;
+                                                pass;
+                                                default: pass;
+                                            }
+                                            pi = pi + 1;
+                                        }
+                                        pb = pb + 1;
+                                    }
+                                    let ifaceDst2 = !this.m.classIndex.has(objNameOf(this.localTy(f, dst)));
+                                    let fsite = (ifaceDst2 || pairBack2)? this.objectCopySite(f, bi, ii, dst, false): -1;
+                                    if fsite >= 0 {
+                                        let ffacts = this.arcFacts as ReleaseOldRes;
+                                        plans[bi][ii] = ffacts.siteSafe[fsite]? ARC_OVERWRITE: ARC_MOVE;
+                                        sources[src] = true;
+                                        changed = changed || !copies[dst] || !castMoves[dst];
+                                        copies[dst] = true;
+                                        castMoves[dst] = true;
+                                        anyCopies = true;
+                                    } else {
+                                        let defs = 0;
+                                        let pairBack = false;
+                                        let db = 0;
+                                        while db < f.blocks.length() {
+                                            let dinstrs = f.blocks[db].instrs;
+                                            let di2 = 0;
+                                            while di2 < dinstrs.length() {
+                                                let ddsts: Array<Int> = [];
+                                                instrDsts(dinstrs[di2], ddsts);
+                                                if containsInt(ddsts, dst) {
+                                                    defs = defs + 1;
+                                                }
+                                                switch dinstrs[di2] {
+                                                    case.Copy(_, pdst, psrc):
+                                                    if pdst == src && psrc == dst {
+                                                        pairBack = true;
+                                                    }
+                                                    pass;
+                                                    default: pass;
+                                                }
+                                                di2 = di2 + 1;
+                                            }
+                                            db = db + 1;
+                                        }
+                                        let ifaceDst = !this.m.classIndex.has(objNameOf(this.localTy(f, dst)));
+                                        if (defs == 1 || this.ownsObjectLocal(dst) || copies[dst]) && (ifaceDst || pairBack) {
+                                            plans[bi][ii] = ARC_RETAIN_COPY;
+                                            sources[src] = true;
+                                            changed = changed || !copies[dst];
+                                            copies[dst] = true;
+                                            anyCopies = true;
+                                        }
+                                    }
+                                } else if ii > 0 {
+                                    let freshObj = false;
+                                    let j = ii - 1;
+                                    let scanning = true;
+                                    while j >= 0 && scanning {
+                                        switch instrs[j] {
+                                            case.ObjNew(_, ndst, _, _):
+                                            freshObj = ndst == src;
+                                            scanning = false;
+                                            pass;
+                                            case.SetField(_, sobj, _, _):
+                                            scanning = sobj == src;
+                                            pass;
+                                            default:
+                                            let jreads: Array<Int> = [];
+                                            instrReads(instrs[j], jreads);
+                                            scanning = !containsInt(jreads, src);
+                                            pass;
+                                        }
+                                        j = j - 1;
+                                    }
+                                    if freshObj {
+                                        let osite = this.objectCopySite(f, bi, ii, dst, false);
+                                        if osite >= 0 {
+                                            let ofacts = this.arcFacts as ReleaseOldRes;
+                                            plans[bi][ii] = ofacts.siteSafe[osite]? ARC_OVERWRITE: ARC_MOVE;
+                                        }
+                                        if plans[bi][ii] != ARC_NONE {
+                                            sources[src] = true;
+                                            changed = changed || !copies[dst] || !castMoves[dst];
+                                            copies[dst] = true;
+                                            castMoves[dst] = true;
+                                            anyCopies = true;
+                                        }
                                     }
                                 }
                             }
@@ -2734,6 +2912,15 @@ class Emitter {
                             !borrowedCopies[dst] && (param || borrowedCopies[src] || castBorrows[src]) {
                                 borrowedCopies[dst] = true;
                                 changed = true;
+                            }
+                        }
+                        if dst != src && dst < f.params.length() && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ && plans[bi][ii] == ARC_NONE && castMoves[src] {
+                            let fsite = this.objectCopySite(f, bi, ii, dst, false);
+                            if fsite >= 0 {
+                                let ffacts = this.arcFacts as ReleaseOldRes;
+                                plans[bi][ii] = ffacts.siteSafe[fsite]? ARC_OVERWRITE: ARC_MOVE;
+                                sources[src] = true;
+                                anyCopies = true;
                             }
                         }
                         pass;
@@ -2867,7 +3054,7 @@ class Emitter {
                             pass;
                         }
                         let copyWrite = arc == ARC_RETAIN_COPY || arc == ARC_RETAIN_OVERWRITE || arc == ARC_BORROW_CAST;
-                        if dst < f.params.length() || (!freshWrite && !copyWrite) {
+                        if (dst < f.params.length() && !freshWrite) || (!freshWrite && !copyWrite) {
                             this.deferInstr("Copy", "M", "retaining copy requires direct locals with tracked writes");
                             return;
                         }
@@ -3495,7 +3682,18 @@ class Emitter {
             }
             let param = callee.params[ai - 1];
             let name = objNameOf(ty);
-            if lirTypeTag(param) != TAG_OBJ || objNameOf(param) != name || !this.m.classIndex.has(name) {
+            let ifaceReceiver = false;
+            if ai == 1 && lirTypeTag(param) == TAG_OBJ && !this.m.classIndex.has(name) {
+                switch cd.target {
+                    case.Method(klass, _):
+                    if klass >= 0 && klass < this.m.classes.length() && (this.m.interfaceIndex.has(name) || this.m.classes[klass].ifaces.length() > 0) {
+                        ifaceReceiver = true;
+                    }
+                    pass;
+                    default: pass;
+                }
+            }
+            if lirTypeTag(param) != TAG_OBJ || (objNameOf(param) != name && !ifaceReceiver) || (!this.m.classIndex.has(name) && !ifaceReceiver) {
                 this.deferInstr("Call(checked object argument)", "M", "requires a matching concrete object parameter");
                 return;
             }

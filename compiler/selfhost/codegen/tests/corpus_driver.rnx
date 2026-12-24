@@ -387,7 +387,11 @@ test fn corpusEmitsAllCases() {
         "closure_str_capture",
         "closure_arg",
         "closure_return",
-        "closure_param_return"];
+        "closure_param_return",
+        "dispatch_scalar",
+        "dispatch_str",
+        "dispatch_obj_result",
+        "dispatch_checked"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

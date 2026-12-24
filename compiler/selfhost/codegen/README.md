@@ -166,7 +166,9 @@ landed is a loud `E108` naming the instruction and its class.
 | StaticLoad/StaticStore | T | landed (per-module cells) |
 | Call Fn, Call Method, Call Builtin (plain symbol) | T/R | landed for non-throwing calls with at most one dst; fresh direct object results can move or be discarded |
 | Call throwing Fn/Method | M | landed for plain single-slot values and fresh object results, with `BrErr` routing, including escaping `Throw` catch edges |
-| Call Value, Call Dyn, Call Foreign | M/H | deferred |
+| Call Value | M | landed via `rnx_closure_invoke_many` (tranche 5) |
+| Call Dyn | M | deferred (Any receivers only; LLVM rejects Dyn outright) |
+| Call Foreign | M/H | deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range/Vec params and returns | H | deferred |
 | Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots and proven discards, `ReleaseField` for concrete object fields in their registered destructors; general ARC dispatch deferred |
@@ -273,6 +275,20 @@ value as uncaught instead of reaching the handler), generic
 closures, and closures in defer bodies. Closure arguments borrow
 like array arguments; closure results and returns follow the fresh
 move/discard and terminal-retain rules above.
+
+Interface dispatch needs no vtable: the builder lowers a call on
+an interface-typed receiver to `__rnx_obj_class` (mapped to the
+runtime `rnx_obj_class`), a `Switch` on the class id, one direct
+method call per implementing class copying its result to a shared
+local, and a dead-object throw on the default arm. All of those
+shapes were already admitted; the dispatch tranche adds the
+builtin mapping, an ObjNew-to-interface-slot move link in the
+object copy planner, and checked-arm receiver admission when the
+declaring class implements the receiver's interface. String
+results write the shared local directly in each arm (the builder's
+temp-plus-copy shape for heap results is not admitted). Calls on
+`Any` receivers (`CallTarget::Dyn`) stay loud: LLVM rejects Dyn
+in its verify pass, so there is no AOT oracle to match.
 
 ## Tests
 

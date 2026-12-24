@@ -1,0 +1,42 @@
+interface Risky {
+    fn go(): Int throws;
+}
+
+class AlphaGo : Risky {
+    let base: Int;
+    init(base: Int) {
+        this.base = base;
+    }
+    fn go(): Int throws {
+        return this.base + 1;
+    }
+}
+
+class BetaGo : Risky {
+    let base: Int;
+    init(base: Int) {
+        this.base = base;
+    }
+    fn go(): Int throws {
+        if this.base < 0 {
+            throw 9;
+        }
+        return this.base + 100;
+    }
+}
+
+fn run(which: Bool, base: Int): Int {
+    let s: Risky = which ? new AlphaGo(base) : new BetaGo(base);
+    try {
+        return s.go();
+    } catch (e) {
+        return 0 - 1;
+    }
+}
+
+fn Main(): Int {
+    println!(run(true, 10));
+    println!(run(false, 10));
+    println!(run(false, 0 - 5));
+    return 0;
+}

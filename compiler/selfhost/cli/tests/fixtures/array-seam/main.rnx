@@ -65,3 +65,42 @@ fn ObjCapMain(): Int {
     let h = (x: Int) => x + p.id;
     return h(1);
 }
+
+interface Scorer {
+    fn score(): Int;
+}
+
+class Alpha : Scorer {
+    let base: Int;
+    init(base: Int) {
+        this.base = base;
+    }
+    fn score(): Int {
+        return this.base + 1;
+    }
+}
+
+class Beta : Scorer {
+    let base: Int;
+    init(base: Int) {
+        this.base = base;
+    }
+    fn score(): Int {
+        return this.base + 100;
+    }
+}
+
+fn pick(s: Scorer): Int {
+    return s.score();
+}
+
+fn DispatchMain(): Int {
+    let a: Scorer = new Alpha(10);
+    let b: Scorer = new Beta(10);
+    return pick(a) + pick(b);
+}
+
+fn DynMain(): Int {
+    let v: Any = new Alpha(10);
+    return v.score();
+}
