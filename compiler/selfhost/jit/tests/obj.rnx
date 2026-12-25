@@ -1,0 +1,71 @@
+import { OS } from "@std/os";
+import {
+    StencilOp,
+    StencilProgram,
+    composeStencilProgramAt,
+    lowerStencilModule
+} from "../lib";
+import {
+    arrayRetModule,
+    boxModule,
+    moduleSymbols,
+    nullFieldModule,
+    objModule,
+    runModuleFunction
+} from "./module_cases";
+
+test fn objNewGetSetFieldRoundTripPrints() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(objModule(), 0, [], moduleSymbols(true)) == 0, "t3_obj shape prints 3012 and returns zero");
+}
+
+test fn objectCallReturnReadsFieldAndReleases() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(boxModule(), 2, [], moduleSymbols(true)) == 0, "box id 5 printed through the field load");
+}
+
+test fn arrayParameterRetainRoundTrips() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(arrayRetModule(), 1, [], moduleSymbols(true)) == 0, "array elements 7 and 8 printed");
+}
+
+test fn nullFieldReceiverArmsThePanicTrap() {
+    let symbols = moduleSymbols(false);
+    let program = lowerStencilModule(nullFieldModule(), symbols).unwrap();
+    let i = 0;
+    let trapped = false;
+    while i < program.code.length() {
+        if program.code[i].op == StencilOp.BrIfEqual {
+            trapped = true;
+        }
+        i = i + 1;
+    }
+    assert(trapped, "null receiver branches to the panic block");
+}
+
+test fn objectModuleLoweringIsDeterministic() {
+    let symbols = moduleSymbols(false);
+    let module = boxModule();
+    let first = lowerStencilModule(module, symbols).unwrap();
+    let second = lowerStencilModule(module, symbols).unwrap();
+    assert(first.entries.length() == second.entries.length(), "entry count");
+    let i = 0;
+    while i < first.entries.length() {
+        assert(first.entries[i] == second.entries[i], "entry offsets equal");
+        i = i + 1;
+    }
+    let a = composeStencilProgramAt(new StencilProgram(first.code, first.data), 0x1000).unwrap();
+    let b = composeStencilProgramAt(new StencilProgram(second.code, second.data), 0x9000).unwrap();
+    assert(a.length() == b.length(), "deterministic image size");
+    let j = 0;
+    while j < a.length() {
+        assert(a.readUInt8(j) == b.readUInt8(j), "RIP, rel32 and page-address fixups are base-consistent");
+        j = j + 1;
+    }
+}

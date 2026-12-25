@@ -4,13 +4,16 @@ import {
     Block,
     CallData,
     CallTarget,
+    ClassDesc,
     CmpOp,
     ConvertKind,
+    FieldDesc,
     FloatKind,
     Function,
     Instr,
     LirType,
     Lit,
+    MethodRef,
     Module,
     NumKind,
     Terminator
@@ -31,7 +34,9 @@ fn moduleSymbols(execute: Bool): Map<String, Int> {
     let symbols = new Map<String, Int>();
     let names: Array<String> = ["rnx_alloc", "rnx_print_i64", "rnx_print_str", "rnx_retain", "rnx_release",
         "rnx_array_new", "rnx_array_push", "rnx_array_get", "rnx_release_array",
-        "rnx_genref_create", "rnx_genref_get", "rnx_genref_invalidate"];
+        "rnx_genref_create", "rnx_genref_get", "rnx_genref_invalidate",
+        "rnx_panic", "rnx_note_type", "rnx_note_fields", "rnx_heap_track",
+        "rnx_release_str", "rnx_any_release", "rnx_any_retain"];
     let i = 0;
     while i < names.length() {
         let addr = 1;
@@ -154,6 +159,151 @@ fn recursionModule(): Module {
             Instr.Call(new CallData(s, [1], null, CallTarget.Fn(0), [0]))], Terminator.Ret([1]))]);
     let module = new Module();
     module.functions.push(fact);
+    module.functions.push(main);
+    return module;
+}
+
+// t3_obj shape: two-field object, set both fields, read them back,
+// x * 100 + y printed.
+fn objModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let fields: Array<FieldDesc> = [
+        new FieldDesc("x", i64, false, "Pt"),
+        new FieldDesc("y", i64, false, "Pt")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("x", 0);
+    fieldIndex.set("y", 1);
+    let desc = new ClassDesc("Pt", false, [], fields, fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let main = __fn("Main", [], i64,
+        [LirType.Obj("Pt"), i64, i64, i64, i64, i64, i64, LirType.Str, i64, i64, i64, i64], [
+            new Block([
+                Instr.Const(s, 7, Lit.Str("\n")),
+                Instr.Const(s, 8, Lit.Int(32)),
+                Instr.Const(s, 9, Lit.Int(1)),
+                Instr.ObjNew(s, 0, 0, 32),
+                Instr.Const(s, 1, Lit.Int(30)),
+                Instr.SetField(s, 0, 0, 1),
+                Instr.Const(s, 2, Lit.Int(12)),
+                Instr.SetField(s, 0, 1, 2),
+                Instr.GetField(s, 3, 0, 0),
+                Instr.GetField(s, 4, 0, 1),
+                Instr.Const(s, 5, Lit.Int(100)),
+                Instr.Arith(s, ArithOp.Mul, NumKind.Int, 3, 3, 5),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 3, 4),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_i64"), [3])),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 10, 7, 8),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [10, 9])),
+                Instr.Const(s, 1, Lit.Int(0))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Pt", 0);
+    module.functions.push(main);
+    return module;
+}
+
+// obj_call_return shape: makeBox(id) allocates and sets an i64 field, wrap
+// calls it, Main copies the result, reads the field, prints it, releases.
+fn boxModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let fields: Array<FieldDesc> = [new FieldDesc("id", i64, false, "Box")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("id", 0);
+    let desc = new ClassDesc("Box", false, [], fields, fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let makeBox = __fn("makeBox", [i64], LirType.Obj("Box"), [i64, LirType.Obj("Box")], [
+        new Block([
+            Instr.ObjNew(s, 1, 0, 24),
+            Instr.SetField(s, 1, 0, 0)], Terminator.Ret([1]))]);
+    let wrap = __fn("wrap", [], LirType.Obj("Box"), [i64, LirType.Obj("Box")], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(5)),
+            Instr.Call(new CallData(s, [1], null, CallTarget.Fn(0), [0]))], Terminator.Ret([1]))]);
+    let main = __fn("Main", [], i64,
+        [LirType.Obj("Box"), LirType.Obj("Box"), i64, i64, LirType.Str, i64, i64, i64], [
+            new Block([
+                Instr.Call(new CallData(s, [0], null, CallTarget.Fn(1), [])),
+                Instr.Copy(s, 1, 0),
+                Instr.GetField(s, 2, 1, 0),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_i64"), [2])),
+                Instr.Const(s, 4, Lit.Str("\n")),
+                Instr.Const(s, 5, Lit.Int(32)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 6, 4, 5),
+                Instr.Const(s, 7, Lit.Int(1)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [6, 7])),
+                Instr.Release(s, 1, false),
+                Instr.Const(s, 3, Lit.Int(0))], Terminator.Ret([3]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Box", 0);
+    module.functions.push(makeBox);
+    module.functions.push(wrap);
+    module.functions.push(main);
+    return module;
+}
+
+// nullfield shape: GetField on a null receiver traps through the panic block.
+fn nullFieldModule(): Module {
+    let s = Span(0, 0);
+    let fields: Array<FieldDesc> = [
+        new FieldDesc("x", LirType.I64, false, "Pt"),
+        new FieldDesc("y", LirType.I64, false, "Pt")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("x", 0);
+    fieldIndex.set("y", 1);
+    let desc = new ClassDesc("Pt", false, [], fields, fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let main = __fn("Main", [], LirType.I64, [LirType.Obj("Pt"), LirType.I64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Null),
+            Instr.GetField(s, 1, 0, 0)], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Pt", 0);
+    module.functions.push(main);
+    return module;
+}
+
+// array_return_param shape: idArr retains and returns its array parameter;
+// Main builds the array, copies it, calls, reads both elements, releases.
+fn arrayRetModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let arr = LirType.Array(i64);
+    let idArr = __fn("idArr", [arr], arr, [arr], [
+        new Block([
+            Instr.Retain(s, 0, false)], Terminator.Ret([0]))]);
+    let main = __fn("Main", [], i64,
+        [arr, arr, arr, arr, i64, i64, i64, LirType.Str, i64, i64, i64], [
+            new Block([
+                Instr.ArrayNew(s, 0, 2, 8),
+                Instr.Const(s, 4, Lit.Int(7)),
+                Instr.ArrayPush(s, 0, 4, 8),
+                Instr.Const(s, 4, Lit.Int(8)),
+                Instr.ArrayPush(s, 0, 4, 8),
+                Instr.Copy(s, 1, 0),
+                Instr.Call(new CallData(s, [2], null, CallTarget.Fn(0), [1])),
+                Instr.Copy(s, 3, 2),
+                Instr.Const(s, 4, Lit.Int(0)),
+                Instr.ArrayGet(s, 5, 3, 4, 8, false),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_i64"), [5])),
+                Instr.Const(s, 7, Lit.Str("\n")),
+                Instr.Const(s, 8, Lit.Int(32)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 9, 7, 8),
+                Instr.Const(s, 6, Lit.Int(1)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [9, 6])),
+                Instr.Const(s, 4, Lit.Int(1)),
+                Instr.ArrayGet(s, 5, 1, 4, 8, false),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_i64"), [5])),
+                Instr.Const(s, 7, Lit.Str("\n")),
+                Instr.Const(s, 8, Lit.Int(32)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 9, 7, 8),
+                Instr.Const(s, 6, Lit.Int(1)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [9, 6])),
+                Instr.Release(s, 3, false),
+                Instr.Release(s, 1, false),
+                Instr.Const(s, 10, Lit.Int(0))], Terminator.Ret([10]))]);
+    let module = new Module();
+    module.functions.push(idArr);
     module.functions.push(main);
     return module;
 }

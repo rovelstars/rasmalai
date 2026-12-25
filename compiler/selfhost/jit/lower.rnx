@@ -2,6 +2,7 @@ import { Map } from "@std/collections";
 import {
     ArithOp,
     CallData,
+    ClassDesc,
     CmpOp,
     ConvertKind,
     Function,
@@ -117,6 +118,9 @@ fn lowerStencilModule(module: Module, symbols: Map<String, Int>): Result<Stencil
             if use.op == StencilOp.CallPage {
                 use.operands[0] = offsets[use.operands[0]];
             }
+            if use.op == StencilOp.ArgRdxPageAbs {
+                use.operands[0] = offsets[use.operands[0]];
+            }
             j = j + 1;
         }
         let k = 0;
@@ -189,6 +193,13 @@ fn __scalar_array(ty: LirType): Bool {
     }
 }
 
+fn __isArrayTy(ty: LirType): Bool {
+    switch ty {
+        case.Array(_): return true;
+        default: return false;
+    }
+}
+
 fn __op_name(text: String): String {
     let space = text.indexOf(" ");
     if space < 0 {
@@ -208,6 +219,7 @@ class __StencilLower {
     let frame: Int;
     let literals: __LiteralLayout;
     let moduleMode: Bool;
+    let needTrap: Bool;
 
     init(f: Function, module: Module, symbols: Map<String, Int>, pool: __LiteralPool, moduleMode: Bool) {
         this.f = f;
@@ -220,6 +232,7 @@ class __StencilLower {
         this.frame = ((16 + f.locals.length() * 8 + 15) / 16) * 16 + 8;
         this.literals = new __LiteralLayout(pool);
         this.moduleMode = moduleMode;
+        this.needTrap = false;
     }
 
     fn emit(op: StencilOp, operands: Array<Int>): Void {
@@ -449,21 +462,82 @@ class __StencilLower {
             this.putConstant(id, 0);
             return result;
         }
+        if __isArrayTy(ty) {
+            this.load(id, 7);
+            let result = this.runtimeCall("rnx_any_release", "Release", -1);
+            this.putConstant(id, 0);
+            return result;
+        }
+        if lirTypeEq(ty, LirType.Str) {
+            this.load(id, 7);
+            let result = this.runtimeCall("rnx_release_str", "Release", -1);
+            this.putConstant(id, 0);
+            return result;
+        }
+        if this.__isAnyOrEnum(ty) {
+            this.load(id, 7);
+            let result = this.runtimeCall("rnx_any_release", "Release", -1);
+            this.putConstant(id, 0);
+            return result;
+        }
         let name = objNameOf(ty);
         let classId = this.module.classIndex.get(name);
         if name == "" || classId == null || (classId as Int) < 0 || (classId as Int) >= this.module.classes.length() {
             return "Release.Type";
         }
         let cls = this.module.classes[classId as Int];
-        if cls.isStruct || cls.dtorIdx() >= 0 || cls.dtorSentinel >= 0 || cls.deinitIdx() >= 0 || cls.deinitSentinel >= 0 {
-            return "Release.Destructor";
-        }
+        // Struct and destructor classes release through rnx_release with the
+        // registered destructor address; release does not invoke deinit, so
+        // deinit-bearing classes take the same path.
         this.load(id, 7);
         this.emit(StencilOp.ArgRsiI64, [16 + cls.fields.length() * 8]);
-        this.emit(StencilOp.ArgRdxI32, [0]);
+        let dtor = this.classDtorId(cls);
+        if dtor >= 0 {
+            if dtor >= this.module.functions.length() || (!this.moduleMode && dtor != 0) {
+                return "Release.Destructor";
+            }
+            this.emit(StencilOp.ArgRdxPageAbs, [dtor]);
+        } else {
+            this.emit(StencilOp.ArgRdxI32, [0]);
+        }
         let result = this.runtimeCall("rnx_release", "Release", -1);
         this.putConstant(id, 0);
         return result;
+    }
+
+    // Field store for one class field: scalar fields store plainly after the
+    // null trap; heap fields take the emitter's ARC_FIELD_STORE shape -
+    // retain the new value, load the old one, store the new one, release the
+    // old one per its type.
+    fn storeField(obj: Int, desc: ClassDesc, field: Int, value: Int): String {
+        let off = 16 + field * 8;
+        let fty = desc.fields[field].ty;
+        this.load(obj, 0);
+        this.emit(StencilOp.TestRax, []);
+        this.armNullTrap();
+        if __word(fty) || __float(fty) || __genref(fty) || lirTypeEq(fty, LirType.Null) {
+            this.load(value, 1);
+            this.emit(StencilOp.StoreRcxDisp32, [off]);
+            return "";
+        }
+        if this.__isAnyOrEnum(fty) {
+            this.load(value, 7);
+            let retained = this.runtimeCall("rnx_any_retain", "SetField", -1);
+            if retained != "" {
+                return retained;
+            }
+        } else {
+            this.load(value, 7);
+            let retained = this.runtimeCall("rnx_retain", "SetField", -1);
+            if retained != "" {
+                return retained;
+            }
+        }
+        this.load(obj, 0);
+        this.emit(StencilOp.LoadRdiDisp32, [off]);
+        this.load(value, 1);
+        this.emit(StencilOp.StoreRcxDisp32, [off]);
+        return this.releaseOld(fty);
     }
 
     fn builtin(cd: CallData, name: String): String {
@@ -650,12 +724,138 @@ class __StencilLower {
             case.Arith(_, op, kind, dst, lhs, rhs): return this.arithmetic(op, kind, dst, lhs, rhs);
             case.Cmp(_, op, kind, dst, lhs, rhs): return this.compare(op, kind, dst, lhs, rhs);
             case.Call(cd): return this.call(cd);
+            case.ObjNew(_, dst, klass, size):
+            if size < 16 || klass < 0 || klass >= this.module.classes.length() {
+                return "ObjNew.Type";
+            }
+            let desc = this.module.classes[klass];
+            this.emit(StencilOp.ArgRdiI64, [size]);
+            this.emit(StencilOp.ArgRsiI32, [8]);
+            let alloc = this.runtimeCall("rnx_alloc", "ObjNew", dst);
+            if alloc != "" {
+                return alloc;
+            }
+            this.emit(StencilOp.StoreRaxI32, [0, 1]);
+            this.emit(StencilOp.StoreRaxI32, [4, 0]);
+            this.emit(StencilOp.ConstI64, [klass + 1]);
+            this.emit(StencilOp.StoreR10Disp32, [8]);
+            let o = 16;
+            while o < size {
+                this.emit(StencilOp.StoreRaxI32, [o, 0]);
+                o = o + 8;
+            }
+            this.emit(StencilOp.ArgRdiI32, [klass + 1]);
+            this.emit(StencilOp.LiteralAddressRax, [this.literals.intern(desc.name).offset]);
+            this.emit(StencilOp.ArgRsiRax, []);
+            let noted = this.runtimeCall("rnx_note_type", "ObjNew", -1);
+            if noted != "" {
+                return noted;
+            }
+            this.load(dst, 7);
+            this.emit(StencilOp.ArgRsiI32, [3]);
+            let dtor = this.classDtorId(desc);
+            if dtor >= 0 {
+                if dtor >= this.module.functions.length() || (!this.moduleMode && dtor != 0) {
+                    return "ObjNew.Destructor";
+                }
+                this.emit(StencilOp.ArgRdxPageAbs, [dtor]);
+            } else {
+                this.emit(StencilOp.ArgRdxI32, [0]);
+            }
+            this.emit(StencilOp.ArgRcxI32, [size]);
+            let tracked = this.runtimeCall("rnx_heap_track", "ObjNew", -1);
+            if tracked != "" {
+                return tracked;
+            }
+            this.emit(StencilOp.ArgRdiI32, [klass + 1]);
+            this.emit(StencilOp.LiteralAddressRax, [this.literals.intern(this.fieldDescText(desc)).offset]);
+            this.emit(StencilOp.ArgRsiRax, []);
+            return this.runtimeCall("rnx_note_fields", "ObjNew", -1);
+            case.GetField(_, dst, obj, field):
+            let gdesc = this.classDescFor(this.local(obj));
+            if gdesc == null {
+                return "GetField.Type";
+            }
+            if field < 0 || field >= gdesc.fields.length() {
+                return "GetField.Field";
+            }
+            this.load(obj, 0);
+            this.emit(StencilOp.TestRax, []);
+            this.armNullTrap();
+            this.emit(StencilOp.LoadRax, [16 + field * 8]);
+            this.store(dst);
+            return this.retainFieldDst(dst);
+            case.GetFieldByName(_, dst, obj, fieldName):
+            let bdesc = this.classDescFor(this.local(obj));
+            if bdesc == null {
+                return "GetField.Type";
+            }
+            let bfi = bdesc.fieldIndex.get(fieldName);
+            if bfi == null {
+                return "GetField.Field";
+            }
+            this.load(obj, 0);
+            this.emit(StencilOp.TestRax, []);
+            this.armNullTrap();
+            this.emit(StencilOp.LoadRax, [16 + (bfi as Int) * 8]);
+            this.store(dst);
+            return this.retainFieldDst(dst);
+            case.SetField(_, obj, field, value):
+            let sdesc = this.classDescFor(this.local(obj));
+            if sdesc == null {
+                return "SetField.Type";
+            }
+            if field < 0 || field >= sdesc.fields.length() {
+                return "SetField.Field";
+            }
+            return this.storeField(obj, sdesc, field, value);
+            case.SetFieldByName(_, obj, fieldName, value):
+            let ndesc = this.classDescFor(this.local(obj));
+            if ndesc == null {
+                return "SetField.Type";
+            }
+            let nfi = ndesc.fieldIndex.get(fieldName);
+            if nfi == null {
+                return "SetField.Field";
+            }
+            return this.storeField(obj, ndesc, nfi as Int, value);
+            case.ReleaseField(_, obj, field, local):
+            if local {
+                return "ReleaseField.Type";
+            }
+            let rdesc = this.classDescFor(this.local(obj));
+            if rdesc == null {
+                return "ReleaseField.Type";
+            }
+            if field < 0 || field >= rdesc.fields.length() {
+                return "ReleaseField.Field";
+            }
+            this.load(obj, 0);
+            this.emit(StencilOp.TestRax, []);
+            this.armNullTrap();
+            this.emit(StencilOp.LoadRdiDisp32, [16 + field * 8]);
+            let released = this.releaseOld(rdesc.fields[field].ty);
+            if released != "" {
+                return released;
+            }
+            this.load(obj, 0);
+            this.emit(StencilOp.ArgRcxI32, [0]);
+            this.emit(StencilOp.StoreRcxDisp32, [16 + field * 8]);
+            return "";
             case.Retain(_, id, local):
-            if local || objNameOf(this.local(id)) == "" {
+            if local {
                 return "Retain.Type";
             }
-            this.load(id, 7);
-            return this.runtimeCall("rnx_retain", "Retain", -1);
+            let refTy = this.local(id);
+            if this.__isAnyOrEnum(refTy) {
+                this.load(id, 7);
+                return this.runtimeCall("rnx_any_retain", "Retain", -1);
+            }
+            if lirTypeEq(refTy, LirType.Str) || __scalar_array(refTy) || __isArrayTy(refTy) || objNameOf(refTy) != "" {
+                this.load(id, 7);
+                return this.runtimeCall("rnx_retain", "Retain", -1);
+            }
+            return "Retain.Type";
             case.Release(_, id, local): return this.release(id, local);
             case.ArrayNew(_, dst, cap, width):
             if width != 8 || cap < 0 || !__scalar_array(this.local(dst)) {
@@ -782,6 +982,10 @@ class __StencilLower {
             }
             b = b + 1;
         }
+        if this.needTrap {
+            this.labels.push(this.code.length());
+            this.emitTrapBlock();
+        }
         let i = 0;
         while i < this.jumps.length() {
             let branch = this.code[this.jumps[i]];
@@ -818,6 +1022,128 @@ class __StencilLower {
             this.store(slot);
             gp = gp + 1;
             slot = slot + 1;
+        }
+    }
+
+    fn classDescFor(ty: LirType): ClassDesc? {
+        let name = objNameOf(ty);
+        if name == "" {
+            return null;
+        }
+        let ci = this.module.classIndex.get(name);
+        if ci == null || (ci as Int) < 0 || (ci as Int) >= this.module.classes.length() {
+            return null;
+        }
+        return this.module.classes[ci as Int];
+    }
+
+    // Mirrors the emitter's classDtorId: a registered sentinel wins, then the
+    // descriptor's destructor function index (-1 when the class has none).
+    fn classDtorId(d: ClassDesc): Int {
+        if d.dtorSentinel >= 0 {
+            return d.dtorSentinel;
+        }
+        return d.dtorIdx();
+    }
+
+    fn fieldKindText(ty: LirType): String {
+        switch ty {
+            case.I64: return "int";
+            case.I8: return "int";
+            case.U64: return "uint";
+            case.Bool: return "bool";
+            case.F64(_): return "float";
+            case.F32(_): return "float";
+            case.Str: return "str";
+            case.Any: return "any";
+            case.Array(_): return "array";
+            case.Obj(_): return "obj";
+            case.Enum(_): return "enum";
+            default: return "other";
+        }
+    }
+
+    // note_fields metadata, same shape as the emitter's prettyFieldDesc.
+    fn fieldDescText(d: ClassDesc): String {
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < d.fields.length() {
+            parts.push(d.fields[i].name + ":" + this.fieldKindText(d.fields[i].ty));
+            i = i + 1;
+        }
+        return parts.join(",");
+    }
+
+    // Null receivers trap loud, matching the emitter's emitTrapNull shape:
+    // test the pointer, jump to the panic block at the end of the function.
+    fn armNullTrap(): Void {
+        this.needTrap = true;
+        this.branch(StencilOp.BrIfEqual, this.f.blocks.length());
+    }
+
+    fn emitTrapBlock(): Void {
+        let msg = this.literals.intern("field of null");
+        this.emit(StencilOp.LiteralAddressRax, [msg.offset]);
+        this.emit(StencilOp.ArgRdiRax, []);
+        this.emit(StencilOp.ArgRsiI32, [msg.length]);
+        if !this.invoke("runtime:rnx_panic") {
+            this.error(-1, -1, "Trap.Unresolved");
+        }
+        this.emit(StencilOp.Ret, []);
+    }
+
+    // Retain-on-load per destination type, mirroring the emitter's GetField
+    // dispatch: Any boxes use rnx_any_retain, Str/Obj/Array homes take an
+    // extra rnx_retain reference, scalar and genref homes take none.
+    fn retainFieldDst(dst: Int): String {
+        let ty = this.local(dst);
+        if lirTypeEq(ty, LirType.Any) {
+            this.load(dst, 7);
+            return this.runtimeCall("rnx_any_retain", "GetField", -1);
+        }
+        if lirTypeEq(ty, LirType.Str) || __scalar_array(ty) || objNameOf(ty) != "" {
+            this.load(dst, 7);
+            return this.runtimeCall("rnx_retain", "GetField", -1);
+        }
+        return "";
+    }
+
+    // Release an old field value already loaded in rdi. Object fields release
+    // through rnx_release with the class instance size and registered
+    // destructor address; String fields use rnx_release_str; everything else
+    // heap-shaped goes through rnx_any_release, matching emitFieldObjectRelease.
+    fn releaseOld(fty: LirType): String {
+        if lirTypeEq(fty, LirType.Str) {
+            return this.runtimeCall("rnx_release_str", "SetField", -1);
+        }
+        if this.__isAnyOrEnum(fty) {
+            return this.runtimeCall("rnx_any_release", "SetField", -1);
+        }
+        if __scalar_array(fty) {
+            return this.runtimeCall("rnx_any_release", "SetField", -1);
+        }
+        let odesc = this.classDescFor(fty);
+        if odesc == null {
+            return this.runtimeCall("rnx_any_release", "SetField", -1);
+        }
+        this.emit(StencilOp.ArgRsiI64, [16 + odesc.fields.length() * 8]);
+        let dtor = this.classDtorId(odesc);
+        if dtor >= 0 {
+            if dtor >= this.module.functions.length() || (!this.moduleMode && dtor != 0) {
+                return "SetField.Destructor";
+            }
+            this.emit(StencilOp.ArgRdxPageAbs, [dtor]);
+        } else {
+            this.emit(StencilOp.ArgRdxI32, [0]);
+        }
+        return this.runtimeCall("rnx_release", "SetField", -1);
+    }
+
+    fn __isAnyOrEnum(ty: LirType): Bool {
+        switch ty {
+            case.Any: return true;
+            case.Enum(_): return true;
+            default: return false;
         }
     }
 }

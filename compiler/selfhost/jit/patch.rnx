@@ -63,6 +63,7 @@ fn __valid_patch(field: PatchField, value: Int): Bool {
         case.SetCondition: return field.width == 1 && value >= 0x90 && value <= 0x9f;
         case.DataRelative: return field.width == 4 && __fits_signed(value, 4);
         case.PageCall: return field.width == 4 && __fits_signed(value, 4);
+        case.PageAbsolute: return field.width == 8;
     }
 }
 
@@ -209,6 +210,14 @@ fn composeStencilProgramAt(program: StencilProgram, base: Int): Result<ByteBuffe
                 if !__fits_signed(value, 4) {
                     return Result.Err("internal call target is out of range");
                 }
+                pass;
+                case.PageAbsolute:
+                // Runtime argument carrying a page function address (destructor
+                // pointers): resolve against the mapping base.
+                if base == 0 {
+                    return Result.Err("page address patch requires a nonzero mapping base");
+                }
+                value = base + value;
                 pass;
             }
             resolved.push(value);

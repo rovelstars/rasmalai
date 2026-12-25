@@ -61,7 +61,14 @@ export enum StencilOp {
     MoveRcxRax,
     MoveR8Rax,
     MoveR9Rax,
-    CallPage
+    CallPage,
+    ArgRsiRax,
+    ArgRcxI32,
+    StoreRaxDisp32,
+    StoreR10Disp32,
+    StoreRcxDisp32,
+    LoadRdiDisp32,
+    ArgRdxPageAbs
 }
 
 export enum PatchKind {
@@ -74,7 +81,8 @@ export enum PatchKind {
     StackRegister,
     SetCondition,
     DataRelative,
-    PageCall
+    PageCall,
+    PageAbsolute
 }
 
 export class PatchField {
@@ -166,6 +174,18 @@ fn x64Stencil(op: StencilOp): Stencil {
         case.MoveR8Rax: return new Stencil([0x4c, 0x89, 0xc0], []);
         case.MoveR9Rax: return new Stencil([0x4c, 0x89, 0xc8], []);
         case.CallPage: return new Stencil([0xe8, 0, 0, 0, 0], [new PatchField(1, 4, PatchKind.PageCall)]);
+        case.ArgRsiRax: return new Stencil([0x48, 0x89, 0xc6], []);
+        case.ArgRcxI32: return new Stencil([0x48, 0xc7, 0xc1, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.Signed)]);
+        // mov [rax+disp32], rax / rcx and mov rdi, [rax+disp32]: object field
+        // stores and the pre-store old-value load for field overwrite.
+        case.StoreRaxDisp32: return new Stencil([0x48, 0x89, 0x80, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.Signed)]);
+        // mov [rax+disp32], r10: the ObjNew class-word store, which must not
+        // clobber rax (the fresh object pointer) the way a r10 round-trip does.
+        case.StoreR10Disp32: return new Stencil([0x4c, 0x89, 0x90, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.Signed)]);
+        case.StoreRcxDisp32: return new Stencil([0x48, 0x89, 0x88, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.Signed)]);
+        case.LoadRdiDisp32: return new Stencil([0x48, 0x8b, 0xb8, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.Signed)]);
+        // movabs rdx, imm64 patched to pageBase + dtor function offset.
+        case.ArgRdxPageAbs: return new Stencil([0x48, 0xba, 0, 0, 0, 0, 0, 0, 0, 0], [new PatchField(2, 8, PatchKind.PageAbsolute)]);
         case.FloatToIntSaturating:
         // CVTTSD2SI already yields i64::MIN on negative overflow. NaN and
         // positive overflow need separate paths to match LIR conversion.
