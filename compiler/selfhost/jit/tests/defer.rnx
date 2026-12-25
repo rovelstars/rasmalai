@@ -1,0 +1,124 @@
+import { OS } from "@std/os";
+import { stencilModuleIssues } from "../lib";
+import {
+    deferBrErrPathModule,
+    deferCapturedMutationModule,
+    deferCheckedCallInBodyModule,
+    deferLifoModule,
+    deferLoopExitModule,
+    deferLoopModule,
+    deferNestedModule,
+    deferRethrowPathModule,
+    deferThrowPathModule,
+    moduleSymbols,
+    probeCallInBodyModule,
+    probeDrainInBodyModule,
+    runModuleFunction
+} from "./module_cases";
+
+test fn deferRunsLifoWithKeepSemantics() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // Two defers register (markers 10 then 20); keep=1 pops the most recent
+    // (20) and keeps one, keep=0 pops the remaining (10). Final marker 10
+    // proves LIFO order and keep semantics.
+    assert(runModuleFunction(deferLifoModule(), 0, [], moduleSymbols(true)) == 10, "defers run LIFO with keep semantics");
+}
+
+test fn deferBodyReadsLocalsAtDrainTime() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // The body adds %0 + %1 at drain time, after the main block wrote 10 and 5
+    // past registration. Result 15 proves read-at-drain; a registration-time
+    // capture would read the zeroed slots and give 0.
+    assert(runModuleFunction(deferCapturedMutationModule(), 0, [], moduleSymbols(true)) == 15, "defer body reads locals at drain time");
+}
+
+test fn deferDrainsOnThrowExitBeforePending() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // thrower registers a defer that stamps static 55, then throws. The Throw
+    // exit drains the defer before parking the payload; Main's checked call
+    // catches the original error, proving pending survived the drain.
+    assert(runModuleFunction(deferThrowPathModule(), 1, [], moduleSymbols(true)) == 55, "defer drains on throw exit, pending preserved");
+}
+
+test fn deferDrainsOnBrErrPath() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // Main registers a defer that stamps static 55, makes a checked call that
+    // throws, and BrErr with depth=0 drains the defer before routing to the
+    // catch. The nonzero pending routed the branch, proving it survived.
+    assert(runModuleFunction(deferBrErrPathModule(), 1, [], moduleSymbols(true)) == 55, "defer drains on BrErr path");
+}
+
+test fn deferDrainsOnRethrowPath() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // middle catches inner's throw and drains its defer (static 88) on the
+    // BrErr path, then rethrows the bound error via Rethrow; Main catches it
+    // and reads the static, proving the drain ran before the error propagated.
+    assert(runModuleFunction(deferRethrowPathModule(), 2, [], moduleSymbols(true)) == 88, "defer drains on rethrow path");
+}
+
+test fn nestedDefersRunInnerLifo() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // Corpus nested_defers shape: print order 1, 20, 30, 25, 10. printLine
+    // stamps the last value (10) into the static, which Main returns.
+    assert(runModuleFunction(deferNestedModule(), 1, [], moduleSymbols(true)) == 10, "nested defers run inner LIFO");
+}
+
+test fn deferInLoopRegistersPerIteration() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // The loop registers a defer each of three iterations and drains it each
+    // iteration; the body increments a counter. Result 3 proves per-iteration
+    // registration and drain without unbounded defer-stack growth.
+    assert(runModuleFunction(deferLoopModule(), 0, [], moduleSymbols(true)) == 3, "defer in loop registers per iteration");
+}
+
+test fn deferInLoopDrainsAtExitMatchesStock() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // The stock-frontend shape: a defer registers each of three iterations and
+    // drains at function exit (RunDefers after the loop, before the return
+    // value loads). The body increments a counter; Main returns it after the
+    // drain. Result 3 matches stock cranelift's exit code on the equivalent
+    // .rnx oracle (defer in a loop, return count).
+    assert(runModuleFunction(deferLoopExitModule(), 0, [], moduleSymbols(true)) == 3, "loop defer drains at exit, count 3");
+}
+
+test fn checkedCallInDeferBodyRejected() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // A checked call inside a defer body has no error branch terminator to keep
+    // its CFG; lowering rejects it with the builder's rule.
+    let issues = stencilModuleIssues(deferCheckedCallInBodyModule(), moduleSymbols(false));
+    assert(issues.length() > 0 && issues[0].form == "Call.Throwing.DeferBody", "checked call in defer body rejected");
+}
+
+test fn probeInternalCallInBody() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // The body calls helper(3)=10 into a shared local; Main returns it.
+    assert(runModuleFunction(probeCallInBodyModule(), 1, [], moduleSymbols(true)) == 10, "internal call in body");
+}
+
+test fn probeDrainInBody() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // The body writes 7 then drains an empty stack; Main returns 7.
+    assert(runModuleFunction(probeDrainInBodyModule(), 0, [], moduleSymbols(true)) == 7, "drain in body");
+}

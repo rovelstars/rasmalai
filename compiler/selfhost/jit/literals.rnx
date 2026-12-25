@@ -197,53 +197,61 @@ class __LiteralLayout {
         }
     }
 
-    fn recordAddress(f: Function): Void {
-        let b = 0;
-        while b < f.blocks.length() {
-            let instructions = f.blocks[b].instrs;
-            let i = 0;
-            while i < instructions.length() {
-                let ins = instructions[i];
-                let marked = false;
-                switch ins {
-                    case.Arith(_, op, kind, dst, lhs, rhs):
-                    if op == ArithOp.Add && kind == NumKind.Int && this.valid(dst) && this.valid(lhs) &&
-                    this.valid(rhs) && (this.isOffset(rhs) || rhs == dst) && lirTypeEq(f.locals[dst], LirType.I64) &&
-                    (this.slots[lhs].literalFresh || lirTypeEq(f.locals[lhs], LirType.Str)) {
-                        let slot = this.slots[dst];
-                        let bound = -1;
-                        if this.slots[lhs].literalFresh {
-                            bound = this.slots[lhs].literalBound;
-                        }
-                        if !slot.address || bound < slot.addressBound {
-                            slot.addressBound = bound;
-                        }
-                        slot.address = true;
-                        slot.addressFresh = true;
-                        marked = true;
+    fn recordAddressIn(instrs: Array<Instr>, locals: Array<LirType>): Void {
+        let i = 0;
+        while i < instrs.length() {
+            let ins = instrs[i];
+            let marked = false;
+            switch ins {
+                case.Arith(_, op, kind, dst, lhs, rhs):
+                if op == ArithOp.Add && kind == NumKind.Int && this.valid(dst) && this.valid(lhs) &&
+                this.valid(rhs) && (this.isOffset(rhs) || rhs == dst) && lirTypeEq(locals[dst], LirType.I64) &&
+                (this.slots[lhs].literalFresh || lirTypeEq(locals[lhs], LirType.Str)) {
+                    let slot = this.slots[dst];
+                    let bound = -1;
+                    if this.slots[lhs].literalFresh {
+                        bound = this.slots[lhs].literalBound;
                     }
-                    pass;
-                    default: pass;
-                }
-                if !marked {
-                    let dsts: Array<Int> = [];
-                    instrDsts(ins, dsts);
-                    let j = 0;
-                    while j < dsts.length() {
-                        let id = dsts[j];
-                        if this.valid(id) && this.slots[id].address {
-                            this.slots[id].addressFresh = false;
-                        }
-                        j = j + 1;
+                    if !slot.address || bound < slot.addressBound {
+                        slot.addressBound = bound;
                     }
+                    slot.address = true;
+                    slot.addressFresh = true;
+                    marked = true;
                 }
-                i = i + 1;
+                pass;
+                default: pass;
             }
-            b = b + 1;
+            if !marked {
+                let dsts: Array<Int> = [];
+                instrDsts(ins, dsts);
+                let j = 0;
+                while j < dsts.length() {
+                    let id = dsts[j];
+                    if this.valid(id) && this.slots[id].address {
+                        this.slots[id].addressFresh = false;
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
         }
     }
 
-    fn collect(f: Function): Void {
+    fn recordAddress(f: Function, bodies: Array<Array<Instr>>): Void {
+        let b = 0;
+        while b < f.blocks.length() {
+            this.recordAddressIn(f.blocks[b].instrs, f.locals);
+            b = b + 1;
+        }
+        let bi = 0;
+        while bi < bodies.length() {
+            this.recordAddressIn(bodies[bi], f.locals);
+            bi = bi + 1;
+        }
+    }
+
+    fn collect(f: Function, bodies: Array<Array<Instr>>): Void {
         let i = 0;
         while i < f.locals.length() {
             this.slots.push(new __LiteralSlot());
@@ -259,6 +267,19 @@ class __LiteralLayout {
             }
             b = b + 1;
         }
-        this.recordAddress(f);
+        // Defer bodies write the same locals with their own constants, so the
+        // slot proof must see those writes too; without them a body prints with
+        // the block's stale length constant.
+        let bi = 0;
+        while bi < bodies.length() {
+            let instructions = bodies[bi];
+            i = 0;
+            while i < instructions.length() {
+                this.collectWrites(instructions[i]);
+                i = i + 1;
+            }
+            bi = bi + 1;
+        }
+        this.recordAddress(f, bodies);
     }
 }

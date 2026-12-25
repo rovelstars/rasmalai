@@ -46,7 +46,8 @@ fn moduleSymbols(execute: Bool): Map<String, Int> {
         "rnx_release_str", "rnx_any_release", "rnx_any_retain",
         "rnx_error_set", "rnx_error_take", "rnx_error_release", "rnx_report_uncaught",
         "rnx_int_to_str", "rnx_uint_to_str", "rnx_bool_to_str",
-        "rnx_float_to_str", "rnx_float32_to_str"];
+        "rnx_float_to_str", "rnx_float32_to_str",
+        "rnx_defer_push", "rnx_defer_pop", "rnx_defer_len"];
     let i = 0;
     while i < names.length() {
         let addr = 1;
@@ -580,6 +581,277 @@ fn throwCatchBindingModule(): Module {
             Terminator.Ret([0]))]);
     let module = new Module();
     module.functions.push(direct);
+    module.functions.push(main);
+    return module;
+}
+
+// Corpus defers.lir shape: two defers register (markers 10 then 20), then two
+// drains. keep=1 pops the most recent body (20) and keeps one; keep=0 pops the
+// remaining body (10). The final marker 10 proves LIFO order and keep semantics.
+fn deferLifoModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let main = __fn("Main", [], i64, [i64, i64], [
+        new Block([
+            Instr.Defer(s, [Instr.Const(s, 0, Lit.Int(10))]),
+            Instr.Defer(s, [Instr.Const(s, 0, Lit.Int(20))]),
+            Instr.Const(s, 0, Lit.Int(0)),
+            Instr.RunDefers(s, 1),
+            Instr.RunDefers(s, 0)], Terminator.Ret([0]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// The body adds %0 + %1 at drain time, after the main block wrote 10 and 5 past
+// registration. Result 15 proves the body reads locals at drain time; a
+// registration-time capture would read the zeroed slots and give 0.
+fn deferCapturedMutationModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let main = __fn("Main", [], i64, [i64, i64], [
+        new Block([
+            Instr.Defer(s, [Instr.Arith(s, ArithOp.Add, NumKind.Int, 0, 0, 1)]),
+            Instr.Const(s, 0, Lit.Int(10)),
+            Instr.Const(s, 1, Lit.Int(5)),
+            Instr.RunDefers(s, 0)], Terminator.Ret([0]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// thrower registers a defer that stamps static 55, then throws. The Throw exit
+// drains the defer before parking the payload and setting pending; Main's
+// checked call catches the original error, proving pending survived the drain.
+fn deferThrowPathModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let thrower = __fnT("thrower", [i64], i64, [i64], [
+        new Block([
+            Instr.Defer(s, [Instr.Const(s, 0, Lit.Int(55)), Instr.StaticStore(s, 0, 0)])],
+            Terminator.Throw(s, 0, null))]);
+    let main = __fn("Main", [], i64, [i64, i64, LirType.Error, LirType.Error, i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(5)),
+            Instr.Call(CallData.withErr(s, [1], 2, CallTarget.Fn(0), [0]))],
+            Terminator.BrErr(s, 2, 1, 3, 2, 0)),
+        new Block([
+            Instr.StaticLoad(s, 4, 0)], Terminator.Ret([4])),
+        new Block([
+            Instr.Const(s, 1, Lit.Int(0))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.statics.push(i64);
+    module.functions.push(thrower);
+    module.functions.push(main);
+    return module;
+}
+
+// Main registers a defer that stamps static 55, makes a checked call that
+// throws, and BrErr with depth=0 drains the defer before routing to the catch.
+// The nonzero pending routed the branch, proving it survived the drain.
+fn deferBrErrPathModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let boom = __fnT("boom", [i64], i64, [i64], [
+        new Block([], Terminator.Throw(s, 0, null))]);
+    let main = __fn("Main", [], i64, [i64, i64, LirType.Error, LirType.Error], [
+        new Block([
+            Instr.Defer(s, [Instr.Const(s, 0, Lit.Int(55)), Instr.StaticStore(s, 0, 0)]),
+            Instr.Const(s, 0, Lit.Int(5)),
+            Instr.Call(CallData.withErr(s, [1], 2, CallTarget.Fn(0), [0]))],
+            Terminator.BrErr(s, 2, 1, 3, 2, 0)),
+        new Block([
+            Instr.StaticLoad(s, 1, 0)], Terminator.Ret([1])),
+        new Block([
+            Instr.Const(s, 1, Lit.Int(0))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.statics.push(i64);
+    module.functions.push(boom);
+    module.functions.push(main);
+    return module;
+}
+
+// middle catches inner's throw and drains its defer (static 88) on the BrErr
+// path, then rethrows the bound error via Rethrow; Main catches it and reads
+// the static, proving the drain ran before the error propagated.
+fn deferRethrowPathModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let inner = __fnT("inner", [i64], i64, [i64], [
+        new Block([], Terminator.Throw(s, 0, null))]);
+    let middle = __fnT("middle", [i64], i64, [i64, i64, LirType.Error, LirType.Error], [
+        new Block([
+            Instr.Defer(s, [Instr.Const(s, 0, Lit.Int(88)), Instr.StaticStore(s, 0, 0)]),
+            Instr.Const(s, 0, Lit.Int(9)),
+            Instr.Call(CallData.withErr(s, [1], 2, CallTarget.Fn(0), [0]))],
+            Terminator.BrErr(s, 2, 1, 3, 2, 0)),
+        new Block([], Terminator.Rethrow(s, 2, 3, 0)),
+        new Block([], Terminator.Throw(s, 3, null))]);
+    let main = __fn("Main", [], i64, [i64, i64, LirType.Error, LirType.Error, i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(7)),
+            Instr.Call(CallData.withErr(s, [1], 2, CallTarget.Fn(1), [0]))],
+            Terminator.BrErr(s, 2, 1, 4, 2, 0)),
+        new Block([
+            Instr.StaticLoad(s, 1, 0)], Terminator.Ret([1])),
+        new Block([
+            Instr.Const(s, 1, Lit.Int(0))], Terminator.Ret([1])),
+        new Block([
+            Instr.Const(s, 1, Lit.Int(0))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.statics.push(i64);
+    module.functions.push(inner);
+    module.functions.push(middle);
+    module.functions.push(main);
+    return module;
+}
+
+// Corpus nested_defers.lir shape: printLine stamps the static and prints; the
+// order is 1, 20, 30, 25, 10. Main returns the static (the last stamp, 10),
+// proving the nested body ran inside the outer drain in LIFO order.
+fn deferNestedModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let printLine = __fn("printLine", [i64], LirType.Void, [i64, LirType.Str, i64, i64], [
+        new Block([
+            Instr.StaticStore(s, 0, 0),
+            Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_i64"), [0])),
+            Instr.Const(s, 1, Lit.Str("\n")),
+            Instr.Const(s, 2, Lit.Int(32)),
+            Instr.Const(s, 3, Lit.Int(1)),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 2, 1, 2),
+            Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [2, 3]))],
+            Terminator.Ret([]))]);
+    let main = __fn("Main", [], i64, [i64], [
+        new Block([
+            Instr.Defer(s, [
+                Instr.Const(s, 0, Lit.Int(10)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Fn(0), [0]))]),
+            Instr.Defer(s, [
+                Instr.Defer(s, [
+                    Instr.Const(s, 0, Lit.Int(30)),
+                    Instr.Call(new CallData(s, [], null, CallTarget.Fn(0), [0]))]),
+                Instr.Const(s, 0, Lit.Int(20)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Fn(0), [0])),
+                Instr.RunDefers(s, 1),
+                Instr.Const(s, 0, Lit.Int(25)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Fn(0), [0]))]),
+            Instr.Const(s, 0, Lit.Int(1)),
+            Instr.Call(new CallData(s, [], null, CallTarget.Fn(0), [0])),
+            Instr.RunDefers(s, 0),
+            Instr.StaticLoad(s, 0, 0)], Terminator.Ret([0]))]);
+    let module = new Module();
+    module.statics.push(i64);
+    module.functions.push(printLine);
+    module.functions.push(main);
+    return module;
+}
+
+// The loop registers a defer each of three iterations and drains it each
+// iteration; the body increments a counter. Result 3 proves per-iteration
+// registration and drain without unbounded defer-stack growth.
+fn deferLoopModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let main = __fn("Main", [], i64, [i64, i64, i64, i64, LirType.Bool], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(0)),
+            Instr.Const(s, 1, Lit.Int(3))], Terminator.Br(1)),
+        new Block([
+            Instr.Cmp(s, CmpOp.Lt, NumKind.Int, 4, 0, 1)], Terminator.BrIf(s, 4, 2, 3)),
+        new Block([
+            Instr.Defer(s, [
+                Instr.Const(s, 3, Lit.Int(1)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 2, 2, 3)]),
+            Instr.RunDefers(s, 0),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 0, 0, 3)], Terminator.Br(1)),
+        new Block([], Terminator.Ret([2]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// The stock-frontend shape for a defer inside a loop: one defer registers per
+// iteration, and the drain runs at function exit (RunDefers after the loop,
+// before the return value is loaded). The body increments a counter; Main
+// returns it after the drain. Result 3 matches stock cranelift's exit code on
+// the equivalent .rnx (defer in a loop, return count).
+fn deferLoopExitModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let main = __fn("Main", [], i64, [i64, i64, i64, i64, LirType.Bool], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(0)),
+            Instr.Const(s, 1, Lit.Int(3))], Terminator.Br(1)),
+        new Block([
+            Instr.Cmp(s, CmpOp.Lt, NumKind.Int, 4, 0, 1)], Terminator.BrIf(s, 4, 2, 3)),
+        new Block([
+            Instr.Defer(s, [
+                Instr.Const(s, 3, Lit.Int(1)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 2, 2, 3)]),
+            Instr.Const(s, 3, Lit.Int(1)),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 0, 0, 3)], Terminator.Br(1)),
+        new Block([
+            Instr.RunDefers(s, 0)], Terminator.Ret([2]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// A checked call inside a defer body has no error branch terminator to keep its
+// CFG; lowering rejects it with the builder's rule.
+fn deferCheckedCallInBodyModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let thrower = __fnT("thrower", [i64], i64, [i64], [
+        new Block([], Terminator.Throw(s, 0, null))]);
+    let main = __fn("Main", [], i64, [i64, i64, LirType.Error, LirType.Error], [
+        new Block([
+            Instr.Defer(s, [
+                Instr.Call(CallData.withErr(s, [1], 2, CallTarget.Fn(0), [0]))]),
+            Instr.Const(s, 0, Lit.Int(5)),
+            Instr.RunDefers(s, 0)], Terminator.Ret([0]))]);
+    let module = new Module();
+    module.functions.push(thrower);
+    module.functions.push(main);
+    return module;
+}
+
+// Probe: an internal call inside a defer body, no drain inside the body. The
+// body calls helper(3)=10 into a shared local; Main returns it after the drain.
+fn probeCallInBodyModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let helper = __fn("helper", [i64], i64, [i64, i64], [
+        new Block([
+            Instr.Const(s, 1, Lit.Int(7)),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 1, 0, 1)], Terminator.Ret([1]))]);
+    let main = __fn("Main", [], i64, [i64, i64, i64], [
+        new Block([
+            Instr.Defer(s, [
+                Instr.Const(s, 0, Lit.Int(3)),
+                Instr.Call(new CallData(s, [1], null, CallTarget.Fn(0), [0]))]),
+            Instr.Const(s, 0, Lit.Int(0)),
+            Instr.RunDefers(s, 0)], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(helper);
+    module.functions.push(main);
+    return module;
+}
+
+// Probe: a drain inside a defer body, no internal call, no nesting. The body
+// writes 7 then drains (empty); Main returns 7.
+fn probeDrainInBodyModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let main = __fn("Main", [], i64, [i64, i64], [
+        new Block([
+            Instr.Defer(s, [
+                Instr.Const(s, 0, Lit.Int(7)),
+                Instr.RunDefers(s, 0)]),
+            Instr.Const(s, 0, Lit.Int(0)),
+            Instr.RunDefers(s, 0)], Terminator.Ret([0]))]);
+    let module = new Module();
     module.functions.push(main);
     return module;
 }

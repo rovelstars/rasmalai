@@ -17,11 +17,6 @@ import {
     objNameOf
 } from "../lir/instr";
 import {
-    arithOpText,
-    instrDump,
-    termDump
-} from "../lir/dump";
-import {
     StencilModule,
     StencilProgram,
     StencilUse,
@@ -114,7 +109,9 @@ fn lowerStencilModule(module: Module, symbols: Map<String, Int>): Result<Stencil
         let j = 0;
         while j < lower.code.length() {
             let use = lower.code[j];
-            if use.op == StencilOp.Br || use.op == StencilOp.BrIfNotEqual {
+            if use.op == StencilOp.Br || use.op == StencilOp.BrIfNotEqual
+                || use.op == StencilOp.BrIfEqual || use.op == StencilOp.BrIfBelowEqual
+                || use.op == StencilOp.CallInstr {
                 use.operands[0] = bases[i] + use.operands[0];
             }
             if use.op == StencilOp.CallPage {
@@ -216,12 +213,83 @@ fn __isArrayTy(ty: LirType): Bool {
     }
 }
 
-fn __op_name(text: String): String {
-    let space = text.indexOf(" ");
-    if space < 0 {
-        return text;
+// The LIR text dumpers live in lir/dump, but the jit page compiles against the
+// binary's built-in sysroot Map (which lacks sortedKeys) once the workspace's
+// runtime pulls @std/sync, so importing dump.rnx here breaks the build. The
+// lowering only needs the operation name for its typed error forms, so these
+// mirror arithOpText and the first token of instrDump/termDump for the
+// variants instruction() and terminator() do not lower themselves.
+fn __arithOpName(op: ArithOp): String {
+    switch op {
+        case.Add: return "Add";
+        case.Sub: return "Sub";
+        case.Mul: return "Mul";
+        case.Div: return "Div";
+        case.Mod: return "Mod";
+        case.BitAnd: return "BitAnd";
+        case.BitOr: return "BitOr";
+        case.BitXor: return "BitXor";
+        case.Shl: return "Shl";
+        case.Shr: return "Shr";
+        case.Zshr: return "Zshr";
     }
-    return text.slice(0, space);
+}
+
+fn __instrForm(ins: Instr): String {
+    switch ins {
+        case.Cast(_, _, _): return "Cast";
+        case.Fma(_, _, _, _, _): return "Fma";
+        case.Not(_, _, _): return "Not";
+        case.Neg(_, _, _, _): return "Neg";
+        case.Concat(_, _, _, _): return "Concat";
+        case.ToStr(_, _, _): return "ToStr";
+        case.Range(_, _, _, _, _): return "Range";
+        case.Stride(_, _, _, _): return "Stride";
+        case.ArrayPop(_, _, _): return "ArrayPop";
+        case.ArrayLen(_, _, _): return "ArrayLen";
+        case.ArraySet(_, _, _, _, _, _): return "ArraySet";
+        case.ObjNewArena(_, _, _, _, _): return "ObjNewArena";
+        case.StackAlloc(_, _, _, _): return "StackAlloc";
+        case.EnumNew(_, _, _, _, _): return "EnumNew";
+        case.EnumPayload(_, _, _, _): return "EnumPayload";
+        case.EnumTag(_, _, _): return "EnumTag";
+        case.Extract(_, _, _, _, _): return "Extract";
+        case.AddrOf(_, _, _): return "AddrOf";
+        case.PtrLoad(_, _, _, _): return "PtrLoad";
+        case.PtrStore(_, _, _, _): return "PtrStore";
+        case.RangeLo(_, _, _): return "RangeLo";
+        case.RangeHi(_, _, _): return "RangeHi";
+        case.RangeStep(_, _, _): return "RangeStep";
+        case.ClosureNew(_, _, _, _, _, _): return "ClosureNew";
+        case.ThreadSpawn(_, _, _, _, _): return "ThreadSpawn";
+        case.ThreadJoin(_, _, _): return "ThreadJoin";
+        case.PoolInit(_, _, _, _): return "PoolInit";
+        case.PoolSubmit(_, _, _, _, _, _, _): return "PoolSubmit";
+        case.PoolParallelFor(_, _, _, _, _, _, _): return "PoolParallelFor";
+        case.PoolJoin(_, _): return "PoolJoin";
+        case.PoolShutdown(_, _): return "PoolShutdown";
+        case.VecNew(_, _, _, _, _, _, _): return "VecNew";
+        case.VecSplat(_, _, _, _): return "VecSplat";
+        case.VecExtract(_, _, _, _): return "VecExtract";
+        case.VecInsert(_, _, _, _, _): return "VecInsert";
+        case.VecArith(_, _, _, _, _, _): return "VecArith";
+        case.VecUnary(_, _, _, _): return "VecUnary";
+        case.VecDot(_, _, _, _): return "VecDot";
+        case.ReleaseAs(_, _, _, _): return "ReleaseAs";
+        case.Assert(_, _, _): return "Assert";
+        case.Panic(_, _): return "Panic";
+        case.InlineAsm(_): return "InlineAsm";
+        case.AsmLabel(_, _): return "AsmLabel";
+        default: return "Instr";
+    }
+}
+
+fn __termForm(term: Terminator): String {
+    switch term {
+        case.Switch(_, _, _, _): return "Switch";
+        case.Unreachable(_): return "Unreachable";
+        default: return "Term";
+    }
 }
 
 class __StencilLower {
@@ -238,6 +306,12 @@ class __StencilLower {
     let needTrap: Bool;
     let owns: Array<Bool>;
     let passed: Array<Bool>;
+    let deferBodies: Array<Array<Instr>>;
+    let deferChildren: Array<Int>;
+    let deferCount: Int;
+    let deferId: Int;
+    let inDeferBody: Bool;
+    let bodyBase: Int;
 
     init(f: Function, module: Module, symbols: Map<String, Int>, pool: __LiteralPool, moduleMode: Bool) {
         this.f = f;
@@ -251,6 +325,12 @@ class __StencilLower {
         this.literals = new __LiteralLayout(pool);
         this.moduleMode = moduleMode;
         this.needTrap = false;
+        this.deferBodies = [];
+        this.deferChildren = [];
+        this.deferCount = 0;
+        this.deferId = 0;
+        this.inDeferBody = false;
+        this.bodyBase = 0;
     }
 
     fn emit(op: StencilOp, operands: Array<Int>): Void {
@@ -308,16 +388,20 @@ class __StencilLower {
 
     // All locals have eight-byte stack homes above two outgoing argument slots.
     // Registers hold only operands and results within one LIR instruction.
+    // An outlined defer body runs one call frame below the function base (the
+    // dispatch call pushed a return address), so its locals sit bodyBase=8 bytes
+    // higher relative to rsp; the body's own calls then push below that slot and
+    // leave the dispatcher's return address untouched.
     fn load(id: Int, reg: Int): Void {
         let op = StencilOp.LoadStackLow;
         if reg >= 8 {
             op = StencilOp.LoadStackHigh;
         }
-        this.emit(op, [132 + (reg % 8) * 8, 16 + id * 8]);
+        this.emit(op, [132 + (reg % 8) * 8, 16 + this.bodyBase + id * 8]);
     }
 
     fn store(id: Int): Void {
-        this.emit(StencilOp.StoreStackRax, [16 + id * 8]);
+        this.emit(StencilOp.StoreStackRax, [16 + this.bodyBase + id * 8]);
     }
 
     fn putConstant(id: Int, value: Int): Void {
@@ -348,6 +432,101 @@ class __StencilLower {
             this.store(result);
         }
         return "";
+    }
+
+    // Reserve a label slot; drain-internal labels (loop top, done, dispatch
+    // wrappers) sit past the block, body, and trap slots and are filled with
+    // raw instruction indices as the drain is emitted.
+    fn reserveLabel(): Int {
+        this.labels.push(-1);
+        return this.labels.length() - 1;
+    }
+
+    // Collect defer bodies in the emitter's order: block-level Defer instrs in
+    // block/instruction order first, then each collected body's nested Defer
+    // instrs. A Defer instr's registration id then equals its body's index in
+    // deferBodies, and deferChildren[bi] is the id the first Defer inside body
+    // bi registers under.
+    fn __scanDefers(): Void {
+        let b = 0;
+        while b < this.f.blocks.length() {
+            let instrs = this.f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() {
+                switch instrs[i] {
+                    case.Defer(_, body):
+                    this.deferBodies.push(body);
+                    pass;
+                    default: pass;
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        let bodyId = 0;
+        while bodyId < this.deferBodies.length() {
+            this.deferChildren.push(this.deferBodies.length());
+            let instrs = this.deferBodies[bodyId];
+            let i = 0;
+            while i < instrs.length() {
+                switch instrs[i] {
+                    case.Defer(_, body):
+                    this.deferBodies.push(body);
+                    pass;
+                    default: pass;
+                }
+                i = i + 1;
+            }
+            bodyId = bodyId + 1;
+        }
+        this.deferCount = this.deferBodies.length();
+    }
+
+    // Drain loop mirroring the emitter's emitRunDefers: threshold = entry depth
+    // + keep; while rnx_defer_len > threshold, pop a body index and dispatch it
+    // to its outlined body through a rel32 call. Entry depth lives in the hidden
+    // slot one past the throw payload slot; the popped index parks in the slot
+    // past that for the compare chain.
+    fn __emitDrain(keep: Int): Void {
+        let entrySlot = this.f.locals.length() + 1;
+        let scratch = this.f.locals.length() + 2;
+        let loopTopL = this.reserveLabel();
+        let loopTop = this.code.length();
+        this.labels[loopTopL] = loopTop;
+        this.load(entrySlot, 1);
+        this.emit(StencilOp.ConstI32, [keep]);
+        this.emit(StencilOp.AddRaxRcx, []);
+        this.emit(StencilOp.MoveRaxRcx, []);
+        if (!this.invoke("runtime:rnx_defer_len")) {
+            this.error(-1, -1, "Defer.Unresolved");
+        }
+        this.emit(StencilOp.CmpRaxRcx, []);
+        let doneL = this.reserveLabel();
+        this.branch(StencilOp.BrIfBelowEqual, doneL);
+        if (!this.invoke("runtime:rnx_defer_pop")) {
+            this.error(-1, -1, "Defer.Unresolved");
+        }
+        this.store(scratch);
+        let wi = 0;
+        let wrappers: Array<Int> = [];
+        while wi < this.deferCount {
+            this.emit(StencilOp.ConstI32, [wi]);
+            this.load(scratch, 1);
+            this.emit(StencilOp.CmpRaxRcx, []);
+            let wrapperL = this.reserveLabel();
+            wrappers.push(wrapperL);
+            this.branch(StencilOp.BrIfEqual, wrapperL);
+            wi = wi + 1;
+        }
+        this.branch(StencilOp.Br, doneL);
+        wi = 0;
+        while wi < this.deferCount {
+            this.labels[wrappers[wi]] = this.code.length();
+            this.branch(StencilOp.CallInstr, this.f.blocks.length() + wi);
+            this.branch(StencilOp.Br, loopTopL);
+            wi = wi + 1;
+        }
+        this.labels[doneL] = this.code.length();
     }
 
     fn branch(op: StencilOp, target: Int): Void {
@@ -448,7 +627,7 @@ class __StencilLower {
             this.store(dst);
             return "";
         }
-        let name = "Arith." + arithOpText(op);
+        let name = "Arith." + __arithOpName(op);
         let ty = LirType.I64;
         switch kind {
             case.UInt: ty = LirType.U64;
@@ -872,7 +1051,14 @@ class __StencilLower {
             case.Convert(_, dst, src, kind): return this.convert(dst, src, kind);
             case.Arith(_, op, kind, dst, lhs, rhs): return this.arithmetic(op, kind, dst, lhs, rhs);
             case.Cmp(_, op, kind, dst, lhs, rhs): return this.compare(op, kind, dst, lhs, rhs);
-            case.Call(cd): return this.call(cd);
+            case.Call(cd):
+            if this.inDeferBody && (cd.err != null || cd.errSentinel >= 0) {
+                // A defer body has no error branch terminator, so a checked call
+                // cannot keep its CFG inside one (builder rule: "defer bodies
+                // have no error branch terminator").
+                return "Call.Throwing.DeferBody";
+            }
+            return this.call(cd);
             case.ObjNew(_, dst, klass, size):
             if size < 16 || klass < 0 || klass >= this.module.classes.length() {
                 return "ObjNew.Type";
@@ -1014,6 +1200,24 @@ class __StencilLower {
             }
             return "Retain.Type";
             case.Release(_, id, local): return this.release(id, local);
+            case.Defer(_, body):
+            // Register the body index on the global defer stack; the body itself
+            // is outlined after the blocks and dispatched by index.
+            this.emit(StencilOp.ArgRdiI32, [this.deferId]);
+            this.deferId = this.deferId + 1;
+            if (!this.invoke("runtime:rnx_defer_push")) {
+                return "Defer.Unresolved";
+            }
+            return "";
+            case.RunDefers(_, keep):
+            if keep < 0 {
+                return "RunDefers.Negative";
+            }
+            if this.deferCount == 0 {
+                return "";
+            }
+            this.__emitDrain(keep);
+            return "";
             case.StaticLoad(_, dst, slotIndex):
             if slotIndex < 0 || slotIndex >= this.module.statics.length() {
                 return "StaticLoad.Type";
@@ -1075,7 +1279,7 @@ class __StencilLower {
             }
             this.load(obj, 7);
             return this.runtimeCall("rnx_genref_invalidate", "GenRefInvalidate", -1);
-            default: return __op_name(instrDump(ins));
+            default: return __instrForm(ins);
         }
     }
 
@@ -1200,15 +1404,18 @@ class __StencilLower {
             if payload != "" {
                 return payload;
             }
+            let park = this.f.locals.length();
             if catchBind != null {
                 let cb = catchBind as CatchBinding;
-                if cb.depth > 0 {
-                    // Defers run during unwind via rnx_defer_len/pop; JIT defer
-                    // lowering is a separate form.
-                    return "Throw.Defer";
+                // The payload parks in the frame scratch slot across the drain:
+                // the drain loop clobbers rax, and the binding takes the payload
+                // after the defers have run (the emitter's push/pop around the
+                // drain). No exit cleanup runs on this path.
+                if this.deferCount > 0 {
+                    this.store(park);
+                    this.__emitDrain(cb.depth);
+                    this.load(park, 0);
                 }
-                // The error value binds to the catch local and control jumps to
-                // the catch block; no exit cleanup runs on this path.
                 this.store(cb.local);
                 this.branch(StencilOp.Br, cb.bb);
                 return "";
@@ -1218,11 +1425,13 @@ class __StencilLower {
             // propagates up and the locals leak with it. A fresh throw releases the
             // owned locals that were not handed to a callee; locals passed as call
             // arguments are in flight to the throwing frame and leak. The payload is
-            // parked in a frame scratch slot one past the last local and reloaded
-            // into rdi for rnx_error_set.
+            // parked in a frame scratch slot one past the last local, defers drain
+            // first (keep=0), and the payload reloads into rdi for rnx_error_set.
             let rethrow = lirTypeEq(this.local(src), LirType.Error);
-            let park = this.f.locals.length();
-            this.emit(StencilOp.StoreStackRax, [16 + park * 8]);
+            this.store(park);
+            if this.deferCount > 0 {
+                this.__emitDrain(0);
+            }
             let snap = this.__ownsSnapshot();
             let li = 0;
             while li < this.f.locals.length() {
@@ -1246,16 +1455,19 @@ class __StencilLower {
             this.emit(StencilOp.Ret, []);
             return "";
             case.BrErr(_, err, catchBb, catchBind, nextBb, depth):
-            if depth > 0 {
-                return "BrErr.Defer";
-            }
-            // Take the pending error (read and clear) into rax, bind it to the
-            // catch local, then route: nonzero goes to the catch block, zero falls
-            // through. The err sentinel local is a marker only; the global pending
-            // slot is the channel.
+            // Take the pending error (read and clear) into rax, park it across
+            // the defer drain, bind it to the catch local, then route: nonzero
+            // goes to the catch block, zero falls through. The err sentinel local
+            // is a marker only; the global pending slot is the channel.
             let taken = this.runtimeCall("rnx_error_take", "BrErr", -1);
             if taken != "" {
                 return taken;
+            }
+            let park = this.f.locals.length();
+            if this.deferCount > 0 {
+                this.store(park);
+                this.__emitDrain(depth);
+                this.load(park, 0);
             }
             this.store(catchBind);
             this.emit(StencilOp.TestRax, []);
@@ -1263,9 +1475,6 @@ class __StencilLower {
             this.branch(StencilOp.Br, nextBb);
             return "";
             case.Rethrow(_, catchBb, err, depth):
-            if depth > 0 {
-                return "Rethrow.Defer";
-            }
             let errTy = this.local(err);
             if !lirTypeEq(errTy, LirType.Error) && !lirTypeEq(errTy, LirType.Str)
                 && objNameOf(errTy) == "" {
@@ -1273,16 +1482,25 @@ class __StencilLower {
             }
             // Forward the owned catch binding: retain it (untagged for the retain)
             // and keep the tagged value in rax, then jump to the target block.
+            // With defers pending, the tagged value parks across the drain.
             this.load(err, 7);
             this.emit(StencilOp.AndRdiI8, [-2]);
             let kept = this.runtimeCall("rnx_retain", "Rethrow", -1);
             if kept != "" {
                 return kept;
             }
-            this.load(err, 0);
+            let park = this.f.locals.length();
+            if this.deferCount > 0 {
+                this.load(err, 0);
+                this.store(park);
+                this.__emitDrain(depth);
+                this.load(park, 0);
+            } else {
+                this.load(err, 0);
+            }
             this.branch(StencilOp.Br, catchBb);
             return "";
-            default: return __op_name(termDump(term));
+            default: return __termForm(term);
         }
     }
 
@@ -1306,11 +1524,26 @@ class __StencilLower {
             this.error(-1, -1, "Function.Frame");
             return;
         }
-        this.literals.collect(this.f);
+        this.__scanDefers();
+        this.literals.collect(this.f, this.deferBodies);
+        if this.deferCount > 0 {
+            // Hidden frame slots past the locals: the throw payload parks at L,
+            // the entry defer depth at L+1, and the drain dispatch index at L+2.
+            this.frame = ((16 + (this.f.locals.length() + 3) * 8 + 15) / 16) * 16 + 8;
+        }
+        // Label slots: blocks 0..B-1, defer bodies B..B+D-1, trap block B+D;
+        // drain-internal labels reserve past these as they are emitted.
+        let labelSlots = this.f.blocks.length() + this.deferCount + 1;
+        let li = 0;
+        while li < labelSlots {
+            this.labels.push(-1);
+            li = li + 1;
+        }
         this.emit(StencilOp.AllocFrame, [this.frame]);
         this.emit(StencilOp.ConstI32, [0]);
         let slot = 0;
-        while slot < this.f.locals.length() {
+        let zeroTo = this.deferCount > 0 ? this.f.locals.length() + 3 : this.f.locals.length();
+        while slot < zeroTo {
             this.store(slot);
             slot = slot + 1;
         }
@@ -1332,9 +1565,17 @@ class __StencilLower {
             this.owns[p] = false;
             p = p + 1;
         }
+        if this.deferCount > 0 {
+            // Capture the entry depth so a drain only pops defers this frame
+            // registered, leaving outer frames' defers untouched.
+            let cap = this.runtimeCall("rnx_defer_len", "Defer", this.f.locals.length() + 1);
+            if cap != "" {
+                this.error(-1, -1, cap);
+            }
+        }
         let b = 0;
         while b < this.f.blocks.length() {
-            this.labels.push(this.code.length());
+            this.labels[b] = this.code.length();
             let block = this.f.blocks[b];
             let i = 0;
             while i < block.instrs.length() {
@@ -1350,8 +1591,34 @@ class __StencilLower {
             }
             b = b + 1;
         }
+        // Outlined defer bodies: each runs as a subroutine one call frame below
+        // the function base. The dispatch call pushed the dispatcher's return
+        // address onto [rsp], so the body keeps rsp there and reaches the shared
+        // locals at rsp+24+id*8 (bodyBase=8). The body's own calls then push
+        // below that slot, leaving the dispatcher's return address intact for the
+        // final ret.
+        let bi = 0;
+        while bi < this.deferCount {
+            this.labels[this.f.blocks.length() + bi] = this.code.length();
+            this.deferId = this.deferChildren[bi];
+            this.inDeferBody = true;
+            this.bodyBase = 8;
+            let body = this.deferBodies[bi];
+            let j = 0;
+            while j < body.length() {
+                let form = this.instruction(body[j]);
+                if form != "" {
+                    this.error(bi, j, form);
+                }
+                j = j + 1;
+            }
+            this.emit(StencilOp.Ret, []);
+            this.inDeferBody = false;
+            this.bodyBase = 0;
+            bi = bi + 1;
+        }
         if this.needTrap {
-            this.labels.push(this.code.length());
+            this.labels[this.f.blocks.length() + this.deferCount] = this.code.length();
             this.emitTrapBlock();
         }
         let i = 0;
@@ -1477,7 +1744,7 @@ class __StencilLower {
     // test the pointer, jump to the panic block at the end of the function.
     fn armNullTrap(): Void {
         this.needTrap = true;
-        this.branch(StencilOp.BrIfEqual, this.f.blocks.length());
+        this.branch(StencilOp.BrIfEqual, this.f.blocks.length() + this.deferCount);
     }
 
     fn emitTrapBlock(): Void {

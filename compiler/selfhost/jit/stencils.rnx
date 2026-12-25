@@ -72,7 +72,10 @@ export enum StencilOp {
     StaticLoadCell,
     StaticStoreCell,
     OrRaxI8,
-    AndRdiI8
+    AndRdiI8,
+    BrIfBelowEqual,
+    MoveRaxRcx,
+    CallInstr
 }
 
 export enum PatchKind {
@@ -200,6 +203,14 @@ fn x64Stencil(op: StencilOp): Stencil {
         // untags it on rethrow (rdi &= -2, a no-op for 8-aligned Str pointers).
         case.OrRaxI8: return new Stencil([0x48, 0x83, 0xc8, 0], [new PatchField(3, 1, PatchKind.Signed)]);
         case.AndRdiI8: return new Stencil([0x48, 0x83, 0xe7, 0], [new PatchField(3, 1, PatchKind.Signed)]);
+        // jbe rel32: the defer drain loop exits when depth <= entry depth + keep.
+        case.BrIfBelowEqual: return new Stencil([0x0f, 0x86, 0, 0, 0, 0], [new PatchField(2, 4, PatchKind.Branch)]);
+        // mov rcx, rax: carry the drain threshold into the compare register.
+        case.MoveRaxRcx: return new Stencil([0x48, 0x89, 0xc1], []);
+        // call rel32 to an instruction index inside the same image: the defer
+        // dispatch invokes an outlined body, and the Branch patch resolves the
+        // target the same way a Br does.
+        case.CallInstr: return new Stencil([0xe8, 0, 0, 0, 0], [new PatchField(1, 4, PatchKind.Branch)]);
         case.FloatToIntSaturating:
         // CVTTSD2SI already yields i64::MIN on negative overflow. NaN and
         // positive overflow need separate paths to match LIR conversion.
