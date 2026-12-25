@@ -8306,7 +8306,24 @@ pub mod freestanding_floor {
         } else {
             String::from_utf8_lossy(str_bytes(w as *const u8)).into_owned()
         };
-        drop(msg);
+        // Host prints "Uncaught exception: {msg}" to stderr (eprintln appends a
+        // newline). The floor writes the host-identical line through the console
+        // hook (the stub io serial writer); the stream is the freestanding console
+        // rather than stderr, per the optional REQ-RT-03 console hook.
+        let line = format!("Uncaught exception: {}\n", msg);
+        unsafe {
+            super::super::io::rnx_print_str(line.as_ptr(), line.len());
+        }
+        // Host consumes the pending-error handle: swap it to 0, then if a handle
+        // was pending, print its native trace and release the record. The floor
+        // has the handle slot and the record release but not error_native_trace_text
+        // (host error.rs), so the native-trace text is a remaining intentional
+        // delta (no trace/backtrace on the floor, consistent with the Part 12 list);
+        // the record is still released so the pending handle does not leak.
+        let handle = PENDING_ERROR_HANDLE_FS.with_mut(|held| core::mem::replace(held, 0));
+        if handle > 0 {
+            super::super::error::do_release(handle);
+        }
         if !error_is_object(w) {
             unsafe { rnx_release_str(w as *mut u8) };
         }

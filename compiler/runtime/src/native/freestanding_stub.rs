@@ -304,8 +304,18 @@ pub unsafe extern "C" fn __rnx_future_cancel(_id: i64) -> i64 {
     -1
 }
 
+// Parity with host_items (collections.rs rnx_async_reject): resolve the error
+// handle, and when a reason is present store it as the pending error so
+// rnx_error_take answers it. This writes the SAME pending-error state the floor's
+// rnx_error_take reads (collections freestanding_floor PENDING_ERROR_FS /
+// PENDING_ERROR_HANDLE_FS via set_pending_error), not a duplicate, so a freestanding
+// reject and rnx_error_take round-trip the reason encoding exactly as the host does.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_async_reject(_reason: *const u8, _error: i64) -> i64 {
+pub unsafe extern "C" fn rnx_async_reject(reason: *const u8, error: i64) -> i64 {
+    let handle = super::super::collections::resolve_error_handle(error);
+    if !reason.is_null() {
+        super::super::collections::set_pending_error(&super::super::common::native_str(reason), handle);
+    }
     1
 }
 
@@ -893,20 +903,66 @@ pub(crate) fn str_from_bytes(bytes: &[u8]) -> *mut u8 { let out = crate::common:
 
 #[allow(unused)]
 pub mod sync {
+use super::super::collections::SpinMutex;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+
+// Defer stack (host DEFER_STACK): a single-threaded stack of deferred ids.
+// pop on empty answers u64::MAX exactly as the host does (the floor previously
+// answered 0, a silent-drop divergence).
+static DEFER_STACK_FS: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_defer_push(id: u64) {}
+pub unsafe extern "C" fn rnx_defer_push(id: u64) {
+    DEFER_STACK_FS.with_mut(|s| s.push(id));
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_defer_pop() -> u64 { 0 }
+pub unsafe extern "C" fn rnx_defer_pop() -> u64 {
+    DEFER_STACK_FS.with_mut(|s| s.pop().unwrap_or(u64::MAX))
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_defer_len() -> u64 { 0 }
+pub unsafe extern "C" fn rnx_defer_len() -> u64 {
+    DEFER_STACK_FS.with(|s| s.len() as u64)
+}
+
+// Atomic-by-id registry (host atomic_cell sharded AtomicI64): single-threaded
+// id -> value. fetch_add returns the previous value (host AtomicI64 semantics);
+// get on an unset id answers 0; cas compares against the current (0 if unset).
+// The floor previously no-opped these (get -> 0, set ignored, fetch_add -> 0,
+// cas -> false), so AtomicInt.byId round-trips were broken on freestanding.
+static ATOMICS_FS: SpinMutex<BTreeMap<i64, i64>> = SpinMutex::new(BTreeMap::new());
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_atomic_get(id: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_sync_atomic_get(id: i64) -> i64 {
+    ATOMICS_FS.with(|m| m.get(&id).copied().unwrap_or(0))
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_atomic_set(id: i64, val: i64) {}
+pub unsafe extern "C" fn rnx_sync_atomic_set(id: i64, val: i64) {
+    ATOMICS_FS.with_mut(|m| {
+        m.insert(id, val);
+    });
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_atomic_fetch_add(id: i64, delta: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_sync_atomic_fetch_add(id: i64, delta: i64) -> i64 {
+    ATOMICS_FS.with_mut(|m| {
+        let entry = m.entry(id).or_insert(0);
+        let prev = *entry;
+        *entry = prev.wrapping_add(delta);
+        prev
+    })
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_atomic_cas(id: i64, expected: i64, new_val: i64) -> bool { false }
+pub unsafe extern "C" fn rnx_sync_atomic_cas(id: i64, expected: i64, new_val: i64) -> bool {
+    ATOMICS_FS.with_mut(|m| {
+        let cur = m.get(&id).copied().unwrap_or(0);
+        if cur == expected {
+            m.insert(id, new_val);
+            true
+        } else {
+            false
+        }
+    })
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_ptr_atomic_load_i64(addr: i64) -> i64 {
     #[cfg(target_has_atomic = "64")]
@@ -1035,32 +1091,145 @@ pub unsafe extern "C" fn rnx_ptr_atomic_cas_i8(addr: i64, expected: i64, new_val
         false
     }
 }
+// Channel registry (host SYNC_CHANNELS Arc<ChannelQueue>): single-threaded FIFO
+// queues of raw/heap items. send retains the value (host rnx_any_retain for a raw
+// value, rnx_retain for a heap pointer); a Str heap item boxes as any on recv
+// (host rnx_any_box(TAG_STR, bits)); try_recv unboxes and releases the popped
+// value (empty -> -1, host); drop releases each item with its typed release. The
+// floor previously no-opped every channel call, so Channel send/recv round-trips
+// were broken on freestanding. recv on an empty queue answers 0: single-threaded
+// there is no sender to wake, where the host cv.wait would block forever.
+enum HeapKindFs {
+    Str,
+    Obj { size: usize, dtor: usize },
+    Arr { elem_size: usize, elem_dtor: usize },
+}
+
+enum ChanItemFs {
+    Raw(i64),
+    Heap { addr: usize, kind: HeapKindFs },
+}
+
+static CHANNELS_FS: SpinMutex<BTreeMap<i64, VecDeque<ChanItemFs>>> = SpinMutex::new(BTreeMap::new());
+
+fn as_dtor_fs(addr: usize) -> Option<unsafe extern "C" fn(*mut u8)> {
+    if addr == 0 {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(*mut u8)>(addr) })
+    }
+}
+
+fn chan_item_value(item: &ChanItemFs) -> i64 {
+    match item {
+        ChanItemFs::Raw(v) => *v,
+        ChanItemFs::Heap { addr, .. } => *addr as i64,
+    }
+}
+
+fn chan_release_typed(item: &ChanItemFs) {
+    match item {
+        ChanItemFs::Raw(v) => unsafe { super::super::collections::rnx_any_release(*v as u64) },
+        ChanItemFs::Heap { addr, kind } => {
+            let ptr = *addr as *mut u8;
+            unsafe {
+                match kind {
+                    HeapKindFs::Str => super::super::string::rnx_release_str(ptr),
+                    HeapKindFs::Obj { size, dtor } => {
+                        super::super::common::rnx_release(ptr, *size, as_dtor_fs(*dtor))
+                    }
+                    HeapKindFs::Arr { elem_size, elem_dtor } => {
+                        super::super::collections::rnx_release_array(ptr, *elem_size, as_dtor_fs(*elem_dtor))
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_channel_send(id: i64, val: i64) {}
+pub unsafe extern "C" fn rnx_sync_channel_send(id: i64, val: i64) {
+    unsafe { super::super::collections::rnx_any_retain(val as u64) };
+    CHANNELS_FS.with_mut(|m| {
+        m.entry(id).or_insert_with(VecDeque::new).push_back(ChanItemFs::Raw(val));
+    });
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_channel_send_str(id: i64, ptr: *mut u8) {}
+pub unsafe extern "C" fn rnx_sync_channel_send_str(id: i64, ptr: *mut u8) {
+    unsafe { super::super::common::rnx_retain(ptr) };
+    CHANNELS_FS.with_mut(|m| {
+        m.entry(id)
+            .or_insert_with(VecDeque::new)
+            .push_back(ChanItemFs::Heap { addr: ptr as usize, kind: HeapKindFs::Str });
+    });
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sync_channel_send_obj(
     id: i64,
     ptr: *mut u8,
     size: usize,
     dtor: usize,
-) {}
+) {
+    unsafe { super::super::common::rnx_retain(ptr) };
+    CHANNELS_FS.with_mut(|m| {
+        m.entry(id)
+            .or_insert_with(VecDeque::new)
+            .push_back(ChanItemFs::Heap { addr: ptr as usize, kind: HeapKindFs::Obj { size, dtor } });
+    });
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sync_channel_send_array(
     id: i64,
     ptr: *mut u8,
     elem_size: usize,
     elem_dtor: usize,
-) {}
+) {
+    unsafe { super::super::common::rnx_retain(ptr) };
+    CHANNELS_FS.with_mut(|m| {
+        m.entry(id)
+            .or_insert_with(VecDeque::new)
+            .push_back(ChanItemFs::Heap { addr: ptr as usize, kind: HeapKindFs::Arr { elem_size, elem_dtor } });
+    });
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_channel_recv(id: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_sync_channel_recv(id: i64) -> i64 {
+    let item = CHANNELS_FS.with_mut(|m| m.get_mut(&id).and_then(|q| q.pop_front()));
+    match item {
+        Some(ChanItemFs::Heap { addr, kind: HeapKindFs::Str }) => {
+            unsafe { super::super::collections::rnx_any_box(super::super::common::TAG_STR, addr as u64) as i64 }
+        }
+        Some(ChanItemFs::Raw(v)) => v,
+        Some(ChanItemFs::Heap { addr, .. }) => addr as i64,
+        None => 0,
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_channel_try_recv(id: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_sync_channel_try_recv(id: i64) -> i64 {
+    let item = CHANNELS_FS.with_mut(|m| m.get_mut(&id).and_then(|q| q.pop_front()));
+    match item {
+        Some(item) => {
+            let v = chan_item_value(&item);
+            let out = unsafe { super::super::collections::rnx_any_unbox(v as u64) as i64 };
+            unsafe { super::super::collections::rnx_any_release(v as u64) };
+            out
+        }
+        None => -1,
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_channel_drop(id: i64) {}
+pub unsafe extern "C" fn rnx_sync_channel_drop(id: i64) {
+    CHANNELS_FS.with_mut(|m| {
+        if let Some(q) = m.get_mut(&id) {
+            while let Some(item) = q.pop_front() {
+                chan_release_typed(&item);
+            }
+        }
+    });
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_sync_channel_len(id: i64) -> i64 { 0 }
+pub unsafe extern "C" fn rnx_sync_channel_len(id: i64) -> i64 {
+    CHANNELS_FS.with(|m| m.get(&id).map(|q| q.len() as i64).unwrap_or(0))
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_mutex_lock(id: i64) {}
 #[unsafe(no_mangle)]
