@@ -38,6 +38,7 @@ export enum StencilOp {
     ArgR9I64,
     PadCallStack,
     PushR10,
+    PushImm8,
     DropCallStack,
     ArgXmm0R10,
     ArgXmm1R10,
@@ -74,6 +75,12 @@ export enum StencilOp {
     OrRaxI8,
     AndRdiI8,
     BrIfBelowEqual,
+    BrIfBelowSigned,
+    BrIfBelowUnsigned,
+    BrIfBelowEqualSigned,
+    ArgRsiPageAbs,
+    ArgR9PageAbs,
+    LeaNopRspRsi,
     MoveRaxRcx,
     CallInstr,
     MovdRaxXmm0,
@@ -183,6 +190,9 @@ fn x64Stencil(op: StencilOp): Stencil {
         case.ArgR9I64: return __arg_i64(0x49, 0xb9);
         case.PadCallStack: return new Stencil([0x48, 0x83, 0xec, 8], []);
         case.PushR10: return new Stencil([0x41, 0x52], []);
+        // push imm8 (sign-extended to 64 bits): the two stacked closure_set
+        // descriptor arguments (elem_size, elem_dtor) are small constants.
+        case.PushImm8: return new Stencil([0x6a, 0], [new PatchField(1, 1, PatchKind.Signed)]);
         case.DropCallStack: return new Stencil([0x48, 0x81, 0xc4, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.Signed)]);
         case.ArgXmm0R10: return new Stencil([0x66, 0x49, 0x0f, 0x6e, 0xc2], []);
         case.ArgXmm1R10: return new Stencil([0x66, 0x49, 0x0f, 0x6e, 0xca], []);
@@ -232,6 +242,17 @@ fn x64Stencil(op: StencilOp): Stencil {
         case.AndRdiI8: return new Stencil([0x48, 0x83, 0xe7, 0], [new PatchField(3, 1, PatchKind.Signed)]);
         // jbe rel32: the defer drain loop exits when depth <= entry depth + keep.
         case.BrIfBelowEqual: return new Stencil([0x0f, 0x86, 0, 0, 0, 0], [new PatchField(2, 4, PatchKind.Branch)]);
+        // Range-switch branch variants: signed jl/jle and unsigned jb use the
+        // 0f 8c / 0f 8e / 0f 82 rel32 forms; BrIfBelowEqual (jbe) already exists.
+        case.BrIfBelowSigned: return new Stencil([0x0f, 0x8c, 0, 0, 0, 0], [new PatchField(2, 4, PatchKind.Branch)]);
+        case.BrIfBelowUnsigned: return new Stencil([0x0f, 0x82, 0, 0, 0, 0], [new PatchField(2, 4, PatchKind.Branch)]);
+        case.BrIfBelowEqualSigned: return new Stencil([0x0f, 0x8e, 0, 0, 0, 0], [new PatchField(2, 4, PatchKind.Branch)]);
+        // Page-absolute runtime arguments: mov rsi/r9, imm64 resolved against the
+        // mapping base (a closure function address or its destructor pointer).
+        case.ArgRsiPageAbs: return __arg_i64_abs(0x48, 0xbe);
+        case.ArgR9PageAbs: return __arg_i64_abs(0x49, 0xb9);
+        // lea rsi, [rsp+disp32]: point rsi at the stacked invoke_many argument array.
+        case.LeaNopRspRsi: return new Stencil([0x48, 0x8d, 0xb4, 0x24, 0, 0, 0, 0], [new PatchField(4, 4, PatchKind.Signed)]);
         // mov rcx, rax: carry the drain threshold into the compare register.
         case.MoveRaxRcx: return new Stencil([0x48, 0x89, 0xc1], []);
         // call rel32 to an instruction index inside the same image: the defer
@@ -301,4 +322,8 @@ fn __load_stack(rex: Int): Stencil {
 
 fn __arg_i64(rex: Int, opcode: Int): Stencil {
     return new Stencil([rex, opcode, 0, 0, 0, 0, 0, 0, 0, 0], [new PatchField(2, 8, PatchKind.Signed)]);
+}
+
+fn __arg_i64_abs(rex: Int, opcode: Int): Stencil {
+    return new Stencil([rex, opcode, 0, 0, 0, 0, 0, 0, 0, 0], [new PatchField(2, 8, PatchKind.PageAbsolute)]);
 }

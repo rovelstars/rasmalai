@@ -17,6 +17,9 @@ import {
     MethodRef,
     Module,
     NumKind,
+    SwitchCase,
+    SwitchPat,
+    IsDecision,
     Terminator
 } from "../../lir/instr";
 import { Span } from "../../diagnostics/lib";
@@ -48,7 +51,9 @@ fn moduleSymbols(execute: Bool): Map<String, Int> {
         "rnx_error_set", "rnx_error_take", "rnx_error_release", "rnx_error_str", "rnx_report_uncaught",
         "rnx_int_to_str", "rnx_uint_to_str", "rnx_bool_to_str", "rnx_string_concat",
         "rnx_float_to_str", "rnx_float32_to_str", "rnx_print_val", "rnx_string_len",
-        "rnx_defer_push", "rnx_defer_pop", "rnx_defer_len"];
+        "rnx_defer_push", "rnx_defer_pop", "rnx_defer_len",
+        "rnx_closure_register", "rnx_closure_new", "rnx_closure_set", "rnx_closure_invoke_many",
+        "rnx_any_tag", "rnx_obj_class", "rnx_error_class"];
     let i = 0;
     while i < names.length() {
         let addr = 1;
@@ -1091,6 +1096,176 @@ fn probeDrainInBodyModule(): Module {
             Instr.Const(s, 0, Lit.Int(0)),
             Instr.RunDefers(s, 0)], Terminator.Ret([0]))]);
     let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+// S3i switch: Int arms with a default. Scrutinee 5 matches the Int(5) arm and
+// returns block 2's value, 22.
+fn switchIntModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let main = __fn("Main", [], i64, [i64, i64], [
+        new Block([Instr.Const(s, 0, Lit.Int(5))],
+            Terminator.Switch(s, 0, [
+                new SwitchCase(SwitchPat.Int(3), 1),
+                new SwitchCase(SwitchPat.Int(5), 2)], 3)),
+        new Block([Instr.Const(s, 1, Lit.Int(11))], Terminator.Ret([1])),
+        new Block([Instr.Const(s, 1, Lit.Int(22))], Terminator.Ret([1])),
+        new Block([Instr.Const(s, 1, Lit.Int(33))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// S3i switch: signed inclusive range. Scrutinee 10 lies in [5, 10] and returns
+// block 1's value, 1.
+fn switchRangeInclModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let main = __fn("Main", [], i64, [i64, i64], [
+        new Block([Instr.Const(s, 0, Lit.Int(10))],
+            Terminator.Switch(s, 0, [
+                new SwitchCase(SwitchPat.Range(5, 10, true), 1)], 2)),
+        new Block([Instr.Const(s, 1, Lit.Int(1))], Terminator.Ret([1])),
+        new Block([Instr.Const(s, 1, Lit.Int(0))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// S3i switch: signed exclusive range. Scrutinee 10 is not below the exclusive
+// upper bound 10, so it falls through to the default and returns 0.
+fn switchRangeExclModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let main = __fn("Main", [], i64, [i64, i64], [
+        new Block([Instr.Const(s, 0, Lit.Int(10))],
+            Terminator.Switch(s, 0, [
+                new SwitchCase(SwitchPat.Range(5, 10, false), 1)], 2)),
+        new Block([Instr.Const(s, 1, Lit.Int(1))], Terminator.Ret([1])),
+        new Block([Instr.Const(s, 1, Lit.Int(0))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// S3i switch Is: a Box object dispatches through rnx_obj_class against the
+// target class id. The Box is class 0, so the Class(0) arm matches and returns 1.
+fn switchIsClassModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let fields: Array<FieldDesc> = [new FieldDesc("id", i64, false, "Box")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("id", 0);
+    let desc = new ClassDesc("Box", false, [], fields, fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let main = __fn("Main", [], i64, [LirType.Obj("Box"), i64, i64], [
+        new Block([
+            Instr.ObjNew(s, 0, 0, 24),
+            Instr.Const(s, 2, Lit.Int(7)),
+            Instr.SetField(s, 0, 0, 2)],
+            Terminator.Switch(s, 0, [
+                new SwitchCase(SwitchPat.Is("Box", 0, IsDecision.Class(0)), 1)], 2)),
+        new Block([Instr.Const(s, 1, Lit.Int(1))], Terminator.Ret([1])),
+        new Block([Instr.Const(s, 1, Lit.Int(0))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Box", 0);
+    module.functions.push(main);
+    return module;
+}
+
+// S3i closure: an int capture summed with the call argument. closure0(a, cap) =
+// a + cap; Main captures 40, invokes with 2, and reads back 42.
+fn closureApplyModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let closure0 = __fn("closure0", [i64, i64], i64, [i64, i64, i64], [
+        new Block([Instr.Arith(s, ArithOp.Add, NumKind.Int, 2, 0, 1)], Terminator.Ret([2]))]);
+    let main = __fn("Main", [], i64, [i64, LirType.Closure, i64, i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(40)),
+            Instr.ClosureNew(s, 1, 0, [0], false, false),
+            Instr.Const(s, 2, Lit.Int(2)),
+            Instr.Call(new CallData(s, [3], null, CallTarget.Value(1), [2])),
+            Instr.Release(s, 1, false)], Terminator.Ret([3]))]);
+    let module = new Module();
+    module.functions.push(closure0);
+    module.functions.push(main);
+    return module;
+}
+
+// S3i closure with no captures: double(a) = a * 2. Main captures nothing,
+// invokes with 5, and reads back 10.
+fn closureNoCaptureModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let double = __fn("double", [i64], i64, [i64, i64], [
+        new Block([
+            Instr.Const(s, 1, Lit.Int(2)),
+            Instr.Arith(s, ArithOp.Mul, NumKind.Int, 1, 0, 1)], Terminator.Ret([1]))]);
+    let main = __fn("Main", [], i64, [LirType.Closure, i64, i64], [
+        new Block([
+            Instr.ClosureNew(s, 0, 0, [], false, false),
+            Instr.Const(s, 1, Lit.Int(5)),
+            Instr.Call(new CallData(s, [2], null, CallTarget.Value(0), [1])),
+            Instr.Release(s, 0, false)], Terminator.Ret([2]))]);
+    let module = new Module();
+    module.functions.push(double);
+    module.functions.push(main);
+    return module;
+}
+
+// S3i closure with a retained string capture: lenPlus(a, cap) = a + len(cap).
+// Main captures "abc" (length 3), invokes with 2, and reads back 5.
+fn closureStrModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let lenPlus = __fn("lenPlus", [i64, LirType.Str], i64, [i64, LirType.Str, i64, i64], [
+        new Block([
+            Instr.Call(new CallData(s, [2], null, CallTarget.Builtin("rnx_string_len"), [1])),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 0, 2)], Terminator.Ret([3]))]);
+    let main = __fn("Main", [], i64, [LirType.Str, LirType.Closure, i64, i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Str("abc")),
+            Instr.ClosureNew(s, 1, 0, [0], false, false),
+            Instr.Const(s, 2, Lit.Int(2)),
+            Instr.Call(new CallData(s, [3], null, CallTarget.Value(1), [2])),
+            Instr.Release(s, 1, false),
+            Instr.Release(s, 0, false)], Terminator.Ret([3]))]);
+    let module = new Module();
+    module.functions.push(lenPlus);
+    module.functions.push(main);
+    return module;
+}
+
+// S3i closure with an object capture carrying size and destructor: readBox(a,
+// cap) = a + cap.id. Main allocates a Box with id 7, captures it, invokes with
+// 3, and reads back 10.
+fn closureObjModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let fields: Array<FieldDesc> = [new FieldDesc("id", i64, false, "Box")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("id", 0);
+    let desc = new ClassDesc("Box", false, [], fields, fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let readBox = __fn("readBox", [i64, LirType.Obj("Box")], i64, [i64, LirType.Obj("Box"), i64, i64], [
+        new Block([
+            Instr.GetField(s, 2, 1, 0),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 0, 2)], Terminator.Ret([3]))]);
+    let main = __fn("Main", [], i64, [LirType.Obj("Box"), LirType.Closure, i64, i64], [
+        new Block([
+            Instr.ObjNew(s, 0, 0, 24),
+            Instr.Const(s, 2, Lit.Int(7)),
+            Instr.SetField(s, 0, 0, 2),
+            Instr.ClosureNew(s, 1, 0, [0], false, false),
+            Instr.Const(s, 2, Lit.Int(3)),
+            Instr.Call(new CallData(s, [3], null, CallTarget.Value(1), [2])),
+            Instr.Release(s, 1, false),
+            Instr.Release(s, 0, false)], Terminator.Ret([3]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Box", 0);
+    module.functions.push(readBox);
     module.functions.push(main);
     return module;
 }

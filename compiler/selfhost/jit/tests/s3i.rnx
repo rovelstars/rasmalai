@@ -1,0 +1,82 @@
+import { OS } from "@std/os";
+import {
+    closureApplyModule,
+    closureNoCaptureModule,
+    closureObjModule,
+    closureStrModule,
+    moduleSymbols,
+    runModuleFunction,
+    switchIntModule,
+    switchIsClassModule,
+    switchRangeExclModule,
+    switchRangeInclModule
+} from "./module_cases";
+
+// Int switch with a default: scrutinee 5 matches the Int(5) arm and returns 22.
+test fn switchIntArmsMatchAndDefault() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(switchIntModule(), 0, [], moduleSymbols(true)) == 22, "int switch arm five returns twenty-two");
+}
+
+// Signed inclusive range: scrutinee 10 lies in [5, 10] and returns 1.
+test fn switchSignedInclusiveRangeMatches() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(switchRangeInclModule(), 0, [], moduleSymbols(true)) == 1, "inclusive range contains ten");
+}
+
+// Signed exclusive range: scrutinee 10 is not below the exclusive upper bound,
+// so it falls through to the default and returns 0.
+test fn switchSignedExclusiveRangeFallsThrough() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(switchRangeExclModule(), 0, [], moduleSymbols(true)) == 0, "exclusive range excludes ten");
+}
+
+// Is-switch class dispatch: a Box object matches the Class(0) arm via
+// rnx_obj_class and returns 1.
+test fn switchIsClassDispatchMatches() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(switchIsClassModule(), 0, [], moduleSymbols(true)) == 1, "box object matches its class arm");
+}
+
+// Closure with an int capture: closure0(a, cap) = a + cap. Capturing 40 and
+// invoking with 2 yields 42.
+test fn closureIntCaptureInvokes() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(closureApplyModule(), 1, [], moduleSymbols(true)) == 42, "captured forty plus two is forty-two");
+}
+
+// Closure with no captures: double(a) = a * 2. Invoking with 5 yields 10.
+test fn closureNoCaptureInvokes() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(closureNoCaptureModule(), 1, [], moduleSymbols(true)) == 10, "double of five is ten");
+}
+
+// Closure with a retained string capture: lenPlus(a, cap) = a + len(cap).
+// Capturing "abc" and invoking with 2 yields 5.
+test fn closureStringCaptureInvokes() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(closureStrModule(), 1, [], moduleSymbols(true)) == 5, "two plus the length of abc is five");
+}
+
+// Closure with an object capture: readBox(a, cap) = a + cap.id. Capturing a Box
+// with id 7 and invoking with 3 yields 10.
+test fn closureObjectCaptureInvokes() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(closureObjModule(), 1, [], moduleSymbols(true)) == 10, "three plus the box id seven is ten");
+}

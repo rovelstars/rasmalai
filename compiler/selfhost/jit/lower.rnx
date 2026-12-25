@@ -12,6 +12,9 @@ import {
     Lit,
     Module,
     NumKind,
+    SwitchCase,
+    IsDecision,
+    SwitchPat,
     Terminator,
     lirTypeEq,
     objNameOf
@@ -111,13 +114,16 @@ fn lowerStencilModule(module: Module, symbols: Map<String, Int>): Result<Stencil
             let use = lower.code[j];
             if use.op == StencilOp.Br || use.op == StencilOp.BrIfNotEqual
                 || use.op == StencilOp.BrIfEqual || use.op == StencilOp.BrIfBelowEqual
+                || use.op == StencilOp.BrIfBelowSigned || use.op == StencilOp.BrIfBelowUnsigned
+                || use.op == StencilOp.BrIfBelowEqualSigned
                 || use.op == StencilOp.CallInstr {
                 use.operands[0] = bases[i] + use.operands[0];
             }
             if use.op == StencilOp.CallPage {
                 use.operands[0] = offsets[use.operands[0]];
             }
-            if use.op == StencilOp.ArgRdxPageAbs {
+            if use.op == StencilOp.ArgRdxPageAbs || use.op == StencilOp.ArgRsiPageAbs
+                || use.op == StencilOp.ArgR9PageAbs {
                 use.operands[0] = offsets[use.operands[0]];
             }
             j = j + 1;
@@ -155,6 +161,12 @@ fn stencilModuleIssues(module: Module, symbols: Map<String, Int>): Array<Stencil
 // ids; without the offset a module class note_type is a no-op and an uncaught
 // object reports the host's name for that id instead of the module's.
 const __JIT_CLASS_BASE: Int = 0x100000;
+
+// Closure registry fids live in their own space so a closure pointing at module
+// function `func` never collides with the per-function RtExecPocket fids (which
+// start at 1) or with class ids. closure_code(func + 1 + base) resolves to the
+// function's page entry registered at ClosureNew time.
+const __CLOSURE_FID_BASE: Int = 0x200000;
 
 fn __word(ty: LirType): Bool {
     switch ty {
@@ -369,6 +381,9 @@ class __StencilLower {
     let bodyBase: Int;
     let arrayScratchCount: Int;
     let scratchUsed: Int;
+    let maxInvokeArgc: Int;
+    let closureNcaps: Array<Int>;
+    let closureFunc: Array<Int>;
 
     init(f: Function, module: Module, symbols: Map<String, Int>, pool: __LiteralPool, moduleMode: Bool) {
         this.f = f;
@@ -390,6 +405,7 @@ class __StencilLower {
         this.bodyBase = 0;
         this.arrayScratchCount = 0;
         this.scratchUsed = 0;
+        this.maxInvokeArgc = 0;
     }
 
     fn emit(op: StencilOp, operands: Array<Int>): Void {
@@ -587,6 +603,17 @@ class __StencilLower {
                         this.arrayScratchCount = this.arrayScratchCount + 1;
                     }
                     pass;
+                    case.Call(cd):
+                    switch cd.target {
+                        case.Value(_):
+                        let n = cd.args.length();
+                        if n > this.maxInvokeArgc {
+                            this.maxInvokeArgc = n;
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    pass;
                     default: pass;
                 }
                 i = i + 1;
@@ -611,6 +638,17 @@ class __StencilLower {
                         this.arrayScratchCount = this.arrayScratchCount + 1;
                     }
                     pass;
+                    case.Call(cd):
+                    switch cd.target {
+                        case.Value(_):
+                        let n = cd.args.length();
+                        if n > this.maxInvokeArgc {
+                            this.maxInvokeArgc = n;
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    pass;
                     default: pass;
                 }
                 i = i + 1;
@@ -627,15 +665,16 @@ class __StencilLower {
     }
 
     // Hidden slot count past the locals. With defers: park, entry depth, and
-    // dispatch index at L, L+1, L+2, then one scratch slot per heap array site.
-    // Without defers: one scratch slot per heap array site at L onward, plus a
-    // throw/error park slot at the end (the Throw and BrErr terminators park the
-    // payload there across the drain and the exit release sweep).
+    // dispatch index at L, L+1, L+2, then one scratch slot per heap array site,
+    // then the invoke_many argument area. Without defers: one scratch slot per
+    // heap array site at L onward, a throw/error park slot, then the invoke
+    // argument area. The Throw and BrErr terminators park the payload in the
+    // park slot across the drain and the exit release sweep.
     fn hiddenSlotCount(): Int {
         if this.deferCount > 0 {
-            return 3 + this.arrayScratchCount;
+            return 3 + this.arrayScratchCount + this.maxInvokeArgc;
         }
-        return this.arrayScratchCount + 1;
+        return this.arrayScratchCount + 1 + this.maxInvokeArgc;
     }
 
     // The slot the Throw and BrErr terminators park a payload in. With defers
@@ -657,6 +696,18 @@ class __StencilLower {
         let slot = base + this.scratchUsed;
         this.scratchUsed = this.scratchUsed + 1;
         return slot;
+    }
+
+    // The first slot of the invoke_many argument area: rsi points here and the
+    // stacked call args occupy consecutive slots from here.
+    fn invokeArgBase(): Int {
+        let base = this.f.locals.length();
+        if this.deferCount > 0 {
+            base = base + 3;
+        } else {
+            base = base + 1;
+        }
+        return base + this.arrayScratchCount;
     }
 
     // Drain loop mirroring the emitter's emitRunDefers: threshold = entry depth
@@ -1171,6 +1222,320 @@ class __StencilLower {
         return this.runtimeCall("rnx_string_concat", "Concat", dst);
     }
 
+    fn __containsInt(list: Array<Int>, value: Int): Bool {
+        let i = 0;
+        while i < list.length() {
+            if list[i] == value {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    // Walk the class parent chain: true when class `child` is `ancestor` or a
+    // descendant of it, mirroring the emitter's switchClassMatches.
+    fn __switchClassMatches(child: Int, ancestor: Int): Bool {
+        let ci = child;
+        let remaining = this.module.classes.length();
+        while remaining > 0 && ci >= 0 && ci < this.module.classes.length() {
+            if ci == ancestor {
+                return true;
+            }
+            let desc = this.module.classes[ci];
+            ci = desc.parentSentinel;
+            if ci < 0 {
+                ci = desc.parentIdx();
+            }
+            remaining = remaining - 1;
+        }
+        return false;
+    }
+
+    // A Switch is a chain of per-arm equality checks: each arm either jumps to
+    // its block or falls through to the next arm's check, then the default.
+    // Int/Enum arms compare the scrutinee (an enum scrutinee compares the
+    // variant word at +16). Range arms bound-check a signed or unsigned integer
+    // scrutinee with a below-jump past the arm and an upper-jump into it. Is
+    // arms dispatch on a source local's tag, class, interface, or enum variant.
+    fn switchEmit(scrut: Int, cases: Array<SwitchCase>, defBb: Int): String {
+        let scrutTy = this.local(scrut);
+        let isEnum = __isEnum(scrutTy);
+        let ai = 0;
+        while ai < cases.length() {
+            let arm = cases[ai];
+            switch arm.pat {
+                case.Int(n):
+                this.load(scrut, 0);
+                if isEnum {
+                    this.emit(StencilOp.LoadRax, [16]);
+                }
+                this.emit(StencilOp.ArgRcxI64, [n]);
+                this.emit(StencilOp.CmpRaxRcx, []);
+                this.branch(StencilOp.BrIfEqual, arm.bb);
+                pass;
+                case.Enum(_, variant):
+                this.load(scrut, 0);
+                if isEnum {
+                    this.emit(StencilOp.LoadRax, [16]);
+                }
+                this.emit(StencilOp.ArgRcxI64, [variant]);
+                this.emit(StencilOp.CmpRaxRcx, []);
+                this.branch(StencilOp.BrIfEqual, arm.bb);
+                pass;
+                case.Range(lo, hi, inclusive):
+                if !lirTypeEq(scrutTy, LirType.I64) && !lirTypeEq(scrutTy, LirType.I8)
+                    && !lirTypeEq(scrutTy, LirType.U64) {
+                    return "Switch.Range";
+                }
+                this.load(scrut, 0);
+                let nextL = this.reserveLabel();
+                let unsigned = lirTypeEq(scrutTy, LirType.U64);
+                this.emit(StencilOp.ArgRcxI64, [lo]);
+                this.emit(StencilOp.CmpRaxRcx, []);
+                if unsigned {
+                    this.branch(StencilOp.BrIfBelowUnsigned, nextL);
+                } else {
+                    this.branch(StencilOp.BrIfBelowSigned, nextL);
+                }
+                this.emit(StencilOp.ArgRcxI64, [hi]);
+                this.emit(StencilOp.CmpRaxRcx, []);
+                if inclusive {
+                    if unsigned {
+                        this.branch(StencilOp.BrIfBelowEqual, arm.bb);
+                    } else {
+                        this.branch(StencilOp.BrIfBelowEqualSigned, arm.bb);
+                    }
+                } else {
+                    if unsigned {
+                        this.branch(StencilOp.BrIfBelowUnsigned, arm.bb);
+                    } else {
+                        this.branch(StencilOp.BrIfBelowSigned, arm.bb);
+                    }
+                }
+                this.labels[nextL] = this.code.length();
+                pass;
+                case.Is(_, source, decision):
+                let form = this.switchIs(scrut, source, decision, arm.bb, isEnum);
+                if form != "" {
+                    return form;
+                }
+                pass;
+                default: return "Switch.Pat";
+            }
+            ai = ai + 1;
+        }
+        this.branch(StencilOp.Br, defBb);
+        return "";
+    }
+
+    // One Is arm. Const always/jumps; Tag compares rnx_any_tag of the source;
+    // Class compares rnx_obj_class (or rnx_error_class for an error source)
+    // against the JIT class id of every class in the target's parent chain;
+    // Iface compares against the class ids of every class implementing the
+    // interface; EnumVar compares the scrutinee's variant word.
+    fn switchIs(scrut: Int, source: Int, decision: IsDecision, bb: Int, isEnum: Bool): String {
+        let classHelper = "rnx_obj_class";
+        if lirTypeEq(this.local(source), LirType.Error) {
+            classHelper = "rnx_error_class";
+        }
+        switch decision {
+            case.Const(matches):
+            if matches {
+                this.branch(StencilOp.Br, bb);
+            }
+            pass;
+            case.Tag(tag):
+            this.load(source, 7);
+            let tagged = this.runtimeCall("rnx_any_tag", "Switch", -1);
+            if tagged != "" {
+                return tagged;
+            }
+            this.emit(StencilOp.ArgRcxI64, [tag]);
+            this.emit(StencilOp.CmpRaxRcx, []);
+            this.branch(StencilOp.BrIfEqual, bb);
+            pass;
+            case.Class(ci):
+            if ci < 0 || ci >= this.module.classes.length() {
+                return "Switch.Class";
+            }
+            this.load(source, 7);
+            let classified = this.runtimeCall(classHelper, "Switch", -1);
+            if classified != "" {
+                return classified;
+            }
+            let i = 0;
+            while i < this.module.classes.length() {
+                if this.__switchClassMatches(i, ci) {
+                    this.emit(StencilOp.ArgRcxI64, [i + 1 + __JIT_CLASS_BASE]);
+                    this.emit(StencilOp.CmpRaxRcx, []);
+                    this.branch(StencilOp.BrIfEqual, bb);
+                }
+                i = i + 1;
+            }
+            pass;
+            case.Iface(iface):
+            this.load(source, 7);
+            let ic = this.runtimeCall(classHelper, "Switch", -1);
+            if ic != "" {
+                return ic;
+            }
+            let i = 0;
+            let found = false;
+            while i < this.module.classes.length() {
+                if this.__containsInt(this.module.classes[i].ifaces, iface) {
+                    found = true;
+                    this.emit(StencilOp.ArgRcxI64, [i + 1 + __JIT_CLASS_BASE]);
+                    this.emit(StencilOp.CmpRaxRcx, []);
+                    this.branch(StencilOp.BrIfEqual, bb);
+                }
+                i = i + 1;
+            }
+            if !found {
+                this.emit(StencilOp.ArgRcxI64, [0]);
+                this.emit(StencilOp.CmpRaxRcx, []);
+                this.branch(StencilOp.BrIfEqual, bb);
+            }
+            pass;
+            case.EnumVar(_, variant):
+            if !isEnum {
+                return "Switch.EnumArm";
+            }
+            this.load(scrut, 0);
+            this.emit(StencilOp.LoadRax, [16]);
+            this.emit(StencilOp.ArgRcxI64, [variant]);
+            this.emit(StencilOp.CmpRaxRcx, []);
+            this.branch(StencilOp.BrIfEqual, bb);
+            pass;
+            default: return "Switch.Is";
+        }
+        return "";
+    }
+
+    // A closure value is a substrate box from rnx_closure_new. The target
+    // function's code is registered under a dedicated closure fid (so the box
+    // dispatches back into the page through invoke_many), then each capture is
+    // written through rnx_closure_set with a per-type descriptor: scalars and
+    // floats inline (tag 0/2), strings retained (tag 3), nested closures (tag 5),
+    // objects carrying size + destructor (tag 7), arrays carrying element size
+    // (tag 8). Heap-shaped captures take a new reference the box owns; the source
+    // local keeps its own.
+    fn closureNew(dst: Int, func: Int, captures: Array<Int>, decay: Bool, decayThis: Bool): String {
+        if decayThis {
+            return "ClosureNew.DecayThis";
+        }
+        if func < 0 || func >= this.module.functions.length() {
+            return "ClosureNew.Func";
+        }
+        if !lirTypeEq(this.local(dst), LirType.Closure) {
+            return "ClosureNew.Dst";
+        }
+        if captures.length() > 8 {
+            return "ClosureNew.CaptureCount";
+        }
+        if this.owns[dst] {
+            let old = this.release(dst, false);
+            if old != "" {
+                return old;
+            }
+        }
+        let fid = func + 1 + __CLOSURE_FID_BASE;
+        this.emit(StencilOp.ArgRdiI64, [fid]);
+        this.emit(StencilOp.ArgRsiPageAbs, [func]);
+        let reg = this.runtimeCall("rnx_closure_register", "ClosureNew", -1);
+        if reg != "" {
+            return reg;
+        }
+        this.emit(StencilOp.ArgRdiI64, [fid]);
+        this.emit(StencilOp.ArgRsiI32, [captures.length()]);
+        let made = this.runtimeCall("rnx_closure_new", "ClosureNew", dst);
+        if made != "" {
+            return made;
+        }
+        this.owns[dst] = true;
+        this.closureNcaps[dst] = captures.length();
+        this.closureFunc[dst] = func;
+        let ci = 0;
+        while ci < captures.length() {
+            let c = captures[ci];
+            let cty = this.local(c);
+            let rtag = 0;
+            if lirTypeEq(cty, LirType.Str) {
+                rtag = 3;
+            } else if lirTypeEq(cty, LirType.Closure) {
+                rtag = 5;
+            } else if objNameOf(cty) != "" {
+                rtag = 7;
+            } else if __isArrayTy(cty) {
+                let inner = this.arrayInner(cty);
+                if inner == null || !__elemShape(inner as LirType) {
+                    return "ClosureNew.Capture";
+                }
+                rtag = 8;
+            } else if __float(cty) || __f32(cty) {
+                rtag = 2;
+            } else if !lirTypeEq(cty, LirType.I64) && !lirTypeEq(cty, LirType.I8)
+                && !lirTypeEq(cty, LirType.Bool) {
+                return "ClosureNew.Capture";
+            }
+            if lirTypeEq(cty, LirType.Str) || lirTypeEq(cty, LirType.Closure)
+                || objNameOf(cty) != "" || __isArrayTy(cty) {
+                this.load(c, 7);
+                let retained = this.runtimeCall("rnx_retain", "ClosureNew", -1);
+                if retained != "" {
+                    return retained;
+                }
+            }
+            this.load(dst, 7);
+            this.emit(StencilOp.ArgRsiI64, [ci]);
+            this.emit(StencilOp.ArgRdxI64, [rtag]);
+            this.load(c, 1);
+            if rtag == 7 {
+                let desc = this.classDescFor(cty);
+                if desc == null {
+                    return "ClosureNew.Capture";
+                }
+                this.emit(StencilOp.ArgR8I64, [16 + desc.fields.length() * 8]);
+                let dtor = this.classDtorId(desc);
+                if dtor >= 0 {
+                    if dtor >= this.module.functions.length() || (!this.moduleMode && dtor != 0) {
+                        return "ClosureNew.Destructor";
+                    }
+                    this.emit(StencilOp.ArgR9PageAbs, [dtor]);
+                } else {
+                    this.emit(StencilOp.ArgR9I64, [0]);
+                }
+                this.emit(StencilOp.PushImm8, [0]);
+                this.emit(StencilOp.PushImm8, [0]);
+            } else if rtag == 8 {
+                this.emit(StencilOp.ArgR8I64, [0]);
+                this.emit(StencilOp.ArgR9I64, [0]);
+                this.emit(StencilOp.PushImm8, [0]);
+                this.emit(StencilOp.PushImm8, [8]);
+            } else {
+                this.emit(StencilOp.ArgR8I64, [0]);
+                this.emit(StencilOp.ArgR9I64, [0]);
+                this.emit(StencilOp.PushImm8, [0]);
+                this.emit(StencilOp.PushImm8, [0]);
+            }
+            let set = this.runtimeCall("rnx_closure_set", "ClosureNew", -1);
+            if set != "" {
+                return set;
+            }
+            this.emit(StencilOp.DropCallStack, [16]);
+            ci = ci + 1;
+        }
+        this.load(dst, 7);
+        this.emit(StencilOp.ArgRsiI32, [5]);
+        this.emit(StencilOp.ArgRdxI32, [0]);
+        this.emit(StencilOp.ArgRcxI32, [0]);
+        let tracked = this.runtimeCall("rnx_heap_track", "ClosureNew", -1);
+        if tracked != "" {
+            return tracked;
+        }
+        return "";
+    }
+
     fn release(id: Int, local: Bool): String {
         let ty = this.local(id);
         if local {
@@ -1527,8 +1892,53 @@ class __StencilLower {
             case.Fn(callee): return this.internalCall(cd, callee);
             case.Method(_, _): return "Call.Method";
             case.Dyn(_, _): return "Call.Dyn";
-            case.Value(_): return "Call.Value";
+            case.Value(v): return this.callValue(cd, v);
         }
+    }
+
+    // A closure call dispatches through the substrate: the box's captures ride
+    // along after the call arguments, so the target function receives
+    // [args..., captures...] in GP registers via rnx_closure_invoke_many. The
+    // arguments are stacked into the frame's invoke argument area and rsi points
+    // at the first slot. A throwing target sets the global pending error and
+    // returns zero, which the following BrErr terminator routes like S3f.
+    fn callValue(cd: CallData, v: Int): String {
+        let n = cd.args.length();
+        if n > 8 {
+            return "Call.Value.Width";
+        }
+        let dst = -1;
+        if cd.dsts.length() == 1 {
+            dst = cd.dsts[0];
+        }
+        if dst >= 0 && lirTypeEq(this.local(dst), LirType.Closure) {
+            return "Call.Value.ClosureResult";
+        }
+        let func = -1;
+        if v >= 0 && v < this.f.locals.length() {
+            func = this.closureFunc[v];
+        }
+        if func >= 0 && func < this.module.functions.length() {
+            let target = this.module.functions[func];
+            if target.params.length() != n + this.closureNcaps[v] {
+                return "Call.Value.Arity";
+            }
+        }
+        let base = this.invokeArgBase();
+        let ai = 0;
+        while ai < n {
+            let argId = cd.args[ai];
+            if !__wordShape(this.local(argId)) && !this.literals.isAddress(argId) {
+                return "Call.Value.Argument";
+            }
+            this.load(argId, 0);
+            this.store(base + ai);
+            ai = ai + 1;
+        }
+        this.load(v, 7);
+        this.emit(StencilOp.LeaNopRspRsi, [16 + this.bodyBase + base * 8]);
+        this.emit(StencilOp.ArgRdxI32, [n]);
+        return this.runtimeCall("rnx_closure_invoke_many", "Call", dst);
     }
 
     fn instruction(ins: Instr): String {
@@ -1763,6 +2173,8 @@ class __StencilLower {
             }
             this.owns[dst] = true;
             return "";
+            case.ClosureNew(_, dst, func, captures, decay, decayThis):
+            return this.closureNew(dst, func, captures, decay, decayThis);
             case.GetField(_, dst, obj, field):
             let gdesc = this.classDescFor(this.local(obj));
             if gdesc == null {
@@ -2229,6 +2641,8 @@ class __StencilLower {
             this.branch(StencilOp.BrIfNotEqual, yes);
             this.branch(StencilOp.Br, no);
             return "";
+            case.Switch(_, scrut, cases, defBb):
+            return this.switchEmit(scrut, cases, defBb);
             case.Throw(_, src, catchBind):
             let payload = this.throwPayload(src);
             if payload != "" {
@@ -2335,9 +2749,6 @@ class __StencilLower {
     }
 
     fn run(): Void {
-        if this.f.isClosure {
-            this.error(-1, -1, "Function.Parameters");
-        }
         if this.f.sigParams.length() != this.f.params.length() {
             this.error(-1, -1, "Function.Parameters");
         }
@@ -2384,10 +2795,14 @@ class __StencilLower {
         this.paramShim();
         this.owns = [];
         this.passed = [];
+        this.closureNcaps = [];
+        this.closureFunc = [];
         let ol = 0;
         while ol < this.f.locals.length() {
             this.owns.push(false);
             this.passed.push(false);
+            this.closureNcaps.push(0);
+            this.closureFunc.push(-1);
             ol = ol + 1;
         }
         let p = 0;
