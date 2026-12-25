@@ -1,1 +1,1 @@
-deferred instruction SetField
+E108: codegen: deferred instruction SetField (class M): heap store requires a proven first write into an unescaped receiver and a registered field drop
