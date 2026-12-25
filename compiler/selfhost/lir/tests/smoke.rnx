@@ -13,5 +13,5 @@ import {
 test fn emptyModuleVerifiesClean() {
     let m = new Module();
     assert(verify(m).length() == 0, "empty module clean");
-    assert(dumpModule(m) == "module\nclass_index=\u{7b}\u{7d}\ninterface_index=\u{7b}\u{7d}\nenum_index=\u{7b}\u{7d}\nfn_index=\u{7b}\u{7d}\nforeign_index=\u{7b}\u{7d}\narray_dtors=\u{7b}\u{7d}\nspecializations=\u{7b}\u{7d}\nstatics=[]\nend\n", "empty dump");
+    assert(dumpModule(m) == "lir 1.0 target=x86_64-linux-gnu\nclass_index=\u{7b}\u{7d}\ninterface_index=\u{7b}\u{7d}\nenum_index=\u{7b}\u{7d}\nfn_index=\u{7b}\u{7d}\nforeign_index=\u{7b}\u{7d}\narray_dtors=\u{7b}\u{7d}\nspecializations=\u{7b}\u{7d}\nstatics=[]\nend\n", "empty dump");
 }

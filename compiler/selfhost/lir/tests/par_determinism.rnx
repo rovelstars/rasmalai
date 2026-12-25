@@ -1,0 +1,126 @@
+import {
+    Module,
+    lowerModule,
+    optimizeLirParallel,
+    optimizeLirLibParallel,
+    verify,
+    dumpModule
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import { Clock } from "@std/time";
+import fs from "@std/fs";
+
+fn parLowerSrc(src: String): Module {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        assert(!res.hasErr, "lowering clean");
+        return res.module;
+        case.Err(d):
+        assert(false, "parse clean");
+        pass;
+    }
+    pass;
+    return new Module();
+}
+
+fn parDetSrc(): String {
+    return "fn sq(n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + i * i;\n        i = i + 1;\n    }\n    return s;\n}\nfn cube(n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + i * i * i;\n        i = i + 1;\n    }\n    return s;\n}\nfn mix(n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + sq(i) + cube(i);\n        i = i + 1;\n    }\n    return s;\n}\nfn walk(n: Int): Int \{\n    let acc = 0;\n    let i = 0;\n    while i < n \{\n        acc = acc + mix(i);\n        i = i + 1;\n    }\n    return acc;\n}\nfn tail(n: Int): Int \{\n    if n <= 0 \{\n        return 0;\n    }\n    return tail(n - 1) + n;\n}\nfn Main(seed: Int): Int \{\n    return walk(seed) + tail(seed) + mix(seed);\n}\n";
+}
+
+test fn parDeterminismJobsEqual() {
+    let serialMod = parLowerSrc(parDetSrc());
+    optimizeLirParallel(serialMod, 1, "Main", 1);
+    let want = dumpModule(serialMod);
+    let jobsList: Array<Int> = [2, 4, 8];
+    let ji = 0;
+    while ji < jobsList.length() {
+        let gotMod = parLowerSrc(parDetSrc());
+        optimizeLirParallel(gotMod, 1, "Main", jobsList[ji]);
+        assert(dumpModule(gotMod) == want, "jobs=" + jobsList[ji].toString() + " dump matches serial");
+        ji = ji + 1;
+    }
+    let parMod = parLowerSrc(parDetSrc());
+    optimizeLirParallel(parMod, 1, "Main", 8);
+    assert(parMod.transformReceipts.length() == serialMod.transformReceipts.length(), "receipt count equal");
+    assert(parMod.missedReductions.length() == serialMod.missedReductions.length(), "missed count equal");
+    let ri = 0;
+    while ri < serialMod.transformReceipts.length() {
+        assert(parMod.transformReceipts[ri].func == serialMod.transformReceipts[ri].func, "receipt func equal");
+        assert(parMod.transformReceipts[ri].span.start == serialMod.transformReceipts[ri].span.start, "receipt span equal");
+        assert(parMod.transformReceipts[ri].span.end == serialMod.transformReceipts[ri].span.end, "receipt span end equal");
+        ri = ri + 1;
+    }
+    let mi = 0;
+    while mi < serialMod.missedReductions.length() {
+        assert(parMod.missedReductions[mi].func == serialMod.missedReductions[mi].func, "missed func equal");
+        mi = mi + 1;
+    }
+    assert(parMod.perfLints.length() == serialMod.perfLints.length(), "lint count equal");
+    assert(verify(parMod).length() == 0, "parallel pipeline verifies clean");
+}
+
+test fn parDeterminismLibJobsEqual() {
+    let serialMod = parLowerSrc(parDetSrc());
+    optimizeLirLibParallel(serialMod, 2, 1);
+    let want = dumpModule(serialMod);
+    let gotMod = parLowerSrc(parDetSrc());
+    optimizeLirLibParallel(gotMod, 2, 8);
+    assert(dumpModule(gotMod) == want, "lib jobs=8 dump matches serial");
+}
+
+fn parPerfSrc(): String {
+    let body = "";
+    let li = 0;
+    while li < 40 {
+        body = body + "    s = s + n * " + (li + 1).toString() + ";\n";
+        li = li + 1;
+    }
+    let out = "";
+    let ki = 0;
+    while ki < 24 {
+        out = out + "fn big" + ki.toString() + "(n: Int): Int \{\n    let s = 0;\n" + body + "    return s;\n}\n";
+        ki = ki + 1;
+    }
+    out = out + "fn Main(seed: Int): Int \{\n    let a = 0;\n";
+    let mi = 0;
+    while mi < 24 {
+        out = out + "    a = a + big" + mi.toString() + "(seed + " + mi.toString() + ");\n";
+        mi = mi + 1;
+    }
+    out = out + "    return a;\n}\n";
+    return out;
+}
+
+test fn parPerfSerialVsParallel() {
+    let src = parPerfSrc();
+    let reps = 1;
+    let serialNs = 0;
+    let si = 0;
+    while si < reps {
+        let m = parLowerSrc(src);
+        let t0 = Clock.mono().nanos;
+        optimizeLirParallel(m, 1, "Main", 1);
+        let t1 = Clock.mono().nanos;
+        serialNs = serialNs + (t1 - t0);
+        si = si + 1;
+    }
+    let parNs = 0;
+    let pi = 0;
+    while pi < reps {
+        let m = parLowerSrc(src);
+        let t0 = Clock.mono().nanos;
+        optimizeLirParallel(m, 1, "Main", 8);
+        let t1 = Clock.mono().nanos;
+        parNs = parNs + (t1 - t0);
+        pi = pi + 1;
+    }
+    let serialMs = serialNs / 1000000;
+    let parMs = parNs / 1000000;
+    let line = "parPerf reps=" + reps.toString() + " fnCount=24 bodyInstrs=40 serialMs=" + serialMs.toString() + " parallelMs=" + parMs.toString() + "\n";
+    let w = fs.writeText("/tmp/parperf.txt", line, .Overwrite);
+    assert(w.isOk(), "write perf");
+    println!(line);
+    assert(serialNs > 0 && parNs > 0, "perf timed");
+}

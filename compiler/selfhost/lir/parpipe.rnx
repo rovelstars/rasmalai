@@ -1,23 +1,29 @@
 //! Parallel optimization entry points, ported from the parallel
 //! half of `compiler/lir/src/opt.rs` plus the pool surface of
-//! `compiler/lir/src/parallel.rs` (phase 8k). Rayon is dropped,
-//! following the `verifyParallel` precedent: the parallel Rust
-//! implementation is output-identical to sequential by construction
-//! (its own tests assert equality for every job count), so the
-//! loops here run serially in the parallel implementation's order
-//! and `jobs` is accepted for API parity and ignored. The Rust
-//! `with_pool` closure surface has no rnx equivalent and is not
-//! ported; `lowerParallel` (`lower/parallel.rs`) is the same
-//! serial delegation over `lowerModule`.
+//! `compiler/lir/src/parallel.rs` (phase 8k). Rayon is dropped; per-function
+//! work dispatches through the runtime thread pool (`ThreadPool.new` +
+//! `AtomicInt` work counter, REQ-PAR-00). `jobs` is honored: `jobs <= 1`
+//! takes the serial path, `jobs >= 2` creates a pool of `jobs` workers and
+//! runs the per-function pipeline as three work-stealing drain phases over
+//! an LPT-sorted function order (phase 1: accum/licm/bce/arc/tco/fix/fma,
+//! phase 2: sweep, phase 3: release-site stamping), with receipts collected
+//! into per-function slots and flushed in function-index order at each phase
+//! barrier. Output is byte-identical to the serial pipeline for any job
+//! count because results are indexed by original function index and flushed
+//! in function order, independent of completion order.
+//! `lowerParallel` (`lower/parallel.rs`) is the same serial delegation over
+//! `lowerModule`.
 import { Span } from "../diagnostics/lib";
 import {
     Module as LirModule,
     ReceiptKind,
     TransformReceipt,
     MissedReduction,
-    PerfLint
+    MissedReason,
+    fnInstrCount
 } from "./instr";
 import { Module } from "../lexer/lib";
+import { AtomicInt } from "@std/sync";
 import {
     LowerResult,
     lowerModule
@@ -58,18 +64,63 @@ import {
     versionCountedLoopsTrackedWithFacts,
     eliminateBoundsChecks
 } from "./loopbce";
-import {
-    analyzeArc,
-    applyArc
-} from "./redundant_arc";
+import { eliminateRedundantArc } from "./redundant_arc";
 import { optimizeTailCalls } from "./looptco";
 import {
+    SweepShared,
     sweepSharedFromParts,
     sweepTempsInnerWithFacts,
     releaseOldSites
 } from "./tempsweep";
 
-fn optimizeLirImplParallel(module: LirModule, optLevel: Int, entry: String, isLibrary: Bool, perfScan: Bool): OptTimings {
+class ParBceSlot {
+    let name: String;
+    let spans: Array<Span>;
+    let has: Bool;
+
+    init(name: String, spans: Array<Span>, has: Bool) {
+        this.name = name;
+        this.spans = spans;
+        this.has = has;
+    }
+}
+
+class ParPhase1Ctx {
+    let module: LirModule;
+    let slots: Array<CfgSlot>;
+    let has: Array<Bool>;
+    let names: Array<String>;
+    let kinds: Array<ReceiptKind>;
+    let spans: Array<Span>;
+    let missed: Array<MissedReduction>;
+    let missedHas: Array<Bool>;
+    let bceSlots: Array<ParBceSlot>;
+    let order: Array<Int>;
+    let counter: AtomicInt;
+    let n: Int;
+
+    init(module: LirModule, slots: Array<CfgSlot>, has: Array<Bool>, names: Array<String>, kinds: Array<ReceiptKind>, spans: Array<Span>, missed: Array<MissedReduction>, missedHas: Array<Bool>, bceSlots: Array<ParBceSlot>, order: Array<Int>, counter: AtomicInt, n: Int) {
+        this.module = module;
+        this.slots = slots;
+        this.has = has;
+        this.names = names;
+        this.kinds = kinds;
+        this.spans = spans;
+        this.missed = missed;
+        this.missedHas = missedHas;
+        this.bceSlots = bceSlots;
+        this.order = order;
+        this.counter = counter;
+        this.n = n;
+    }
+}
+
+fn parEmptySpans(): Array<Span> {
+    let out: Array<Span> = [];
+    return out;
+}
+
+fn optimizeLirImplParallel(module: LirModule, optLevel: Int, entry: String, isLibrary: Bool, perfScan: Bool, jobs: Int): OptTimings {
     let t = new OptTimings();
     shakeModule(module, entry, isLibrary);
     if optLevel == 0 {
@@ -87,22 +138,126 @@ fn optimizeLirImplParallel(module: LirModule, optLevel: Int, entry: String, isLi
         scalarReplaceAggregates(module, fi1);
         fi1 = fi1 + 1;
     }
+    let n = module.functions.length();
     let slots: Array<CfgSlot> = [];
     let si0 = 0;
-    while si0 < module.functions.length() {
+    while si0 < n {
         slots.push(new CfgSlot());
         si0 = si0 + 1;
     }
-    let accReceiptHas: Array<Bool> = [];
-    let accReceiptNames: Array<String> = [];
-    let accReceiptKinds: Array<ReceiptKind> = [];
-    let accReceiptSpans: Array<Span> = [];
-    let accMissed: Array<MissedReduction> = [];
-    let accMissedHas: Array<Bool> = [];
+    let order: Array<Int> = [];
+    let oi = 0;
+    while oi < n {
+        order.push(oi);
+        oi = oi + 1;
+    }
+    let oi1 = 1;
+    while oi1 < n {
+        let cur = order[oi1];
+        let curSize = fnInstrCount(module.functions[cur]);
+        let j = oi1 - 1;
+        while j >= 0 && fnInstrCount(module.functions[order[j]]) < curSize {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = cur;
+        oi1 = oi1 + 1;
+    }
+    let workers = jobs < 2? 1: jobs;
+    let wCount = n < workers? n: workers;
+    let counter = AtomicInt.byId(771001);
+    let pool = ThreadPool.new(workers);
+    let has: Array<Bool> = [];
+    let names: Array<String> = [];
+    let kinds: Array<ReceiptKind> = [];
+    let spans: Array<Span> = [];
+    let missed: Array<MissedReduction> = [];
+    let missedHas: Array<Bool> = [];
+    let bceSlots: Array<ParBceSlot> = [];
     let fi2 = 0;
-    while fi2 < module.functions.length() {
-        let f = module.functions[fi2];
-        let facts = ensureCfgFacts(slots[fi2], f);
+    while fi2 < n {
+        has.push(false);
+        names.push("");
+        kinds.push(ReceiptKind.AccumV1);
+        spans.push(Span(0, 0));
+        missed.push(new MissedReduction("", MissedReason.Alias, Span(0, 0), 0, null));
+        missedHas.push(false);
+        bceSlots.push(new ParBceSlot("", parEmptySpans(), false));
+        fi2 = fi2 + 1;
+    }
+    let ctx = new ParPhase1Ctx(module, slots, has, names, kinds, spans, missed, missedHas, bceSlots, order, counter, n);
+    counter.set(0);
+    let di = 0;
+    while di < wCount {
+        pool.submit((): Int => parPhase1(ctx));
+        di = di + 1;
+    }
+    pool.join();
+    let ai2 = 0;
+    while ai2 < n {
+        if has[ai2] {
+            module.transformReceipts.push(new TransformReceipt(names[ai2], kinds[ai2], spans[ai2]));
+        }
+        if missedHas[ai2] {
+            module.missedReductions.push(missed[ai2]);
+        }
+        ai2 = ai2 + 1;
+    }
+    let bi4 = 0;
+    while bi4 < n {
+        let bs = bceSlots[bi4];
+        if bs.has {
+            let bspans = bs.spans;
+            let spi = 0;
+            while spi < bspans.length() {
+                module.transformReceipts.push(new TransformReceipt(bs.name, ReceiptKind.BceVersioned, bspans[spi]));
+                spi = spi + 1;
+            }
+        }
+        bi4 = bi4 + 1;
+    }
+    let shared = sweepSharedFromParts(module.classes, module.classIndex, module.functions);
+    counter.set(0);
+    let di2 = 0;
+    while di2 < wCount {
+        pool.submit((): Int => parPhase2(shared, module, slots, order, counter, n));
+        di2 = di2 + 1;
+    }
+    pool.join();
+    markLocalArc(module);
+    eliminateDeadFunctions(module, entry, isLibrary);
+    retainLiveRecordsOp(module);
+    let lints = lintModuleWithCacheGated(module, slots, perfScan);
+    module.perfLints = lints;
+    counter.set(0);
+    let di3 = 0;
+    while di3 < wCount {
+        pool.submit((): Int => parPhase3(module, order, counter, n));
+        di3 = di3 + 1;
+    }
+    pool.join();
+    pool.shutdown();
+    return t;
+}
+
+fn parPhase1(ctx: ParPhase1Ctx): Int {
+    let module = ctx.module;
+    let slots = ctx.slots;
+    let has = ctx.has;
+    let names = ctx.names;
+    let kinds = ctx.kinds;
+    let spans = ctx.spans;
+    let missed = ctx.missed;
+    let missedHas = ctx.missedHas;
+    let bceSlots = ctx.bceSlots;
+    let order = ctx.order;
+    let counter = ctx.counter;
+    let n = ctx.n;
+    let gi = counter.fetchAdd(1);
+    while gi < n {
+        let idx = order[gi];
+        let f = module.functions[idx];
+        let facts = ensureCfgFacts(slots[idx], f);
         let tracked = accumulateInterchangeTrackedWithDom(f, facts.dom);
         let hasReceipt = false;
         let kindHere = ReceiptKind.AccumV1;
@@ -114,140 +269,75 @@ fn optimizeLirImplParallel(module: LirModule, optLevel: Int, entry: String, isLi
             hasReceipt = true;
             kindHere = ReceiptKind.AccumPeel;
         }
-        accReceiptHas.push(hasReceipt);
-        accReceiptNames.push(f.name);
-        accReceiptKinds.push(kindHere);
-        accReceiptSpans.push(tracked.span);
         if tracked.hasMissed {
             let allocOpt: Span? = null;
             if tracked.hasAlloc {
                 allocOpt = tracked.allocSpan;
             }
-            accMissed.push(new MissedReduction(f.name, tracked.missedReason, tracked.missedSpan, tracked.missedInnerTrip, allocOpt));
-            accMissedHas.push(true);
-        } else {
-            let noAlloc: Span? = null;
-            accMissed.push(new MissedReduction(f.name, tracked.missedReason, tracked.missedSpan, tracked.missedInnerTrip, noAlloc));
-            accMissedHas.push(false);
+            missed[idx] = new MissedReduction(f.name, tracked.missedReason, tracked.missedSpan, tracked.missedInnerTrip, allocOpt);
+            missedHas[idx] = true;
         }
-        fi2 = fi2 + 1;
-    }
-    let ai2 = 0;
-    while ai2 < accReceiptHas.length() {
-        if accReceiptHas[ai2] {
-            module.transformReceipts.push(new TransformReceipt(accReceiptNames[ai2], accReceiptKinds[ai2], accReceiptSpans[ai2]));
+        has[idx] = hasReceipt;
+        names[idx] = f.name;
+        kinds[idx] = kindHere;
+        spans[idx] = tracked.span;
+        loopInvariantCodeMotionWithFacts(f, slots[idx]);
+        let vres = versionCountedLoopsTrackedWithFacts(f, slots[idx]);
+        bceSlots[idx] = new ParBceSlot(f.name, vres.spans, vres.spans.length() > 0);
+        let facts4 = ensureCfgFacts(slots[idx], f);
+        eliminateBoundsChecks(f, facts4.dom, facts4.loops);
+        eliminateRedundantArc(module, idx, facts4.dom);
+        optimizeTailCalls(f, idx);
+        fixpointFunction(f);
+        let facts7 = ensureCfgFacts(slots[idx], f);
+        if fmaReassocLoops(f, facts7.loops) {
+            dce(f);
         }
-        if accMissedHas[ai2] {
-            module.missedReductions.push(accMissed[ai2]);
-        }
-        ai2 = ai2 + 1;
+        gi = counter.fetchAdd(1);
     }
-    let fi3 = 0;
-    while fi3 < module.functions.length() {
-        loopInvariantCodeMotionWithFacts(module.functions[fi3], slots[fi3]);
-        fi3 = fi3 + 1;
+    return 0;
+}
+
+fn parPhase2(shared: SweepShared, module: LirModule, slots: Array<CfgSlot>, order: Array<Int>, counter: AtomicInt, n: Int): Int {
+    let gi = counter.fetchAdd(1);
+    while gi < n {
+        let idx = order[gi];
+        sweepTempsInnerWithFacts(shared, module.functions[idx], slots[idx]);
+        gi = counter.fetchAdd(1);
     }
-    let bceNames: Array<String> = [];
-    let bceSpans: Array<Array<Span>> = [];
-    let bceHas: Array<Bool> = [];
-    let fi4 = 0;
-    while fi4 < module.functions.length() {
-        let f4 = module.functions[fi4];
-        let vres = versionCountedLoopsTrackedWithFacts(f4, slots[fi4]);
-        bceNames.push(f4.name);
-        bceSpans.push(vres.spans);
-        bceHas.push(vres.spans.length() > 0);
-        fi4 = fi4 + 1;
+    return 0;
+}
+
+fn parPhase3(module: LirModule, order: Array<Int>, counter: AtomicInt, n: Int): Int {
+    let nf = module.functions.length();
+    let gi = counter.fetchAdd(1);
+    while gi < nf {
+        let f = module.functions[gi];
+        releaseOldSites(module, f, [], f.locals.length());
+        gi = counter.fetchAdd(1);
     }
-    let bi4 = 0;
-    while bi4 < bceHas.length() {
-        if bceHas[bi4] {
-            let spans = bceSpans[bi4];
-            let spi = 0;
-            while spi < spans.length() {
-                module.transformReceipts.push(new TransformReceipt(bceNames[bi4], ReceiptKind.BceVersioned, spans[spi]));
-                spi = spi + 1;
-            }
-        }
-        bi4 = bi4 + 1;
-    }
-    let fi5 = 0;
-    while fi5 < module.functions.length() {
-        let facts5 = ensureCfgFacts(slots[fi5], module.functions[fi5]);
-        eliminateBoundsChecks(module.functions[fi5], facts5.dom, facts5.loops);
-        fi5 = fi5 + 1;
-    }
-    let arcEligible: Array<Array<Bool>> = [];
-    let fi6 = 0;
-    while fi6 < module.functions.length() {
-        arcEligible.push(analyzeArc(module, module.functions[fi6]));
-        fi6 = fi6 + 1;
-    }
-    let fi7 = 0;
-    while fi7 < module.functions.length() {
-        let facts7 = ensureCfgFacts(slots[fi7], module.functions[fi7]);
-        applyArc(module.functions[fi7], facts7.dom, arcEligible[fi7]);
-        fi7 = fi7 + 1;
-    }
-    let fi8 = 0;
-    while fi8 < module.functions.length() {
-        optimizeTailCalls(module.functions[fi8], fi8);
-        fi8 = fi8 + 1;
-    }
-    let fi9 = 0;
-    while fi9 < module.functions.length() {
-        fixpointFunction(module.functions[fi9]);
-        fi9 = fi9 + 1;
-    }
-    let fi10 = 0;
-    while fi10 < module.functions.length() {
-        let f10 = module.functions[fi10];
-        let facts10 = ensureCfgFacts(slots[fi10], f10);
-        let ran = fmaReassocLoops(f10, facts10.loops);
-        if ran {
-            dce(f10);
-        }
-        fi10 = fi10 + 1;
-    }
-    let shared = sweepSharedFromParts(module.classes, module.classIndex, module.functions);
-    let fi11 = 0;
-    while fi11 < module.functions.length() {
-        sweepTempsInnerWithFacts(shared, module.functions[fi11], slots[fi11]);
-        fi11 = fi11 + 1;
-    }
-    markLocalArc(module);
-    eliminateDeadFunctions(module, entry, isLibrary);
-    retainLiveRecordsOp(module);
-    let lints = lintModuleWithCacheGated(module, slots, perfScan);
-    module.perfLints = lints;
-    let fi12 = 0;
-    while fi12 < module.functions.length() {
-        let f12 = module.functions[fi12];
-        releaseOldSites(module, f12, [], f12.locals.length());
-        fi12 = fi12 + 1;
-    }
-    return t;
+    return 0;
 }
 
 fn optimizeLirParallel(module: LirModule, optLevel: Int, entry: String, jobs: Int): OptTimings {
     if jobs <= 1 {
         return optimizeLirTimed(module, optLevel, entry);
     }
-    return optimizeLirImplParallel(module, optLevel, entry, false, true);
+    return optimizeLirImplParallel(module, optLevel, entry, false, true, jobs);
 }
 
 fn optimizeLirParallelWithPerfScan(module: LirModule, optLevel: Int, entry: String, jobs: Int, perfScan: Bool): OptTimings {
     if jobs <= 1 {
         return optimizeLirTimedWithPerfScan(module, optLevel, entry, perfScan);
     }
-    return optimizeLirImplParallel(module, optLevel, entry, false, perfScan);
+    return optimizeLirImplParallel(module, optLevel, entry, false, perfScan, jobs);
 }
 
 fn optimizeLirLibParallel(module: LirModule, optLevel: Int, jobs: Int): OptTimings {
     if jobs <= 1 {
         return optimizeLirLibTimed(module, optLevel);
     }
-    return optimizeLirImplParallel(module, optLevel, "", true, false);
+    return optimizeLirImplParallel(module, optLevel, "", true, false, jobs);
 }
 
 fn lowerParallel(m: Module, jobs: Int): LowerResult {
