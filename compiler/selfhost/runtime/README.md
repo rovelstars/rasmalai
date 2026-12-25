@@ -16593,3 +16593,68 @@ mapping. The runtime suite goes 781 -> 785 (four new tests), all green.
 Census: no new substrate C exports. The pocket is pure rnx over libssl/libcrypto
 and libc decls, like the exec pocket, so `RtForeignDecls`/`RtFsForeignDecls` and
 the trampoline map are unchanged (no `__rnx_tls_*` export was added).
+
+## TLS server pocket: blocking server counterpart over libssl (landed, Part 15)
+
+`RtTlsPocket` gains the blocking server counterpart, same pocket discipline as
+the client (pure rnx over libssl/libcrypto and libc sockets, dlopen-resolved at
+JIT/test runtime, no link-line dependency). New decls: `TLS_server_method`,
+`SSL_CTX_use_certificate_chain_file`, `SSL_CTX_use_PrivateKey_file` (with
+`SSL_FILETYPE_PEM = 1`), `SSL_CTX_check_private_key`, `SSL_accept` (libssl), and
+`accept`/`bind`/`listen`/`setsockopt` (libc). All verified present on the VM
+(OpenSSL 3.5.5) via the headers and `nm -D` before binding.
+
+API:
+- `tlsServerContext(certFile, keyFile) -> Int`: builds a server `SSL_CTX` from
+  `TLS_server_method`, loads the cert chain and PEM private key, and sanity-checks
+  that the key matches the cert (`SSL_CTX_check_private_key`). Returns the CTX
+  handle, or 0 on failure (`tlsLastError`).
+- `tlsServerListen(port) -> Int`: binds a listening socket on 127.0.0.1:port with
+  `SO_REUSEADDR` and listens(backlog 8); returns the caller-owned listening fd, or
+  -1.
+- `tlsServerAccept(ctxHandle, listenerFd) -> Int`: `accept`s one client on the
+  listening fd, completes the handshake (`SSL_accept`, blocking), and returns a
+  session handle `{ ssl, ctx = 0, fd }`, or 0 on failure.
+- `tlsServerClose(ctxHandle) -> Int`: frees the server CTX (`SSL_CTX_free`).
+- `tlsRead`/`tlsWrite`/`tlsClose` are shared with the client (same session handle
+  type), proving client/server interop in both directions.
+
+CTX/session ownership: the server CTX is owned by its handle and freed via
+`tlsServerClose`; accepted sessions carry `ctx = 0` in the session block so the
+shared `tlsClose` does not free the server CTX (the client's per-connect CTX is
+still freed by `tlsClose`). OpenSSL refcount semantics make this sound: `SSL_new`
+increments the CTX refcount, `SSL_free` decrements it, and `SSL_CTX_free`
+decrements and releases at zero, so the CTX outlives every session until the last
+`SSL_free` runs; `tlsServerClose` is safe before or after the sessions close.
+Recommended order: close sessions, then `tlsServerClose`.
+
+FD ownership: the listening fd is caller-owned (created by `tlsServerListen`,
+closed by the caller with `closeFd` when done accepting); each accepted fd is
+owned by its session and closed by `tlsClose`, matching the client precedent.
+Client authentication is OFF (the server never requests a client certificate);
+ALPN and the SNI servername callback are not in this part (named follow-up).
+
+Proofs in `tests/tls_pocket.rnx` (per-port `/tmp` scratch, openssl self-signed
+cert, no stray servers): pocket server <-> python3 ssl client echo byte-exact in
+both directions; pocket client <-> pocket server loopback full-stack (two threads
+in one process — the server worker accepts/echoes while the main thread runs the
+client — byte-exact); wrong key file and missing cert failing as Err handle 0, not
+a crash; accept on a closed listener fd failing as Err (a libc EBADF, so no
+OpenSSL error is queued; the proof is the Err handle). The runtime suite goes
+785 -> 790 (five new tests), all green.
+
+Census: no new substrate C exports. The new decls are rnx-side `from native`
+declarations, not substrate exports, so `RtForeignDecls`/`RtFsForeignDecls` and
+the trampoline map are unchanged; no census pin needed updating (the full suite
+passed without any pin change).
+
+Reactor follow-up (design only): the substrate's `__rnx_reactor_bind_tls_*`
+contract takes `(handle, task)` for recv/send and `(handle, task)` for handshake,
+submitting a bound reactor op. A `RtTlsPocket` session integrates by registering
+its accepted fd with the reactor's mio poll set and, on readiness, driving
+`SSL_read`/`SSL_write`/`SSL_accept`; the session's `WANT_READ` (-2) / `WANT_WRITE`
+(-3) Err kinds tell the reactor which edge to wait on, mirroring how the substrate
+`TlsSession` pumps rustls over mio. The session block already carries the fd, so
+a reactor handle can wrap it; the bind-row replacement would swap the rustls
+`try_tls`/`retry_tls` pump for the pocket's blocking `SSL_read`/`SSL_write` driven
+from the poll loop. Not landed here.

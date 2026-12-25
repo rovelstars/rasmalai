@@ -13,8 +13,17 @@
 //! The client links libssl/libcrypto at JIT/test runtime through the substrate
 //! foreign resolver (dlopen of libssl.so / libcrypto.so), so no link-line
 //! dependency is involved; the transport fd comes from libc socket/connect.
+//!
+//! Part 15 adds the blocking server counterpart and proves:
+//!   - pocket server <-> python3 ssl client echo, byte-exact both directions,
+//!   - pocket client <-> pocket server loopback full-stack (two threads in one
+//!     process; the server worker accepts/echoes while the main thread runs the
+//!     client), byte-exact,
+//!   - a wrong key file or missing cert failing as an Err handle 0, not a crash,
+//!   - accept on a closed listener fd failing as an Err, not a crash.
 import { RtTlsPocket } from "../lib";
 import { Process, ChildProcess } from "@std/process";
+import { AtomicInt, Thread } from "@std/sync";
 import fs from "@std/fs";
 
 fn tlsScratchDir(port: Int): String {
@@ -166,4 +175,147 @@ test fn tlsErrKindMapping(): Void {
     assert(RtTlsPocket.syscallErr() == -5, "SYSCALL maps to -5");
     assert(RtTlsPocket.eof() == -6, "ZERO_RETURN maps to -6");
     assert(RtTlsPocket.otherErr() == -1, "other maps to -1");
+}
+
+// Server worker for the threaded proofs: accepts one client on the listening fd
+// (read from the cell the spawner set), reads a line, echoes it, and closes the
+// session. The shared server CTX is NOT freed here (the session carries ctx = 0,
+// so tlsClose leaves the CTX to tlsServerClose). Returns the echoed byte count,
+// or a negative value on failure.
+fn tlsEchoServerWorker(): Int {
+    let ctx: Int = AtomicInt.byId(518000102).get();
+    let listenerFd: Int = AtomicInt.byId(518000103).get();
+    let sess: Int = RtTlsPocket.tlsServerAccept(ctx, listenerFd);
+    if sess == 0 {
+        return -1;
+    }
+    let buf: Int = RtTlsPocket.allocBuf(256);
+    let n: Int = RtTlsPocket.tlsRead(sess, buf, 256);
+    if n <= 0 {
+        RtTlsPocket.tlsClose(sess);
+        return n;
+    }
+    let w: Int = RtTlsPocket.tlsWrite(sess, buf, n);
+    RtTlsPocket.tlsClose(sess);
+    return w;
+}
+
+// A python3 ssl client: connects to the pocket server, verifies it against the
+// self-signed CA, sends one line, reads the echo, and writes the echo to stdout.
+fn tlsPythonClientSource(): String {
+    return "import ssl, socket, sys\n"
+        + "port = int(sys.argv[1])\n"
+        + "ca = sys.argv[2]\n"
+        + "ctx = ssl.create_default_context(cafile=ca)\n"
+        + "s = socket.create_connection((\"127.0.0.1\", port))\n"
+        + "tc = ctx.wrap_socket(s, server_hostname=\"localhost\")\n"
+        + "tc.sendall(b\"python-client-payload\\n\")\n"
+        + "data = tc.recv(65536)\n"
+        + "sys.stdout.write(data.decode())\n"
+        + "tc.close()\n";
+}
+
+test fn tlsPocketServerPythonClientEcho(): Void {
+    let port = 19436;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "pocket server listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "pocket server ctx from cert+key");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    let t = Thread.spawn(tlsEchoServerWorker);
+    fs.writeText(dir + "/client.py", tlsPythonClientSource(), .Overwrite);
+    let out = Process.run("python3", [dir + "/client.py", port.toString(), cert]);
+    assert(out.exitCode == 0, "python client exited cleanly, code " + out.exitCode.toString());
+    assert(out.stdoutText() == "python-client-payload\n", "byte-exact echo client->server->client, got \"" + out.stdoutText() + "\"");
+    let j = t.join();
+    assert(j.isOk(), "server worker joined");
+    RtTlsPocket.closeFd(listenerFd);
+    assert(RtTlsPocket.tlsServerClose(ctx) == 0, "server ctx close");
+}
+
+test fn tlsPocketClientServerLoopback(): Void {
+    let port = 19437;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "loopback listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "loopback server ctx");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    RtTlsPocket.useCaFile(cert);
+    let t = Thread.spawn(tlsEchoServerWorker);
+    let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    assert(fd >= 0, "client tcp connect");
+    let h = RtTlsPocket.tlsClientConnect(fd, "localhost");
+    assert(h != 0, "client handshake with the pocket server");
+    let msg = "loopback-payload-98765\n";
+    let wbuf = RtTlsPocket.cString(msg);
+    let wn = RtTlsPocket.tlsWrite(h, wbuf, msg.length());
+    assert(wn == msg.length(), "client write count");
+    let rbuf = RtTlsPocket.allocBuf(256);
+    let rn = RtTlsPocket.tlsRead(h, rbuf, 256);
+    assert(rn == msg.length(), "client read echoed count");
+    let echoed = RtTlsPocket.readBytes(rbuf, rn);
+    assert(echoed == msg, "byte-exact loopback echo (client->server->client)");
+    RtTlsPocket.freeBuf(wbuf);
+    RtTlsPocket.freeBuf(rbuf);
+    RtTlsPocket.tlsClose(h);
+    let j = t.join();
+    assert(j.isOk(), "server worker joined");
+    RtTlsPocket.closeFd(listenerFd);
+    assert(RtTlsPocket.tlsServerClose(ctx) == 0, "server ctx close");
+}
+
+test fn tlsServerWrongKeyFileErr(): Void {
+    let port = 19438;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    // A key that does not match the cert: generate a second self-signed pair and
+    // use its key with the first cert, so SSL_CTX_check_private_key fails.
+    let gen2 = Process.run("openssl", [
+        "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", dir + "/key2.pem", "-out", dir + "/cert2.pem", "-days", "1", "-nodes",
+        "-subj", "/CN=other"
+    ]);
+    assert(gen2.exitCode == 0, "second keypair generated");
+    let ctx = RtTlsPocket.tlsServerContext(cert, dir + "/key2.pem");
+    assert(ctx == 0, "mismatched key/cert fails as Err handle 0, not a crash");
+    assert(RtTlsPocket.lastErrorCode() != 0, "openssl error recorded for the key mismatch");
+}
+
+test fn tlsServerMissingCertErr(): Void {
+    let port = 19439;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let key = dir + "/key.pem";
+    let ctx = RtTlsPocket.tlsServerContext(dir + "/nonexistent-cert.pem", key);
+    assert(ctx == 0, "missing cert file fails as Err handle 0, not a crash");
+    assert(RtTlsPocket.lastErrorCode() != 0, "openssl error recorded for the missing cert");
+}
+
+test fn tlsServerAcceptOnClosedListenerErr(): Void {
+    let port = 19440;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "server ctx");
+    RtTlsPocket.closeFd(listenerFd);
+    let sess = RtTlsPocket.tlsServerAccept(ctx, listenerFd);
+    // accept() on a closed fd is a libc EBADF, not an OpenSSL error, so no
+    // OpenSSL error is queued; the proof is the Err handle 0, not a crash.
+    assert(sess == 0, "accept on a closed listener fd fails as Err, not a crash");
+    RtTlsPocket.tlsServerClose(ctx);
 }

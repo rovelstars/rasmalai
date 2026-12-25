@@ -64,7 +64,12 @@ import {
     fn SSL_ctrl(ssl: Int, cmd: Int, larg: Int, parg: Int): Int,
     fn SSL_CTX_set_default_verify_paths(ctx: Int): Int,
     fn SSL_CTX_load_verify_locations(ctx: Int, caFile: Int, caPath: Int): Int,
-    fn SSL_CTX_set_verify(ctx: Int, mode: Int, cb: Int): Void
+    fn SSL_CTX_set_verify(ctx: Int, mode: Int, cb: Int): Void,
+    fn TLS_server_method(): Int,
+    fn SSL_CTX_use_certificate_chain_file(ctx: Int, file: Int): Int,
+    fn SSL_CTX_use_PrivateKey_file(ctx: Int, file: Int, type: Int): Int,
+    fn SSL_CTX_check_private_key(ctx: Int): Int,
+    fn SSL_accept(ssl: Int): Int
 } from native "ssl";
 import {
     fn ERR_get_error(): Int,
@@ -73,7 +78,11 @@ import {
 import {
     fn socket(domain: Int, type: Int, protocol: Int): Int,
     fn connect(fd: Int, addr: Int, addrlen: Int): Int,
-    fn close(fd: Int): Int
+    fn close(fd: Int): Int,
+    fn accept(fd: Int, addr: Int, addrlen: Int): Int,
+    fn bind(fd: Int, addr: Int, addrlen: Int): Int,
+    fn listen(fd: Int, backlog: Int): Int,
+    fn setsockopt(fd: Int, level: Int, optname: Int, optval: Int, optlen: Int): Int
 } from native "c";
 
 export class ScanCarry {
@@ -32213,6 +32222,261 @@ export class RtTlsPocket {
         }
         unsafe {
             free(handle);
+        }
+        return 0;
+    }
+
+    // ---- Server side (Part 15) ----
+    //
+    // Blocking TLS server over the system OpenSSL, the counterpart of the
+    // client above. The server CTX is owned by its handle (tlsServerContext)
+    // and freed via tlsServerClose; accepted sessions carry ctx = 0 in the
+    // session block so the shared tlsClose does not free the server CTX.
+    // SSL_free decrements the CTX refcount (OpenSSL semantics: SSL_new
+    // increments, SSL_free decrements, SSL_CTX_free decrements and releases at
+    // zero), so the CTX outlives every session until the last SSL_free runs;
+    // tlsServerClose's SSL_CTX_free is refcounted and safe before or after the
+    // sessions close. FD ownership: the listening fd is caller-owned (created
+    // by tlsServerListen, closed by the caller with closeFd when done
+    // accepting); each accepted fd is owned by its session and closed by
+    // tlsClose, matching the client precedent. Client authentication is OFF
+    // (the server never requests a client certificate); ALPN and the SNI
+    // servername callback are not in this part.
+
+    // Create a server SSL_CTX from a certificate chain file and a private key
+    // file (both PEM). Returns the CTX handle, or 0 on failure (see
+    // tlsLastError). The CTX is owned by the handle and freed via tlsServerClose.
+    static fn tlsServerContext(certFile: String, keyFile: String): Int {
+        let method: Int = unsafe {
+            TLS_server_method()
+        };
+        if method == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let ctx: Int = unsafe {
+            SSL_CTX_new(method)
+        };
+        if ctx == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let certPtr: Int = RtTlsPocket.cString(certFile);
+        if certPtr == 0 {
+            unsafe {
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let certRc: Int = unsafe {
+            SSL_CTX_use_certificate_chain_file(ctx, certPtr)
+        };
+        unsafe {
+            free(certPtr);
+        }
+        if certRc != 1 {
+            unsafe {
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let keyPtr: Int = RtTlsPocket.cString(keyFile);
+        if keyPtr == 0 {
+            unsafe {
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        // SSL_FILETYPE_PEM = 1 (X509_FILETYPE_PEM).
+        let keyRc: Int = unsafe {
+            SSL_CTX_use_PrivateKey_file(ctx, keyPtr, 1)
+        };
+        unsafe {
+            free(keyPtr);
+        }
+        if keyRc != 1 {
+            unsafe {
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        // Sanity: the private key matches the certificate.
+        let matchRc: Int = unsafe {
+            SSL_CTX_check_private_key(ctx)
+        };
+        if matchRc != 1 {
+            unsafe {
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        return ctx;
+    }
+
+    // Bind a listening socket on 127.0.0.1:port and listen(backlog 8); returns
+    // the listening fd (caller-owned, close via closeFd when done accepting),
+    // or -1 on failure.
+    static fn tlsServerListen(port: Int): Int {
+        let fd: Int = unsafe {
+            socket(2, 1, 0)
+        };
+        if fd < 0 {
+            return -1;
+        }
+        // SO_REUSEADDR (SOL_SOCKET = 1, SO_REUSEADDR = 2) so a rebind after a
+        // prior run's TIME_WAIT does not fail with EADDRINUSE, matching the
+        // python echo server precedent. optval is a 4-byte int 1 (little-endian).
+        let one: Int = unsafe {
+            malloc(4)
+        };
+        if one != 0 {
+            unsafe {
+                Pointer.fromAddress<Byte>(one + 0).write(1);
+                Pointer.fromAddress<Byte>(one + 1).write(0);
+                Pointer.fromAddress<Byte>(one + 2).write(0);
+                Pointer.fromAddress<Byte>(one + 3).write(0);
+                setsockopt(fd, 1, 2, one, 4);
+            }
+            unsafe {
+                free(one);
+            }
+        }
+        let ip: Int = RtTlsPocket.parseIpv4("127.0.0.1");
+        // sockaddr_in (16 bytes): sin_family u16 @0 = AF_INET(2), sin_port u16
+        // @2 = htons(port), sin_addr u32 @4 = 127.0.0.1 in network order.
+        let addr: Int = unsafe {
+            malloc(16)
+        };
+        if addr == 0 {
+            unsafe {
+                close(fd);
+            }
+            return -1;
+        }
+        unsafe {
+            Pointer.fromAddress<Byte>(addr + 0).write(2);
+            Pointer.fromAddress<Byte>(addr + 1).write(0);
+            Pointer.fromAddress<Byte>(addr + 2).write((port >> 8) & 255);
+            Pointer.fromAddress<Byte>(addr + 3).write(port & 255);
+            Pointer.fromAddress<Byte>(addr + 4).write(ip & 255);
+            Pointer.fromAddress<Byte>(addr + 5).write((ip >> 8) & 255);
+            Pointer.fromAddress<Byte>(addr + 6).write((ip >> 16) & 255);
+            Pointer.fromAddress<Byte>(addr + 7).write((ip >> 24) & 255);
+            let z = 8;
+            while z < 16 {
+                Pointer.fromAddress<Byte>(addr + z).write(0);
+                z = z + 1;
+            }
+        }
+        let brc: Int = unsafe {
+            bind(fd, addr, 16)
+        };
+        unsafe {
+            free(addr);
+        }
+        if brc != 0 {
+            unsafe {
+                close(fd);
+            }
+            RtTlsPocket.recordErr();
+            return -1;
+        }
+        let lrc: Int = unsafe {
+            listen(fd, 8)
+        };
+        if lrc != 0 {
+            unsafe {
+                close(fd);
+            }
+            RtTlsPocket.recordErr();
+            return -1;
+        }
+        return fd;
+    }
+
+    // Accept one client on the listening fd, complete the TLS handshake
+    // (SSL_accept, blocking), and return a session handle { ssl, ctx = 0, fd }.
+    // The listening fd stays caller-owned; the accepted fd is owned by the
+    // session and closed by tlsClose. Returns 0 on failure (see tlsLastError).
+    static fn tlsServerAccept(ctxHandle: Int, listenerFd: Int): Int {
+        if ctxHandle == 0 || listenerFd < 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let acceptedFd: Int = unsafe {
+            accept(listenerFd, 0, 0)
+        };
+        if acceptedFd < 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let ssl: Int = unsafe {
+            SSL_new(ctxHandle)
+        };
+        if ssl == 0 {
+            unsafe {
+                close(acceptedFd);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let rcfd: Int = unsafe {
+            SSL_set_fd(ssl, acceptedFd)
+        };
+        if rcfd != 1 {
+            unsafe {
+                SSL_free(ssl);
+                close(acceptedFd);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let rc: Int = unsafe {
+            SSL_accept(ssl)
+        };
+        if rc != 1 {
+            let _ = unsafe {
+                SSL_get_error(ssl, rc);
+            };
+            RtTlsPocket.recordErr();
+            unsafe {
+                SSL_free(ssl);
+                close(acceptedFd);
+            }
+            return 0;
+        }
+        let sess: Int = unsafe {
+            malloc(24)
+        };
+        if sess == 0 {
+            unsafe {
+                SSL_free(ssl);
+                close(acceptedFd);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            Pointer.fromAddress<Int>(sess).write(ssl);
+            Pointer.fromAddress<Int>(sess + 8).write(0);
+            Pointer.fromAddress<Int>(sess + 16).write(acceptedFd);
+        }
+        return sess;
+    }
+
+    // Free the server CTX (SSL_CTX_free). Refcounted: safe before or after the
+    // sessions close (the CTX is released when the last session's SSL_free
+    // runs). Returns 0.
+    static fn tlsServerClose(ctxHandle: Int): Int {
+        if ctxHandle != 0 {
+            unsafe {
+                SSL_CTX_free(ctxHandle);
+            }
         }
         return 0;
     }
