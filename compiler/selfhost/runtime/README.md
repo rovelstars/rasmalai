@@ -16461,3 +16461,82 @@ other targets. The stageb mmap cluster stays RW-only (prot 3);
 this pocket is the first PROT_EXEC user. Stage-A posture held:
 rnx logic over substrate, no Rust edits, no codegen/lir/frontend/
 cli changes.
+
+Exec-family arg dispatch (Part 11, trampoline burn-down). The exec pocket
+exposed only the zero-argument `call0`; the arg-taking dispatch (reservation
+gate + capture fill + closure invoke) was replicated outside the pocket in lane
+D's `ExecStencilPage.__invokeMany` (jit/execute.rnx), which re-implements the
+reserved/not-retired gate and the box capture fill. Part 11 folds that into the
+pocket: `RtExecPocket.callMany(code, fid, args)` registers the fid, builds a
+`ncaps = args.length()` box via `rnx_closure_new`, writes each u64 argument into
+its capture slot (`box + 32 + i*16`; the tag at `box + 24 + i*16` stays zero from
+`closure_new`, so `closure_args` passes the value through and `closure_call`
+transmutes the entry to `fn(u64, u64, ...) -> u64`, delivering the arguments in
+GP registers), brackets the invoke with the Part 10 residency enter/exit, and
+releases the box. `__rnx_exec_call_many(code, fid, argv, argc)` is the raw-pointer
+trampoline export (argv a u64 array, argc <= 8, null argv with args answers 0).
+The map gains a sixth exec direct row, `__rnx_exec_call_many`, same closure-invoke
+target and underlying as `call0`.
+
+Census recount (from `RtTrampolineMap.all()` and the cli COVERED lists, after the
+row addition): 109 map rows by shape - direct 15, lowering 58, reactor-bind 10,
+stageb-libc 9, reactor-table 9, reactor-request 6, stageb-handle 2. Weakened set
+unchanged at 94 (cli COVERED 5 + STAGEB_COVERED 8 + LOWERING_COVERED 81); every
+weakened family is probe-proven drop-in (fs one-shot 34 in 10av/10aw, file handle
+14 in 10be, reactor-table 9 in 10bq, reactor-bind 6 in 10bo, reactor-request 6 in
+10br, stageb mmap 8 in 10ar/10as/10au, net trio 3 in 10bh/10bl, clock/sleep 3 and
+env 2 in 10ax, print 3 in 10ba, io direct 4 plus io_pretty and pool_depth in
+10ap/10bb/10bd). Direct unweakened grows from 9 to 10: the four by design (kill,
+longjmp, _longjmp, rnx_process_kill, 10bt) plus the six rnx-native exec exports
+(`__rnx_exec_alloc`, `alloc_rw`, `call0`, `call_many`, `free`, `protect`). The
+exec family is not in any cli COVERED list - it is rnx-native over the substrate
+closure builtins and mmap, not a substrate weakening - so the weakened count does
+not move. Five rows stay permanent (`rnx_net_listener_accept_start`,
+`__rnx_reactor_bind_accept`, `__rnx_reactor_bind_handshake`,
+`__rnx_reactor_bind_tls_recv`, `__rnx_reactor_bind_tls_send`).
+
+Delta and fix: the exec family's only convention gap was the missing arg dispatch
+(`call0` alone, gate duplicated lane-side). `callMany` folds it, so the pocket is
+the single source of the gated dispatch and lane D can drop its local helper. The
+other exec deltas are deliberate and unchanged: `allocRwx`/`allocRw` answer 0 on
+mmap failure (the `ExecStencilPage` `addr == 0` contract) rather than MAP_FAILED
+-1; `protect` gates a null address or non-positive length to -1, matching
+mprotect's EINVAL; `free` no-ops on a null address; `call0`/`callMany` answer 0
+on the gated paths (null code, non-positive or unreserved or retired fid, more
+than eight args) instead of the substrate's "unknown closure" panic, which is the
+Part 7 reservation gate.
+
+Proofs (`tests/exec_callmany.rnx`, 7 tests): zero-arg `callMany` matches `call0`;
+one, two, three, and eight u64 arguments arrive in GP registers (rdi/rsi/rdx and
+the stack slots, verified by arg-sum and arg7-return stencils); the gate arms
+(null code, non-positive and negative fid, unreserved fid, retired fid, nine args)
+all answer 0; the raw-pointer `__rnx_exec_call_many` export matches the pocket
+`callMany` and its own gate arms; the residency bracket is balanced (a manual
+hold survives a `callMany` dispatch and the count returns to the hold); and a
+concurrent 200-iteration `callMany` loop on a shared page returns the same value
+every time (bad = 0). Pins updated to the new census: `tests/trampoline_map.rnx`
+(count 109, shifted indices, a `call_many` shape/target pin, dump 110 lines),
+`tests/trampoline_oracle.rnx` (total 109, direct 15, classified sum 99),
+`tests/trampoline_direct.rnx` (fifteen direct records), and the corpus fixture
+`tests/trampoline_fixtures/trampoline_corpus.txt` regenerated to 109 lines with
+the `call_many` row inserted after `call0`. No new foreign decl (the closure
+builtins and mmap are already declared), so `RtForeignDecls` is unchanged.
+
+Load-hardening of the Part 10 race loop. The first full-suite run with the new
+exec tests came back 780/1: `concurrentRetireInvokeRaceLoop` (residency.rnx) hit
+the substrate "unknown closure" panic and passed 3/3 in isolation. Under load main
+races ahead of the contended worker and the immediate `retireFid` unregisters a
+fid the worker is still mid-`call0` on (register -> concurrent unregister ->
+invoke0 -> closure_code None -> panic); the delayed ring of 10 only guarantees a
+*recent* invoke finished, not one lagging 10 cycles under contention. The retire
+now goes through the Part 10 residency drain (`retireFidDrained(fidHistory[i-10],
+1000)`), so an in-flight invoke of the retired fid holds residency until the
+dispatch releases it and the retire waits instead of unregistering under it —
+exactly what the residency tokens exist for. The loop stays fast (the drain
+returns immediately when the old fid has no in-flight invoke).
+
+Deferred, named: lane D's `ExecStencilPage.__invokeMany` can now be replaced by
+`RtExecPocket.callMany` (a jit/ edit, lane D's concern, not landed here); the
+substrate `rnx_closure_invoke_many`/`invoke1` builtins are not declared in the
+runtime pocket (the capture-fill path through `invoke0` is what the dispatch
+uses, so no new decl was needed).

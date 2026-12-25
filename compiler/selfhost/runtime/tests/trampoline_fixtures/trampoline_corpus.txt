@@ -1,6 +1,7 @@
 __rnx_exec_alloc	direct	mmap	libc:mmap
 __rnx_exec_alloc_rw	direct	mmap	libc:mmap
 __rnx_exec_call0	direct	rnx_closure_register,rnx_closure_new,rnx_closure_invoke0,rnx_closure_release	runtime-closure-invoke
+__rnx_exec_call_many	direct	rnx_closure_register,rnx_closure_new,rnx_closure_invoke0,rnx_closure_release	runtime-closure-invoke
 __rnx_exec_free	direct	munmap	libc:munmap
 __rnx_exec_protect	direct	mprotect	libc:mprotect
 __rnx_reactor_bind_accept	reactor-bind	reactor-bind-task-accept	reactor-bind-task-accept

@@ -27909,6 +27909,7 @@ export class RtTrampolineMap {
         out.push(new RtTrampolineDecl("__rnx_exec_alloc", "direct", "mmap", "libc:mmap"));
         out.push(new RtTrampolineDecl("__rnx_exec_alloc_rw", "direct", "mmap", "libc:mmap"));
         out.push(new RtTrampolineDecl("__rnx_exec_call0", "direct", "rnx_closure_register,rnx_closure_new,rnx_closure_invoke0,rnx_closure_release", "runtime-closure-invoke"));
+        out.push(new RtTrampolineDecl("__rnx_exec_call_many", "direct", "rnx_closure_register,rnx_closure_new,rnx_closure_invoke0,rnx_closure_release", "runtime-closure-invoke"));
         out.push(new RtTrampolineDecl("__rnx_exec_free", "direct", "munmap", "libc:munmap"));
         out.push(new RtTrampolineDecl("__rnx_exec_protect", "direct", "mprotect", "libc:mprotect"));
         out.push(new RtTrampolineDecl("__rnx_reactor_bind_accept", "reactor-bind", "reactor-bind-task-accept", "reactor-bind-task-accept"));
@@ -31529,6 +31530,62 @@ export class RtExecPocket {
         return r;
     }
 
+    // Dispatch machine code at `code` as a C-ABI function taking up to eight
+    // u64 arguments. The arguments ride in the box's capture slots: closure_new
+    // zero-fills them (tag 0 is not TAG_GENREF), so closure_args passes each u64
+    // through untouched and closure_call transmutes the entry to
+    // fn(u64, u64, ...) -> u64, delivering the arguments in GP registers
+    // (collections.rs closure_call). This folds the reservation gate and the
+    // capture-fill dispatch that lane D's ExecStencilPage otherwise replicates in
+    // a local helper, so the exec pocket is the single source of the gated
+    // dispatch. Same residency bracket as call0: the dispatch holds
+    // residency(fid) for the duration of the invoke.
+    static fn callMany(code: Int, fid: Int, args: Array<Int>): Int {
+        if code == 0 {
+            return 0;
+        }
+        if fid <= 0 {
+            return 0;
+        }
+        let n: Int = args.length();
+        if n > 8 {
+            return 0;
+        }
+        if !RtExecPocket.isReserved(fid) {
+            return 0;
+        }
+        if RtExecPocket.isRetired(fid) {
+            return 0;
+        }
+        unsafe {
+            rnx_closure_register(fid, code);
+        }
+        let box: Int = unsafe {
+            rnx_closure_new(fid, n)
+        };
+        if box == 0 {
+            return 0;
+        }
+        // Capture i value lives at box + 32 + i*16 (tag at box + 24 + i*16 stays
+        // zero from closure_new, so the value passes through).
+        let i: Int = 0;
+        while i < n {
+            unsafe {
+                Pointer.fromAddress<Int>(box + 32 + i * 16).write(args[i]);
+            }
+            i = i + 1;
+        }
+        RtExecPocket.enterResidency(fid);
+        let r: Int = unsafe {
+            rnx_closure_invoke0(box)
+        };
+        RtExecPocket.exitResidency(fid);
+        unsafe {
+            rnx_closure_release(box);
+        }
+        return r;
+    }
+
     // ---- Per-page residency (Part 10) ----
     //
     // A residency counter per fid (the exec page identity), the rnx twin of
@@ -31909,4 +31966,53 @@ export fn __rnx_exec_free(addr: Int, len: Int): Void {
 
 export fn __rnx_exec_call0(code: Int, fid: Int): Int {
     return RtExecPocket.call0(code, fid);
+}
+
+export fn __rnx_exec_call_many(code: Int, fid: Int, argv: Int, argc: Int): Int {
+    if code == 0 {
+        return 0;
+    }
+    if fid <= 0 {
+        return 0;
+    }
+    if argc < 0 || argc > 8 {
+        return 0;
+    }
+    if argc > 0 && argv == 0 {
+        return 0;
+    }
+    if !RtExecPocket.isReserved(fid) {
+        return 0;
+    }
+    if RtExecPocket.isRetired(fid) {
+        return 0;
+    }
+    unsafe {
+        rnx_closure_register(fid, code);
+    }
+    let box: Int = unsafe {
+        rnx_closure_new(fid, argc)
+    };
+    if box == 0 {
+        return 0;
+    }
+    let i: Int = 0;
+    while i < argc {
+        let v: Int = unsafe {
+            Pointer.fromAddress<Int>(argv + i * 8).read()
+        };
+        unsafe {
+            Pointer.fromAddress<Int>(box + 32 + i * 16).write(v);
+        }
+        i = i + 1;
+    }
+    RtExecPocket.enterResidency(fid);
+    let r: Int = unsafe {
+        rnx_closure_invoke0(box)
+    };
+    RtExecPocket.exitResidency(fid);
+    unsafe {
+        rnx_closure_release(box);
+    }
+    return r;
 }

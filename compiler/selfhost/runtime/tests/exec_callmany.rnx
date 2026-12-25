@@ -1,0 +1,219 @@
+//! Exec-family arg-dispatch proofs (Part 11). The exec pocket exposed only the
+//! zero-argument call0; the arg-taking dispatch (reservation gate + capture-fill
+//! + closure invoke) was replicated in lane D's ExecStencilPage. callMany folds
+//! it into the pocket, and __rnx_exec_call_many is the raw-pointer trampoline
+//! export. These proofs run the dispatch through the substrate closure builtins
+//! (rnx_closure_register/new/invoke0/release) and check it against the pocket and
+//! the export: zero-arg parity with call0, u64 arguments delivered in GP
+//! registers (SysV rdi/rsi/rdx/...), the gate arms (null code, non-positive fid,
+//! unreserved fid, retired fid, more than eight args), a balanced residency
+//! bracket, and repeated-call consistency.
+import {
+    RtExecPocket,
+    __rnx_exec_call_many
+} from "../lib";
+import {
+    AtomicInt,
+    Thread
+} from "@std/sync";
+
+fn putBytes(addr: Int, off: Int, bytes: Array<Int>): Void {
+    let i: Int = 0;
+    while i < bytes.length() {
+        RtExecPocket.putByte(addr, off + i, bytes[i]);
+        i = i + 1;
+    }
+}
+
+// mov rax, rdi; ret -> returns arg0. 48 89 F8 C3 (MOV r/m64=rax, r64=rdi).
+fn composeRetArg0(addr: Int): Void {
+    putBytes(addr, 0, [72, 137, 248, 195]);
+}
+
+// mov rax, rdi; add rax, rsi; ret -> returns arg0 + arg1. 48 89 F8 48 01 F0 C3.
+fn composeRetArg0PlusArg1(addr: Int): Void {
+    putBytes(addr, 0, [72, 137, 248, 72, 1, 240, 195]);
+}
+
+// mov rax, rdi; add rax, rsi; add rax, rdx; ret -> returns arg0+arg1+arg2.
+// 48 89 F8 48 01 F0 48 01 D0 C3.
+fn composeRetArg0Plus1Plus2(addr: Int): Void {
+    putBytes(addr, 0, [72, 137, 248, 72, 1, 240, 72, 1, 208, 195]);
+}
+
+// mov eax, 41; ret -> returns 41 (zero-arg constant).
+fn composeRet41(addr: Int): Void {
+    RtExecPocket.putByte(addr, 0, 184);
+    RtExecPocket.putImms(addr, 1, 41);
+    RtExecPocket.putByte(addr, 5, 195);
+}
+
+test fn execCallManyZeroArgMatchesCall0(): Void {
+    let addr = RtExecPocket.allocRwx(4096);
+    assert(addr != 0, "rwx alloc returns a mapping");
+    composeRet41(addr);
+    let fid = RtExecPocket.reserveFid();
+    let r0 = RtExecPocket.call0(addr, fid);
+    let rm = RtExecPocket.callMany(addr, fid, []);
+    assert(r0 == 41, "call0 returns 41");
+    assert(rm == 41, "callMany with zero args matches call0");
+    RtExecPocket.retireFid(fid);
+    RtExecPocket.free(addr, 4096);
+}
+
+test fn execCallManyDeliversArgsInRegisters(): Void {
+    let addr = RtExecPocket.allocRwx(4096);
+    assert(addr != 0, "rwx alloc returns a mapping");
+    composeRetArg0(addr);
+    let fid = RtExecPocket.reserveFid();
+    assert(RtExecPocket.callMany(addr, fid, [7]) == 7, "one arg arrives in rdi");
+    assert(RtExecPocket.callMany(addr, fid, [123456]) == 123456, "large u64 arg0 passes through");
+    RtExecPocket.retireFid(fid);
+
+    let addr2 = RtExecPocket.allocRwx(4096);
+    composeRetArg0PlusArg1(addr2);
+    let fid2 = RtExecPocket.reserveFid();
+    assert(RtExecPocket.callMany(addr2, fid2, [3, 4]) == 7, "two args arrive in rdi and rsi");
+    assert(RtExecPocket.callMany(addr2, fid2, [0, 999999]) == 999999, "arg1 passes through with arg0 zero");
+    RtExecPocket.retireFid(fid2);
+
+    let addr3 = RtExecPocket.allocRwx(4096);
+    composeRetArg0Plus1Plus2(addr3);
+    let fid3 = RtExecPocket.reserveFid();
+    assert(RtExecPocket.callMany(addr3, fid3, [10, 20, 30]) == 60, "three args arrive in rdi, rsi, rdx");
+    RtExecPocket.retireFid(fid3);
+    RtExecPocket.free(addr, 4096);
+    RtExecPocket.free(addr2, 4096);
+    RtExecPocket.free(addr3, 4096);
+}
+
+test fn execCallManyEightArgs(): Void {
+    // Eight-arg dispatch: sum all eight via a chain of adds is long, so use a
+    // code that returns arg7 (the eighth, on the stack) by reading it back. The
+    // entry receives args 0..5 in registers and 6..7 on the stack; closure_call
+    // passes all eight as u64. We return arg0 + arg7 by loading both.
+    let addr = RtExecPocket.allocRwx(4096);
+    // mov rax, rdi (48 89 F8); add rax, [rsp+16] (48 03 44 24 10); ret (C3).
+    // At entry rsp points at the return address; arg6 is at rsp+8 and arg7 at
+    // rsp+16. closure_call's transmute makes arg0..5 register args and arg6..7
+    // stack args, so arg7 sits at rsp+16 on entry.
+    putBytes(addr, 0, [72, 137, 248, 72, 3, 68, 36, 16, 195]);
+    let fid = RtExecPocket.reserveFid();
+    let r = RtExecPocket.callMany(addr, fid, [5, 0, 0, 0, 0, 0, 0, 40]);
+    assert(r == 45, "eight-arg dispatch returns arg0 + arg7 (5 + 40)");
+    RtExecPocket.retireFid(fid);
+    RtExecPocket.free(addr, 4096);
+}
+
+test fn execCallManyGateAndLimits(): Void {
+    let addr = RtExecPocket.allocRwx(4096);
+    composeRet41(addr);
+    let fid = RtExecPocket.reserveFid();
+    assert(RtExecPocket.callMany(0, fid, [1]) == 0, "null code returns 0");
+    assert(RtExecPocket.callMany(addr, 0, [1]) == 0, "non-positive fid returns 0");
+    assert(RtExecPocket.callMany(addr, -5, [1]) == 0, "negative fid returns 0");
+    // Unreserved fid: the gate rejects it even though the code is valid.
+    assert(RtExecPocket.callMany(addr, 4294967295, [1]) == 0, "unreserved fid returns 0");
+    // More than eight args returns 0.
+    assert(RtExecPocket.callMany(addr, fid, [1, 2, 3, 4, 5, 6, 7, 8, 9]) == 0, "nine args returns 0");
+    // Retired fid returns 0.
+    RtExecPocket.retireFid(fid);
+    assert(RtExecPocket.callMany(addr, fid, [1]) == 0, "retired fid returns 0");
+    RtExecPocket.free(addr, 4096);
+}
+
+test fn execCallManyExportMatchesPocket(): Void {
+    let addr = RtExecPocket.allocRwx(4096);
+    composeRetArg0Plus1Plus2(addr);
+    let fid = RtExecPocket.reserveFid();
+    // Raw argv buffer: a u64 array on an RW page.
+    let argv = RtExecPocket.allocRw(64);
+    assert(argv != 0, "argv buffer allocated");
+    unsafe {
+        Pointer.fromAddress<Int>(argv).write(10);
+        Pointer.fromAddress<Int>(argv + 8).write(20);
+        Pointer.fromAddress<Int>(argv + 16).write(30);
+    }
+    let exportR = __rnx_exec_call_many(addr, fid, argv, 3);
+    let pocketR = RtExecPocket.callMany(addr, fid, [10, 20, 30]);
+    assert(exportR == 60, "export with raw argv dispatches three args");
+    assert(exportR == pocketR, "export matches the pocket callMany");
+    // Export gate arms.
+    assert(__rnx_exec_call_many(0, fid, argv, 1) == 0, "export null code returns 0");
+    assert(__rnx_exec_call_many(addr, fid, argv, -1) == 0, "export negative argc returns 0");
+    assert(__rnx_exec_call_many(addr, fid, argv, 9) == 0, "export nine args returns 0");
+    assert(__rnx_exec_call_many(addr, fid, 0, 3) == 0, "export null argv with args returns 0");
+    // Zero argc dispatches as a no-arg call; use a constant-returning page so
+    // the result is deterministic (the arg-sum code would read stale registers).
+    let addrConst = RtExecPocket.allocRwx(4096);
+    composeRet41(addrConst);
+    let fidConst = RtExecPocket.reserveFid();
+    assert(__rnx_exec_call_many(addrConst, fidConst, argv, 0) == 41, "export zero argc dispatches as no-arg");
+    RtExecPocket.retireFid(fidConst);
+    RtExecPocket.free(addrConst, 4096);
+    RtExecPocket.retireFid(fid);
+    RtExecPocket.free(addr, 4096);
+    RtExecPocket.free(argv, 64);
+}
+
+test fn execCallManyResidencyBracketBalanced(): Void {
+    let addr = RtExecPocket.allocRwx(4096);
+    composeRetArg0(addr);
+    let fid = RtExecPocket.reserveFid();
+    // A manual hold (the detached-worker token) sits at 1. callMany brackets its
+    // own enter/exit around the invoke, so the count must return to 1, not leak.
+    RtExecPocket.enterResidency(fid);
+    assert(RtExecPocket.residentCount(fid) == 1, "manual hold count is 1");
+    let r = RtExecPocket.callMany(addr, fid, [9]);
+    assert(r == 9, "callMany dispatches under a held residency");
+    assert(RtExecPocket.residentCount(fid) == 1, "callMany residency bracket is balanced, manual hold intact");
+    RtExecPocket.exitResidency(fid);
+    assert(RtExecPocket.residentCount(fid) == 0, "count drains after the manual hold releases");
+    RtExecPocket.retireFid(fid);
+    RtExecPocket.free(addr, 4096);
+}
+
+fn manyWorker(): Int {
+    let addr = 0;
+    let fid = 0;
+    let latch = 518003001;
+    // Publish the page/fid through the shared state set by the test.
+    let st = manyState();
+    addr = st[0];
+    fid = st[1];
+    let i = 0;
+    while AtomicInt.byId(latch).get() == 0 && i < 200000000 {
+        i = i + 1;
+    }
+    let bad = 0;
+    let j = 0;
+    while j < 200 {
+        let r = RtExecPocket.callMany(addr, fid, [2, 3]);
+        if r != 5 {
+            bad = bad + 1;
+        }
+        j = j + 1;
+    }
+    return bad;
+}
+
+fn manyState(): Array<Int> {
+    static let st: Array<Int> = [0, 0];
+    return st;
+}
+
+test fn execCallManyConcurrentDispatchLoop(): Void {
+    let addr = RtExecPocket.allocRwx(4096);
+    composeRetArg0PlusArg1(addr);
+    let fid = RtExecPocket.reserveFid();
+    let st = manyState();
+    st[0] = addr;
+    st[1] = fid;
+    AtomicInt.byId(518003001).set(0);
+    let t = Thread.spawn(manyWorker);
+    AtomicInt.byId(518003001).set(1);
+    let bad = t.join().unwrapOr(-1);
+    assert(bad == 0, "every concurrent callMany returns 5, bad count=" + bad.toString());
+    RtExecPocket.retireFid(fid);
+    RtExecPocket.free(addr, 4096);
+}

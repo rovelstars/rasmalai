@@ -159,10 +159,12 @@ test fn syncInvokeDuringSwapCompletesOnOldPage(): Void {
 }
 
 // Proof 3: concurrent invoke-during-swap with retire cycles. Main publishes a
-// fresh fid each cycle and retires the fid from 10 cycles ago (a delayed ring),
-// so the worker's invoke of the current fid always completes before that fid is
-// retired (no register->unregister->invoke0 unknown-closure race). Every result
-// is 41 or 42, bad = 0.
+// fresh fid each cycle and retires the fid from 10 cycles ago (a delayed ring).
+// The retire goes through the residency drain (retireFidDrained), so an in-flight
+// invoke of the retired fid (the worker still mid-call0 on it under load) holds
+// residency until the dispatch completes, and the retire waits instead of
+// unregistering under it (no register->unregister->invoke0 unknown-closure race).
+// Every result is 41 or 42, bad = 0.
 test fn concurrentRetireInvokeRaceLoop(): Void {
     let slot = RtHotSlot.reserveSlot();
     let pageV1 = RtExecPocket.allocRwx(4096);
@@ -183,10 +185,11 @@ test fn concurrentRetireInvokeRaceLoop(): Void {
             RtHotSlot.publishSlot(slot, pageV2, fidNew);
         }
         fidHistory.push(fidNew);
-        // Retire the fid from 10 cycles ago: the worker's invoke of the current
-        // fid has long completed by then, so no unknown-closure race.
+        // Retire the fid from 10 cycles ago via the residency drain: if the
+        // worker is still mid-invoke on it, the drain waits for that dispatch to
+        // release residency before the unregister, closing the race under load.
         if i >= 10 {
-            RtExecPocket.retireFid(fidHistory[i - 10]);
+            RtExecPocket.retireFidDrained(fidHistory[i - 10], 1000);
         }
         i = i + 1;
     }

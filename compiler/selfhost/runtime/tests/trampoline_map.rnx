@@ -12,15 +12,16 @@
 import { RtTrampolineMap } from "../lib";
 
 test fn trampolineMapCountAndOrder(): Void {
-    assert(RtTrampolineMap.count() == 108, "map holds 81 prior plus 10 bind plus 12 file plus 5 exec records");
+    assert(RtTrampolineMap.count() == 109, "map holds 81 prior plus 10 bind plus 12 file plus 6 exec records");
     assert(RtTrampolineMap.indexOfSymbol("__rnx_exec_alloc") == 0, "exec alloc first");
-    assert(RtTrampolineMap.indexOfSymbol("__rnx_exec_protect") == 4, "exec protect fifth");
-    assert(RtTrampolineMap.indexOfSymbol("__rnx_reactor_bind_accept") == 5, "bind accept after exec block");
-    assert(RtTrampolineMap.indexOfSymbol("kill") == 16, "kill index");
-    assert(RtTrampolineMap.indexOfSymbol("rnx_file_flush") == 27, "file flush index");
-    assert(RtTrampolineMap.indexOfSymbol("rnx_file_write_text") == 39, "file write text index");
-    assert(RtTrampolineMap.indexOfSymbol("rnx_fs_mmap") == 51, "mmap index");
-    assert(RtTrampolineMap.indexOfSymbol("rnx_sleep_nanos") == 107, "sleep last");
+    assert(RtTrampolineMap.indexOfSymbol("__rnx_exec_call_many") == 3, "exec call_many after call0");
+    assert(RtTrampolineMap.indexOfSymbol("__rnx_exec_protect") == 5, "exec protect sixth");
+    assert(RtTrampolineMap.indexOfSymbol("__rnx_reactor_bind_accept") == 6, "bind accept after exec block");
+    assert(RtTrampolineMap.indexOfSymbol("kill") == 17, "kill index");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_file_flush") == 28, "file flush index");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_file_write_text") == 40, "file write text index");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_fs_mmap") == 52, "mmap index");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_sleep_nanos") == 108, "sleep last");
     assert(RtTrampolineMap.indexOfSymbol("rnx_not_a_symbol") == -1, "missing symbol index");
 }
 
@@ -33,6 +34,9 @@ test fn trampolineMapShapePins(): Void {
     assert(RtTrampolineMap.targetOf("__rnx_exec_free") == "munmap", "exec free target");
     assert(RtTrampolineMap.targetOf("__rnx_exec_call0") == "rnx_closure_register,rnx_closure_new,rnx_closure_invoke0,rnx_closure_release", "exec call0 closure-invoke target list");
     assert(RtTrampolineMap.underlyingOf("__rnx_exec_call0") == "runtime-closure-invoke", "exec call0 underlying closure builtins");
+    assert(RtTrampolineMap.shapeOf("__rnx_exec_call_many") == "direct", "exec call_many direct shape");
+    assert(RtTrampolineMap.targetOf("__rnx_exec_call_many") == "rnx_closure_register,rnx_closure_new,rnx_closure_invoke0,rnx_closure_release", "exec call_many closure-invoke target list");
+    assert(RtTrampolineMap.underlyingOf("__rnx_exec_call_many") == "runtime-closure-invoke", "exec call_many underlying closure builtins");
     assert(RtTrampolineMap.shapeOf("rnx_io_is_tty") == "direct", "is_tty direct shape");
     assert(RtTrampolineMap.targetOf("rnx_io_is_tty") == "isatty", "is_tty target");
     assert(RtTrampolineMap.shapeOf("rnx_io_set_raw") == "direct", "set_raw direct shape");
@@ -89,11 +93,11 @@ test fn trampolineMapDumpShape(): Void {
     assert(dump.length() > 0, "dump non-empty");
     assert(dump.charCodeAt(dump.length() - 1) == 10, "dump ends with newline");
     let lines = dump.split("\n");
-    assert(lines.length() == 109, "108 records plus trailing empty segment");
+    assert(lines.length() == 110, "109 records plus trailing empty segment");
     assert(lines[0].indexOf("__rnx_exec_alloc\t") == 0, "first record symbol");
-    assert(lines[107].indexOf("rnx_sleep_nanos\t") == 0, "last record symbol");
+    assert(lines[108].indexOf("rnx_sleep_nanos\t") == 0, "last record symbol");
     let i = 0;
-    while i < 108 {
+    while i < 109 {
         let parts = lines[i].split("\t");
         assert(parts.length() == 4, "record has 4 fields at " + i.toString());
         assert(parts[1].length() > 0, "shape non-empty at " + i.toString());
