@@ -113,6 +113,20 @@ class __LiteralLayout {
         return this.valid(id) && this.slots[id].literalFresh;
     }
 
+    // True when the pointer is a bounded literal address and the length is a
+    // single constant integer that over-reads it: a compile-time over-read the
+    // dynamic-length path must still reject.
+    fn overReads(addr: Int, len: Int): Bool {
+        if !this.isAddress(addr) || !this.valid(len) || this.isAddress(len) || this.slots[len].intState != 1 {
+            return false;
+        }
+        let bound = this.slots[addr].addressBound;
+        if bound < 0 {
+            return false;
+        }
+        return this.slots[len].intValue > bound;
+    }
+
     fn collectWrites(ins: Instr): Void {
         switch ins {
             case.Const(_, dst, lit):
@@ -167,7 +181,7 @@ class __LiteralLayout {
                 switch ins {
                     case.Arith(_, op, kind, dst, lhs, rhs):
                     if op == ArithOp.Add && kind == NumKind.Int && this.valid(dst) && this.valid(lhs) &&
-                    this.valid(rhs) && this.isOffset(rhs) && lirTypeEq(f.locals[dst], LirType.I64) &&
+                    this.valid(rhs) && (this.isOffset(rhs) || rhs == dst) && lirTypeEq(f.locals[dst], LirType.I64) &&
                     (this.slots[lhs].literalFresh || lirTypeEq(f.locals[lhs], LirType.Str)) {
                         let slot = this.slots[dst];
                         let bound = -1;

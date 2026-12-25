@@ -1,0 +1,73 @@
+import { OS } from "@std/os";
+import {
+    StencilProgram,
+    composeStencilProgramAt,
+    lowerStencilModule
+} from "../lib";
+import {
+    dynamicPrintModule,
+    moduleSymbols,
+    runModuleFunction,
+    staticsCounterModule,
+    staticsIndependenceModule,
+    staticsStoreLoadModule
+} from "./module_cases";
+
+test fn staticsCounterBumpsTwiceToTwo() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // bump() increments static 0 in place; Main bumps twice and returns it.
+    // 2 proves the cell is zeroed once (init-once) and persists across calls.
+    assert(runModuleFunction(staticsCounterModule(), 1, [], moduleSymbols(true)) == 2, "two increments accumulate to 2");
+}
+
+test fn staticsCellsAreIndependent() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // setA writes static 0 = 11, setB writes static 1 = 22; Main returns
+    // a * 100 + b = 1122, proving the two cells do not alias.
+    assert(runModuleFunction(staticsIndependenceModule(), 2, [], moduleSymbols(true)) == 1122, "static 0 and static 1 stay independent");
+}
+
+test fn staticsStoreLoadAcrossFunctions() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // writeIt stores 42 in one function; Main loads it in another.
+    assert(runModuleFunction(staticsStoreLoadModule(), 1, [], moduleSymbols(true)) == 42, "stored static loads back across functions");
+}
+
+test fn dynamicPrintRuntimeLengthCompletes() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // The length local is written 1 then 2, so the const-length proof fails and
+    // the runtime length (2) is loaded into rsi; the "ab" literal payload prints.
+    assert(runModuleFunction(dynamicPrintModule(), 0, [], moduleSymbols(true)) == 0, "dynamic-length print completes");
+}
+
+test fn staticsLoweringIsDeterministic() {
+    let symbols = moduleSymbols(false);
+    let module = staticsCounterModule();
+    let first = lowerStencilModule(module, symbols).unwrap();
+    let second = lowerStencilModule(module, symbols).unwrap();
+    assert(first.entries.length() == second.entries.length(), "entry count");
+    let i = 0;
+    while i < first.entries.length() {
+        assert(first.entries[i] == second.entries[i], "entry offsets equal");
+        i = i + 1;
+    }
+    // Static cells are interned through RtHotStatics, so the same module lowers
+    // to identical imm64 cell addresses; composing at different bases stays
+    // byte-identical.
+    let a = composeStencilProgramAt(new StencilProgram(first.code, first.data), 0x1000).unwrap();
+    let b = composeStencilProgramAt(new StencilProgram(second.code, second.data), 0x9000).unwrap();
+    assert(a.length() == b.length(), "deterministic image size");
+    let j = 0;
+    while j < a.length() {
+        assert(a.readUInt8(j) == b.readUInt8(j), "static cell addresses are base-consistent");
+        j = j + 1;
+    }
+}

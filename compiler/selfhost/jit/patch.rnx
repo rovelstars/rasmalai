@@ -64,6 +64,7 @@ fn __valid_patch(field: PatchField, value: Int): Bool {
         case.DataRelative: return field.width == 4 && __fits_signed(value, 4);
         case.PageCall: return field.width == 4 && __fits_signed(value, 4);
         case.PageAbsolute: return field.width == 8;
+        case.CellAddress: return field.width == 8 && value > 0;
     }
 }
 
@@ -218,6 +219,10 @@ fn composeStencilProgramAt(program: StencilProgram, base: Int): Result<ByteBuffe
                     return Result.Err("page address patch requires a nonzero mapping base");
                 }
                 value = base + value;
+                pass;
+                case.CellAddress:
+                // Statics cell address: already an absolute heap pointer baked
+                // at lowering time, written through as imm64.
                 pass;
             }
             resolved.push(value);

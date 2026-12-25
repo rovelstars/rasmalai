@@ -110,15 +110,21 @@ fn stringModule(): Module {
     let s = Span(0, 0);
     let greet = __fn("greet", [LirType.Str], LirType.Str, [LirType.Str], [
         new Block([], Terminator.Ret([0]))]);
-    let main = __fn("Main", [], LirType.I64, [LirType.Str, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64], [
-        new Block([
-            Instr.Const(s, 0, Lit.Str("hi")),
-            Instr.Call(new CallData(s, [1], null, CallTarget.Fn(0), [0])),
-            Instr.Const(s, 2, Lit.Int(32)),
-            Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 1, 2),
-            Instr.Const(s, 4, Lit.Int(2)),
-            Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [3, 4])),
-            Instr.Const(s, 5, Lit.Int(0))], Terminator.Ret([5]))]);
+    let main = __fn("Main", [], LirType.I64,
+        [LirType.Str, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.Str, LirType.I64, LirType.I64], [
+            new Block([
+                Instr.Const(s, 0, Lit.Str("hi")),
+                Instr.Call(new CallData(s, [1], null, CallTarget.Fn(0), [0])),
+                Instr.Const(s, 2, Lit.Int(32)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 1, 2),
+                Instr.Const(s, 4, Lit.Int(2)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [3, 4])),
+                Instr.Const(s, 6, Lit.Str("\n")),
+                Instr.Const(s, 7, Lit.Int(32)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 8, 6, 7),
+                Instr.Const(s, 4, Lit.Int(1)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [8, 4])),
+                Instr.Const(s, 5, Lit.Int(0))], Terminator.Ret([5]))]);
     let module = new Module();
     module.functions.push(greet);
     module.functions.push(main);
@@ -304,6 +310,107 @@ fn arrayRetModule(): Module {
                 Instr.Const(s, 10, Lit.Int(0))], Terminator.Ret([10]))]);
     let module = new Module();
     module.functions.push(idArr);
+    module.functions.push(main);
+    return module;
+}
+
+// statics=[i64]. bump() increments static 0 in place; Main bumps twice and
+// returns the counter. A result of 2 proves init-once: the cell is zeroed once
+// (not re-zeroed per call), so the two increments accumulate.
+fn staticsCounterModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let bump = __fn("bump", [], LirType.Void, [i64, i64], [
+        new Block([
+            Instr.StaticLoad(s, 0, 0),
+            Instr.Const(s, 1, Lit.Int(1)),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 0, 0, 1),
+            Instr.StaticStore(s, 0, 0)], Terminator.Ret([]))]);
+    let main = __fn("Main", [], i64, [i64], [
+        new Block([
+            Instr.Call(new CallData(s, [], null, CallTarget.Fn(0), [])),
+            Instr.Call(new CallData(s, [], null, CallTarget.Fn(0), [])),
+            Instr.StaticLoad(s, 0, 0)], Terminator.Ret([0]))]);
+    let module = new Module();
+    module.statics.push(i64);
+    module.functions.push(bump);
+    module.functions.push(main);
+    return module;
+}
+
+// statics=[i64, i64]. setA writes static 0, setB writes static 1; Main reads
+// both and returns a * 100 + b, proving the two cells are independent.
+fn staticsIndependenceModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let setA = __fn("setA", [], LirType.Void, [i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(11)),
+            Instr.StaticStore(s, 0, 0)], Terminator.Ret([]))]);
+    let setB = __fn("setB", [], LirType.Void, [i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(22)),
+            Instr.StaticStore(s, 1, 0)], Terminator.Ret([]))]);
+    let main = __fn("Main", [], i64, [i64, i64, i64], [
+        new Block([
+            Instr.Call(new CallData(s, [], null, CallTarget.Fn(0), [])),
+            Instr.Call(new CallData(s, [], null, CallTarget.Fn(1), [])),
+            Instr.StaticLoad(s, 0, 0),
+            Instr.StaticLoad(s, 1, 1),
+            Instr.Const(s, 2, Lit.Int(100)),
+            Instr.Arith(s, ArithOp.Mul, NumKind.Int, 0, 0, 2),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 2, 0, 1)], Terminator.Ret([2]))]);
+    let module = new Module();
+    module.statics.push(i64);
+    module.statics.push(i64);
+    module.functions.push(setA);
+    module.functions.push(setB);
+    module.functions.push(main);
+    return module;
+}
+
+// statics=[i64]. writeIt stores 42 in one function; Main loads it in another,
+// exercising store/load across function boundaries.
+fn staticsStoreLoadModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let writeIt = __fn("writeIt", [], LirType.Void, [i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(42)),
+            Instr.StaticStore(s, 0, 0)], Terminator.Ret([]))]);
+    let main = __fn("Main", [], i64, [i64], [
+        new Block([
+            Instr.Call(new CallData(s, [], null, CallTarget.Fn(0), [])),
+            Instr.StaticLoad(s, 0, 0)], Terminator.Ret([0]))]);
+    let module = new Module();
+    module.statics.push(i64);
+    module.functions.push(writeIt);
+    module.functions.push(main);
+    return module;
+}
+
+// Dynamic-length print: the length local is written 1 then 2, so the const
+// proof fails (conflicting int state) and the runtime length (2) is loaded into
+// rsi. The pointer is the +32 payload of the "ab" literal.
+fn dynamicPrintModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let main = __fn("Main", [], i64,
+        [LirType.Str, i64, i64, i64, i64, LirType.Str, i64], [
+            new Block([
+                Instr.Const(s, 0, Lit.Str("ab")),
+                Instr.Const(s, 1, Lit.Int(32)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 2, 0, 1),
+                Instr.Const(s, 3, Lit.Int(1)),
+                Instr.Const(s, 3, Lit.Int(2)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [2, 3])),
+                Instr.Const(s, 5, Lit.Str("\n")),
+                Instr.Const(s, 6, Lit.Int(32)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 4, 5, 6),
+                Instr.Const(s, 3, Lit.Int(1)),
+                Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [4, 3])),
+                Instr.Const(s, 3, Lit.Int(0))], Terminator.Ret([3]))]);
+    let module = new Module();
     module.functions.push(main);
     return module;
 }

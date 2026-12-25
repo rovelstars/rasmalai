@@ -28,6 +28,7 @@ import {
 } from "./patch";
 import { StencilOp } from "./stencils";
 import { __LiteralLayout, __LiteralPool } from "./literals";
+import { RtHotStatics } from "../runtime/lib";
 
 export class StencilLowerError {
     let functionName: String;
@@ -220,6 +221,7 @@ class __StencilLower {
     let literals: __LiteralLayout;
     let moduleMode: Bool;
     let needTrap: Bool;
+    let owns: Array<Bool>;
 
     init(f: Function, module: Module, symbols: Map<String, Int>, pool: __LiteralPool, moduleMode: Bool) {
         this.f = f;
@@ -244,7 +246,7 @@ class __StencilLower {
     }
 
     fn local(id: Int): LirType {
-        if id < 0 || id >= this.f.locals.length() || this.literals.isAddress(id) {
+        if id < 0 || id >= this.f.locals.length() {
             return LirType.Void;
         }
         let ty = this.f.locals[id];
@@ -252,6 +254,40 @@ class __StencilLower {
             return LirType.Str;
         }
         return ty;
+    }
+
+    fn __isObj(id: Int): Bool {
+        if id < 0 || id >= this.f.locals.length() {
+            return false;
+        }
+        return objNameOf(this.local(id)) != "";
+    }
+
+    // A local produced as a call result is a move source: the caller's
+    // reference transfers into the destination slot, so the source is consumed.
+    fn __isCallDst(id: Int): Bool {
+        let b = 0;
+        while b < this.f.blocks.length() {
+            let instrs = this.f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() {
+                switch instrs[i] {
+                    case.Call(cd):
+                    let d = 0;
+                    while d < cd.dsts.length() {
+                        if cd.dsts[d] == id {
+                            return true;
+                        }
+                        d = d + 1;
+                    }
+                    pass;
+                    default: pass;
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        return false;
     }
 
     // All locals have eight-byte stack homes above two outgoing argument slots.
@@ -382,12 +418,14 @@ class __StencilLower {
     }
 
     fn arithmetic(op: ArithOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): String {
-        if this.literals.isAddress(dst) {
-            if op != ArithOp.Add || kind != NumKind.Int || !lirTypeEq(this.local(lhs), LirType.Str) || !this.literals.isOffset(rhs) {
-                return "Arith.StringAddress";
-            }
-            // The Str local holds a header-shaped pointer; add the 32-byte
-            // header skip for real to reach the payload.
+        // A Str left operand is a header-shaped pointer. An integer add against
+        // it is real pointer arithmetic: the corpus +32 header skip that reaches
+        // the payload, or a dynamic offset. The word-shaped destination receives
+        // the result. This covers literal-address destinations and plain i64
+        // destinations alike, including the dst==rhs local-reuse form where the
+        // offset local is overwritten by the add result.
+        if op == ArithOp.Add && kind == NumKind.Int && lirTypeEq(this.local(lhs), LirType.Str)
+            && __wordShape(this.local(dst)) {
             this.load(lhs, 0);
             this.load(rhs, 1);
             this.emit(StencilOp.AddRaxRcx, []);
@@ -502,6 +540,7 @@ class __StencilLower {
         }
         let result = this.runtimeCall("rnx_release", "Release", -1);
         this.putConstant(id, 0);
+        this.owns[id] = false;
         return result;
     }
 
@@ -542,17 +581,39 @@ class __StencilLower {
 
     fn builtin(cd: CallData, name: String): String {
         if name == "rnx_print_str" && cd.args.length() == 2 && cd.dsts.length() == 0 {
+            let ptrTy = this.local(cd.args[0]);
+            let lenTy = this.local(cd.args[1]);
             let length = this.literals.printLength(cd.args[0], cd.args[1]);
-            if length < 0 || !lirTypeEq(this.local(cd.args[1]), LirType.I64) {
-                return "Call.Builtin.rnx_print_str.Shape";
+            if length >= 0 && lirTypeEq(lenTy, LirType.I64) {
+                // Const-length proof (S3b): the pointer is a literal address with
+                // a proven bound and the length is a single constant integer.
+                this.load(cd.args[0], 7);
+                if length <= 2147483647 {
+                    this.emit(StencilOp.ArgRsiI32, [length]);
+                } else {
+                    this.emit(StencilOp.ArgRsiI64, [length]);
+                }
+                return this.runtimeCall(name, "Call.Builtin.rnx_print_str", -1);
             }
-            this.load(cd.args[0], 7);
-            if length <= 2147483647 {
-                this.emit(StencilOp.ArgRsiI32, [length]);
-            } else {
-                this.emit(StencilOp.ArgRsiI64, [length]);
+            // Dynamic length: load pointer and length at runtime. A Str-typed
+            // pointer is header-shaped, so skip the 32-byte header to reach the
+            // payload; a word-shaped pointer is already the payload. The length
+            // is an integer count in rsi.
+            if __wordShape(ptrTy) && __word(lenTy) {
+                if this.literals.overReads(cd.args[0], cd.args[1]) {
+                    return "Call.Builtin.rnx_print_str.Shape";
+                }
+                if lirTypeEq(ptrTy, LirType.Str) {
+                    this.load(cd.args[0], 0);
+                    this.emit(StencilOp.AddI32, [32]);
+                    this.emit(StencilOp.ArgRdiRax, []);
+                } else {
+                    this.load(cd.args[0], 7);
+                }
+                this.load(cd.args[1], 6);
+                return this.runtimeCall(name, "Call.Builtin.rnx_print_str", -1);
             }
-            return this.runtimeCall(name, "Call.Builtin.rnx_print_str", -1);
+            return "Call.Builtin.rnx_print_str.Shape";
         }
         if name == "rnx_print_i64" && cd.args.length() == 1 && cd.dsts.length() == 0 && __word(this.local(cd.args[0])) {
             this.load(cd.args[0], 7);
@@ -680,6 +741,10 @@ class __StencilLower {
         this.emit(StencilOp.CallPage, [callee]);
         if cd.dsts.length() == 1 {
             this.store(cd.dsts[0]);
+            if this.__isObj(cd.dsts[0]) {
+                // The returned reference transfers into the destination slot.
+                this.owns[cd.dsts[0]] = true;
+            }
         }
         return "";
     }
@@ -704,14 +769,43 @@ class __StencilLower {
             case.Copy(_, dst, src):
             let ty = this.local(src);
             let dstTy = this.local(dst);
-            if lirTypeEq(ty, LirType.Void) {
+            if this.literals.isAddress(src) {
                 // Address slots carry raw payload words; copying one into a
                 // word-shaped or Str home is a plain stack-slot mov.
-                if !this.literals.isAddress(src) || !(__wordShape(dstTy) || lirTypeEq(dstTy, LirType.Str)) {
+                if !(__wordShape(dstTy) || lirTypeEq(dstTy, LirType.Str)) {
                     return "Copy.Type";
                 }
                 this.load(src, 0);
                 this.store(dst);
+                return "";
+            }
+            if this.__isObj(src) && lirTypeEq(ty, dstTy) {
+                if dst != src && this.owns[dst] {
+                    // Overwrite: drop the destination's current reference
+                    // before the new value moves or retains into it.
+                    let overwritten = this.release(dst, false);
+                    if overwritten != "" {
+                        return overwritten;
+                    }
+                }
+                if this.__isCallDst(src) {
+                    // Move: the call result's single reference transfers to dst.
+                    this.load(src, 0);
+                    this.store(dst);
+                    this.putConstant(src, 0);
+                    this.owns[src] = false;
+                    this.owns[dst] = true;
+                } else {
+                    // Retain copy: dst takes a new reference, src keeps its own.
+                    this.load(src, 7);
+                    let retained = this.runtimeCall("rnx_retain", "Copy", -1);
+                    if retained != "" {
+                        return retained;
+                    }
+                    this.load(src, 0);
+                    this.store(dst);
+                    this.owns[dst] = true;
+                }
                 return "";
             }
             if !lirTypeEq(ty, dstTy) || !__wordShape(ty) {
@@ -770,7 +864,12 @@ class __StencilLower {
             this.emit(StencilOp.ArgRdiI32, [klass + 1]);
             this.emit(StencilOp.LiteralAddressRax, [this.literals.intern(this.fieldDescText(desc)).offset]);
             this.emit(StencilOp.ArgRsiRax, []);
-            return this.runtimeCall("rnx_note_fields", "ObjNew", -1);
+            let fields = this.runtimeCall("rnx_note_fields", "ObjNew", -1);
+            if fields != "" {
+                return fields;
+            }
+            this.owns[dst] = true;
+            return "";
             case.GetField(_, dst, obj, field):
             let gdesc = this.classDescFor(this.local(obj));
             if gdesc == null {
@@ -857,6 +956,20 @@ class __StencilLower {
             }
             return "Retain.Type";
             case.Release(_, id, local): return this.release(id, local);
+            case.StaticLoad(_, dst, slotIndex):
+            if slotIndex < 0 || slotIndex >= this.module.statics.length() {
+                return "StaticLoad.Type";
+            }
+            this.emit(StencilOp.StaticLoadCell, [this.staticCell(slotIndex)]);
+            this.store(dst);
+            return "";
+            case.StaticStore(_, slotIndex, src):
+            if slotIndex < 0 || slotIndex >= this.module.statics.length() {
+                return "StaticStore.Type";
+            }
+            this.load(src, 0);
+            this.emit(StencilOp.StaticStoreCell, [this.staticCell(slotIndex)]);
+            return "";
             case.ArrayNew(_, dst, cap, width):
             if width != 8 || cap < 0 || !__scalar_array(this.local(dst)) {
                 return "ArrayNew.Type";
@@ -911,11 +1024,37 @@ class __StencilLower {
     fn terminator(term: Terminator): String {
         switch term {
             case.Ret(values):
+            let retLocal = -1;
+            if values.length() == 1 && lirTypeEq(this.local(values[0]), this.f.ret) &&
+            (__wordShape(this.f.ret) || lirTypeEq(this.f.ret, LirType.Null)) {
+                retLocal = values[0];
+            }
+            // Drop object locals that still own a reference at function exit;
+            // the returned slot's reference transfers to the caller, so it is
+            // not dropped here.
+            let li = 0;
+            while li < this.f.locals.length() {
+                if li != retLocal && this.__isObj(li) && this.owns[li] {
+                    let form = this.release(li, false);
+                    if form != "" {
+                        return form;
+                    }
+                    this.owns[li] = false;
+                }
+                li = li + 1;
+            }
             if values.length() == 0 && lirTypeEq(this.f.ret, LirType.Void) {
                 this.emit(StencilOp.ConstI32, [0]);
-            } else if values.length() == 1 && lirTypeEq(this.local(values[0]), this.f.ret) &&
-            (__wordShape(this.f.ret) || lirTypeEq(this.f.ret, LirType.Null)) {
-                this.load(values[0], 0);
+            } else if retLocal >= 0 {
+                if this.__isObj(retLocal) {
+                    // The returned slot's reference transfers to the caller.
+                    // An owned slot hands over its own reference; a borrowed
+                    // parameter relies on the LIR's terminal Retain to have
+                    // created the return reference. Either way the slot keeps
+                    // its pointer so the load below still yields the object.
+                    this.owns[retLocal] = false;
+                }
+                this.load(retLocal, 0);
             } else {
                 return "Ret.Type";
             }
@@ -964,6 +1103,21 @@ class __StencilLower {
             slot = slot + 1;
         }
         this.paramShim();
+        this.owns = [];
+        let ol = 0;
+        while ol < this.f.locals.length() {
+            this.owns.push(false);
+            ol = ol + 1;
+        }
+        let p = 0;
+        while p < this.f.params.length() {
+            // Object parameters borrow the caller's reference; the caller's
+            // slot keeps its own reference and drops it at its own exit. A
+            // destructor's freed-object parameter is therefore never released
+            // at function exit, which is exactly what its zero refcount needs.
+            this.owns[p] = false;
+            p = p + 1;
+        }
         let b = 0;
         while b < this.f.blocks.length() {
             this.labels.push(this.code.length());
@@ -1072,6 +1226,37 @@ class __StencilLower {
             i = i + 1;
         }
         return parts.join(",");
+    }
+
+    // Module statics are zero-initialized slot cells (LIR carries only types,
+    // no init expressions), matching the x86 emitter's .bss-shaped
+    // .Lstatic_N cells. The JIT keeps each cell in process-lifetime heap memory
+    // interned through lane B's RtHotStatics registry, so the address is stable
+    // across reloads and identical lowerings (determinism), and state persists
+    // across calls within a page. intern zero-inits on first creation and
+    // preserves state on re-intern; HMR reshape/remove are available but not
+    // wired this part. The name fingerprints the module (function count, first
+    // function name, static type tags) plus the slot, giving distinct cells per
+    // module without a module name field.
+    fn staticCell(slot: Int): Int {
+        return RtHotStatics.intern(this.staticName(slot));
+    }
+
+    fn staticName(slot: Int): String {
+        let first = "";
+        if this.module.functions.length() > 0 {
+            first = this.module.functions[0].name;
+        }
+        let tags = "";
+        let i = 0;
+        while i < this.module.statics.length() {
+            if i > 0 {
+                tags = tags + ".";
+            }
+            tags = tags + this.fieldKindText(this.module.statics[i]);
+            i = i + 1;
+        }
+        return "jit.static." + this.module.functions.length().toString() + "." + first + "." + tags + "." + slot.toString();
     }
 
     // Null receivers trap loud, matching the emitter's emitTrapNull shape:

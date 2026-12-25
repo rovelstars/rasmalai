@@ -68,7 +68,9 @@ export enum StencilOp {
     StoreR10Disp32,
     StoreRcxDisp32,
     LoadRdiDisp32,
-    ArgRdxPageAbs
+    ArgRdxPageAbs,
+    StaticLoadCell,
+    StaticStoreCell
 }
 
 export enum PatchKind {
@@ -82,7 +84,8 @@ export enum PatchKind {
     SetCondition,
     DataRelative,
     PageCall,
-    PageAbsolute
+    PageAbsolute,
+    CellAddress
 }
 
 export class PatchField {
@@ -186,6 +189,11 @@ fn x64Stencil(op: StencilOp): Stencil {
         case.LoadRdiDisp32: return new Stencil([0x48, 0x8b, 0xb8, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.Signed)]);
         // movabs rdx, imm64 patched to pageBase + dtor function offset.
         case.ArgRdxPageAbs: return new Stencil([0x48, 0xba, 0, 0, 0, 0, 0, 0, 0, 0], [new PatchField(2, 8, PatchKind.PageAbsolute)]);
+        // mov rax, [cell] / mov [cell], rax: module statics cells live in
+        // process-lifetime heap memory (lane B RtHotStatics), addressed by an
+        // absolute imm64 rather than a rip-relative or page offset.
+        case.StaticLoadCell: return new Stencil([0x48, 0xa1, 0, 0, 0, 0, 0, 0, 0, 0], [new PatchField(2, 8, PatchKind.CellAddress)]);
+        case.StaticStoreCell: return new Stencil([0x48, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0], [new PatchField(2, 8, PatchKind.CellAddress)]);
         case.FloatToIntSaturating:
         // CVTTSD2SI already yields i64::MIN on negative overflow. NaN and
         // positive overflow need separate paths to match LIR conversion.
