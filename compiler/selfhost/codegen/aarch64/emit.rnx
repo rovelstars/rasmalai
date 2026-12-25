@@ -721,18 +721,50 @@ class A64Emitter {
             case.Dyn(_, m):
             this.fail("aarch64 emitter A2a: dynamic dispatch call (" + m + ") not in subset");
             pass;
-            case.Value(_):
-            this.fail("aarch64 emitter A2a: indirect value call not in subset");
-            pass;
+            case.Value(v):
+            if throwing {
+                this.a64Defer("Call(Value throwing)", "M", "checked closure dispatch is not proven");
+                return;
+            }
+            if !this.checkLocal(f, v, "Call Value closure") {
+                return;
+            }
+            if dst >= 0 && lirTypeTag(this.localTy(f, dst)) == TAG_CLOSURE {
+                this.a64Defer("Call(Value closure result)", "M", "indirect calls returning closures are not proven");
+                return;
+            }
+            if this.closureCallTooWideA64(f, v, cd.args.length()) {
+                this.a64Defer("Call(Value)", "M", "closure parameters exceed the invoke_many limit");
+                return;
+            }
+            let n = cd.args.length();
+            let bytes = ((n * 8 + 15) / 16) * 16;
+            if bytes > 0 {
+                this.line("    sub sp, sp, #" + bytes.toString());
+            }
+            let ai = 0;
+            while ai < n {
+                this.loadGp(f, "x9", cd.args[ai]);
+                this.line("    str x9, [sp, #" + (ai * 8).toString() + "]");
+                ai = ai + 1;
+            }
+            this.loadGp(f, "x0", v);
+            this.line("    mov x1, sp");
+            this.line("    mov w2, #" + n.toString());
+            this.line("    bl rnx_closure_invoke_many");
+            if bytes > 0 {
+                this.line("    add sp, sp, #" + bytes.toString());
+            }
+            if dst >= 0 {
+                this.storeGp(f, dst, "x0");
+            }
+            return;
             case.Builtin(n):
             if throwing {
                 this.a64Defer("Call(throwing builtin)", "M", "checked calls require a direct function target");
                 return;
             }
-            name = n;
-            if name == "__rnx_array_pop" {
-                name = "rnx_array_pop";
-            }
+            name = this.a64BuiltinSym(n);
             pass;
             case.Foreign(lib, sym):
             let di2 = 0;
@@ -5290,6 +5322,87 @@ class A64Emitter {
         return tag == TAG_TUPLE || tag == TAG_RANGE || tag == TAG_VEC4F || tag == TAG_VEC4I;
     }
 
+    fn a64BuiltinDefinedHere(name: String): Bool {
+        let fi = 0;
+        while fi < this.module.functions.length() {
+            if this.module.functions[fi].name == name {
+                return true;
+            }
+            fi = fi + 1;
+        }
+        return false;
+    }
+
+    fn a64BuiltinSym(name: String): String {
+        if name == "__rnx_string_len" {
+            if !this.a64BuiltinDefinedHere(name) {
+                return "rnx_string_len";
+            }
+            return name;
+        }
+        if name == "__rnx_any_box" {
+            return "rnx_any_box";
+        }
+        if name == "__rnx_any_unbox" {
+            return "rnx_any_unbox";
+        }
+        if name == "__rnx_any_unbox_heap" {
+            return "rnx_any_unbox_heap";
+        }
+        if name == "__rnx_obj_class" {
+            return "rnx_obj_class";
+        }
+        if name == "__rnx_array_pop" {
+            return "rnx_array_pop";
+        }
+        if name == "streq" {
+            return "rnx_string_eq";
+        }
+        if name == "__rnx_io_pretty" || name == "__rnx_file_write_text" || name == "__rnx_file_close" || name == "__rnx_file_from_handle" || name == "__rnx_io_warn_missing_arg" || name == "__rnx_string_char_code_at" || name == "__rnx_string_slice" || name == "__rnx_typeof_any" || name == "__rnx_int_to_str" || name == "__rnx_uint_to_str" {
+            return name.slice(2, name.length());
+        }
+        if name == "__rnx_thread_join_val" || name == "__rnx_thread_join_err" || name == "__rnx_task_await_val" || name == "__rnx_task_await_err" || name == "__rnx_pool_new" || name == "__rnx_sync_atomic_get" || name == "__rnx_sync_atomic_fetch_add" || name == "__rnx_sync_atomic_set" || name == "__rnx_sync_atomic_cas" {
+            if !this.a64BuiltinDefinedHere(name) {
+                return name.slice(2, name.length());
+            }
+            return name;
+        }
+        return name;
+    }
+
+    fn closureCallTooWideA64(f: Function, box: Int, argc: Int): Bool {
+        let func = -1;
+        let defs = 0;
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                switch instrs[ii] {
+                    case.ClosureNew(_, dst, fid, _, _, _):
+                    if dst == box {
+                        func = fid;
+                        defs = defs + 1;
+                    }
+                    pass;
+                    default:
+                    let dsts: Array<Int> = [];
+                    instrDsts(instrs[ii], dsts);
+                    if a64HasInt(dsts, box) {
+                        defs = defs + 1;
+                    }
+                    pass;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        if defs != 1 || func < 0 || func >= this.module.functions.length() {
+            return argc > 8;
+        }
+        return this.module.functions[func].params.length() > 8;
+    }
+
     fn checkCallable(callee: Function, cd: CallData, dst: Int, freshResult: Bool): Bool {
         if cd.args.length() != callee.params.length() {
             this.fail("aarch64 emitter A2c: call to " + callee.name + " passes " + cd.args.length().toString() + " args, signature takes " + callee.params.length().toString());
@@ -5525,6 +5638,130 @@ class A64Emitter {
         this.line("    bl rnx_release_str");
     }
 
+    fn emitClosureNewA64(f: Function, dst: Int, func: Int, captures: Array<Int>, decayThis: Bool): Void {
+        if !this.checkLocal(f, dst, "ClosureNew dst") {
+            return;
+        }
+        if decayThis {
+            this.a64Defer("ClosureNew(decayed this)", "M", "GenRef captures are not proven");
+            return;
+        }
+        if func < 0 || func >= this.module.functions.length() {
+            this.fail("aarch64 emitter A2e: ClosureNew func " + func.toString() + " out of range in fn " + f.name);
+            return;
+        }
+        let ci = 0;
+        while ci < captures.length() {
+            let c = captures[ci];
+            if !this.checkLocal(f, c, "ClosureNew capture") {
+                return;
+            }
+            let tag = lirTypeTag(this.localTy(f, c));
+            if tag != TAG_I64 && tag != TAG_I8 && tag != TAG_BOOL && tag != TAG_STR && tag != TAG_CLOSURE && tag != TAG_F32 && tag != TAG_F64 && tag != TAG_OBJ && !(tag == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(this.localTy(f, c))))) {
+                this.a64Defer("ClosureNew capture", "M", "only Int, Bool, String, closure, float, object and admitted-array captures are proven");
+                return;
+            }
+            ci = ci + 1;
+        }
+        if this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(f, dst);
+        }
+        this.line("    mov w0, #" + func.toString());
+        this.line("    mov w1, #" + captures.length().toString());
+        this.line("    bl rnx_closure_new");
+        this.storeGp(f, dst, "x0");
+        ci = 0;
+        while ci < captures.length() {
+            let c = captures[ci];
+            let tag = lirTypeTag(this.localTy(f, c));
+            let rtag = 0;
+            if tag == TAG_STR {
+                rtag = 3;
+            } else if tag == TAG_CLOSURE {
+                rtag = 5;
+            } else if tag == TAG_OBJ {
+                rtag = 7;
+            } else if tag == TAG_ARRAY {
+                rtag = 8;
+            } else if tag == TAG_F32 || tag == TAG_F64 {
+                rtag = 2;
+            }
+            if tag == TAG_STR || tag == TAG_CLOSURE || tag == TAG_OBJ || tag == TAG_ARRAY {
+                this.retainObjectLocal(f, c);
+            }
+            this.loadGp(f, "x0", dst);
+            this.line("    mov w1, #" + ci.toString());
+            this.line("    mov w2, #" + rtag.toString());
+            this.loadGp(f, "x3", c);
+            if tag == TAG_OBJ {
+                let desc = this.classOfLocal(f, c, "ClosureNew capture");
+                if desc == null {
+                    return;
+                }
+                let d = desc as ClassDesc;
+                this.line("    mov x4, #" + (16 + d.fields.length() * 8).toString());
+                let dtor = this.classDtorId(d);
+                if dtor >= this.module.functions.length() {
+                    this.fail("aarch64 emitter A2e: ClosureNew capture destructor out of range on class " + d.name);
+                    return;
+                }
+                if dtor >= 0 {
+                    let sym = this.module.functions[dtor].name;
+                    this.line("    adrp x5, " + sym);
+                    this.line("    add x5, x5, :lo12:" + sym);
+                } else {
+                    this.line("    mov x5, xzr");
+                }
+                this.line("    mov x6, xzr");
+                this.line("    mov x7, xzr");
+            } else if tag == TAG_ARRAY {
+                this.line("    mov x4, xzr");
+                this.line("    mov x5, xzr");
+                this.line("    mov x6, #8");
+                this.line("    mov x7, xzr");
+            } else {
+                this.line("    mov x4, xzr");
+                this.line("    mov x5, xzr");
+                this.line("    mov x6, xzr");
+                this.line("    mov x7, xzr");
+            }
+            this.line("    bl rnx_closure_set");
+            ci = ci + 1;
+        }
+        this.loadGp(f, "x0", dst);
+        this.line("    mov w1, #5");
+        this.line("    mov x2, xzr");
+        this.line("    mov x3, xzr");
+        this.line("    bl rnx_heap_track");
+    }
+
+    fn emitToStrA64(f: Function, dst: Int, src: Int): Void {
+        if !this.checkLocal(f, dst, "ToStr dst") || !this.checkLocal(f, src, "ToStr src") {
+            return;
+        }
+        let tag = lirTypeTag(this.localTy(f, src));
+        if tag == TAG_I64 || tag == TAG_I8 {
+            this.loadGp(f, "x0", src);
+            this.line("    bl rnx_int_to_str");
+        } else if tag == TAG_U64 {
+            this.loadGp(f, "x0", src);
+            this.line("    bl rnx_uint_to_str");
+        } else if tag == TAG_ANY {
+            this.loadGp(f, "x0", src);
+            this.line("    bl rnx_any_to_str");
+        } else if tag == TAG_F64 {
+            this.loadGp(f, "x0", src);
+            this.line("    bl rnx_float_to_str");
+        } else if tag == TAG_F32 {
+            this.loadFp(f, "s0", src);
+            this.line("    bl rnx_float32_to_str");
+        } else {
+            this.fail("aarch64 emitter A2e: ToStr of non-scalar local in fn " + f.name);
+            return;
+        }
+        this.storeGp(f, dst, "x0");
+    }
+
     fn arrayElement(f: Function, op: String, arr: Int, elemSize: Int): LirType? {
         if !this.checkLocal(f, arr, op + " array") {
             return null;
@@ -5743,10 +5980,19 @@ class A64Emitter {
             this.fail("aarch64 emitter A2a: Fma not in scalar subset");
             pass;
             case.Concat(_, dst, lhs, rhs):
-            this.fail("aarch64 emitter A2a: Concat not in scalar subset");
+            if this.checkLocal(f, dst, "Concat dst") && this.checkLocal(f, lhs, "Concat lhs") && this.checkLocal(f, rhs, "Concat rhs") {
+                this.loadGp(f, "x0", lhs);
+                this.loadGp(f, "x1", rhs);
+                this.line("    bl rnx_string_concat");
+                if a64HasInt(this.arrayStringSlots, dst) {
+                    this.storeArrayStringResult(dst, false);
+                } else {
+                    this.storeGp(f, dst, "x0");
+                }
+            }
             pass;
             case.ToStr(_, dst, src):
-            this.fail("aarch64 emitter A2a: ToStr not in scalar subset");
+            this.emitToStrA64(f, dst, src);
             pass;
             case.Range(_, dst, lo, hi, inclusive):
             this.fail("aarch64 emitter A2a: Range not in scalar subset");
@@ -5935,7 +6181,7 @@ class A64Emitter {
             }
             pass;
             case.ClosureNew(_, dst, func, captures, decay, decayThis):
-            this.fail("aarch64 emitter A2a: ClosureNew not in scalar subset");
+            this.emitClosureNewA64(f, dst, func, captures, decayThis);
             pass;
             case.GenRefOf(_, dst, obj):
             this.fail("aarch64 emitter A2a: GenRefOf not in scalar subset");

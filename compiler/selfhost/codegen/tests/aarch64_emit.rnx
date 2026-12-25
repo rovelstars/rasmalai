@@ -586,6 +586,71 @@ test fn typedArrayPopLoudGolden() {
     assert(out.error.contains("typed ArrayPop not in subset"), "loud message names the dead instruction:\n" + out.error);
 }
 
+test fn concatShapeGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/array_string.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-24]\n    ldr x1, [x29, #-32]\n    bl rnx_string_concat\n    str x0, [sp, #-16]!\n    ldr x0, [x29, #-40]\n    str xzr, [x29, #-40]\n    bl rnx_release_str\n    ldr x0, [sp], #16\n    str x0, [x29, #-40]"), "concat into a string-array slot releases the old string:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse array_string: " + e);
+        pass;
+    }
+}
+
+test fn toStrGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/float_arith.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-24]\n    bl rnx_float_to_str\n    str x0, [x29, #-96]"), "f64 ToStr passes raw bits:\n" + out.text);
+        assert(containsLines(out, "    ldr s0, [x29, #-64]\n    bl rnx_float32_to_str\n    str x0, [x29, #-96]"), "f32 ToStr passes the float register:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse float_arith: " + e);
+        pass;
+    }
+}
+
+test fn closureNewGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/closure_obj_capture.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    mov w0, #4\n    mov w1, #1\n    bl rnx_closure_new\n    str x0, [x29, #-24]\n    ldr x0, [x29, #-16]\n    bl rnx_retain\n    ldr x0, [x29, #-24]\n    mov w1, #0\n    mov w2, #7\n    ldr x3, [x29, #-16]\n    mov x4, #24\n    adrp x5, dropProbe\n    add x5, x5, :lo12:dropProbe\n    mov x6, xzr\n    mov x7, xzr\n    bl rnx_closure_set\n    ldr x0, [x29, #-24]\n    mov w1, #5\n    mov x2, xzr\n    mov x3, xzr\n    bl rnx_heap_track"), "object capture retains, sets size+dtor, and tracks the closure:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse closure_obj_capture: " + e);
+        pass;
+    }
+}
+
+test fn valueInvokeGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/closure_apply.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    sub sp, sp, #16\n    ldr x9, [x29, #-24]\n    str x9, [sp, #0]\n    ldr x0, [x29, #-16]\n    mov x1, sp\n    mov w2, #1\n    bl rnx_closure_invoke_many\n    add sp, sp, #16\n    str x0, [x29, #-32]"), "indirect closure call builds the argv buffer and invokes:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse closure_apply: " + e);
+        pass;
+    }
+}
+
 test fn retainNullShapeGolden() {
     let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
     let instrs: Array<Instr> = [Instr.Retain(sp(), 0, false)];
@@ -739,7 +804,7 @@ test fn corpusAarch64InProcessRun() {
             ei = ei + 1;
         }
         println!("corpus census: " + okN.toString() + " of " + total.toString() + " emitted");
-        assert(okN == 136, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
+        assert(okN == 155, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
         pass;
         case.Err(e):
         assert(false, "corpus readDir failed: " + e);
