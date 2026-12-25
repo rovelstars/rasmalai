@@ -277,7 +277,7 @@ test fn udivAndModGolden() {
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
         assert(containsLines(out, "    cbz x10, .Ltz0_0\n    udiv x9, x9, x10\n    str x9, [x29, #-24]"), "udiv path:\n" + out.text);
-        assert(containsLines(out, "    cbz x10, .Ltz0_1\n    movn x11, #0\n    cmp x10, x11\n    b.ne .Ldv0_2ok\n    movz x12, #0\n    movk x12, #32768, lsl #48\n    cmp x9, x12\n    b.ne .Ldv0_2ok\n    mov x9, xzr\n    b .Ldv0_2done\n.Ldv0_2ok:\n    sdiv x11, x9, x10\n    msub x9, x9, x11, x10\n.Ldv0_2done:\n    str x9, [x29, #-32]"), "signed mod with msub:\n" + out.text);
+        assert(containsLines(out, "    cbz x10, .Ltz0_1\n    movn x11, #0\n    cmp x10, x11\n    b.ne .Ldv0_2ok\n    movz x12, #0\n    movk x12, #32768, lsl #48\n    cmp x9, x12\n    b.ne .Ldv0_2ok\n    mov x9, xzr\n    b .Ldv0_2done\n.Ldv0_2ok:\n    sdiv x11, x9, x10\n    msub x9, x10, x11, x9\n.Ldv0_2done:\n    str x9, [x29, #-32]"), "signed mod with msub:\n" + out.text);
 }
 
 test fn cmpBrIfGolden() {

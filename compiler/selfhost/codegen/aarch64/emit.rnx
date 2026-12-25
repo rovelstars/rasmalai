@@ -629,9 +629,13 @@ class A64Emitter {
                 this.line("    udiv x9, x9, x10");
             } else {
                 this.line("    udiv x11, x9, x10");
-                this.line("    msub x9, x9, x11, x10");
+                this.line("    msub x9, x10, x11, x9");
             }
             this.storeGp(f, dst, "x9");
+            this.trapQueue.push(tz);
+            this.trapStrs.push(this.strIdx("division by zero"));
+            this.trapStarts.push(this.curSpanStart);
+            this.trapEnds.push(this.curSpanEnd);
             return;
         }
         this.line("    movn x11, #0");
@@ -661,7 +665,7 @@ class A64Emitter {
             this.line("    sdiv x9, x9, x10");
         } else {
             this.line("    sdiv x11, x9, x10");
-            this.line("    msub x9, x9, x11, x10");
+            this.line("    msub x9, x10, x11, x9");
         }
         this.line(doneLabel + ":");
         this.storeGp(f, dst, "x9");
@@ -1395,15 +1399,15 @@ class A64Emitter {
             if narrow {
                 this.loadFp(f, reg, src);
             } else {
-                this.loadFp(f, "s0", src);
-                this.line("    fcvt " + reg + ", s0");
+                this.loadFp(f, "s4", src);
+                this.line("    fcvt " + reg + ", s4");
             }
             return;
         }
         if tag == TAG_F64 {
             if narrow {
-                this.loadFp(f, "d0", src);
-                this.line("    fcvt " + reg + ", d0");
+                this.loadFp(f, "d4", src);
+                this.line("    fcvt " + reg + ", d4");
             } else {
                 this.loadFp(f, reg, src);
             }
