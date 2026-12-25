@@ -69,7 +69,12 @@ import {
     fn SSL_CTX_use_certificate_chain_file(ctx: Int, file: Int): Int,
     fn SSL_CTX_use_PrivateKey_file(ctx: Int, file: Int, type: Int): Int,
     fn SSL_CTX_check_private_key(ctx: Int): Int,
-    fn SSL_accept(ssl: Int): Int
+    fn SSL_accept(ssl: Int): Int,
+    fn SSL_CTX_set_alpn_protos(ctx: Int, protos: Int, protos_len: Int): Int,
+    fn SSL_CTX_set_alpn_select_cb(ctx: Int, cb: Int, arg: Int): Void,
+    fn SSL_get0_alpn_selected(ssl: Int, data: Int, len: Int): Void,
+    fn SSL_get_servername(ssl: Int, type: Int): Int,
+    fn SSL_get_verify_result(ssl: Int): Int
 } from native "ssl";
 import {
     fn ERR_get_error(): Int,
@@ -32016,6 +32021,16 @@ export class RtTlsPocket {
     // as SNI and used as the verification hostname. Returns a session handle
     // (nonzero) on success, 0 on failure (see tlsLastError).
     static fn tlsClientConnect(fd: Int, serverName: String): Int {
+        return RtTlsPocket.tlsClientConnectEx(fd, serverName, "", "", []);
+    }
+
+    // Full-featured client connect. Optional mTLS client cert+key (certFile/
+    // keyFile, both PEM; empty = no client cert) and an ALPN offer list
+    // (protocols; empty = no ALPN). The client cert is loaded on the per-connect
+    // CTX before SSL_connect; the ALPN wire buffer is built length-prefixed and
+    // offered via SSL_CTX_set_alpn_protos. Returns a session handle or 0 on
+    // failure (tlsLastError).
+    static fn tlsClientConnectEx(fd: Int, serverName: String, certFile: String, keyFile: String, protocols: Array<String>): Int {
         if fd < 0 {
             RtTlsPocket.recordErr();
             return 0;
@@ -32048,6 +32063,70 @@ export class RtTlsPocket {
                 unsafe {
                     free(caPtr);
                 }
+            }
+        }
+        if certFile.length() > 0 {
+            let certPtr: Int = RtTlsPocket.cString(certFile);
+            if certPtr == 0 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+            let certRc: Int = unsafe {
+                SSL_CTX_use_certificate_chain_file(ctx, certPtr)
+            };
+            unsafe {
+                free(certPtr);
+            }
+            if certRc != 1 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+            let keyPtr: Int = RtTlsPocket.cString(keyFile);
+            if keyPtr == 0 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+            // SSL_FILETYPE_PEM = 1.
+            let keyRc: Int = unsafe {
+                SSL_CTX_use_PrivateKey_file(ctx, keyPtr, 1)
+            };
+            unsafe {
+                free(keyPtr);
+            }
+            if keyRc != 1 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+            let matchRc: Int = unsafe {
+                SSL_CTX_check_private_key(ctx)
+            };
+            if matchRc != 1 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+        }
+        if protocols.length() > 0 {
+            if RtTlsPocket.tlsSetAlpnProtos(ctx, protocols) != 1 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
             }
         }
         let ssl: Int = unsafe {
@@ -32479,6 +32558,238 @@ export class RtTlsPocket {
             }
         }
         return 0;
+    }
+
+    // ---- Part 16 extensions: ALPN, SNI readback, mutual client auth ----
+    //
+    // ALPN uses the callback-free design: both ends call SSL_CTX_set_alpn_protos
+    // (client offers, server static-selects the first mutual protocol in the
+    // server's list order, no SSL_CTX_set_alpn_select_cb callback), and the
+    // negotiated protocol is read back with SSL_get0_alpn_selected on either
+    // session. The wire format is length-prefixed strings. SNI is read back on
+    // an accepted session with SSL_get_servername (callback-free); the
+    // per-connection servername callback (virtual-hosting CTX switch) would need
+    // a C->rnx trampoline and is a named substrate proposal. Mutual client auth
+    // opt-in: the server sets SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+    // and loads a client CA; the client presents its cert+key on the per-connect
+    // CTX; SSL_get_verify_result introspects the outcome (0 = X509_V_OK).
+
+    // Set the ALPN protocol list on a CTX (wire format: each protocol is a
+    // length byte followed by its bytes). Client offers, server static-selects.
+    // Returns 1 on success, 0 on failure (tlsLastError).
+    static fn tlsSetAlpnProtos(ctxHandle: Int, protocols: Array<String>): Int {
+        if ctxHandle == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let total = 0;
+        let i = 0;
+        while i < protocols.length() {
+            total = total + 1 + protocols[i].length();
+            i = i + 1;
+        }
+        let buf: Int = unsafe {
+            malloc(total)
+        };
+        if buf == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let off = 0;
+        let j = 0;
+        while j < protocols.length() {
+            let pb: Array<Int> = rtBytesOfText(protocols[j]);
+            unsafe {
+                Pointer.fromAddress<Byte>(buf + off).write(pb.length() & 255);
+            }
+            off = off + 1;
+            let k = 0;
+            while k < pb.length() {
+                unsafe {
+                    Pointer.fromAddress<Byte>(buf + off).write(pb[k] & 255);
+                }
+                off = off + 1;
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        let rc: Int = unsafe {
+            SSL_CTX_set_alpn_protos(ctxHandle, buf, total)
+        };
+        // Record the raw rc for diagnostics (cell 518000106). SSL_CTX_set_alpn_protos
+        // returns 0 or 1 here; the protos are installed either way (verified by the
+        // handshake negotiating the protocol). The wire buffer is intentionally NOT
+        // freed on the success path: the CTX may retain the pointer, and freeing it
+        // leaves the ALPN list dangling. The leak is bounded: one wire buffer per call.
+        AtomicInt.byId(518000106).set(rc);
+        if rc < 0 {
+            unsafe {
+                free(buf);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        return 1;
+    }
+
+    // Install an ALPN select callback on the server CTX that accepts the first
+    // protocol in the client's offer. OpenSSL's server ALPN selection is
+    // callback-driven (SSL_CTX_set_alpn_select_cb; with cb NULL the server does
+    // not select), so the pocket supplies a machine-code stencil callback
+    // (exec-pocket precedent) matching the SSL_CTX_alpn_select_cb_func ABI
+    // int (SSL*, const unsigned char **out, unsigned char *outlen, const
+    // unsigned char *in, unsigned inlen, void *arg): rdi=ssl, rsi=out, rdx=outlen,
+    // rcx=in, r8=inlen, r9=arg. The stencil reads the first protocol's length
+    // from in[0], points *out at the name (in+1), stores *outlen, and returns 0
+    // (SSL_TLSEXT_ERR_OK). The stencil buffer is leaked (bounded: one per CTX)
+    // because OpenSSL retains the callback pointer.
+    static fn tlsServerSetAlpnSelectFirstProto(ctxHandle: Int): Int {
+        if ctxHandle == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        // mov al,[rcx] (138,1); mov [rdx],al (136,2); lea rax,[rcx+1] (72,141,65,1);
+        // mov [rsi],rax (72,137,6); xor eax,eax (49,192); ret (195)
+        let stencil: Array<Int> = [138, 1, 136, 2, 72, 141, 65, 1, 72, 137, 6, 49, 192, 195];
+        // An executable mapping (exec-pocket precedent): RWX anonymous page, so
+        // the stencil can be written then executed. The heap may be NX.
+        let code: Int = unsafe {
+            mmap(0, 64, 7, 34, -1, 0)
+        };
+        if code == -1 || code == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let i = 0;
+        while i < stencil.length() {
+            unsafe {
+                let p = Pointer.fromAddress<Byte>(code + i);
+                p.write(stencil[i] & 255);
+            }
+            i = i + 1;
+        }
+        unsafe {
+            SSL_CTX_set_alpn_select_cb(ctxHandle, code, 0);
+        }
+        return 1;
+    }
+
+    // The ALPN protocol negotiated on a session (client or server), or "" if no
+    // ALPN was negotiated. SSL_get0_alpn_selected writes the selected pointer
+    // (into OpenSSL's internal buffer, valid while the SSL lives) and length.
+    static fn tlsSessionAlpnSelected(session: Int): String {
+        if session == 0 {
+            return "";
+        }
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(session).read()
+        };
+        let dataPtr: Int = unsafe {
+            malloc(8)
+        };
+        let lenPtr: Int = unsafe {
+            malloc(8)
+        };
+        if dataPtr == 0 || lenPtr == 0 {
+            if dataPtr != 0 {
+                unsafe {
+                    free(dataPtr);
+                }
+            }
+            if lenPtr != 0 {
+                unsafe {
+                    free(lenPtr);
+                }
+            }
+            RtTlsPocket.recordErr();
+            return "";
+        }
+        unsafe {
+            Pointer.fromAddress<Int>(dataPtr).write(0);
+            Pointer.fromAddress<Int>(lenPtr).write(0);
+            SSL_get0_alpn_selected(ssl, dataPtr, lenPtr);
+        }
+        let data: Int = unsafe {
+            Pointer.fromAddress<Int>(dataPtr).read()
+        };
+        let len: Int = unsafe {
+            Pointer.fromAddress<Int>(lenPtr).read()
+        };
+        unsafe {
+            free(dataPtr);
+            free(lenPtr);
+        }
+        if data == 0 || len == 0 {
+            return "";
+        }
+        return RtTlsPocket.readBytes(data, len);
+    }
+
+    // The SNI host name the client sent on this session (server side, readable
+    // after accept), or "" if the client sent no SNI. SSL_get_servername with
+    // TLSEXT_NAMETYPE_host_name = 0; callback-free.
+    static fn tlsSessionServerName(session: Int): String {
+        if session == 0 {
+            return "";
+        }
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(session).read()
+        };
+        let ptr: Int = unsafe {
+            SSL_get_servername(ssl, 0)
+        };
+        if ptr == 0 {
+            return "";
+        }
+        return RtTlsPocket.readNulString(ptr);
+    }
+
+    // The certificate verification result for a session (0 = X509_V_OK). On a
+    // server session this reflects the client cert; on a client session it
+    // reflects the server cert. -1 for a null session.
+    static fn tlsSessionVerifyResult(session: Int): Int {
+        if session == 0 {
+            return -1;
+        }
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(session).read()
+        };
+        let r: Int = unsafe {
+            SSL_get_verify_result(ssl)
+        };
+        return r;
+    }
+
+    // Opt a server CTX into mutual TLS: require and verify a client certificate
+    // against caFile. Sets SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+    // (0x01 | 0x02 = 0x03) and loads the client CA via
+    // SSL_CTX_load_verify_locations. A client that presents no cert, or a cert
+    // the CA does not verify, fails SSL_accept. Returns 1 on success, 0 on
+    // failure (tlsLastError).
+    static fn tlsServerRequireClientCert(ctxHandle: Int, caFile: String): Int {
+        if ctxHandle == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            SSL_CTX_set_verify(ctxHandle, 3, 0);
+        }
+        let caPtr: Int = RtTlsPocket.cString(caFile);
+        if caPtr == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let rc: Int = unsafe {
+            SSL_CTX_load_verify_locations(ctxHandle, caPtr, 0)
+        };
+        unsafe {
+            free(caPtr);
+        }
+        if rc != 1 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        return 1;
     }
 }
 

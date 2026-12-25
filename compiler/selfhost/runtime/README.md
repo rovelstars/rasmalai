@@ -16658,3 +16658,102 @@ its accepted fd with the reactor's mio poll set and, on readiness, driving
 a reactor handle can wrap it; the bind-row replacement would swap the rustls
 `try_tls`/`retry_tls` pump for the pocket's blocking `SSL_read`/`SSL_write` driven
 from the poll loop. Not landed here.
+
+## TLS extensions: ALPN + SNI readback + mutual client auth (landed, Part 16)
+
+`RtTlsPocket` gains three bounded extensions over the system OpenSSL, same pocket
+discipline (pure rnx over libssl/libcrypto and libc decls, dlopen-resolved, no
+link-line dependency). New decls verified on the VM (OpenSSL 3.5.5) via the
+headers and `nm -D`: `SSL_CTX_set_alpn_protos`,
+`SSL_CTX_set_alpn_select_cb`, `SSL_get0_alpn_selected`, `SSL_get_servername`,
+`SSL_get_verify_result`.
+
+### ALPN
+
+The client offers a protocol list and reads back the negotiated protocol; the
+server selects. Two facts drove the design, both verified on the VM:
+
+- `SSL_CTX_set_alpn_protos` returns 0 on success here (not 1), and installs the
+  protos either way — confirmed by a client handshake negotiating `h2` against
+  `openssl s_server`. The pocket treats any non-negative rc as success.
+- OpenSSL's server-side ALPN selection is callback-driven: with
+  `SSL_CTX_set_alpn_select_cb` NULL the server does not select (the docs: "When
+  cb is NULL, ALPN is not used"). A python ssl server selecting `h2` proves the
+  server default selection works when a callback is present. The pocket server
+  therefore installs a select callback.
+
+The callback is a machine-code stencil (exec-pocket precedent), not a Rust
+trampoline. `tlsServerSetAlpnSelectFirstProto(ctx)` mmaps an RWX page (the heap
+may be NX, which segfaulted the first attempt), writes a 14-byte x86_64 stencil
+matching the `SSL_CTX_alpn_select_cb_func` ABI `int (SSL*, const unsigned char
+**out, unsigned char *outlen, const unsigned char *in, unsigned inlen, void
+*arg)` (rdi=ssl, rsi=out, rdx=outlen, rcx=in, r8=inlen, r9=arg), and installs it
+via `SSL_CTX_set_alpn_select_cb`. The stencil reads the first offered protocol's
+length from `in[0]`, points `*out` at the name (`in+1`), stores `*outlen`, and
+returns 0 (`SSL_TLSEXT_ERR_OK`), so the server accepts the client's first offer.
+The stencil page is leaked (bounded: one per server CTX) because OpenSSL retains
+the callback pointer.
+
+API:
+- `tlsClientConnectEx(fd, serverName, certFile, keyFile, protocols)` — full client
+  connect; `tlsClientConnect` delegates to it with empty cert/key/protocols. The
+  `protocols` list is offered via `SSL_CTX_set_alpn_protos` (length-prefixed wire
+  buffer built in rnx); `certFile`/`keyFile` (PEM) are loaded on the per-connect
+  CTX for mutual TLS.
+- `tlsSetAlpnProtos(ctx, protocols)` — set the ALPN list on any CTX (server).
+- `tlsServerSetAlpnSelectFirstProto(ctx)` — install the accept-the-client's-first
+  select callback.
+- `tlsSessionAlpnSelected(session)` — the negotiated protocol (client or server),
+  via `SSL_get0_alpn_selected`, or "" if none.
+
+### SNI readback
+
+`tlsSessionServerName(session)` reads the SNI host name the client sent, via
+`SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name=0)`, callback-free, readable
+after accept. The client already sends SNI (the Part 14 `SSL_ctrl` host-name
+set), so a pocket or python client's `serverName`/`server_hostname` is readable
+server-side. The per-connection servername callback (virtual-hosting CTX switch,
+`SSL_CTX_set_tlsext_servername_callback`, a macro over `SSL_CTX_callback_ctrl`)
+would need a C->rnx callback trampoline and is a named substrate proposal.
+
+### Mutual client auth (mTLS)
+
+- `tlsServerRequireClientCert(ctx, caFile)` — opt the server CTX into client auth:
+  `SSL_CTX_set_verify(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT)`
+  (0x01 | 0x02 = 0x03) plus `SSL_CTX_load_verify_locations(caFile)`. A client
+  with no cert, or a cert the CA does not verify, fails `SSL_accept`.
+- The client presents its cert+key through `tlsClientConnectEx`'s `certFile`/
+  `keyFile` (loaded on the per-connect CTX before `SSL_connect`).
+- `tlsSessionVerifyResult(session)` — `SSL_get_verify_result` (0 = X509_V_OK),
+  introspecting the peer cert verification on either side.
+
+### Proofs (`tests/tls_pocket.rnx`)
+
+Per-port `/tmp` scratch, openssl self-signed certs, python3 where interop is
+proven, no stray servers:
+
+| Test | Scenario | Result |
+| --- | --- | --- |
+| `tlsAlpnNegotiatedBothEnds` | pocket client offers [h2, http/1.1], pocket server callback accepts the first (h2); both ends read `h2`, byte-exact echo | PASS |
+| `tlsAlpnPythonClientInterop` | python3 ssl client offers [http/1.1], pocket server callback accepts http/1.1; python reads the echo and its negotiated protocol, server reads SNI localhost | PASS |
+| `tlsAlpnWireDump` | the length-prefixed ALPN wire buffer for [h2, http/1.1] is byte-exact | PASS |
+| `tlsSniServerNameReadable` | pocket client sends SNI sni.example.test (distinct cert), server reads it back | PASS |
+| `tlsMTlsCorrectClientCertAccepted` | client cert signed by the server's client CA accepted; both sides verify (X509_V_OK), byte-exact echo | PASS |
+| `tlsMTlsMissingClientCertRejected` | client presents no cert; server rejects (accept-failed), Err not crash | PASS |
+| `tlsMTlsWrongCaClientCertRejected` | client presents a cert the CA does not verify; server rejects, Err not crash | PASS |
+
+The runtime suite goes 790 -> 797 (seven new tests), all green.
+
+Census: no new substrate C exports. The new decls are rnx-side `from native`
+declarations, so `RtForeignDecls`/`RtFsForeignDecls` and the trampoline map are
+unchanged; no census pin needed updating (the full suite passed without any pin
+change).
+
+Reactor follow-up unchanged (Part 15 note): the session fd + WANT_READ/WANT_WRITE
+kinds map onto the `__rnx_reactor_bind_tls_*` contract by registering the fd with
+the reactor's mio poll set and driving `SSL_read`/`SSL_write`/`SSL_accept` on
+readiness. The ALPN select callback is the one piece that would benefit from a
+Rust substrate trampoline (a shim matching the OpenSSL callback signature that
+invokes a registered rnx closure via the closure registry and writes the
+out-params); the machine-code stencil is the no-substrate-change equivalent landed
+here.

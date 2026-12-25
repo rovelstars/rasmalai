@@ -319,3 +319,346 @@ test fn tlsServerAcceptOnClosedListenerErr(): Void {
     assert(sess == 0, "accept on a closed listener fd fails as Err, not a crash");
     RtTlsPocket.tlsServerClose(ctx);
 }
+
+// ---- Part 16: ALPN + SNI readback + mutual client auth ----
+
+// Server-side observations written by the worker thread and read by the main
+// thread after join: [servername, alpnSelected, verifyResult, acceptStatus].
+fn tlsObsCell(): Array<String> {
+    static let cell: Array<String> = ["", "", "", ""];
+    return cell;
+}
+
+// Accept one client, record its SNI / negotiated ALPN / verify result / accept
+// status into the observation cell, then read a line and echo it. Returns the
+// echoed byte count, -1 if accept failed, or the read result on a short read.
+fn tlsExtServerWorker(): Int {
+    let ctx: Int = AtomicInt.byId(518000102).get();
+    let listenerFd: Int = AtomicInt.byId(518000103).get();
+    let sess: Int = RtTlsPocket.tlsServerAccept(ctx, listenerFd);
+    if sess == 0 {
+        tlsObsCell()[3] = "accept-failed";
+        return -1;
+    }
+    tlsObsCell()[0] = RtTlsPocket.tlsSessionServerName(sess);
+    tlsObsCell()[1] = RtTlsPocket.tlsSessionAlpnSelected(sess);
+    tlsObsCell()[2] = RtTlsPocket.tlsSessionVerifyResult(sess).toString();
+    tlsObsCell()[3] = "accepted";
+    let buf: Int = RtTlsPocket.allocBuf(256);
+    let n: Int = RtTlsPocket.tlsRead(sess, buf, 256);
+    if n <= 0 {
+        RtTlsPocket.tlsClose(sess);
+        return n;
+    }
+    let w: Int = RtTlsPocket.tlsWrite(sess, buf, n);
+    RtTlsPocket.tlsClose(sess);
+    return w;
+}
+
+// Generate a client CA and a client cert signed by it (CN=localhost), for mTLS.
+fn tlsMtlsAssets(dir: String): Bool {
+    let ca = Process.run("openssl", [
+        "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", dir + "/clientca.key", "-out", dir + "/clientca.pem", "-days", "1", "-nodes",
+        "-subj", "/CN=clientca"
+    ]);
+    if ca.exitCode != 0 {
+        return false;
+    }
+    let csr = Process.run("openssl", [
+        "req", "-newkey", "rsa:2048",
+        "-keyout", dir + "/clientkey.pem", "-out", dir + "/client.csr", "-nodes",
+        "-subj", "/CN=localhost"
+    ]);
+    if csr.exitCode != 0 {
+        return false;
+    }
+    let cert = Process.run("openssl", [
+        "x509", "-req", "-in", dir + "/client.csr",
+        "-CA", dir + "/clientca.pem", "-CAkey", dir + "/clientca.key", "-CAcreateserial",
+        "-days", "1", "-out", dir + "/clientcert.pem"
+    ]);
+    return cert.exitCode == 0;
+}
+
+// A python3 ssl client offering ALPN [http/1.1]: prints the negotiated protocol,
+// then sends a line and prints the echo.
+fn tlsAlpnPythonClientSource(): String {
+    return "import ssl, socket, sys\n"
+        + "port = int(sys.argv[1])\n"
+        + "ca = sys.argv[2]\n"
+        + "ctx = ssl.create_default_context(cafile=ca)\n"
+        + "ctx.set_alpn_protocols([\"http/1.1\"])\n"
+        + "s = socket.create_connection((\"127.0.0.1\", port))\n"
+        + "tc = ctx.wrap_socket(s, server_hostname=\"localhost\")\n"
+        + "sys.stdout.write(tc.selected_alpn_protocol() + \"\\n\")\n"
+        + "tc.sendall(b\"alpn-python-payload\\n\")\n"
+        + "data = tc.recv(65536)\n"
+        + "sys.stdout.write(data.decode())\n"
+        + "tc.close()\n";
+}
+
+test fn tlsAlpnWireDump(): Void {
+    // Replicate the tlsSetAlpnProtos wire build for ["h2", "http/1.1"] and dump.
+    let protocols: Array<String> = ["h2", "http/1.1"];
+    let total = 0;
+    let i = 0;
+    while i < protocols.length() {
+        total = total + 1 + protocols[i].length();
+        i = i + 1;
+    }
+    let buf: Int = unsafe {
+        malloc(total)
+    };
+    let off = 0;
+    let j = 0;
+    while j < protocols.length() {
+        let pb: Array<Int> = rtBytesOfText(protocols[j]);
+        unsafe {
+            Pointer.fromAddress<Byte>(buf + off).write(pb.length() & 255);
+        }
+        off = off + 1;
+        let k = 0;
+        while k < pb.length() {
+            unsafe {
+                Pointer.fromAddress<Byte>(buf + off).write(pb[k] & 255);
+            }
+            off = off + 1;
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    assert(total == 12, "PROBE-WIRE total=" + total.toString());
+    // expected bytes: 2,'h','2',8,'h','t','t','p','/','1','.','1'
+    let expected: Array<Int> = [2, 104, 50, 8, 104, 116, 116, 112, 47, 49, 46, 49];
+    let ok = true;
+    let i = 0;
+    while i < total {
+        let b: Int = unsafe {
+            Pointer.fromAddress<Byte>(buf + i).read()
+        };
+        if b != expected[i] {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    assert(ok, "PROBE-WIRE wire bytes mismatch for [h2, http/1.1]");
+}
+
+test fn tlsAlpnNegotiatedBothEnds(): Void {
+    let port = 19441;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "server ctx");
+    // Server proto list + a select callback that accepts the client's first
+    // offered protocol (OpenSSL's server ALPN selection is callback-driven).
+    assert(RtTlsPocket.tlsSetAlpnProtos(ctx, ["h2", "http/1.1"]) == 1, "server ALPN set");
+    assert(RtTlsPocket.tlsServerSetAlpnSelectFirstProto(ctx) == 1, "server select callback set");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    RtTlsPocket.useCaFile(cert);
+    let t = Thread.spawn(tlsExtServerWorker);
+    let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    assert(fd >= 0, "client tcp connect");
+    // Client offers [h2, http/1.1]; the callback accepts the first (h2).
+    let h = RtTlsPocket.tlsClientConnectEx(fd, "localhost", "", "", ["h2", "http/1.1"]);
+    assert(h != 0, "client handshake with ALPN offer");
+    let clientAlpn = RtTlsPocket.tlsSessionAlpnSelected(h);
+    assert(clientAlpn == "h2", "client sees negotiated h2, got " + clientAlpn);
+    let msg = "alpn-payload\n";
+    let wbuf = RtTlsPocket.cString(msg);
+    let wn = RtTlsPocket.tlsWrite(h, wbuf, msg.length());
+    assert(wn == msg.length(), "write count");
+    let rbuf = RtTlsPocket.allocBuf(128);
+    let rn = RtTlsPocket.tlsRead(h, rbuf, 128);
+    assert(rn == msg.length(), "read echoed count");
+    assert(RtTlsPocket.readBytes(rbuf, rn) == msg, "byte-exact echo");
+    RtTlsPocket.freeBuf(wbuf);
+    RtTlsPocket.freeBuf(rbuf);
+    RtTlsPocket.tlsClose(h);
+    let j = t.join();
+    assert(j.isOk(), "server worker joined");
+    assert(tlsObsCell()[1] == "h2", "server sees negotiated h2, got " + tlsObsCell()[1]);
+    RtTlsPocket.closeFd(listenerFd);
+    RtTlsPocket.tlsServerClose(ctx);
+}
+
+test fn tlsAlpnPythonClientInterop(): Void {
+    let port = 19442;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "server ctx");
+    // Server proto list + select callback (accepts the client's first offer). The
+    // python client offers only [http/1.1], so the callback accepts http/1.1.
+    assert(RtTlsPocket.tlsSetAlpnProtos(ctx, ["h2", "http/1.1"]) == 1, "server ALPN set");
+    assert(RtTlsPocket.tlsServerSetAlpnSelectFirstProto(ctx) == 1, "server select callback set");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    let t = Thread.spawn(tlsExtServerWorker);
+    fs.writeText(dir + "/alpn_client.py", tlsAlpnPythonClientSource(), .Overwrite);
+    let out = Process.run("python3", [dir + "/alpn_client.py", port.toString(), cert]);
+    assert(out.exitCode == 0, "python ALPN client exited cleanly, code " + out.exitCode.toString());
+    // stdout is the negotiated protocol line then the echoed payload.
+    assert(out.stdoutText() == "http/1.1\nalpn-python-payload\n", "python negotiated http/1.1 and read the echo, got \"" + out.stdoutText() + "\"");
+    let j = t.join();
+    assert(j.isOk(), "server worker joined");
+    assert(tlsObsCell()[1] == "http/1.1", "server saw http/1.1, got " + tlsObsCell()[1]);
+    // The python client sent server_hostname=localhost, so SNI readback agrees.
+    assert(tlsObsCell()[0] == "localhost", "server reads SNI localhost from python client, got " + tlsObsCell()[0]);
+    RtTlsPocket.closeFd(listenerFd);
+    RtTlsPocket.tlsServerClose(ctx);
+}
+
+test fn tlsSniServerNameReadable(): Void {
+    let port = 19443;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    // A distinct server cert (CN/SAN = sni.example.test) so the client's SNI
+    // hostname differs from localhost and verification still passes.
+    let gen = Process.run("openssl", [
+        "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", dir + "/snikey.pem", "-out", dir + "/snicert.pem", "-days", "1", "-nodes",
+        "-subj", "/CN=sni.example.test",
+        "-addext", "subjectAltName=DNS:sni.example.test"
+    ]);
+    assert(gen.exitCode == 0, "sni cert generated");
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(dir + "/snicert.pem", dir + "/snikey.pem");
+    assert(ctx != 0, "server ctx");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    RtTlsPocket.useCaFile(dir + "/snicert.pem");
+    let t = Thread.spawn(tlsExtServerWorker);
+    let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    assert(fd >= 0, "client tcp connect");
+    let h = RtTlsPocket.tlsClientConnectEx(fd, "sni.example.test", "", "", []);
+    assert(h != 0, "client handshake with SNI sni.example.test");
+    let msg = "sni-probe\n";
+    let wbuf = RtTlsPocket.cString(msg);
+    let wn = RtTlsPocket.tlsWrite(h, wbuf, msg.length());
+    assert(wn == msg.length(), "write count");
+    let rbuf = RtTlsPocket.allocBuf(128);
+    let rn = RtTlsPocket.tlsRead(h, rbuf, 128);
+    assert(rn == msg.length(), "read echoed count");
+    RtTlsPocket.freeBuf(wbuf);
+    RtTlsPocket.freeBuf(rbuf);
+    RtTlsPocket.tlsClose(h);
+    let j = t.join();
+    assert(j.isOk(), "server worker joined");
+    assert(tlsObsCell()[0] == "sni.example.test", "server reads SNI sni.example.test, got " + tlsObsCell()[0]);
+    RtTlsPocket.closeFd(listenerFd);
+    RtTlsPocket.tlsServerClose(ctx);
+}
+
+test fn tlsMTlsCorrectClientCertAccepted(): Void {
+    let port = 19444;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    assert(tlsMtlsAssets(dir), "mTLS client assets generated");
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "server ctx");
+    assert(RtTlsPocket.tlsServerRequireClientCert(ctx, dir + "/clientca.pem") == 1, "server requires client cert");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    RtTlsPocket.useCaFile(cert);
+    let t = Thread.spawn(tlsExtServerWorker);
+    let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    assert(fd >= 0, "client tcp connect");
+    // Client presents a cert signed by the server's client CA.
+    let h = RtTlsPocket.tlsClientConnectEx(fd, "localhost", dir + "/clientcert.pem", dir + "/clientkey.pem", []);
+    assert(h != 0, "client handshake presenting client cert");
+    assert(RtTlsPocket.tlsSessionVerifyResult(h) == 0, "client verified the server cert (X509_V_OK)");
+    let msg = "mtls-payload\n";
+    let wbuf = RtTlsPocket.cString(msg);
+    let wn = RtTlsPocket.tlsWrite(h, wbuf, msg.length());
+    assert(wn == msg.length(), "write count");
+    let rbuf = RtTlsPocket.allocBuf(128);
+    let rn = RtTlsPocket.tlsRead(h, rbuf, 128);
+    assert(rn == msg.length(), "read echoed count");
+    assert(RtTlsPocket.readBytes(rbuf, rn) == msg, "byte-exact echo over mTLS");
+    RtTlsPocket.freeBuf(wbuf);
+    RtTlsPocket.freeBuf(rbuf);
+    RtTlsPocket.tlsClose(h);
+    let j = t.join();
+    assert(j.isOk(), "server worker joined");
+    assert(tlsObsCell()[3] == "accepted", "server accepted the client cert");
+    assert(tlsObsCell()[2] == "0", "server verified the client cert (X509_V_OK), got " + tlsObsCell()[2]);
+    RtTlsPocket.closeFd(listenerFd);
+    RtTlsPocket.tlsServerClose(ctx);
+}
+
+test fn tlsMTlsMissingClientCertRejected(): Void {
+    let port = 19445;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    assert(tlsMtlsAssets(dir), "mTLS client assets generated");
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "server ctx");
+    assert(RtTlsPocket.tlsServerRequireClientCert(ctx, dir + "/clientca.pem") == 1, "server requires client cert");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    RtTlsPocket.useCaFile(cert);
+    let t = Thread.spawn(tlsExtServerWorker);
+    let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    assert(fd >= 0, "client tcp connect");
+    // Client presents NO cert; SSL_VERIFY_FAIL_IF_NO_PEER_CERT rejects it.
+    let h = RtTlsPocket.tlsClientConnect(fd, "localhost");
+    let j = t.join();
+    assert(j.isOk(), "server worker joined");
+    assert(tlsObsCell()[3] == "accept-failed", "server rejected the missing client cert, got " + tlsObsCell()[3]);
+    RtTlsPocket.closeFd(listenerFd);
+    RtTlsPocket.tlsServerClose(ctx);
+    if h != 0 {
+        RtTlsPocket.tlsClose(h);
+    }
+}
+
+test fn tlsMTlsWrongCaClientCertRejected(): Void {
+    let port = 19446;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    assert(tlsMtlsAssets(dir), "mTLS client assets generated");
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "server ctx");
+    assert(RtTlsPocket.tlsServerRequireClientCert(ctx, dir + "/clientca.pem") == 1, "server requires client cert");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    RtTlsPocket.useCaFile(cert);
+    let t = Thread.spawn(tlsExtServerWorker);
+    let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    assert(fd >= 0, "client tcp connect");
+    // Client presents the server's own self-signed localhost cert as its client
+    // cert; it is not signed by the client CA, so the server's verify fails.
+    let h = RtTlsPocket.tlsClientConnectEx(fd, "localhost", cert, key, []);
+    let j = t.join();
+    assert(j.isOk(), "server worker joined");
+    assert(tlsObsCell()[3] == "accept-failed", "server rejected the wrong-CA client cert, got " + tlsObsCell()[3]);
+    RtTlsPocket.closeFd(listenerFd);
+    RtTlsPocket.tlsServerClose(ctx);
+    if h != 0 {
+        RtTlsPocket.tlsClose(h);
+    }
+}
