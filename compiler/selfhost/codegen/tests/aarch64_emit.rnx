@@ -493,6 +493,99 @@ test fn freshMoveNoRetainGolden() {
     }
 }
 
+test fn arrayNewScalarGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/array_get_oob.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    mov w0, #1\n    mov w1, #8\n    bl rnx_array_new\n    str x0, [x29, #-8]\n    ldr x0, [x29, #-8]\n    mov w1, #1\n    mov w2, #8\n    mov x3, xzr\n    bl rnx_heap_track\n    ldr x0, [x29, #-8]\n    mov w1, #1\n    mov w2, #0\n    bl rnx_note_array_kind"), "scalar array new tracks and notes kind:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse array_get_oob: " + e);
+        pass;
+    }
+}
+
+test fn arrayCheckedGetGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/array_get_oob.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-8]\n    ldr x1, [x29, #-24]\n    mov w2, #8\n    bl rnx_array_get\n    str x0, [x29, #-32]"), "checked get goes through the runtime bounds path:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse array_get_oob: " + e);
+        pass;
+    }
+}
+
+test fn arraySetOverwriteGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/array_nested_i64.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-184]\n    ldr x1, [x29, #-192]\n    ldr x2, [x29, #-200]\n    mov w3, #8\n    bl rnx_array_set\n    ldr x0, [x29, #-184]\n    str xzr, [x29, #-184]\n    bl rnx_any_release"), "set reads the old element, stores the value, releases the old:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse array_nested_i64: " + e);
+        pass;
+    }
+}
+
+test fn arrayNestedDtorGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/array_nested_i64.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    mov w0, #2\n    mov w1, #8\n    bl rnx_array_new\n    str x0, [x29, #-56]\n    ldr x0, [x29, #-56]\n    mov w1, #1\n    mov w2, #8\n    adrp x3, __arrdtor_1\n    add x3, x3, :lo12:__arrdtor_1\n    bl rnx_heap_track\n    ldr x0, [x29, #-56]\n    mov w1, #6\n    mov w2, #0\n    bl rnx_note_array_kind"), "nested array registers the synthesized element dtor:\n" + out.text);
+        assert(containsLines(out, "    ldr x0, [x29, #-56]\n    str xzr, [x29, #-56]\n    mov w1, #8\n    adrp x2, __arrdtor_1\n    add x2, x2, :lo12:__arrdtor_1\n    bl rnx_release_array"), "nested release goes through the registered dtor:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse array_nested_i64: " + e);
+        pass;
+    }
+}
+
+test fn arrayStringSlotDropGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/array_string_get_oob.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    mov x0, x19\n    mov w1, #1\n    mov w2, #8\n    adrp x3, .Larray_string_slot_drop\n    add x3, x3, :lo12:.Larray_string_slot_drop\n    bl rnx_heap_track\n    mov x0, x19\n    mov w1, #4\n    mov w2, #0\n    bl rnx_note_array_kind"), "string array registers the slot-drop dtor and str kind:\n" + out.text);
+        assert(containsLines(out, ".Larray_string_slot_drop:\n    ldr x0, [x0]\n    b rnx_release_str"), "module tail emits the slot-drop shim:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse array_string_get_oob: " + e);
+        pass;
+    }
+}
+
+test fn typedArrayPopLoudGolden() {
+    let m = new Module();
+    let locals: Array<LirType> = [LirType.Array(LirType.I64), LirType.I64];
+    let instrs: Array<Instr> = [Instr.ArrayPop(sp(), 1, 0)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([1]))];
+    m.functions.push(mkFn("popper", [], LirType.I64, locals, blocks));
+    let out = emitAarch64Module(m);
+    assert(!out.ok, "typed ArrayPop must stay loud");
+    assert(out.error.contains("typed ArrayPop not in subset"), "loud message names the dead instruction:\n" + out.error);
+}
+
 test fn retainNullShapeGolden() {
     let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
     let instrs: Array<Instr> = [Instr.Retain(sp(), 0, false)];
@@ -646,7 +739,7 @@ test fn corpusAarch64InProcessRun() {
             ei = ei + 1;
         }
         println!("corpus census: " + okN.toString() + " of " + total.toString() + " emitted");
-        assert(okN == 112, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
+        assert(okN == 136, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
         pass;
         case.Err(e):
         assert(false, "corpus readDir failed: " + e);

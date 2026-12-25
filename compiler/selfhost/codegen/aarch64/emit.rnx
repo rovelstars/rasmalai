@@ -62,6 +62,7 @@ import {
     NamespaceDesc,
     prettyFieldDesc,
     prettyNamespaceDesc,
+    prettyKindCode,
     TAG_F64,
     TAG_F32,
     TAG_I8,
@@ -243,6 +244,7 @@ class A64Emitter {
     let arrayZeroSlots: Array<Int>;
     let vecSlots: Array<Int>;
     let hasStringArrays: Bool;
+    let needsArrayStringDrop: Bool;
 
     init(table: AbiTable, module: Module) {
         this.table = table;
@@ -272,6 +274,7 @@ class A64Emitter {
         this.arrayZeroSlots = [];
         this.vecSlots = [];
         this.hasStringArrays = false;
+        this.needsArrayStringDrop = false;
     }
 
     fn line(s: String): Void {
@@ -727,6 +730,9 @@ class A64Emitter {
                 return;
             }
             name = n;
+            if name == "__rnx_array_pop" {
+                name = "rnx_array_pop";
+            }
             pass;
             case.Foreign(lib, sym):
             let di2 = 0;
@@ -949,7 +955,10 @@ class A64Emitter {
 
     fn arrayElemWidthA64(inner: LirType): Int {
         let itag = lirTypeTag(inner);
-        if itag == TAG_F32 || itag == TAG_I8 {
+        if itag == TAG_ARRAY {
+            return this.arrayElemWidthA64(innerOf(inner));
+        }
+        if itag == TAG_F32 {
             return 4;
         }
         return 8;
@@ -961,7 +970,7 @@ class A64Emitter {
             let inner = innerOf(ty);
             let itag = lirTypeTag(inner);
             if itag == TAG_ARRAY {
-                this.fail("aarch64 emitter A2b: nested array release deferred");
+                this.releaseNestedArray(f, localId);
                 return;
             }
             if itag == TAG_OBJ {
@@ -5516,6 +5525,139 @@ class A64Emitter {
         this.line("    bl rnx_release_str");
     }
 
+    fn arrayElement(f: Function, op: String, arr: Int, elemSize: Int): LirType? {
+        if !this.checkLocal(f, arr, op + " array") {
+            return null;
+        }
+        let ty = this.localTy(f, arr);
+        switch ty {
+            case.Array(elem):
+            let tag = lirTypeTag(elem);
+            let scalar8 = elemSize == 8 && (tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_STR || tag == TAG_ANY);
+            let scalar4 = elemSize == 4 && tag == TAG_F32;
+            let nested = (elemSize == 8 || elemSize == 4) && tag == TAG_ARRAY;
+            let vec8 = elemSize == 8 && (tag == TAG_VEC4F || tag == TAG_VEC4I);
+            let obj8 = elemSize == 8 && tag == TAG_OBJ;
+            if scalar8 || scalar4 || nested || vec8 || obj8 {
+                if arr >= f.params.length() && !this.ownsObjectLocal(arr) {
+                    this.a64Defer(op, "R", "array slot has no owned producer");
+                    return null;
+                }
+                return elem;
+            }
+            pass;
+            default: pass;
+        }
+        this.a64Defer(op, "R", "requires an array with packed scalar, String or nested array elements");
+        return null;
+    }
+
+    fn checkArrayElement(f: Function, op: String, arr: Int, value: Int, elemSize: Int): Bool {
+        let elem = this.arrayElement(f, op, arr, elemSize);
+        if elem == null || !this.checkLocal(f, value, op + " element") {
+            return false;
+        }
+        if !lirTypeEq(elem as LirType, this.localTy(f, value)) {
+            this.a64Defer(op, "R", "element slot type does not match the array");
+            return false;
+        }
+        return true;
+    }
+
+    fn checkArrayIndex(f: Function, op: String, index: Int): Bool {
+        if !this.checkLocal(f, index, op + " index") {
+            return false;
+        }
+        let tag = lirTypeTag(this.localTy(f, index));
+        if tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 {
+            return true;
+        }
+        this.a64Defer(op, "R", "index must be an integer slot");
+        return false;
+    }
+
+    fn emitArrayRead(arr: Int, index: Int, unchecked: Bool, elemSize: Int): Void {
+        let f = this.module.functions[this.curFn];
+        this.loadGp(f, "x0", arr);
+        this.loadGp(f, "x1", index);
+        this.line("    mov w2, #" + elemSize.toString());
+        this.line("    bl " + (unchecked? "rnx_array_get_unchecked": "rnx_array_get"));
+    }
+
+    fn storeArrayStringResult(dst: Int, keep: Bool): Void {
+        let f = this.module.functions[this.curFn];
+        this.line("    str x0, [sp, #-16]!");
+        if keep {
+            this.line("    mov x0, x0");
+            this.line("    bl rnx_retain");
+        }
+        this.releaseArrayStringSlot(dst);
+        this.line("    ldr x0, [sp], #16");
+        this.storeGp(f, dst, "x0");
+    }
+
+    fn storeNestedArrayResult(f: Function, dst: Int): Void {
+        this.line("    str x0, [sp, #-16]!");
+        this.line("    mov x0, x0");
+        this.line("    bl rnx_retain");
+        let inner = innerOf(this.localTy(f, dst));
+        if lirTypeTag(inner) == TAG_ARRAY {
+            this.releaseNestedArray(f, dst);
+        } else {
+            this.loadGp(f, "x0", dst);
+            this.line("    str xzr, [x29, #-" + this.slotOff(dst).toString() + "]");
+            this.line("    bl rnx_any_release");
+        }
+        this.line("    ldr x0, [sp], #16");
+        this.storeGp(f, dst, "x0");
+    }
+
+    fn emitArrayNew(f: Function, dst: Int, cap: Int, elemSize: Int): Void {
+        let elem = this.arrayElement(f, "ArrayNew", dst, elemSize);
+        if elem == null {
+            return;
+        }
+        if !this.ownsObjectLocal(dst) || cap < 0 || cap > 1152921504606846975 {
+            this.a64Defer("ArrayNew", "R", "requires an owned destination and non-overflowing capacity");
+            return;
+        }
+        this.releaseObjectLocal(f, dst);
+        this.line("    mov w0, #" + cap.toString());
+        this.line("    mov w1, #" + elemSize.toString());
+        this.line("    bl rnx_array_new");
+        this.storeGp(f, dst, "x0");
+        this.loadGp(f, "x0", dst);
+        this.line("    mov w1, #1");
+        this.line("    mov w2, #" + elemSize.toString());
+        let etag = lirTypeTag(elem as LirType);
+        if etag == TAG_STR {
+            this.hasStringArrays = true;
+            this.needsArrayStringDrop = true;
+            this.line("    adrp x3, .Larray_string_slot_drop");
+            this.line("    add x3, x3, :lo12:.Larray_string_slot_drop");
+        } else if etag == TAG_ARRAY {
+            let dsym = this.arrayDtorSym(elem as LirType);
+            if dsym == null {
+                this.line("    adrp x3, rnx_any_release");
+                this.line("    add x3, x3, :lo12:rnx_any_release");
+            } else {
+                this.line("    adrp x3, " + (dsym as String));
+                this.line("    add x3, x3, :lo12:" + (dsym as String));
+            }
+        } else if etag == TAG_OBJ {
+            this.line("    adrp x3, rnx_any_release");
+            this.line("    add x3, x3, :lo12:rnx_any_release");
+        } else {
+            this.line("    mov x3, xzr");
+        }
+        this.line("    bl rnx_heap_track");
+        let kind = prettyKindCode(elem as LirType);
+        this.loadGp(f, "x0", dst);
+        this.line("    mov w1, #" + kind[0].toString());
+        this.line("    mov w2, #" + kind[1].toString());
+        this.line("    bl rnx_note_array_kind");
+    }
+
     fn emitExitCleanupMulti(keeps: Array<Int>): Void {
         let f = this.module.functions[this.curFn];
         let i = 0;
@@ -5613,22 +5755,127 @@ class A64Emitter {
             this.fail("aarch64 emitter A2a: Stride not in scalar subset");
             pass;
             case.ArrayNew(_, dst, cap, elemSize):
-            this.fail("aarch64 emitter A2a: ArrayNew not in scalar subset");
+            this.emitArrayNew(f, dst, cap, elemSize);
             pass;
             case.ArrayPush(_, arr, value, elemSize):
-            this.fail("aarch64 emitter A2a: ArrayPush not in scalar subset");
+            if this.checkArrayElement(f, "ArrayPush", arr, value, elemSize) {
+                if this.isStringLocal(f, value) {
+                    this.retainObjectLocal(f, value);
+                    this.loadGp(f, "x9", arr);
+                    this.emitTrapNullA64("push to null array");
+                } else if this.isArrayLocal(f, value) {
+                    this.retainObjectLocal(f, value);
+                } else if lirTypeTag(this.localTy(f, value)) == TAG_ANY {
+                    this.loadGp(f, "x0", value);
+                    this.line("    bl rnx_any_retain");
+                } else if lirTypeTag(this.localTy(f, value)) == TAG_OBJ {
+                    this.retainObjectLocal(f, value);
+                }
+                this.loadGp(f, "x0", arr);
+                this.loadGp(f, "x1", value);
+                this.line("    mov w2, #" + elemSize.toString());
+                this.line("    bl rnx_array_push");
+            }
             pass;
             case.ArrayPop(_, dst, arr):
-            this.fail("aarch64 emitter A2a: ArrayPop not in scalar subset");
+            this.fail("aarch64 emitter A2a: typed ArrayPop not in subset");
             pass;
             case.ArrayLen(_, dst, arr):
-            this.fail("aarch64 emitter A2a: ArrayLen not in scalar subset");
+            if this.checkLocal(f, dst, "ArrayLen dst") && this.arrayElement(f, "ArrayLen", arr, this.arrayElemWidthA64(this.localTy(f, arr))) != null {
+                if lirTypeTag(this.localTy(f, dst)) != TAG_I64 {
+                    this.a64Defer("ArrayLen", "R", "length destination must be Int");
+                    return;
+                }
+                this.loadGp(f, "x9", arr);
+                this.emitTrapNullA64("len of null");
+                this.line("    ldr x0, [x9, #16]");
+                this.storeGp(f, dst, "x0");
+            }
             pass;
             case.ArrayGet(_, dst, arr, index, elemSize, unchecked):
-            this.fail("aarch64 emitter A2a: ArrayGet not in scalar subset");
+            if this.checkArrayElement(f, "ArrayGet", arr, dst, elemSize) && this.checkArrayIndex(f, "ArrayGet", index) {
+                this.emitArrayRead(arr, index, unchecked, elemSize);
+                if this.isStringLocal(f, dst) {
+                    this.storeArrayStringResult(dst, true);
+                } else if this.isArrayLocal(f, dst) {
+                    this.storeNestedArrayResult(f, dst);
+                    if dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                        this.noteObjectDrop(dst);
+                    }
+                } else if lirTypeTag(this.localTy(f, dst)) == TAG_ANY {
+                    this.line("    str x0, [sp, #-16]!");
+                    this.line("    mov x0, x0");
+                    this.line("    bl rnx_any_retain");
+                    this.loadGp(f, "x0", dst);
+                    this.line("    str xzr, [x29, #-" + this.slotOff(dst).toString() + "]");
+                    this.line("    bl rnx_any_release");
+                    this.line("    ldr x0, [sp], #16");
+                    this.storeGp(f, dst, "x0");
+                    if dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                        this.noteObjectDrop(dst);
+                    }
+                } else if lirTypeTag(this.localTy(f, dst)) == TAG_OBJ {
+                    this.line("    str x0, [sp, #-16]!");
+                    this.line("    mov x0, x0");
+                    this.line("    bl rnx_retain");
+                    this.loadGp(f, "x0", dst);
+                    this.line("    str xzr, [x29, #-" + this.slotOff(dst).toString() + "]");
+                    this.line("    bl rnx_any_release");
+                    this.line("    ldr x0, [sp], #16");
+                    this.storeGp(f, dst, "x0");
+                    if dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                        this.noteObjectDrop(dst);
+                    }
+                } else {
+                    this.storeGp(f, dst, "x0");
+                }
+            }
             pass;
             case.ArraySet(_, arr, index, value, elemSize, unchecked):
-            this.fail("aarch64 emitter A2a: ArraySet not in scalar subset");
+            if this.checkArrayElement(f, "ArraySet", arr, value, elemSize) && this.checkArrayIndex(f, "ArraySet", index) {
+                let stringValue = this.isStringLocal(f, value);
+                let arrayValue = this.isArrayLocal(f, value);
+                let anyValue = lirTypeTag(this.localTy(f, value)) == TAG_ANY;
+                let objValue = lirTypeTag(this.localTy(f, value)) == TAG_OBJ;
+                if stringValue || arrayValue || anyValue || objValue {
+                    if anyValue {
+                        this.loadGp(f, "x0", value);
+                        this.line("    bl rnx_any_retain");
+                    } else {
+                        this.retainObjectLocal(f, value);
+                    }
+                    this.emitArrayRead(arr, index, unchecked, elemSize);
+                    this.line("    str x0, [sp, #-16]!");
+                }
+                this.loadGp(f, "x0", arr);
+                this.loadGp(f, "x1", index);
+                this.loadGp(f, "x2", value);
+                this.line("    mov w3, #" + elemSize.toString());
+                this.line("    bl " + (unchecked? "rnx_array_set_unchecked": "rnx_array_set"));
+                if stringValue || anyValue || objValue || arrayValue {
+                    this.line("    ldr x0, [sp], #16");
+                    if stringValue {
+                        this.line("    bl rnx_release_str");
+                    } else if anyValue || objValue {
+                        this.line("    bl rnx_any_release");
+                    } else {
+                        let inner = innerOf(this.localTy(f, arr));
+                        if lirTypeTag(inner) == TAG_ARRAY {
+                            this.line("    mov w1, #" + this.arrayElemWidthA64(inner).toString());
+                            let dsym = this.arrayDtorSym(inner);
+                            if dsym == null {
+                                this.line("    mov x2, xzr");
+                            } else {
+                                this.line("    adrp x2, " + (dsym as String));
+                                this.line("    add x2, x2, :lo12:" + (dsym as String));
+                            }
+                            this.line("    bl rnx_release_array");
+                        } else {
+                            this.line("    bl rnx_any_release");
+                        }
+                    }
+                }
+            }
             pass;
             case.ObjNew(_, dst, klass, size):
             this.emitObjNew(f, dst, klass, size);
@@ -6116,6 +6363,11 @@ class A64Emitter {
     }
 
     fn emitDataSections(): Void {
+        if this.needsArrayStringDrop {
+            this.line(".Larray_string_slot_drop:");
+            this.line("    ldr x0, [x0]");
+            this.line("    b rnx_release_str");
+        }
         if this.strings.length() > 0 {
             this.line("    .section .rodata");
             let si = 0;
