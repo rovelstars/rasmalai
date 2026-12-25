@@ -1414,6 +1414,11 @@ mod run_lir_cache {
         root: &Path,
     ) {
         let bytes = encode_bundle(&ctx.key, module, warnings, decl_files, fn_lines, source_paths, root);
+        if let Ok(path) = std::env::var("RNX_LIR_TEXT_OUT") {
+            if !path.is_empty() {
+                let _ = std::fs::write(&path, lir::dump::dump_module(module));
+            }
+        }
         let Some(parent) = ctx.file.parent() else {
             return;
         };

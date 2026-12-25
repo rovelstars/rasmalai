@@ -10,6 +10,7 @@ pub mod arc_opt;
 pub mod asm_table;
 pub mod bce;
 pub mod codegen_hash;
+pub mod dump;
 pub mod escape;
 pub mod instr;
 pub mod licm;

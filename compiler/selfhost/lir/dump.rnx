@@ -52,6 +52,7 @@ import {
     specKeyPart1
 } from "./instr";
 import { Map } from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
 import {
     Code,
     Diagnostic,
@@ -100,13 +101,105 @@ fn typeList(xs: Array<LirType>): String {
     return "[" + parts.join(",") + "]";
 }
 
+fn hexNibble(v: Int): String {
+    let digits = "0123456789abcdef";
+    return digits.slice(v, v + 1);
+}
+
+fn hexByte(v: Int): String {
+    return hexNibble(v / 16) + hexNibble(v % 16);
+}
+
+fn strEscape(s: String): String {
+    let out = "";
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 92 {
+            out = out + "\\\\";
+        } else if c == 34 {
+            out = out + "\\\"";
+        } else if c == 10 {
+            out = out + "\\n";
+        } else if c == 9 {
+            out = out + "\\t";
+        } else if c == 13 {
+            out = out + "\\r";
+        } else if c < 32 || c == 127 {
+            out = out + "\\x" + hexByte(c);
+        } else {
+            out = out + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pdHexVal(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return 0;
+}
+
+fn pdUnescapeStr(s: String): String {
+    let out = "";
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 92 && i + 1 < s.length() {
+            let d = s.charCodeAt(i + 1);
+            if d == 110 {
+                out = out + "\n";
+                i = i + 2;
+                continue;
+            }
+            if d == 116 {
+                out = out + "\t";
+                i = i + 2;
+                continue;
+            }
+            if d == 114 {
+                out = out + ByteBuffer.fromArray([13]).readString(0, 1);
+                i = i + 2;
+                continue;
+            }
+            if d == 92 {
+                out = out + "\\";
+                i = i + 2;
+                continue;
+            }
+            if d == 34 {
+                out = out + "\"";
+                i = i + 2;
+                continue;
+            }
+            if d == 120 && i + 3 < s.length() {
+                let v = pdHexVal(s.charCodeAt(i + 2)) * 16 + pdHexVal(s.charCodeAt(i + 3));
+                out = out + ByteBuffer.fromArray([v]).readString(0, 1);
+                i = i + 4;
+                continue;
+            }
+        }
+        out = out + s.slice(i, i + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
 fn litDump(lit: Lit): String {
     switch lit {
         case.Int(v): return "Int(" + v.toString() + ")";
         case.UInt(v): return "UInt(" + u64BitsText(v) + ")";
         case.Float(v, kind): return "Float(" + u64BitsText(v.toBits()) + "," + floatKindText(kind) + ")";
         case.Bool(v): return "Bool(" + boolText(v) + ")";
-        case.Str(v): return "Str(\"" + v + "\")";
+        case.Str(v): return "Str(\"" + strEscape(v) + "\")";
         case.Null: return "Null";
     }
 }
@@ -526,7 +619,7 @@ fn fnDump(index: Int, f: Function): String {
 }
 
 fn dumpModule(module: Module): String {
-    let lines: Array<String> = ["module"];
+    let lines: Array<String> = ["lir 1.0 target=x86_64-linux-gnu"];
     let i = 0;
     while i < module.classes.length() {
         lines.push(classDump(i, module.classes[i]));
@@ -905,7 +998,7 @@ fn pdLit(text: String, errs: Array<String>): Lit {
         if q1 < 0 || q2 <= q1 {
             return Lit.Str("");
         }
-        return Lit.Str(text.slice(q1 + 1, q2));
+        return Lit.Str(pdUnescapeStr(text.slice(q1 + 1, q2)));
     }
     if text.startsWith("Float(") {
         let inner = text.slice(6, text.length() - 1);
@@ -1493,6 +1586,18 @@ fn parseDumpModule(text: String): Result<Module, String> {
     return Result.Ok(m);
 }
 
+fn pdParseHeader(t: String, errs: Array<String>): Void {
+    let rest = t.slice(4, t.length());
+    let sp = pdIndexOf(rest, " ");
+    let verTok = sp < 0? rest: rest.slice(0, sp);
+    let dot = pdIndexOf(verTok, ".");
+    let majTok = dot < 0? verTok: verTok.slice(0, dot);
+    let maj = pdInt(majTok);
+    if maj != 1 {
+        errs.push("E108: codegen dump parse: LIR major version mismatch: expected 1, got " + maj.toString());
+    }
+}
+
 fn pdParse(text: String, errs: Array<String>): Module {
     let m = new Module();
     let lines = text.split("\n");
@@ -1502,6 +1607,10 @@ fn pdParse(text: String, errs: Array<String>): Module {
     while li < lines.length() {
         let t = ltrimPd(lines[li]);
         li = li + 1;
+        if t.startsWith("lir ") {
+            pdParseHeader(t, errs);
+            continue;
+        }
         if t.length() == 0 || t == "module" || t == "end" {
             continue;
         }

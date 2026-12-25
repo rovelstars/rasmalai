@@ -38,6 +38,7 @@ import {
     u64BitsParse
 } from "../lir/lib";
 import { Map } from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
 import {
     EmitOut,
     emitModule,
@@ -242,6 +243,19 @@ fn parseSpan(line: String): Span {
     return Span(a, parseIntSigned(tail.slice(0, end)));
 }
 
+fn cgHexVal(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return 0;
+}
+
 fn unescapeStr(s: String): String {
     let out = "";
     let i = 0;
@@ -259,6 +273,11 @@ fn unescapeStr(s: String): String {
                 i = i + 2;
                 continue;
             }
+            if d == 114 {
+                out = out + "\r";
+                i = i + 2;
+                continue;
+            }
             if d == 92 {
                 out = out + "\\";
                 i = i + 2;
@@ -267,6 +286,12 @@ fn unescapeStr(s: String): String {
             if d == 34 {
                 out = out + "\"";
                 i = i + 2;
+                continue;
+            }
+            if d == 120 && i + 3 < s.length() {
+                let v = cgHexVal(s.charCodeAt(i + 2)) * 16 + cgHexVal(s.charCodeAt(i + 3));
+                out = out + ByteBuffer.fromArray([v]).readString(0, 1);
+                i = i + 4;
                 continue;
             }
         }
@@ -1089,6 +1114,17 @@ class DumpParser {
         return f.blocks[idx];
     }
 
+    fn parseHeaderLine(t: String): Void {
+        let sp = indexOfSub(t, " ");
+        let verTok = sp < 0? t.slice(4, t.length()): t.slice(4, sp);
+        let dot = indexOfSub(verTok, ".");
+        let majTok = dot < 0? verTok: verTok.slice(0, dot);
+        let maj = parseIntSigned(majTok);
+        if maj != 1 {
+            this.fail("E108: codegen dump parse: LIR major version mismatch: expected 1, got " + maj.toString());
+        }
+    }
+
     fn run(text: String): Result<Module, String> {
         let lines = text.split("\n");
         let cur: Function? = null;
@@ -1099,6 +1135,11 @@ class DumpParser {
             let t = ltrim(raw);
             if this.failed {
                 return Result.Err(this.errMsg);
+            }
+            if t.startsWith("lir ") {
+                this.parseHeaderLine(t);
+                i = i + 1;
+                continue;
             }
             if t.startsWith("class ") {
                 this.parseClassLine(t);

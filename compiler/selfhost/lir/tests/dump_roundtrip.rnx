@@ -1,0 +1,123 @@
+//! REQ-LIR-05 text-format round-trip evidence: version header, string
+//! escaping, legacy-header compatibility, and major-version rejection.
+import {
+    Module,
+    Function,
+    Block,
+    Terminator,
+    Instr,
+    LirType,
+    Lit,
+    Span,
+    dumpModule,
+    parseDumpModule
+} from "../lib";
+
+fn idxOf(s: String, sub: String): Int {
+    if sub.length() == 0 {
+        return 0;
+    }
+    let i = 0;
+    while i + sub.length() <= s.length() {
+        let j = 0;
+        let ok = true;
+        while j < sub.length() {
+            if s.slice(i + j, i + j + 1) != sub.slice(j, j + 1) {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn strModule(s: String): Module {
+    let m = new Module();
+    let ins: Array<Instr> = [Instr.Const(Span(0, 1), 0, Lit.Str(s))];
+    let blocks: Array<Block> = [new Block(ins, Terminator.Ret([]))];
+    let f = new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.I64], blocks);
+    m.functions.push(f);
+    return m;
+}
+
+fn litStrOf(lit: Lit): String {
+    switch lit {
+        case.Str(v): return v;
+        default: return "";
+    }
+}
+
+fn constStrOf(m: Module, fi: Int): String {
+    let x = m.functions[fi].blocks[0].instrs[0];
+    switch x {
+        case.Const(span, dst, lit): return litStrOf(lit);
+        default: return "";
+    }
+}
+
+fn dumpErrText(r: Result<Module, String>): String {
+    switch r {
+        case.Err(e): return e;
+        default: return "";
+    }
+}
+
+fn restAfterHeader(text: String): String {
+    let nl = idxOf(text, "\n");
+    return text.slice(nl + 1, text.length());
+}
+
+test fn headerIsVersioned() {
+    let m = strModule("x");
+    let text = dumpModule(m);
+    let first = text.split("\n")[0];
+    assert(first == "lir 1.0 target=x86_64-linux-gnu", "header line: [" + first + "]");
+}
+
+test fn stringEscapesRoundTripByteIdentical() {
+    let s = "a\"b\\c\nd\te\u{d}f\u{01}\u{1f}\u{7f}\u{e9}";
+    let m = strModule(s);
+    let text = dumpModule(m);
+    let r = parseDumpModule(text);
+    assert(r.isOk(), "parse ok: [" + dumpErrText(r) + "]");
+    let m2 = r.unwrap();
+    let text2 = dumpModule(m2);
+    assert(text == text2, "dump is byte-identical after round-trip");
+    let got = constStrOf(m2, 0);
+    assert(got == s, "string value preserved: got [" + got + "]");
+}
+
+test fn legacyBareModuleHeaderStillParses() {
+    let m = strModule("plain");
+    let text = dumpModule(m);
+    let legacy = "module\n" + restAfterHeader(text);
+    let r = parseDumpModule(legacy);
+    assert(r.isOk(), "legacy header parses");
+    let m2 = r.unwrap();
+    assert(constStrOf(m2, 0) == "plain", "legacy string intact");
+}
+
+test fn majorVersionMismatchRejected() {
+    let m = strModule("x");
+    let text = dumpModule(m);
+    let v2 = "lir 2.0 target=x86_64-linux-gnu\n" + restAfterHeader(text);
+    let r = parseDumpModule(v2);
+    assert(r.isErr(), "major 2 rejected");
+    let msg = dumpErrText(r);
+    assert(idxOf(msg, "major version mismatch") >= 0, "names mismatch: [" + msg + "]");
+    assert(idxOf(msg, "expected 1") >= 0, "names expected version");
+    assert(idxOf(msg, "got 2") >= 0, "names actual version");
+}
+
+test fn minorVersionAccepted() {
+    let m = strModule("x");
+    let text = dumpModule(m);
+    let v17 = "lir 1.7 target=x86_64-linux-gnu\n" + restAfterHeader(text);
+    let r = parseDumpModule(v17);
+    assert(r.isOk(), "minor-forward read accepted");
+}
