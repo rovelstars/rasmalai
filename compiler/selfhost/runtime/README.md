@@ -16540,3 +16540,56 @@ Deferred, named: lane D's `ExecStencilPage.__invokeMany` can now be replaced by
 substrate `rnx_closure_invoke_many`/`invoke1` builtins are not declared in the
 runtime pocket (the capture-fill path through `invoke0` is what the dispatch
 uses, so no new decl was needed).
+
+## TLS-over-system-library pocket: blocking client over libssl (landed, Part 14)
+
+`RtTlsPocket` in `lib.rnx` is a blocking TLS client that binds the system
+OpenSSL (libssl/libcrypto) and libc sockets, distinct from the substrate's
+rustls TLS (`native/tls.rs`, reactor-integrated over mio, exported as
+`rnx_tls_*` and `__rnx_reactor_bind_tls_*`). The substrate rustls path stays
+untouched; this pocket is the blocking surface for code that already holds a
+raw fd. Reactor integration is a named follow-up (lane C/Future); this part is
+the pocket primitive only.
+
+Linking verdict: the pocket declares `from native "ssl"`, `from native
+"crypto"`, and `from native "c"` (socket/connect/close). At JIT/test runtime
+the substrate foreign resolver (`native/io.rs` `resolve_foreign`) dlopens the
+library (`libssl.so`, `libcrypto.so`) and dlsyms each symbol, caching the
+handle. There is no link-line dependency (`-lssl -lcrypto`), no Project.config
+native dep, and no Rust substrate change; `from native "lib"` is resolved at
+runtime the same way the exec pocket's `from native "c"` malloc/mmap are.
+`SSL_set_tlsext_host_name` is a header macro over `SSL_ctrl`, so the pocket
+calls `SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME=55, TLSEXT_NAMETYPE_host_name
+=0, name)` directly.
+
+API (all foreign calls inside `unsafe {}`, E201):
+- `tlsClientConnect(fd, serverName) -> Int` handshake over an already-connected
+  fd; builds a per-connect `SSL_CTX` from `TLS_client_method`, turns verification
+  ON (`SSL_VERIFY_PEER` + `SSL_CTX_set_default_verify_paths`, plus an optional CA
+  file via `SSL_CTX_load_verify_locations`), sets SNI, and returns a session
+  handle (a malloc'd `{ ssl, ctx, fd }` block) or 0 on failure.
+- `tlsRead(handle, buf, max) -> Int` and `tlsWrite(handle, buf, len) -> Int`
+  return a positive byte count, or a negative Err kind: `WANT_READ -> -2`,
+  `WANT_WRITE -> -3` (the kinds a reactor follow-up maps to its poll
+  registration; a blocking fd never yields them), `SYSCALL -> -5`, clean EOF
+  (`ZERO_RETURN`) `-> -6`, anything else `-> -1`.
+- `tlsClose(handle) -> Int` shuts down (`SSL_shutdown`), frees the SSL and CTX,
+  closes the fd, and frees the session block.
+- `tlsLastError() -> String` formats the captured OpenSSL error code
+  (`ERR_get_error` at the failure point, stored in an `AtomicInt` cell) through
+  `ERR_reason_error_string`.
+- Helpers: `tcpConnect(host, port)` (libc socket/connect over a dotted-quad
+  host), `useCaFile`/`caClear`, `cString`/`readNulString`/`readBytes`/`allocBuf`/
+  `freeBuf`, `sleepMs`.
+
+Verification is ON for the client by default; an insecure no-verify mode is not
+offered in this part. Proofs in `tests/tls_pocket.rnx` spawn a python3 TLS echo
+server over a self-signed cert generated with openssl (CN/SAN = localhost) and
+prove: handshake + byte-exact write/read echo; a wrong-CA handshake failing as
+an Err (handle 0, `lastError` set) rather than crashing; a read on the closed
+connection returning clean EOF (`-6`) rather than crashing; and the Err-kind
+mapping. The runtime suite goes 781 -> 785 (four new tests), all green.
+
+Census: no new substrate C exports. The pocket is pure rnx over libssl/libcrypto
+and libc decls, like the exec pocket, so `RtForeignDecls`/`RtFsForeignDecls` and
+the trampoline map are unchanged (no `__rnx_tls_*` export was added).

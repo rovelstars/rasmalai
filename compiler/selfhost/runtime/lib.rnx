@@ -41,6 +41,41 @@ import {
     fn rnx_sleep_nanos(nanos: Int): Void
 } from native "c";
 
+// TLS-over-system-library pocket (Part 14): the blocking client binds OpenSSL
+// libssl/libcrypto and libc sockets through dlopen. `from native "ssl"`
+// resolves libssl.so and `from native "crypto"` libcrypto.so at JIT/test
+// runtime via the substrate foreign resolver (compiler/runtime/src/native/io.rs
+// resolve_foreign: dlopen(lib) + dlsym(symbol), cached); there is no link-line
+// dependency and no Project.config native dep. SSL_set_tlsext_host_name is a
+// header macro over SSL_ctrl, so the pocket calls SSL_ctrl directly with
+// SSL_CTRL_SET_TLSEXT_HOSTNAME (55) and TLSEXT_NAMETYPE_host_name (0).
+import {
+    fn TLS_client_method(): Int,
+    fn SSL_CTX_new(meth: Int): Int,
+    fn SSL_CTX_free(ctx: Int): Void,
+    fn SSL_new(ctx: Int): Int,
+    fn SSL_free(ssl: Int): Void,
+    fn SSL_set_fd(ssl: Int, fd: Int): Int,
+    fn SSL_connect(ssl: Int): Int,
+    fn SSL_read(ssl: Int, buf: Int, num: Int): Int,
+    fn SSL_write(ssl: Int, buf: Int, num: Int): Int,
+    fn SSL_shutdown(ssl: Int): Int,
+    fn SSL_get_error(ssl: Int, ret: Int): Int,
+    fn SSL_ctrl(ssl: Int, cmd: Int, larg: Int, parg: Int): Int,
+    fn SSL_CTX_set_default_verify_paths(ctx: Int): Int,
+    fn SSL_CTX_load_verify_locations(ctx: Int, caFile: Int, caPath: Int): Int,
+    fn SSL_CTX_set_verify(ctx: Int, mode: Int, cb: Int): Void
+} from native "ssl";
+import {
+    fn ERR_get_error(): Int,
+    fn ERR_reason_error_string(e: Int): Int
+} from native "crypto";
+import {
+    fn socket(domain: Int, type: Int, protocol: Int): Int,
+    fn connect(fd: Int, addr: Int, addrlen: Int): Int,
+    fn close(fd: Int): Int
+} from native "c";
+
 export class ScanCarry {
     let inString: Bool;
     let endsBackslash: Bool;
@@ -31682,6 +31717,504 @@ export class RtExecPocket {
             rnx_closure_release(box);
         }
         return r;
+    }
+}
+
+// ---- TLS-over-system-library pocket (Part 14) ----
+//
+// Blocking TLS client over a connected fd, over the system OpenSSL
+// (libssl/libcrypto) and libc sockets. This is the pocket primitive only:
+// no reactor wiring, no mio integration. The substrate's rustls TLS
+// (compiler/runtime/src/tls.rs, reactor-integrated over mio and exported as
+// rnx_tls_*/__rnx_reactor_bind_tls_*) stays untouched; this pocket is a
+// separate blocking surface for code that already holds a raw fd.
+//
+// Lifetime: each connect builds a session struct { ssl, ctx, fd } in a
+// malloc'd 24-byte block and returns its address as the handle. The per-connect
+// SSL_CTX is created from TLS_client_method, verification turned ON
+// (SSL_VERIFY_PEER) with default verify paths, plus an optional CA file loaded
+// through SSL_CTX_load_verify_locations. SNI is set through SSL_ctrl with
+// SSL_CTRL_SET_TLSEXT_HOSTNAME. tlsClose shuts the connection down, frees the
+// SSL and the CTX, closes the fd, and frees the session block.
+//
+// Error surface: tlsRead/tlsWrite return a positive byte count on success, or
+// a negative code on failure. SSL_ERROR_WANT_READ -> -2 and
+// SSL_ERROR_WANT_WRITE -> -3 are the Err kinds a reactor follow-up maps to its
+// poll registration (a blocking fd never yields them, but the mapping is
+// present for the non-blocking case). SSL_ERROR_SYSCALL -> -5,
+// SSL_ERROR_ZERO_RETURN (clean EOF) -> -6, anything else -> -1. The OpenSSL
+// reason string of the last failure is readable via tlsLastError: the error
+// code is captured at the failure point (ERR_get_error) into an AtomicInt cell
+// and formatted later through ERR_reason_error_string.
+//
+// Verification is ON for the client by default (SSL_VERIFY_PEER + default
+// verify paths). An insecure no-verify mode is not offered in this part.
+export class RtTlsPocket {
+    static fn wantRead(): Int {
+        return -2;
+    }
+
+    static fn wantWrite(): Int {
+        return -3;
+    }
+
+    static fn syscallErr(): Int {
+        return -5;
+    }
+
+    static fn eof(): Int {
+        return -6;
+    }
+
+    static fn otherErr(): Int {
+        return -1;
+    }
+
+    static fn errCell(): AtomicInt {
+        return AtomicInt.byId(518000101);
+    }
+
+    static fn caCell(): Array<String> {
+        static let cell: Array<String> = [""];
+        return cell;
+    }
+
+    static fn useCaFile(caPath: String): Bool {
+        RtTlsPocket.caCell()[0] = caPath;
+        return true;
+    }
+
+    static fn caClear(): Void {
+        RtTlsPocket.caCell()[0] = "";
+    }
+
+    static fn lastErrorCode(): Int {
+        return RtTlsPocket.errCell().get();
+    }
+
+    static fn lastError(): String {
+        let code: Int = RtTlsPocket.lastErrorCode();
+        if code == 0 {
+            return "";
+        }
+        let ptr: Int = unsafe {
+            ERR_reason_error_string(code)
+        };
+        if ptr == 0 {
+            return "openssl error " + code.toString();
+        }
+        return RtTlsPocket.readNulString(ptr);
+    }
+
+    static fn recordErr(): Void {
+        let e: Int = unsafe {
+            ERR_get_error()
+        };
+        RtTlsPocket.errCell().set(e);
+    }
+
+    // Build a NUL-terminated C string from an rnx String; returns the malloc'd
+    // pointer (0 on alloc failure). Caller frees it.
+    static fn cString(s: String): Int {
+        let bytes: Array<Int> = rtBytesOfText(s);
+        let n: Int = bytes.length();
+        let buf: Int = unsafe {
+            malloc(n + 1)
+        };
+        if buf == 0 {
+            return 0;
+        }
+        let i = 0;
+        while i < n {
+            unsafe {
+                let p = Pointer.fromAddress<Byte>(buf + i);
+                p.write(bytes[i] & 255);
+            }
+            i = i + 1;
+        }
+        unsafe {
+            let p = Pointer.fromAddress<Byte>(buf + n);
+            p.write(0);
+        }
+        return buf;
+    }
+
+    static fn allocBuf(n: Int): Int {
+        if n <= 0 {
+            return 0;
+        }
+        let buf: Int = unsafe {
+            malloc(n)
+        };
+        return buf;
+    }
+
+    static fn freeBuf(ptr: Int): Void {
+        if ptr != 0 {
+            unsafe {
+                free(ptr);
+            }
+        }
+    }
+
+    // Read a NUL-terminated C string into an rnx String.
+    static fn readNulString(ptr: Int): String {
+        if ptr == 0 {
+            return "";
+        }
+        let out: Array<Int> = [];
+        let off = 0;
+        let done = false;
+        while !done {
+            let b: Int = unsafe {
+                let p = Pointer.fromAddress<Byte>(ptr + off);
+                p.read()
+            };
+            if b == 0 {
+                done = true;
+            } else {
+                out.push(b);
+                off = off + 1;
+            }
+        }
+        return rtTextOfBytes(out);
+    }
+
+    // Read exactly n bytes from a raw buffer into an rnx String.
+    static fn readBytes(ptr: Int, n: Int): String {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < n {
+            let b: Int = unsafe {
+                let p = Pointer.fromAddress<Byte>(ptr + i);
+                p.read()
+            };
+            out.push(b);
+            i = i + 1;
+        }
+        return rtTextOfBytes(out);
+    }
+
+    // Packed IPv4 (a | b<<8 | c<<16 | d<<24, network-order bytes a.b.c.d) from
+    // a dotted-quad String, or -1 on a malformed host.
+    static fn parseIpv4(host: String): Int {
+        let bytes: Array<Int> = rtBytesOfText(host);
+        let octets: Array<Int> = [];
+        let cur = 0;
+        let any = false;
+        let i = 0;
+        while i < bytes.length() {
+            let ch: Int = bytes[i];
+            if ch >= 48 && ch <= 57 {
+                cur = cur * 10 + (ch - 48);
+                any = true;
+            } else if ch == 46 {
+                if !any || cur > 255 {
+                    return -1;
+                }
+                octets.push(cur);
+                cur = 0;
+                any = false;
+            } else {
+                return -1;
+            }
+            i = i + 1;
+        }
+        if !any || cur > 255 || octets.length() != 3 {
+            return -1;
+        }
+        octets.push(cur);
+        if octets.length() != 4 {
+            return -1;
+        }
+        return octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24);
+    }
+
+    // Blocking TCP connect to a dotted-quad host:port over libc sockets;
+    // returns the fd, or -1 on failure. AF_INET=2, SOCK_STREAM=1.
+    static fn tcpConnect(host: String, port: Int): Int {
+        let fd: Int = unsafe {
+            socket(2, 1, 0)
+        };
+        if fd < 0 {
+            return -1;
+        }
+        let ip: Int = RtTlsPocket.parseIpv4(host);
+        if ip < 0 {
+            unsafe {
+                close(fd);
+            }
+            return -1;
+        }
+        // sockaddr_in (16 bytes): sin_family u16 @0 = AF_INET(2), sin_port u16
+        // @2 = htons(port), sin_addr u32 @4 = ip in network order, sin_zero @8..16.
+        let addr: Int = unsafe {
+            malloc(16)
+        };
+        if addr == 0 {
+            unsafe {
+                close(fd);
+            }
+            return -1;
+        }
+        unsafe {
+            Pointer.fromAddress<Byte>(addr + 0).write(2);
+            Pointer.fromAddress<Byte>(addr + 1).write(0);
+            Pointer.fromAddress<Byte>(addr + 2).write((port >> 8) & 255);
+            Pointer.fromAddress<Byte>(addr + 3).write(port & 255);
+            Pointer.fromAddress<Byte>(addr + 4).write(ip & 255);
+            Pointer.fromAddress<Byte>(addr + 5).write((ip >> 8) & 255);
+            Pointer.fromAddress<Byte>(addr + 6).write((ip >> 16) & 255);
+            Pointer.fromAddress<Byte>(addr + 7).write((ip >> 24) & 255);
+            let z = 8;
+            while z < 16 {
+                Pointer.fromAddress<Byte>(addr + z).write(0);
+                z = z + 1;
+            }
+        }
+        let rc: Int = unsafe {
+            connect(fd, addr, 16)
+        };
+        unsafe {
+            free(addr);
+        }
+        if rc != 0 {
+            unsafe {
+                close(fd);
+            }
+            return -1;
+        }
+        return fd;
+    }
+
+    static fn closeFd(fd: Int): Void {
+        if fd >= 0 {
+            unsafe {
+                close(fd);
+            }
+        }
+    }
+
+    static fn sleepMs(ms: Int): Void {
+        if ms > 0 {
+            unsafe {
+                rnx_sleep_nanos(ms * 1000000);
+            }
+        }
+    }
+
+    // Handshake a TLS client over an already-connected fd. serverName is sent
+    // as SNI and used as the verification hostname. Returns a session handle
+    // (nonzero) on success, 0 on failure (see tlsLastError).
+    static fn tlsClientConnect(fd: Int, serverName: String): Int {
+        if fd < 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let method: Int = unsafe {
+            TLS_client_method()
+        };
+        if method == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let ctx: Int = unsafe {
+            SSL_CTX_new(method)
+        };
+        if ctx == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            SSL_CTX_set_default_verify_paths(ctx);
+            SSL_CTX_set_verify(ctx, 1, 0);
+        }
+        let ca: String = RtTlsPocket.caCell()[0];
+        if ca.length() > 0 {
+            let caPtr: Int = RtTlsPocket.cString(ca);
+            if caPtr != 0 {
+                unsafe {
+                    SSL_CTX_load_verify_locations(ctx, caPtr, 0);
+                }
+                unsafe {
+                    free(caPtr);
+                }
+            }
+        }
+        let ssl: Int = unsafe {
+            SSL_new(ctx)
+        };
+        if ssl == 0 {
+            unsafe {
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let rcfd: Int = unsafe {
+            SSL_set_fd(ssl, fd)
+        };
+        if rcfd != 1 {
+            unsafe {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let sni: Int = RtTlsPocket.cString(serverName);
+        if sni != 0 {
+            unsafe {
+                SSL_ctrl(ssl, 55, 0, sni);
+            }
+        }
+        let rc: Int = unsafe {
+            SSL_connect(ssl)
+        };
+        if sni != 0 {
+            unsafe {
+                free(sni);
+            }
+        }
+        if rc != 1 {
+            let _ = unsafe {
+                SSL_get_error(ssl, rc);
+            };
+            RtTlsPocket.recordErr();
+            unsafe {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+            }
+            unsafe {
+                close(fd);
+            }
+            return 0;
+        }
+        let sess: Int = unsafe {
+            malloc(24)
+        };
+        if sess == 0 {
+            unsafe {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+            }
+            unsafe {
+                close(fd);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            Pointer.fromAddress<Int>(sess).write(ssl);
+            Pointer.fromAddress<Int>(sess + 8).write(ctx);
+            Pointer.fromAddress<Int>(sess + 16).write(fd);
+        }
+        return sess;
+    }
+
+    // Read up to max bytes into buf; returns the byte count, or a negative Err
+    // code (wantRead -2, wantWrite -3, syscall -5, eof -6, other -1).
+    static fn tlsRead(handle: Int, buf: Int, max: Int): Int {
+        if handle == 0 || buf == 0 || max <= 0 {
+            return RtTlsPocket.otherErr();
+        }
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(handle).read()
+        };
+        let n: Int = unsafe {
+            SSL_read(ssl, buf, max)
+        };
+        if n > 0 {
+            return n;
+        }
+        let err: Int = unsafe {
+            SSL_get_error(ssl, n)
+        };
+        RtTlsPocket.recordErr();
+        if err == 2 {
+            return RtTlsPocket.wantRead();
+        }
+        if err == 3 {
+            return RtTlsPocket.wantWrite();
+        }
+        if err == 5 {
+            return RtTlsPocket.syscallErr();
+        }
+        if err == 6 {
+            return RtTlsPocket.eof();
+        }
+        return RtTlsPocket.otherErr();
+    }
+
+    // Write len bytes from buf; returns the byte count, or a negative Err code
+    // (same mapping as tlsRead).
+    static fn tlsWrite(handle: Int, buf: Int, len: Int): Int {
+        if handle == 0 || buf == 0 || len <= 0 {
+            return RtTlsPocket.otherErr();
+        }
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(handle).read()
+        };
+        let n: Int = unsafe {
+            SSL_write(ssl, buf, len)
+        };
+        if n > 0 {
+            return n;
+        }
+        let err: Int = unsafe {
+            SSL_get_error(ssl, n)
+        };
+        RtTlsPocket.recordErr();
+        if err == 2 {
+            return RtTlsPocket.wantRead();
+        }
+        if err == 3 {
+            return RtTlsPocket.wantWrite();
+        }
+        if err == 5 {
+            return RtTlsPocket.syscallErr();
+        }
+        if err == 6 {
+            return RtTlsPocket.eof();
+        }
+        return RtTlsPocket.otherErr();
+    }
+
+    // Shut the connection down, free the SSL and CTX, close the fd, and free
+    // the session block. Returns 0.
+    static fn tlsClose(handle: Int): Int {
+        if handle == 0 {
+            return 0;
+        }
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(handle).read()
+        };
+        let ctx: Int = unsafe {
+            Pointer.fromAddress<Int>(handle + 8).read()
+        };
+        let fd: Int = unsafe {
+            Pointer.fromAddress<Int>(handle + 16).read()
+        };
+        if ssl != 0 {
+            unsafe {
+                SSL_shutdown(ssl);
+                SSL_free(ssl);
+            }
+        }
+        if ctx != 0 {
+            unsafe {
+                SSL_CTX_free(ctx);
+            }
+        }
+        if fd >= 0 {
+            unsafe {
+                close(fd);
+            }
+        }
+        unsafe {
+            free(handle);
+        }
+        return 0;
     }
 }
 

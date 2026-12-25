@@ -1,0 +1,169 @@
+//! TLS-over-system-library pocket proof (Part 14).
+//!
+//! Spawns a python3 TLS echo server over a self-signed cert generated with
+//! openssl (CN/SAN = localhost), connects the blocking RtTlsPocket client over
+//! a raw libc fd, and proves:
+//!   - handshake + byte-exact write/read echo over TLS 1.x,
+//!   - a wrong-CA handshake failing as an Err (handle 0, lastError set), not a
+//!     crash,
+//!   - a read on the closed connection returning an Err kind (clean EOF or
+//!     syscall), not a crash,
+//!   - the Err-kind mapping the reactor follow-up will consume.
+//!
+//! The client links libssl/libcrypto at JIT/test runtime through the substrate
+//! foreign resolver (dlopen of libssl.so / libcrypto.so), so no link-line
+//! dependency is involved; the transport fd comes from libc socket/connect.
+import { RtTlsPocket } from "../lib";
+import { Process, ChildProcess } from "@std/process";
+import fs from "@std/fs";
+
+fn tlsScratchDir(port: Int): String {
+    return "/tmp/rnx-tls-pocket-" + port.toString();
+}
+
+fn echoServerSource(): String {
+    return "import ssl, socket, sys\n"
+        + "port = int(sys.argv[1])\n"
+        + "cert = sys.argv[2]\n"
+        + "key = sys.argv[3]\n"
+        + "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n"
+        + "ctx.load_cert_chain(cert, key)\n"
+        + "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        + "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        + "srv.bind((\"127.0.0.1\", port))\n"
+        + "srv.listen(8)\n"
+        + "while True:\n"
+        + "    conn, _ = srv.accept()\n"
+        + "    try:\n"
+        + "        tc = ctx.wrap_socket(conn, server_side=True)\n"
+        + "        data = tc.recv(65536)\n"
+        + "        tc.sendall(data)\n"
+        + "        try:\n"
+        + "            tc.unwrap()\n"
+        + "        except Exception:\n"
+        + "            pass\n"
+        + "        tc.close()\n"
+        + "    except Exception:\n"
+        + "        try:\n"
+        + "            conn.close()\n"
+        + "        except Exception:\n"
+        + "            pass\n";
+}
+
+fn tlsEnsureAssets(dir: String): Bool {
+    fs.mkdirAll(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let gen = Process.run("openssl", [
+        "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+        "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost"
+    ]);
+    if gen.exitCode != 0 {
+        return false;
+    }
+    fs.writeText(dir + "/echo.py", echoServerSource(), .Overwrite);
+    return true;
+}
+
+fn tlsStartServer(dir: String, port: Int): ChildProcess {
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let child = Process.spawn("python3", [dir + "/echo.py", port.toString(), cert, key]);
+    RtTlsPocket.sleepMs(250);
+    return child;
+}
+
+fn tlsWaitReady(port: Int): Bool {
+    let tries = 0;
+    while tries < 60 {
+        let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+        if fd >= 0 {
+            RtTlsPocket.closeFd(fd);
+            return true;
+        }
+        RtTlsPocket.sleepMs(50);
+        tries = tries + 1;
+    }
+    return false;
+}
+
+test fn tlsHandshakeWriteReadEcho(): Void {
+    let port = 19433;
+    let dir = tlsScratchDir(port);
+    let child = tlsStartServer(dir, port);
+    assert(tlsWaitReady(port), "server is listening");
+    RtTlsPocket.useCaFile(dir + "/cert.pem");
+    let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    assert(fd >= 0, "tcp connect to loopback");
+    let h = RtTlsPocket.tlsClientConnect(fd, "localhost");
+    assert(h != 0, "tls handshake succeeds with the server CA");
+    let msg = "hello-tls-payload-12345\n";
+    let wbuf = RtTlsPocket.cString(msg);
+    let wn = RtTlsPocket.tlsWrite(h, wbuf, msg.length());
+    assert(wn == msg.length(), "write returns the byte count");
+    let rbuf = RtTlsPocket.allocBuf(256);
+    let rn = RtTlsPocket.tlsRead(h, rbuf, 256);
+    assert(rn == msg.length(), "read returns the echoed byte count");
+    let echoed = RtTlsPocket.readBytes(rbuf, rn);
+    assert(echoed == msg, "byte-exact echo");
+    RtTlsPocket.freeBuf(wbuf);
+    RtTlsPocket.freeBuf(rbuf);
+    assert(RtTlsPocket.tlsClose(h) == 0, "close returns 0");
+    child.kill(15);
+    child.wait();
+}
+
+test fn tlsWrongCaHandshakeFails(): Void {
+    let port = 19434;
+    let dir = tlsScratchDir(port);
+    let child = tlsStartServer(dir, port);
+    assert(tlsWaitReady(port), "server is listening");
+    RtTlsPocket.caClear();
+    let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    assert(fd >= 0, "tcp connect to loopback");
+    let h = RtTlsPocket.tlsClientConnect(fd, "localhost");
+    assert(h == 0, "handshake fails against an untrusted self-signed cert");
+    assert(RtTlsPocket.lastErrorCode() != 0, "an openssl error code was recorded");
+    assert(RtTlsPocket.lastError() != "", "lastError carries a reason string");
+    RtTlsPocket.closeFd(fd);
+    child.kill(15);
+    child.wait();
+}
+
+test fn tlsReadOnClosedReturnsErr(): Void {
+    let port = 19435;
+    let dir = tlsScratchDir(port);
+    let child = tlsStartServer(dir, port);
+    assert(tlsWaitReady(port), "server is listening");
+    RtTlsPocket.useCaFile(dir + "/cert.pem");
+    let fd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    assert(fd >= 0, "tcp connect to loopback");
+    let h = RtTlsPocket.tlsClientConnect(fd, "localhost");
+    assert(h != 0, "tls handshake succeeds");
+    let msg = "close-read-probe\n";
+    let wbuf = RtTlsPocket.cString(msg);
+    let wn = RtTlsPocket.tlsWrite(h, wbuf, msg.length());
+    assert(wn == msg.length(), "write returns the byte count");
+    let rbuf = RtTlsPocket.allocBuf(128);
+    let rn = RtTlsPocket.tlsRead(h, rbuf, 128);
+    assert(rn == msg.length(), "first read returns the echo");
+    let rn2 = RtTlsPocket.tlsRead(h, rbuf, 128);
+    assert(rn2 < 0, "read on the closed connection is an Err, not a crash");
+    assert(rn2 == RtTlsPocket.eof(), "clean EOF (ZERO_RETURN), got " + rn2.toString());
+    RtTlsPocket.freeBuf(wbuf);
+    RtTlsPocket.freeBuf(rbuf);
+    RtTlsPocket.tlsClose(h);
+    child.kill(15);
+    child.wait();
+}
+
+test fn tlsErrKindMapping(): Void {
+    assert(RtTlsPocket.wantRead() == -2, "WANT_READ maps to -2");
+    assert(RtTlsPocket.wantWrite() == -3, "WANT_WRITE maps to -3");
+    assert(RtTlsPocket.syscallErr() == -5, "SYSCALL maps to -5");
+    assert(RtTlsPocket.eof() == -6, "ZERO_RETURN maps to -6");
+    assert(RtTlsPocket.otherErr() == -1, "other maps to -1");
+}
