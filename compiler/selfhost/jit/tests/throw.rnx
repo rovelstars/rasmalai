@@ -1,0 +1,67 @@
+import { OS } from "@std/os";
+import {
+    checkedSuccessModule,
+    moduleSymbols,
+    objectThrowCaughtModule,
+    runModuleFunction,
+    runModuleTop,
+    throwCaughtModule,
+    throwCatchBindingModule,
+    throwTwoFramesModule,
+    uncaughtThrowModule
+} from "./module_cases";
+
+test fn checkedThrowCaughtInFunction() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // boom(5) throws an i64 payload (rnx_int_to_str); Main makes a checked call
+    // and catches it in-function, returning the catch marker 99.
+    assert(runModuleFunction(throwCaughtModule(), 1, [], moduleSymbols(true)) == 99, "caught throw returns catch marker");
+}
+
+test fn checkedCallSuccessPath() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // maybe(7) does not throw; BrErr takes an empty pending slot and falls
+    // through to the next block, so Main returns the call result 7.
+    assert(runModuleFunction(checkedSuccessModule(), 1, [], moduleSymbols(true)) == 7, "checked call success returns result");
+}
+
+test fn throwThroughTwoFramesCaughtAtTop() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // inner throws, middle catches the error and rethrows it via Throw-of-error,
+    // and Main catches the rethrow: 77.
+    assert(runModuleFunction(throwTwoFramesModule(), 2, [], moduleSymbols(true)) == 77, "throw through two frames caught at top");
+}
+
+test fn objectThrowCaughtAndReleased() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // boom allocates an Err object and throws it tagged (obj|1); Main catches it,
+    // releases the bound object error through rnx_error_release, and returns 5.
+    assert(runModuleFunction(objectThrowCaughtModule(), 1, [], moduleSymbols(true)) == 5, "object throw caught and released");
+}
+
+test fn uncaughtThrowSurfacesExitOne() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // Main rethrows a Str payload uncaught; the top-level entry takes the pending
+    // error, reports it, and yields exit 1 like the AOT driver.
+    assert(runModuleTop(uncaughtThrowModule(), 1, [], moduleSymbols(true)) == 1, "uncaught throw yields exit 1");
+}
+
+test fn throwCatchBindingBindsAndJumps() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    // direct throws a Str payload caught by an in-function CatchBinding (not a
+    // checked call): the error binds to a local, control jumps to the catch block,
+    // which releases the binding and returns 20.
+    assert(runModuleFunction(throwCatchBindingModule(), 1, [], moduleSymbols(true)) == 20, "catch binding binds and jumps");
+}

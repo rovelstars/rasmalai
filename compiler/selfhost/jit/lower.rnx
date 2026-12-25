@@ -2,6 +2,7 @@ import { Map } from "@std/collections";
 import {
     ArithOp,
     CallData,
+    CatchBinding,
     ClassDesc,
     CmpOp,
     ConvertKind,
@@ -151,6 +152,13 @@ fn stencilModuleIssues(module: Module, symbols: Map<String, Int>): Array<Stencil
     return errors;
 }
 
+// JIT module class ids are offset away from zero so they never collide with the
+// host process's own rnx class ids in the global type-name registry. The JIT runs
+// inside the rnx host, which has already registered its std-lib and library class
+// ids; without the offset a module class note_type is a no-op and an uncaught
+// object reports the host's name for that id instead of the module's.
+const __JIT_CLASS_BASE: Int = 0x100000;
+
 fn __word(ty: LirType): Bool {
     switch ty {
         case.I64: return true;
@@ -176,6 +184,13 @@ fn __wordShape(ty: LirType): Bool {
 fn __float(ty: LirType): Bool {
     switch ty {
         case.F64(_): return true;
+        default: return false;
+    }
+}
+
+fn __f32(ty: LirType): Bool {
+    switch ty {
+        case.F32(_): return true;
         default: return false;
     }
 }
@@ -222,6 +237,7 @@ class __StencilLower {
     let moduleMode: Bool;
     let needTrap: Bool;
     let owns: Array<Bool>;
+    let passed: Array<Bool>;
 
     init(f: Function, module: Module, symbols: Map<String, Int>, pool: __LiteralPool, moduleMode: Bool) {
         this.f = f;
@@ -518,6 +534,14 @@ class __StencilLower {
             this.putConstant(id, 0);
             return result;
         }
+        if lirTypeEq(ty, LirType.Error) {
+            // A catch binding holds a tagged error value (obj|1 or Str); the
+            // runtime dispatches the release by the tag bit.
+            this.load(id, 7);
+            let result = this.runtimeCall("rnx_error_release", "Release", -1);
+            this.putConstant(id, 0);
+            return result;
+        }
         let name = objNameOf(ty);
         let classId = this.module.classIndex.get(name);
         if name == "" || classId == null || (classId as Int) < 0 || (classId as Int) >= this.module.classes.length() {
@@ -542,6 +566,30 @@ class __StencilLower {
         this.putConstant(id, 0);
         this.owns[id] = false;
         return result;
+    }
+
+    // A terminal's exit cleanup releases owned object locals and clears their
+    // ownership bits. Blocks are lowered as independent paths that only one
+    // runs at runtime, so a sibling block's terminal must still see the
+    // ownership state its own path holds. Snapshot the bits before the cleanup
+    // loop and restore them after, so each terminal emits its releases without
+    // the first-lowered one clearing the bits a later sibling reads.
+    fn __ownsSnapshot(): Array<Bool> {
+        let snap: Array<Bool> = [];
+        let si = 0;
+        while si < this.owns.length() {
+            snap.push(this.owns[si]);
+            si = si + 1;
+        }
+        return snap;
+    }
+
+    fn __ownsRestore(snap: Array<Bool>): Void {
+        let ri = 0;
+        while ri < this.owns.length() && ri < snap.length() {
+            this.owns[ri] = snap[ri];
+            ri = ri + 1;
+        }
     }
 
     // Field store for one class field: scalar fields store plainly after the
@@ -733,6 +781,12 @@ class __StencilLower {
                 this.load(id, 0);
                 this.emit(StencilOp.StoreStackRax, [(gp - 6) * 8]);
             }
+            // An object argument handed to a callee escapes with it if the call
+            // throws: a Throw exit of this frame leaks such locals instead of
+            // releasing them (the reference is in flight to the throwing frame).
+            if this.__isObj(id) {
+                this.passed[id] = true;
+            }
             gp = gp + 1;
             i = i + 1;
         }
@@ -750,9 +804,10 @@ class __StencilLower {
     }
 
     fn call(cd: CallData): String {
-        if cd.err != null || cd.errSentinel >= 0 {
-            return "Call.Error";
-        }
+        // A checked call (err sentinel set) emits like a plain call: the callee
+        // sets the global pending error and zeroes its result register on the
+        // throw path, so dst receives 0 there. The following BrErr terminator
+        // takes the pending error and routes to the catch or fallthrough block.
         switch cd.target {
             case.Builtin(name): return this.builtin(cd, name);
             case.Foreign(lib, sym): return this.foreign(cd, lib, sym);
@@ -823,6 +878,7 @@ class __StencilLower {
                 return "ObjNew.Type";
             }
             let desc = this.module.classes[klass];
+            let classId = klass + 1 + __JIT_CLASS_BASE;
             this.emit(StencilOp.ArgRdiI64, [size]);
             this.emit(StencilOp.ArgRsiI32, [8]);
             let alloc = this.runtimeCall("rnx_alloc", "ObjNew", dst);
@@ -831,15 +887,17 @@ class __StencilLower {
             }
             this.emit(StencilOp.StoreRaxI32, [0, 1]);
             this.emit(StencilOp.StoreRaxI32, [4, 0]);
-            this.emit(StencilOp.ConstI64, [klass + 1]);
+            this.emit(StencilOp.ConstI64, [classId]);
             this.emit(StencilOp.StoreR10Disp32, [8]);
             let o = 16;
             while o < size {
                 this.emit(StencilOp.StoreRaxI32, [o, 0]);
                 o = o + 8;
             }
-            this.emit(StencilOp.ArgRdiI32, [klass + 1]);
-            this.emit(StencilOp.LiteralAddressRax, [this.literals.intern(desc.name).offset]);
+            this.emit(StencilOp.ArgRdiI32, [classId]);
+            // native_str reads a str header (length at +16, payload at +32), so
+            // the class name is passed as the header-shaped literal pointer.
+            this.emit(StencilOp.LiteralAddressHeaderRax, [this.literals.intern(desc.name).offset]);
             this.emit(StencilOp.ArgRsiRax, []);
             let noted = this.runtimeCall("rnx_note_type", "ObjNew", -1);
             if noted != "" {
@@ -861,8 +919,8 @@ class __StencilLower {
             if tracked != "" {
                 return tracked;
             }
-            this.emit(StencilOp.ArgRdiI32, [klass + 1]);
-            this.emit(StencilOp.LiteralAddressRax, [this.literals.intern(this.fieldDescText(desc)).offset]);
+            this.emit(StencilOp.ArgRdiI32, [classId]);
+            this.emit(StencilOp.LiteralAddressHeaderRax, [this.literals.intern(this.fieldDescText(desc)).offset]);
             this.emit(StencilOp.ArgRsiRax, []);
             let fields = this.runtimeCall("rnx_note_fields", "ObjNew", -1);
             if fields != "" {
@@ -1021,6 +1079,68 @@ class __StencilLower {
         }
     }
 
+    // Convert a throw payload into rax as the native error-slot value: a Str
+    // pointer for Str/int/uint/bool/float payloads, or a tagged object pointer
+    // (obj|1) for object and error payloads. The tag bit lets rnx_error_release
+    // and rnx_report_uncaught dispatch object errors by class and Str errors by
+    // bytes; 8-aligned Str pointers carry bit 0 = 0 naturally.
+    fn throwPayload(src: Int): String {
+        let ty = this.local(src);
+        if lirTypeEq(ty, LirType.Str) {
+            this.load(src, 7);
+            let kept = this.runtimeCall("rnx_retain", "Throw", -1);
+            if kept != "" {
+                return kept;
+            }
+            this.load(src, 0);
+            return "";
+        }
+        if lirTypeEq(ty, LirType.Error) {
+            // The slot holds a tagged value; untag rdi for the retain (a no-op
+            // on an 8-aligned Str) and keep the tag in rax.
+            this.load(src, 7);
+            this.emit(StencilOp.AndRdiI8, [-2]);
+            let kept = this.runtimeCall("rnx_retain", "Throw", -1);
+            if kept != "" {
+                return kept;
+            }
+            this.load(src, 0);
+            return "";
+        }
+        if objNameOf(ty) != "" {
+            this.load(src, 7);
+            let kept = this.runtimeCall("rnx_retain", "Throw", -1);
+            if kept != "" {
+                return kept;
+            }
+            this.load(src, 0);
+            this.emit(StencilOp.OrRaxI8, [1]);
+            return "";
+        }
+        if lirTypeEq(ty, LirType.I64) || lirTypeEq(ty, LirType.I8) {
+            this.load(src, 7);
+            return this.runtimeCall("rnx_int_to_str", "Throw", -1);
+        }
+        if lirTypeEq(ty, LirType.U64) {
+            this.load(src, 7);
+            return this.runtimeCall("rnx_uint_to_str", "Throw", -1);
+        }
+        if lirTypeEq(ty, LirType.Bool) {
+            this.load(src, 7);
+            return this.runtimeCall("rnx_bool_to_str", "Throw", -1);
+        }
+        if __float(ty) {
+            this.load(src, 7);
+            return this.runtimeCall("rnx_float_to_str", "Throw", -1);
+        }
+        if __f32(ty) {
+            // F32 needs the xmm0 argument lane (movd xmm0, eax); the raw-word
+            // path has no xmm0 stencil, so this shape is not lowered yet.
+            return "Throw.Float32";
+        }
+        return "Throw.Payload";
+    }
+
     fn terminator(term: Terminator): String {
         switch term {
             case.Ret(values):
@@ -1032,6 +1152,7 @@ class __StencilLower {
             // Drop object locals that still own a reference at function exit;
             // the returned slot's reference transfers to the caller, so it is
             // not dropped here.
+            let snap = this.__ownsSnapshot();
             let li = 0;
             while li < this.f.locals.length() {
                 if li != retLocal && this.__isObj(li) && this.owns[li] {
@@ -1043,6 +1164,7 @@ class __StencilLower {
                 }
                 li = li + 1;
             }
+            this.__ownsRestore(snap);
             if values.length() == 0 && lirTypeEq(this.f.ret, LirType.Void) {
                 this.emit(StencilOp.ConstI32, [0]);
             } else if retLocal >= 0 {
@@ -1073,6 +1195,93 @@ class __StencilLower {
             this.branch(StencilOp.BrIfNotEqual, yes);
             this.branch(StencilOp.Br, no);
             return "";
+            case.Throw(_, src, catchBind):
+            let payload = this.throwPayload(src);
+            if payload != "" {
+                return payload;
+            }
+            if catchBind != null {
+                let cb = catchBind as CatchBinding;
+                if cb.depth > 0 {
+                    // Defers run during unwind via rnx_defer_len/pop; JIT defer
+                    // lowering is a separate form.
+                    return "Throw.Defer";
+                }
+                // The error value binds to the catch local and control jumps to
+                // the catch block; no exit cleanup runs on this path.
+                this.store(cb.local);
+                this.branch(StencilOp.Br, cb.bb);
+                return "";
+            }
+            // Function-level throw exit. Rethrowing a caught error (an Error-typed
+            // source) abandons the frame with every owned object local: the error
+            // propagates up and the locals leak with it. A fresh throw releases the
+            // owned locals that were not handed to a callee; locals passed as call
+            // arguments are in flight to the throwing frame and leak. The payload is
+            // parked in a frame scratch slot one past the last local and reloaded
+            // into rdi for rnx_error_set.
+            let rethrow = lirTypeEq(this.local(src), LirType.Error);
+            let park = this.f.locals.length();
+            this.emit(StencilOp.StoreStackRax, [16 + park * 8]);
+            let snap = this.__ownsSnapshot();
+            let li = 0;
+            while li < this.f.locals.length() {
+                if !rethrow && this.__isObj(li) && this.owns[li] && !this.passed[li] {
+                    let form = this.release(li, false);
+                    if form != "" {
+                        return form;
+                    }
+                    this.owns[li] = false;
+                }
+                li = li + 1;
+            }
+            this.__ownsRestore(snap);
+            this.load(park, 7);
+            let set = this.runtimeCall("rnx_error_set", "Throw", -1);
+            if set != "" {
+                return set;
+            }
+            this.emit(StencilOp.ConstI32, [0]);
+            this.emit(StencilOp.DropCallStack, [this.frame]);
+            this.emit(StencilOp.Ret, []);
+            return "";
+            case.BrErr(_, err, catchBb, catchBind, nextBb, depth):
+            if depth > 0 {
+                return "BrErr.Defer";
+            }
+            // Take the pending error (read and clear) into rax, bind it to the
+            // catch local, then route: nonzero goes to the catch block, zero falls
+            // through. The err sentinel local is a marker only; the global pending
+            // slot is the channel.
+            let taken = this.runtimeCall("rnx_error_take", "BrErr", -1);
+            if taken != "" {
+                return taken;
+            }
+            this.store(catchBind);
+            this.emit(StencilOp.TestRax, []);
+            this.branch(StencilOp.BrIfNotEqual, catchBb);
+            this.branch(StencilOp.Br, nextBb);
+            return "";
+            case.Rethrow(_, catchBb, err, depth):
+            if depth > 0 {
+                return "Rethrow.Defer";
+            }
+            let errTy = this.local(err);
+            if !lirTypeEq(errTy, LirType.Error) && !lirTypeEq(errTy, LirType.Str)
+                && objNameOf(errTy) == "" {
+                return "Rethrow.Type";
+            }
+            // Forward the owned catch binding: retain it (untagged for the retain)
+            // and keep the tagged value in rax, then jump to the target block.
+            this.load(err, 7);
+            this.emit(StencilOp.AndRdiI8, [-2]);
+            let kept = this.runtimeCall("rnx_retain", "Rethrow", -1);
+            if kept != "" {
+                return kept;
+            }
+            this.load(err, 0);
+            this.branch(StencilOp.Br, catchBb);
+            return "";
             default: return __op_name(termDump(term));
         }
     }
@@ -1087,7 +1296,10 @@ class __StencilLower {
         if this.f.params.length() > 8 {
             this.error(-1, -1, "Function.ParamCount");
         }
-        if this.f.throwsFlag || this.f.naked || this.f.targetFeatures.length() != 0 {
+        // A throwing function shares the plain GP-register ABI: on the throw path
+        // it stores the payload in the global pending slot and returns a zeroed
+        // result. Only the naked and target-feature ABIs diverge.
+        if this.f.naked || this.f.targetFeatures.length() != 0 {
             this.error(-1, -1, "Function.Abi");
         }
         if this.f.locals.length() > 4096 || this.f.blocks.length() == 0 {
@@ -1104,9 +1316,11 @@ class __StencilLower {
         }
         this.paramShim();
         this.owns = [];
+        this.passed = [];
         let ol = 0;
         while ol < this.f.locals.length() {
             this.owns.push(false);
+            this.passed.push(false);
             ol = ol + 1;
         }
         let p = 0;

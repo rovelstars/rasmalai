@@ -4,6 +4,7 @@ import {
     Block,
     CallData,
     CallTarget,
+    CatchBinding,
     ClassDesc,
     CmpOp,
     ConvertKind,
@@ -30,13 +31,22 @@ fn __fn(name: String, params: Array<LirType>, ret: LirType, locals: Array<LirTyp
     return new Function(name, params, params, ret, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
 }
 
+// A throwing function: same ABI as a plain function, but its Throw terminator
+// stores the payload in the global pending error and returns a zeroed result.
+fn __fnT(name: String, params: Array<LirType>, ret: LirType, locals: Array<LirType>, blocks: Array<Block>): Function {
+    return new Function(name, params, params, ret, true, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
 fn moduleSymbols(execute: Bool): Map<String, Int> {
     let symbols = new Map<String, Int>();
     let names: Array<String> = ["rnx_alloc", "rnx_print_i64", "rnx_print_str", "rnx_retain", "rnx_release",
         "rnx_array_new", "rnx_array_push", "rnx_array_get", "rnx_release_array",
         "rnx_genref_create", "rnx_genref_get", "rnx_genref_invalidate",
         "rnx_panic", "rnx_note_type", "rnx_note_fields", "rnx_heap_track",
-        "rnx_release_str", "rnx_any_release", "rnx_any_retain"];
+        "rnx_release_str", "rnx_any_release", "rnx_any_retain",
+        "rnx_error_set", "rnx_error_take", "rnx_error_release", "rnx_report_uncaught",
+        "rnx_int_to_str", "rnx_uint_to_str", "rnx_bool_to_str",
+        "rnx_float_to_str", "rnx_float32_to_str"];
     let i = 0;
     while i < names.length() {
         let addr = 1;
@@ -55,6 +65,19 @@ fn runModuleFunction(module: Module, fnIndex: Int, args: Array<Int>, symbols: Ma
     assert(page.installProgram(new StencilProgram(program.code, program.data)).isOk(), "install module page");
     let value = unsafe {
         page.call(fnIndex, args).unwrap()
+    };
+    assert(page.close().isOk(), "close module page");
+    return value;
+}
+
+// Invoke fnIndex as a top-level entry: an uncaught throw is reported through the
+// pending-error slot and yields exit 1, matching the AOT driver.
+fn runModuleTop(module: Module, fnIndex: Int, args: Array<Int>, symbols: Map<String, Int>): Int {
+    let program = lowerStencilModule(module, symbols).unwrap();
+    let page = new ExecStencilModulePage(program.entries);
+    assert(page.installProgram(new StencilProgram(program.code, program.data)).isOk(), "install module page");
+    let value = unsafe {
+        page.callTop(fnIndex, args).unwrap()
     };
     assert(page.close().isOk(), "close module page");
     return value;
@@ -411,6 +434,152 @@ fn dynamicPrintModule(): Module {
                 Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [4, 3])),
                 Instr.Const(s, 3, Lit.Int(0))], Terminator.Ret([3]))]);
     let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// boom(n) throws its i64 argument (converted via rnx_int_to_str); Main makes a
+// checked call and catches it in-function, returning the catch marker 99.
+fn throwCaughtModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let boom = __fnT("boom", [i64], i64, [i64, i64], [
+        new Block([], Terminator.Throw(s, 0, null))]);
+    let main = __fn("Main", [], i64, [i64, i64, LirType.Error, LirType.Error], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(5)),
+            Instr.Call(CallData.withErr(s, [1], 2, CallTarget.Fn(0), [0]))],
+            Terminator.BrErr(s, 2, 1, 3, 2, 0)),
+        new Block([
+            Instr.Const(s, 1, Lit.Int(99))], Terminator.Ret([1])),
+        new Block([
+            Instr.Const(s, 1, Lit.Int(0))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(boom);
+    module.functions.push(main);
+    return module;
+}
+
+// maybe(n) throws only when n < 0; Main calls it with 7, so the checked call
+// succeeds and BrErr falls through to the next block, returning the result.
+fn checkedSuccessModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let maybe = __fnT("maybe", [i64], i64, [i64, i64, LirType.Bool], [
+        new Block([
+            Instr.Const(s, 1, Lit.Int(0)),
+            Instr.Cmp(s, CmpOp.Lt, NumKind.Int, 2, 0, 1)], Terminator.BrIf(s, 2, 1, 2)),
+        new Block([], Terminator.Throw(s, 0, null)),
+        new Block([], Terminator.Ret([0]))]);
+    let main = __fn("Main", [], i64, [i64, i64, LirType.Error, LirType.Error], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(7)),
+            Instr.Call(CallData.withErr(s, [1], 2, CallTarget.Fn(0), [0]))],
+            Terminator.BrErr(s, 2, 1, 3, 2, 0)),
+        new Block([
+            Instr.Const(s, 1, Lit.Int(99))], Terminator.Ret([1])),
+        new Block([], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(maybe);
+    module.functions.push(main);
+    return module;
+}
+
+// inner throws; middle catches it and rethrows the bound error; Main catches the
+// rethrow. Exercises a throw crossing two frames plus Throw-of-error rethrow.
+fn throwTwoFramesModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let inner = __fnT("inner", [i64], i64, [i64], [
+        new Block([], Terminator.Throw(s, 0, null))]);
+    let middle = __fnT("middle", [i64], i64, [i64, i64, LirType.Error, LirType.Error], [
+        new Block([
+            Instr.Call(CallData.withErr(s, [1], 2, CallTarget.Fn(0), [0]))],
+            Terminator.BrErr(s, 2, 1, 3, 2, 0)),
+        new Block([], Terminator.Throw(s, 3, null)),
+        new Block([], Terminator.Ret([1]))]);
+    let main = __fn("Main", [], i64, [i64, i64, LirType.Error, LirType.Error], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(13)),
+            Instr.Call(CallData.withErr(s, [1], 2, CallTarget.Fn(1), [0]))],
+            Terminator.BrErr(s, 2, 1, 3, 2, 0)),
+        new Block([
+            Instr.Const(s, 1, Lit.Int(77))], Terminator.Ret([1])),
+        new Block([], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(inner);
+    module.functions.push(middle);
+    module.functions.push(main);
+    return module;
+}
+
+// boom allocates an Err object and throws it (tagged obj|1); Main catches it,
+// releases the bound object error through rnx_error_release, and returns 5.
+fn objectThrowCaughtModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let fieldIndex = new Map<String, Int>();
+    let desc = new ClassDesc("Err", false, [], [], fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let boom = __fnT("boom", [], LirType.Void, [LirType.Obj("Err")], [
+        new Block([
+            Instr.ObjNew(s, 0, 0, 16)], Terminator.Throw(s, 0, null))]);
+    let main = __fn("Main", [], i64, [i64, LirType.Error, LirType.Error], [
+        new Block([
+            Instr.Call(CallData.withErr(s, [], 1, CallTarget.Fn(0), []))],
+            Terminator.BrErr(s, 1, 1, 2, 2, 0)),
+        new Block([
+            Instr.Release(s, 2, false),
+            Instr.Const(s, 0, Lit.Int(5))], Terminator.Ret([0])),
+        new Block([
+            Instr.Const(s, 0, Lit.Int(0))], Terminator.Ret([0]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Err", 0);
+    module.functions.push(boom);
+    module.functions.push(main);
+    return module;
+}
+
+// bang throws a Str payload and Main rethrows it uncaught; the top-level entry
+// surfaces it through the pending slot, so callTop reports and yields exit 1.
+fn uncaughtThrowModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let bang = __fnT("bang", [], LirType.Void, [LirType.Str], [
+        new Block([
+            Instr.Const(s, 0, Lit.Str("bang"))], Terminator.Throw(s, 0, null))]);
+    let main = __fn("Main", [], i64, [LirType.Error, LirType.Error, i64], [
+        new Block([
+            Instr.Call(CallData.withErr(s, [], 0, CallTarget.Fn(0), []))],
+            Terminator.BrErr(s, 0, 1, 1, 2, 0)),
+        new Block([], Terminator.Throw(s, 1, null)),
+        new Block([
+            Instr.Const(s, 2, Lit.Int(0))], Terminator.Ret([2]))]);
+    let module = new Module();
+    module.functions.push(bang);
+    module.functions.push(main);
+    return module;
+}
+
+// direct throws a Str payload caught by an in-function CatchBinding (not a
+// checked call): the error binds to a local and control jumps to the catch block,
+// which releases the binding and returns 20.
+fn throwCatchBindingModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let direct = __fnT("direct", [], i64, [LirType.Str, LirType.Error, i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Str("local"))],
+            Terminator.Throw(s, 0, new CatchBinding(1, 1, 0))),
+        new Block([
+            Instr.Release(s, 1, false),
+            Instr.Const(s, 2, Lit.Int(20))], Terminator.Ret([2]))]);
+    let main = __fn("Main", [], i64, [i64], [
+        new Block([
+            Instr.Call(new CallData(s, [0], null, CallTarget.Fn(0), []))],
+            Terminator.Ret([0]))]);
+    let module = new Module();
+    module.functions.push(direct);
     module.functions.push(main);
     return module;
 }

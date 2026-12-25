@@ -34,8 +34,15 @@ test fn literalPoolDeduplicatesAndHasDeterministicRipFixups() {
     let m = new Module();
     let first = lowerStencilFunction(f, m, symbols).unwrap();
     let second = lowerStencilFunction(f, m, symbols).unwrap();
-    assert(first.data.length() == 5, "empty and UTF-8 literal once each");
-    assert(first.data[0] == 0 && first.data[1] == 206 && first.data[2] == 187 && first.data[3] == 10 && first.data[4] == 0, "first-use layout");
+    // Each literal carries a 32-byte str header (IMMORTAL refcount at 0, length
+    // at 16, payload at 32). The empty literal is 33 bytes (header + no payload +
+    // terminator); the UTF-8 literal is 36 bytes (header + 3 payload bytes +
+    // terminator). Dedup leaves exactly two literals: 69 bytes total.
+    assert(first.data.length() == 69, "empty and UTF-8 literal once each, header-shaped");
+    assert(first.data[0] == 0xff && first.data[1] == 0xff && first.data[2] == 0xff && first.data[3] == 0xff, "IMMORTAL refcount heads the empty literal");
+    assert(first.data[16] == 0 && first.data[17] == 0 && first.data[18] == 0 && first.data[19] == 0, "empty literal length is zero");
+    assert(first.data[33] == 0xff && first.data[49] == 3 && first.data[50] == 0, "UTF-8 literal carries an IMMORTAL header and length 3");
+    assert(first.data[65] == 206 && first.data[66] == 187 && first.data[67] == 10 && first.data[68] == 0, "UTF-8 payload follows its header");
     let a = composeStencilProgramAt(first, 0x1000).unwrap();
     let b = composeStencilProgramAt(second, 0x9000).unwrap();
     assert(a.length() == b.length(), "deterministic image size");

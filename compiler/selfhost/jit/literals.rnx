@@ -56,10 +56,37 @@ class __LiteralPool {
             return existing as __LiteralEntry;
         }
         let bytes = ByteBuffer.fromString(text);
-        let entry = new __LiteralEntry(this.data.length(), bytes.length());
+        let len = bytes.length();
+        // Each literal carries a 32-byte str header so a Str local is a real
+        // header-shaped pointer: IMMORTAL refcount (u32) at 0 makes retain and
+        // release no-ops on a pool literal (the sealed R+X page never takes a
+        // refcount write), the length (u64) at 16 feeds str_bytes, and the
+        // payload starts at 32. The entry offset points at the payload, so the
+        // +32 header skip and the raw C-string uses both still land correctly.
+        let header = this.data.length();
+        let entry = new __LiteralEntry(header + 32, len);
         this.entries.set(text, entry);
+        this.data.push(0xff);
+        this.data.push(0xff);
+        this.data.push(0xff);
+        this.data.push(0xff);
+        let pad = 0;
+        while pad < 12 {
+            this.data.push(0);
+            pad = pad + 1;
+        }
+        let shift = 0;
+        while shift < 8 {
+            this.data.push((len >> (shift * 8)) & 255);
+            shift = shift + 1;
+        }
+        let tail = 0;
+        while tail < 8 {
+            this.data.push(0);
+            tail = tail + 1;
+        }
         let i = 0;
-        while i < bytes.length() {
+        while i < len {
             this.data.push(bytes.readUInt8(i));
             i = i + 1;
         }

@@ -20,6 +20,11 @@ import {
     stencilProgramSize
 } from "./patch";
 
+import {
+    fn rnx_error_take(): Int,
+    fn rnx_report_uncaught(w: Int): Int
+} from native "c";
+
 // Dispatch through the substrate closure registry with plain u64 arguments:
 // a zero-capture-free box carrying the arguments as captures dispatches the
 // registered entry through invoke0, whose closure_call transmutes the entry
@@ -244,6 +249,25 @@ export class ExecStencilModulePage {
             return Result.Err("no such module function");
         }
         return Result.Ok(__invokeMany(this.__addr + this.__entries[fnIndex], this.__fids[fnIndex], args));
+    }
+
+    // Invoke fnIndex as a top-level entry and surface an uncaught throw the way
+    // the AOT driver does. The entry sets the global pending error and returns a
+    // zeroed result when it throws without a catch; after the invoke, take the
+    // pending error and, if set, report it (stderr "Uncaught exception: X") and
+    // yield exit 1. A caught-or-clean run leaves pending empty and yields the
+    // entry's return value.
+    unsafe fn callTop(fnIndex: Int, args: Array<Int>): Result<Int, String> {
+        let result = this.call(fnIndex, args);
+        switch result {
+            case.Err(message): return Result.Err(message);
+            case.Ok(value):
+            let pending = rnx_error_take();
+            if pending == 0 {
+                return Result.Ok(value);
+            }
+            return Result.Ok(rnx_report_uncaught(pending));
+        }
     }
 
     fn close(): Result<Int, String> {
