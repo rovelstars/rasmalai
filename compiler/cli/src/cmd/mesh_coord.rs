@@ -1392,8 +1392,8 @@ fn connect_node(seen: &SeenNode, token: Option<&str>, insecure: bool) -> Result<
         .map_err(|e| e.to_string())?
         .next()
         .ok_or_else(|| "unresolvable node address".to_string())?;
-    let sock =
-        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect {addr}: {e}"))?;
     sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
     sock.set_write_timeout(Some(Duration::from_secs(5))).ok();
     let mut conn: Conn = if insecure {
@@ -1426,8 +1426,8 @@ fn connect_node(seen: &SeenNode, token: Option<&str>, insecure: bool) -> Result<
         },
         &[],
     )
-    .map_err(|e| e.to_string())?;
-    let (frame, _) = read_frame(&mut conn).map_err(|e| e.to_string())?;
+    .map_err(|e| format!("hello write: {e}"))?;
+    let (frame, _) = read_frame(&mut conn).map_err(|e| format!("hello read: {e}"))?;
     match frame {
         Frame::HelloAck { .. } => Ok(conn),
         Frame::Error { message } => Err(message),
@@ -2036,7 +2036,9 @@ fn negotiate(
         .map_err(|e| DispatchError::hard(e.to_string()))
         .and_then(|()| read_frame(&mut conn).map_err(|e| DispatchError::hard(e.to_string())))
     {
-        Ok((Frame::HaveAck { missing }, _)) => missing,
+        Ok((Frame::HaveAck { missing }, _)) => {
+            missing
+        }
         Ok((Frame::Error { message }, _)) => return Err(DispatchError::hard(message)),
         Ok((other, _)) => return Err(DispatchError::hard(format!("unexpected frame {other:?}"))),
         Err(e) => return Err(e),
@@ -3166,6 +3168,204 @@ mod tests {
             assert_eq!(win.outputs[0].0, "shard-events");
             streams.push((job.shard_id, win.outputs.into_iter().next().unwrap().1));
         }
+        let frozen: Vec<(String, String)> = candidates
+            .iter()
+            .flat_map(|c| {
+                c.test_job
+                    .as_ref()
+                    .unwrap()
+                    .membership
+                    .iter()
+                    .map(|entry| {
+                        let (file, name) = entry.split_once("::").unwrap();
+                        (file.to_string(), name.to_string())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let merged = merge_shard_streams(&frozen, &streams).unwrap();
+        assert_eq!(merged.len(), 4);
+        assert_eq!(
+            merged.iter().filter(|r| r.status == cli::test_runner::Status::Pass).count(),
+            3,
+            "three passes"
+        );
+        assert_eq!(
+            merged.iter().filter(|r| r.status == cli::test_runner::Status::Fail).count(),
+            1,
+            "one failure"
+        );
+        assert!(
+            merged.iter().any(|r| r.name == "fail_one" && r.status == cli::test_runner::Status::Fail),
+            "fail_one is the failure"
+        );
+        assert!(merged.iter().any(|r| r.name == "serial_first"), "serial test ran");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_two_node_dispatch_via_real_daemon() {
+        // P2b Part 4 live proof: coordinator (this test binary) -> real
+        // `rnx node` daemon over loopback TCP/TLS. Discovery is real:
+        // `rnx node --probe --json` learns the daemon's port and cert
+        // fingerprint from UDP beacons; dispatch is the production
+        // `dispatch_test_shard` path (Frame::Run -> execute_test_job).
+        let rnx_bin = std::env::var("RNX_LIVE_RNX_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                // The unit-test exe runs from target/debug/build/.../out;
+                // walk up ancestors until an `rnx` binary sibling shows.
+                let exe = std::env::current_exe().expect("current exe");
+                for ancestor in exe.ancestors() {
+                    let candidate = ancestor.join("rnx");
+                    if candidate.is_file() && candidate != exe {
+                        return candidate;
+                    }
+                }
+                exe.parent().expect("exe dir").join("rnx")
+            });
+        let vendor_dir = std::env::current_dir()
+            .expect("cwd")
+            .parent()
+            .expect("compiler dir")
+            .parent()
+            .expect("workspace root")
+            .join("compiler/stdlib/src");
+        // Build the `rnx` binary fresh from current sources: its
+        // toolchain fingerprint is a build-time source hash, so a stale
+        // binary would advertise a different toolchain_digest than the
+        // coordinator's and fail the hard filter.
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let build_status = std::process::Command::new(&cargo)
+            .args(["build", "-p", "cli", "--bin", "rnx", "--quiet"])
+            .env("RNX_VENDOR_DIR", &vendor_dir)
+            .status()
+            .expect("cargo build rnx");
+        assert!(build_status.success(), "cargo build -p cli --bin rnx failed");
+        let log_path = std::env::temp_dir().join(format!("rnx-live-worker-{}.log", std::process::id()));
+        let log_file = std::fs::File::create(&log_path).expect("daemon log");
+        let mut child = std::process::Command::new(&rnx_bin)
+            .args([
+                "node",
+                "--listen",
+                "127.0.0.1:0",
+                "--storage",
+                "ram",
+                "--slots",
+                "2",
+                "--name",
+                "live-worker",
+            ])
+            .env("RNX_VENDOR_DIR", &vendor_dir)
+            .stdout(std::process::Stdio::from(log_file.try_clone().expect("log clone")))
+            .stderr(std::process::Stdio::from(log_file))
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn rnx node daemon {rnx_bin:?}: {e}"));
+        let mut seen: Option<SeenNode> = None;
+        for _ in 0..24 {
+            if let Ok(output) = std::process::Command::new(&rnx_bin)
+                .args(["node", "--probe", "--json", "--timeout-ms", "1500"])
+                .output()
+            {
+                if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                    if let Some(nodes) = doc.get("nodes").and_then(|n| n.as_array()) {
+                        if let Some(node) = nodes
+                            .iter()
+                            .find(|n| n.get("name").and_then(|v| v.as_str()) == Some("live-worker"))
+                            .or_else(|| nodes.first())
+                        {
+                            let get_u64 = |key: &str| node.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+                            let get_str = |key: &str| {
+                                node.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string()
+                            };
+                            let tcp_port = get_u64("tcp_port") as u16;
+                            let targets: Vec<String> = node
+                                .get("targets")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| arr.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
+                                .unwrap_or_default();
+                            seen = Some(SeenNode {
+                                beacon: Beacon {
+                                    proto: PROTO_VERSION,
+                                    node_id: get_str("node_id"),
+                                    name: get_str("name"),
+                                    tcp_port,
+                                    cert_fp: get_str("cert_fp"),
+                                    toolchain_digest: get_str("toolchain_digest"),
+                                    slots_total: get_u64("slots_total") as u32,
+                                    slots_free: get_u64("slots_free") as u32,
+                                    ram_free_mb: get_u64("ram_free_mb"),
+                                    reserved_ram_mb: get_u64("reserved_ram_mb"),
+                                    max_action_ram_mb: get_u64("max_action_ram_mb"),
+                                    cache_bytes: get_u64("cache_bytes"),
+                                    cache_chunks: get_u64("cache_chunks"),
+                                    host: get_str("host"),
+                                    targets,
+                                    storage: get_str("storage"),
+                                    ts_ms: get_u64("ts_ms"),
+                                    hmac: None,
+                                },
+                                addr: Some(SocketAddr::from(([127, 0, 0, 1], tcp_port))),
+                                last_seen_ms: 0,
+                                strikes: 0,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let Some(worker) = seen else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("live worker daemon never answered UDP discovery (log: {})", log_path.display());
+        };
+        assert!(!worker.beacon.cert_fp.is_empty(), "TLS cert fingerprint discovered");
+        set_vendor_dir();
+
+        let root = temp_root("tiny-live");
+        write_tiny_project(&root);
+        let candidates = plan_test_jobs(&root, &cli::mesh_proto::local_host_triple(), 2, "ci", 9500).unwrap();
+        assert_eq!(candidates.len(), 2, "two shards planned");
+        eprintln!(
+            "live worker: port={} cert_len={} ram_free={} reserved={} max_action={} slots_free={} toolchain={} targets={:?}",
+            worker.beacon.tcp_port,
+            worker.beacon.cert_fp.len(),
+            worker.beacon.ram_free_mb,
+            worker.beacon.reserved_ram_mb,
+            worker.beacon.max_action_ram_mb,
+            worker.beacon.slots_free,
+            worker.beacon.toolchain_digest,
+            worker.beacon.targets
+        );
+        let nodes = vec![worker.clone()];
+        let peers = Arc::new(DispatchPeers::default());
+        let mut history = load_shard_sizes(&root);
+        let mut streams: Vec<(u32, Vec<u8>)> = Vec::new();
+        for candidate in &candidates {
+            let (win, infra_retries) = dispatch_test_shard(
+                &nodes,
+                &Arc::new(candidate.clone()),
+                400,
+                &HashMap::new(),
+                INIT_BW_BYTES_PER_SEC,
+                None,
+                false,
+                peers.clone(),
+                &mut history,
+                &root,
+            )
+            .unwrap();
+            assert_eq!(infra_retries, 0);
+            assert_eq!(win.node.beacon.tcp_port, worker.beacon.tcp_port, "dispatched to the real daemon");
+            let job = candidate.test_job.as_ref().unwrap();
+            assert_eq!(win.outputs.len(), 1);
+            assert_eq!(win.outputs[0].0, "shard-events");
+            streams.push((job.shard_id, win.outputs.into_iter().next().unwrap().1));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
         let frozen: Vec<(String, String)> = candidates
             .iter()
             .flat_map(|c| {
