@@ -1357,6 +1357,14 @@ fn fnSigHash(module: Module, fi: Int): String {
     return hashHexOf(w);
 }
 
+// Stamps are deliberately excluded from the body digest. instrFlags is
+// derived from opIsPure per instruction and dce restamps it on entry when
+// absent or stale; localFacts is stamped by releaseOldSites and read by no
+// opt or codegen path (codegen plans ARC from the body directly). For a given
+// body, stamp-present and stamp-absent converge to identical optimized output
+// and identical codegen, so the digest ignores them. This lets the cache reuse
+// across the lir-dump path (stamps preserved) and the codegen-dump path
+// (stamps dropped) for the same body, with no spurious invalidation.
 fn fnBodyHash(f: Function): String {
     let w = new HashBytes();
     hU8(w, 4);

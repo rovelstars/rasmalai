@@ -26,8 +26,15 @@ import {
     moduleSalt,
     fnSigHash,
     fnBodyHash,
-    dumpModule
+    dumpModule,
+    lowerModule,
+    optimizeLirParallel,
+    FLAG_PURE,
+    LOCAL_FRESH_BIT,
+    LOCAL_NOESCAPE_BIT,
+    OWN_NULL
 } from "../lib";
+import { parseModule } from "../../parser/lib";
 import { Map } from "@std/collections";
 import { Env } from "@std/env";
 import fs from "@std/fs";
@@ -246,6 +253,73 @@ test fn legacyCombinedHashPinned() {
     assert(fnHash(hashOneFn()) == "0e4f33ea20df73faeb231cf90e6556cf395ecf686755eac898332b08a1f613ad", "one_fn pin");
     assert(fnHash(hashKitchen().functions[0]) == "0d6dfe7e6326736d292c2702e7112cac0e69b9a1656bf35ce655cab3139f3015", "kitchen pin");
     assert(moduleSalt(hashTwoFnModule()) == "a18ffeb0ac6eb7f91dbaf14ed9a7b15086d2ff7641d8d48693a5a8c28304be12", "two_fn salt pin");
+}
+
+fn stampFlipFn(): Function {
+    let blocks: Array<Block> = [new Block([Instr.Const(Span(1, 2), 0, Lit.Int(7))], Terminator.Ret([0]))];
+    return new Function("Main", [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.I64], blocks);
+}
+
+test fn stampFlipDoesNotMoveDigests() {
+    let a = stampFlipFn();
+    let b = stampFlipFn();
+    a.instrFlags = [FLAG_PURE];
+    b.instrFlags = [0];
+    a.localFacts = [LOCAL_FRESH_BIT + LOCAL_NOESCAPE_BIT + OWN_NULL];
+    assert(fnBodyHash(a) == fnBodyHash(b), "body digest ignores instrFlags and localFacts");
+    assert(fnSigHash(oneFnModule(a), 0) == fnSigHash(oneFnModule(b), 0), "sig digest ignores stamps");
+    assert(fnHash(a) == fnHash(b), "legacy fnHash ignores stamps");
+}
+
+test fn localFactsAbsentPresentBodyEqual() {
+    let a = stampFlipFn();
+    let b = stampFlipFn();
+    assert(a.localFacts.length() == 0, "a starts unstamped");
+    b.localFacts = [OWN_NULL + LOCAL_NOESCAPE_BIT];
+    assert(b.localFacts.length() > 0, "b is stamped");
+    assert(fnBodyHash(a) == fnBodyHash(b), "absent vs present localFacts hash identically");
+}
+
+test fn sigHashInsensitiveToStampFlips() {
+    let a = stampFlipFn();
+    let b = stampFlipFn();
+    a.instrFlags = [FLAG_PURE, FLAG_PURE];
+    a.localFacts = [LOCAL_NOESCAPE_BIT];
+    b.instrFlags = [0, 0];
+    b.localFacts = [OWN_NULL + LOCAL_FRESH_BIT + LOCAL_NOESCAPE_BIT];
+    assert(fnSigHash(oneFnModule(a), 0) == fnSigHash(oneFnModule(b), 0), "sig digest invariant to stamp flips");
+    assert(fnBodyHash(a) == fnBodyHash(b), "body digest invariant to stamp flips");
+}
+
+fn parHashLowerSrc(src: String): Module {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        assert(!res.hasErr, "lower clean");
+        return res.module;
+        case.Err(d):
+        assert(false, "parse clean");
+        pass;
+    }
+    pass;
+    return new Module();
+}
+
+test fn stampedVsUnstampedOptimizeIdenticalDump() {
+    let src = "fn Main(n: Int): Int \{\n    let s = 0;\n    let i = 0;\n    while i < n \{\n        s = s + i * i;\n        i = i + 1;\n    }\n    return s;\n}\n";
+    let modA = parHashLowerSrc(src);
+    optimizeLirParallel(modA, 1, "Main", 1);
+    let dumpA = dumpModule(modA);
+    let modSeed = parHashLowerSrc(src);
+    optimizeLirParallel(modSeed, 1, "Main", 1);
+    let modC = parHashLowerSrc(src);
+    modC.functions[0].localFacts = modSeed.functions[0].localFacts;
+    modC.functions[0].instrFlags = modSeed.functions[0].instrFlags;
+    assert(modC.functions[0].localFacts.length() > 0, "modC enters optimize pre-stamped");
+    optimizeLirParallel(modC, 1, "Main", 1);
+    let dumpC = dumpModule(modC);
+    assert(dumpA == dumpC, "stamped entry converges to unstamped entry");
 }
 
 test fn hashDumpEvidence() {
