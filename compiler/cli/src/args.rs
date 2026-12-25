@@ -89,6 +89,7 @@ impl Mode {
             | Command::Permissions { .. }
             | Command::Completions { .. }
             | Command::Node { .. }
+            | Command::Lower { .. }
             | Command::Mcp => Mode::Run,
         }
     }
@@ -168,6 +169,23 @@ pub struct Cli {
 pub enum Command {
     /// Start an interactive JIT shell
     Repl,
+    /// Lower a source file to versioned LIR text
+    Lower {
+        /// Input .rnx source file
+        input: PathBuf,
+        /// Output .lir file path
+        #[arg(short = 'o', long = "out", value_name = "OUT")]
+        out: PathBuf,
+        /// Target triple override (e.g. x86_64-unknown-linux-gnu)
+        #[arg(long)]
+        target: Option<String>,
+        /// Optimization level (0, 1, 2, or 3)
+        #[arg(short = 'O', long = "opt-level", default_value = "1")]
+        opt_level: String,
+        /// Entry function name
+        #[arg(long, default_value = "Main")]
+        entry: String,
+    },
     /// Run with hot reload: watch sources, swap function bodies without restart
     Dev {
         /// Target entry file (defaults to current directory)

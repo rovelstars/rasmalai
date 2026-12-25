@@ -470,6 +470,9 @@ pub(super) fn target_selection_input(
             let path = paths.first().map(std::path::PathBuf::as_path);
             Some((project_root_for_path(path), None))
         }
+        cli::args::Command::Lower { input, target, .. } => {
+            Some((project_root_for_path(Some(input.as_path())), target.clone()))
+        }
         cli::args::Command::Lock { target: Some(target), .. } => {
             Some((project_root_for_path(None), Some(target.clone())))
         }
@@ -598,6 +601,7 @@ mod node;
 mod outdated;
 mod lint;
 mod lock;
+mod lower;
 mod lsp;
 pub(super) mod mesh_coord;
 #[cfg(feature = "mcp")]
@@ -647,6 +651,7 @@ use self::fmt::run_fmt;
 use self::init::run_init;
 use self::lint::run_lint;
 use self::lock::run_lock;
+use self::lower::run_lower;
 use self::lsp::run_lsp;
 #[cfg(feature = "mcp")]
 use self::mcp::run_mcp;
@@ -717,6 +722,15 @@ pub(super) fn dispatch(
                 expand_macros,
             } => {
                 run_check(paths, package, json, expand_macros, verbose, quiet);
+            }
+            cli::args::Command::Lower {
+                input,
+                out,
+                target,
+                opt_level,
+                entry,
+            } => {
+                run_lower(input, out, target, opt_level, entry, verbose, quiet);
             }
             cli::args::Command::Run {
                 path,

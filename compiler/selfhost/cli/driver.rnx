@@ -50,6 +50,7 @@ import {
     noProjectOutcome,
     resolveNoProject
 } from "./commands";
+import { runLower } from "./lower_verb";
 import {
     runCheck,
     runDoc,
@@ -688,6 +689,13 @@ fn runCli(input: CliInput): CliOutcome {
         outcome = emitHostRequest(input, new HostRequest("spawn", "check --expand-macros", ["expand-macros=true"]));
     } else if path == "check" {
         outcome = runCheck(parsed, input.cwd, verbose, quiet);
+    } else if path == "lower" {
+        let outPath = optVal(parsed, "out");
+        if isProtectedDestination(outPath, input.cwd) {
+            outcome = new CliOutcome(1, "", "error[S301]: refusing to write protected destination `" + outPath + "`\n");
+        } else {
+            outcome = runLower(parsed, input.cwd, input.targetTriple, verbose, quiet);
+        }
     } else if path == "doc" && hostMode(input) {
         outcome = emitHostRequest(input, new HostRequest("doc", "doc", planLines(parsed, leaf)));
     } else if path == "doc" {

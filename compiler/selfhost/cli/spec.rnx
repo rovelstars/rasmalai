@@ -588,6 +588,15 @@ fn spec_node(): CmdSpec {
         new OptSpec("insecure", "insecure", "", "", 0, "Serve plaintext TCP instead of TLS. Explicit opt-out: the connection carries build inputs and outputs with no encryption", false, false, false, "", "", "", "", "", "", "", [], "", false),], [], [], 0);
 }
 
+fn spec_lower(): CmdSpec {
+    return new CmdSpec("lower", "lower", "Lower a source file to versioned LIR text", [
+        new OptSpec("out", "out", "o", "OUT", 1, "Output .lir file path", false, false, true, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("target", "target", "", "TARGET", 1, "Target triple override (e.g. x86_64-unknown-linux-gnu)", false, false, false, "", "", "", "", "", "", "", [], "", false),
+        new OptSpec("opt_level", "opt-level", "O", "OPT_LEVEL", 1, "Optimization level (0, 1, 2, or 3)", false, false, false, "1", "", "", "", "", "", "", [], "", false),
+        new OptSpec("entry", "entry", "", "ENTRY", 1, "Entry function name", false, false, false, "Main", "", "", "", "", "", "", [], "", false),], [
+            new PosSpec("input", "IN", "Input .rnx source file", true, false, false, []),], [], 0);
+}
+
 fn rootCommands(): Array<CmdSpec> {
-    return[spec_repl(), spec_dev(), spec_build(), spec_check(), spec_run(), spec_explain(), spec_cpu_features(), spec_init(), spec_setup(), spec_lsp(), spec_lint(), spec_fmt(), spec_lock(), spec_update(), spec_fetch(), spec_install(), spec_x(), spec_download(), spec_watch(), spec_timings(), spec_outdated(), spec_doctor(), spec_doc(), spec_pack(), spec_unpack(), spec_publish(), spec_unpublish(), spec_vendor(), spec_audit(), spec_add(), spec_bench(), spec_test(), spec_target(), spec_sysroot(), spec_cache(), spec_clean(), spec_bindgen(), spec_task(), spec_bridge(), spec_permissions(), spec_completions(), spec_mcp(), spec_node()];
+    return[spec_repl(), spec_dev(), spec_build(), spec_check(), spec_run(), spec_explain(), spec_cpu_features(), spec_init(), spec_setup(), spec_lsp(), spec_lint(), spec_fmt(), spec_lock(), spec_update(), spec_fetch(), spec_install(), spec_x(), spec_download(), spec_watch(), spec_timings(), spec_outdated(), spec_doctor(), spec_doc(), spec_pack(), spec_unpack(), spec_publish(), spec_unpublish(), spec_vendor(), spec_audit(), spec_add(), spec_bench(), spec_test(), spec_target(), spec_sysroot(), spec_cache(), spec_clean(), spec_bindgen(), spec_task(), spec_bridge(), spec_permissions(), spec_completions(), spec_mcp(), spec_node(), spec_lower()];
 }

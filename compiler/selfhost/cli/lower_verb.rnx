@@ -1,0 +1,263 @@
+import fs from "@std/fs";
+import { Module as AstModule } from "../lexer/lib";
+import {
+    buildGraph,
+    resolveGraph,
+    ModuleGraph
+} from "../modules/lib";
+import {
+    expandSyntax,
+    expandComptime,
+    MacroOptions,
+    stripTarget,
+    currentTargetFacts,
+    desugarModule
+} from "../desugar/lib";
+import { check } from "../semantic/lib";
+import {
+    lowerModule,
+    optimizeLir,
+    verify,
+    dumpModule,
+    Module
+} from "../lir/lib";
+import {
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    ParsedArgs,
+    hasOpt,
+    optVal,
+    posFirst
+} from "./parse";
+import { CliOutcome } from "./seam";
+import {
+    displayPath,
+    optWithDefault
+} from "./commands";
+import { renderDiagText } from "./checkdoc";
+
+const DEFAULT_LOWER_TARGET: String = "x86_64-unknown-linux-gnu";
+const DEFAULT_LOWER_ENTRY: String = "Main";
+const DEFAULT_LOWER_OPT: String = "1";
+
+fn parentDirOf(p: String): String {
+    let idx = -1;
+    let i = 0;
+    while i < p.length() {
+        if p.charCodeAt(i) == 47 {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if idx > 0 {
+        return p.slice(0, idx);
+    }
+    return ".";
+}
+
+fn hasDiagError(diags: Array<Diagnostic>): Bool {
+    let i = 0;
+    while i < diags.length() {
+        if !diags[i].code.isWarning() {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn parseLowerOptLevel(text: String): Int {
+    if text == "0" {
+        return 0;
+    }
+    if text == "1" {
+        return 1;
+    }
+    if text == "2" {
+        return 2;
+    }
+    if text == "3" {
+        return 3;
+    }
+    return -1;
+}
+
+fn renderDiags(diags: Array<Diagnostic>, fallbackPath: String, cwd: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < diags.length() {
+        let d = diags[i];
+        let path = d.file != null? (d.file as String): fallbackPath;
+        let src = "";
+        let readRes = fs.readText(path);
+        if readRes.isOk() {
+            src = readRes.unwrap();
+        }
+        parts.push(renderDiagText(d, displayPath(path, cwd), src));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn stagedOutPath(outPath: String): String {
+    return outPath + ".tmp.rnx-lower";
+}
+
+fn writeLirAtomic(outPath: String, text: String): String {
+    let staged = stagedOutPath(outPath);
+    let w = fs.writeText(staged, text, .Overwrite);
+    if w.isErr() {
+        let _rm = fs.remove(staged);
+        return "error[E108]: cannot write output `" + outPath + "`\n";
+    }
+    let renamed = fs.rename(staged, outPath);
+    if renamed.isErr() {
+        let _rm2 = fs.remove(staged);
+        return "error[E108]: cannot publish output `" + outPath + "`\n";
+    }
+    return "";
+}
+
+// Accepted target triples, mirroring sysroot/core.rnx buildTargetTable.
+// The verb only lowers for the default host triple; other valid triples are
+// rejected loud until dumpModule/currentTargetFacts take a Target (named gap).
+fn acceptedLowerTargets(): Array<String> {
+    return [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+        "aarch64-unknown-none",
+        "wasm32-unknown-wasi",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-gnu",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "x86_64-unknown-none",
+        "x86_64-unknown-uefi",
+    ];
+}
+
+fn isAcceptedLowerTarget(triple: String): Bool {
+    let all = acceptedLowerTargets();
+    let i = 0;
+    while i < all.length() {
+        if all[i] == triple {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn resolveErrDiag(r: Result<AstModule, Diagnostic>): Diagnostic {
+    switch r {
+        case.Ok(_): return new Diagnostic(Code.E108, "module resolution failed");
+        case.Err(e): return e;
+    }
+}
+
+// Same in-process stage functions spawn.rnx:lowerEntryModule composes
+// (buildGraph -> resolveGraph -> expandSyntax -> expandComptime ->
+// stripTarget -> desugarModule -> check -> lowerModule -> optimizeLir ->
+// verify), but keeps the diagnostics instead of dropping them and takes the
+// caller's opt level. ATC-05: no parallel pipeline.
+fn runLowerPipeline(entryPath: String, entryName: String, optLevel: Int, cwd: String): CliOutcome {
+    let g = buildGraph(entryPath);
+    if hasDiagError(g.errors) || g.graph == null {
+        let msg = renderDiags(g.errors, entryPath, cwd);
+        if msg.length() == 0 {
+            msg = "error[E108]: cannot build module graph for `" + entryPath + "`\n";
+        }
+        return new CliOutcome(1, "", msg);
+    }
+    let r = resolveGraph(g.graph as ModuleGraph);
+    if r.isErr() {
+        let rd = resolveErrDiag(r);
+        return new CliOutcome(1, "", renderDiags([rd], entryPath, cwd));
+    }
+    let ast = r.unwrap();
+    let opts = new MacroOptions(parentDirOf(entryPath));
+    let synDiags = expandSyntax(ast, opts);
+    if hasDiagError(synDiags) {
+        return new CliOutcome(1, "", renderDiags(synDiags, entryPath, cwd));
+    }
+    let ctDiags = expandComptime(ast, opts);
+    if hasDiagError(ctDiags) {
+        return new CliOutcome(1, "", renderDiags(ctDiags, entryPath, cwd));
+    }
+    let tgtDiags = stripTarget(ast, currentTargetFacts());
+    if hasDiagError(tgtDiags) {
+        return new CliOutcome(1, "", renderDiags(tgtDiags, entryPath, cwd));
+    }
+    let desugDiags = desugarModule(ast);
+    if hasDiagError(desugDiags) {
+        return new CliOutcome(1, "", renderDiags(desugDiags, entryPath, cwd));
+    }
+    let checkDiags = check(ast);
+    if hasDiagError(checkDiags) {
+        return new CliOutcome(1, "", renderDiags(checkDiags, entryPath, cwd));
+    }
+    let lowered = lowerModule(ast);
+    if lowered.hasErr {
+        let diags = lowered.diags.length() > 0? lowered.diags: [lowered.errDiag];
+        return new CliOutcome(1, "", renderDiags(diags, entryPath, cwd));
+    }
+    let module: Module = lowered.module;
+    optimizeLir(module, optLevel, entryName);
+    let verifyDiags = verify(module);
+    if hasDiagError(verifyDiags) {
+        return new CliOutcome(1, "", renderDiags(verifyDiags, entryPath, cwd));
+    }
+    return new CliOutcome(0, dumpModule(module), "");
+}
+
+// driver.rnx checks isProtectedDestination(outPath, input.cwd) before calling
+// runLower, avoiding a driver <-> lower_verb import cycle.
+fn runLower(parsed: ParsedArgs, cwd: String, hostTargetTriple: String, verbose: Bool, quiet: Bool): CliOutcome {
+    let inPath = posFirst(parsed, "input");
+    if inPath.length() == 0 {
+        return new CliOutcome(2, "", "error: the following required arguments were not provided:\n  <IN>\n");
+    }
+    let outPath = optVal(parsed, "out");
+    if outPath.length() == 0 {
+        return new CliOutcome(2, "", "error: the following required arguments were not provided:\n  --out <OUT>\n");
+    }
+    let optText = optWithDefault(parsed, "opt_level", DEFAULT_LOWER_OPT);
+    let optLevel = parseLowerOptLevel(optText);
+    if optLevel < 0 {
+        return new CliOutcome(2, "", "opt level must be 0, 1, 2, or 3\n");
+    }
+    let entryName = optWithDefault(parsed, "entry", DEFAULT_LOWER_ENTRY);
+    let requestedTarget = hasOpt(parsed, "target")? optVal(parsed, "target"): hostTargetTriple;
+    if !isAcceptedLowerTarget(requestedTarget) {
+        let accepted = acceptedLowerTargets().join(", ");
+        return new CliOutcome(1, "", "error[E108]: unsupported target `" + requestedTarget + "`; accepted targets: " + accepted + "\n");
+    }
+    // dumpModule hardcodes "lir 1.0 target=x86_64-linux-gnu" and
+    // currentTargetFacts() hardcodes X86_64/Linux. Fail loud for other
+    // targets until both helpers accept a Target descriptor.
+    if requestedTarget != DEFAULT_LOWER_TARGET {
+        return new CliOutcome(1, "", "error[E108]: `rnx lower --target " + requestedTarget + "` is not supported yet: dumpModule and currentTargetFacts only emit x86_64-unknown-linux-gnu\n");
+    }
+    if !fs.isFile(inPath) {
+        return new CliOutcome(1, "", "error[E108]: cannot read `" + inPath + "`: No such file or directory (os error 2)\n");
+    }
+    let stderrParts: Array<String> = [];
+    if verbose {
+        stderrParts.push("rnx: lower in=" + displayPath(inPath, cwd) + " out=" + displayPath(outPath, cwd) + " target=" + requestedTarget + " opt=" + optLevel.toString() + " entry=" + entryName + "\n");
+    }
+    let res = runLowerPipeline(inPath, entryName, optLevel, cwd);
+    if res.code != 0 {
+        return new CliOutcome(res.code, "", stderrParts.join("") + res.stderr);
+    }
+    let writeErr = writeLirAtomic(outPath, res.stdout);
+    if writeErr.length() > 0 {
+        return new CliOutcome(1, "", stderrParts.join("") + writeErr);
+    }
+    if !quiet {
+        stderrParts.push("lowered in=" + displayPath(inPath, cwd) + " out=" + displayPath(outPath, cwd) + " target=" + requestedTarget + " opt=" + optLevel.toString() + " entry=" + entryName + "\n");
+    }
+    return new CliOutcome(0, "", stderrParts.join(""));
+}
