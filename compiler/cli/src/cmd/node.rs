@@ -200,6 +200,8 @@ impl Shared {
             slots_total: self.slots_total,
             slots_free: self.slots_free(),
             ram_free_mb: free_ram_mb(),
+            reserved_ram_mb: 0,
+            max_action_ram_mb: free_ram_mb(),
             cache_bytes,
             cache_chunks,
             host: self.host_triple.clone(),
@@ -238,6 +240,28 @@ impl Write for TlsOwned {
         let mut stream = rustls::Stream::new(&mut self.conn, &mut self.sock);
         stream.flush()
     }
+}
+
+fn total_ram_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
+                        return kb / 1024;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// REQ-MESH-06 backpressure: free RAM below 15% of total.
+fn under_ram_pressure() -> bool {
+    let total = total_ram_mb();
+    total > 0 && free_ram_mb() * 100 < total * 15
 }
 
 fn tail_text(text: &str, max: usize) -> String {
@@ -325,7 +349,65 @@ fn handle_conn(mut stream: Box<dyn ReadWrite>, shared: Arc<Shared>) {
                     }
                 }
             },
-            Frame::Run { action, .. } => {
+            Frame::Run { action, test_job } => {
+                let cas: &dyn ChunkStore = &*shared.cas;
+                if let Some(job) = test_job {
+                    if under_ram_pressure() {
+                        let ack = Frame::RunAck {
+                            accepted: false,
+                            reason: Some("backpressure_mem".to_string()),
+                        };
+                        if write_frame(&mut stream, &ack, &[]).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    if !shared.try_acquire_slot() {
+                        let ack = Frame::RunAck {
+                            accepted: false,
+                            reason: Some("all slots busy".to_string()),
+                        };
+                        if write_frame(&mut stream, &ack, &[]).is_err() {
+                            shared.release_slot();
+                            return;
+                        }
+                        continue;
+                    }
+                    let ack = Frame::RunAck {
+                        accepted: true,
+                        reason: None,
+                    };
+                    if write_frame(&mut stream, &ack, &[]).is_err() {
+                        shared.release_slot();
+                        return;
+                    }
+                    let started = Instant::now();
+                    let (status, outputs, stderr_tail) =
+                        match cli::mesh_worker::execute_test_job(&action, &job, cas) {
+                            Ok((output, summary, is_oom)) => {
+                                (
+                                    if is_oom {
+                                        "oom".to_string()
+                                    } else {
+                                        "shard".to_string()
+                                    },
+                                    vec![output],
+                                    summary,
+                                )
+                            }
+                            Err(err) => ("infra".to_string(), Vec::new(), tail_text(&err, 8192)),
+                        };
+                    let result = Frame::Result {
+                        action_id: action.id,
+                        status,
+                        outputs,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        stderr_tail,
+                    };
+                    let _ = write_frame(&mut stream, &result, &[]);
+                    shared.release_slot();
+                    continue;
+                }
                 if !shared.try_acquire_slot() {
                     let ack = Frame::RunAck {
                         accepted: false,
@@ -346,7 +428,6 @@ fn handle_conn(mut stream: Box<dyn ReadWrite>, shared: Arc<Shared>) {
                 }
                 let in_count = action.files.len();
                 let started = Instant::now();
-                let cas: &dyn ChunkStore = &*shared.cas;
                 let outcome = cli::mesh_worker::execute_action(&action, cas);
                 let duration_ms = started.elapsed().as_millis() as u64;
                 let (status, outputs, stderr_tail) = match outcome {
@@ -413,8 +494,15 @@ fn handle_conn(mut stream: Box<dyn ReadWrite>, shared: Arc<Shared>) {
             Frame::Ping => {
                 let (cache_chunks, cache_bytes) = shared.cas.stats();
                 let pong = Frame::Pong {
-                    slots_free: shared.slots_free(),
+                    // Backpressure: report no free slots under pressure.
+                    slots_free: if under_ram_pressure() {
+                        0
+                    } else {
+                        shared.slots_free()
+                    },
                     ram_free_mb: free_ram_mb(),
+                    reserved_ram_mb: 0,
+                    max_action_ram_mb: free_ram_mb(),
                     cache_bytes,
                     cache_chunks,
                 };
