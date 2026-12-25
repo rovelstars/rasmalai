@@ -94,12 +94,15 @@ fn a64GlueText(): String {
     + "    b.eq .Lmain_ok\n"
     + "    str x0, [sp, #-16]!\n"
     + "    bl rnx_report_uncaught\n"
+    + "    mov x20, x0\n"
     + "    ldr x0, [sp], #16\n"
-    + "    and x0, x0, #1\n"
-    + "    b.eq .Lmain_done\n"
-    + "    mov x19, x0\n"
+    + "    and x9, x0, #1\n"
+    + "    cbnz x9, .Lmain_obj\n"
+    + "    mov x0, x20\n"
+    + "    b .Lmain_done\n"
+    + ".Lmain_obj:\n"
     + "    bl rnx_error_release\n"
-    + "    mov x0, x19\n"
+    + "    mov x0, x20\n"
     + "    b .Lmain_done\n"
     + ".Lmain_ok:\n"
     + "    mov x0, x19\n"
@@ -307,7 +310,7 @@ test fn floatArithAndCmpGolden() {
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
         assert(containsLines(out, "    ldr d0, [x29, #-8]\n    ldr d1, [x29, #-16]\n    fadd d0, d0, d1\n    str d0, [x29, #-24]"), "fadd path:\n" + out.text);
-        assert(containsLines(out, "    fcmp d0, d1\n    cset w11, eq"), "fcmp path:\n" + out.text);
+        assert(containsLines(out, "    ldr d0, [x29, #-24]\n    ldr d1, [x29, #-8]\n    fcmeq d0, d0, d1\n    umov x11, v0.d[0]\n    and x11, x11, #1\n    str x11, [x29, #-32]"), "fcm path:\n" + out.text);
 }
 
 test fn convertGolden() {

@@ -544,16 +544,23 @@ class A64Emitter {
             case.Float(k): isFloat = true;
         }
         if isFloat {
-            this.loadFp(f, "d0", lhs);
-            this.loadFp(f, "d1", rhs);
+            let isF32 = lirTypeTag(this.localTy(f, dst)) == TAG_F32;
+            let r0 = "s0";
+            let r1 = "s1";
+            if !isF32 {
+                r0 = "d0";
+                r1 = "d1";
+            }
+            this.loadFp(f, r0, lhs);
+            this.loadFp(f, r1, rhs);
             switch op {
-                case.Add: this.line("    fadd d0, d0, d1");
+                case.Add: this.line("    fadd " + r0 + ", " + r0 + ", " + r1);
                 pass;
-                case.Sub: this.line("    fsub d0, d0, d1");
+                case.Sub: this.line("    fsub " + r0 + ", " + r0 + ", " + r1);
                 pass;
-                case.Mul: this.line("    fmul d0, d0, d1");
+                case.Mul: this.line("    fmul " + r0 + ", " + r0 + ", " + r1);
                 pass;
-                case.Div: this.line("    fdiv d0, d0, d1");
+                case.Div: this.line("    fdiv " + r0 + ", " + r0 + ", " + r1);
                 pass;
                 case.Mod: this.fail("aarch64 emitter A2a: mod on float");
                 pass;
@@ -570,7 +577,7 @@ class A64Emitter {
                 case.Zshr: this.fail("aarch64 emitter A2a: shift on float");
                 pass;
             }
-            this.storeFp(f, dst, "d0");
+            this.storeFp(f, dst, r0);
             return;
         }
         this.loadGp(f, "x9", lhs);
@@ -689,14 +696,61 @@ class A64Emitter {
             case.Float(k): isFloat = true;
         }
         if isFloat {
-            this.loadFp(f, "d0", lhs);
-            this.loadFp(f, "d1", rhs);
-            this.line("    fcmp d0, d1");
-        } else {
-            this.loadGp(f, "x9", lhs);
-            this.loadGp(f, "x10", rhs);
-            this.line("    cmp x9, x10");
+            let isF32 = lirTypeTag(this.localTy(f, lhs)) == TAG_F32;
+            let invert = false;
+            if isF32 {
+                this.loadFp(f, "s0", lhs);
+                this.loadFp(f, "s1", rhs);
+                switch op {
+                    case.Eq: this.line("    fcmeq s0, s0, s1");
+                    pass;
+                    case.NotEq: this.line("    fcmeq s0, s0, s1");
+                    invert = true;
+                    pass;
+                    case.Lt: this.line("    fcmgt s0, s1, s0");
+                    pass;
+                    case.LtEq: this.line("    fcmge s0, s1, s0");
+                    pass;
+                    case.Gt: this.line("    fcmgt s0, s0, s1");
+                    pass;
+                    case.GtEq: this.line("    fcmge s0, s0, s1");
+                    pass;
+                }
+                this.line("    umov w11, v0.s[0]");
+                this.line("    and x11, x11, #1");
+                if invert {
+                    this.line("    eor x11, x11, #1");
+                }
+            } else {
+                this.loadFp(f, "d0", lhs);
+                this.loadFp(f, "d1", rhs);
+                switch op {
+                    case.Eq: this.line("    fcmeq d0, d0, d1");
+                    pass;
+                    case.NotEq: this.line("    fcmeq d0, d0, d1");
+                    invert = true;
+                    pass;
+                    case.Lt: this.line("    fcmgt d0, d1, d0");
+                    pass;
+                    case.LtEq: this.line("    fcmge d0, d1, d0");
+                    pass;
+                    case.Gt: this.line("    fcmgt d0, d0, d1");
+                    pass;
+                    case.GtEq: this.line("    fcmge d0, d0, d1");
+                    pass;
+                }
+                this.line("    umov x11, v0.d[0]");
+                this.line("    and x11, x11, #1");
+                if invert {
+                    this.line("    eor x11, x11, #1");
+                }
+            }
+            this.storeGp(f, dst, "x11");
+            return;
         }
+        this.loadGp(f, "x9", lhs);
+        this.loadGp(f, "x10", rhs);
+        this.line("    cmp x9, x10");
         let cond = a64CondFor(op, isUInt);
         this.line("    cset w11, " + cond);
         this.storeGp(f, dst, "x11");
@@ -2078,6 +2132,8 @@ class A64Emitter {
             return;
         }
         let prefix = ".Ldisp" + this.curFn.toString();
+        this.line(prefix + ":");
+        this.line("    str x30, [sp, #-16]!");
         let i = 0;
         while i < this.deferBodies.length() {
             this.line("    cmp x0, #" + i.toString());
@@ -2099,6 +2155,7 @@ class A64Emitter {
                 }
                 j = j + 1;
             }
+            this.line("    ldr x30, [sp], #16");
             this.line("    ret");
             i = i + 1;
         }
@@ -2126,7 +2183,7 @@ class A64Emitter {
                 this.loadFp(f, "s0", src);
                 this.line("    bl rnx_float32_to_str");
             } else {
-                this.loadFp(f, "d0", src);
+                this.loadGp(f, "x0", src);
                 this.line("    bl rnx_float_to_str");
             }
         } else {
@@ -6768,9 +6825,17 @@ class A64Emitter {
                 case.Float(k): isFloat = true;
             }
             if isFloat {
-                this.loadFp(f, "d0", src);
-                this.line("    fneg d0, d0");
-                this.storeFp(f, dst, "d0");
+                let isF32 = lirTypeTag(this.localTy(f, dst)) == TAG_F32;
+                if isF32 {
+                    this.loadFp(f, "s0", src);
+                    this.line("    fneg s0, s0");
+                    this.line("    fmov w9, s0");
+                    this.storeGp(f, dst, "x9");
+                } else {
+                    this.loadFp(f, "d0", src);
+                    this.line("    fneg d0, d0");
+                    this.storeFp(f, dst, "d0");
+                }
             } else {
                 this.loadGp(f, "x9", src);
                 this.line("    neg x9, x9");
@@ -6890,6 +6955,12 @@ class A64Emitter {
                     this.storeGp(f, dst, "x0");
                     if dst >= f.params.length() && !this.ownsObjectLocal(dst) {
                         this.noteObjectDrop(dst);
+                    }
+                } else if lirTypeTag(this.localTy(f, dst)) == TAG_VEC4I || lirTypeTag(this.localTy(f, dst)) == TAG_VEC4F {
+                    this.storeGp(f, dst, "x0");
+                    let hi = this.vecHigh(dst);
+                    if hi >= 0 {
+                        this.line("    str xzr, " + this.slotAddr(hi) + "");
                     }
                 } else {
                     this.storeGp(f, dst, "x0");
@@ -7553,6 +7624,15 @@ class A64Emitter {
             this.line("    sub sp, sp, #" + this.frame.toString());
         }
         let np = f.params.length();
+        let zi = np;
+        let nloc = f.locals.length();
+        while zi < nloc {
+            let ztag = lirTypeTag(this.localTy(f, zi));
+            if a64IsHeapTag(ztag) || ztag == TAG_ERROR || ztag == TAG_GENREF || ztag == TAG_ANY {
+                this.line("    str xzr, " + this.slotAddr(zi));
+            }
+            zi = zi + 1;
+        }
         let g = 0;
         let s = 0;
         let p = 0;
@@ -7735,12 +7815,15 @@ class A64Emitter {
         this.line("    b.eq .Lmain_ok");
         this.line("    str x0, [sp, #-16]!");
         this.line("    bl rnx_report_uncaught");
+        this.line("    mov x20, x0");
         this.line("    ldr x0, [sp], #16");
-        this.line("    and x0, x0, #1");
-        this.line("    b.eq .Lmain_done");
-        this.line("    mov x19, x0");
+        this.line("    and x9, x0, #1");
+        this.line("    cbnz x9, .Lmain_obj");
+        this.line("    mov x0, x20");
+        this.line("    b .Lmain_done");
+        this.line(".Lmain_obj:");
         this.line("    bl rnx_error_release");
-        this.line("    mov x0, x19");
+        this.line("    mov x0, x20");
         this.line("    b .Lmain_done");
         this.line(".Lmain_ok:");
         this.line("    mov x0, x19");
