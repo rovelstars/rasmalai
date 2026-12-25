@@ -1,0 +1,46 @@
+module
+class 0 name=Probe struct=false tparams=[] fields=[id:i64:false:Probe] field_index={id=0} methods={} deinit=-1 dtor=3 ifaces=[] parent=-1
+fn 0 name=Probe.init params=[obj:Probe,i64] sig_params=[obj:Probe,i64] ret=any throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe,i64]
+ block 0:
+  SetFieldByName span=59..77 obj=%0 field=id value=%1
+  term Ret [%0]
+fn 1 name=makeWeakG params=[] sig_params=[] ret=genref:Probe throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe,i64,obj:Probe,genref:any]
+ block 0:
+  ObjNew span=125..137 dst=%0 class=0 size=24
+  Const span=135..136 dst=%1 lit=Int(5)
+  Call span=125..137 dsts=[] err=- target=Fn(0) args=[%0,%1]
+  Copy span=117..143 dst=%2 src=%0
+  GenRefOf span=150..159 dst=%3 obj=%2
+  term Ret [%3]
+fn 2 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[genref:Probe,genref:Probe,obj:Probe,obj:Probe,null,bool,i64,i64,i64,i64]
+ block 0:
+  Call span=192..203 dsts=[%0] err=- target=Fn(1) args=[]
+  Copy span=184..209 dst=%1 src=%0
+  GenRefGet span=217..224 dst=%2 gref=%1
+  Copy span=209..230 dst=%3 src=%2
+  Const span=238..243 dst=%4 lit=Null
+  Cmp span=233..243 op=NotEq kind=Int dst=%5 lhs=%3 rhs=%4
+  term BrIf span=230..276 cond=%5 then=2 else=3
+ block 1:
+  Const span=283..285 dst=%7 lit=Int(0)
+  Const span=287..288 dst=%8 lit=Int(1)
+  Arith span=283..288 op=Sub kind=Int dst=%9 lhs=%7 rhs=%8
+  term Ret [%9]
+ block 2:
+  GetField span=260..264 dst=%6 obj=%3 field=0
+  term Ret [%6]
+ block 3:
+  term Br 1
+fn 3 name=__dtor_Probe params=[obj:Probe] sig_params=[obj:Probe] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe]
+ block 0:
+  GenRefInvalidate span=0..0 obj=%0
+  term Ret []
+class_index={Probe=0}
+interface_index={}
+enum_index={}
+fn_index={Probe.init=0,makeWeakG=1,Main=2,__dtor_Probe=3}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

@@ -15,6 +15,7 @@ import {
     Module,
     Function,
     ClassDesc,
+    MethodRef,
     NamespaceDesc,
     Block,
     Instr,
@@ -739,10 +740,7 @@ class Emitter {
             this.emitCalleeCall(f, symbol, cd.args, [], [], cd.dsts);
             pass;
             case.Value(v):
-            if throwing {
-                this.deferInstr("Call(Value throwing)", "M", "checked closure dispatch is not proven");
-                pass;
-            } else if !this.checkLocal(f, v, "Call Value closure") {
+            if !this.checkLocal(f, v, "Call Value closure") {
                 pass;
             } else if dst >= 0 && lirTypeTag(this.localTy(f, dst)) == TAG_CLOSURE {
                 this.deferInstr("Call(Value closure result)", "M", "indirect calls returning closures are not proven");
@@ -775,7 +773,7 @@ class Emitter {
             }
             pass;
             case.Dyn(obj, mname):
-            this.deferInstr("Call(Dyn)", "M", "interface vtable dispatch is tranche 2");
+            this.emitDynCall(f, cd, obj, mname, freshResult);
             pass;
             case.Foreign(lib, sym):
             this.emitForeignCall(f, cd, lib, sym);
@@ -993,10 +991,6 @@ class Emitter {
             let rtag = lirTypeTag(flatRet[ri]);
             if rtag == TAG_VEC4F || rtag == TAG_VEC4I {
                 vecRetSlots = vecRetSlots + 1;
-            }
-            if rtag == TAG_GENREF {
-                this.deferInstr("Call(GenRef ret)", "H", "fn " + callee.name + " returns a GenRef, rejected by both stock backends as non-scalar");
-                return false;
             }
             ri = ri + 1;
         }
@@ -1820,7 +1814,7 @@ class Emitter {
             this.emitRunDefers(f, keep);
             pass;
             case.Assert(span, cond, message):
-            this.deferInstr("Assert", "R", "no stock backend executes Instr.Assert (verified unsupported in JIT and LLVM)");
+            this.emitAssert(f, cond, message);
             pass;
             case.Panic(span, message):
             this.deferInstr("Panic", "R", "Instr.Panic has no builder emission site; PanicIf lowers to Throw");
@@ -3455,6 +3449,171 @@ class Emitter {
         this.line("    jmp " + prefix + "_ret");
     }
 
+    fn emitAssert(f: Function, cond: Int, message: Int): Void {
+        if this.inDefer {
+            this.deferInstr("Assert(defer body)", "M", "defer bodies cannot unwind the enclosing function");
+            return;
+        }
+        if !this.checkLocal(f, cond, "Assert cond") || !this.checkLocal(f, message, "Assert message") {
+            return;
+        }
+        let okLbl = ".Lcfn" + this.curFn.toString() + "_assert_ok" + this.trapN.toString();
+        this.trapN = this.trapN + 1;
+        this.loadSlot("rax", cond);
+        this.line("    test rax, rax");
+        this.line("    jne " + okLbl);
+        this.emitThrow(f, message, null);
+        this.line(okLbl + ":");
+    }
+
+    fn emitDynCall(f: Function, cd: CallData, obj: Int, mname: String, freshResult: Bool): Void {
+        if !this.checkLocal(f, obj, "Dyn receiver") {
+            return;
+        }
+        if cd.err != null || cd.errSentinel >= 0 {
+            this.deferInstr("Call(Dyn throwing)", "M", "checked Dyn calls are not proven: no oracle capture and no routing spec for err=Some receivers");
+            return;
+        }
+        let dst = -1;
+        if cd.dsts.length() == 1 {
+            dst = cd.dsts[0];
+        } else if cd.dsts.length() > 1 {
+            this.deferInstr("Call(Dyn multi-dst)", "H", "multi-slot results need a direct function target");
+            return;
+        }
+        let matchClasses: Array<Int> = [];
+        let matchMethods: Array<Int> = [];
+        let ci = 0;
+        while ci < this.m.classes.length() {
+            let desc = this.m.classes[ci];
+            if desc.methods.has(mname) {
+                let mref = desc.methods.get(mname) as MethodRef;
+                if mref.id < 0 || mref.id >= this.m.functions.length() {
+                    this.fail("E108: codegen: Dyn method `" + mname + "` id " + mref.id.toString() + " out of range on class " + desc.name);
+                    return;
+                }
+                matchClasses.push(ci);
+                matchMethods.push(mref.id);
+            }
+            ci = ci + 1;
+        }
+        let trapLbl = this.trapLabel("dyn_unk_", "unknown method `" + mname + "`", cd.span.start, cd.span.end);
+        if matchClasses.length() == 0 {
+            this.line("    jmp " + trapLbl);
+            return;
+        }
+        let dynId = this.trapN;
+        this.trapN = this.trapN + 1;
+        let prefix = ".Lcfn" + this.curFn.toString() + "_dyn_" + dynId.toString();
+        let relSkip = prefix + "_rel_skip";
+        let doneLbl = prefix + "_done";
+        this.loadSlot("rdi", obj);
+        this.line("    call rnx_any_unbox_heap");
+        this.line("    sub rsp, 16");
+        this.line("    mov QWORD PTR [rsp], rax");
+        this.line("    mov rdi, rax");
+        this.line("    call rnx_obj_class");
+        this.line("    mov QWORD PTR [rsp+8], rax");
+        this.line("    mov rdi, QWORD PTR [rsp]");
+        this.line("    test rdi, rdi");
+        this.line("    je " + relSkip);
+        this.line("    test rdi, 7");
+        this.line("    jne " + relSkip);
+        this.line("    call rnx_any_release");
+        this.line(relSkip + ":");
+        this.line("    mov rax, QWORD PTR [rsp+8]");
+        this.line("    add rsp, 16");
+        let ai = 0;
+        while ai < matchClasses.length() {
+            this.emitSwitchEqual(matchClasses[ai] + 1, prefix + "_arm_" + matchClasses[ai].toString());
+            ai = ai + 1;
+        }
+        this.line("    jmp " + trapLbl);
+        let fullArgs: Array<Int> = [obj];
+        let ui = 0;
+        while ui < cd.args.length() {
+            fullArgs.push(cd.args[ui]);
+            ui = ui + 1;
+        }
+        let armCd = new CallData(cd.span, cd.dsts, cd.err, cd.target, fullArgs);
+        armCd.errSentinel = cd.errSentinel;
+        let emptyDsts: Array<Int> = [];
+        let wantAny = dst >= 0 && lirTypeTag(this.localTy(f, dst)) == TAG_ANY;
+        let mi = 0;
+        while mi < matchClasses.length() {
+            let classIdx = matchClasses[mi];
+            let mid = matchMethods[mi];
+            let callee = this.m.functions[mid];
+            let flatRet = flatSig(callee.ret);
+            if wantAny {
+                if fullArgs.length() != callee.params.length() {
+                    this.fail("E108: codegen: call to " + callee.name + " passes " + fullArgs.length().toString() + " args, signature takes " + callee.params.length().toString());
+                    return;
+                }
+                if lirTypeTag(callee.ret) == TAG_VOID {
+                    this.fail("E108: codegen: call to void fn " + callee.name + " has a dst");
+                    return;
+                }
+                if flatRet.length() != 1 {
+                    this.deferInstr("Call(Dyn multi-slot ret)", "H", "fn " + callee.name + " returns multiple slots into Any");
+                    return;
+                }
+                let rtag = lirTypeTag(flatRet[0]);
+                if rtag == TAG_VEC4F || rtag == TAG_VEC4I {
+                    this.deferInstr("Call(Dyn Vec ret)", "H", "vector return from Dyn call is not proven");
+                    return;
+                }
+            } else {
+                if !this.checkCallable(callee, armCd, dst, freshResult) {
+                    return;
+                }
+                if dst >= 0 && flatRet.length() == 1 {
+                    let rtag2 = lirTypeTag(flatRet[0]);
+                    if rtag2 == TAG_VEC4F || rtag2 == TAG_VEC4I {
+                        this.deferInstr("Call(Dyn Vec ret)", "H", "vector return from Dyn call is not proven");
+                        return;
+                    }
+                }
+            }
+            this.line(prefix + "_arm_" + classIdx.toString() + ":");
+            if dst >= 0 && wantAny {
+                this.emitCalleeCall(f, this.fnSym(callee), fullArgs, callee.params, flatRet, emptyDsts);
+                if this.failed {
+                    return;
+                }
+                this.line("    sub rsp, 16");
+                this.line("    mov QWORD PTR [rsp], rax");
+                this.loadSlot("rdi", dst);
+                this.line("    mov " + slot(dst) + ", 0");
+                this.line("    call rnx_any_release");
+                this.line("    mov rax, QWORD PTR [rsp]");
+                this.line("    add rsp, 16");
+                this.line("    mov " + slot(dst) + ", rax");
+            } else {
+                this.emitCalleeCall(f, this.fnSym(callee), fullArgs, callee.params, flatRet, cd.dsts);
+                if this.failed {
+                    return;
+                }
+                if freshResult {
+                    let rdi2 = 0;
+                    while rdi2 < cd.dsts.length() {
+                        let rdst = cd.dsts[rdi2];
+                        if rdst >= f.params.length() && containsInt(this.callArgTemps, rdst) && !this.ownsObjectLocal(rdst) {
+                            this.objectDrops.push(rdst);
+                        }
+                        if lirTypeTag(this.localTy(f, rdst)) == TAG_OBJ && !containsInt(this.freshObjReturns, rdst) {
+                            this.freshObjReturns.push(rdst);
+                        }
+                        rdi2 = rdi2 + 1;
+                    }
+                }
+            }
+            this.line("    jmp " + doneLbl);
+            mi = mi + 1;
+        }
+        this.line(doneLbl + ":");
+    }
+
     fn emitSwitchEqual(value: Int, target: String): Void {
         this.line("    movabs rcx, " + value.toString());
         this.line("    cmp rax, rcx");
@@ -3795,6 +3954,20 @@ class Emitter {
             switch instrs[i] {
                 case.Defer(_, body):
                 this.deferBodies.push(body);
+                pass;
+                case.Call(cd):
+                switch cd.target {
+                    case.Dyn(_, _):
+                    if cd.dsts.length() == 1 {
+                        let ddst = cd.dsts[0];
+                        if ddst >= f.params.length() && lirTypeTag(this.localTy(f, ddst)) == TAG_ANY && !this.ownsObjectLocal(ddst) {
+                            this.objectDrops.push(ddst);
+                        }
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
                 pass;
                 case.ClosureNew(_, dst, func, _, _, _):
                 if lirTypeTag(this.localTy(f, dst)) == TAG_CLOSURE {
@@ -7681,10 +7854,6 @@ class Emitter {
             let rtagH = lirTypeTag(flatRetH[rhi]);
             if rtagH == TAG_VEC4F || rtagH == TAG_VEC4I {
                 vecRetH = vecRetH + 1;
-            }
-            if rtagH == TAG_GENREF {
-                this.deferInstr("fn " + f.name, "H", "GenRef returns are rejected by both stock backends as non-scalar");
-                return;
             }
             rhi = rhi + 1;
         }

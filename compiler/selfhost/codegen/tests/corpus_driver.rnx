@@ -27,6 +27,26 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
         assert(r.text.contains(".Larray_string_slot_drop:\n    .cfi_startproc\n    jmp rnx_release_str"), "array destructor releases the stored string pointer");
         assert(r.text.split("    call rnx_retain\n").length() == 9, "pushes, materialized gets and replacements each retain one share");
     }
+    if name == "a_dyn" || name == "c_generic" {
+        assert(r.text.contains("call rnx_any_unbox_heap"), name + " normalizes Any receiver");
+        assert(r.text.contains("call rnx_obj_class"), name + " loads receiver class id");
+        assert(r.text.contains("_dyn_") && r.text.contains("_arm_0"), name + " emits class switch arm for Alpha");
+        assert(r.text.contains("call rnx_any_release"), name + " balances unbox_heap retain");
+        assert(r.text.contains("call rnx_fatal_span"), name + " emits unknown-method trap path");
+    }
+    if name == "genref_return" {
+        assert(r.text.contains("call rnx_genref_create"), name + " creates genref handle");
+        assert(r.text.contains("call rnx_genref_get"), name + " reads genref handle");
+        assert(r.text.contains("call rnx_genref_invalidate"), name + " invalidates target in dtor");
+    }
+    if name == "assert_true" || name == "assert_false" {
+        assert(r.text.contains("_assert_ok"), name + " branches over throw on true");
+        assert(r.text.contains("call rnx_error_set"), name + " reuses uncaught throw path");
+    }
+    if name == "checked_value_err" {
+        assert(r.text.contains("call rnx_closure_invoke_many"), name + " invokes the closure through invoke_many");
+        assert(r.text.contains("call rnx_error_take"), name + " routes the pending payload through BrErr");
+    }
     if name.startsWith("arc_copy_fresh_return") || name == "arc_fresh_source_return_with_copy" {
         let retains = r.text.split("    call rnx_retain\n").length();
         let errorRetains = r.text.split("    and rdi, -2\n    call rnx_retain\n").length();
@@ -600,7 +620,13 @@ test fn corpusEmitsAllCases() {
         "genref_param",
         "thread_spawn",
         "thread_pool",
-        "thread_parallel"];
+        "thread_parallel",
+        "a_dyn",
+        "c_generic",
+        "genref_return",
+        "assert_true",
+        "assert_false",
+        "checked_value_err"];
         let i = 0;
         while i < cases.length() {
             emitCase(corpusDir, outDir, cases[i]);

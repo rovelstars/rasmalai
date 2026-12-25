@@ -1,0 +1,20 @@
+class Alpha {
+    let base: Int;
+    init(base: Int) {
+        this.base = base;
+    }
+    fn score(): Int {
+        return this.base + 1;
+    }
+}
+
+fn makeAlpha(): Alpha {
+    return new Alpha(10);
+}
+
+fn Main(): Int {
+    let a = makeAlpha();
+    let v: Any = a;
+    let s = v.score();
+    return s + a.base;
+}

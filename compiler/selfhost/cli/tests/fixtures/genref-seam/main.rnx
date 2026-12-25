@@ -1,0 +1,23 @@
+class Probe {
+    let id: Int;
+    init(id: Int) {
+        this.id = id;
+    }
+    deinit {
+        println!("deinit " + this.id.toString());
+    }
+}
+
+fn makeWeakG(): GenRef<Probe> {
+    let t = new Probe(5);
+    return GenRef(t);
+}
+
+fn Main(): Int {
+    let g = makeWeakG();
+    let p = g.get();
+    if p != null {
+        return p.id;
+    }
+    return 0 - 1;
+}

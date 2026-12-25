@@ -1,0 +1,28 @@
+module
+fn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[closure,i64,error,i64,error]
+ block 0:
+  ClosureNew span=0..0 dst=%0 func=1 captures=[] decay=false decay_this=false
+  Const span=0..0 dst=%1 lit=Int(-5)
+  Call span=0..0 dsts=[%3] err=%2 target=Value(%0) args=[%1]
+  term BrErr span=0..0 err=%2 catch=1 bind=%4 next=2 depth=0
+ block 1:
+  Release span=0..0 obj=%4 local=false
+  Const span=0..0 dst=%3 lit=Int(7)
+  term Ret [%3]
+ block 2:
+  Const span=0..0 dst=%3 lit=Int(0)
+  term Ret [%3]
+fn 1 name=closure0 params=[i64] sig_params=[i64] ret=i64 throws=true unsafe=false self=false pub=false closure=true features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,bool]
+ block 0:
+  Const span=0..0 dst=%1 lit=Int(0)
+  Cmp span=0..0 op=Lt kind=Int dst=%2 lhs=%0 rhs=%1
+  term BrIf span=0..0 cond=%2 then=1 else=2
+ block 1:
+  term Throw span=0..0 src=%0 catch=-
+ block 2:
+  term Ret [%0]
+class_index={}
+interface_index={}
+enum_index={}
+fn_index={Main=0,closure0=1}
+foreign_index={}

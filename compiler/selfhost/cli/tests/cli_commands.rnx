@@ -633,14 +633,14 @@ test fn spawnDispatchReachesLink() {
     assert(!fs.exists(reqPath), "dispatch build emits no seam request");
 }
 
-test fn spawnDynKeepsCore1Seam() {
+test fn spawnDynReachesLink() {
     let dir = scratchDir("spawndyn");
     writeProtected(dir + "/Project.config", demoConfig());
-    writeText(dir + "/src/main.rnx", "class Alpha \{\n    let base: Int;\n    init(base: Int) \{\n        this.base = base;\n    }\n    fn score(): Int \{\n        return this.base + 1;\n    }\n}\nfn Main(): Int \{\n    let v: Any = new Alpha(10);\n    return v.score();\n}\n");
+    writeText(dir + "/src/main.rnx", "class Alpha \{\n    let base: Int;\n    init(base: Int) \{\n        this.base = base;\n    }\n    fn score(): Int \{\n        return this.base + 1;\n    }\n}\nfn makeAlpha(): Alpha \{\n    return new Alpha(10);\n}\nfn Main(): Int \{\n    let a = makeAlpha();\n    let v: Any = a;\n    let s = v.score();\n    return s + a.base;\n}\n");
     let reqPath = dir + "/request.txt";
     let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
-    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "Dyn keeps seam: " + out.code.toString() + " " + out.stderr);
-    assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "Dyn request keeps codegen shape");
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "Dyn reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "Dyn build emits no seam request");
 }
 
 test fn spawnStoreReachesLink() {
@@ -653,14 +653,14 @@ test fn spawnStoreReachesLink() {
     assert(!fs.exists(reqPath), "store build emits no seam request");
 }
 
-test fn spawnAssertKeepsCore1Seam() {
+test fn spawnAssertReachesLink() {
     let dir = scratchDir("spawnassert");
     writeProtected(dir + "/Project.config", demoConfig());
     writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    Assert!(1 == 1, \"ok\");\n    return 0;\n}\n");
     let reqPath = dir + "/request.txt";
     let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
-    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "Assert keeps seam: " + out.code.toString() + " " + out.stderr);
-    assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "Assert request keeps codegen shape");
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "Assert reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "Assert build emits no seam request");
 }
 
 test fn spawnScopeReachesLink() {

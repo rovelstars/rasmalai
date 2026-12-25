@@ -1,0 +1,34 @@
+module
+class 0 name=Alpha struct=false tparams=[] fields=[base:i64:false:Alpha] field_index={base=0} methods={score=1:false:Alpha} deinit=-1 dtor=3 ifaces=[0] parent=-1
+interface 0 name=Scorer tparams=[] methods=[score:()->i64:false] method_index={score=0}
+fn 0 name=Alpha.init params=[obj:Alpha,i64] sig_params=[obj:Alpha,i64] ret=any throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Alpha,i64]
+ block 0:
+  SetFieldByName span=114..136 obj=%0 field=base value=%1
+  term Ret [%0]
+fn 1 name=Alpha.score params=[obj:Alpha] sig_params=[obj:Alpha] ret=i64 throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Alpha,i64,i64,i64]
+ block 0:
+  GetField span=175..185 dst=%1 obj=%0 field=0
+  Const span=187..188 dst=%2 lit=Int(1)
+  Arith span=175..188 op=Add kind=Int dst=%3 lhs=%1 rhs=%2
+  term Ret [%3]
+fn 2 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Alpha,i64,any,any,i64]
+ block 0:
+  ObjNew span=233..246 dst=%0 class=0 size=24
+  Const span=243..245 dst=%1 lit=Int(10)
+  Call span=233..246 dsts=[] err=- target=Fn(0) args=[%0,%1]
+  Copy span=220..252 dst=%2 src=%0
+  Call span=259..268 dsts=[%3] err=- target=Dyn(%2,score) args=[]
+  Call span=259..268 dsts=[%4] err=- target=Builtin(__rnx_any_unbox) args=[%3]
+  term Ret [%4]
+fn 3 name=__dtor_Alpha params=[obj:Alpha] sig_params=[obj:Alpha] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Alpha]
+ block 0:
+  term Ret []
+class_index={Alpha=0}
+interface_index={Scorer=0}
+enum_index={}
+fn_index={Alpha.init=0,Alpha.score=1,Main=2,__dtor_Alpha=3}
+foreign_index={}
+array_dtors={}
+specializations={}
+statics=[]
+end

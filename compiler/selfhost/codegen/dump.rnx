@@ -794,6 +794,9 @@ class DumpParser {
         if text.startsWith("ReleaseField ") {
             return Instr.ReleaseField(sp, localNum(fieldAfter(text, "obj=")), parseIntSigned(fieldAfter(text, "field=")), fieldAfter(text, "local=") == "true");
         }
+        if text.startsWith("Assert ") {
+            return Instr.Assert(sp, localNum(fieldAfter(text, "cond=")), localNum(fieldAfter(text, "message=")));
+        }
         if text.startsWith("Call ") {
             let dsts = this.parseLocalList(bracketContent(text, "dsts="));
             let args = this.parseLocalList(bracketContent(text, "args="));

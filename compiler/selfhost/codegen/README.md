@@ -168,20 +168,20 @@ landed is a loud `E108` naming the instruction and its class.
 | StaticLoad/StaticStore | T | landed (per-module cells) |
 | Call Fn, Call Method, Call Builtin (plain symbol) | T/R | landed for non-throwing calls with at most one dst; fresh direct object results can move or be discarded |
 | Call throwing Fn/Method | M | landed for plain single-slot values and fresh object results, with `BrErr` routing, including escaping `Throw` catch edges |
-| Call Value | M | landed via `rnx_closure_invoke_many` (tranche 5) |
-| Call Dyn | M | deferred (Any receivers only; LLVM rejects Dyn outright) |
+| Call Value | M | landed via `rnx_closure_invoke_many` (tranche 5), including checked `err=Some` calls: the result word (0 on throw) lands in the dst and a separate `BrErr` routes the pending payload to the catch binding (dump-only shape; handler-receives oracle) |
+| Call Dyn | M | landed: class-switch dispatch over `ClassDesc.methods` (`rnx_any_unbox_heap` + `rnx_obj_class`, one direct call arm per method-bearing class, receiver as arg 0); interpreter oracle governs (`a_dyn`/`c_generic` exit 11; both stock backends reject Dyn, the `closure_float_capture` precedent). Unknown method and dead receivers trap `unknown method` via `rnx_fatal_span` (exit 1); dead-object reports unknown method instead of the interpreter's `dead object` (word-level indistinguishable, documented deviation) |
 | Call Foreign | M/H | landed for real SysV scalar signatures from libc/libm: integer/bool/byte params in GP registers, float params in xmm registers, stack spill past six GP or eight xmm args, scalar returns zero-extended or width-adapted as LLVM does; checked foreign calls, Pointer/Any params, other native libs, and defer-body foreign calls deferred |
 | Ret (0/1 slot), Br, BrIf, Unreachable, AsmLabel | T | landed |
 | Ret multi-slot, Tuple/Range params and returns | H | landed for flat tuple and range signatures up to seven slots (builder already flattens params, call args, destinations and return values; return slots travel in rax, rdx, rcx, r8, r9, r10, r11 in order, checked error exits zero them); Vec params and returns deferred |
 | Retain/Release/ReleaseAs/ReleaseField | M | terminal `Retain` of a returned object parameter or retained-copy local, `Release` for owned catch bindings, tracked object slots, proven discards, String slots and Any temps; `ReleaseField` for object, String and admitted-array fields in their registered destructors; general ARC dispatch deferred |
 | ArrayNew/Push/Len/Get/Set | R | landed for eight-byte scalar elements, packed F32 (four-byte stride), String elements, nested arrays (inner retain/release through the synthesized `__arrdtor` destructor), and `Any` elements via the boxing path; object elements stay loud |
 | ArrayPop | R | deferred (typed instr has no LLVM lowering and no builder emission); the `__rnx_array_pop` builtin shape is landed |
-| GenRefOf/Get/Invalidate/Empty | R | landed via `rnx_genref_create/get/invalidate` (seqlock and pinning live in the runtime; Get retains, Empty is the zero word); GenRef returns deferred (both stock backends reject them as non-scalar) |
+| GenRefOf/Get/Invalidate/Empty | R | landed via `rnx_genref_create/get/invalidate` (seqlock and pinning live in the runtime; Get retains, Empty is the zero word); GenRef returns landed: the packed genref word is a single scalar slot returned in rax (interpreter oracle `genref_return` exit 255; both stock backends reject them as non-scalar) |
 | ThreadSpawn/Join, Pool* | R | landed via `rnx_thread_spawn_closure`/`rnx_thread_spawn`, `rnx_thread_join` (builder joins use the `__rnx_thread_join_val`/`join_err` checked pair), `rnx_thread_pool_init/submit_closure/submit_handle/parallel_closure/parallel_for/join/shutdown`, with spawn/submit retaining closure boxes in the runtime; task awaits use `__rnx_task_await_val`/`await_err` |
 | VecNew/Splat/Extract/Insert/Arith/Unary/Dot | H | deferred |
 | ClosureNew | M | landed for Int/Bool/String/closure/float/object/array captures; indirect calls via `rnx_closure_invoke_many` with registration in `__rnx_closure_init` |
 | Defer, RunDefers | M | landed for nested straight-line bodies; checked calls and terminating bodies fail with `E108` |
-| Assert, Panic | R | deferred: no stock backend executes `Instr.Assert` (verified in JIT and LLVM) and `Instr.Panic` has no builder emission site; `PanicIf!` lowers to Throw and is landed |
+| Assert, Panic | R | `Assert` landed: condition check plus the uncaught `Throw` path (`rnx_error_set` + entry glue); interpreter oracle governs (`assert_true` exit 0, `assert_false` exit 1 stderr `Uncaught exception: bad`; neither stock backend executes `Instr.Assert`). `Instr.Panic` stays deferred: no builder emission site (`PanicIf!` lowers to Throw, landed) |
 | Switch | M | landed for integer, enum, `Is`, and integer `Range` arms |
 | Throw, BrErr | M | landed for integer, bool, string, float, tracked object, and existing error payloads |
 | Rethrow | M | landed for in-function targets sharing an owned error binding |
@@ -321,8 +321,12 @@ object copy planner, and checked-arm receiver admission when the
 declaring class implements the receiver's interface. String
 results write the shared local directly in each arm (the builder's
 temp-plus-copy shape for heap results is not admitted). Calls on
-`Any` receivers (`CallTarget::Dyn`) stay loud: LLVM rejects Dyn
-in its verify pass, so there is no AOT oracle to match.
+`Any` receivers (`CallTarget::Dyn`) emit a class-switch dispatch
+over the classes that define the method name, with the receiver as
+arg 0: both stock backends reject Dyn in their verify passes, so
+the interpreter governs the oracle (exit 11 for `a_dyn`/`c_generic`),
+the same regime as `closure_float_capture`. The default arm traps
+`unknown method` for missing methods and dead receivers.
 
 Heap field stores generalize past the fresh-receiver rules: any
 store whose value type exactly matches the field type, whose
@@ -333,9 +337,11 @@ sites and parameter receivers are admitted under the same rules;
 the old value is released with the field type's destructor
 (object), `rnx_release_str`, or tracked dispatch for arrays and
 interface-typed fields. `PanicIf!` needs no new lowering (it is a
-conditional Throw). `Instr.Assert` stays loud: neither stock
-backend executes it (verified), so there is no oracle for its
-failure behavior. Typed `ArrayPop` stays loud (no builder
+conditional Throw). `Instr.Assert` emits a condition check that
+throws the message through the uncaught path on failure; neither
+stock backend executes it, so the interpreter oracle governs
+(`assert_true` exit 0, `assert_false` exit 1 with
+`Uncaught exception: bad`). Typed `ArrayPop` stays loud (no builder
 emission, no LLVM lowering); the builder's `__rnx_array_pop`
 builtin shape is admitted, with the popped word transferred
 through Any box/unbox temp releases.
