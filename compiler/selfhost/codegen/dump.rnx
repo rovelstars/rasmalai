@@ -274,7 +274,7 @@ fn unescapeStr(s: String): String {
                 continue;
             }
             if d == 114 {
-                out = out + "\r";
+                out = out + ByteBuffer.fromArray([13]).readString(0, 1);
                 i = i + 2;
                 continue;
             }
@@ -1115,8 +1115,9 @@ class DumpParser {
     }
 
     fn parseHeaderLine(t: String): Void {
-        let sp = indexOfSub(t, " ");
-        let verTok = sp < 0? t.slice(4, t.length()): t.slice(4, sp);
+        let rest = t.slice(4, t.length());
+        let sp = indexOfSub(rest, " ");
+        let verTok = sp < 0? rest: rest.slice(0, sp);
         let dot = indexOfSub(verTok, ".");
         let majTok = dot < 0? verTok: verTok.slice(0, dot);
         let maj = parseIntSigned(majTok);
