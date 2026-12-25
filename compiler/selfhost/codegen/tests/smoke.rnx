@@ -67,6 +67,8 @@ test fn constReturnEmitsPrologueAndGlue() {
     assert(containsText(r.text, "    call rnx_init"), "main glue calls rnx_init");
     assert(containsText(r.text, "    call rnx_report_fatal"), "main glue reports fatal");
     assert(containsText(r.text, ".Lstr_0:"), "string globals emitted");
+    assert(containsText(r.text, "Main:\n    .cfi_startproc\n    push rbp\n    .cfi_def_cfa_offset 16"), "Main prologue sequence pinned");
+    assert(containsText(r.text, "    call rnx_init\n    call __rnx_closure_init\n    mov edi, 1\n    call rnx_set_assert_strict\n    call rnx_entry_main"), "main glue init-closure-assert-entry sequence pinned");
 }
 
 test fn divEmitsZeroTrapAndMinGuard() {
@@ -85,6 +87,7 @@ test fn divEmitsZeroTrapAndMinGuard() {
         assert(containsText(r.text, "    call rnx_fatal_span"), "fatal span trap emitted");
         assert(containsText(r.text, "    mov r8, -9223372036854775808"), "INT_MIN overflow guard emitted");
         assert(containsText(r.text, "    idiv rcx"), "signed idiv emitted");
+        assert(containsText(r.text, "    cmp rcx, -1\n    jne .Lcfn0_dv1\n    mov r8, -9223372036854775808"), "div MIN-guard chain pinned");
 }
 
 test fn objNewEmitsNoteTypeHeapTrackNoteFields() {
@@ -109,6 +112,8 @@ test fn objNewEmitsNoteTypeHeapTrackNoteFields() {
         assert(containsText(r.text, "    mov esi, 3"), "HEAP_OBJ kind arg emitted");
         assert(containsText(r.text, "    call rnx_heap_track"), "heap_track call emitted");
         assert(containsText(r.text, "    call rnx_note_fields"), "note_fields call emitted");
+        assert(containsText(r.text, "    mov DWORD PTR [rax], 1\n    mov DWORD PTR [rax+4], 0\n    mov QWORD PTR [rax+8], 1"), "heap header word sequence pinned");
+        assert(containsText(r.text, "    mov rdi, QWORD PTR [rbp-8]\n    mov esi, 3\n    xor edx, edx\n    mov ecx, 32\n    call rnx_heap_track"), "heap_track argument sequence pinned");
 }
 
 test fn deferredInstructionsFailLoud() {
@@ -215,6 +220,7 @@ test fn dumpTextEmitsAndDefers() {
     let r = emitDumpText(good);
     assert(r.ok, "dump module emits, error: " + r.error);
     assert(containsText(r.text, "Main:"), "Main label emitted");
+    assert(containsText(r.text, ".globl Main\n    .type Main, @function\nMain:"), "Main symbol directives pinned");
     assert(containsText(r.text, "    mov rax, 7"), "const from dump emitted");
     let bad = "module\nfn 0 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[vec4f,vec4f,vec4f]\n block 0:\n  VecArith span=0..0 dst=%0 op=Add kind=F lhs=%1 rhs=%2\n  term Ret [%0]\nclass_index=\u{7b}\u{7d}\nstatics=[]\nend\n";
     let rb = emitDumpText(bad);
