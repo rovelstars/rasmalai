@@ -753,8 +753,15 @@ fn isNestedArrayTy(t: LirType): Bool {
     return lirTypeTag(innerOf(t)) == TAG_ARRAY;
 }
 
+fn isObjArrayTy(t: LirType): Bool {
+    if lirTypeTag(t) != TAG_ARRAY {
+        return false;
+    }
+    return lirTypeTag(innerOf(t)) == TAG_OBJ;
+}
+
 fn isAdmittedArrayTy(t: LirType): Bool {
-    return isScalarArrayTy(t) || isStringArrayTy(t) || isNestedArrayTy(t);
+    return isScalarArrayTy(t) || isStringArrayTy(t) || isNestedArrayTy(t) || isObjArrayTy(t);
 }
 
 fn arrayElemWidthOf(t: LirType): Int {
@@ -1199,7 +1206,7 @@ fn classifyInstr(m: Module, f: Function, ins: Instr, inDefer: Bool): String {
         }
         let di = 0;
         while di < call.dsts.length() {
-            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) && !(isEnumLocal(f, call.dsts[di]) && !inDefer) && !(isStringLocalSpawn(f, call.dsts[di]) && !inDefer) && !(isPoolLocalSpawn(f, call.dsts[di]) && !inDefer) && !(isVecLocalSpawn(f, call.dsts[di]) && !inDefer) && !(call.dsts.length() > 1 && !inDefer) {
+            if heapLocal(f, call.dsts[di]) && !(admittedArrayLocal(f, call.dsts[di]) && !inDefer) && !(closureLocal(f, call.dsts[di]) && !inDefer) && !(isObjLocal(f, call.dsts[di]) && !inDefer) && !(isEnumLocal(f, call.dsts[di]) && !inDefer) && !(isStringLocalSpawn(f, call.dsts[di]) && !inDefer) && !(isPoolLocalSpawn(f, call.dsts[di]) && !inDefer) && !(isVecLocalSpawn(f, call.dsts[di]) && !inDefer) && !(call.dsts.length() > 1 && !inDefer) {
                 return "Call heap result in fn " + f.name;
             }
             di = di + 1;

@@ -24,7 +24,7 @@ fn emitCase(corpusDir: String, outDir: String, name: String): Void {
     }
     if name == "array_string" {
         assert(r.text.contains("mov edx, 8\n    lea rcx, [rip + .Larray_string_slot_drop]\n    call rnx_heap_track"), "String array tracks eight-byte slots with a destructor");
-        assert(r.text.contains("mov rdi, QWORD PTR [rdi]\n    jmp rnx_release_str"), "array destructor loads the stored pointer");
+        assert(r.text.contains(".Larray_string_slot_drop:\n    .cfi_startproc\n    jmp rnx_release_str"), "array destructor releases the stored string pointer");
         assert(r.text.split("    call rnx_retain\n").length() == 9, "pushes, materialized gets and replacements each retain one share");
     }
     if name.startsWith("arc_copy_fresh_return") || name == "arc_fresh_source_return_with_copy" {
@@ -619,7 +619,7 @@ test fn corpusEmitsAllCases() {
     assert(w3.isOk(), "join negative error written");
     let objText = fs.readText(corpusDir + "/array_obj_elem.lir").unwrap();
     let ob = emitDumpText(objText);
-    assert(!ob.ok && ob.error.contains("deferred instruction ArrayNew"), "object-element arrays stay loud: " + ob.error);
-    let w4 = fs.writeText(outDir + "/array_obj_elem.err", ob.error + "\n", .Overwrite);
-    assert(w4.isOk(), "object-element error written");
+    assert(ob.ok, "object-element arrays emit: " + ob.error);
+    let w4 = fs.writeText(outDir + "/array_obj_elem.s", ob.text, .Overwrite);
+    assert(w4.isOk(), "object-element asm written");
 }

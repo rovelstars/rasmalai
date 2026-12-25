@@ -717,6 +717,12 @@ class Emitter {
             if name == "__rnx_array_pop" {
                 symbol = "rnx_array_pop";
             }
+            if name == "streq" {
+                symbol = "rnx_string_eq";
+            }
+            if name == "__rnx_io_pretty" || name == "__rnx_file_write_text" || name == "__rnx_file_close" || name == "__rnx_file_from_handle" || name == "__rnx_io_warn_missing_arg" || name == "__rnx_string_char_code_at" || name == "__rnx_string_slice" || name == "__rnx_typeof_any" || name == "__rnx_int_to_str" || name == "__rnx_uint_to_str" {
+                symbol = name.slice(2, name.length());
+            }
             if name == "__rnx_thread_join_val" || name == "__rnx_thread_join_err" || name == "__rnx_task_await_val" || name == "__rnx_task_await_err" || name == "__rnx_pool_new" || name == "__rnx_sync_atomic_get" || name == "__rnx_sync_atomic_fetch_add" || name == "__rnx_sync_atomic_set" || name == "__rnx_sync_atomic_cas" {
                 let definedHere2 = false;
                 let fi2 = 0;
@@ -1370,6 +1376,8 @@ class Emitter {
                 } else if lirTypeTag(this.localTy(f, value)) == TAG_ANY {
                     this.loadSlot("rdi", value);
                     this.line("    call rnx_any_retain");
+                } else if lirTypeTag(this.localTy(f, value)) == TAG_OBJ {
+                    this.retainObjectLocal(value);
                 }
                 this.loadSlot("rdi", arr);
                 this.loadSlot("rsi", value);
@@ -1416,17 +1424,35 @@ class Emitter {
                     if dst >= f.params.length() && !this.ownsObjectLocal(dst) {
                         this.objectDrops.push(dst);
                     }
+                } else if lirTypeTag(this.localTy(f, dst)) == TAG_OBJ {
+                    this.line("    sub rsp, 16");
+                    this.line("    mov QWORD PTR [rsp], rax");
+                    this.line("    mov rdi, rax");
+                    this.line("    call rnx_retain");
+                    this.loadSlot("rdi", dst);
+                    this.line("    mov " + slot(dst) + ", 0");
+                    this.line("    call rnx_any_release");
+                    this.line("    mov rax, QWORD PTR [rsp]");
+                    this.line("    add rsp, 16");
+                    this.storeSlot(dst, "rax");
+                    if dst >= f.params.length() && !this.ownsObjectLocal(dst) {
+                        this.objectDrops.push(dst);
+                    }
                 } else {
                     this.storeSlot(dst, "rax");
                 }
             }
             pass;
             case.ArraySet(span, arr, index, value, elemSize, unchecked):
-            if this.checkArrayElement(f, "ArraySet", arr, value, elemSize) && this.checkArrayIndex(f, "ArraySet", index) {
+            let setArrTy = this.localTy(f, arr);
+            if lirTypeTag(setArrTy) == TAG_ARRAY && lirTypeTag(innerOf(setArrTy)) == TAG_OBJ && this.heldMidOverwrite(f, arr) {
+                this.deferInstr("ArraySet", "R", "held-mid interleaved element release is layout-dependent: the held reference deinit position shifts with the field count and values, so stock destroy order is not reproducible across object-array layouts");
+            } else if this.checkArrayElement(f, "ArraySet", arr, value, elemSize) && this.checkArrayIndex(f, "ArraySet", index) {
                 let stringValue = this.isStringLocal(f, value);
                 let arrayValue = this.isArrayLocal(f, value);
                 let anyValue = lirTypeTag(this.localTy(f, value)) == TAG_ANY;
-                if stringValue || arrayValue || anyValue {
+                let objValue = lirTypeTag(this.localTy(f, value)) == TAG_OBJ;
+                if stringValue || arrayValue || anyValue || objValue {
                     if anyValue {
                         this.loadSlot("rdi", value);
                         this.line("    call rnx_any_retain");
@@ -1447,6 +1473,10 @@ class Emitter {
                     this.line("    add rsp, 16");
                     this.line("    call rnx_release_str");
                 } else if anyValue {
+                    this.line("    mov rdi, QWORD PTR [rsp]");
+                    this.line("    add rsp, 16");
+                    this.line("    call rnx_any_release");
+                } else if objValue {
                     this.line("    mov rdi, QWORD PTR [rsp]");
                     this.line("    add rsp, 16");
                     this.line("    call rnx_any_release");
@@ -1855,6 +1885,9 @@ class Emitter {
                 this.line("    mov " + slot(src) + ", 0");
             }
             this.line("    mov " + slot(dst) + ", rax");
+            if lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && dst >= f.params.length() && !this.ownsObjectLocal(dst) && arc != ARC_BORROW_CAST {
+                this.objectDrops.push(dst);
+            }
             return;
         }
         let dt = lirTypeTag(this.localTy(f, dst));
@@ -1883,7 +1916,7 @@ class Emitter {
             return;
         }
         if isHeapTag(dt) || isHeapTag(st) || dt == TAG_ERROR || st == TAG_ERROR || dt == TAG_TUPLE || st == TAG_TUPLE || dt == TAG_RANGE || st == TAG_RANGE {
-            this.deferInstr(what, "M", "ownership-carrying copy is tranche 2");
+            this.deferInstr(what + " d" + dst.toString() + "s" + src.toString(), "M", "ownership-carrying copy is tranche 2");
             return;
         }
         let df = dt == TAG_F64 || dt == TAG_F32;
@@ -1915,6 +1948,13 @@ class Emitter {
 
     fn isArrayLocal(f: Function, localId: Int): Bool {
         return localId >= 0 && localId < f.locals.length() && lirTypeTag(this.localTy(f, localId)) == TAG_ARRAY;
+    }
+    fn isOwnedArrayLocal(f: Function, localId: Int): Bool {
+        if !this.isArrayLocal(f, localId) {
+            return false;
+        }
+        let it = lirTypeTag(innerOf(this.localTy(f, localId)));
+        return it == TAG_OBJ || it == TAG_STR || it == TAG_ARRAY;
     }
 
     fn isStringLocal(f: Function, localId: Int): Bool {
@@ -1963,14 +2003,14 @@ class Emitter {
         if itag == TAG_ARRAY {
             let dsym = this.arrayDtorSym(inner);
             if dsym == null {
-                this.line("    xor edx, edx");
+                this.line("    lea rdx, [rip + rnx_any_release]");
             } else {
                 this.line("    lea rdx, [rip + " + dsym + "]");
             }
         } else if itag == TAG_STR {
             this.line("    lea rdx, [rip + rnx_release_str]");
         } else {
-            this.line("    xor edx, edx");
+            this.line("    lea rdx, [rip + rnx_any_release]");
         }
         this.line("    call rnx_release_array");
     }
@@ -2024,7 +2064,8 @@ class Emitter {
             let scalar4 = elemSize == 4 && tag == TAG_F32;
             let nested = (elemSize == 8 || elemSize == 4) && tag == TAG_ARRAY;
             let vec8 = elemSize == 8 && (tag == TAG_VEC4F || tag == TAG_VEC4I);
-            if scalar8 || scalar4 || nested || vec8 {
+            let obj8 = elemSize == 8 && tag == TAG_OBJ;
+            if scalar8 || scalar4 || nested || vec8 || obj8 {
                 if arr >= f.params.length() && !this.ownsObjectLocal(arr) {
                     this.deferInstr(op, "R", "array slot has no owned producer");
                     return null;
@@ -2086,10 +2127,12 @@ class Emitter {
         } else if etag == TAG_ARRAY {
             let dsym = this.arrayDtorSym(elem as LirType);
             if dsym == null {
-                this.line("    xor ecx, ecx");
+                this.line("    lea rcx, [rip + rnx_any_release]");
             } else {
                 this.line("    lea rcx, [rip + " + dsym + "]");
             }
+        } else if etag == TAG_OBJ {
+            this.line("    lea rcx, [rip + rnx_any_release]");
         } else {
             this.line("    xor ecx, ecx");
         }
@@ -3242,9 +3285,21 @@ class Emitter {
     fn releaseObjectLocal(localId: Int): Void {
         let f = this.m.functions[this.curFn];
         let ty = this.localTy(f, localId);
-        if lirTypeTag(ty) == TAG_ARRAY && lirTypeTag(innerOf(ty)) == TAG_ARRAY {
-            this.releaseNestedArray(f, localId);
-            return;
+        if lirTypeTag(ty) == TAG_ARRAY {
+            let inner = innerOf(ty);
+            let itag = lirTypeTag(inner);
+            if itag == TAG_ARRAY {
+                this.releaseNestedArray(f, localId);
+                return;
+            }
+            if itag == TAG_OBJ {
+                this.loadSlot("rdi", localId);
+                this.line("    mov " + slot(localId) + ", 0");
+                this.line("    mov esi, " + this.arrayElemWidth(inner).toString());
+                this.line("    lea rdx, [rip + rnx_any_release]");
+                this.line("    call rnx_release_array");
+                return;
+            }
         }
         this.loadSlot("rdi", localId);
         this.line("    mov " + slot(localId) + ", 0");
@@ -3976,6 +4031,91 @@ class Emitter {
         return false;
     }
 
+    fn arrayGetObjProducer(f: Function, bi: Int, ii: Int, src: Int): Bool {
+        let instrs = f.blocks[bi].instrs;
+        let j = ii - 1;
+        while j >= 0 {
+            switch instrs[j] {
+                case.ArrayGet(_, gdst, _, _, _, _):
+                if gdst == src && lirTypeTag(this.localTy(f, gdst)) == TAG_OBJ {
+                    return true;
+                }
+                pass;
+                default:
+                let dsts: Array<Int> = [];
+                instrDsts(instrs[j], dsts);
+                if containsInt(dsts, src) {
+                    return false;
+                }
+                pass;
+            }
+            j = j - 1;
+        }
+        return false;
+    }
+
+    fn constIntOfLocal(f: Function, localId: Int): Int {
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                switch instrs[ii] {
+                    case.Const(_, cdst, lit):
+                    if cdst == localId {
+                        switch lit {
+                            case.Int(v):
+                            return v;
+                            pass;
+                            default:
+                            pass;
+                        }
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        return -1;
+    }
+
+    fn heldMidOverwrite(f: Function, arr: Int): Bool {
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let instrs = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < instrs.length() {
+                switch instrs[ii] {
+                    case.ArraySet(_, sarr, sidx, _, _, _):
+                    if sarr == arr && this.constIntOfLocal(f, sidx) >= 1 {
+                        let j = 0;
+                        while j < ii {
+                            switch instrs[j] {
+                                case.ArrayGet(_, gdst, garr, gidx, _, _):
+                                if garr == arr && lirTypeTag(this.localTy(f, gdst)) == TAG_OBJ && gdst >= f.params.length() && this.constIntOfLocal(f, gidx) >= 1 {
+                                    return true;
+                                }
+                                pass;
+                                default:
+                                pass;
+                            }
+                            j = j + 1;
+                        }
+                    }
+                    pass;
+                    default:
+                    pass;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        return false;
+    }
+
     fn genrefGetProducer(f: Function, bi: Int, ii: Int, src: Int): Bool {
         let instrs = f.blocks[bi].instrs;
         let j = ii - 1;
@@ -4037,13 +4177,17 @@ class Emitter {
                                 anyCopies = true;
                             }
                             let param = src < f.params.length() && lirTypeTag(f.params[src]) == lirTypeTag(this.localTy(f, dst));
-                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || castBorrows[src] || this.ownsObjectLocal(src) || this.enumNewProducer(f, bi, ii, src) || this.genrefGetProducer(f, bi, ii, src)) {
+                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || castBorrows[src] || this.ownsObjectLocal(src) || this.enumNewProducer(f, bi, ii, src) || this.genrefGetProducer(f, bi, ii, src) || this.arrayGetObjProducer(f, bi, ii, src)) {
                                 let site = this.objectCopySite(f, bi, ii, dst, true);
                                 if site >= 0 {
                                     let facts = this.arcFacts as ReleaseOldRes;
-                                    plans[bi][ii] = ARC_RETAIN_COPY;
-                                    if facts.siteSafe[site] {
-                                        plans[bi][ii] = ARC_RETAIN_OVERWRITE;
+                                    if this.arrayGetObjProducer(f, bi, ii, src) && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ {
+                                        plans[bi][ii] = copies[dst]? ARC_OVERWRITE: ARC_MOVE;
+                                    } else {
+                                        plans[bi][ii] = ARC_RETAIN_COPY;
+                                        if facts.siteSafe[site] {
+                                            plans[bi][ii] = ARC_RETAIN_OVERWRITE;
+                                        }
                                     }
                                     sources[src] = true;
                                     changed = changed || !copies[dst];
@@ -4151,6 +4295,14 @@ class Emitter {
                                     }
                                 } else if ii > 0 {
                                     if plans[bi][ii] == ARC_NONE && this.genrefGetProducer(f, bi, ii, src) && this.isSingleUseTemp(f, src) {
+                                        plans[bi][ii] = copies[dst]? ARC_OVERWRITE: ARC_MOVE;
+                                        sources[src] = true;
+                                        changed = changed || !copies[dst] || !castMoves[dst];
+                                        copies[dst] = true;
+                                        castMoves[dst] = true;
+                                        anyCopies = true;
+                                    }
+                                    if plans[bi][ii] == ARC_NONE && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ && this.arrayGetObjProducer(f, bi, ii, src) {
                                         plans[bi][ii] = copies[dst]? ARC_OVERWRITE: ARC_MOVE;
                                         sources[src] = true;
                                         changed = changed || !copies[dst] || !castMoves[dst];
@@ -4383,6 +4535,15 @@ class Emitter {
                             case.GenRefGet(_, gdst3, _):
                             freshWrite = gdst3 == dst;
                             pass;
+                            case.ArrayGet(_, agdst, _, _, _, _):
+                            freshWrite = agdst == dst;
+                            pass;
+                            case.GetField(_, gdst4, _, _):
+                            freshWrite = gdst4 == dst;
+                            pass;
+                            case.GetFieldByName(_, gdst5, _, _):
+                            freshWrite = gdst5 == dst;
+                            pass;
                             case.Copy(_, _, csrc):
                             if ii > 0 {
                                 switch block.instrs[ii - 1] {
@@ -4578,7 +4739,7 @@ class Emitter {
     }
 
     fn admittedArrayElemTag(tag: Int): Bool {
-        return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_STR || tag == TAG_F32 || tag == TAG_ARRAY || tag == TAG_ANY || tag == TAG_VEC4F || tag == TAG_VEC4I;
+        return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_BOOL || tag == TAG_F64 || tag == TAG_STR || tag == TAG_F32 || tag == TAG_ARRAY || tag == TAG_ANY || tag == TAG_VEC4F || tag == TAG_VEC4I || tag == TAG_OBJ;
     }
 
     fn isAdmittedArraySlot(f: Function, slotId: Int): Bool {
@@ -7128,6 +7289,7 @@ class Emitter {
             case.ArrayPop(_, _, _): return;
             case.Release(_, _, _): return;
             case.ClosureNew(_, _, _, _, _, _): return;
+            case.Defer(_, _): return;
             default: pass;
         }
         let slots: Array<Int> = [];
@@ -7270,6 +7432,23 @@ class Emitter {
             return;
         }
         if this.deferBodies.length() != 0 {
+            let dbp = 0;
+            while dbp < this.deferBodies.length() {
+                let dflat = flattenInstrs(this.deferBodies[dbp]);
+                let dfi = 0;
+                while dfi < dflat.length() {
+                    switch dflat[dfi] {
+                        case.ArrayNew(_, ddst, _, _):
+                        if ddst >= f.params.length() && this.isArrayLocal(f, ddst) && !this.ownsObjectLocal(ddst) {
+                            this.objectDrops.push(ddst);
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    dfi = dfi + 1;
+                }
+                dbp = dbp + 1;
+            }
             let touched = false;
             let db = 0;
             while db < this.deferBodies.length() && !touched {
@@ -7288,12 +7467,12 @@ class Emitter {
                     }
                     let si = 0;
                     while si < reads.length() && !touched {
-                        touched = this.isArrayLocal(f, reads[si]) || this.isStringLocal(f, reads[si]);
+                        touched = this.isOwnedArrayLocal(f, reads[si]) || this.isStringLocal(f, reads[si]);
                         si = si + 1;
                     }
                     let wi = 0;
                     while wi < writes.length() && !touched {
-                        touched = this.isArrayLocal(f, writes[wi]) || this.isStringLocal(f, writes[wi]);
+                        touched = this.isOwnedArrayLocal(f, writes[wi]) || this.isStringLocal(f, writes[wi]);
                         wi = wi + 1;
                     }
                     fi = fi + 1;
@@ -8072,7 +8251,6 @@ class Emitter {
             this.line("    .text");
             this.line(".Larray_string_slot_drop:");
             this.line("    .cfi_startproc");
-            this.line("    mov rdi, QWORD PTR [rdi]");
             this.line("    jmp rnx_release_str");
             this.line("    .cfi_endproc");
         }

@@ -783,26 +783,25 @@ test fn spawnArrayF32ReachesLink() {
     assert(!fs.exists(reqPath), "packed f32 build emits no seam request");
 }
 
-test fn spawnObjectArrayKeepsCore1Seam() {
+test fn spawnObjectArrayReachesLink() {
     let dir = scratchDir("spawnobjarray");
     writeProtected(dir + "/Project.config", demoConfig());
     writeText(dir + "/src/main.rnx", "class Probe \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nfn Main(): Int \{\n    let values = [new Probe(1)];\n    values.push(new Probe(2));\n    return values[0].id;\n}\n");
     let reqPath = dir + "/request.txt";
     let out = runCli(magicArchiveEnv(dir, reqPath, [], []));
-    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "object-element array keeps seam: " + out.code.toString() + " " + out.stderr);
-    assert(fs.readText(reqPath).unwrap().startsWith("host-request kind=codegen\n"), "object-element array request keeps codegen shape");
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "object-element array reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "object-element array build emits no seam request");
 }
 
-test fn spawnCoverageDeferKeepsCore1Seam() {
+test fn spawnCoveragePrintReachesLink() {
     let dir = scratchDir("spawncover");
     writeProtected(dir + "/Project.config", demoConfig());
     writeText(dir + "/src/main.rnx", "fn Main(): Int \{\n    println!(1155);\n    return 0;\n}\n");
     let reqPath = dir + "/request.txt";
     let input = magicArchiveEnv(dir, reqPath, [], []);
     let out = runCli(input);
-    assert(out.code == 71 && out.stdout == "" && out.stderr == "", "println coverage defer keeps seam: " + out.code.toString() + " " + out.stderr);
-    let text = fs.readText(reqPath).unwrap();
-    assert(text.startsWith("host-request kind=codegen\ncommand=build\nmode=release\nprofile=release\nentry=Main\n"), "coverage-deferred request shape: " + text);
+    assert(out.code == 1 && out.stderr.indexOf("cc link failed") >= 0, "println coverage reaches link: " + out.code.toString() + " " + out.stderr);
+    assert(!fs.exists(reqPath), "coverage print build emits no seam request");
 }
 
 test fn archiveRunSeamsInsteadOfStagedSpawn() {

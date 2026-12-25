@@ -1,78 +1,830 @@
-module
-class 0 name=Probe struct=false tparams=[] fields=[id:i64:false:Probe] field_index={id=0} methods={} deinit=-1 dtor=0 ifaces=[] parent=-1
-fn 0 name=dropProbe params=[obj:Probe] sig_params=[obj:Probe] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe,i64,i64,i64]
+lir 1.0 target=x86_64-linux-gnu
+class 0 name=Probe struct=false tparams=[] fields=[id:i64:false:Probe] field_index={id=0} methods={} deinit=1 dtor=17 ifaces=[] parent=-1
+class 1 name=std.async.PromiseResult struct=false tparams=[T] fields=[status:str:false:std.async.PromiseResult,value:any:false:std.async.PromiseResult,reason:str:false:std.async.PromiseResult] field_index={reason=2,status=0,value=1} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 2 name=std.async.PromiseWithResolvers struct=false tparams=[T] fields=[promise:obj:std.async.Promise:false:std.async.PromiseWithResolvers] field_index={promise=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 3 name=std.async.Promise struct=false tparams=[T] fields=[_state:i64:false:std.async.Promise,_value:any:false:std.async.Promise,_reason:str:false:std.async.Promise,_handlers:array<any>:false:std.async.Promise,_rejectHandlers:array<any>:false:std.async.Promise,_tasks:array<i64>:false:std.async.Promise,_futureTask:i64:false:std.async.Promise,_syncId:i64:false:std.async.Promise,_errorHandle:i64:false:std.async.Promise] field_index={_errorHandle=8,_futureTask=6,_handlers=3,_reason=2,_rejectHandlers=4,_state=0,_syncId=7,_tasks=5,_value=1} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 4 name=std.env.Env struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 5 name=std.env.RnxHost struct=false tparams=[] fields=[version:str:false:std.env.RnxHost,args:array<str>:false:std.env.RnxHost] field_index={args=1,version=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 6 name=std.prelude.Int struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 7 name=std.prelude.Float struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 8 name=std.prelude.FastFloat struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 9 name=std.prelude.Float32 struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 10 name=std.prelude.FastFloat32 struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 11 name=std.prelude.Float64 struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 12 name=std.prelude.FastFloat64 struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 13 name=std.prelude.Bool struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 14 name=std.prelude.String struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 15 name=std.prelude.Char struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 16 name=std.prelude.Array struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 17 name=std.prelude.Map struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 18 name=std.prelude.Set struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 19 name=std.prelude.Error struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 20 name=std.prelude.Any struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 21 name=std.prelude.Void struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 22 name=std.prelude.GenRef struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 23 name=std.prelude.CPU struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 24 name=std.prelude.Target struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 25 name=std.prelude.ArrayIter struct=false tparams=[T] fields=[arr:array<any>:false:std.prelude.ArrayIter,i:i64:false:std.prelude.ArrayIter] field_index={arr=0,i=1} methods={next=-1:false:std.prelude.ArrayIter} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[0] parent=-1
+class 26 name=std.bytes.ByteBuffer struct=false tparams=[] fields=[handle:i64:false:std.bytes.ByteBuffer] field_index={handle=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 27 name=std.bytes.UInt8View struct=false tparams=[] fields=[h:i64:false:std.bytes.UInt8View,byteLen:i64:false:std.bytes.UInt8View,owner:any:false:std.bytes.UInt8View] field_index={byteLen=1,h=0,owner=2} methods={handle=-1:false:std.bytes.UInt8View} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[2] parent=-1
+class 28 name=std.bytes.UInt16View struct=false tparams=[] fields=[h:i64:false:std.bytes.UInt16View,byteLen:i64:false:std.bytes.UInt16View,owner:any:false:std.bytes.UInt16View] field_index={byteLen=1,h=0,owner=2} methods={handle=-1:false:std.bytes.UInt16View} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[2] parent=-1
+class 29 name=std.bytes.UInt32View struct=false tparams=[] fields=[h:i64:false:std.bytes.UInt32View,byteLen:i64:false:std.bytes.UInt32View,owner:any:false:std.bytes.UInt32View] field_index={byteLen=1,h=0,owner=2} methods={handle=-1:false:std.bytes.UInt32View} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[2] parent=-1
+class 30 name=std.bytes.UInt64View struct=false tparams=[] fields=[h:i64:false:std.bytes.UInt64View,byteLen:i64:false:std.bytes.UInt64View,owner:any:false:std.bytes.UInt64View] field_index={byteLen=1,h=0,owner=2} methods={handle=-1:false:std.bytes.UInt64View} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[2] parent=-1
+class 31 name=std.bytes.Float32View struct=false tparams=[] fields=[h:i64:false:std.bytes.Float32View,byteLen:i64:false:std.bytes.Float32View,owner:any:false:std.bytes.Float32View] field_index={byteLen=1,h=0,owner=2} methods={handle=-1:false:std.bytes.Float32View} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[2] parent=-1
+class 32 name=std.bytes.Float64View struct=false tparams=[] fields=[h:i64:false:std.bytes.Float64View,byteLen:i64:false:std.bytes.Float64View,owner:any:false:std.bytes.Float64View] field_index={byteLen=1,h=0,owner=2} methods={handle=-1:false:std.bytes.Float64View} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[2] parent=-1
+class 33 name=std.sync.AtomicInt struct=false tparams=[] fields=[id:i64:false:std.sync.AtomicInt] field_index={id=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 34 name=std.sync.Channel struct=false tparams=[] fields=[id:i64:false:std.sync.Channel] field_index={id=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 35 name=std.sync.Mutex struct=false tparams=[] fields=[id:i64:false:std.sync.Mutex] field_index={id=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 36 name=std.sync.RwLock struct=false tparams=[] fields=[id:i64:false:std.sync.RwLock] field_index={id=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 37 name=std.sync.Condvar struct=false tparams=[] fields=[id:i64:false:std.sync.Condvar] field_index={id=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 38 name=std.sync.Barrier struct=false tparams=[] fields=[id:i64:false:std.sync.Barrier,count:i64:false:std.sync.Barrier] field_index={count=1,id=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 39 name=std.sync.Thread struct=false tparams=[] fields=[id:i64:false:std.sync.Thread] field_index={id=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 40 name=std.fs.Mmap struct=false tparams=[] fields=[handle:i64:false:std.fs.Mmap,length:i64:false:std.fs.Mmap,isOpen:bool:false:std.fs.Mmap] field_index={handle=0,isOpen=2,length=1} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 41 name=std.fs.FileStat struct=false tparams=[] fields=[size:i64:false:std.fs.FileStat,isFile:bool:false:std.fs.FileStat,isDir:bool:false:std.fs.FileStat,isLink:bool:false:std.fs.FileStat,modified:i64:false:std.fs.FileStat,mode:i64:false:std.fs.FileStat] field_index={isDir=2,isFile=1,isLink=3,mode=5,modified=4,size=0} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 42 name=std.fs.File struct=false tparams=[] fields=[handle:i64:false:std.fs.File,path:str:false:std.fs.File,isOpen:bool:false:std.fs.File] field_index={handle=0,isOpen=2,path=1} methods={close=5:false:std.fs.File,writeText=4:false:std.fs.File} deinit=-864691128455135231 dtor=18 ifaces=[] parent=-1
+class 43 name=std.fs.Path struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 44 name=std.fs.FsTextReq struct=false tparams=[] fields=[path:any:false:std.fs.FsTextReq,wr:any:false:std.fs.FsTextReq] field_index={path=0,wr=1} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 45 name=std.fs.FsBytesReq struct=false tparams=[] fields=[path:any:false:std.fs.FsBytesReq,wr:any:false:std.fs.FsBytesReq] field_index={path=0,wr=1} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 46 name=std.fs.FsWriteTextReq struct=false tparams=[] fields=[path:any:false:std.fs.FsWriteTextReq,text:any:false:std.fs.FsWriteTextReq,mode:i64:false:std.fs.FsWriteTextReq,wr:any:false:std.fs.FsWriteTextReq] field_index={mode=2,path=0,text=1,wr=3} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 47 name=std.fs.FsWriteBytesReq struct=false tparams=[] fields=[path:any:false:std.fs.FsWriteBytesReq,data:any:false:std.fs.FsWriteBytesReq,mode:i64:false:std.fs.FsWriteBytesReq,wr:any:false:std.fs.FsWriteBytesReq] field_index={data=1,mode=2,path=0,wr=3} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 48 name=std.fs.FsStatReq struct=false tparams=[] fields=[path:any:false:std.fs.FsStatReq,wr:any:false:std.fs.FsStatReq] field_index={path=0,wr=1} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 49 name=std.fs.FsDirReq struct=false tparams=[] fields=[path:any:false:std.fs.FsDirReq,wr:any:false:std.fs.FsDirReq] field_index={path=0,wr=1} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 50 name=std.fs.FsCopyReq struct=false tparams=[] fields=[src:any:false:std.fs.FsCopyReq,dst:any:false:std.fs.FsCopyReq,mode:i64:false:std.fs.FsCopyReq,wr:any:false:std.fs.FsCopyReq] field_index={dst=1,mode=2,src=0,wr=3} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 51 name=std.fs.FsMoveReq struct=false tparams=[] fields=[src:any:false:std.fs.FsMoveReq,dst:any:false:std.fs.FsMoveReq,wr:any:false:std.fs.FsMoveReq] field_index={dst=1,src=0,wr=2} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 52 name=std.prelude.IO struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 53 name=std.prelude.Thread struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 54 name=std.prelude.ThreadPool struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+class 55 name=__ns_std.io.io struct=false tparams=[] fields=[] field_index={} methods={} deinit=-864691128455135231 dtor=-864691128455135231 ifaces=[] parent=-1
+interface 0 name=std.prelude.Iterator tparams=[T] methods=[next:()->any:false] method_index={next=0}
+interface 1 name=std.prelude.Iterable tparams=[T] methods=[iterator:()->obj:std.prelude.Iterator:false] method_index={iterator=0}
+interface 2 name=std.bytes.NumericBuffer tparams=[] methods=[handle:()->i64:false] method_index={handle=0}
+enum 0 name=std.prelude.Arch variants=[X86_64:(),Aarch64:(),Wasm32:()] variant_index={Aarch64=1,Wasm32=2,X86_64=0} dtor=-864691128455135231
+enum 1 name=std.prelude.OS variants=[Linux:(),Windows:(),macOS:(),UEFI:(),WASI:(),FreeBSD:(),None:()] variant_index={FreeBSD=5,Linux=0,None=6,UEFI=3,WASI=4,Windows=1,macOS=2} dtor=-864691128455135231
+enum 2 name=std.prelude.Result variants=[Ok:(any),Err:(any)] variant_index={Err=1,Ok=0} dtor=19
+enum 3 name=std.fs.OpenMode variants=[Read:(),Write:(),Append:(),ReadWrite:()] variant_index={Append=2,Read=0,ReadWrite=3,Write=1} dtor=-864691128455135231
+enum 4 name=std.fs.WriteMode variants=[CreateNew:(),Create:(),Overwrite:(),Append:()] variant_index={Append=3,Create=1,CreateNew=0,Overwrite=2} dtor=-864691128455135231
+enum 5 name=std.fs.CopyMode variants=[Overwrite:(),SkipExisting:()] variant_index={Overwrite=0,SkipExisting=1} dtor=-864691128455135231
+enum 6 name=std.io.ColorLevel variants=[TrueColor:(),Ansi256:(),Ansi16:(),Ascii:()] variant_index={Ansi16=2,Ansi256=1,Ascii=3,TrueColor=0} dtor=-864691128455135231
+fn 0 name=counter params=[i64] sig_params=[i64] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,i64,i64,i64,bool,i64,i64,i64,bool,i64,i64,i64,i64] local_facts=[1,1,1,1,17,17,1,1,17,1,1,17,17]
  block 0:
-  GetField span=0..0 dst=%1 obj=%0 field=0
-  StaticLoad span=0..0 dst=%2 slot=0
-  Const span=0..0 dst=%3 lit=Int(10)
-  Arith span=0..0 op=Mul kind=Int dst=%2 lhs=%2 rhs=%3
-  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%2 rhs=%1
-  StaticStore span=0..0 slot=0 src=%2
-  term Ret []
-fn 1 name=make params=[i64] sig_params=[i64] ret=obj:Probe throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,obj:Probe]
- block 0:
-  ObjNew span=0..0 dst=%1 class=0 size=24
-  SetField span=0..0 obj=%1 field=0 value=%0
+  StaticLoad span=30..61 dst=%2 slot=1
+  Const span=30..61 dst=%3 lit=Int(0)
+  Cmp span=30..61 op=NotEq kind=Int dst=%4 lhs=%2 rhs=%3
+  term BrIf span=30..61 cond=%4 then=1 else=2
+ block 1:
+  StaticLoad span=30..61 dst=%1 slot=0
+  term Br 3
+ block 2:
+  Const span=30..61 dst=%1 lit=Int(0)
+  StaticStore span=30..61 slot=0 src=%1
+  Const span=30..61 dst=%6 lit=Int(1)
+  StaticStore span=30..61 slot=1 src=%6
+  term Br 3
+ block 3:
+  Const span=69..71 dst=%7 lit=Int(0)
+  Cmp span=64..71 op=NotEq kind=Int dst=%8 lhs=%0 rhs=%7
+  term BrIf span=61..115 cond=%8 then=5 else=4
+ block 4:
   term Ret [%1]
-fn 2 name=observe params=[] sig_params=[] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,i64,i64]
+ block 5:
+  Const span=97..100 dst=%9 lit=Int(10)
+  Arith span=89..100 op=Mul kind=Int dst=%10 lhs=%1 rhs=%9
+  Arith span=89..103 op=Add kind=Int dst=%11 lhs=%10 rhs=%0
+  StaticLoad span=81..109 dst=%12 slot=0
+  Copy span=81..109 dst=%1 src=%11
+  StaticStore span=81..109 slot=0 src=%1
+  term Br 4
+fn 1 name=Probe.deinit params=[obj:Probe] sig_params=[obj:Probe] ret=void throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe,i64,i64] local_facts=[17,1,17]
  block 0:
-  StaticLoad span=0..0 dst=%0 slot=0
-  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
-  Const span=0..0 dst=%1 lit=Str("\n")
-  Const span=0..0 dst=%2 lit=Int(32)
-  Const span=0..0 dst=%3 lit=Int(1)
-  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%1 rhs=%2
-  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%2,%3]
+  GetField span=240..247 dst=%1 obj=%0 field=0
+  Call span=232..248 dsts=[%2] err=- target=Fn(0) args=[%1]
   term Ret []
-fn 3 name=printId params=[i64] sig_params=[i64] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,i64,i64]
+fn 2 name=probe params=[] sig_params=[] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe,i64,array<obj:Probe>,array<obj:Probe>,obj:Probe,i64,null,i64,obj:Probe,obj:Probe,obj:Probe,i64,i64,obj:Probe,i64,array<any>,any,i64,any,obj:Probe,i64,obj:Probe,i64,obj:Probe,i64] local_facts=[2,17,2,2,2,17,17,1,26,2,2,17,1,2,1,2,2,1,2,26,1,26,1,26,1]
  block 0:
-  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_i64) args=[%0]
-  Const span=0..0 dst=%1 lit=Str("\n")
-  Const span=0..0 dst=%2 lit=Int(32)
-  Const span=0..0 dst=%3 lit=Int(1)
-  Arith span=0..0 op=Add kind=Int dst=%2 lhs=%1 rhs=%2
-  Call span=0..0 dsts=[] err=- target=Builtin(rnx_print_str) args=[%2,%3]
+  ObjNew span=296..308 dst=%0 class=0 size=24
+  Copy span=296..308 dst=%19 src=%0
+  Const span=296..308 dst=%20 lit=Int(1)
+  term Br 2
+ block 1:
+  Copy span=296..308 dst=%0 src=%19
+  ArrayNew span=295..309 dst=%2 cap=1 elem_size=8
+  ArrayPush span=295..309 arr=%2 value=%0 elem_size=8
+  Copy span=282..315 dst=%3 src=%2
+  ObjNew span=327..339 dst=%4 class=0 size=24
+  Copy span=327..339 dst=%21 src=%4
+  Const span=327..339 dst=%22 lit=Int(2)
+  term Br 4
+ block 2:
+  SetFieldByName span=191..209 obj=%19 field=id value=%20
+  term Br 1
+ block 3:
+  Copy span=327..339 dst=%4 src=%21
+  ArrayPush span=315..340 arr=%3 value=%4 elem_size=8
+  Const span=364..365 dst=%7 lit=Int(0)
+  ArrayGet span=357..366 dst=%8 arr=%3 index=%7 elem_size=8 unchecked=false
+  Copy span=346..372 dst=%9 src=%8
+  ObjNew span=384..396 dst=%10 class=0 size=24
+  Copy span=384..396 dst=%23 src=%10
+  Const span=384..396 dst=%24 lit=Int(3)
+  term Br 6
+ block 4:
+  SetFieldByName span=191..209 obj=%21 field=id value=%22
+  term Br 3
+ block 5:
+  Copy span=384..396 dst=%10 src=%23
+  Const span=379..380 dst=%12 lit=Int(0)
+  ArrayGet span=372..402 dst=%13 arr=%3 index=%12 elem_size=8 unchecked=false
+  ArraySet span=372..402 arr=%3 index=%12 value=%10 elem_size=8 unchecked=false
+  Release span=372..402 obj=%13 local=false
+  GetField span=411..418 dst=%14 obj=%9 field=0
+  ArrayNew span=402..419 dst=%15 cap=1 elem_size=8
+  Const span=411..418 dst=%17 lit=Int(0)
+  Call span=411..418 dsts=[%16] err=- target=Builtin(__rnx_any_box) args=[%17,%14]
+  ArrayPush span=402..419 arr=%15 value=%16 elem_size=8
+  Release span=0..0 obj=%16 local=false
+  Call span=402..419 dsts=[%18] err=- target=Fn(15) args=[%15]
+  Release span=0..0 obj=%15 local=false
+  Release span=0..0 obj=%18 local=false
+  Release span=0..0 obj=%9 local=false
+  Release span=0..0 obj=%3 local=false
   term Ret []
-fn 4 name=probe params=[] sig_params=[] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<obj:Probe>,array<obj:Probe>,i64,obj:Probe,obj:Probe,obj:Probe,obj:Probe,obj:Probe,i64,i64,obj:Probe,obj:Probe,obj:Probe]
+ block 6:
+  SetFieldByName span=191..209 obj=%23 field=id value=%24
+  term Br 5
+fn 3 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[null,i64,i64,array<any>,any,i64,any,i64] local_facts=[17,1,1,2,2,1,2,1]
  block 0:
-  Const span=0..0 dst=%2 lit=Int(1)
-  Call span=0..0 dsts=[%3] err=- target=Fn(1) args=[%2]
-  Copy span=0..0 dst=%10 src=%3
-  ArrayNew span=0..0 dst=%0 cap=1 elem_size=8
-  ArrayPush span=0..0 arr=%0 value=%10 elem_size=8
+  Call span=445..452 dsts=[] err=- target=Fn(2) args=[]
+  Const span=475..476 dst=%1 lit=Int(0)
+  Call span=467..477 dsts=[%2] err=- target=Fn(0) args=[%1]
+  ArrayNew span=458..478 dst=%3 cap=1 elem_size=8
+  Const span=467..477 dst=%5 lit=Int(0)
+  Call span=467..477 dsts=[%4] err=- target=Builtin(__rnx_any_box) args=[%5,%2]
+  ArrayPush span=458..478 arr=%3 value=%4 elem_size=8
+  Release span=0..0 obj=%4 local=false
+  Call span=458..478 dsts=[%6] err=- target=Fn(15) args=[%3]
+  Release span=0..0 obj=%3 local=false
+  Release span=0..0 obj=%6 local=false
+  Const span=491..492 dst=%7 lit=Int(0)
+  term Ret [%7]
+fn 4 name=std.fs.File.writeText params=[obj:std.fs.File,str] sig_params=[obj:std.fs.File,str] ret=enum:2 throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:std.fs.File,str,bool,bool,str,str,str,str,str,str,str,any,i64,enum:2,i64,i64,i64,i64,i64,bool,str,str,str,str,str,str,str,any,i64,enum:2,any,i64,enum:2] local_facts=[17,1,1,17,26,2,2,2,26,2,2,2,1,2,1,17,1,1,1,17,26,2,2,2,26,2,2,2,1,2,2,1,2]
+ block 0:
+  GetField span=36687..36699 dst=%2 obj=%0 field=2
+  Not span=36686..36699 dst=%3 src=%2
+  term BrIf span=36683..36822 cond=%3 then=2 else=1
+ block 1:
+  GetField span=36852..36863 dst=%14 obj=%0 field=0
+  Call span=36830..36870 dsts=[%15] err=- target=Builtin(__rnx_file_write_text) args=[%14,%1]
+  Copy span=36822..36880 dst=%16 src=%15
+  Const span=36889..36891 dst=%17 lit=Int(1)
+  Neg span=36888..36891 kind=Int dst=%18 src=%17
+  Cmp span=36883..36891 op=Eq kind=Int dst=%19 lhs=%16 rhs=%18
+  term BrIf span=36880..37013 cond=%19 then=4 else=3
+ block 2:
+  Const span=36744..36769 dst=%4 lit=Str("writeText failed for `")
+  Copy span=36744..36769 dst=%5 src=%4
+  GetField span=36771..36781 dst=%6 obj=%0 field=1
+  Concat span=36744..36781 dst=%7 lhs=%5 rhs=%6
+  Release span=0..0 obj=%6 local=false
+  Const span=36783..36801 dst=%8 lit=Str("`: closed handle")
+  Copy span=36783..36801 dst=%9 src=%8
+  Concat span=36744..36801 dst=%10 lhs=%7 rhs=%9
+  Release span=0..0 obj=%7 local=false
+  Const span=36744..36801 dst=%12 lit=Int(3)
+  Call span=36744..36801 dsts=[%11] err=- target=Builtin(__rnx_any_box) args=[%12,%10]
   Release span=0..0 obj=%10 local=false
-  Copy span=0..0 dst=%1 src=%0
-  Const span=0..0 dst=%2 lit=Int(2)
-  Call span=0..0 dsts=[%4] err=- target=Fn(1) args=[%2]
-  Copy span=0..0 dst=%11 src=%4
-  ArrayPush span=0..0 arr=%1 value=%11 elem_size=8
+  EnumNew span=36720..36802 dst=%13 enum=2 variant=1 payload=[%11]
   Release span=0..0 obj=%11 local=false
-  Const span=0..0 dst=%8 lit=Int(0)
-  ArrayGet span=0..0 dst=%7 arr=%1 index=%8 elem_size=8 unchecked=false
-  Copy span=0..0 dst=%5 src=%7
-  Const span=0..0 dst=%2 lit=Int(3)
-  Call span=0..0 dsts=[%6] err=- target=Fn(1) args=[%2]
-  Copy span=0..0 dst=%12 src=%6
-  Const span=0..0 dst=%8 lit=Int(0)
-  ArraySet span=0..0 arr=%1 index=%8 value=%12 elem_size=8 unchecked=false
-  Release span=0..0 obj=%12 local=false
-  GetField span=0..0 dst=%9 obj=%5 field=0
-  Call span=0..0 dsts=[] err=- target=Fn(3) args=[%9]
-  Release span=0..0 obj=%5 local=false
-  Release span=0..0 obj=%1 local=false
-  term Ret []
-fn 5 name=Main params=[] sig_params=[] ret=i64 throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64]
+  term Ret [%13]
+ block 3:
+  Const span=37043..37044 dst=%31 lit=Int(0)
+  Call span=37043..37044 dsts=[%30] err=- target=Builtin(__rnx_any_box) args=[%31,%16]
+  EnumNew span=37020..37045 dst=%32 enum=2 variant=0 payload=[%30]
+  Release span=0..0 obj=%30 local=false
+  term Ret [%32]
+ block 4:
+  Const span=36936..36961 dst=%20 lit=Str("writeText failed for `")
+  Copy span=36936..36961 dst=%21 src=%20
+  GetField span=36963..36973 dst=%22 obj=%0 field=1
+  Concat span=36936..36973 dst=%23 lhs=%21 rhs=%22
+  Release span=0..0 obj=%22 local=false
+  Const span=36975..36992 dst=%24 lit=Str("`: write failed")
+  Copy span=36975..36992 dst=%25 src=%24
+  Concat span=36936..36992 dst=%26 lhs=%23 rhs=%25
+  Release span=0..0 obj=%23 local=false
+  Const span=36936..36992 dst=%28 lit=Int(3)
+  Call span=36936..36992 dsts=[%27] err=- target=Builtin(__rnx_any_box) args=[%28,%26]
+  Release span=0..0 obj=%26 local=false
+  EnumNew span=36912..36993 dst=%29 enum=2 variant=1 payload=[%27]
+  Release span=0..0 obj=%27 local=false
+  term Ret [%29]
+fn 5 name=std.fs.File.close params=[obj:std.fs.File] sig_params=[obj:std.fs.File] ret=any throws=false unsafe=false self=true pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:std.fs.File,bool,i64,null,bool] local_facts=[17,17,1,17,1]
  block 0:
-  Call span=0..0 dsts=[] err=- target=Fn(4) args=[]
-  Call span=0..0 dsts=[] err=- target=Fn(2) args=[]
-  Const span=0..0 dst=%0 lit=Int(0)
-  term Ret [%0]
-class_index={Probe=0}
-interface_index={}
-enum_index={}
-fn_index={Main=5}
+  GetField span=48920..48932 dst=%1 obj=%0 field=2
+  term BrIf span=48917..49024 cond=%1 then=2 else=1
+ block 1:
+  term Ret []
+ block 2:
+  GetField span=48963..48974 dst=%2 obj=%0 field=0
+  Call span=48946..48975 dsts=[] err=- target=Builtin(__rnx_file_close) args=[%2]
+  Const span=49003..49008 dst=%4 lit=Bool(false)
+  SetFieldByName span=48989..49018 obj=%0 field=isOpen value=%4
+  term Br 1
+fn 6 name=std.io.stdout params=[] sig_params=[] ret=obj:std.fs.File throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,str,enum:3,obj:std.fs.File] local_facts=[1,26,2,2,2]
+ block 0:
+  Const span=2940..2941 dst=%0 lit=Int(1)
+  Const span=2943..2951 dst=%1 lit=Str("stdout")
+  Copy span=2943..2951 dst=%2 src=%1
+  EnumNew span=2953..2967 dst=%3 enum=3 variant=1 payload=[]
+  Call span=2924..2968 dsts=[%4] err=- target=Fn(16) args=[%0,%2,%3]
+  Release span=0..0 obj=%3 local=false
+  term Ret [%4]
+fn 7 name=std.io.stderr params=[] sig_params=[] ret=obj:std.fs.File throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,str,enum:3,obj:std.fs.File] local_facts=[1,26,2,2,2]
+ block 0:
+  Const span=3237..3238 dst=%0 lit=Int(2)
+  Const span=3240..3248 dst=%1 lit=Str("stderr")
+  Copy span=3240..3248 dst=%2 src=%1
+  EnumNew span=3250..3264 dst=%3 enum=3 variant=1 payload=[]
+  Call span=3221..3265 dsts=[%4] err=- target=Fn(16) args=[%0,%2,%3]
+  Release span=0..0 obj=%3 local=false
+  term Ret [%4]
+fn 8 name=std.io.ioFormatHasSubstitution params=[str] sig_params=[str] ret=bool throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[str,i64,i64,i64,i64,i64,bool,i64,i64,bool,bool,bool,i64,i64,i64,i64,bool,bool,i64,i64,bool] local_facts=[1,17,1,1,1,1,17,1,1,17,17,17,1,1,1,1,17,1,1,17,1]
+ block 0:
+  Const span=10810..10825 dst=%2 lit=Int(0)
+  Const span=10835..10837 dst=%3 lit=Int(1)
+  Const span=10885..10889 dst=%8 lit=Int(123)
+  Const span=10975..10976 dst=%18 lit=Int(1)
+  Const span=10912..10913 dst=%12 lit=Int(1)
+  Const span=10918..10922 dst=%15 lit=Int(125)
+  Const span=10863..10922 dst=%11 lit=Bool(false)
+  term Br 1
+ block 1:
+  Arith span=10831..10837 op=Add kind=Int dst=%4 lhs=%2 rhs=%3
+  Call span=10839..10850 dsts=[%5] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Cmp span=10831..10850 op=Lt kind=Int dst=%6 lhs=%4 rhs=%5
+  term BrIf span=10825..10988 cond=%6 then=2 else=3
+ block 2:
+  Call span=10863..10882 dsts=[%7] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%2]
+  Cmp span=10863..10889 op=Eq kind=Int dst=%9 lhs=%7 rhs=%8
+  term BrIf span=10863..10922 cond=%9 then=5 else=7
+ block 3:
+  Const span=10995..11000 dst=%20 lit=Bool(false)
+  term Ret [%20]
+ block 4:
+  Arith span=10971..10976 op=Add kind=Int dst=%19 lhs=%2 rhs=%18
+  Copy span=10967..10982 dst=%2 src=%19
+  term Br 1
+ block 5:
+  Arith span=10908..10913 op=Add kind=Int dst=%13 lhs=%2 rhs=%12
+  Call span=10892..10915 dsts=[%14] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%13]
+  Cmp span=10892..10922 op=Eq kind=Int dst=%16 lhs=%14 rhs=%15
+  Copy span=10863..10922 dst=%10 src=%16
+  term Br 6
+ block 6:
+  term BrIf span=10860..10967 cond=%10 then=8 else=4
+ block 7:
+  Copy span=10863..10922 dst=%10 src=%11
+  term Br 6
+ block 8:
+  Const span=10943..10947 dst=%17 lit=Bool(true)
+  term Ret [%17]
+fn 9 name=std.io.ioFormatHasPlaceholder params=[str] sig_params=[str] ret=bool throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[str,i64,i64,i64,bool,i64,i64,i64,bool,i64,i64,i64,bool,bool,bool,i64,i64,i64,i64,bool,bool,i64,i64,i64,bool,bool,bool,i64,i64,i64,i64,bool,bool,i64,bool,bool,bool,i64,i64,i64,bool,bool,bool,i64,i64,i64,i64,bool,bool,i64,i64,bool] local_facts=[1,17,1,1,17,17,1,1,17,1,1,1,17,17,17,1,1,1,1,17,1,1,1,1,17,17,17,1,1,1,1,17,1,1,17,17,17,1,1,1,17,17,17,1,1,1,1,17,1,1,17,1]
+ block 0:
+  Const span=11135..11150 dst=%2 lit=Int(0)
+  Const span=11225..11229 dst=%7 lit=Int(123)
+  Const span=11590..11591 dst=%49 lit=Int(1)
+  Const span=11250..11252 dst=%9 lit=Int(1)
+  Const span=11478..11482 dst=%33 lit=Int(125)
+  Const span=11362..11364 dst=%21 lit=Int(1)
+  Const span=11288..11289 dst=%15 lit=Int(1)
+  Const span=11294..11298 dst=%18 lit=Int(123)
+  Const span=11246..11298 dst=%14 lit=Bool(false)
+  Const span=11400..11401 dst=%27 lit=Int(1)
+  Const span=11406..11410 dst=%30 lit=Int(125)
+  Const span=11358..11410 dst=%26 lit=Bool(false)
+  Const span=11489..11491 dst=%37 lit=Int(1)
+  Const span=11473..11504 dst=%36 lit=Bool(false)
+  Const span=11527..11528 dst=%43 lit=Int(1)
+  Const span=11533..11537 dst=%46 lit=Int(125)
+  Const span=11473..11537 dst=%42 lit=Bool(false)
+  term Br 1
+ block 1:
+  Call span=11160..11171 dsts=[%3] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Cmp span=11156..11171 op=Lt kind=Int dst=%4 lhs=%2 rhs=%3
+  term BrIf span=11150..11603 cond=%4 then=2 else=3
+ block 2:
+  Call span=11189..11207 dsts=[%5] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%2]
+  Copy span=11181..11217 dst=%6 src=%5
+  Cmp span=11220..11229 op=Eq kind=Int dst=%8 lhs=%6 rhs=%7
+  term BrIf span=11217..11582 cond=%8 then=5 else=6
+ block 3:
+  Const span=11610..11615 dst=%51 lit=Bool(false)
+  term Ret [%51]
+ block 4:
+  Arith span=11586..11591 op=Add kind=Int dst=%50 lhs=%2 rhs=%49
+  Copy span=11582..11597 dst=%2 src=%50
+  term Br 1
+ block 5:
+  Arith span=11246..11252 op=Add kind=Int dst=%10 lhs=%2 rhs=%9
+  Call span=11254..11265 dsts=[%11] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Cmp span=11246..11265 op=Lt kind=Int dst=%12 lhs=%10 rhs=%11
+  term BrIf span=11246..11298 cond=%12 then=8 else=10
+ block 6:
+  Cmp span=11473..11482 op=Eq kind=Int dst=%34 lhs=%6 rhs=%33
+  term BrIf span=11473..11504 cond=%34 then=16 else=18
+ block 7:
+  Arith span=11358..11364 op=Add kind=Int dst=%22 lhs=%2 rhs=%21
+  Call span=11366..11377 dsts=[%23] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Cmp span=11358..11377 op=Lt kind=Int dst=%24 lhs=%22 rhs=%23
+  term BrIf span=11358..11410 cond=%24 then=12 else=14
+ block 8:
+  Arith span=11284..11289 op=Add kind=Int dst=%16 lhs=%2 rhs=%15
+  Call span=11268..11291 dsts=[%17] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%16]
+  Cmp span=11268..11298 op=Eq kind=Int dst=%19 lhs=%17 rhs=%18
+  Copy span=11246..11298 dst=%13 src=%19
+  term Br 9
+ block 9:
+  term BrIf span=11243..11355 cond=%13 then=11 else=7
+ block 10:
+  Copy span=11246..11298 dst=%13 src=%14
+  term Br 9
+ block 11:
+  Const span=11323..11327 dst=%20 lit=Bool(true)
+  term Ret [%20]
+ block 12:
+  Arith span=11396..11401 op=Add kind=Int dst=%28 lhs=%2 rhs=%27
+  Call span=11380..11403 dsts=[%29] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%28]
+  Cmp span=11380..11410 op=Eq kind=Int dst=%31 lhs=%29 rhs=%30
+  Copy span=11358..11410 dst=%25 src=%31
+  term Br 13
+ block 13:
+  term BrIf span=11355..11463 cond=%25 then=15 else=4
+ block 14:
+  Copy span=11358..11410 dst=%25 src=%26
+  term Br 13
+ block 15:
+  Const span=11435..11439 dst=%32 lit=Bool(true)
+  term Ret [%32]
+ block 16:
+  Arith span=11485..11491 op=Add kind=Int dst=%38 lhs=%2 rhs=%37
+  Call span=11493..11504 dsts=[%39] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Cmp span=11485..11504 op=Lt kind=Int dst=%40 lhs=%38 rhs=%39
+  Copy span=11473..11504 dst=%35 src=%40
+  term Br 17
+ block 17:
+  term BrIf span=11473..11537 cond=%35 then=19 else=21
+ block 18:
+  Copy span=11473..11504 dst=%35 src=%36
+  term Br 17
+ block 19:
+  Arith span=11523..11528 op=Add kind=Int dst=%44 lhs=%2 rhs=%43
+  Call span=11507..11530 dsts=[%45] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%44]
+  Cmp span=11507..11537 op=Eq kind=Int dst=%47 lhs=%45 rhs=%46
+  Copy span=11473..11537 dst=%41 src=%47
+  term Br 20
+ block 20:
+  term BrIf span=11470..11582 cond=%41 then=22 else=4
+ block 21:
+  Copy span=11473..11537 dst=%41 src=%42
+  term Br 20
+ block 22:
+  Const span=11558..11562 dst=%48 lit=Bool(true)
+  term Ret [%48]
+fn 10 name=std.io.ioFormatJoin params=[array<any>,i64,i64] sig_params=[array<any>,i64,i64] ret=str throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<any>,i64,i64,str,str,i64,i64,bool,bool,str,str,str,any,str,str,i64,i64] local_facts=[1,1,1,26,2,1,1,17,17,26,2,26,2,2,26,1,17]
+ block 0:
+  Const span=11919..11921 dst=%3 lit=Str("")
+  Copy span=11909..11927 dst=%4 src=%3
+  Copy span=11927..11946 dst=%5 src=%1
+  Const span=12097..12098 dst=%15 lit=Int(1)
+  Const span=12016..12019 dst=%9 lit=Str(" ")
+  term Br 1
+ block 1:
+  ArrayLen span=11956..11967 dst=%6 arr=%0
+  Cmp span=11952..11967 op=Lt kind=Int dst=%7 lhs=%5 rhs=%6
+  term BrIf span=11946..12110 cond=%7 then=2 else=3
+ block 2:
+  Cmp span=11980..11990 op=Gt kind=Int dst=%8 lhs=%5 rhs=%1
+  term BrIf span=11977..12039 cond=%8 then=5 else=4
+ block 3:
+  term Ret [%4]
+ block 4:
+  ArrayGet span=12067..12074 dst=%12 arr=%0 index=%5 elem_size=8 unchecked=false
+  Call span=12051..12079 dsts=[%13] err=- target=Builtin(__rnx_io_pretty) args=[%12,%2]
+  Release span=0..0 obj=%12 local=false
+  Concat span=12045..12079 dst=%14 lhs=%4 rhs=%13
+  Copy span=12039..12089 dst=%4 src=%14
+  Arith span=12093..12098 op=Add kind=Int dst=%16 lhs=%5 rhs=%15
+  Copy span=12089..12104 dst=%5 src=%16
+  term Br 1
+ block 5:
+  Copy span=12016..12019 dst=%10 src=%9
+  Concat span=12010..12019 dst=%11 lhs=%4 rhs=%10
+  Copy span=12004..12029 dst=%4 src=%11
+  term Br 4
+fn 11 name=std.io.ioFormatFill params=[str,array<any>,i64,i64] sig_params=[str,array<any>,i64,i64] ret=str throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[str,array<any>,i64,i64,str,str,i64,i64,i64,bool,bool,i64,i64,i64,bool,i64,i64,i64,bool,i64,i64,i64,bool,bool,bool,i64,i64,i64,i64,bool,str,str,str,str,str,i64,i64,i64,i64,i64,bool,bool,bool,i64,i64,i64,i64,bool,str,str,i64,bool,any,str,str,i64,i64,str,str,str,bool,i64,i64,i64,bool,bool,bool,i64,i64,i64,bool,bool,bool,i64,i64,i64,i64,bool,str,str,str,str,str,i64,i64,i64,i64,i64,str,str,null,i64,bool,str,str,str,any,str,str,i64,i64] local_facts=[1,1,17,1,26,2,17,1,1,17,17,17,1,1,17,17,1,1,17,1,1,1,17,17,17,1,1,1,1,17,2,2,26,2,26,1,17,1,1,1,17,17,17,1,1,1,1,17,2,26,1,17,2,2,26,1,17,26,2,26,17,1,17,1,17,17,17,1,1,1,17,17,17,1,1,1,1,17,2,2,26,2,26,1,17,1,17,1,2,26,17,1,17,26,2,2,2,2,26,1,17]
+ block 0:
+  Const span=12606..12608 dst=%4 lit=Str("")
+  Copy span=12596..12614 dst=%5 src=%4
+  Const span=12614..12629 dst=%7 lit=Int(0)
+  Copy span=12629..12651 dst=%8 src=%2
+  Const span=12651..12676 dst=%10 lit=Bool(false)
+  Const span=12676..12693 dst=%12 lit=Int(0)
+  Const span=12766..12770 dst=%17 lit=Int(123)
+  Const span=13476..13480 dst=%63 lit=Int(125)
+  Const span=12791..12793 dst=%19 lit=Int(1)
+  Const span=13004..13006 dst=%37 lit=Int(1)
+  Const span=12827..12828 dst=%25 lit=Int(1)
+  Const span=12833..12837 dst=%28 lit=Int(123)
+  Const span=12787..12837 dst=%24 lit=Bool(false)
+  Const span=12887..12891 dst=%32 lit=Str("{")
+  Const span=12917..12918 dst=%35 lit=Int(2)
+  Const span=13040..13041 dst=%43 lit=Int(1)
+  Const span=13046..13050 dst=%46 lit=Int(125)
+  Const span=13000..13050 dst=%42 lit=Bool(false)
+  Const span=13382..13383 dst=%61 lit=Int(2)
+  Const span=13237..13238 dst=%55 lit=Int(1)
+  Const span=13297..13302 dst=%57 lit=Str("{}")
+  Const span=13334..13338 dst=%60 lit=Bool(true)
+  Const span=13676..13677 dst=%85 lit=Int(1)
+  Const span=13487..13489 dst=%67 lit=Int(1)
+  Const span=13471..13501 dst=%66 lit=Bool(false)
+  Const span=13523..13524 dst=%73 lit=Int(1)
+  Const span=13529..13533 dst=%76 lit=Int(125)
+  Const span=13471..13533 dst=%72 lit=Bool(false)
+  Const span=13579..13582 dst=%80 lit=Str("}")
+  Const span=13604..13605 dst=%83 lit=Int(2)
+  term Br 1
+ block 1:
+  Call span=12703..12713 dsts=[%13] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Cmp span=12699..12713 op=Lt kind=Int dst=%14 lhs=%7 rhs=%13
+  term BrIf span=12693..13689 cond=%14 then=2 else=3
+ block 2:
+  Call span=12731..12748 dsts=[%15] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%7]
+  Copy span=12723..12758 dst=%16 src=%15
+  Cmp span=12761..12770 op=Eq kind=Int dst=%18 lhs=%16 rhs=%17
+  term BrIf span=12758..13468 cond=%18 then=5 else=4
+ block 3:
+  Call span=13716..13725 dsts=[%87] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Call span=13701..13726 dsts=[%88] err=- target=Builtin(__rnx_string_slice) args=[%0,%12,%87]
+  Concat span=13695..13726 dst=%89 lhs=%5 rhs=%88
+  Release span=0..0 obj=%88 local=false
+  Copy span=13689..13732 dst=%5 src=%89
+  term BrIf span=13732..13792 cond=%10 then=27 else=26
+ block 4:
+  Cmp span=13471..13480 op=Eq kind=Int dst=%64 lhs=%16 rhs=%63
+  term BrIf span=13471..13501 cond=%64 then=19 else=21
+ block 5:
+  Arith span=12787..12793 op=Add kind=Int dst=%20 lhs=%7 rhs=%19
+  Call span=12795..12805 dsts=[%21] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Cmp span=12787..12805 op=Lt kind=Int dst=%22 lhs=%20 rhs=%21
+  term BrIf span=12787..12837 cond=%22 then=7 else=9
+ block 6:
+  Arith span=13000..13006 op=Add kind=Int dst=%38 lhs=%7 rhs=%37
+  Call span=13008..13018 dsts=[%39] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Cmp span=13000..13018 op=Lt kind=Int dst=%40 lhs=%38 rhs=%39
+  term BrIf span=13000..13050 cond=%40 then=11 else=13
+ block 7:
+  Arith span=12823..12828 op=Add kind=Int dst=%26 lhs=%7 rhs=%25
+  Call span=12808..12830 dsts=[%27] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%26]
+  Cmp span=12808..12837 op=Eq kind=Int dst=%29 lhs=%27 rhs=%28
+  Copy span=12787..12837 dst=%23 src=%29
+  term Br 8
+ block 8:
+  term BrIf span=12784..12997 cond=%23 then=10 else=6
+ block 9:
+  Copy span=12787..12837 dst=%23 src=%24
+  term Br 8
+ block 10:
+  Call span=12867..12885 dsts=[%30] err=- target=Builtin(__rnx_string_slice) args=[%0,%12,%7]
+  Concat span=12861..12885 dst=%31 lhs=%5 rhs=%30
+  Release span=0..0 obj=%30 local=false
+  Copy span=12887..12891 dst=%33 src=%32
+  Concat span=12861..12891 dst=%34 lhs=%31 rhs=%33
+  Release span=0..0 obj=%31 local=false
+  Copy span=12855..12909 dst=%5 src=%34
+  Arith span=12913..12918 op=Add kind=Int dst=%36 lhs=%7 rhs=%35
+  Copy span=12909..12936 dst=%7 src=%36
+  Copy span=12936..12961 dst=%12 src=%7
+  term Br 1
+ block 11:
+  Arith span=13036..13041 op=Add kind=Int dst=%44 lhs=%7 rhs=%43
+  Call span=13021..13043 dsts=[%45] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%44]
+  Cmp span=13021..13050 op=Eq kind=Int dst=%47 lhs=%45 rhs=%46
+  Copy span=13000..13050 dst=%41 src=%47
+  term Br 12
+ block 12:
+  term BrIf span=12997..13458 cond=%41 then=14 else=4
+ block 13:
+  Copy span=13000..13050 dst=%41 src=%42
+  term Br 12
+ block 14:
+  Call span=13080..13097 dsts=[%48] err=- target=Builtin(__rnx_string_slice) args=[%0,%12,%7]
+  Concat span=13074..13097 dst=%49 lhs=%5 rhs=%48
+  Release span=0..0 obj=%48 local=false
+  Copy span=13068..13115 dst=%5 src=%49
+  ArrayLen span=13125..13136 dst=%50 arr=%1
+  Cmp span=13118..13136 op=Lt kind=Int dst=%51 lhs=%8 rhs=%50
+  term BrIf span=13115..13374 cond=%51 then=16 else=17
+ block 15:
+  Arith span=13378..13383 op=Add kind=Int dst=%62 lhs=%7 rhs=%61
+  Copy span=13374..13401 dst=%7 src=%62
+  Copy span=13401..13426 dst=%12 src=%7
+  term Br 1
+ block 16:
+  ArrayGet span=13186..13196 dst=%52 arr=%1 index=%8 elem_size=8 unchecked=false
+  Call span=13170..13201 dsts=[%53] err=- target=Builtin(__rnx_io_pretty) args=[%52,%3]
+  Release span=0..0 obj=%52 local=false
+  Concat span=13164..13201 dst=%54 lhs=%5 rhs=%53
+  Copy span=13158..13223 dst=%5 src=%54
+  Arith span=13230..13238 op=Add kind=Int dst=%56 lhs=%8 rhs=%55
+  Copy span=13223..13256 dst=%8 src=%56
+  term Br 15
+ block 17:
+  Copy span=13297..13302 dst=%58 src=%57
+  Concat span=13291..13302 dst=%59 lhs=%5 rhs=%58
+  Copy span=13285..13324 dst=%5 src=%59
+  Copy span=13324..13356 dst=%10 src=%60
+  term Br 15
+ block 18:
+  Arith span=13672..13677 op=Add kind=Int dst=%86 lhs=%7 rhs=%85
+  Copy span=13668..13683 dst=%7 src=%86
+  term Br 1
+ block 19:
+  Arith span=13483..13489 op=Add kind=Int dst=%68 lhs=%7 rhs=%67
+  Call span=13491..13501 dsts=[%69] err=- target=Builtin(__rnx_string_len) args=[%0]
+  Cmp span=13483..13501 op=Lt kind=Int dst=%70 lhs=%68 rhs=%69
+  Copy span=13471..13501 dst=%65 src=%70
+  term Br 20
+ block 20:
+  term BrIf span=13471..13533 cond=%65 then=22 else=24
+ block 21:
+  Copy span=13471..13501 dst=%65 src=%66
+  term Br 20
+ block 22:
+  Arith span=13519..13524 op=Add kind=Int dst=%74 lhs=%7 rhs=%73
+  Call span=13504..13526 dsts=[%75] err=- target=Builtin(__rnx_string_char_code_at) args=[%0,%74]
+  Cmp span=13504..13533 op=Eq kind=Int dst=%77 lhs=%75 rhs=%76
+  Copy span=13471..13533 dst=%71 src=%77
+  term Br 23
+ block 23:
+  term BrIf span=13468..13668 cond=%71 then=25 else=18
+ block 24:
+  Copy span=13471..13533 dst=%71 src=%72
+  term Br 23
+ block 25:
+  Call span=13559..13577 dsts=[%78] err=- target=Builtin(__rnx_string_slice) args=[%0,%12,%7]
+  Concat span=13553..13577 dst=%79 lhs=%5 rhs=%78
+  Release span=0..0 obj=%78 local=false
+  Copy span=13579..13582 dst=%81 src=%80
+  Concat span=13553..13582 dst=%82 lhs=%79 rhs=%81
+  Release span=0..0 obj=%79 local=false
+  Copy span=13547..13596 dst=%5 src=%82
+  Arith span=13600..13605 op=Add kind=Int dst=%84 lhs=%7 rhs=%83
+  Copy span=13596..13619 dst=%7 src=%84
+  Copy span=13619..13640 dst=%12 src=%7
+  term Br 1
+ block 26:
+  Const span=13838..13842 dst=%93 lit=Str(" ")
+  Const span=13899..13900 dst=%99 lit=Int(1)
+  term Br 28
+ block 27:
+  Call span=13753..13780 dsts=[] err=- target=Builtin(__rnx_io_warn_missing_arg) args=[]
+  term Br 26
+ block 28:
+  ArrayLen span=13805..13816 dst=%91 arr=%1
+  Cmp span=13798..13816 op=Lt kind=Int dst=%92 lhs=%8 rhs=%91
+  term BrIf span=13792..13912 cond=%92 then=29 else=30
+ block 29:
+  Copy span=13838..13842 dst=%94 src=%93
+  Concat span=13832..13842 dst=%95 lhs=%5 rhs=%94
+  ArrayGet span=13860..13870 dst=%96 arr=%1 index=%8 elem_size=8 unchecked=false
+  Call span=13844..13875 dsts=[%97] err=- target=Builtin(__rnx_io_pretty) args=[%96,%3]
+  Release span=0..0 obj=%96 local=false
+  Concat span=13832..13875 dst=%98 lhs=%95 rhs=%97
+  Release span=0..0 obj=%95 local=false
+  Copy span=13826..13885 dst=%5 src=%98
+  Arith span=13892..13900 op=Add kind=Int dst=%100 lhs=%8 rhs=%99
+  Copy span=13885..13906 dst=%8 src=%100
+  term Br 28
+ block 30:
+  term Ret [%5]
+fn 12 name=std.io.ioFormat params=[array<any>,i64] sig_params=[array<any>,i64] ret=str throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<any>,i64,i64,i64,bool,str,i64,any,any,str,str,str,bool,str,str,bool,bool,bool,bool,bool,bool,i64,i64,bool,i64,str,i64,str] local_facts=[1,1,1,1,17,2,1,2,2,2,26,2,17,26,2,17,17,17,17,17,17,1,1,17,1,2,1,2]
+ block 0:
+  ArrayLen span=14595..14606 dst=%2 arr=%0
+  Const span=14609..14611 dst=%3 lit=Int(0)
+  Cmp span=14595..14611 op=Eq kind=Int dst=%4 lhs=%2 rhs=%3
+  term BrIf span=14592..14642 cond=%4 then=2 else=1
+ block 1:
+  Const span=14659..14660 dst=%6 lit=Int(0)
+  ArrayGet span=14654..14661 dst=%7 arr=%0 index=%6 elem_size=8 unchecked=false
+  Copy span=14642..14667 dst=%8 src=%7
+  Release span=0..0 obj=%7 local=false
+  Call span=14670..14684 dsts=[%9] err=- target=Builtin(__rnx_typeof_any) args=[%8]
+  Const span=14687..14696 dst=%10 lit=Str("String")
+  Copy span=14687..14696 dst=%11 src=%10
+  Call span=14670..14696 dsts=[%12] err=- target=Builtin(streq) args=[%9,%11]
+  term BrIf span=14667..14909 cond=%12 then=4 else=3
+ block 2:
+  Const span=14628..14630 dst=%5 lit=Str("")
+  term Ret [%5]
+ block 3:
+  Const span=14935..14936 dst=%26 lit=Int(0)
+  Call span=14916..14941 dsts=[%27] err=- target=Fn(10) args=[%0,%26,%1]
+  term Ret [%27]
+ block 4:
+  Call span=14716..14731 dsts=[%13] err=- target=Builtin(__rnx_any_unbox_heap) args=[%8]
+  Copy span=14706..14741 dst=%14 src=%13
+  Call span=14744..14784 dsts=[%15] err=- target=Fn(9) args=[%14]
+  term BrIf span=14744..14836 cond=%15 then=6 else=8
+ block 5:
+  Release span=0..0 obj=%14 local=false
+  term Br 3
+ block 6:
+  Call span=14788..14817 dsts=[%18] err=- target=Fn(8) args=[%14]
+  term BrIf span=14787..14836 cond=%18 then=11 else=9
+ block 7:
+  term BrIf span=14741..14903 cond=%16 then=12 else=5
+ block 8:
+  Const span=14744..14836 dst=%16 lit=Bool(false)
+  term Br 7
+ block 9:
+  ArrayLen span=14820..14831 dst=%21 arr=%0
+  Const span=14833..14834 dst=%22 lit=Int(1)
+  Cmp span=14820..14834 op=Gt kind=Int dst=%23 lhs=%21 rhs=%22
+  Copy span=14787..14836 dst=%19 src=%23
+  term Br 10
+ block 10:
+  Copy span=14744..14836 dst=%16 src=%19
+  term Br 7
+ block 11:
+  Const span=14787..14836 dst=%19 lit=Bool(true)
+  term Br 10
+ block 12:
+  Const span=14881..14882 dst=%24 lit=Int(1)
+  Call span=14857..14887 dsts=[%25] err=- target=Fn(11) args=[%14,%0,%24,%1]
+  term Ret [%25]
+fn 13 name=std.io.formatArgs params=[array<any>,i64] sig_params=[array<any>,i64] ret=str throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<any>,i64,str] local_facts=[1,1,2]
+ block 0:
+  Call span=15272..15290 dsts=[%2] err=- target=Fn(12) args=[%0,%1]
+  term Ret [%2]
+fn 14 name=std.io.ioWriteArgs params=[array<any>,bool,i64] sig_params=[array<any>,bool,i64] ret=any throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<any>,bool,i64,str,str,str,str,str,i64,bool,obj:std.fs.File,obj:std.fs.File,bool,enum:2,any,obj:std.fs.File,obj:std.fs.File,bool,enum:2,any] local_facts=[1,17,1,26,2,26,2,26,1,17,26,2,17,2,2,26,2,17,2,2]
+ block 0:
+  Call span=15556..15576 dsts=[%3] err=- target=Fn(13) args=[%0,%2]
+  Copy span=15545..15582 dst=%4 src=%3
+  term BrIf span=15582..15633 cond=%1 then=2 else=1
+ block 1:
+  Const span=15642..15644 dst=%8 lit=Int(2)
+  Cmp span=15636..15644 op=Eq kind=Int dst=%9 lhs=%2 rhs=%8
+  term BrIf span=15633..15788 cond=%9 then=4 else=3
+ block 2:
+  Const span=15617..15621 dst=%5 lit=Str("\n")
+  Copy span=15617..15621 dst=%6 src=%5
+  Concat span=15610..15621 dst=%7 lhs=%4 rhs=%6
+  Copy span=15603..15627 dst=%4 src=%7
+  term Br 1
+ block 3:
+  Call span=15798..15806 dsts=[%15] err=- target=Fn(6) args=[]
+  Copy span=15788..15812 dst=%16 src=%15
+  GetField span=15815..15826 dst=%17 obj=%16 field=2
+  term BrIf span=15812..15867 cond=%17 then=8 else=7
+ block 4:
+  Call span=15664..15672 dsts=[%10] err=- target=Fn(7) args=[]
+  Copy span=15654..15682 dst=%11 src=%10
+  GetField span=15685..15696 dst=%12 obj=%11 field=2
+  term BrIf span=15682..15749 cond=%12 then=6 else=5
+ block 5:
+  Call span=15749..15760 dsts=[%14] err=- target=Fn(5) args=[%11]
+  Release span=0..0 obj=%14 local=false
+  term Ret []
+ block 6:
+  Call span=15710..15729 dsts=[%13] err=- target=Fn(4) args=[%11,%4]
+  Release span=0..0 obj=%13 local=false
+  term Br 5
+ block 7:
+  Call span=15867..15878 dsts=[%19] err=- target=Fn(5) args=[%16]
+  Release span=0..0 obj=%19 local=false
+  Release span=0..0 obj=%16 local=false
+  Release span=0..0 obj=%4 local=false
+  term Ret []
+ block 8:
+  Call span=15836..15855 dsts=[%18] err=- target=Fn(4) args=[%16,%4]
+  Release span=0..0 obj=%18 local=false
+  term Br 7
+fn 15 name=std.io.println params=[array<any>] sig_params=[array<any>] ret=any throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[array<any>,bool,i64,any] local_facts=[1,1,1,2]
+ block 0:
+  Const span=16794..16798 dst=%1 lit=Bool(true)
+  Const span=16800..16801 dst=%2 lit=Int(1)
+  Call span=16776..16802 dsts=[%3] err=- target=Fn(14) args=[%0,%1,%2]
+  Release span=0..0 obj=%3 local=false
+  term Ret []
+fn 16 name=std.fs.File.fromHandle params=[i64,str,enum:3] sig_params=[i64,str,enum:3] ret=obj:std.fs.File throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[i64,str,enum:3,i64,i64,enum:3,bool,i64,i64,i64,enum:3,bool,i64,i64,i64,i64,i64,enum:3,bool,i64,i64,i64,enum:3,bool,i64,i64,i64,enum:3,bool,i64,i64,i64,i64,i64,obj:std.fs.File,obj:std.fs.File,i64,bool,bool,obj:std.fs.File,i64,str,bool] local_facts=[1,17,1,17,1,2,17,1,1,17,2,17,1,1,17,17,1,2,17,1,1,17,2,17,1,1,17,2,17,1,1,17,17,1,18,2,1,17,1,26,1,2,1]
+ block 0:
+  Const span=34794..34820 dst=%4 lit=Int(0)
+  EnumNew span=34831..34845 dst=%5 enum=3 variant=0 payload=[]
+  EnumTag span=34823..34845 dst=%7 scrut=%2
+  EnumTag span=34823..34845 dst=%8 scrut=%5
+  Release span=0..0 obj=%5 local=false
+  Cmp span=34823..34845 op=Eq kind=Int dst=%6 lhs=%7 rhs=%8
+  term BrIf span=34820..34891 cond=%6 then=2 else=1
+ block 1:
+  EnumNew span=34902..34921 dst=%10 enum=3 variant=3 payload=[]
+  EnumTag span=34894..34921 dst=%12 scrut=%2
+  EnumTag span=34894..34921 dst=%13 scrut=%10
+  Release span=0..0 obj=%10 local=false
+  Cmp span=34894..34921 op=Eq kind=Int dst=%11 lhs=%12 rhs=%13
+  term BrIf span=34891..34967 cond=%11 then=4 else=3
+ block 2:
+  Const span=34859..34881 dst=%4 lit=Int(1)
+  term Br 1
+ block 3:
+  Const span=34967..34993 dst=%16 lit=Int(0)
+  EnumNew span=35004..35019 dst=%17 enum=3 variant=1 payload=[]
+  EnumTag span=34996..35019 dst=%19 scrut=%2
+  EnumTag span=34996..35019 dst=%20 scrut=%17
+  Release span=0..0 obj=%17 local=false
+  Cmp span=34996..35019 op=Eq kind=Int dst=%18 lhs=%19 rhs=%20
+  term BrIf span=34993..35065 cond=%18 then=6 else=5
+ block 4:
+  Const span=34935..34957 dst=%4 lit=Int(1)
+  term Br 3
+ block 5:
+  EnumNew span=35076..35092 dst=%22 enum=3 variant=2 payload=[]
+  EnumTag span=35068..35092 dst=%24 scrut=%2
+  EnumTag span=35068..35092 dst=%25 scrut=%22
+  Release span=0..0 obj=%22 local=false
+  Cmp span=35068..35092 op=Eq kind=Int dst=%23 lhs=%24 rhs=%25
+  term BrIf span=35065..35138 cond=%23 then=8 else=7
+ block 6:
+  Const span=35033..35055 dst=%16 lit=Int(1)
+  term Br 5
+ block 7:
+  EnumNew span=35149..35168 dst=%27 enum=3 variant=3 payload=[]
+  EnumTag span=35141..35168 dst=%29 scrut=%2
+  EnumTag span=35141..35168 dst=%30 scrut=%27
+  Release span=0..0 obj=%27 local=false
+  Cmp span=35141..35168 op=Eq kind=Int dst=%28 lhs=%29 rhs=%30
+  term BrIf span=35138..35214 cond=%28 then=10 else=9
+ block 8:
+  Const span=35106..35128 dst=%16 lit=Int(1)
+  term Br 7
+ block 9:
+  Call span=35222..35268 dsts=[%32] err=- target=Builtin(__rnx_file_from_handle) args=[%0,%4,%16]
+  Copy span=35214..35278 dst=%33 src=%32
+  ObjNew span=35286..35304 dst=%34 class=42 size=40
+  Copy span=35286..35304 dst=%39 src=%34
+  Copy span=35286..35304 dst=%40 src=%33
+  Copy span=35286..35304 dst=%41 src=%1
+  term Br 14
+ block 10:
+  Const span=35182..35204 dst=%16 lit=Int(1)
+  term Br 9
+ block 11:
+  term Ret [%35]
+ block 12:
+  Const span=35349..35354 dst=%38 lit=Bool(false)
+  SetFieldByName span=35338..35364 obj=%35 field=isOpen value=%38
+  term Br 11
+ block 13:
+  Copy span=35286..35304 dst=%34 src=%39
+  Release span=35286..35304 obj=%41 local=false
+  Copy span=35278..35314 dst=%35 src=%34
+  Const span=35322..35324 dst=%36 lit=Int(0)
+  Cmp span=35317..35324 op=Eq kind=Int dst=%37 lhs=%33 rhs=%36
+  term BrIf span=35314..35374 cond=%37 then=12 else=11
+ block 14:
+  SetFieldByName span=32037..32067 obj=%39 field=handle value=%40
+  SetFieldByName span=32067..32093 obj=%39 field=path value=%41
+  Const span=32107..32111 dst=%42 lit=Bool(true)
+  SetFieldByName span=32093..32117 obj=%39 field=isOpen value=%42
+  term Br 13
+fn 17 name=__dtor_Probe params=[obj:Probe] sig_params=[obj:Probe] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:Probe] local_facts=[1]
+ block 0:
+  Call span=0..0 dsts=[] err=- target=Fn(1) args=[%0]
+  term Ret []
+fn 18 name=__dtor_std.fs.File params=[obj:std.fs.File] sig_params=[obj:std.fs.File] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[obj:std.fs.File] local_facts=[17]
+ block 0:
+  ReleaseField span=0..0 obj=%0 field=1 local=false
+  term Ret []
+fn 19 name=__enum_dtor_std.prelude.Result params=[enum:2] sig_params=[enum:2] ret=void throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[enum:2,i64,any,any] local_facts=[1,17,2,2]
+ block 0:
+  EnumTag span=0..0 dst=%1 scrut=%0
+  term Switch span=0..0 scrut=%1 cases=[Int(0)->1,Int(1)->2] default=3
+ block 1:
+  EnumPayload span=0..0 dst=%2 scrut=%0 index=0
+  Release span=0..0 obj=%2 local=false
+  term Br 3
+ block 2:
+  EnumPayload span=0..0 dst=%3 scrut=%0 index=0
+  Release span=0..0 obj=%3 local=false
+  term Br 3
+ block 3:
+  term Ret []
+class_index={Probe=0,__ns_std.io.io=55,std.async.Promise=3,std.async.PromiseResult=1,std.async.PromiseWithResolvers=2,std.bytes.ByteBuffer=26,std.bytes.Float32View=31,std.bytes.Float64View=32,std.bytes.UInt16View=28,std.bytes.UInt32View=29,std.bytes.UInt64View=30,std.bytes.UInt8View=27,std.env.Env=4,std.env.RnxHost=5,std.fs.File=42,std.fs.FileStat=41,std.fs.FsBytesReq=45,std.fs.FsCopyReq=50,std.fs.FsDirReq=49,std.fs.FsMoveReq=51,std.fs.FsStatReq=48,std.fs.FsTextReq=44,std.fs.FsWriteBytesReq=47,std.fs.FsWriteTextReq=46,std.fs.Mmap=40,std.fs.Path=43,std.prelude.Any=20,std.prelude.Array=16,std.prelude.ArrayIter=25,std.prelude.Bool=13,std.prelude.CPU=23,std.prelude.Char=15,std.prelude.Error=19,std.prelude.FastFloat=8,std.prelude.FastFloat32=10,std.prelude.FastFloat64=12,std.prelude.Float=7,std.prelude.Float32=9,std.prelude.Float64=11,std.prelude.GenRef=22,std.prelude.IO=52,std.prelude.Int=6,std.prelude.Map=17,std.prelude.Set=18,std.prelude.String=14,std.prelude.Target=24,std.prelude.Thread=53,std.prelude.ThreadPool=54,std.prelude.Void=21,std.sync.AtomicInt=33,std.sync.Barrier=38,std.sync.Channel=34,std.sync.Condvar=37,std.sync.Mutex=35,std.sync.RwLock=36,std.sync.Thread=39}
+interface_index={std.bytes.NumericBuffer=2,std.prelude.Iterable=1,std.prelude.Iterator=0}
+enum_index={std.fs.CopyMode=5,std.fs.OpenMode=3,std.fs.WriteMode=4,std.io.ColorLevel=6,std.prelude.Arch=0,std.prelude.OS=1,std.prelude.Result=2}
+fn_index={Main=3,Probe.deinit=1,__dtor_Probe=17,__dtor_std.fs.File=18,__enum_dtor_std.prelude.Result=19,counter=0,probe=2,std.fs.File.close=5,std.fs.File.fromHandle=16,std.fs.File.writeText=4,std.io.formatArgs=13,std.io.ioFormat=12,std.io.ioFormatFill=11,std.io.ioFormatHasPlaceholder=9,std.io.ioFormatHasSubstitution=8,std.io.ioFormatJoin=10,std.io.ioWriteArgs=14,std.io.println=15,std.io.stderr=7,std.io.stdout=6}
 foreign_index={}
-array_dtors={}
+array_dtors={obj:Probe=-1}
 specializations={}
-statics=[i64]
+statics=[i64,i64]
+namespace __ns_std.io.io:io|ColorLevel:enum,clear:fn,colorProfile:fn,eprint:fn,eprintln:fn,formatArgs:fn,height:fn,ioFormat:fn,ioFormatFill:fn,ioFormatHasPlaceholder:fn,ioFormatHasSubstitution:fn,ioFormatJoin:fn,ioWriteArgs:fn,isTTY:fn,print:fn,println:fn,read:fn,readLine:fn,setRawMode:fn,stderr:fn,stdin:fn,stdout:fn,width:fn,write:fn,writeError:fn,writeRaw:fn
 end
