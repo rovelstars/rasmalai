@@ -112,7 +112,7 @@ pub fn execute_test_job(
     action: &Action,
     job: &TestJob,
     cas: &dyn ChunkStore,
-) -> Result<(OutputFile, String), String> {
+) -> Result<(OutputFile, String, bool), String> {
     // Digest verify first: recompute the P2a pocket digest from the
     // packed membership and the action's package.
     let recomputed = crate::mesh_proto::membership_digest_pocket(&action.target_pkg, &job.membership);
@@ -185,7 +185,8 @@ pub fn execute_test_job(
     let mut stream = String::new();
     let mut current_file: Option<String> = None;
     let mut current_names: Vec<String> = Vec::new();
-    let flush_file = |stream: &mut String, file: &str, names: &[String]| -> Result<(), String> {
+    let mut saw_oom = false;
+    let flush_file = |stream: &mut String, file: &str, names: &[String], saw_oom: &mut bool| -> Result<(), String> {
         let cfg = crate::CompileConfig::default();
         let mut profiler = frontend::profiler::PassProfiler::disabled();
         let (lowered, _p, _count) = crate::load_test_program_cfg_failure_skip_only(
@@ -227,7 +228,18 @@ pub fn execute_test_job(
                     .collect::<Vec<_>>()
                     .join("; "),
             ),
-            crate::TestOutcome::Runtime(message) => Err(message),
+            crate::TestOutcome::Runtime(message) => {
+                // Exit 137 / OOM-kill surfaces as a fatal runtime message.
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("oom")
+                    || lower.contains("out of memory")
+                    || lower.contains("cannot allocate")
+                    || lower.contains("killed")
+                {
+                    *saw_oom = true;
+                }
+                Err(message)
+            }
         }
     };
     for entry in &job.membership {
@@ -236,7 +248,7 @@ pub fn execute_test_job(
         };
         if current_file.as_deref() != Some(file) {
             if let Some(prev) = current_file.take() {
-                flush_file(&mut stream, &prev, &current_names)?;
+                flush_file(&mut stream, &prev, &current_names, &mut saw_oom)?;
                 current_names.clear();
             }
             current_file = Some(file.to_string());
@@ -244,7 +256,7 @@ pub fn execute_test_job(
         current_names.push(name.to_string());
     }
     if let Some(file) = current_file.take() {
-        flush_file(&mut stream, &file, &current_names)?;
+        flush_file(&mut stream, &file, &current_names, &mut saw_oom)?;
     }
 
     // Restore the environment before storing the result.
@@ -272,6 +284,7 @@ pub fn execute_test_job(
             size: stream.len() as u64,
         },
         summary,
+        saw_oom,
     ))
 }
 

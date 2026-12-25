@@ -356,11 +356,14 @@ pub struct TestJob {
     pub env_allowlist: Vec<String>,
     // Absolute-on-worker per-shard TMPDIR (S301-safe, outside `target`).
     pub tmpdir_rel: String,
-    // REQ-MESH-04 footprint; 0 means unsized.
+    // REQ-MESH-04 footprint; 0 means unsized. Absent on old jobs -> 0.
+    #[serde(default)]
     pub est_ram_mb: u64,
-    // REQ-MESH-04 footprint; 0 means unsized.
+    // REQ-MESH-04 footprint; 0 means unsized. Absent on old jobs -> 0.
+    #[serde(default)]
     pub est_cpu_units: u32,
-    // REQ-MESH-04 footprint; 0 means unsized.
+    // REQ-MESH-04 footprint; 0 means unsized. Absent on old jobs -> 0.
+    #[serde(default)]
     pub est_cost_ms: u64,
 }
 
@@ -461,6 +464,12 @@ pub enum Frame {
     Pong {
         slots_free: u32,
         ram_free_mb: u64,
+        // Additive: 0 = unknown (old peers decode as 0, no limit).
+        #[serde(default)]
+        reserved_ram_mb: u64,
+        // Additive: 0 = unknown (old peers decode as 0, no limit).
+        #[serde(default)]
+        max_action_ram_mb: u64,
         cache_bytes: u64,
         cache_chunks: u64,
     },
@@ -529,6 +538,12 @@ pub struct Beacon {
     pub slots_total: u32,
     pub slots_free: u32,
     pub ram_free_mb: u64,
+    // Additive: 0 = unknown (old beacons decode as 0, no limit).
+    #[serde(default)]
+    pub reserved_ram_mb: u64,
+    // Additive: 0 = unknown (old beacons decode as 0, no limit).
+    #[serde(default)]
+    pub max_action_ram_mb: u64,
     pub cache_bytes: u64,
     pub cache_chunks: u64,
     #[serde(default)]

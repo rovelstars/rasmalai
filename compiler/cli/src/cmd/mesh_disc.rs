@@ -400,6 +400,8 @@ mod tests {
             slots_total: 2,
             slots_free: 2,
             ram_free_mb: 0,
+            reserved_ram_mb: 0,
+            max_action_ram_mb: 0,
             cache_bytes: 0,
             cache_chunks: 0,
             host: "x86_64-unknown-linux-gnu".to_string(),

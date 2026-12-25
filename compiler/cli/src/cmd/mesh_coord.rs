@@ -636,6 +636,137 @@ fn build_candidate(
     })
 }
 
+// --- Shard footprint sizer (P2b part 3, port of shard.rnx) ----------------
+//
+// Constants from shard.rnx: SAFETY_FACTOR 6/5 (1.2x), OOM_RESIZE 5/4
+// (1.25x), EWMA_ALPHA 3/10 (0.3), DEFAULT_EST_RAM_MB 512,
+// DEFAULT_EST_TEST_MS 100. `estimateShardSize` there is
+// `estRam = base + n * ramPerTest`, `estDuration = sum(member estMs)`;
+// this port uses base 256, 32 MB/test, 100 ms/test, and caps
+// `estCpuUnits` at the dispatch cap (MAX_IN_FLIGHT_CANDIDATES).
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ShardSizeEntry {
+    pub est_ram_mb: u64,
+    pub est_duration_ms: u64,
+    pub samples: u32,
+}
+
+pub type ShardSizeHistory = BTreeMap<String, ShardSizeEntry>;
+
+fn shard_sizes_path(root: &Path) -> PathBuf {
+    root.join(frontend::cache::PROJECT_CACHE_DIR)
+        .join("mesh-shard-sizes.json")
+}
+
+fn load_shard_sizes(root: &Path) -> ShardSizeHistory {
+    std::fs::read_to_string(shard_sizes_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_shard_sizes(root: &Path, history: &ShardSizeHistory) {
+    let path = shard_sizes_path(root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(history) {
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn ewma_int(prev: u64, sample: u64) -> u64 {
+    (3 * sample + 7 * prev) / 10
+}
+
+fn bump_ram_on_oom(est_ram_mb: u64) -> u64 {
+    let base = if est_ram_mb < 1 {
+        cli::mesh_proto::DEFAULT_EST_RAM_MB
+    } else {
+        est_ram_mb
+    };
+    (base * 5 + 3) / 4
+}
+
+fn record_shard_sample(history: &mut ShardSizeHistory, digest_class: &str, obs_duration_ms: u64) {
+    match history.get_mut(digest_class) {
+        Some(entry) => {
+            entry.est_duration_ms = ewma_int(entry.est_duration_ms, obs_duration_ms);
+            entry.samples += 1;
+        }
+        None => {
+            history.insert(
+                digest_class.to_string(),
+                ShardSizeEntry {
+                    est_ram_mb: cli::mesh_proto::DEFAULT_EST_RAM_MB,
+                    est_duration_ms: obs_duration_ms,
+                    samples: 1,
+                },
+            );
+        }
+    }
+}
+
+fn record_shard_oom(history: &mut ShardSizeHistory, digest_class: &str, fallback_ram_mb: u64) {
+    match history.get_mut(digest_class) {
+        Some(entry) => {
+            entry.est_ram_mb = bump_ram_on_oom(entry.est_ram_mb);
+            entry.samples += 1;
+        }
+        None => {
+            history.insert(
+                digest_class.to_string(),
+                ShardSizeEntry {
+                    est_ram_mb: bump_ram_on_oom(fallback_ram_mb),
+                    est_duration_ms: 0,
+                    samples: 1,
+                },
+            );
+        }
+    }
+}
+
+fn est_shard_ram(history: &ShardSizeHistory, digest_class: &str) -> u64 {
+    history
+        .get(digest_class)
+        .map(|entry| entry.est_ram_mb)
+        .unwrap_or(cli::mesh_proto::DEFAULT_EST_RAM_MB)
+}
+
+/// Estimate `(est_ram_mb, est_cpu_units, est_cost_ms)` for one shard.
+/// History (keyed by the shard's `membership_digest`) overrides the
+/// cold formula when present.
+fn est_shard_footprint(
+    members: &[cli::ListedTest],
+    history_entry: Option<&ShardSizeEntry>,
+) -> (u64, u32, u64) {
+    let segments = test_segments(members).len();
+    let est_ram_mb = match history_entry {
+        Some(entry) => entry.est_ram_mb,
+        None => 256 + members.len() as u64 * 32,
+    };
+    let est_cpu_units = segments.min(MAX_IN_FLIGHT_CANDIDATES) as u32;
+    let est_cost_ms = members.len() as u64 * cli::mesh_proto::DEFAULT_EST_TEST_MS;
+    (est_ram_mb, est_cpu_units, est_cost_ms)
+}
+
+/// `fitsPeerMemory` (shard.rnx): `avail * 5 >= est * 6` and the
+/// per-action cap, with 0 = unknown treated as no limit.
+fn peer_fits_ram(beacon: &cli::mesh_proto::Beacon, est_ram_mb: u64) -> bool {
+    if est_ram_mb > 0 && beacon.max_action_ram_mb > 0 && est_ram_mb > beacon.max_action_ram_mb {
+        return false;
+    }
+    if est_ram_mb == 0 {
+        return true;
+    }
+    let avail = beacon.ram_free_mb.saturating_sub(beacon.reserved_ram_mb);
+    avail * 5 >= est_ram_mb * 6
+}
+
 // --- Test-shard planning (P2b part 2) -------------------------------------
 //
 // Rust port of the P2a pocket (compiler/selfhost/mesh/shard.rnx):
@@ -750,6 +881,7 @@ pub fn plan_test_jobs(
         }
     });
     let shards = plan_range_shards(&frozen, partitions)?;
+    let mut history = load_shard_sizes(pkg_root);
     // Snapshot digest over the frozen source files (sorted by rel_path).
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     walk_test_files(pkg_root, pkg_root, &mut files);
@@ -791,6 +923,9 @@ pub fn plan_test_jobs(
             .filter(|m| m.serial)
             .map(|m| format!("{}::{}", m.file, m.name))
             .collect();
+        let shard_digest = membership_digest_pocket(&pkg, &shard_membership);
+        let (est_ram_mb, est_cpu_units, est_cost_ms) =
+            est_shard_footprint(&shard_members, history.get(&shard_digest));
         let job = TestJob {
             job_id: base_id + shard_id as u64,
             shard_id: shard_id as u32,
@@ -798,7 +933,7 @@ pub fn plan_test_jobs(
             partition: format!("range:{shard_id}/{partitions}"),
             snapshot_digest: snapshot_digest.clone(),
             // Digest of this shard's membership (worker recomputes it).
-            membership_digest: membership_digest_pocket(&pkg, &shard_membership),
+            membership_digest: shard_digest,
             membership: shard_membership,
             serial_pinned,
             sandbox_policy: "per-unit-tmp".to_string(),
@@ -806,9 +941,9 @@ pub fn plan_test_jobs(
             filter: String::new(),
             env_allowlist: env_allowlist.clone(),
             tmpdir_rel: format!("tmp/mesh-{shard_id}"),
-            est_ram_mb: 0,
-            est_cpu_units: 0,
-            est_cost_ms: 0,
+            est_ram_mb,
+            est_cpu_units,
+            est_cost_ms,
         };
         candidates.push(Candidate {
             pkg: pkg.clone(),
@@ -872,26 +1007,102 @@ pub fn dispatch_test_shard(
     bw: f64,
     token: Option<&str>,
     insecure: bool,
-    peers: &DispatchPeers,
+    peers: Arc<DispatchPeers>,
+    history: &mut ShardSizeHistory,
+    root: &Path,
 ) -> Result<(DispatchWin, u32), String> {
+    let Some(job) = &candidate.test_job else {
+        return Err(format!("shard {} has no test_job", candidate.pkg));
+    };
+    let digest_class = job.membership_digest.clone();
+    let mut candidate = candidate.clone();
     let mut infra_retries: u32 = 0;
-    for _attempt in 0..2 {
+    let mut oom_reroutes: u32 = 0;
+    let mut attempt_nodes: Vec<SeenNode> = nodes.to_vec();
+    for attempt in 0..4 {
         let outcome = dispatch_candidate(
-            nodes,
-            candidate,
+            &attempt_nodes,
+            &candidate,
             est_local_ms,
             speeds,
             bw,
             token,
             insecure,
-            peers,
+            peers.clone(),
             None,
         );
         match outcome.win {
-            Some(win) if !win.outputs.is_empty() => return Ok((win, infra_retries)),
-            Some(win) if _attempt == 0 => {
+            Some(win) if !win.outputs.is_empty() => {
+                record_shard_sample(history, &digest_class, win.ok.duration_ms);
+                save_shard_sizes(root, history);
+                return Ok((win, infra_retries));
+            }
+            Some(win) if win.oom => {
+                // OOM: bump est 1.25x (persisted), reroute larger, no strike.
+                record_shard_oom(history, &digest_class, win.est_ram_mb);
+                save_shard_sizes(root, history);
+                let bumped = bump_ram_on_oom(win.est_ram_mb);
+                let mut bumped_candidate = (*candidate).clone();
+                if let Some(job) = &mut bumped_candidate.test_job {
+                    job.est_ram_mb = bumped;
+                }
+                candidate = Arc::new(bumped_candidate);
+                if oom_reroutes < 2 {
+                    oom_reroutes += 1;
+                    let failed_id = win.node.beacon.node_id.clone();
+                    attempt_nodes = nodes
+                        .iter()
+                        .filter(|n| n.beacon.node_id != failed_id || nodes.len() == 1)
+                        .cloned()
+                        .collect();
+                    attempt_nodes.sort_by(|a, b| {
+                        b.beacon.ram_free_mb
+                            .cmp(&a.beacon.ram_free_mb)
+                            .then_with(|| a.beacon.node_id.cmp(&b.beacon.node_id))
+                    });
+                } else if bumped <= cli::mesh_proto::free_ram_mb() {
+                    // Local fallback: run in-process on the coordinator.
+                    use cli::mesh_proto::ChunkStore as _;
+                    let mut cas = cli::mesh_proto::RamCas::new(64 * 1024 * 1024);
+                    for (digest, bytes) in &candidate.blobs {
+                        cas.put(digest, bytes)?;
+                    }
+                    let job = candidate.test_job.as_ref().ok_or_else(|| {
+                        format!("shard {} lost its test_job", candidate.pkg)
+                    })?;
+                    let (output, _summary, _is_oom) =
+                        cli::mesh_worker::execute_test_job(&candidate.action, job, &cas)?;
+                    let mut assembled: Vec<u8> = Vec::new();
+                    for digest in &output.chunks {
+                        assembled.extend_from_slice(&cas.get(digest).ok_or_else(|| {
+                            format!("shard {} event chunk {digest} vanished", candidate.pkg)
+                        })?);
+                    }
+                    return Ok((
+                        DispatchWin {
+                            node: nodes[0].clone(),
+                            ok: AttemptOk {
+                                duration_ms: 0,
+                                observed_ms: 0,
+                                transferred: 0,
+                            },
+                            measured_bw: 0.0,
+                            oom: false,
+                            est_ram_mb: bumped,
+                            outputs: vec![(output.rel_path, assembled)],
+                        },
+                        infra_retries,
+                    ));
+                } else {
+                    return Err(format!(
+                        "shard {} OOM: required {bumped} MB exceeds local {} MB",
+                        candidate.pkg,
+                        cli::mesh_proto::free_ram_mb()
+                    ));
+                }
+            }
+            Some(_) if attempt == 0 => {
                 infra_retries += 1;
-                eprintln!("shard {} infra attempt outputs={}", candidate.pkg, win.outputs.len());
             }
             Some(_) => return Err(format!("shard {} infra lost after retry", candidate.pkg)),
             None => return Err(format!("shard {} dispatch failed", candidate.pkg)),
@@ -1510,7 +1721,7 @@ pub(super) fn run_mesh_phase(
     let token = mesh_token();
     let insecure = env_flag("RNX_MESH_INSECURE");
     let products_root = frontend::products::products_root();
-    let peers = DispatchPeers::default();
+    let peers = Arc::new(DispatchPeers::default());
     let mut strikes: BTreeMap<String, u32> = BTreeMap::new();
     let mut banned: HashSet<String> = HashSet::new();
     let mut speeds: HashMap<String, f64> = HashMap::new();
@@ -1596,7 +1807,7 @@ pub(super) fn run_mesh_phase(
                             bw,
                             token,
                             insecure,
-                            peers,
+                            peers.clone(),
                             Some(live),
                         )
                     }),
@@ -1746,26 +1957,36 @@ struct Negotiated {
 
 #[derive(Default)]
 struct DispatchPeers {
-    pool: Mutex<HashMap<String, Conn>>,
-    active: Mutex<HashSet<String>>,
+    pool: Arc<Mutex<HashMap<String, Conn>>>,
+    active: Arc<Mutex<HashSet<String>>>,
+    // REQ-MESH-06 backpressure cooldown: node_id -> until (500 ms).
+    cooldown: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
-struct PeerSlot<'a> {
-    peers: &'a DispatchPeers,
-    node_id: &'a str,
+struct PeerSlot {
+    peers: Arc<DispatchPeers>,
+    node_id: String,
 }
 
 impl DispatchPeers {
-    fn reserve<'a>(&'a self, node: &'a SeenNode) -> Option<PeerSlot<'a>> {
+    fn reserve(self: &Arc<Self>, node: &SeenNode) -> Option<PeerSlot> {
         let node_id = node.beacon.node_id.as_str();
+        if let Ok(mut cooldown) = self.cooldown.lock() {
+            if let Some(until) = cooldown.get(node_id) {
+                if Instant::now() < *until {
+                    return None;
+                }
+                cooldown.remove(node_id);
+            }
+        }
         let mut active = self.active.lock().ok()?;
         // The worker serializes product builds around its process-wide build environment.
         if node.beacon.slots_free == 0 || !active.insert(node_id.to_string()) {
             return None;
         }
         Some(PeerSlot {
-            peers: self,
-            node_id,
+            peers: self.clone(),
+            node_id: node_id.to_string(),
         })
     }
 
@@ -1776,10 +1997,10 @@ impl DispatchPeers {
     }
 }
 
-impl Drop for PeerSlot<'_> {
+impl Drop for PeerSlot {
     fn drop(&mut self) {
         if let Ok(mut active) = self.peers.active.lock() {
-            active.remove(self.node_id);
+            active.remove(&self.node_id);
         }
     }
 }
@@ -1792,7 +2013,7 @@ fn negotiate(
     bw_bytes_per_sec: f64,
     token: Option<&str>,
     insecure: bool,
-    peers: &DispatchPeers,
+    peers: Arc<DispatchPeers>,
 ) -> Result<Negotiated, DispatchError> {
     let node_id = seen.beacon.node_id.clone();
     let pooled = peers
@@ -1849,6 +2070,10 @@ struct ExecOk {
     outputs: Vec<(String, Vec<u8>)>,
     measured_bw: f64,
     conn: Option<Conn>,
+    // True when the worker reported status "oom" (empty outputs).
+    oom: bool,
+    // est_ram_mb of the dispatched test_job (0 for build jobs).
+    est_ram_mb: u64,
 }
 
 struct ExecErr {
@@ -1861,6 +2086,8 @@ fn execute_negotiated(
     candidate: &Candidate,
     missing: &[String],
     est_remote_ms: f64,
+    node_id: &str,
+    peers: Arc<DispatchPeers>,
 ) -> Result<ExecOk, ExecErr> {
     macro_rules! hard {
         ($msg:expr) => {
@@ -1921,6 +2148,15 @@ fn execute_negotiated(
     match frame {
         Frame::RunAck { accepted: true, .. } => {}
         Frame::RunAck { reason, .. } => {
+            if reason.as_deref() == Some("backpressure_mem") {
+                // REQ-MESH-06: peer under RAM pressure, cool it 500 ms.
+                if let Ok(mut cooldown) = peers.cooldown.lock() {
+                    cooldown.insert(
+                        node_id.to_string(),
+                        Instant::now() + Duration::from_millis(500),
+                    );
+                }
+            }
             return Err(ExecErr {
                 error: DispatchError::soft(reason.unwrap_or_else(|| "run refused".to_string())),
                 conn: Some(conn),
@@ -1948,8 +2184,8 @@ fn execute_negotiated(
                     candidate.action.id
                 ));
             }
-            if status == "infra" {
-                // Infra loss: no outputs; dispatch_test_shard retries once.
+            if status == "infra" || status == "oom" {
+                // Infra loss: no outputs; dispatch_test_shard retries/reroutes.
                 return Ok(ExecOk {
                     attempt: AttemptOk {
                         duration_ms,
@@ -1964,6 +2200,8 @@ fn execute_negotiated(
                         0.0
                     },
                     conn: Some(conn),
+                    oom: status == "oom",
+                    est_ram_mb: candidate.test_job.as_ref().map(|j| j.est_ram_mb).unwrap_or(0),
                 });
             }
             if status != "ok" && status != "shard" {
@@ -2040,6 +2278,8 @@ fn execute_negotiated(
         outputs: assembled_outputs,
         measured_bw,
         conn: Some(conn),
+        oom: false,
+        est_ram_mb: candidate.test_job.as_ref().map(|j| j.est_ram_mb).unwrap_or(0),
     })
 }
 
@@ -2053,6 +2293,7 @@ fn spawn_execute(
     negotiated: Negotiated,
     candidate: Arc<Candidate>,
     tx: mpsc::Sender<ExecMessage>,
+    peers: Arc<DispatchPeers>,
 ) -> io::Result<(TcpStream, std::thread::JoinHandle<()>)> {
     let socket = negotiated.conn.socket().try_clone()?;
     let handle = std::thread::Builder::new().spawn(move || {
@@ -2061,6 +2302,8 @@ fn spawn_execute(
             &candidate,
             &negotiated.missing,
             negotiated.est_remote_ms,
+            &node_id,
+            peers,
         );
         let _ = tx.send(ExecMessage { node_id, result });
     })?;
@@ -2079,6 +2322,8 @@ struct DispatchWin {
     ok: AttemptOk,
     measured_bw: f64,
     outputs: Vec<(String, Vec<u8>)>,
+    oom: bool,
+    est_ram_mb: u64,
 }
 
 struct DispatchOutcome {
@@ -2094,14 +2339,37 @@ fn dispatch_candidate(
     bw: f64,
     token: Option<&str>,
     insecure: bool,
-    peers: &DispatchPeers,
+    peers: Arc<DispatchPeers>,
     live: Option<&LiveShared>,
 ) -> DispatchOutcome {
     let mut failures: Vec<(SeenNode, bool)> = Vec::new();
     let mut tried: HashSet<String> = HashSet::new();
     let action_id = candidate.action.id;
-
-    for primary in nodes {
+    // Hard filter + best-fit for test jobs (REQ-MESH-04): skip peers that
+    // cannot fit est_ram_mb * 1.2, then try smallest sufficient ram_free
+    // first (packing), then slots_free desc, then node_id. Build jobs
+    // (est 0) keep the existing slots_free order unchanged.
+    let mut ordered: Vec<SeenNode> = nodes.to_vec();
+    if let Some(job) = &candidate.test_job {
+        if job.est_ram_mb > 0 {
+            ordered.retain(|n| {
+                peer_fits_ram(&n.beacon, job.est_ram_mb)
+                    // Empty = unknown (fake workers); real peers advertise both.
+                    && (n.beacon.toolchain_digest.is_empty()
+                        || n.beacon.toolchain_digest == candidate.action.toolchain_digest)
+                    && (n.beacon.targets.is_empty()
+                        || n.beacon.targets.contains(&candidate.action.target_triple))
+            });
+        }
+        ordered.sort_by(|a, b| {
+            a.beacon
+                .ram_free_mb
+                .cmp(&b.beacon.ram_free_mb)
+                .then_with(|| b.beacon.slots_free.cmp(&a.beacon.slots_free))
+                .then_with(|| a.beacon.node_id.cmp(&b.beacon.node_id))
+        });
+    }
+    for primary in &ordered {
         let primary_id = primary.beacon.node_id.clone();
         if tried.contains(&primary_id) {
             continue;
@@ -2122,7 +2390,7 @@ fn dispatch_candidate(
             bw,
             token,
             insecure,
-            peers,
+            peers.clone(),
         ) {
             Ok(n) => n,
             Err(e) => {
@@ -2140,6 +2408,7 @@ fn dispatch_candidate(
             negotiated,
             candidate.clone(),
             tx.clone(),
+            peers.clone(),
         ) else {
             failures.push((primary.clone(), false));
             continue;
@@ -2157,7 +2426,7 @@ fn dispatch_candidate(
         }
         let mut primary_done = false;
         let mut hedge_seen: Option<SeenNode> = None;
-        let mut hedge_execution: Option<(PeerSlot<'_>, TcpStream, std::thread::JoinHandle<()>)> =
+        let mut hedge_execution: Option<(PeerSlot, TcpStream, std::thread::JoinHandle<()>)> =
             None;
         let mut hedge_done = false;
         let mut hedge_attempted = false;
@@ -2228,6 +2497,8 @@ fn dispatch_candidate(
                                     ok: exec.attempt,
                                     measured_bw: exec.measured_bw,
                                     outputs: exec.outputs,
+                                    oom: exec.oom,
+                                    est_ram_mb: exec.est_ram_mb,
                                 }),
                                 failures,
                             };
@@ -2255,7 +2526,7 @@ fn dispatch_candidate(
                         && now.duration_since(run_started).as_millis() as u64 >= hedge_after
                     {
                         hedge_attempted = true;
-                        for hedge in nodes {
+                        for hedge in &ordered {
                             let hedge_id = hedge.beacon.node_id.clone();
                             if hedge_id == primary_id || tried.contains(&hedge_id) {
                                 continue;
@@ -2274,7 +2545,7 @@ fn dispatch_candidate(
                                 bw,
                                 token,
                                 insecure,
-                                peers,
+                                peers.clone(),
                             ) {
                                 Ok(n) => n,
                                 Err(e) => {
@@ -2288,7 +2559,7 @@ fn dispatch_candidate(
                                 overall_deadline = hdeadline;
                             }
                             let Ok((socket, thread)) =
-                                spawn_execute(hedge_id, hneg, candidate.clone(), tx.clone())
+                                spawn_execute(hedge_id, hneg, candidate.clone(), tx.clone(), peers.clone())
                             else {
                                 failures.push((hedge.clone(), false));
                                 continue;
@@ -2523,14 +2794,16 @@ mod tests {
                 name: name.to_string(),
                 tcp_port: port,
                 cert_fp: String::new(),
-                toolchain_digest: String::new(),
+                toolchain_digest: cli::mesh_proto::toolchain_digest_for(&cli::mesh_proto::local_host_triple()),
                 slots_total: 1,
                 slots_free: 1,
-                ram_free_mb: 0,
+                ram_free_mb: 4096,
+                reserved_ram_mb: 0,
+                max_action_ram_mb: 0,
                 cache_bytes: 0,
                 cache_chunks: 0,
                 host: String::new(),
-                targets: vec!["fake-target".to_string()],
+                targets: vec![cli::mesh_proto::local_host_triple()],
                 storage: "ram".to_string(),
                 ts_ms: 0,
                 hmac: None,
@@ -2572,6 +2845,21 @@ mod tests {
         }
     }
 
+    fn set_vendor_dir() {
+        unsafe {
+            std::env::set_var(
+                "RNX_VENDOR_DIR",
+                std::env::current_dir()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("compiler/stdlib/src"),
+            )
+        };
+    }
+
     fn temp_root(tag: &str) -> PathBuf {
         let root =
             std::env::temp_dir().join(format!("rnx-mesh-coord-test-{tag}-{}", std::process::id()));
@@ -2608,7 +2896,32 @@ mod tests {
         infra_first: bool,
     }
 
+    fn spawn_test_worker_ram(node_id: &str, name: &str, ram_free_mb: u64) -> FakeTestWorker {
+        let mut worker = spawn_test_worker(node_id, name, false);
+        worker.seen.beacon.ram_free_mb = ram_free_mb;
+        worker
+    }
+
     fn spawn_test_worker(node_id: &str, name: &str, infra_first: bool) -> FakeTestWorker {
+        spawn_test_worker_flags(node_id, name, infra_first, false)
+    }
+
+    fn spawn_test_worker_flags(
+        node_id: &str,
+        name: &str,
+        infra_first: bool,
+        oom_first: bool,
+    ) -> FakeTestWorker {
+        spawn_test_worker_flags_bp(node_id, name, infra_first, oom_first, false)
+    }
+
+    fn spawn_test_worker_flags_bp(
+        node_id: &str,
+        name: &str,
+        infra_first: bool,
+        oom_first: bool,
+        bp_first: bool,
+    ) -> FakeTestWorker {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake test worker");
         let port = listener.local_addr().expect("fake test worker addr").port();
         let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -2616,6 +2929,8 @@ mod tests {
         let thread_store = store.clone();
         let thread_runs = runs.clone();
         let thread_id = node_id.to_string();
+        let thread_oom = oom_first;
+        let thread_bp = bp_first;
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut conn) = stream else { continue };
@@ -2692,9 +3007,16 @@ mod tests {
                                 };
                                 *c_runs.lock().unwrap() += 1;
                                 let first = *c_runs.lock().unwrap() == 1;
-                                let ack = Frame::RunAck {
-                                    accepted: true,
-                                    reason: None,
+                                let ack = if thread_bp && first {
+                                    Frame::RunAck {
+                                        accepted: false,
+                                        reason: Some("backpressure_mem".to_string()),
+                                    }
+                                } else {
+                                    Frame::RunAck {
+                                        accepted: true,
+                                        reason: None,
+                                    }
                                 };
                                 if write_frame(&mut conn, &ack, &[]).is_err() {
                                     break;
@@ -2707,12 +3029,24 @@ mod tests {
                                         duration_ms: 1,
                                         stderr_tail: "boom".to_string(),
                                     }
+                                } else if thread_oom && first {
+                                    Frame::Result {
+                                        action_id: action.id,
+                                        status: "oom".to_string(),
+                                        outputs: Vec::new(),
+                                        duration_ms: 1,
+                                        stderr_tail: "out of memory".to_string(),
+                                    }
                                 } else {
                                     let cas = MapCas(c_store.clone());
                                     match cli::mesh_worker::execute_test_job(&action, &job, &cas) {
-                                        Ok((output, summary)) => Frame::Result {
+                                        Ok((output, summary, is_oom)) => Frame::Result {
                                             action_id: action.id,
-                                            status: "shard".to_string(),
+                                            status: if is_oom {
+                                                "oom".to_string()
+                                            } else {
+                                                "shard".to_string()
+                                            },
                                             outputs: vec![output],
                                             duration_ms: 1,
                                             stderr_tail: summary,
@@ -2747,14 +3081,16 @@ mod tests {
                 name: name.to_string(),
                 tcp_port: port,
                 cert_fp: String::new(),
-                toolchain_digest: String::new(),
+                toolchain_digest: cli::mesh_proto::toolchain_digest_for(&cli::mesh_proto::local_host_triple()),
                 slots_total: 1,
                 slots_free: 1,
-                ram_free_mb: 0,
+                ram_free_mb: 4096,
+                reserved_ram_mb: 0,
+                max_action_ram_mb: 0,
                 cache_bytes: 0,
                 cache_chunks: 0,
                 host: String::new(),
-                targets: vec!["fake-target".to_string()],
+                targets: vec![cli::mesh_proto::local_host_triple()],
                 storage: "ram".to_string(),
                 ts_ms: 0,
                 hmac: None,
@@ -2807,8 +3143,9 @@ mod tests {
         assert_eq!(candidates.len(), 2, "two shards planned");
         let worker = spawn_test_worker("test-node", "test-node", false);
         let nodes = vec![worker.seen.clone()];
-        let peers = DispatchPeers::default();
+        let peers = Arc::new(DispatchPeers::default());
         let mut streams: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut history = load_shard_sizes(&root);
         for candidate in &candidates {
             let (win, infra_retries) = dispatch_test_shard(
                 &nodes,
@@ -2818,7 +3155,9 @@ mod tests {
                 INIT_BW_BYTES_PER_SEC,
                 None,
                 true,
-                &peers,
+                peers.clone(),
+                &mut history,
+                &root,
             )
             .unwrap();
             assert_eq!(infra_retries, 0);
@@ -2882,7 +3221,8 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         let worker = spawn_test_worker("infra-node", "infra-node", true);
         let nodes = vec![worker.seen.clone()];
-        let peers = DispatchPeers::default();
+        let peers = Arc::new(DispatchPeers::default());
+        let mut history = load_shard_sizes(&root);
         let (win, infra_retries) = dispatch_test_shard(
             &nodes,
             &Arc::new(candidates[0].clone()),
@@ -2891,12 +3231,197 @@ mod tests {
             INIT_BW_BYTES_PER_SEC,
             None,
             true,
-            &peers,
+            peers.clone(),
+            &mut history,
+            &root,
         )
         .unwrap();
         assert_eq!(infra_retries, 1, "one infra retry preserved");
         assert!(!win.outputs.is_empty(), "retry produced a stream");
         assert_eq!(*worker.runs.lock().unwrap(), 2, "worker ran twice");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn beacon_with_ram(node_id: &str, ram_free_mb: u64, reserved: u64, max_action: u64) -> Beacon {
+        Beacon {
+            proto: PROTO_VERSION,
+            node_id: node_id.to_string(),
+            name: node_id.to_string(),
+            tcp_port: 9000,
+            cert_fp: String::new(),
+            toolchain_digest: "fake".to_string(),
+            slots_total: 2,
+            slots_free: 2,
+            ram_free_mb,
+            reserved_ram_mb: reserved,
+            max_action_ram_mb: max_action,
+            cache_bytes: 0,
+            cache_chunks: 0,
+            host: String::new(),
+            targets: vec!["fake-target".to_string()],
+            storage: "ram".to_string(),
+            ts_ms: 0,
+            hmac: None,
+        }
+    }
+
+    #[test]
+    fn peer_fits_ram_eligibility_matrix() {
+        // avail * 5 >= est * 6 (1.2x safety), cap, unknown fields.
+        assert!(peer_fits_ram(&beacon_with_ram("n", 1200, 0, 0), 1000), "1200 >= 1000*1.2");
+        assert!(!peer_fits_ram(&beacon_with_ram("n", 1199, 0, 0), 1000), "1199 < 1200");
+        assert!(!peer_fits_ram(&beacon_with_ram("n", 2000, 1000, 0), 1000), "reserved eats headroom");
+        assert!(!peer_fits_ram(&beacon_with_ram("n", 4096, 0, 512), 1000), "per-action cap");
+        assert!(peer_fits_ram(&beacon_with_ram("n", 0, 0, 0), 0), "unsized accepts all");
+        assert!(!peer_fits_ram(&beacon_with_ram("n", 256, 0, 0), 256), "256 < 256*1.2=307.2");
+    }
+
+    #[test]
+    fn est_shard_footprint_golden_vs_p2a_sizer() {
+        // Cold formula: ram = 256 + 32n, cost = 100n, cpu = min(segments, 4).
+        let members = vec![
+            listed("tests/a.rnx", "t1", false),
+            listed("tests/a.rnx", "t2", true),
+            listed("tests/a.rnx", "t3", true),
+        ];
+        let (ram, cpu, cost) = est_shard_footprint(&members, None);
+        assert_eq!(ram, 256 + 3 * 32, "256 + 32 per test");
+        assert_eq!(cost, 300, "100 ms per test");
+        assert_eq!(cpu, 2, "segments: [t1], [t2,t3]");
+        let (ram2, _cpu2, _cost2) = est_shard_footprint(
+            &members,
+            Some(&ShardSizeEntry {
+                est_ram_mb: 640,
+                est_duration_ms: 900,
+                samples: 3,
+            }),
+        );
+        assert_eq!(ram2, 640, "history overrides cold formula");
+    }
+
+    #[test]
+    fn sizer_history_ewma_and_oom_bump() {
+        let mut history: ShardSizeHistory = BTreeMap::new();
+        record_shard_sample(&mut history, "aa", 1000);
+        record_shard_sample(&mut history, "aa", 2000);
+        assert_eq!(history["aa"].est_duration_ms, 1300, "ewma 0.3: (3*2000+7*1000)/10");
+        assert_eq!(est_shard_ram(&history, "aa"), 512, "default ram before oom");
+        record_shard_oom(&mut history, "aa", 512);
+        assert_eq!(history["aa"].est_ram_mb, 640, "512 * 1.25 = 640");
+        assert_eq!(bump_ram_on_oom(1001), 1252, "ceiling 1.25x");
+        assert_eq!(bump_ram_on_oom(0), 640, "0 -> default 512 -> 640");
+    }
+
+    #[test]
+    fn old_test_job_bytes_decode_est_absent_as_zero() {
+        // Part 1 golden TestJob shape without est fields.
+        let text = r#"{"job_id":7,"shard_id":0,"total_shards":4,"partition":"hash:0/4","snapshot_digest":"1111111111111111111111111111111111111111111111111111111111111111","membership_digest":"2222222222222222222222222222222222222222222222222222222222222222","membership":["tests/a.rnx::t1"],"serial_pinned":[],"sandbox_policy":"per-unit-tmp","profile":"ci","filter":"","env_allowlist":["TMPDIR"],"tmpdir_rel":"tmp/mesh-0"}"#;
+        let job: TestJob = serde_json::from_str(text).unwrap();
+        assert_eq!(job.est_ram_mb, 0);
+        assert_eq!(job.est_cpu_units, 0);
+        assert_eq!(job.est_cost_ms, 0);
+        assert_eq!(job.shard_id, 0);
+    }
+
+    #[test]
+    fn dispatch_candidate_prefers_best_fit_ram_for_test_jobs() {
+        set_vendor_dir();
+        // Smallest sufficient ram_free wins over slots_free order.
+        let root = temp_root("tiny-bestfit");
+        write_tiny_project(&root);
+        let candidates = plan_test_jobs(&root, &cli::mesh_proto::local_host_triple(), 1, "ci", 9200).unwrap();
+        let big = spawn_test_worker_ram("big", "big-node", 4096);
+        let small = spawn_test_worker_ram("small", "small-node", 1024);
+        let nodes = vec![big.seen.clone(), small.seen.clone()];
+        let peers = Arc::new(DispatchPeers::default());
+        let mut history = load_shard_sizes(&root);
+        let (win, _infra) = dispatch_test_shard(
+            &nodes,
+            &Arc::new(candidates[0].clone()),
+            400,
+            &HashMap::new(),
+            INIT_BW_BYTES_PER_SEC,
+            None,
+            true,
+            peers.clone(),
+            &mut history,
+            &root,
+        )
+        .unwrap();
+        assert_eq!(win.node.beacon.node_id, "small", "best-fit: smallest sufficient RAM first");
+        assert_eq!(*small.runs.lock().unwrap(), 1, "small node ran the shard");
+        assert_eq!(*big.runs.lock().unwrap(), 0, "big node untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oom_reroutes_to_larger_peer_and_bumps_est() {
+        set_vendor_dir();
+        let root = temp_root("tiny-oom");
+        write_tiny_project(&root);
+        let candidates = plan_test_jobs(&root, &cli::mesh_proto::local_host_triple(), 1, "ci", 9300).unwrap();
+        assert_eq!(candidates.len(), 1);
+        let mut small = spawn_test_worker_flags("small", "small-node", false, true);
+        small.seen.beacon.ram_free_mb = 1024;
+        let big = spawn_test_worker_ram("big", "big-node", 4096);
+        let nodes = vec![small.seen.clone(), big.seen.clone()];
+        let peers = Arc::new(DispatchPeers::default());
+        let mut history = load_shard_sizes(&root);
+        let (win, _infra) = dispatch_test_shard(
+            &nodes,
+            &Arc::new(candidates[0].clone()),
+            400,
+            &HashMap::new(),
+            INIT_BW_BYTES_PER_SEC,
+            None,
+            true,
+            peers.clone(),
+            &mut history,
+            &root,
+        )
+        .unwrap();
+        assert_eq!(win.node.beacon.node_id, "big", "OOM rerouted to larger peer");
+        assert_eq!(*small.runs.lock().unwrap(), 1, "small ran once (OOM)");
+        assert_eq!(*big.runs.lock().unwrap(), 1, "big ran once");
+        let digest = candidates[0].test_job.as_ref().unwrap().membership_digest.clone();
+        assert_eq!(
+            history[&digest].est_ram_mb,
+            bump_ram_on_oom(candidates[0].test_job.as_ref().unwrap().est_ram_mb),
+            "est bumped 1.25x and persisted"
+        );
+        assert!(std::path::Path::new(&shard_sizes_path(&root)).exists(), "history file saved");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backpressure_mem_refusal_cools_peer() {
+        set_vendor_dir();
+        let root = temp_root("tiny-bp");
+        write_tiny_project(&root);
+        let candidates = plan_test_jobs(&root, &cli::mesh_proto::local_host_triple(), 1, "ci", 9400).unwrap();
+        let mut worker = spawn_test_worker_flags_bp("bp-node", "bp-node", false, false, true);
+        worker.seen.beacon.ram_free_mb = 1024;
+        let fallback = spawn_test_worker_ram("fallback", "fallback-node", 4096);
+        let nodes = vec![worker.seen.clone(), fallback.seen.clone()];
+        let peers = Arc::new(DispatchPeers::default());
+        let mut history = load_shard_sizes(&root);
+        let (win, _infra) = dispatch_test_shard(
+            &nodes,
+            &Arc::new(candidates[0].clone()),
+            400,
+            &HashMap::new(),
+            INIT_BW_BYTES_PER_SEC,
+            None,
+            true,
+            peers.clone(),
+            &mut history,
+            &root,
+        )
+        .unwrap();
+        assert!(!win.outputs.is_empty(), "shard completes after backpressure refusal");
+        assert_eq!(win.node.beacon.node_id, "fallback", "refused peer skipped to fallback");
+        assert_eq!(*worker.runs.lock().unwrap(), 1, "bp peer ran once (refused)");
+        assert_eq!(*fallback.runs.lock().unwrap(), 1, "fallback ran once");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2926,7 +3451,7 @@ mod tests {
         let nodes = vec![stall.seen.clone(), fast.seen.clone()];
         let candidate = Arc::new(test_candidate());
         let products_root = temp_root("hedge-products");
-        let peers = DispatchPeers::default();
+        let peers = Arc::new(DispatchPeers::default());
         let outcome = dispatch_candidate(
             &nodes,
             &candidate,
@@ -2935,7 +3460,7 @@ mod tests {
             INIT_BW_BYTES_PER_SEC,
             None,
             true,
-            &peers,
+            peers.clone(),
             None,
         );
         let win = outcome.win.expect("hedge winner");
