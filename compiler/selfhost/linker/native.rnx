@@ -754,8 +754,7 @@ fn pairOfKey(key: String): Array<Int> {
     let cut = key.indexOf(":");
     let a = decFromPadded(key.slice(0, cut));
     let rest = key.slice(cut + 1, key.length());
-    let cut2 = rest.indexOf(":");
-    let b = decFromPadded(rest.slice(0, cut2));
+    let b = decFromPadded(rest);
     return[a, b];
 }
 

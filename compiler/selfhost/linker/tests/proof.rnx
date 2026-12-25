@@ -24,6 +24,34 @@ test fn consumptionProofT1Arith() throws {
     assert(run.exitCode == 42, "proof exit " + decOf(run.exitCode));
 }
 
+// Regression for the AOT field-set-on-null root cause: pairKey parsing
+// hunted a second colon that pairKey never writes, so computeEhPlan /
+// emitEhFrame resolved section 7 to section 0, got null, and trapped
+// on `sp.outOff`. The linked output must now carry a merged .eh_frame
+// and run to exit 42.
+test fn ehFrameSurvivesLinkStaticBytes() throws {
+    let work = "/tmp/opencode/proof-eh";
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+    let stubSrc = work + "/stub.s";
+    let stubObjPath = work + "/stub.o";
+    assert(fs.writeText(stubSrc, STUB_X86, .Overwrite).isOk(), "write stub asm");
+    let mc = Process.run("llvm-mc", ["-triple", "x86_64-unknown-linux-gnu", "-filetype=obj", "-o", stubObjPath, stubSrc]);
+    assert(mc.exitCode == 0, "llvm-mc stub: " + mc.stderrText());
+    let stub = fs.readBytes(stubObjPath).unwrap();
+    let user = fs.readBytes("/home/aosp/distwork/rasmalai-glimmer-modeb/target/b2-agy/t1_arith.o").unwrap();
+    let res = linkStaticBytes([user, stub], ["t1_arith.o", "stub.o"], [true, true], "_start", 62, true, false, true, false, 0x400000);
+    let outPath = work + "/proof-eh.bin";
+    assert(fs.writeBytes(outPath, res.out.buffer(), .Overwrite).isOk(), "write proof-eh bin");
+    let hdrs = Process.run("readelf", ["-SW", outPath]);
+    assert(hdrs.exitCode == 0, "readelf: " + hdrs.stderrText());
+    assert(hdrs.stdoutText().indexOf(".eh_frame") >= 0, "linked output has no .eh_frame section");
+    let chmod = Process.run("chmod", ["+x", outPath]);
+    assert(chmod.exitCode == 0, "chmod proof-eh");
+    let run = Process.run(outPath, []);
+    assert(run.exitCode == 42, "proof-eh exit " + decOf(run.exitCode));
+}
+
 fn decOf(v: Int): String {
     if v == 0 {
         return "0";

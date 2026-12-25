@@ -309,10 +309,7 @@ fn parsePairKey(key: String): Array<Int> {
     let cut = key.indexOf(":");
     let first = key.slice(0, cut);
     let rest = key.slice(cut + 1, key.length());
-    let cut2 = rest.indexOf(":");
-    let second = rest.slice(0, cut2);
-    let third = rest.slice(cut2 + 1, rest.length());
-    return[parseU64Dec(first), parseU64Dec(second), parseU64Dec(third)];
+    return[parseU64Dec(first), parseU64Dec(rest)];
 }
 
 fn cmpU64(a: Int, b: Int): Int {
