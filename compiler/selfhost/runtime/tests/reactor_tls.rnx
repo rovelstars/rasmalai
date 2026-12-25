@@ -1,0 +1,356 @@
+//! Reactor TLS ops proof (Part 21).
+//!
+//! Exercises RtReactorPocket's nonblocking OpenSSL sessions driven by the poll
+//! loop: tlsHandshakeOp (SSL_connect client / SSL_accept server across readinesses),
+//! tlsReadOp (one SSL_read per readiness), tlsWriteOp (SSL_write partial loop). The
+//! session block { ssl, ctx, fd } is borrowed by the reactor op and never freed here;
+//! tlsClose ownership stays with the caller. Two pocket reactors in one process echo
+//! over a self-signed cert (openssl CN/SAN = localhost, the part 14/15 precedent).
+//!
+//! Err-kind mapping preserved from the blocking tlsRead/tlsWrite (part 14):
+//! SSL_ERROR_WANT_READ (2) / SSL_ERROR_WANT_WRITE (3) are internal retries (-2/-3)
+//! that re-arm EPOLLIN/EPOLLOUT via MOD and never surface; SSL_ERROR_SYSCALL (5)
+//! rejects -5; SSL_ERROR_ZERO_RETURN (6) is a clean EOF that fulfills read 0
+//! (substrate ZERO_RETURN semantics; the blocking API surfaces -6 for it); anything
+//! else (SSL_ERROR_SSL, e.g. wrong CA) rejects -1.
+import {
+    RtReactorPocket,
+    RtTlsPocket,
+    accept4,
+    close
+} from "../lib";
+import { AtomicInt } from "@std/sync";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+
+// Setup result cells (stash handles so each proof reads them back).
+const SRV_CTX: Int = 518000700;
+const LISTENER_FD: Int = 518000701;
+const CLIENT_FD: Int = 518000702;
+const CONN_FD: Int = 518000703;
+const SRV_SESS: Int = 518000704;
+const CLI_SESS: Int = 518000705;
+const SRV_REACTOR: Int = 518000706;
+const CLI_REACTOR: Int = 518000707;
+
+fn reactorTlsScratchDir(port: Int): String {
+    return "/tmp/rnx-reactortls-" + port.toString();
+}
+
+// Generate a self-signed cert (CN/SAN = localhost) via openssl, the part 14/15
+// precedent. Returns true on success.
+fn reactorTlsCert(dir: String): Bool {
+    fs.mkdirAll(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let gen = Process.run("openssl", [
+        "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+        "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost"
+    ]);
+    return gen.exitCode == 0;
+}
+
+// Bounded poll of an atomic cell until it equals target or timeoutMs elapses.
+fn reactorPollCell(cellId: Int, target: Int, timeoutMs: Int): Bool {
+    let waited = 0;
+    while waited < timeoutMs {
+        if AtomicInt.byId(cellId).get() == target {
+            return true;
+        }
+        RtTlsPocket.sleepMs(2);
+        waited = waited + 2;
+    }
+    return AtomicInt.byId(cellId).get() == target;
+}
+
+// Extract the Err payload of a Result<Int, String> ("" for Ok).
+fn resultErr(r: Result<Int, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+// Full client+server TLS setup on a loopback port: server CTX + listener, client
+// TCP connect, server accept, both non-connected sessions, both reactors. useCa
+// selects CA trust (true = trust the self-signed cert, false = caClear for the
+// wrong-CA proof). Stashes handles in the setup cells; returns true on success.
+fn reactorTlsSetup(port: Int, useCa: Bool): Bool {
+    let dir = reactorTlsScratchDir(port);
+    if !reactorTlsCert(dir) {
+        return false;
+    }
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let srvCtx = RtTlsPocket.tlsServerContext(cert, key);
+    if srvCtx == 0 {
+        return false;
+    }
+    AtomicInt.byId(SRV_CTX).set(srvCtx);
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    if listenerFd < 0 {
+        return false;
+    }
+    AtomicInt.byId(LISTENER_FD).set(listenerFd);
+    if useCa {
+        RtTlsPocket.useCaFile(cert);
+    } else {
+        RtTlsPocket.caClear();
+    }
+    let clientFd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    if clientFd < 0 {
+        return false;
+    }
+    AtomicInt.byId(CLIENT_FD).set(clientFd);
+    let connFd: Int = unsafe {
+        accept4(listenerFd, 0, 0, 526336)
+    };
+    if connFd < 0 {
+        return false;
+    }
+    AtomicInt.byId(CONN_FD).set(connFd);
+    let srvSess = RtTlsPocket.tlsServerSessionNew(srvCtx, connFd);
+    if srvSess == 0 {
+        return false;
+    }
+    AtomicInt.byId(SRV_SESS).set(srvSess);
+    let cliSess = RtTlsPocket.tlsClientSessionNew(clientFd, "localhost", "", "", []);
+    if cliSess == 0 {
+        return false;
+    }
+    AtomicInt.byId(CLI_SESS).set(cliSess);
+    let srvReactor = RtReactorPocket.create();
+    let cliReactor = RtReactorPocket.create();
+    if srvReactor < 0 || cliReactor < 0 {
+        return false;
+    }
+    AtomicInt.byId(SRV_REACTOR).set(srvReactor);
+    AtomicInt.byId(CLI_REACTOR).set(cliReactor);
+    return true;
+}
+
+// Drive both handshakes and wait for completion; returns true when both fulfill.
+fn reactorTlsDriveHandshakes(srvDoneCell: Int, cliDoneCell: Int): Bool {
+    let srvReactor = AtomicInt.byId(SRV_REACTOR).get();
+    let cliReactor = AtomicInt.byId(CLI_REACTOR).get();
+    let srvSess = AtomicInt.byId(SRV_SESS).get();
+    let cliSess = AtomicInt.byId(CLI_SESS).get();
+    AtomicInt.byId(srvDoneCell).set(0);
+    AtomicInt.byId(cliDoneCell).set(0);
+    let srvClo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(srvDoneCell).set(1);
+    };
+    let cliClo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(cliDoneCell).set(1);
+    };
+    let srvHand = RtReactorPocket.tlsHandshakeOp(srvReactor, srvSess, 1, srvClo);
+    let cliHand = RtReactorPocket.tlsHandshakeOp(cliReactor, cliSess, 2, cliClo);
+    if !reactorPollCell(srvDoneCell, 1, 4000) {
+        return false;
+    }
+    if !reactorPollCell(cliDoneCell, 1, 4000) {
+        return false;
+    }
+    let sr = srvHand.wait();
+    let cr = cliHand.wait();
+    return sr.isOk() && sr.unwrapOr(0) == 0 && cr.isOk() && cr.unwrapOr(0) == 0;
+}
+
+test fn reactorTlsEcho(): Void {
+    // Two pocket reactors echo over TLS: client handshake + server handshake, then
+    // client writes "ping" / server reads, server writes "pong" / client reads.
+    let port = 19474;
+    assert(reactorTlsSetup(port, true), "tls setup");
+    let srvReactor = AtomicInt.byId(SRV_REACTOR).get();
+    let cliReactor = AtomicInt.byId(CLI_REACTOR).get();
+    let srvSess = AtomicInt.byId(SRV_SESS).get();
+    let cliSess = AtomicInt.byId(CLI_SESS).get();
+    assert(reactorTlsDriveHandshakes(518000600, 518000601), "both handshakes fulfilled 0");
+
+    // Client writes "ping"; server reads it.
+    let msg = "ping";
+    let wbuf = RtTlsPocket.cString(msg);
+    let cliWdone = 518000602;
+    AtomicInt.byId(cliWdone).set(0);
+    let cliWclo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(cliWdone).set(1);
+    };
+    let cliWrite = RtReactorPocket.tlsWriteOp(cliReactor, cliSess, wbuf, msg.length(), 3, cliWclo);
+    assert(reactorPollCell(cliWdone, 1, 2000), "client tls write completed");
+    let cwr = cliWrite.wait();
+    assert(cwr.isOk() && cwr.unwrapOr(0) == msg.length(), "client write count, got " + cwr.unwrapOr(0).toString() + " err=" + resultErr(cwr));
+    let rbuf = RtTlsPocket.allocBuf(64);
+    let srvRdone = 518000603;
+    AtomicInt.byId(srvRdone).set(0);
+    let srvRclo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(srvRdone).set(1);
+    };
+    let srvRead = RtReactorPocket.tlsReadOp(srvReactor, srvSess, rbuf, 64, 4, srvRclo);
+    assert(reactorPollCell(srvRdone, 1, 2000), "server tls read completed");
+    let srr = srvRead.wait();
+    assert(srr.isOk() && srr.unwrapOr(0) == msg.length(), "server read count, got " + srr.unwrapOr(0).toString() + " err=" + resultErr(srr));
+    let echoed = RtTlsPocket.readBytes(rbuf, msg.length());
+    assert(echoed == msg, "echo bytes, got " + echoed);
+
+    // Server writes "pong"; client reads it.
+    let msg2 = "pong";
+    let wbuf2 = RtTlsPocket.cString(msg2);
+    let srvWdone = 518000604;
+    AtomicInt.byId(srvWdone).set(0);
+    let srvWclo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(srvWdone).set(1);
+    };
+    let srvWrite = RtReactorPocket.tlsWriteOp(srvReactor, srvSess, wbuf2, msg2.length(), 5, srvWclo);
+    assert(reactorPollCell(srvWdone, 1, 2000), "server tls write completed");
+    let rbuf2 = RtTlsPocket.allocBuf(64);
+    let cliRdone = 518000605;
+    AtomicInt.byId(cliRdone).set(0);
+    let cliRclo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(cliRdone).set(1);
+    };
+    let cliRead = RtReactorPocket.tlsReadOp(cliReactor, cliSess, rbuf2, 64, 6, cliRclo);
+    assert(reactorPollCell(cliRdone, 1, 2000), "client tls read completed");
+    let crr = cliRead.wait();
+    assert(crr.isOk() && crr.unwrapOr(0) == msg2.length(), "client read count, got " + crr.unwrapOr(0).toString() + " err=" + resultErr(crr));
+    let echoed2 = RtTlsPocket.readBytes(rbuf2, msg2.length());
+    assert(echoed2 == msg2, "echo2 bytes, got " + echoed2);
+
+    RtReactorPocket.close(srvReactor);
+    RtReactorPocket.close(cliReactor);
+    RtTlsPocket.tlsClose(srvSess);
+    RtTlsPocket.tlsClose(cliSess);
+    RtTlsPocket.freeBuf(wbuf);
+    RtTlsPocket.freeBuf(wbuf2);
+    RtTlsPocket.freeBuf(rbuf);
+    RtTlsPocket.freeBuf(rbuf2);
+    unsafe {
+        close(AtomicInt.byId(LISTENER_FD).get());
+    }
+}
+
+test fn reactorTlsHandshakeSplit(): Void {
+    // The handshake is driven across multiple readinesses by the two reactors (WANT
+    // re-arms EPOLLIN/EPOLLOUT via MOD), not a single call. Assert both handshakes
+    // fulfill 0 and the client reactor logged more than one delivery (the split).
+    let port = 19478;
+    assert(reactorTlsSetup(port, true), "tls setup");
+    let srvReactor = AtomicInt.byId(SRV_REACTOR).get();
+    let cliReactor = AtomicInt.byId(CLI_REACTOR).get();
+    assert(reactorTlsDriveHandshakes(518000640, 518000641), "both handshakes fulfilled 0");
+    // The client reactor's completion counter (base+2) counts deliveries; a split
+    // handshake re-arms at least once, so it is > 1.
+    let cliBase = 518002000 + cliReactor * 8;
+    let deliveries = AtomicInt.byId(cliBase + 2).get();
+    assert(deliveries > 1, "handshake split across readinesses, deliveries=" + deliveries.toString());
+    RtReactorPocket.close(srvReactor);
+    RtReactorPocket.close(cliReactor);
+    RtTlsPocket.tlsClose(AtomicInt.byId(SRV_SESS).get());
+    RtTlsPocket.tlsClose(AtomicInt.byId(CLI_SESS).get());
+    unsafe {
+        close(AtomicInt.byId(LISTENER_FD).get());
+    }
+}
+
+test fn reactorTlsReadEof(): Void {
+    // After the handshake, the server closes its session (SSL_shutdown sends
+    // close_notify). The client's next tlsReadOp gets a clean EOF (ZERO_RETURN) and
+    // fulfills 0 (substrate semantics; the blocking API surfaces -6 for it).
+    let port = 19475;
+    assert(reactorTlsSetup(port, true), "tls setup");
+    let srvReactor = AtomicInt.byId(SRV_REACTOR).get();
+    let cliReactor = AtomicInt.byId(CLI_REACTOR).get();
+    let srvSess = AtomicInt.byId(SRV_SESS).get();
+    let cliSess = AtomicInt.byId(CLI_SESS).get();
+    assert(reactorTlsDriveHandshakes(518000650, 518000651), "both handshakes fulfilled 0");
+    // Server shuts down (close_notify) and frees its session/fd.
+    RtTlsPocket.tlsClose(srvSess);
+    let rbuf = RtTlsPocket.allocBuf(64);
+    let rdone = 518000652;
+    AtomicInt.byId(rdone).set(0);
+    let rclo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(rdone).set(1);
+    };
+    let readP = RtReactorPocket.tlsReadOp(cliReactor, cliSess, rbuf, 64, 1, rclo);
+    assert(reactorPollCell(rdone, 1, 2000), "client tls read fired on EOF");
+    let res = readP.wait();
+    assert(res.isOk() && res.unwrapOr(0) == 0, "clean EOF fulfills 0, got " + res.unwrapOr(0).toString() + " err=" + resultErr(res));
+    RtReactorPocket.close(srvReactor);
+    RtReactorPocket.close(cliReactor);
+    RtTlsPocket.tlsClose(cliSess);
+    RtTlsPocket.freeBuf(rbuf);
+    unsafe {
+        close(AtomicInt.byId(LISTENER_FD).get());
+    }
+}
+
+test fn reactorTlsWrongCa(): Void {
+    // Client with no CA trust: the handshake fails at server-cert verification
+    // (SSL_ERROR_SSL) and the promise rejects -1, not a hang.
+    let port = 19476;
+    assert(reactorTlsSetup(port, false), "tls setup (caClear)");
+    let srvReactor = AtomicInt.byId(SRV_REACTOR).get();
+    let cliReactor = AtomicInt.byId(CLI_REACTOR).get();
+    let srvSess = AtomicInt.byId(SRV_SESS).get();
+    let cliSess = AtomicInt.byId(CLI_SESS).get();
+    let cliDone = 518000660;
+    AtomicInt.byId(cliDone).set(0);
+    let cliClo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(cliDone).set(1);
+    };
+    let srvDone = 518000661;
+    AtomicInt.byId(srvDone).set(0);
+    let srvClo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(srvDone).set(1);
+    };
+    let srvHand = RtReactorPocket.tlsHandshakeOp(srvReactor, srvSess, 2, srvClo);
+    let cliHand = RtReactorPocket.tlsHandshakeOp(cliReactor, cliSess, 1, cliClo);
+    assert(reactorPollCell(cliDone, 1, 4000), "wrong-ca client handshake fired (not hang)");
+    let res = cliHand.wait();
+    assert(res.isErr(), "wrong-ca handshake rejected, got " + resultErr(res));
+    RtReactorPocket.close(srvReactor);
+    RtReactorPocket.close(cliReactor);
+    RtTlsPocket.tlsClose(srvSess);
+    RtTlsPocket.tlsClose(cliSess);
+    unsafe {
+        close(AtomicInt.byId(LISTENER_FD).get());
+    }
+}
+
+test fn reactorTlsClosePendingInterrupted(): Void {
+    // A pending tlsReadOp with no data never fires in-loop; close() completes it
+    // INTERRUPTED: the promise rejects "interrupted" and the closure fires -1.
+    let port = 19477;
+    assert(reactorTlsSetup(port, true), "tls setup");
+    let srvReactor = AtomicInt.byId(SRV_REACTOR).get();
+    let cliReactor = AtomicInt.byId(CLI_REACTOR).get();
+    let srvSess = AtomicInt.byId(SRV_SESS).get();
+    let cliSess = AtomicInt.byId(CLI_SESS).get();
+    assert(reactorTlsDriveHandshakes(518000670, 518000671), "both handshakes fulfilled 0");
+    let rbuf = RtTlsPocket.allocBuf(64);
+    let done = 518000672;
+    let code = 518000673;
+    AtomicInt.byId(done).set(0);
+    AtomicInt.byId(code).set(0);
+    let clo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(code).set(c);
+        AtomicInt.byId(done).set(1);
+    };
+    let readP = RtReactorPocket.tlsReadOp(cliReactor, cliSess, rbuf, 64, 1, clo);
+    // No data pending: the op never fires in-loop.
+    RtTlsPocket.sleepMs(50);
+    assert(AtomicInt.byId(done).get() == 0, "tls read did not fire in-loop (no data)");
+    assert(RtReactorPocket.close(cliReactor) == 1, "close ok");
+    assert(AtomicInt.byId(done).get() == 1, "closure fired on close-interrupt");
+    assert(AtomicInt.byId(code).get() == -1, "closure code -1, got " + AtomicInt.byId(code).get().toString());
+    let res = readP.wait();
+    assert(res.isErr() && resultErr(res) == "interrupted", "interrupted, got " + resultErr(res));
+    RtReactorPocket.close(srvReactor);
+    RtTlsPocket.tlsClose(srvSess);
+    RtTlsPocket.tlsClose(cliSess);
+    RtTlsPocket.freeBuf(rbuf);
+    unsafe {
+        close(AtomicInt.byId(LISTENER_FD).get());
+    }
+}

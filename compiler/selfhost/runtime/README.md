@@ -17184,3 +17184,147 @@ registerOp/acceptOp/connectOp/readOp/writeOp/performOp, op-state arrays, MOD
 fallback, close-interrupt; recv/send/accept4/fcntl/getsockopt decls; Promise
 import), `compiler/selfhost/runtime/tests/reactor_ops.rnx` (new), README. No Rust
 substrate edits, no reactor.rs changes, no stdlib edits.
+
+## Reactor TLS ops (landed, Part 21)
+
+`RtReactorPocket` now drives nonblocking OpenSSL sessions from the poll loop:
+`tlsHandshakeOp`, `tlsReadOp`, `tlsWriteOp`. This is the bind_tls substrate
+replacement core (pocket-side; the Rust bind rows are untouched). The session
+block `{ ssl@0, ctx@8, fd@16 }` is borrowed by the reactor op and never freed
+here; `tlsClose` ownership stays with the caller.
+
+### Substrate vs pocket TLS
+
+The substrate (compiler/runtime/src/tls.rs) is rustls-based: `pump_handshake`,
+`conn.read_tls` + `process_new_packets`, `drain_plaintext`, `flush_tls` (tls.rs:141-217).
+TlsHandshake completes 0 when the pump is Done; TlsRead completes the plaintext
+count (ZERO_RETURN EOF completes 0); TlsWrite completes the total once drained.
+The pocket uses system OpenSSL (SSL_connect/SSL_accept/SSL_read/SSL_write on a
+nonblocking fd), which returns WANT_READ/WANT_WRITE across readinesses instead of
+rustls's pump. The observable contract matches: handshake completes 0, read
+completes the byte count (clean EOF completes 0), write completes the total once
+flushed.
+
+### API added
+
+- `tlsClientSessionNew(fd, serverName, certFile, keyFile, protocols) -> Int` — client
+  session block (SSL_new, SSL_set_fd, SNI) without SSL_connect; the reactor drives
+  the handshake. Optional mTLS cert/key and ALPN, same as tlsClientConnectEx.
+- `tlsServerSessionNew(ctxHandle, acceptedFd) -> Int` — server session block
+  (SSL_new from the server CTX, SSL_set_fd) without SSL_accept; ctx = 0 marks the
+  server side.
+- `tlsHandshakeOp(handle, sess, taskId, clo) -> Promise<Int>` — drives SSL_connect
+  (client, ctx != 0) or SSL_accept (server, ctx == 0) across readinesses; fulfills 0
+  on completion.
+- `tlsReadOp(handle, sess, buf, max, taskId, clo) -> Promise<Int>` — one SSL_read per
+  readiness; fulfills the byte count, clean EOF fulfills 0.
+- `tlsWriteOp(handle, sess, buf, len, taskId, clo) -> Promise<Int>` — SSL_write partial
+  loop; fulfills the total length once fully flushed.
+
+opKinds extended: 4 handshake, 5 tlsRead, 6 tlsWrite (alongside part 20's 0 connect,
+1 read, 2 write, 3 accept). `opSsl` carries the SSL* handle; the handshake op carries
+the session block in `opBuf` so performOp reads ctx to pick SSL_accept vs SSL_connect.
+
+### Per-op state machines
+
+- Handshake (kind 4): registered EPOLLIN|EPOLLOUT (5). Each readiness calls
+  SSL_connect/SSL_accept once. rc == 1 fulfills 0 (done). SSL_get_error: WANT_READ (2)
+  re-arms EPOLLIN via MOD, WANT_WRITE (3) re-arms EPOLLOUT via MOD (only the wanted
+  interest stays armed, so no spin); SYSCALL (5) rejects -5; ZERO_RETURN (6) rejects
+  -6; other (SSL_ERROR_SSL, e.g. wrong CA) rejects -1. OpenSSL's driver is resumable,
+  so repeated calls across readinesses complete the handshake. Termination: completion
+  or a terminal error; WANT progress is driven only by readiness events.
+- TLS read (kind 5): registered EPOLLIN|EPOLLHUP (17). One SSL_read per readiness, cap
+  min(max, 65536). n in 1..2147483647 fulfills the count; clean EOF (ZERO_RETURN)
+  fulfills 0; WANT_READ re-arms EPOLLIN, WANT_WRITE re-arms EPOLLOUT; SYSCALL rejects
+  -5; other rejects -1.
+- TLS write (kind 6): registered EPOLLOUT|EPOLLERR|EPOLLHUP (28). SSL_write from opOff
+  until flushed or would-block; partial re-arms per WANT kind and continues from opOff;
+  fulfills the total length once fully flushed. EPOLLERR/HUP-without-EPOLLOUT rejects.
+  The caller's buffer is used in place (no copy) and must outlive the promise, the same
+  lifetime contract as part 20's writeOp.
+
+### C int zero-extension
+
+OpenSSL returns C int, zero-extended into rnx Int: a negative result (-1 etc.) lands
+>= 2147483648. A successful SSL_read/SSL_write count is 1..2147483647; anything
+>= 2147483648 or <= 0 goes through SSL_get_error, not fulfilled as a count. (The raw
+recv/send ops are unaffected: they return ssize_t, i64, directly.) This was a real bug:
+the client's final read fulfilled 4294967295 (=-1 zero-extended) as a byte count until
+the range check was added.
+
+### Err-kind mapping preserved (part 14)
+
+The blocking tlsRead/tlsWrite map SSL_ERROR_WANT_READ -> -2, SSL_ERROR_WANT_WRITE -> -3,
+SSL_ERROR_SYSCALL -> -5, SSL_ERROR_ZERO_RETURN -> -6, other -> -1 (lib.rnx:31773-31778,
+helpers wantRead/wantWrite/syscallErr/eof/otherErr). The reactor ops preserve this:
+-2/-3 are internal retries that re-arm and never surface to the promise; -5 (syscall),
+-6 (EOF on handshake/write), and -1 (other) surface as the rejection. Clean EOF on a
+read fulfills 0 (substrate ZERO_RETURN semantics); the blocking API surfaces -6 for the
+same condition.
+
+### Op-table serialization (race fix)
+
+The op-table arrays (tokList, opKind, opBuf, opPromise, ...) are mutated by registerOp/
+registerFd on the caller thread and read by the poll thread in deliver/slotForToken/
+performOp. An Array realloc during a concurrent read is a use-after-free; the two-
+reactor TLS echo crashed 5/6 runs before the fix. A per-reactor Mutex (id 518003000 +
+handle, clear of the cell and test namespaces) now serializes the op-table access:
+registerOp/registerFd lock around the token alloc + epoll add/mod + pushes; deliver
+locks around the slot lookup + performOp; close locks the pending-op iteration after
+the join (not across it, to avoid deadlocking with the poll thread's deliver lock).
+6/6 runs pass after the fix.
+
+### Session ownership and SNI
+
+Reactor ops borrow the session handle (ssl, fd) and never free it; tlsClose (caller/
+pocket-client API) frees the SSL, CTX, fd, and session block. Op completion does not
+close the session except on the EOF/error paths per substrate semantics. The handshake
+op triggers the SNI servername callback trampoline (part 17) on the poll thread; the
+callback invokes an rnx closure via the registry, which dispatches lock-free during
+invoke (established part 17), so reentrancy on the poll thread is safe.
+
+### Proofs (tests/reactor_tls.rnx, bounded waits everywhere)
+
+| Test | Scenario | Result |
+| --- | --- | --- |
+| reactorTlsEcho | two pocket reactors echo over TLS: both handshakes, client "ping" / server reads, server "pong" / client reads, byte-exact | PASS ~106ms |
+| reactorTlsHandshakeSplit | handshake driven across multiple readinesses (WANT re-arms); both fulfill 0; client reactor logged > 1 delivery | PASS ~108ms |
+| reactorTlsReadEof | server closes (close_notify); client read gets clean EOF (ZERO_RETURN), fulfills 0 | PASS ~119ms |
+| reactorTlsWrongCa | client with no CA trust: handshake fails at cert verification (SSL_ERROR_SSL), rejects -1, not a hang | PASS ~128ms |
+| reactorTlsClosePendingInterrupted | close with a pending tlsReadOp: promise rejects "interrupted", closure fires -1 | PASS ~127ms |
+
+All 5 pass. Bounded waits: closure-set cells polled with a cap, promises awaited only
+after the cell signals settlement, handshake polling capped at 4000ms, loop pollWait
+100ms-capped.
+
+### bind-row adoption note (follow-up, not landed)
+
+The substrate bind_tls rows (`__rnx_reactor_bind_handshake` and the TlsRead/TlsWrite
+bind rows, tls.rs:303+, Op variants reactor.rs:165-174) submit a Request with an OpSlot
+bound to a task; the substrate pumps rustls (pump_handshake/read_tls/drain_plaintext/
+flush_tls) and completes the slot. A pocket-backed reactor would replace that pump:
+the bind rows register a tlsHandshakeOp/tlsReadOp/tlsWriteOp onto the pocket's epoll
+fd, readiness delivery performs SSL_connect/SSL_accept/SSL_read/SSL_write inline, and
+OpSlot completion settles the task's promise (or signals the task). The session block's
+SSL* handle carries through opSsl, the role the substrate's rustls connection plays.
+The `rnx_net_*`-style sync TLS wrappers (tls_connect_start/handshake_start/wait,
+tlsReadOrWait/tlsWriteOrWait) would park on the pocket op's promise. Consumers adopt
+later; no stdlib reactor/net wrapper edits this part.
+
+### Census
+
+No new foreign decls (SSL_accept/SSL_connect/SSL_read/SSL_write/SSL_get_error/SSL_new/
+SSL_set_fd and the CTX functions were declared in parts 14-17). compiler/runtime
+untouched. RtForeignDecls (io/clock, 15) and RtSocketForeignDecls (rnx_net_*/rnx_dns_*,
+20) unchanged; no pin updates demanded. Census tests pass within the suite.
+
+Suite: 822 -> 827 (five new tests), all green. tls filter 33/0 (28 + 5), reactor
+filter 70/0, epoll 15/0. The pre-existing upgradedRegistryConcurrentWorkers test is
+load-flaky under the full suite (passes in isolation and on re-run); not a regression.
+
+Files changed: `compiler/selfhost/runtime/lib.rnx` (tlsHandshakeOp/tlsReadOp/tlsWriteOp,
+tlsClientSessionNew/tlsServerSessionNew, opSsl state, performOp TLS branches with C
+int zero-extension handling, per-reactor op-table Mutex), `compiler/selfhost/runtime/
+tests/reactor_tls.rnx` (new), README. No Rust substrate edits, no reactor bind-row
+changes, no stdlib edits.

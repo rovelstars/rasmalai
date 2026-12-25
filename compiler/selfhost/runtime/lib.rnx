@@ -32219,6 +32219,206 @@ export class RtTlsPocket {
         return sess;
     }
 
+    // Create a client TLS session on a nonblocking fd WITHOUT connecting: the CTX,
+    // SSL, SSL_set_fd, and SNI servername are set up exactly as tlsClientConnectEx,
+    // but SSL_connect is not called. Returns the session block { ssl, ctx, fd } for
+    // the reactor to drive via tlsHandshakeOp (which calls SSL_connect across
+    // readinesses). The session is caller-owned (tlsClose frees it); the reactor op
+    // borrows it. certFile/keyFile optional mTLS, protocols optional ALPN, same as
+    // tlsClientConnectEx. Returns 0 on failure (tlsLastError).
+    static fn tlsClientSessionNew(fd: Int, serverName: String, certFile: String, keyFile: String, protocols: Array<String>): Int {
+        if fd < 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let method: Int = unsafe {
+            TLS_client_method()
+        };
+        if method == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let ctx: Int = unsafe {
+            SSL_CTX_new(method)
+        };
+        if ctx == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            SSL_CTX_set_default_verify_paths(ctx);
+            SSL_CTX_set_verify(ctx, 1, 0);
+        }
+        let ca: String = RtTlsPocket.caCell()[0];
+        if ca.length() > 0 {
+            let caPtr: Int = RtTlsPocket.cString(ca);
+            if caPtr != 0 {
+                unsafe {
+                    SSL_CTX_load_verify_locations(ctx, caPtr, 0);
+                }
+                unsafe {
+                    free(caPtr);
+                }
+            }
+        }
+        if certFile.length() > 0 {
+            let certPtr: Int = RtTlsPocket.cString(certFile);
+            if certPtr == 0 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+            let certRc: Int = unsafe {
+                SSL_CTX_use_certificate_chain_file(ctx, certPtr)
+            };
+            unsafe {
+                free(certPtr);
+            }
+            if certRc != 1 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+            let keyPtr: Int = RtTlsPocket.cString(keyFile);
+            if keyPtr == 0 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+            let keyRc: Int = unsafe {
+                SSL_CTX_use_PrivateKey_file(ctx, keyPtr, 1)
+            };
+            unsafe {
+                free(keyPtr);
+            }
+            if keyRc != 1 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+            let matchRc: Int = unsafe {
+                SSL_CTX_check_private_key(ctx)
+            };
+            if matchRc != 1 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+        }
+        if protocols.length() > 0 {
+            if RtTlsPocket.tlsSetAlpnProtos(ctx, protocols) != 1 {
+                unsafe {
+                    SSL_CTX_free(ctx);
+                }
+                RtTlsPocket.recordErr();
+                return 0;
+            }
+        }
+        let ssl: Int = unsafe {
+            SSL_new(ctx)
+        };
+        if ssl == 0 {
+            unsafe {
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let rcfd: Int = unsafe {
+            SSL_set_fd(ssl, fd)
+        };
+        if rcfd != 1 {
+            unsafe {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let sni: Int = RtTlsPocket.cString(serverName);
+        if sni != 0 {
+            unsafe {
+                SSL_ctrl(ssl, 55, 0, sni);
+            }
+            unsafe {
+                free(sni);
+            }
+        }
+        let sess: Int = unsafe {
+            malloc(24)
+        };
+        if sess == 0 {
+            unsafe {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            Pointer.fromAddress<Int>(sess).write(ssl);
+            Pointer.fromAddress<Int>(sess + 8).write(ctx);
+            Pointer.fromAddress<Int>(sess + 16).write(fd);
+        }
+        return sess;
+    }
+
+    // Create a server TLS session on an already-accepted nonblocking fd WITHOUT
+    // completing the handshake: SSL_new from the server CTX and SSL_set_fd, no
+    // SSL_accept. Returns the session block { ssl, ctx = 0, fd } (ctx = 0 marks the
+    // server side, so tlsHandshakeOp drives SSL_accept). The caller owns the session
+    // (tlsClose frees it; the accepted fd is owned by the session). Returns 0 on
+    // failure (tlsLastError).
+    static fn tlsServerSessionNew(ctxHandle: Int, acceptedFd: Int): Int {
+        if ctxHandle == 0 || acceptedFd < 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let ssl: Int = unsafe {
+            SSL_new(ctxHandle)
+        };
+        if ssl == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let rcfd: Int = unsafe {
+            SSL_set_fd(ssl, acceptedFd)
+        };
+        if rcfd != 1 {
+            unsafe {
+                SSL_free(ssl);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let sess: Int = unsafe {
+            malloc(24)
+        };
+        if sess == 0 {
+            unsafe {
+                SSL_free(ssl);
+            }
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            Pointer.fromAddress<Int>(sess).write(ssl);
+            Pointer.fromAddress<Int>(sess + 8).write(0);
+            Pointer.fromAddress<Int>(sess + 16).write(acceptedFd);
+        }
+        return sess;
+    }
+
     // Read up to max bytes into buf; returns the byte count, or a negative Err
     // code (wantRead -2, wantWrite -3, syscall -5, eof -6, other -1).
     static fn tlsRead(handle: Int, buf: Int, max: Int): Int {
@@ -33108,6 +33308,10 @@ export class RtReactorState {
     let lastTokenCell: Int;
     let lastMaskCell: Int;
     let lastTaskCell: Int;
+    // Per-reactor mutex id guarding the op-table arrays: registerOp/registerFd
+    // (main thread) push while the poll thread reads them in deliver/slotForToken/
+    // performOp; an Array realloc during a concurrent read is a use-after-free.
+    let lockId: Int;
     let closed: Bool;
     let tokList: Array<Int>;
     let taskList: Array<Int>;
@@ -33124,8 +33328,11 @@ export class RtReactorState {
     let opLen: Array<Int>;
     let opOff: Array<Int>;
     let opPromise: Array<Promise<Int>>;
+    // Part 21: SSL* handle for TLS ops (kind 4 handshake, 5 read, 6 write); 0 for
+    // the raw-socket ops. Borrowed from the session block, never freed here.
+    let opSsl: Array<Int>;
 
-    init(epfd: Int, wakeFd: Int, base: Int) {
+    init(epfd: Int, wakeFd: Int, base: Int, lockId: Int) {
         this.epfd = epfd;
         this.wakeFd = wakeFd;
         this.shutdownCell = base;
@@ -33134,6 +33341,7 @@ export class RtReactorState {
         this.lastTokenCell = base + 3;
         this.lastMaskCell = base + 4;
         this.lastTaskCell = base + 5;
+        this.lockId = lockId;
         this.closed = false;
         this.tokList = [];
         this.taskList = [];
@@ -33145,6 +33353,7 @@ export class RtReactorState {
         this.opLen = [];
         this.opOff = [];
         this.opPromise = [];
+        this.opSsl = [];
     }
 }
 
@@ -33175,7 +33384,8 @@ export class RtReactorPocket {
             }
         }
         let base: Int = 518002000 + handle * 8;
-        let st = new RtReactorState(epfd, wakeFd, base);
+        let lockId: Int = 518003000 + handle;
+        let st = new RtReactorState(epfd, wakeFd, base, lockId);
         if epfd > 0 && wakeFd > 0 {
             // Register the waker at token 0 (mirroring the substrate WAKE_TOKEN).
             RtPollPocket.pollAddFd(epfd, wakeFd, 1, 0);
@@ -33204,8 +33414,11 @@ export class RtReactorPocket {
         if st.closed {
             return -1;
         }
+        let m = Mutex.byId(st.lockId);
+        m.lock();
         let token: Int = AtomicInt.byId(st.tokenCell).fetchAdd(1) + 1;
         if RtPollPocket.pollAddFd(st.epfd, fd, events, token) != 1 {
+            m.unlock();
             return -1;
         }
         let slot: Int = st.tokList.length();
@@ -33222,6 +33435,8 @@ export class RtReactorPocket {
         st.opLen.push(0);
         st.opOff.push(0);
         st.opPromise.push(Promise.resolve<Int>(0));
+        st.opSsl.push(0);
+        m.unlock();
         return token;
     }
 
@@ -33235,7 +33450,7 @@ export class RtReactorPocket {
     // close-interrupt). clo is fired once on completion with (token, code): code
     // is the fulfilled value (byte count, conn fd, 0 for connect) or -1 for an
     // error or interrupt; a partial write fires only when fully flushed.
-    static fn registerOp(handle: Int, fd: Int, events: Int, taskId: Int, kind: Int, buf: Int, len: Int, off: Int, clo: fn(Int, Int): Void): Promise<Int> {
+    static fn registerOp(handle: Int, fd: Int, events: Int, taskId: Int, kind: Int, buf: Int, len: Int, off: Int, ssl: Int, clo: fn(Int, Int): Void): Promise<Int> {
         let wr = Promise.withResolvers<Int>();
         let p: Promise<Int> = wr.promise;
         if handle < 0 || handle >= RtReactorPocket.states().length() {
@@ -33251,6 +33466,8 @@ export class RtReactorPocket {
         unsafe {
             fcntl(fd, 4, 2048);
         }
+        let m = Mutex.byId(st.lockId);
+        m.lock();
         let token: Int = AtomicInt.byId(st.tokenCell).fetchAdd(1) + 1;
         let added = RtPollPocket.pollAddFd(st.epfd, fd, events, token);
         if added != 1 {
@@ -33261,6 +33478,7 @@ export class RtReactorPocket {
             // concurrent read+write on one fd is follow-up.
             let modded = RtPollPocket.pollModFd(st.epfd, fd, events, token);
             if modded != 1 {
+                m.unlock();
                 p.rejectWith("epoll add/mod failed");
                 return p;
             }
@@ -33276,6 +33494,8 @@ export class RtReactorPocket {
         st.opLen.push(len);
         st.opOff.push(off);
         st.opPromise.push(p);
+        st.opSsl.push(ssl);
+        m.unlock();
         return p;
     }
 
@@ -33283,7 +33503,7 @@ export class RtReactorPocket {
     // | SOCK_NONBLOCK) inline (one accept per readiness, substrate parity) and
     // fulfills with the new nonblocking conn fd. WouldBlock re-arms level-triggered.
     static fn acceptOp(handle: Int, listenerFd: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
-        return RtReactorPocket.registerOp(handle, listenerFd, 1, taskId, 3, 0, 0, 0, clo);
+        return RtReactorPocket.registerOp(handle, listenerFd, 1, taskId, 3, 0, 0, 0, 0, clo);
     }
 
     // Connect op: fd is a socket with connect() in progress (EINPROGRESS) or
@@ -33292,7 +33512,7 @@ export class RtReactorPocket {
     // with the errno (substrate completes with the raw os error code).
     static fn connectOp(handle: Int, fd: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
         // EPOLLOUT 4 | EPOLLERR 8 | EPOLLHUP 16 = 28.
-        return RtReactorPocket.registerOp(handle, fd, 28, taskId, 0, 0, 0, 0, clo);
+        return RtReactorPocket.registerOp(handle, fd, 28, taskId, 0, 0, 0, 0, 0, clo);
     }
 
     // Read op: on EPOLLIN (or EPOLLHUP for EOF) readiness the loop performs one
@@ -33301,7 +33521,7 @@ export class RtReactorPocket {
     // re-arms level-triggered; other errors reject.
     static fn readOp(handle: Int, fd: Int, buf: Int, max: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
         // EPOLLIN 1 | EPOLLHUP 16 = 17.
-        return RtReactorPocket.registerOp(handle, fd, 17, taskId, 1, buf, max, 0, clo);
+        return RtReactorPocket.registerOp(handle, fd, 17, taskId, 1, buf, max, 0, 0, clo);
     }
 
     // Write op: the loop sends from opOff until the buffer is fully flushed or
@@ -33312,7 +33532,93 @@ export class RtReactorPocket {
     // without EPOLLOUT rejects.
     static fn writeOp(handle: Int, fd: Int, buf: Int, len: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
         // EPOLLOUT 4 | EPOLLERR 8 | EPOLLHUP 16 = 28.
-        return RtReactorPocket.registerOp(handle, fd, 28, taskId, 2, buf, len, 0, clo);
+        return RtReactorPocket.registerOp(handle, fd, 28, taskId, 2, buf, len, 0, 0, clo);
+    }
+
+    // ---- TLS ops (Part 21) ----
+    //
+    // Nonblocking OpenSSL sessions driven by the poll loop. The session block
+    // { ssl@0, ctx@8, fd@16 } is borrowed (RtTlsPocket.tlsClientSessionNew client
+    // side, tlsServerSessionNew server side); the reactor op never frees it, so
+    // tlsClose ownership stays with the caller. ctx == 0 marks a server session
+    // (SSL_accept drives the handshake), ctx != 0 a client session (SSL_connect).
+    //
+    // Err-kind mapping preserved from the blocking tlsRead/tlsWrite (part 14):
+    // SSL_ERROR_WANT_READ (2) and SSL_ERROR_WANT_WRITE (3) are internal retries
+    // (-2/-3) that re-arm EPOLLIN/EPOLLOUT via MOD and never surface to the
+    // promise; SSL_ERROR_SYSCALL (5) rejects -5; SSL_ERROR_ZERO_RETURN (6) is a
+    // clean EOF that fulfills read 0 (substrate ZERO_RETURN semantics) and
+    // rejects -6 on handshake/write; anything else (SSL_ERROR_SSL etc.) rejects
+    // -1.
+
+    // TLS handshake op: drives SSL_connect (client, ctx != 0) or SSL_accept
+    // (server, ctx == 0) across readinesses. Each readiness calls the driver once;
+    // WANT_READ re-arms EPOLLIN, WANT_WRITE re-arms EPOLLOUT (MOD), completion
+    // (driver == 1) fulfills 0. OpenSSL's driver is resumable, so repeated calls
+    // across readinesses complete the handshake. Terminates on completion or a
+    // terminal error; WANT progress is driven only by readiness events (no spin).
+    static fn tlsHandshakeOp(handle: Int, sess: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
+        if sess == 0 {
+            let wr0 = Promise.withResolvers<Int>();
+            let p0: Promise<Int> = wr0.promise;
+            p0.rejectWith("null tls session");
+            return p0;
+        }
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(sess).read()
+        };
+        let fd: Int = unsafe {
+            Pointer.fromAddress<Int>(sess + 16).read()
+        };
+        // EPOLLIN 1 | EPOLLOUT 4 = 5; the loop MODs to the wanted interest. The
+        // session block is carried in opBuf so performOp can read ctx (server vs
+        // client) to pick SSL_accept vs SSL_connect.
+        return RtReactorPocket.registerOp(handle, fd, 5, taskId, 4, sess, 0, 0, ssl, clo);
+    }
+
+    // TLS read op: on EPOLLIN readiness the loop performs one SSL_read(ssl, buf,
+    // min(max, 65536)) inline. n > 0 fulfills the byte count; clean EOF (ZERO_RETURN)
+    // fulfills 0; WANT_READ re-arms EPOLLIN, WANT_WRITE re-arms EPOLLOUT; SYSCALL
+    // rejects -5; other errors reject -1.
+    static fn tlsReadOp(handle: Int, sess: Int, buf: Int, max: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
+        if sess == 0 {
+            let wr0 = Promise.withResolvers<Int>();
+            let p0: Promise<Int> = wr0.promise;
+            p0.rejectWith("null tls session");
+            return p0;
+        }
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(sess).read()
+        };
+        let fd: Int = unsafe {
+            Pointer.fromAddress<Int>(sess + 16).read()
+        };
+        // EPOLLIN 1 | EPOLLHUP 16 = 17.
+        return RtReactorPocket.registerOp(handle, fd, 17, taskId, 5, buf, max, 0, ssl, clo);
+    }
+
+    // TLS write op: the loop SSL_write's from opOff until the buffer is fully
+    // flushed or would-block, mirroring the part 20 write op. A partial flush
+    // keeps the op registered and continues from opOff on the next readiness;
+    // fulfills the total length once fully flushed. The caller's buffer is used
+    // in place (no copy) and must stay alive until the promise settles, the same
+    // lifetime contract as writeOp. WANT_READ re-arms EPOLLIN, WANT_WRITE re-arms
+    // EPOLLOUT; EOF rejects -6, SYSCALL -5, other -1.
+    static fn tlsWriteOp(handle: Int, sess: Int, buf: Int, len: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
+        if sess == 0 {
+            let wr0 = Promise.withResolvers<Int>();
+            let p0: Promise<Int> = wr0.promise;
+            p0.rejectWith("null tls session");
+            return p0;
+        }
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(sess).read()
+        };
+        let fd: Int = unsafe {
+            Pointer.fromAddress<Int>(sess + 16).read()
+        };
+        // EPOLLOUT 4 | EPOLLERR 8 | EPOLLHUP 16 = 28.
+        return RtReactorPocket.registerOp(handle, fd, 28, taskId, 6, buf, len, 0, ssl, clo);
     }
 
     // Wake the poll thread: write 1 to the eventfd so an idle pollWait returns.
@@ -33359,7 +33665,12 @@ export class RtReactorPocket {
         AtomicInt.byId(st.shutdownCell).set(1);
         RtReactorPocket.wake(handle);
         let t = RtReactorPocket.threads()[handle];
+        // Join before taking the lock: the poll thread's deliver holds the lock
+        // while finishing its last event, so holding it across the join would
+        // deadlock (close waits for the thread, the thread waits for the lock).
         let j = t.join();
+        let m = Mutex.byId(st.lockId);
+        m.lock();
         let i = 0;
         while i < st.tokList.length() {
             if st.firedList[i] == 0 {
@@ -33375,6 +33686,7 @@ export class RtReactorPocket {
             }
             i = i + 1;
         }
+        m.unlock();
         if st.epfd > 0 {
             RtPollPocket.pollClose(st.epfd);
         }
@@ -33406,12 +33718,16 @@ export class RtReactorPocket {
     // (part 20) or invoke the closure (part 19 path). A done op (opKind -2) is
     // ignored, so level-triggered re-fires never double-complete.
     static fn deliver(st: RtReactorState, token: Int, mask: Int): Void {
+        let m = Mutex.byId(st.lockId);
+        m.lock();
         let slot = RtReactorPocket.slotForToken(st, token);
         if slot < 0 {
+            m.unlock();
             return;
         }
         let kind = st.opKind[slot];
         if kind == -2 {
+            m.unlock();
             return;
         }
         AtomicInt.byId(st.completionCell).fetchAdd(1);
@@ -33420,10 +33736,12 @@ export class RtReactorPocket {
         AtomicInt.byId(st.lastTokenCell).set(token);
         if kind >= 0 {
             RtReactorPocket.performOp(st, slot, mask);
+            m.unlock();
             return;
         }
         st.firedList[slot] = 1;
         st.cbs[slot](token, mask);
+        m.unlock();
     }
 
     // Perform one op's IO inline on the poll thread, then settle its promise and
@@ -33569,6 +33887,191 @@ export class RtReactorPocket {
                 pr.rejectWith("accept failed");
                 st.cbs[slot](token, -1);
             }
+            return;
+        }
+        if kind == 4 {
+            // TLS handshake: drive SSL_connect (client, ctx != 0) or SSL_accept
+            // (server, ctx == 0) once per readiness. OpenSSL's driver is resumable,
+            // so repeated calls across readinesses complete the handshake. WANT_READ
+            // re-arms EPOLLIN, WANT_WRITE re-arms EPOLLOUT via MOD (no spin: only the
+            // wanted interest stays armed). Completion (driver == 1) fulfills 0.
+            let ssl = st.opSsl[slot];
+            let sess = st.opBuf[slot];
+            let ctx: Int = unsafe {
+                Pointer.fromAddress<Int>(sess + 8).read()
+            };
+            let rc: Int;
+            if ctx == 0 {
+                rc = unsafe {
+                    SSL_accept(ssl)
+                };
+            } else {
+                rc = unsafe {
+                    SSL_connect(ssl)
+                };
+            }
+            if rc == 1 {
+                st.firedList[slot] = 1;
+                st.opKind[slot] = -2;
+                pr.fulfill(0);
+                st.cbs[slot](token, 0);
+                return;
+            }
+            let err: Int = unsafe {
+                SSL_get_error(ssl, rc)
+            };
+            if err == 2 {
+                RtPollPocket.pollModFd(st.epfd, fd, 1, token);
+                st.opKind[slot] = 4;
+                st.firedList[slot] = 0;
+                return;
+            }
+            if err == 3 {
+                RtPollPocket.pollModFd(st.epfd, fd, 4, token);
+                st.opKind[slot] = 4;
+                st.firedList[slot] = 0;
+                return;
+            }
+            st.firedList[slot] = 1;
+            st.opKind[slot] = -2;
+            if err == 5 {
+                pr.rejectWith("handshake failed: syscall");
+                st.cbs[slot](token, -5);
+            } else if err == 6 {
+                pr.rejectWith("handshake failed: eof");
+                st.cbs[slot](token, -6);
+            } else {
+                pr.rejectWith("handshake failed");
+                st.cbs[slot](token, -1);
+            }
+            return;
+        }
+        if kind == 5 {
+            // TLS read: one SSL_read per readiness, cap min(max, 65536). n > 0
+            // fulfills the byte count; clean EOF (ZERO_RETURN) fulfills 0 (substrate
+            // semantics); WANT_READ re-arms EPOLLIN, WANT_WRITE re-arms EPOLLOUT;
+            // SYSCALL rejects -5; other errors reject -1 (part 14 mapping).
+            let ssl = st.opSsl[slot];
+            let cap = st.opLen[slot];
+            if cap > 65536 {
+                cap = 65536;
+            }
+            if cap <= 0 {
+                cap = 1;
+            }
+            let n: Int = unsafe {
+                SSL_read(ssl, st.opBuf[slot], cap)
+            };
+            // OpenSSL returns C int, zero-extended into rnx Int: a successful count
+            // is 1..2147483647; a negative C int (-1 etc.) lands >= 2147483648 and
+            // must go through SSL_get_error, not be fulfilled as a count.
+            if n > 0 && n < 2147483648 {
+                st.firedList[slot] = 1;
+                st.opKind[slot] = -2;
+                pr.fulfill(n);
+                st.cbs[slot](token, n);
+                return;
+            }
+            let err: Int = unsafe {
+                SSL_get_error(ssl, n)
+            };
+            if err == 2 {
+                RtPollPocket.pollModFd(st.epfd, fd, 1, token);
+                st.opKind[slot] = 5;
+                st.firedList[slot] = 0;
+                return;
+            }
+            if err == 3 {
+                RtPollPocket.pollModFd(st.epfd, fd, 4, token);
+                st.opKind[slot] = 5;
+                st.firedList[slot] = 0;
+                return;
+            }
+            st.firedList[slot] = 1;
+            st.opKind[slot] = -2;
+            if err == 6 {
+                pr.fulfill(0);
+                st.cbs[slot](token, 0);
+            } else if err == 5 {
+                pr.rejectWith("recv failed: syscall");
+                st.cbs[slot](token, -5);
+            } else {
+                pr.rejectWith("recv failed");
+                st.cbs[slot](token, -1);
+            }
+            return;
+        }
+        if kind == 6 {
+            // TLS write: SSL_write from opOff until flushed or would-block, mirroring
+            // the part 20 write op. Partial flush re-arms per WANT kind and continues
+            // from opOff; fulfills the total length once fully flushed. The caller's
+            // buffer is used in place (no copy) and must outlive the promise.
+            let ssl = st.opSsl[slot];
+            let buf = st.opBuf[slot];
+            let len = st.opLen[slot];
+            let off = st.opOff[slot];
+            // EPOLLERR (8) or EPOLLHUP (16) without EPOLLOUT (4): peer gone.
+            if (mask & 8) != 0 || ((mask & 16) != 0 && (mask & 4) == 0) {
+                st.firedList[slot] = 1;
+                st.opKind[slot] = -2;
+                pr.rejectWith("send failed");
+                st.cbs[slot](token, -1);
+                return;
+            }
+            let sent = off;
+            let rearm = 2;
+            while sent < len {
+                let n: Int = unsafe {
+                    SSL_write(ssl, buf + sent, len - sent)
+                };
+                // C int zero-extended: a written count is 1..2147483647; a negative
+                // C int lands >= 2147483648 and goes through SSL_get_error.
+                if n > 0 && n < 2147483648 {
+                    sent = sent + n;
+                } else {
+                    let err: Int = unsafe {
+                        SSL_get_error(ssl, n)
+                    };
+                    if err == 2 {
+                        rearm = 1;
+                        break;
+                    }
+                    if err == 3 {
+                        rearm = 2;
+                        break;
+                    }
+                    st.opOff[slot] = sent;
+                    st.firedList[slot] = 1;
+                    st.opKind[slot] = -2;
+                    if err == 6 {
+                        pr.rejectWith("send failed: eof");
+                        st.cbs[slot](token, -6);
+                    } else if err == 5 {
+                        pr.rejectWith("send failed: syscall");
+                        st.cbs[slot](token, -5);
+                    } else {
+                        pr.rejectWith("send failed");
+                        st.cbs[slot](token, -1);
+                    }
+                    return;
+                }
+            }
+            st.opOff[slot] = sent;
+            if sent >= len {
+                st.firedList[slot] = 1;
+                st.opKind[slot] = -2;
+                pr.fulfill(len);
+                st.cbs[slot](token, len);
+                return;
+            }
+            // partial: re-arm per the wanted interest, keep opKind 6.
+            if rearm == 1 {
+                RtPollPocket.pollModFd(st.epfd, fd, 1, token);
+            } else {
+                RtPollPocket.pollModFd(st.epfd, fd, 4, token);
+            }
+            st.opKind[slot] = 6;
+            st.firedList[slot] = 0;
             return;
         }
     }
