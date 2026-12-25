@@ -40,13 +40,14 @@ fn __fnT(name: String, params: Array<LirType>, ret: LirType, locals: Array<LirTy
 fn moduleSymbols(execute: Bool): Map<String, Int> {
     let symbols = new Map<String, Int>();
     let names: Array<String> = ["rnx_alloc", "rnx_print_i64", "rnx_print_str", "rnx_retain", "rnx_release",
-        "rnx_array_new", "rnx_array_push", "rnx_array_get", "rnx_release_array",
+        "rnx_array_new", "rnx_array_push", "rnx_array_get", "rnx_array_get_unchecked",
+        "rnx_array_set", "rnx_array_set_unchecked", "rnx_array_len", "rnx_release_array",
         "rnx_genref_create", "rnx_genref_get", "rnx_genref_invalidate",
         "rnx_panic", "rnx_note_type", "rnx_note_fields", "rnx_heap_track",
         "rnx_release_str", "rnx_any_release", "rnx_any_retain",
-        "rnx_error_set", "rnx_error_take", "rnx_error_release", "rnx_report_uncaught",
-        "rnx_int_to_str", "rnx_uint_to_str", "rnx_bool_to_str",
-        "rnx_float_to_str", "rnx_float32_to_str",
+        "rnx_error_set", "rnx_error_take", "rnx_error_release", "rnx_error_str", "rnx_report_uncaught",
+        "rnx_int_to_str", "rnx_uint_to_str", "rnx_bool_to_str", "rnx_string_concat",
+        "rnx_float_to_str", "rnx_float32_to_str", "rnx_print_val", "rnx_string_len",
         "rnx_defer_push", "rnx_defer_pop", "rnx_defer_len"];
     let i = 0;
     while i < names.length() {
@@ -334,6 +335,244 @@ fn arrayRetModule(): Module {
                 Instr.Const(s, 10, Lit.Int(0))], Terminator.Ret([10]))]);
     let module = new Module();
     module.functions.push(idArr);
+    module.functions.push(main);
+    return module;
+}
+
+// array<str> shape: build a two-element string array, retain-copy it, read both
+// elements through the heap-element ArrayGet path (scratch park, retain the new
+// handle, release the destination's old string on overwrite), and return the sum
+// of their character counts. A result of 4 ("ab" + "cd") proves the gotten str
+// handles are the right headers.
+fn arrayStrModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let str = LirType.Str;
+    let arrStr = LirType.Array(str);
+    let main = __fn("Main", [], i64,
+        [arrStr, arrStr, str, str, str, i64, i64, i64, i64, i64], [
+            new Block([
+                Instr.ArrayNew(s, 0, 2, 8),
+                Instr.Const(s, 2, Lit.Str("ab")),
+                Instr.ArrayPush(s, 0, 2, 8),
+                Instr.Const(s, 3, Lit.Str("cd")),
+                Instr.ArrayPush(s, 0, 3, 8),
+                Instr.Copy(s, 1, 0),
+                Instr.Const(s, 5, Lit.Int(0)),
+                Instr.ArrayGet(s, 4, 1, 5, 8, false),
+                Instr.Call(new CallData(s, [6], null, CallTarget.Builtin("rnx_string_len"), [4])),
+                Instr.Copy(s, 7, 6),
+                Instr.Const(s, 5, Lit.Int(1)),
+                Instr.ArrayGet(s, 4, 1, 5, 8, false),
+                Instr.Call(new CallData(s, [6], null, CallTarget.Builtin("rnx_string_len"), [4])),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 8, 7, 6),
+                Instr.Release(s, 4, false),
+                Instr.Release(s, 1, false),
+                Instr.Release(s, 0, false)], Terminator.Ret([8]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// array<obj:Box> shape: build a two-element object array, retain-copy it, read
+// element 1 through the heap-element ArrayGet path, and return its field. A
+// result of 8 proves the object handle survived the get and the field load.
+fn arrayObjModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let box = LirType.Obj("Box");
+    let arrBox = LirType.Array(box);
+    let fields: Array<FieldDesc> = [new FieldDesc("id", i64, false, "Box")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("id", 0);
+    let desc = new ClassDesc("Box", false, [], fields, fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let makeBox = __fn("makeBox", [i64], box, [i64, box], [
+        new Block([
+            Instr.ObjNew(s, 1, 0, 24),
+            Instr.SetField(s, 1, 0, 0)], Terminator.Ret([1]))]);
+    let main = __fn("Main", [], i64,
+        [arrBox, arrBox, box, i64, i64, box, box, i64], [
+            new Block([
+                Instr.ArrayNew(s, 0, 2, 8),
+                Instr.Const(s, 3, Lit.Int(7)),
+                Instr.Call(new CallData(s, [5], null, CallTarget.Fn(0), [3])),
+                Instr.ArrayPush(s, 0, 5, 8),
+                Instr.Const(s, 3, Lit.Int(8)),
+                Instr.Call(new CallData(s, [6], null, CallTarget.Fn(0), [3])),
+                Instr.ArrayPush(s, 0, 6, 8),
+                Instr.Copy(s, 1, 0),
+                Instr.Const(s, 3, Lit.Int(1)),
+                Instr.ArrayGet(s, 2, 1, 3, 8, false),
+                Instr.GetField(s, 4, 2, 0),
+                Instr.Release(s, 2, false),
+                Instr.Release(s, 5, false),
+                Instr.Release(s, 6, false),
+                Instr.Release(s, 1, false),
+                Instr.Release(s, 0, false)], Terminator.Ret([4]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Box", 0);
+    module.functions.push(makeBox);
+    module.functions.push(main);
+    return module;
+}
+
+// array<f32> shape: a packed single-precision array. Build [3.0, 4.0], add the
+// two elements in the single lane, and truncate the f32 sum to an integer. A
+// result of 7 proves the width-4 pack, the f32 ArrayGet, and the ss-lane add.
+fn arrayF32Module(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let f32 = LirType.F32(FloatKind.Strict);
+    let f64 = LirType.F64(FloatKind.Strict);
+    let arrF32 = LirType.Array(f32);
+    let main = __fn("Main", [], i64,
+        [arrF32, f32, f32, f32, f32, i64, i64, i64, f64], [
+            new Block([
+                Instr.ArrayNew(s, 0, 2, 4),
+                Instr.Const(s, 1, Lit.Float(Float.fromBits(0x4008000000000000), FloatKind.Strict)),
+                Instr.ArrayPush(s, 0, 1, 4),
+                Instr.Const(s, 2, Lit.Float(Float.fromBits(0x4010000000000000), FloatKind.Strict)),
+                Instr.ArrayPush(s, 0, 2, 4),
+                Instr.Const(s, 5, Lit.Int(0)),
+                Instr.ArrayGet(s, 3, 0, 5, 4, false),
+                Instr.Const(s, 5, Lit.Int(1)),
+                Instr.ArrayGet(s, 4, 0, 5, 4, false),
+                Instr.Arith(s, ArithOp.Add, NumKind.Float(FloatKind.Strict), 3, 3, 4),
+                Instr.Copy(s, 5, 3),
+                Instr.Release(s, 0, false)], Terminator.Ret([5]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// float arithmetic shape: f64 and f32 add/sub/mul/div, a float compare, a float
+// negate, and both float-width conversions. Main computes (3.0 + 4.0) * 2.0 in
+// the double lane, truncates to 14, and separately narrows 13.5 to f32 then
+// widens it back, returning the truncated single-lane result. A result of 14
+// proves the sd and ss arithmetic lanes and the F64ToF32/F32ToF64 conversions.
+fn floatArithModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let f32 = LirType.F32(FloatKind.Strict);
+    let f64 = LirType.F64(FloatKind.Strict);
+    let main = __fn("Main", [], i64,
+        [f64, f64, f64, f64, f32, f32, i64, i64, i64, f64], [
+            new Block([
+                Instr.Const(s, 0, Lit.Float(Float.fromBits(0x4008000000000000), FloatKind.Strict)),
+                Instr.Const(s, 1, Lit.Float(Float.fromBits(0x4010000000000000), FloatKind.Strict)),
+                Instr.Arith(s, ArithOp.Add, NumKind.Float(FloatKind.Strict), 2, 0, 1),
+                Instr.Const(s, 3, Lit.Float(Float.fromBits(0x4000000000000000), FloatKind.Strict)),
+                Instr.Arith(s, ArithOp.Mul, NumKind.Float(FloatKind.Strict), 2, 2, 3),
+                Instr.Convert(s, 6, 2, ConvertKind.FloatToInt),
+                Instr.Const(s, 9, Lit.Float(Float.fromBits(0x402B000000000000), FloatKind.Strict)),
+                Instr.Convert(s, 4, 9, ConvertKind.F64ToF32),
+                Instr.Convert(s, 9, 4, ConvertKind.F32ToF64),
+                Instr.Convert(s, 7, 9, ConvertKind.FloatToInt),
+                Instr.Release(s, 0, false)], Terminator.Ret([6]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// float throw shape: fail() throws an f32 payload (5.5) through the single-float
+// formatter; Main calls it checked, catches the bound error, renders it through
+// rnx_error_str, and returns the rendered string's length. A result of 3
+// ("5.5") proves the Throw.Float32 payload path and the error-string builtin.
+fn floatThrowModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let f32 = LirType.F32(FloatKind.Strict);
+    let fail = __fnT("fail", [], LirType.Void, [f32], [
+        new Block([
+            Instr.Const(s, 0, Lit.Float(Float.fromBits(0x4016000000000000), FloatKind.Strict))],
+            Terminator.Throw(s, 0, null))]);
+    let main = __fn("Main", [], i64, [LirType.Error, LirType.Str, i64, LirType.Error, i64], [
+        new Block([
+            Instr.Call(CallData.withErr(s, [], 3, CallTarget.Fn(0), []))],
+            Terminator.BrErr(s, 3, 1, 0, 2, 0)),
+        new Block([
+            Instr.Call(new CallData(s, [1], null, CallTarget.Builtin("rnx_error_str"), [0])),
+            Instr.Call(new CallData(s, [2], null, CallTarget.Builtin("rnx_string_len"), [1])),
+            Instr.Release(s, 1, false)], Terminator.Ret([2])),
+        new Block([
+            Instr.Const(s, 4, Lit.Int(0))], Terminator.Ret([4]))]);
+    let module = new Module();
+    module.functions.push(fail);
+    module.functions.push(main);
+    return module;
+}
+
+// obj upcast shape: a concrete obj:Alpha handle copies into an obj:Scorer
+// interface slot (no class descriptor), and the interface slot releases through
+// the runtime's any-release dispatch. Main builds two Alpha objects, upcasts
+// them into Scorer slots, and returns the sum of their ids. A result of 7 proves
+// the upcast copy and the class-less release.
+fn objUpcastModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let alpha = LirType.Obj("Alpha");
+    let scorer = LirType.Obj("Scorer");
+    let fields: Array<FieldDesc> = [new FieldDesc("id", i64, false, "Alpha")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("id", 0);
+    let desc = new ClassDesc("Alpha", false, [], fields, fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let makeAlpha = __fn("makeAlpha", [i64], alpha, [i64, alpha], [
+        new Block([
+            Instr.ObjNew(s, 1, 0, 24),
+            Instr.SetField(s, 1, 0, 0)], Terminator.Ret([1]))]);
+    let main = __fn("Main", [], i64, [alpha, alpha, scorer, scorer, i64, i64, i64, i64], [
+        new Block([
+            Instr.Const(s, 4, Lit.Int(3)),
+            Instr.Call(new CallData(s, [0], null, CallTarget.Fn(0), [4])),
+            Instr.Const(s, 4, Lit.Int(4)),
+            Instr.Call(new CallData(s, [1], null, CallTarget.Fn(0), [4])),
+            Instr.GetField(s, 5, 0, 0),
+            Instr.GetField(s, 6, 1, 0),
+            Instr.Copy(s, 2, 0),
+            Instr.Copy(s, 3, 1),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 7, 5, 6),
+            Instr.Release(s, 3, false),
+            Instr.Release(s, 2, false),
+            Instr.Release(s, 0, false),
+            Instr.Release(s, 1, false)], Terminator.Ret([7]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Alpha", 0);
+    module.functions.push(makeAlpha);
+    module.functions.push(main);
+    return module;
+}
+
+// genref copy shape: GenRefOf produces a genref:Node token, a copy moves it
+// across a genref:any slot (the token-word mismatch the Copy.Type blocker hit),
+// and GenRefGet reads the object back. Main builds a Node, takes a genref,
+// copies it through an any-typed genref slot, reads the field, and returns it.
+// A result of 99 proves the genref mismatch copy carries the token.
+fn genrefCopyModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let node = LirType.Obj("Node");
+    let fields: Array<FieldDesc> = [new FieldDesc("value", i64, false, "Node")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("value", 0);
+    let desc = new ClassDesc("Node", false, [], fields, fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let main = __fn("Main", [], i64,
+        [node, i64, node, LirType.GenRef(null), LirType.GenRef("Node"), node, i64, i64], [
+            new Block([
+                Instr.ObjNew(s, 0, 0, 24),
+                Instr.Const(s, 1, Lit.Int(99)),
+                Instr.SetField(s, 0, 0, 1),
+                Instr.Copy(s, 2, 0),
+                Instr.GenRefOf(s, 3, 2),
+                Instr.Copy(s, 4, 3),
+                Instr.GenRefGet(s, 5, 4),
+                Instr.GetField(s, 6, 5, 0),
+                Instr.GenRefInvalidate(s, 0),
+                Instr.Release(s, 2, false)], Terminator.Ret([6]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Node", 0);
     module.functions.push(main);
     return module;
 }

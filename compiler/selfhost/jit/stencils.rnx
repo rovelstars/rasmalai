@@ -75,7 +75,34 @@ export enum StencilOp {
     AndRdiI8,
     BrIfBelowEqual,
     MoveRaxRcx,
-    CallInstr
+    CallInstr,
+    MovdRaxXmm0,
+    MovqRaxXmm0,
+    MovdRaxXmm1,
+    MovqRaxXmm1,
+    Cvtss2sdXmm0,
+    SdToSsXmm0,
+    Cvtss2sdXmm1,
+    SdToSsXmm1,
+    MovdXmm0Rax,
+    UcomisdXmm0Xmm1,
+    UcomissXmm0Xmm1,
+    SetCondAl,
+    SetpCl,
+    SetnpCl,
+    OrAlCl,
+    AndAlCl,
+    MovzxRaxAl,
+    NegRax,
+    AddsdXmm0Xmm1,
+    SubsdXmm0Xmm1,
+    MulsdXmm0Xmm1,
+    DivsdXmm0Xmm1,
+    AddssXmm0Xmm1,
+    SubssXmm0Xmm1,
+    MulssXmm0Xmm1,
+    DivssXmm0Xmm1,
+    XorpsXmm0Xmm1
 }
 
 export enum PatchKind {
@@ -211,6 +238,49 @@ fn x64Stencil(op: StencilOp): Stencil {
         // dispatch invokes an outlined body, and the Branch patch resolves the
         // target the same way a Br does.
         case.CallInstr: return new Stencil([0xe8, 0, 0, 0, 0], [new PatchField(1, 4, PatchKind.Branch)]);
+        // f32/f64 bit conversion lane. movd xmm0, eax loads f32 bits; movq
+        // xmm0, rax loads f64 bits; cvtss2sd widens single to double;
+        // cvtsd2ss narrows double to single; movd eax, xmm0 reads the f32
+        // result back into the integer lane.
+        case.MovdRaxXmm0: return new Stencil([0x66, 0x0f, 0x6e, 0xc0], []);
+        case.MovqRaxXmm0: return new Stencil([0x66, 0x48, 0x0f, 0x6e, 0xc0], []);
+        case.Cvtss2sdXmm0: return new Stencil([0xf3, 0x0f, 0x5a, 0xc0], []);
+        case.SdToSsXmm0: return new Stencil([0xf2, 0x0f, 0x5a, 0xc0], []);
+        case.Cvtss2sdXmm1: return new Stencil([0xf3, 0x0f, 0x5a, 0xc9], []);
+        case.SdToSsXmm1: return new Stencil([0xf2, 0x0f, 0x5a, 0xc9], []);
+        case.MovdXmm0Rax: return new Stencil([0x66, 0x0f, 0x7e, 0xc0], []);
+        // xmm1 lane mirrors xmm0: movd/movq load rax bits into xmm1 for the
+        // second operand of an arithmetic or compare pair.
+        case.MovdRaxXmm1: return new Stencil([0x66, 0x0f, 0x6e, 0xc8], []);
+        case.MovqRaxXmm1: return new Stencil([0x66, 0x48, 0x0f, 0x6e, 0xc8], []);
+        // ucomisd/ucomiss set EFLAGS from xmm0 vs xmm1; the setcc reads them into
+        // al and movzx widens to a bool word.
+        case.UcomisdXmm0Xmm1: return new Stencil([0x66, 0x0f, 0x2e, 0xc1], []);
+        case.UcomissXmm0Xmm1: return new Stencil([0x0f, 0x2e, 0xc1], []);
+        case.SetCondAl: return new Stencil([0x0f, 0x94, 0xc0], [new PatchField(1, 1, PatchKind.SetCondition)]);
+        // Unordered-input masking for float compares: setp/setnp read PF into
+        // cl, then or/and fold it into al so NaN matches the emitter's
+        // setne-or-setp and sete/setb/setbe-and-setnp shapes.
+        case.SetpCl: return new Stencil([0x0f, 0x9a, 0xc1], []);
+        case.SetnpCl: return new Stencil([0x0f, 0x9b, 0xc1], []);
+        case.OrAlCl: return new Stencil([0x08, 0xc8], []);
+        case.AndAlCl: return new Stencil([0x20, 0xc8], []);
+        case.MovzxRaxAl: return new Stencil([0x0f, 0xb6, 0xc0], []);
+        // neg rax: integer two's-complement negate.
+        case.NegRax: return new Stencil([0x48, 0xf7, 0xd8], []);
+        // Packed float arithmetic on the xmm0/xmm1 pair: sd is double, ss is
+        // single; the result lands in xmm0 and reads back through rax.
+        case.AddsdXmm0Xmm1: return new Stencil([0xf2, 0x0f, 0x58, 0xc1], []);
+        case.SubsdXmm0Xmm1: return new Stencil([0xf2, 0x0f, 0x5c, 0xc1], []);
+        case.MulsdXmm0Xmm1: return new Stencil([0xf2, 0x0f, 0x59, 0xc1], []);
+        case.DivsdXmm0Xmm1: return new Stencil([0xf2, 0x0f, 0x5e, 0xc1], []);
+        case.AddssXmm0Xmm1: return new Stencil([0xf3, 0x0f, 0x58, 0xc1], []);
+        case.SubssXmm0Xmm1: return new Stencil([0xf3, 0x0f, 0x5c, 0xc1], []);
+        case.MulssXmm0Xmm1: return new Stencil([0xf3, 0x0f, 0x59, 0xc1], []);
+        case.DivssXmm0Xmm1: return new Stencil([0xf3, 0x0f, 0x5e, 0xc1], []);
+        // xorps flips the sign bit of each lane; the float negate XORs xmm0
+        // against a sign-mask lane.
+        case.XorpsXmm0Xmm1: return new Stencil([0x0f, 0x57, 0xc1], []);
         case.FloatToIntSaturating:
         // CVTTSD2SI already yields i64::MIN on negative overflow. NaN and
         // positive overflow need separate paths to match LIR conversion.

@@ -90,6 +90,7 @@ fn arraySymbols(): Map<String, Int> {
     symbols.set("runtime:rnx_array_push", __runtime_symbol("rnx_array_push"));
     symbols.set("runtime:rnx_array_get", __runtime_symbol("rnx_array_get"));
     symbols.set("runtime:rnx_release_array", __runtime_symbol("rnx_release_array"));
+    symbols.set("runtime:rnx_heap_track", __runtime_symbol("rnx_heap_track"));
     return symbols;
 }
 

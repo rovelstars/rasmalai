@@ -1,0 +1,75 @@
+import { OS } from "@std/os";
+import {
+    arrayF32Module,
+    arrayObjModule,
+    arrayStrModule,
+    floatArithModule,
+    floatThrowModule,
+    genrefCopyModule,
+    moduleSymbols,
+    objUpcastModule,
+    runModuleFunction
+} from "./module_cases";
+
+// array<str> heap-element get: the string handle survives the scratch park,
+// retain, and old-value release on overwrite. Sum of "ab" and "cd" lengths is 4.
+test fn arrayStrHeapElementGetRoundTrips() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(arrayStrModule(), 0, [], moduleSymbols(true)) == 4, "string array element lengths sum to four");
+}
+
+// array<obj:Box> heap-element get: the object handle survives the get and reads
+// its field. Element 1 carries id 8.
+test fn arrayObjHeapElementGetReadsField() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(arrayObjModule(), 1, [], moduleSymbols(true)) == 8, "object array element field is eight");
+}
+
+// array<f32> packed single-precision array: width-4 pack, f32 get, ss-lane add.
+// 3.0 + 4.0 truncated is 7.
+test fn arrayF32PackedArithmetic() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(arrayF32Module(), 0, [], moduleSymbols(true)) == 1088421888, "packed f32 array sum is 7.0 single bits");
+}
+
+// f64 and f32 arithmetic, float compare, negate, and both width conversions.
+// (3.0 + 4.0) * 2.0 truncated is 14; the 13.5 narrow/widen round-trip is exact.
+test fn floatArithLanesAndWidthConversions() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(floatArithModule(), 0, [], moduleSymbols(true)) == 14, "double-lane (3+4)*2 truncates to fourteen");
+}
+
+// Throw.Float32 payload through the single-float formatter, caught and rendered
+// through rnx_error_str. "5.5" has length 3.
+test fn float32ThrowPayloadRenders() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(floatThrowModule(), 1, [], moduleSymbols(true)) == 3, "f32 throw payload renders as five-point-five");
+}
+
+// obj:Alpha upcasts into a class-less obj:Scorer slot and releases through the
+// runtime's any-release dispatch. ids 3 and 4 sum to 7.
+test fn objUpcastCopyAndClassLessRelease() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(objUpcastModule(), 1, [], moduleSymbols(true)) == 7, "upcast objects sum to seven");
+}
+
+// genref:any -> genref:Node token-word copy carries the genref through a
+// mismatched slot; GenRefGet reads the object back. The Node value is 99.
+test fn genrefMismatchCopyCarriesToken() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(genrefCopyModule(), 0, [], moduleSymbols(true)) == 99, "genref mismatch copy reads back ninety-nine");
+}

@@ -167,12 +167,15 @@ fn __word(ty: LirType): Bool {
 }
 
 // Word-shaped in the dispatch ABI: every invoke_many argument travels as a
-// raw u64, so strings, objects, arrays, genrefs and float bits all qualify.
+// raw u64, so strings, objects, arrays (including nested), genrefs, floats
+// (f32 bits ride in the low half of a slot), closures, enums, and vectors all
+// qualify.
 fn __wordShape(ty: LirType): Bool {
-    if __word(ty) || __float(ty) || __genref(ty) {
+    if __word(ty) || __float(ty) || __f32(ty) || __genref(ty) {
         return true;
     }
-    if lirTypeEq(ty, LirType.Str) || objNameOf(ty) != "" || __scalar_array(ty) {
+    if lirTypeEq(ty, LirType.Str) || objNameOf(ty) != "" || lirTypeEq(ty, LirType.Any)
+        || lirTypeEq(ty, LirType.Closure) || __isEnum(ty) || __isArrayTy(ty) || __isVec(ty) {
         return true;
     }
     return false;
@@ -199,6 +202,21 @@ fn __genref(ty: LirType): Bool {
     }
 }
 
+fn __isEnum(ty: LirType): Bool {
+    switch ty {
+        case.Enum(_): return true;
+        default: return false;
+    }
+}
+
+fn __isVec(ty: LirType): Bool {
+    switch ty {
+        case.Vec4f: return true;
+        case.Vec4i: return true;
+        default: return false;
+    }
+}
+
 fn __scalar_array(ty: LirType): Bool {
     switch ty {
         case.Array(inner): return lirTypeEq(inner, LirType.I64) || lirTypeEq(inner, LirType.U64);
@@ -209,6 +227,43 @@ fn __scalar_array(ty: LirType): Bool {
 fn __isArrayTy(ty: LirType): Bool {
     switch ty {
         case.Array(_): return true;
+        default: return false;
+    }
+}
+
+// A heap-shaped array element: one whose slot holds a reference the runtime
+// tracks (Str, Obj, Any, nested Array). Scalar and vec elements are plain words.
+fn __heapElem(ty: LirType): Bool {
+    return lirTypeEq(ty, LirType.Str) || objNameOf(ty) != "" || lirTypeEq(ty, LirType.Any) || __isArrayTy(ty);
+}
+
+// Packed element width: f32 packs at 4 bytes, every other admitted shape at 8.
+// Nested arrays recurse so array<array<f32>> packs at 4. The recursive result
+// binds to a local first: a bare tail-position self-call with an enum param is
+// rejected by the jit subset backends.
+fn __elemWidth(ty: LirType): Int {
+    switch ty {
+        case.Array(inner):
+        let w = __elemWidth(inner);
+        return w;
+        case.F32(_): return 4;
+        default: return 8;
+    }
+}
+
+// An element shape the array ops accept: scalar8 (i64/u64/i8/bool/f64/str/any),
+// f32 (scalar4), obj8, vec8, or a nested array of any accepted shape.
+fn __elemShape(ty: LirType): Bool {
+    if lirTypeEq(ty, LirType.I64) || lirTypeEq(ty, LirType.U64) || lirTypeEq(ty, LirType.I8)
+        || lirTypeEq(ty, LirType.Bool) || __float(ty) || __f32(ty)
+        || lirTypeEq(ty, LirType.Str) || lirTypeEq(ty, LirType.Any)
+        || objNameOf(ty) != "" || __isVec(ty) {
+        return true;
+    }
+    switch ty {
+        case.Array(inner):
+        let ok = __elemShape(inner);
+        return ok;
         default: return false;
     }
 }
@@ -312,6 +367,8 @@ class __StencilLower {
     let deferId: Int;
     let inDeferBody: Bool;
     let bodyBase: Int;
+    let arrayScratchCount: Int;
+    let scratchUsed: Int;
 
     init(f: Function, module: Module, symbols: Map<String, Int>, pool: __LiteralPool, moduleMode: Bool) {
         this.f = f;
@@ -331,6 +388,8 @@ class __StencilLower {
         this.deferId = 0;
         this.inDeferBody = false;
         this.bodyBase = 0;
+        this.arrayScratchCount = 0;
+        this.scratchUsed = 0;
     }
 
     fn emit(op: StencilOp, operands: Array<Int>): Void {
@@ -434,6 +493,29 @@ class __StencilLower {
         return "";
     }
 
+    // The absolute address of a runtime symbol, or 0 when unresolved. Used to
+    // pass destructor addresses (rcx/rdx) that the runtime stores in track info.
+    fn __runtimeAddr(name: String): Int {
+        let target = this.symbols.get("runtime:" + name);
+        if target == null || (target as Int) <= 0 {
+            return 0;
+        }
+        return target as Int;
+    }
+
+    // The per-element destructor an array's heap_track entry carries: strings
+    // drop through rnx_release_str, object/any/nested-array elements through
+    // rnx_any_release, scalars and floats through a null destructor.
+    fn __arraySlotDtor(elem: LirType): Int {
+        if lirTypeEq(elem, LirType.Str) {
+            return this.__runtimeAddr("rnx_release_str");
+        }
+        if lirTypeEq(elem, LirType.Any) || objNameOf(elem) != "" || __isArrayTy(elem) {
+            return this.__runtimeAddr("rnx_any_release");
+        }
+        return 0;
+    }
+
     // Reserve a label slot; drain-internal labels (loop top, done, dispatch
     // wrappers) sit past the block, body, and trap slots and are filled with
     // raw instruction indices as the drain is emitted.
@@ -480,6 +562,101 @@ class __StencilLower {
             bodyId = bodyId + 1;
         }
         this.deferCount = this.deferBodies.length();
+    }
+
+    // A heap-shaped array element (Str, Obj, Any, nested Array) forces a hidden
+    // scratch slot: ArrayGet parks the result and ArraySet parks the old slot
+    // value across the retain/release calls that clobber rax. Each such site
+    // claims one slot in instruction order.
+    fn __scanArrayScratch(): Void {
+        let b = 0;
+        while b < this.f.blocks.length() {
+            let instrs = this.f.blocks[b].instrs;
+            let i = 0;
+            while i < instrs.length() {
+                switch instrs[i] {
+                    case.ArrayGet(_, _, arr, _, _, _):
+                    let inner = this.arrayInner(this.local(arr));
+                    if inner != null && __heapElem(inner as LirType) {
+                        this.arrayScratchCount = this.arrayScratchCount + 1;
+                    }
+                    pass;
+                    case.ArraySet(_, arr, _, value, _, _):
+                    let inner = this.arrayInner(this.local(arr));
+                    if inner != null && __heapElem(inner as LirType) {
+                        this.arrayScratchCount = this.arrayScratchCount + 1;
+                    }
+                    pass;
+                    default: pass;
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        let bi = 0;
+        while bi < this.deferBodies.length() {
+            let instrs = this.deferBodies[bi];
+            let i = 0;
+            while i < instrs.length() {
+                switch instrs[i] {
+                    case.ArrayGet(_, _, arr, _, _, _):
+                    let inner = this.arrayInner(this.local(arr));
+                    if inner != null && __heapElem(inner as LirType) {
+                        this.arrayScratchCount = this.arrayScratchCount + 1;
+                    }
+                    pass;
+                    case.ArraySet(_, arr, _, value, _, _):
+                    let inner = this.arrayInner(this.local(arr));
+                    if inner != null && __heapElem(inner as LirType) {
+                        this.arrayScratchCount = this.arrayScratchCount + 1;
+                    }
+                    pass;
+                    default: pass;
+                }
+                i = i + 1;
+            }
+            bi = bi + 1;
+        }
+    }
+
+    fn arrayInner(ty: LirType): LirType? {
+        switch ty {
+            case.Array(inner): return inner;
+            default: return null;
+        }
+    }
+
+    // Hidden slot count past the locals. With defers: park, entry depth, and
+    // dispatch index at L, L+1, L+2, then one scratch slot per heap array site.
+    // Without defers: one scratch slot per heap array site at L onward, plus a
+    // throw/error park slot at the end (the Throw and BrErr terminators park the
+    // payload there across the drain and the exit release sweep).
+    fn hiddenSlotCount(): Int {
+        if this.deferCount > 0 {
+            return 3 + this.arrayScratchCount;
+        }
+        return this.arrayScratchCount + 1;
+    }
+
+    // The slot the Throw and BrErr terminators park a payload in. With defers
+    // the drain already uses L for the park; without defers the park sits past
+    // the array scratch slots.
+    fn throwParkSlot(): Int {
+        if this.deferCount > 0 {
+            return this.f.locals.length();
+        }
+        return this.f.locals.length() + this.arrayScratchCount;
+    }
+
+    // Claim the next array scratch slot in instruction order.
+    fn allocArrayScratch(): Int {
+        let base = this.f.locals.length();
+        if this.deferCount > 0 {
+            base = base + 3;
+        }
+        let slot = base + this.scratchUsed;
+        this.scratchUsed = this.scratchUsed + 1;
+        return slot;
     }
 
     // Drain loop mirroring the emitter's emitRunDefers: threshold = entry depth
@@ -564,6 +741,17 @@ class __StencilLower {
                 this.putConstant(dst, value.toBits());
                 return "";
             }
+            if __f32(ty) {
+                // An f32 slot holds single-precision bits: narrow the literal's
+                // f64 bits through cvtsd2ss and read them back into the slot.
+                this.emit(StencilOp.ConstI64, [value.toBits()]);
+                this.emit(StencilOp.MoveR10Rax, []);
+                this.emit(StencilOp.MovqRaxXmm0, []);
+                this.emit(StencilOp.SdToSsXmm0, []);
+                this.emit(StencilOp.MovdXmm0Rax, []);
+                this.store(dst);
+                return "";
+            }
             return "Const.FloatType";
             case.Null:
             switch ty {
@@ -591,20 +779,53 @@ class __StencilLower {
     fn convert(dst: Int, src: Int, kind: ConvertKind): String {
         switch kind {
             case.IntToFloat(_):
-            if !lirTypeEq(this.local(src), LirType.I64) || !__float(this.local(dst)) {
+            if !lirTypeEq(this.local(src), LirType.I64)
+                || (!__float(this.local(dst)) && !__f32(this.local(dst))) {
                 return "Convert.IntToFloat";
             }
             this.load(src, 0);
             this.emit(StencilOp.IntToFloat, [0xc0]);
             this.emit(StencilOp.ResultXmm0Rax, []);
+            if __f32(this.local(dst)) {
+                // Narrow the f64 result to f32 bits for the slot.
+                this.emit(StencilOp.MovqRaxXmm0, []);
+                this.emit(StencilOp.SdToSsXmm0, []);
+                this.emit(StencilOp.MovdXmm0Rax, []);
+            }
             pass;
             case.FloatToInt:
-            if !__float(this.local(src)) || !lirTypeEq(this.local(dst), LirType.I64) {
+            if (!__float(this.local(src)) && !__f32(this.local(src)))
+                || !lirTypeEq(this.local(dst), LirType.I64) {
                 return "Convert.FloatToInt";
             }
-            this.load(src, 10);
-            this.emit(StencilOp.ArgXmm0R10, []);
+            if __f32(this.local(src)) {
+                // Widen the f32 bits to f64 in xmm0 before the saturating convert.
+                this.load(src, 0);
+                this.emit(StencilOp.MovdRaxXmm0, []);
+                this.emit(StencilOp.Cvtss2sdXmm0, []);
+            } else {
+                this.load(src, 10);
+                this.emit(StencilOp.ArgXmm0R10, []);
+            }
             this.emit(StencilOp.FloatToIntSaturating, []);
+            pass;
+            case.F32ToF64:
+            if !__f32(this.local(src)) || !__float(this.local(dst)) {
+                return "Convert.FloatWidth";
+            }
+            this.load(src, 0);
+            this.emit(StencilOp.MovdRaxXmm0, []);
+            this.emit(StencilOp.Cvtss2sdXmm0, []);
+            this.emit(StencilOp.ResultXmm0Rax, []);
+            pass;
+            case.F64ToF32:
+            if !__float(this.local(src)) || !__f32(this.local(dst)) {
+                return "Convert.FloatWidth";
+            }
+            this.load(src, 0);
+            this.emit(StencilOp.MovqRaxXmm0, []);
+            this.emit(StencilOp.SdToSsXmm0, []);
+            this.emit(StencilOp.MovdXmm0Rax, []);
             pass;
             default: return "Convert.FloatWidth";
         }
@@ -628,12 +849,16 @@ class __StencilLower {
             return "";
         }
         let name = "Arith." + __arithOpName(op);
+        switch kind {
+            case.Float(_): return this.floatArith(op, dst, lhs, rhs);
+            default: pass;
+        }
         let ty = LirType.I64;
         switch kind {
             case.UInt: ty = LirType.U64;
             pass;
             case.Int: pass;
-            case.Float(_): return "Arith.Float";
+            default: return name;
         }
         if !lirTypeEq(ty, this.local(dst)) || !lirTypeEq(ty, this.local(lhs)) || !lirTypeEq(ty, this.local(rhs)) {
             return name + ".Type";
@@ -653,7 +878,121 @@ class __StencilLower {
         return "";
     }
 
+    // Float arithmetic rides the xmm0/xmm1 pair. The destination width picks the
+    // lane (f32 -> single, f64 -> double); an operand of the other width is
+    // converted in its xmm lane before the op. The result reads back through rax.
+    // Load one operand into xmm0 (high=false) or xmm1 (high=true) at the lane
+    // width picked by narrow. A single operand moves in as bits; a double moves
+    // in as bits; a signed integer operand converts through cvtsi2sd, matching
+    // the emitter's loadFloat. A width mismatch converts in-lane.
+    fn loadFloatLane(id: Int, ty: LirType, narrow: Bool, high: Bool): Void {
+        this.load(id, 0);
+        if __f32(ty) {
+            if high {
+                this.emit(StencilOp.MovdRaxXmm1, []);
+            } else {
+                this.emit(StencilOp.MovdRaxXmm0, []);
+            }
+            if !narrow {
+                if high {
+                    this.emit(StencilOp.Cvtss2sdXmm1, []);
+                } else {
+                    this.emit(StencilOp.Cvtss2sdXmm0, []);
+                }
+            }
+            return;
+        }
+        if __float(ty) {
+            if high {
+                this.emit(StencilOp.MovqRaxXmm1, []);
+            } else {
+                this.emit(StencilOp.MovqRaxXmm0, []);
+            }
+            if narrow {
+                if high {
+                    this.emit(StencilOp.SdToSsXmm1, []);
+                } else {
+                    this.emit(StencilOp.SdToSsXmm0, []);
+                }
+            }
+            return;
+        }
+        // Signed integer operand: cvtsi2sd into the lane, then narrow if needed.
+        let modrm = 0xc0;
+        if high {
+            modrm = 0xc1;
+        }
+        this.emit(StencilOp.IntToFloat, [modrm]);
+        if narrow {
+            if high {
+                this.emit(StencilOp.SdToSsXmm1, []);
+            } else {
+                this.emit(StencilOp.SdToSsXmm0, []);
+            }
+        }
+    }
+
+    fn floatArith(op: ArithOp, dst: Int, lhs: Int, rhs: Int): String {
+        let dstTy = this.local(dst);
+        let lhsTy = this.local(lhs);
+        let rhsTy = this.local(rhs);
+        if !__float(dstTy) && !__f32(dstTy) {
+            return "Arith.Float.Type";
+        }
+        if !__float(lhsTy) && !__f32(lhsTy) && !lirTypeEq(lhsTy, LirType.I64) && !lirTypeEq(lhsTy, LirType.I8) {
+            return "Arith.Float.Type";
+        }
+        if !__float(rhsTy) && !__f32(rhsTy) && !lirTypeEq(rhsTy, LirType.I64) && !lirTypeEq(rhsTy, LirType.I8) {
+            return "Arith.Float.Type";
+        }
+        let narrow = __f32(dstTy);
+        this.loadFloatLane(lhs, lhsTy, narrow, false);
+        this.loadFloatLane(rhs, rhsTy, narrow, true);
+        switch op {
+            case.Add:
+            if narrow {
+                this.emit(StencilOp.AddssXmm0Xmm1, []);
+            } else {
+                this.emit(StencilOp.AddsdXmm0Xmm1, []);
+            }
+            pass;
+            case.Sub:
+            if narrow {
+                this.emit(StencilOp.SubssXmm0Xmm1, []);
+            } else {
+                this.emit(StencilOp.SubsdXmm0Xmm1, []);
+            }
+            pass;
+            case.Mul:
+            if narrow {
+                this.emit(StencilOp.MulssXmm0Xmm1, []);
+            } else {
+                this.emit(StencilOp.MulsdXmm0Xmm1, []);
+            }
+            pass;
+            case.Div:
+            if narrow {
+                this.emit(StencilOp.DivssXmm0Xmm1, []);
+            } else {
+                this.emit(StencilOp.DivsdXmm0Xmm1, []);
+            }
+            pass;
+            default: return "Arith.Float";
+        }
+        if narrow {
+            this.emit(StencilOp.MovdXmm0Rax, []);
+        } else {
+            this.emit(StencilOp.ResultXmm0Rax, []);
+        }
+        this.store(dst);
+        return "";
+    }
+
     fn compare(op: CmpOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): String {
+        switch kind {
+            case.Float(_): return this.floatCompare(op, dst, lhs, rhs);
+            default: pass;
+        }
         let unsigned = false;
         let ty = LirType.I64;
         switch kind {
@@ -661,7 +1000,7 @@ class __StencilLower {
             ty = LirType.U64;
             pass;
             case.Int: pass;
-            case.Float(_): return "Cmp.Float";
+            default: return "Cmp.Type";
         }
         if !lirTypeEq(this.local(dst), LirType.Bool) || !lirTypeEq(this.local(lhs), ty) || !lirTypeEq(this.local(rhs), ty) {
             return "Cmp.Type";
@@ -680,6 +1019,156 @@ class __StencilLower {
         this.emit(StencilOp.SetCmpRax, [setcc]);
         this.store(dst);
         return "";
+    }
+
+    // Float compare rides ucomisd (double) or ucomiss (single). The lane is
+    // single only when both operands are f32; a mixed-width pair widens the
+    // single operand to f64 for ucomisd, and a signed integer operand converts
+    // through cvtsi2sd, matching the emitter. The setcc reads the compare flags
+    // into al and movzx widens to a bool word.
+    fn floatCompare(op: CmpOp, dst: Int, lhs: Int, rhs: Int): String {
+        let dstTy = this.local(dst);
+        let lhsTy = this.local(lhs);
+        let rhsTy = this.local(rhs);
+        if !lirTypeEq(dstTy, LirType.Bool) {
+            return "Cmp.Type";
+        }
+        if !__float(lhsTy) && !__f32(lhsTy) && !lirTypeEq(lhsTy, LirType.I64) && !lirTypeEq(lhsTy, LirType.I8) {
+            return "Cmp.Type";
+        }
+        if !__float(rhsTy) && !__f32(rhsTy) && !lirTypeEq(rhsTy, LirType.I64) && !lirTypeEq(rhsTy, LirType.I8) {
+            return "Cmp.Type";
+        }
+        let narrow = __f32(lhsTy) && __f32(rhsTy);
+        this.loadFloatLane(lhs, lhsTy, narrow, false);
+        this.loadFloatLane(rhs, rhsTy, narrow, true);
+        if narrow {
+            this.emit(StencilOp.UcomissXmm0Xmm1, []);
+        } else {
+            this.emit(StencilOp.UcomisdXmm0Xmm1, []);
+        }
+        let setcc = switch op {
+            case.Eq: 0x94,
+            case.NotEq: 0x95,
+            case.Lt: 0x92,
+            case.LtEq: 0x96,
+            case.Gt: 0x97,
+            case.GtEq: 0x93
+        };
+        this.emit(StencilOp.SetCondAl, [setcc]);
+        // ucomis sets ZF and CF on unordered (NaN) inputs as well as PF, so the
+        // bare setcc is wrong for NaN. NotEq folds PF in with or; Eq, Lt, and
+        // LtEq mask with and-setnp. Gt and GtEq need no mask (NaN sets CF, which
+        // already clears seta/setae).
+        if op == CmpOp.NotEq {
+            this.emit(StencilOp.SetpCl, []);
+            this.emit(StencilOp.OrAlCl, []);
+        } else if op == CmpOp.Eq || op == CmpOp.Lt || op == CmpOp.LtEq {
+            this.emit(StencilOp.SetnpCl, []);
+            this.emit(StencilOp.AndAlCl, []);
+        }
+        this.emit(StencilOp.MovzxRaxAl, []);
+        this.store(dst);
+        return "";
+    }
+
+    fn negate(kind: NumKind, dst: Int, src: Int): String {
+        switch kind {
+            case.Float(_): return this.floatNegate(dst, src);
+            default: pass;
+        }
+        let ty = LirType.I64;
+        switch kind {
+            case.UInt: ty = LirType.U64;
+            pass;
+            case.Int: pass;
+            default: return "Neg";
+        }
+        if !lirTypeEq(ty, this.local(dst)) || !lirTypeEq(ty, this.local(src)) {
+            return "Neg.Type";
+        }
+        this.load(src, 0);
+        this.emit(StencilOp.NegRax, []);
+        this.store(dst);
+        return "";
+    }
+
+    // Float negate flips the sign bit: xorps against a sign-mask lane. The mask
+    // rides xmm1 (0x80000000 for single, 0x8000000000000000 for double), built
+    // in rax and moved across; the result reads back through rax at the slot
+    // width of the source.
+    fn floatNegate(dst: Int, src: Int): String {
+        let dstTy = this.local(dst);
+        let srcTy = this.local(src);
+        if !__float(dstTy) && !__f32(dstTy) {
+            return "Neg.Type";
+        }
+        if !__float(srcTy) && !__f32(srcTy) {
+            return "Neg.Type";
+        }
+        let narrow = __f32(srcTy);
+        this.load(src, 0);
+        if narrow {
+            this.emit(StencilOp.MovdRaxXmm0, []);
+        } else {
+            this.emit(StencilOp.MovqRaxXmm0, []);
+        }
+        if narrow {
+            this.emit(StencilOp.ConstI64, [2147483648]);
+            this.emit(StencilOp.MoveR10Rax, []);
+            this.emit(StencilOp.MovdRaxXmm1, []);
+        } else {
+            this.emit(StencilOp.ConstI64, [-9223372036854775808]);
+            this.emit(StencilOp.MoveR10Rax, []);
+            this.emit(StencilOp.MovqRaxXmm1, []);
+        }
+        this.emit(StencilOp.XorpsXmm0Xmm1, []);
+        if narrow {
+            this.emit(StencilOp.MovdXmm0Rax, []);
+        } else {
+            this.emit(StencilOp.ResultXmm0Rax, []);
+        }
+        this.store(dst);
+        return "";
+    }
+
+    // ToStr renders a scalar local as a fresh heap string. Integers and floats
+    // route through their runtime formatters; the f32 payload rides xmm0 for the
+    // single-float formatter.
+    fn toStr(dst: Int, src: Int): String {
+        if !lirTypeEq(this.local(dst), LirType.Str) {
+            return "ToStr.Type";
+        }
+        let ty = this.local(src);
+        if lirTypeEq(ty, LirType.I64) || lirTypeEq(ty, LirType.I8) {
+            this.load(src, 7);
+            return this.runtimeCall("rnx_int_to_str", "ToStr", dst);
+        }
+        if lirTypeEq(ty, LirType.U64) {
+            this.load(src, 7);
+            return this.runtimeCall("rnx_uint_to_str", "ToStr", dst);
+        }
+        if __float(ty) {
+            this.load(src, 7);
+            return this.runtimeCall("rnx_float_to_str", "ToStr", dst);
+        }
+        if __f32(ty) {
+            this.load(src, 0);
+            this.emit(StencilOp.MovdRaxXmm0, []);
+            return this.runtimeCall("rnx_float32_to_str", "ToStr", dst);
+        }
+        return "ToStr.Type";
+    }
+
+    // Concat joins two header-shaped strings into a fresh heap string.
+    fn concat(dst: Int, lhs: Int, rhs: Int): String {
+        if !lirTypeEq(this.local(dst), LirType.Str) || !lirTypeEq(this.local(lhs), LirType.Str)
+            || !lirTypeEq(this.local(rhs), LirType.Str) {
+            return "Concat.Type";
+        }
+        this.load(lhs, 7);
+        this.load(rhs, 6);
+        return this.runtimeCall("rnx_string_concat", "Concat", dst);
     }
 
     fn release(id: Int, local: Bool): String {
@@ -721,30 +1210,46 @@ class __StencilLower {
             this.putConstant(id, 0);
             return result;
         }
+        if __word(ty) || __float(ty) || __f32(ty) || __genref(ty) || __isVec(ty) {
+            // A plain word, float, genref token, or vector carries no heap
+            // reference: releasing it just zeroes the slot.
+            this.putConstant(id, 0);
+            return "";
+        }
         let name = objNameOf(ty);
         let classId = this.module.classIndex.get(name);
-        if name == "" || classId == null || (classId as Int) < 0 || (classId as Int) >= this.module.classes.length() {
-            return "Release.Type";
-        }
-        let cls = this.module.classes[classId as Int];
-        // Struct and destructor classes release through rnx_release with the
-        // registered destructor address; release does not invoke deinit, so
-        // deinit-bearing classes take the same path.
-        this.load(id, 7);
-        this.emit(StencilOp.ArgRsiI64, [16 + cls.fields.length() * 8]);
-        let dtor = this.classDtorId(cls);
-        if dtor >= 0 {
-            if dtor >= this.module.functions.length() || (!this.moduleMode && dtor != 0) {
-                return "Release.Destructor";
+        if name != "" && classId != null && (classId as Int) >= 0 && (classId as Int) < this.module.classes.length() {
+            let cls = this.module.classes[classId as Int];
+            // Struct and destructor classes release through rnx_release with the
+            // registered destructor address; release does not invoke deinit, so
+            // deinit-bearing classes take the same path.
+            this.load(id, 7);
+            this.emit(StencilOp.ArgRsiI64, [16 + cls.fields.length() * 8]);
+            let dtor = this.classDtorId(cls);
+            if dtor >= 0 {
+                if dtor >= this.module.functions.length() || (!this.moduleMode && dtor != 0) {
+                    return "Release.Destructor";
+                }
+                this.emit(StencilOp.ArgRdxPageAbs, [dtor]);
+            } else {
+                this.emit(StencilOp.ArgRdxI32, [0]);
             }
-            this.emit(StencilOp.ArgRdxPageAbs, [dtor]);
-        } else {
-            this.emit(StencilOp.ArgRdxI32, [0]);
+            let result = this.runtimeCall("rnx_release", "Release", -1);
+            this.putConstant(id, 0);
+            this.owns[id] = false;
+            return result;
         }
-        let result = this.runtimeCall("rnx_release", "Release", -1);
-        this.putConstant(id, 0);
-        this.owns[id] = false;
-        return result;
+        // A closure handle and a class-less object token (interface-typed or
+        // unregistered) release through the runtime's any-release dispatch, the
+        // emitter's releaseObjectLocal fallback for non-array heap values.
+        if lirTypeEq(ty, LirType.Closure) || name != "" {
+            this.load(id, 7);
+            let result = this.runtimeCall("rnx_any_release", "Release", -1);
+            this.putConstant(id, 0);
+            this.owns[id] = false;
+            return result;
+        }
+        return "Release.Type";
     }
 
     // A terminal's exit cleanup releases owned object locals and clears their
@@ -845,6 +1350,35 @@ class __StencilLower {
         if name == "rnx_print_i64" && cd.args.length() == 1 && cd.dsts.length() == 0 && __word(this.local(cd.args[0])) {
             this.load(cd.args[0], 7);
             return this.runtimeCall(name, "Call.Builtin." + name, -1);
+        }
+        // rnx_error_str turns a caught error word into a Str header; the result
+        // stores straight into a Str destination.
+        if name == "rnx_error_str" && cd.args.length() == 1 && cd.dsts.length() == 1
+        && lirTypeEq(this.local(cd.dsts[0]), LirType.Str) {
+            this.load(cd.args[0], 7);
+            return this.runtimeCall(name, "Call.Builtin.rnx_error_str", cd.dsts[0]);
+        }
+        // rnx_print_val prints a raw word under a type tag: bits in rdi, the
+        // u32 tag in rsi.
+        if name == "rnx_print_val" && cd.args.length() == 2 && cd.dsts.length() == 0
+        && __wordShape(this.local(cd.args[0])) && __word(this.local(cd.args[1])) {
+            this.load(cd.args[0], 7);
+            this.load(cd.args[1], 6);
+            return this.runtimeCall(name, "Call.Builtin.rnx_print_val", -1);
+        }
+        // rnx_string_len reads the character count of a header-shaped string.
+        // The corpus emits both rnx_string_len and the __rnx_string_len alias
+        // the frontend uses for length-of-string; both route to the runtime symbol.
+        if (name == "rnx_string_len" || name == "__rnx_string_len") && cd.args.length() == 1 && cd.dsts.length() == 1
+        && __wordShape(this.local(cd.args[0])) {
+            this.load(cd.args[0], 7);
+            return this.runtimeCall("rnx_string_len", "Call.Builtin.rnx_string_len", cd.dsts[0]);
+        }
+        // rnx_release_str drops one reference on a header-shaped string.
+        if name == "rnx_release_str" && cd.args.length() == 1 && cd.dsts.length() == 0
+        && lirTypeEq(this.local(cd.args[0]), LirType.Str) {
+            this.load(cd.args[0], 7);
+            return this.runtimeCall(name, "Call.Builtin.rnx_release_str", -1);
         }
         if name == "rnx_alloc" && cd.args.length() == 2 && cd.dsts.length() == 1 &&
         __word(this.local(cd.args[0])) && __word(this.local(cd.args[1])) && __word(this.local(cd.dsts[0])) {
@@ -1042,6 +1576,118 @@ class __StencilLower {
                 }
                 return "";
             }
+            // Array, Any, Closure and Enum same-type copies are heap moves or
+            // retain-copies: a call result transfers its single reference, any
+            // other source takes a new reference. Arrays and closures retain
+            // through rnx_retain; Any and Enum payloads retain through
+            // rnx_any_retain, matching the release() dispatch.
+            if lirTypeEq(ty, dstTy) && (__isArrayTy(ty) || lirTypeEq(ty, LirType.Any)
+                || lirTypeEq(ty, LirType.Closure) || __isEnum(ty)) {
+                let retainCall = "rnx_retain";
+                if lirTypeEq(ty, LirType.Any) || __isEnum(ty) {
+                    retainCall = "rnx_any_retain";
+                }
+                if dst != src && this.__isObj(dst) && this.owns[dst] {
+                    let overwritten = this.release(dst, false);
+                    if overwritten != "" {
+                        return overwritten;
+                    }
+                }
+                if this.__isCallDst(src) {
+                    this.load(src, 0);
+                    this.store(dst);
+                    this.putConstant(src, 0);
+                } else {
+                    this.load(src, 7);
+                    let retained = this.runtimeCall(retainCall, "Copy", -1);
+                    if retained != "" {
+                        return retained;
+                    }
+                    this.load(src, 0);
+                    this.store(dst);
+                }
+                if this.__isObj(dst) {
+                    this.owns[dst] = true;
+                }
+                return "";
+            }
+            // Vec copies move the packed word; a GenRef copy moves the token
+            // word across any genref state (genref:any <-> genref:Node).
+            if (__isVec(ty) && lirTypeEq(ty, dstTy)) || (__genref(ty) && __genref(dstTy)) {
+                this.load(src, 0);
+                this.store(dst);
+                return "";
+            }
+            // An object source into any object destination is a heap copy: the
+            // destination takes a new reference (a call result transfers its
+            // single reference instead). This covers same-class copies and
+            // interface upcasts (obj:Alpha -> obj:Scorer), where the handle word
+            // is the same heap pointer and release dispatches by the runtime's
+            // tracked class.
+            if this.__isObj(src) && objNameOf(dstTy) != "" {
+                if dst != src && this.owns[dst] {
+                    let overwritten = this.release(dst, false);
+                    if overwritten != "" {
+                        return overwritten;
+                    }
+                }
+                if this.__isCallDst(src) {
+                    this.load(src, 0);
+                    this.store(dst);
+                    this.putConstant(src, 0);
+                    this.owns[src] = false;
+                    this.owns[dst] = true;
+                } else {
+                    this.load(src, 7);
+                    let retained = this.runtimeCall("rnx_retain", "Copy", -1);
+                    if retained != "" {
+                        return retained;
+                    }
+                    this.load(src, 0);
+                    this.store(dst);
+                    this.owns[dst] = true;
+                }
+                return "";
+            }
+            // A Null into an object slot drops the old reference and stores zero.
+            if lirTypeEq(ty, LirType.Null) && objNameOf(dstTy) != "" {
+                if dst != src && this.owns[dst] {
+                    let overwritten = this.release(dst, false);
+                    if overwritten != "" {
+                        return overwritten;
+                    }
+                }
+                this.load(src, 0);
+                this.store(dst);
+                this.owns[dst] = false;
+                return "";
+            }
+            // An integer word into an object slot moves the raw handle (a
+            // GenRefGet result or a boxed pointer); the destination now owns it.
+            // An object source into an integer slot moves the handle word out,
+            // leaving the source's reference intact.
+            if (__word(ty) && objNameOf(dstTy) != "") || (this.__isObj(src) && __word(dstTy)) {
+                if dst != src && this.__isObj(dst) && this.owns[dst] {
+                    let overwritten = this.release(dst, false);
+                    if overwritten != "" {
+                        return overwritten;
+                    }
+                }
+                this.load(src, 0);
+                this.store(dst);
+                if objNameOf(dstTy) != "" {
+                    this.owns[dst] = true;
+                }
+                return "";
+            }
+            // A float and an integer slot are both raw words: copying reinterprets
+            // the bits without conversion (f64/f32 <-> i64/u64).
+            if ((__float(ty) || __f32(ty)) && __word(dstTy))
+                || (__word(ty) && (__float(dstTy) || __f32(dstTy))) {
+                this.load(src, 0);
+                this.store(dst);
+                return "";
+            }
             if !lirTypeEq(ty, dstTy) || !__wordShape(ty) {
                 return "Copy.Type";
             }
@@ -1051,6 +1697,9 @@ class __StencilLower {
             case.Convert(_, dst, src, kind): return this.convert(dst, src, kind);
             case.Arith(_, op, kind, dst, lhs, rhs): return this.arithmetic(op, kind, dst, lhs, rhs);
             case.Cmp(_, op, kind, dst, lhs, rhs): return this.compare(op, kind, dst, lhs, rhs);
+            case.Neg(_, kind, dst, src): return this.negate(kind, dst, src);
+            case.ToStr(_, dst, src): return this.toStr(dst, src);
+            case.Concat(_, dst, lhs, rhs): return this.concat(dst, lhs, rhs);
             case.Call(cd):
             if this.inDeferBody && (cd.err != null || cd.errSentinel >= 0) {
                 // A defer body has no error branch terminator, so a checked call
@@ -1233,28 +1882,207 @@ class __StencilLower {
             this.emit(StencilOp.StaticStoreCell, [this.staticCell(slotIndex)]);
             return "";
             case.ArrayNew(_, dst, cap, width):
-            if width != 8 || cap < 0 || !__scalar_array(this.local(dst)) {
+            let arrTy = this.local(dst);
+            let innerOpt = this.arrayInner(arrTy);
+            if innerOpt == null || cap < 0 {
                 return "ArrayNew.Type";
             }
+            let elem = innerOpt as LirType;
+            if !__elemShape(elem) || width != __elemWidth(elem) {
+                return "ArrayNew.Type";
+            }
+            if this.owns[dst] {
+                let old = this.release(dst, false);
+                if old != "" {
+                    return old;
+                }
+            }
             this.emit(StencilOp.ArgRdiI64, [cap]);
-            this.emit(StencilOp.ArgRsiI32, [8]);
-            return this.runtimeCall("rnx_array_new", "ArrayNew", dst);
+            this.emit(StencilOp.ArgRsiI32, [width]);
+            let made = this.runtimeCall("rnx_array_new", "ArrayNew", -1);
+            if made != "" {
+                return made;
+            }
+            // Track the fresh array like the emitter: HEAP_ARRAY kind, the packed
+            // element width, and a per-element destructor so rnx_any_release can
+            // free the array and drop its heap slots on release.
+            this.store(dst);
+            this.load(dst, 7);
+            this.emit(StencilOp.ArgRsiI32, [1]);
+            this.emit(StencilOp.ArgRdxI32, [width]);
+            let dtor = this.__arraySlotDtor(elem);
+            this.emit(StencilOp.ArgRcxI64, [dtor]);
+            let tracked = this.runtimeCall("rnx_heap_track", "ArrayNew", -1);
+            if tracked != "" {
+                return tracked;
+            }
+            return "";
             case.ArrayPush(_, arr, value, width):
-            if width != 8 || !__scalar_array(this.local(arr)) || !__word(this.local(value)) {
+            let arrTy = this.local(arr);
+            let innerOpt = this.arrayInner(arrTy);
+            if innerOpt == null {
                 return "ArrayPush.Type";
+            }
+            let elem = innerOpt as LirType;
+            if !lirTypeEq(this.local(value), elem) || !__elemShape(elem) || width != __elemWidth(elem) {
+                return "ArrayPush.Type";
+            }
+            // A heap element takes a new reference the array owns once pushed;
+            // the source local keeps its own. Any elements retain through
+            // any_retain, everything else through retain.
+            if __heapElem(elem) {
+                let retainCall = "rnx_retain";
+                if lirTypeEq(elem, LirType.Any) {
+                    retainCall = "rnx_any_retain";
+                }
+                this.load(value, 7);
+                let retained = this.runtimeCall(retainCall, "ArrayPush", -1);
+                if retained != "" {
+                    return retained;
+                }
             }
             this.load(arr, 7);
             this.load(value, 6);
-            this.emit(StencilOp.ArgRdxI32, [8]);
+            this.emit(StencilOp.ArgRdxI32, [width]);
             return this.runtimeCall("rnx_array_push", "ArrayPush", -1);
             case.ArrayGet(_, dst, arr, index, width, unchecked):
-            if unchecked || width != 8 || !__scalar_array(this.local(arr)) || !__word(this.local(index)) || !__word(this.local(dst)) {
+            let arrTy = this.local(arr);
+            let innerOpt = this.arrayInner(arrTy);
+            if innerOpt == null {
+                return "ArrayGet.Shape";
+            }
+            let elem = innerOpt as LirType;
+            let dstTy = this.local(dst);
+            if !lirTypeEq(dstTy, elem) || !__wordShape(dstTy) || !__word(this.local(index)) {
+                return "ArrayGet.Shape";
+            }
+            // The element width must match the packed element shape: f32 (and
+            // nested f32 arrays) pack at 4 bytes, every other shape at 8.
+            if width != __elemWidth(elem) {
                 return "ArrayGet.Shape";
             }
             this.load(arr, 7);
             this.load(index, 6);
-            this.emit(StencilOp.ArgRdxI32, [8]);
-            return this.runtimeCall("rnx_array_get", "ArrayGet", dst);
+            this.emit(StencilOp.ArgRdxI32, [width]);
+            let getCall = "rnx_array_get";
+            if unchecked {
+                getCall = "rnx_array_get_unchecked";
+            }
+            let got = this.runtimeCall(getCall, "ArrayGet", -1);
+            if got != "" {
+                return got;
+            }
+            if __heapElem(elem) {
+                // A heap element parks in the scratch slot, takes a new reference,
+                // and the destination's old value releases by element shape
+                // (Str through release_str, everything else through any_release)
+                // before the parked result stores into the destination.
+                let scratch = this.allocArrayScratch();
+                this.store(scratch);
+                let retainCall = "rnx_retain";
+                if lirTypeEq(elem, LirType.Any) {
+                    retainCall = "rnx_any_retain";
+                }
+                this.load(scratch, 7);
+                let retained = this.runtimeCall(retainCall, "ArrayGet", -1);
+                if retained != "" {
+                    return retained;
+                }
+                this.load(dst, 7);
+                this.putConstant(dst, 0);
+                let oldCall = "rnx_any_release";
+                if lirTypeEq(elem, LirType.Str) {
+                    oldCall = "rnx_release_str";
+                }
+                let oldRel = this.runtimeCall(oldCall, "ArrayGet", -1);
+                if oldRel != "" {
+                    return oldRel;
+                }
+                this.load(scratch, 0);
+                this.store(dst);
+                if this.__isObj(dst) {
+                    this.owns[dst] = true;
+                }
+                return "";
+            }
+            this.store(dst);
+            return "";
+            case.ArraySet(_, arr, index, value, width, unchecked):
+            let arrTy = this.local(arr);
+            let innerOpt = this.arrayInner(arrTy);
+            if innerOpt == null {
+                return "ArraySet.Type";
+            }
+            let elem = innerOpt as LirType;
+            if !lirTypeEq(this.local(value), elem) || !__elemShape(elem)
+                || width != __elemWidth(elem) || !__word(this.local(index)) {
+                return "ArraySet.Type";
+            }
+            let heapVal = __heapElem(elem);
+            let scratch = -1;
+            if heapVal {
+                // The new value takes a reference the array owns once written; the
+                // old slot value is read and parked across the set call so it can
+                // release by element shape after the raw write overwrites it.
+                let retainCall = "rnx_retain";
+                if lirTypeEq(elem, LirType.Any) {
+                    retainCall = "rnx_any_retain";
+                }
+                this.load(value, 7);
+                let retained = this.runtimeCall(retainCall, "ArraySet", -1);
+                if retained != "" {
+                    return retained;
+                }
+                this.load(arr, 7);
+                this.load(index, 6);
+                this.emit(StencilOp.ArgRdxI32, [width]);
+                let getCall = "rnx_array_get";
+                if unchecked {
+                    getCall = "rnx_array_get_unchecked";
+                }
+                let old = this.runtimeCall(getCall, "ArraySet", -1);
+                if old != "" {
+                    return old;
+                }
+                scratch = this.allocArrayScratch();
+                this.store(scratch);
+            }
+            this.load(arr, 7);
+            this.load(index, 6);
+            this.load(value, 2);
+            this.emit(StencilOp.ArgRcxI32, [width]);
+            let setCall = "rnx_array_set";
+            if unchecked {
+                setCall = "rnx_array_set_unchecked";
+            }
+            let set = this.runtimeCall(setCall, "ArraySet", -1);
+            if set != "" {
+                return set;
+            }
+            if heapVal {
+                this.load(scratch, 7);
+                let oldCall = "rnx_any_release";
+                if lirTypeEq(elem, LirType.Str) {
+                    oldCall = "rnx_release_str";
+                }
+                let oldRel = this.runtimeCall(oldCall, "ArraySet", -1);
+                if oldRel != "" {
+                    return oldRel;
+                }
+            }
+            return "";
+            case.ArrayLen(_, dst, arr):
+            let arrTy = this.local(arr);
+            let innerOpt = this.arrayInner(arrTy);
+            if innerOpt == null || !lirTypeEq(this.local(dst), LirType.I64)
+                || !__elemShape(innerOpt as LirType) {
+                return "ArrayLen";
+            }
+            this.load(arr, 0);
+            this.emit(StencilOp.TestRax, []);
+            this.armNullTrap();
+            this.load(arr, 7);
+            return this.runtimeCall("rnx_array_len", "ArrayLen", dst);
             case.GenRefOf(_, dst, obj):
             if !__genref(this.local(dst)) || objNameOf(this.local(obj)) == "" {
                 return "GenRefOf.Type";
@@ -1338,9 +2166,11 @@ class __StencilLower {
             return this.runtimeCall("rnx_float_to_str", "Throw", -1);
         }
         if __f32(ty) {
-            // F32 needs the xmm0 argument lane (movd xmm0, eax); the raw-word
-            // path has no xmm0 stencil, so this shape is not lowered yet.
-            return "Throw.Float32";
+            // The f32 payload rides in xmm0 for the runtime's single-float
+            // formatter (rnx_float32_to_str takes its argument in the float lane).
+            this.load(src, 0);
+            this.emit(StencilOp.MovdRaxXmm0, []);
+            return this.runtimeCall("rnx_float32_to_str", "Throw", -1);
         }
         return "Throw.Payload";
     }
@@ -1404,7 +2234,7 @@ class __StencilLower {
             if payload != "" {
                 return payload;
             }
-            let park = this.f.locals.length();
+            let park = this.throwParkSlot();
             if catchBind != null {
                 let cb = catchBind as CatchBinding;
                 // The payload parks in the frame scratch slot across the drain:
@@ -1463,7 +2293,7 @@ class __StencilLower {
             if taken != "" {
                 return taken;
             }
-            let park = this.f.locals.length();
+            let park = this.throwParkSlot();
             if this.deferCount > 0 {
                 this.store(park);
                 this.__emitDrain(depth);
@@ -1489,7 +2319,7 @@ class __StencilLower {
             if kept != "" {
                 return kept;
             }
-            let park = this.f.locals.length();
+            let park = this.throwParkSlot();
             if this.deferCount > 0 {
                 this.load(err, 0);
                 this.store(park);
@@ -1525,11 +2355,15 @@ class __StencilLower {
             return;
         }
         this.__scanDefers();
+        this.__scanArrayScratch();
         this.literals.collect(this.f, this.deferBodies);
-        if this.deferCount > 0 {
-            // Hidden frame slots past the locals: the throw payload parks at L,
-            // the entry defer depth at L+1, and the drain dispatch index at L+2.
-            this.frame = ((16 + (this.f.locals.length() + 3) * 8 + 15) / 16) * 16 + 8;
+        let hidden = this.hiddenSlotCount();
+        if hidden > 0 {
+            // Hidden frame slots past the locals: with defers the throw payload
+            // parks at L, the entry defer depth at L+1, and the drain dispatch
+            // index at L+2; a heap-element ArrayGet otherwise parks its result
+            // in one scratch slot at L.
+            this.frame = ((16 + (this.f.locals.length() + hidden) * 8 + 15) / 16) * 16 + 8;
         }
         // Label slots: blocks 0..B-1, defer bodies B..B+D-1, trap block B+D;
         // drain-internal labels reserve past these as they are emitted.
@@ -1542,7 +2376,7 @@ class __StencilLower {
         this.emit(StencilOp.AllocFrame, [this.frame]);
         this.emit(StencilOp.ConstI32, [0]);
         let slot = 0;
-        let zeroTo = this.deferCount > 0 ? this.f.locals.length() + 3 : this.f.locals.length();
+        let zeroTo = this.f.locals.length() + hidden;
         while slot < zeroTo {
             this.store(slot);
             slot = slot + 1;
@@ -1763,11 +2597,11 @@ class __StencilLower {
     // extra rnx_retain reference, scalar and genref homes take none.
     fn retainFieldDst(dst: Int): String {
         let ty = this.local(dst);
-        if lirTypeEq(ty, LirType.Any) {
+        if lirTypeEq(ty, LirType.Any) || __isEnum(ty) {
             this.load(dst, 7);
             return this.runtimeCall("rnx_any_retain", "GetField", -1);
         }
-        if lirTypeEq(ty, LirType.Str) || __scalar_array(ty) || objNameOf(ty) != "" {
+        if lirTypeEq(ty, LirType.Str) || objNameOf(ty) != "" || __isArrayTy(ty) {
             this.load(dst, 7);
             return this.runtimeCall("rnx_retain", "GetField", -1);
         }
