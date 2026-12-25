@@ -33331,6 +33331,15 @@ export class RtReactorState {
     // Part 21: SSL* handle for TLS ops (kind 4 handshake, 5 read, 6 write); 0 for
     // the raw-socket ops. Borrowed from the session block, never freed here.
     let opSsl: Array<Int>;
+    // Part 22: cooperative task queue. spawnTask pushes a closure + its promise;
+    // the poll thread drains ONE task per loop iteration (fairness bound) after the
+    // readiness dispatch. taskHead is the FIFO cursor; the arrays compact when the
+    // queue is fully drained to bound growth. Guarded by the per-reactor lock.
+    // Closures are fn(): Int; a throwing task's throw propagates to drainTask's
+    // try/catch at runtime (the closure literal carries its own throws signature).
+    let taskCbs: Array<fn(): Int>;
+    let taskPromises: Array<Promise<Int>>;
+    let taskHead: Int;
 
     init(epfd: Int, wakeFd: Int, base: Int, lockId: Int) {
         this.epfd = epfd;
@@ -33354,6 +33363,9 @@ export class RtReactorState {
         this.opOff = [];
         this.opPromise = [];
         this.opSsl = [];
+        this.taskCbs = [];
+        this.taskPromises = [];
+        this.taskHead = 0;
     }
 }
 
@@ -33686,6 +33698,14 @@ export class RtReactorPocket {
             }
             i = i + 1;
         }
+        // Part 22 fate: queued (unrun) tasks complete INTERRUPTED, consistent with
+        // the pending-op fate above.
+        let t = st.taskHead;
+        while t < st.taskCbs.length() {
+            st.taskPromises[t].rejectWith("interrupted");
+            t = t + 1;
+        }
+        st.taskHead = st.taskCbs.length();
         m.unlock();
         if st.epfd > 0 {
             RtPollPocket.pollClose(st.epfd);
@@ -34076,8 +34096,82 @@ export class RtReactorPocket {
         }
     }
 
-    // The poll loop for one reactor. Bounded: pollWait timeout 100ms, shutdown
-    // checked each iteration. Token 0 drains the waker eventfd.
+    // Part 22: cooperative task spawning. Queues a closure to run on the poll
+    // thread between IO dispatches. Returns a Promise<Int> settled when the task
+    // runs: fulfilled with the closure's return, rejected with the thrown message
+    // if it throws, "interrupted" if the reactor closes before it runs, or
+    // "reactor closed" if spawned after close. The closure is a plain rnx fn(): Int
+    // stored in the task queue and invoked directly on the poll thread (part 19
+    // closure-dispatch precedent); no fid registry is needed for heap closures.
+    static fn spawnTask(handle: Int, clo: fn(): Int): Promise<Int> {
+        let wr = Promise.withResolvers<Int>();
+        let p: Promise<Int> = wr.promise;
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            p.rejectWith("bad reactor handle");
+            return p;
+        }
+        let st = RtReactorPocket.states()[handle];
+        let m = Mutex.byId(st.lockId);
+        m.lock();
+        if st.closed {
+            m.unlock();
+            p.rejectWith("reactor closed");
+            return p;
+        }
+        st.taskCbs.push(clo);
+        st.taskPromises.push(p);
+        m.unlock();
+        // Wake the loop so an idle pollWait returns promptly and the task runs
+        // without waiting the full 100ms cap.
+        RtReactorPocket.wake(handle);
+        return p;
+    }
+
+    // Drain ONE queued task per loop iteration (fairness bound). The closure runs
+    // outside the lock so a task that re-enters the reactor (spawnTask) does not
+    // deadlock. A throwing closure rejects its promise and the loop thread survives
+    // (substrate pool catch_unwind precedent, native/sync.rs:1009 completes the task
+    // with "pool task panicked" and the worker keeps running). The queue compacts
+    // when fully drained to bound growth.
+    //
+    // __invokeTask is a throws context: a fn(): Int call site defers a closure's
+    // throw to a pending error that surfaces at the next throws boundary, so the
+    // throw reaches drainTask's try/catch here instead of escaping as uncaught.
+    static fn drainTask(st: RtReactorState): Void {
+        let m = Mutex.byId(st.lockId);
+        m.lock();
+        if st.taskHead >= st.taskCbs.length() {
+            st.taskCbs = [];
+            st.taskPromises = [];
+            st.taskHead = 0;
+            m.unlock();
+            return;
+        }
+        let clo = st.taskCbs[st.taskHead];
+        let pr = st.taskPromises[st.taskHead];
+        st.taskHead = st.taskHead + 1;
+        m.unlock();
+        try {
+            let v = RtReactorPocket.__invokeTask(clo);
+            pr.fulfill(v);
+        } catch (caught) {
+            pr.rejectWith(caught as String);
+        }
+    }
+
+    // Invoke a task closure in a throws context so its throw propagates synchronously
+    // to the caller's try/catch (a bare fn(): Int call defers the throw to a pending
+    // error that would escape as uncaught).
+    static fn __invokeTask(clo: fn(): Int): Int throws {
+        return clo();
+    }
+
+    // The poll loop for one reactor. Bounded: pollWait timeout 100ms idle (0 while
+    // the task queue is non-empty so the loop spins to drain tasks), shutdown
+    // checked each iteration. Token 0 drains the waker eventfd. Per iteration:
+    // readiness dispatch (deliver/performOp), then one queued task (substrate order
+    // drain_queue -> retry/process -> try_request mapped to pollWait -> dispatch ->
+    // task drain).
     static fn runLoop(handle: Int): Int {
         if handle < 0 || handle >= RtReactorPocket.states().length() {
             return -1;
@@ -34090,7 +34184,15 @@ export class RtReactorPocket {
             malloc(8)
         };
         while AtomicInt.byId(st.shutdownCell).get() == 0 {
-            let events = RtPollPocket.pollWait(st.epfd, 100, 64);
+            let m = Mutex.byId(st.lockId);
+            m.lock();
+            let hasTasks = st.taskHead < st.taskCbs.length();
+            m.unlock();
+            let tmo = 100;
+            if hasTasks {
+                tmo = 0;
+            }
+            let events = RtPollPocket.pollWait(st.epfd, tmo, 64);
             let i = 0;
             while i < events.length() {
                 let token: Int = events[i];
@@ -34106,6 +34208,7 @@ export class RtReactorPocket {
                 }
                 RtReactorPocket.deliver(st, token, mask);
             }
+            RtReactorPocket.drainTask(st);
         }
         if drainBuf != 0 {
             unsafe {

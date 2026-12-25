@@ -1,0 +1,267 @@
+//! Reactor spawn/task scheduling proof (Part 22).
+//!
+//! Exercises RtReactorPocket.spawnTask: cooperative tasks queued on the reactor
+//! poll thread, executed between IO dispatches (substrate order drain_queue ->
+//! retry/process -> try_request mapped to pollWait -> readiness dispatch -> one
+//! task drain per iteration). Each task settles its Promise<Int> with the closure's
+//! return; a throwing closure rejects its promise and the loop thread survives
+//! (substrate pool catch_unwind precedent, native/sync.rs:1009). Bounded waits:
+//! done-cells polled with a cap, promises awaited only after the cell signals
+//! settlement, loop pollWait capped (100ms idle, 0 while tasks are queued).
+import {
+    RtReactorPocket,
+    RtPollPocket,
+    RtTlsPocket,
+    socketpair,
+    write,
+    close,
+    malloc,
+    free,
+    rnx_clock_monotonic_nanos
+} from "../lib";
+import { AtomicInt } from "@std/sync";
+
+// Bounded poll of an atomic cell until it equals target or timeoutMs elapses.
+fn reactorPollCell(cellId: Int, target: Int, timeoutMs: Int): Bool {
+    let waited = 0;
+    while waited < timeoutMs {
+        if AtomicInt.byId(cellId).get() == target {
+            return true;
+        }
+        RtTlsPocket.sleepMs(2);
+        waited = waited + 2;
+    }
+    return AtomicInt.byId(cellId).get() == target;
+}
+
+// Extract the Err payload of a Result<Int, String> ("" for Ok).
+fn resultErr(r: Result<Int, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn epSocketPair(): Array<Int> {
+    let sv: Int = unsafe {
+        malloc(8)
+    };
+    let rc: Int = unsafe {
+        socketpair(1, 1, 0, sv)
+    };
+    assert(rc == 0, "socketpair rc=" + rc.toString());
+    let raw: Int = unsafe {
+        Pointer.fromAddress<Int>(sv).read()
+    };
+    let r: Int = raw & 0xFFFFFFFF;
+    let w: Int = (raw >> 32) & 0xFFFFFFFF;
+    unsafe {
+        free(sv);
+    }
+    return [r, w];
+}
+
+test fn reactorSpawnFifo(): Void {
+    // Tasks execute in spawn order (FIFO), one per loop iteration. Each records its
+    // run sequence and returns a distinct value.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create, handle=" + handle.toString());
+    let seqCell = 518000810;
+    let aSeq = 518000811;
+    let bSeq = 518000812;
+    let cSeq = 518000813;
+    let aDone = 518000814;
+    let bDone = 518000815;
+    let cDone = 518000816;
+    AtomicInt.byId(seqCell).set(0);
+    AtomicInt.byId(aSeq).set(0);
+    AtomicInt.byId(bSeq).set(0);
+    AtomicInt.byId(cSeq).set(0);
+    AtomicInt.byId(aDone).set(0);
+    AtomicInt.byId(bDone).set(0);
+    AtomicInt.byId(cDone).set(0);
+    let ta = RtReactorPocket.spawnTask(handle, (): Int => {
+        AtomicInt.byId(aSeq).set(AtomicInt.byId(seqCell).fetchAdd(1) + 1);
+        AtomicInt.byId(aDone).set(1);
+        return 11;
+    });
+    let tb = RtReactorPocket.spawnTask(handle, (): Int => {
+        AtomicInt.byId(bSeq).set(AtomicInt.byId(seqCell).fetchAdd(1) + 1);
+        AtomicInt.byId(bDone).set(1);
+        return 22;
+    });
+    let tc = RtReactorPocket.spawnTask(handle, (): Int => {
+        AtomicInt.byId(cSeq).set(AtomicInt.byId(seqCell).fetchAdd(1) + 1);
+        AtomicInt.byId(cDone).set(1);
+        return 33;
+    });
+    assert(reactorPollCell(aDone, 1, 2000), "task A ran");
+    assert(reactorPollCell(bDone, 1, 2000), "task B ran");
+    assert(reactorPollCell(cDone, 1, 2000), "task C ran");
+    let ra = ta.wait();
+    let rb = tb.wait();
+    let rc = tc.wait();
+    assert(ra.isOk() && ra.unwrapOr(0) == 11, "task A return 11, got " + ra.unwrapOr(0).toString());
+    assert(rb.isOk() && rb.unwrapOr(0) == 22, "task B return 22, got " + rb.unwrapOr(0).toString());
+    assert(rc.isOk() && rc.unwrapOr(0) == 33, "task C return 33, got " + rc.unwrapOr(0).toString());
+    // FIFO: A ran first (seq 1), B second (seq 2), C third (seq 3).
+    assert(AtomicInt.byId(aSeq).get() == 1, "A seq 1, got " + AtomicInt.byId(aSeq).get().toString());
+    assert(AtomicInt.byId(bSeq).get() == 2, "B seq 2, got " + AtomicInt.byId(bSeq).get().toString());
+    assert(AtomicInt.byId(cSeq).get() == 3, "C seq 3, got " + AtomicInt.byId(cSeq).get().toString());
+    RtReactorPocket.close(handle);
+}
+
+test fn reactorSpawnIoTaskInterleave(): Void {
+    // Readiness dispatch runs before the queued task in the same loop iteration
+    // (substrate order: pollWait -> deliver/performOp -> task drain). A read-ready
+    // fd fires its op (seq 1) before the spawned task runs (seq 2).
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let buf: Int = unsafe {
+        malloc(16)
+    };
+    let seqCell = 518000820;
+    let readSeq = 518000821;
+    let taskSeq = 518000822;
+    let readDone = 518000823;
+    let taskDone = 518000824;
+    AtomicInt.byId(seqCell).set(0);
+    AtomicInt.byId(readSeq).set(0);
+    AtomicInt.byId(taskSeq).set(0);
+    AtomicInt.byId(readDone).set(0);
+    AtomicInt.byId(taskDone).set(0);
+    let rclo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(readSeq).set(AtomicInt.byId(seqCell).fetchAdd(1) + 1);
+        AtomicInt.byId(readDone).set(1);
+    };
+    let readP = RtReactorPocket.readOp(handle, r, buf, 16, 1, rclo);
+    // Make r ready: peer writes a byte.
+    let cbuf: Int = unsafe {
+        malloc(4)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(cbuf).write(88);
+    }
+    unsafe {
+        write(w, cbuf, 1);
+    }
+    // Spawn a task (queued behind the pending read readiness).
+    let taskP = RtReactorPocket.spawnTask(handle, (): Int => {
+        AtomicInt.byId(taskSeq).set(AtomicInt.byId(seqCell).fetchAdd(1) + 1);
+        AtomicInt.byId(taskDone).set(1);
+        return 77;
+    });
+    assert(reactorPollCell(readDone, 1, 2000), "read op fired");
+    assert(reactorPollCell(taskDone, 1, 2000), "task ran");
+    let rres = readP.wait();
+    assert(rres.isOk() && rres.unwrapOr(0) == 1, "read 1 byte, got " + rres.unwrapOr(0).toString());
+    let tres = taskP.wait();
+    assert(tres.isOk() && tres.unwrapOr(0) == 77, "task return 77, got " + tres.unwrapOr(0).toString());
+    // Readiness dispatch (read, seq 1) ran before the task drain (seq 2).
+    assert(AtomicInt.byId(readSeq).get() == 1, "read seq 1, got " + AtomicInt.byId(readSeq).get().toString());
+    assert(AtomicInt.byId(taskSeq).get() == 2, "task seq 2, got " + AtomicInt.byId(taskSeq).get().toString());
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(r);
+        close(w);
+        free(buf);
+        free(cbuf);
+    }
+}
+
+test fn reactorSpawnWakeFromIdle(): Void {
+    // Spawn while the loop is idle in pollWait (100ms cap): the eventfd wake makes
+    // the task run promptly, wall < 50ms (not the full cap).
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    // Let the loop park idle (pollWait 100ms).
+    RtTlsPocket.sleepMs(15);
+    let doneCell = 518000830;
+    AtomicInt.byId(doneCell).set(0);
+    let t0: Int = unsafe {
+        rnx_clock_monotonic_nanos()
+    };
+    let p = RtReactorPocket.spawnTask(handle, (): Int => {
+        AtomicInt.byId(doneCell).set(1);
+        return 7;
+    });
+    assert(reactorPollCell(doneCell, 1, 2000), "task ran after idle wake");
+    let t1: Int = unsafe {
+        rnx_clock_monotonic_nanos()
+    };
+    let wallMs: Int = (t1 - t0) / 1000000;
+    assert(wallMs < 50, "wake-from-idle < 50ms, wall=" + wallMs.toString() + "ms");
+    let res = p.wait();
+    assert(res.isOk() && res.unwrapOr(0) == 7, "task return 7, got " + res.unwrapOr(0).toString());
+    RtReactorPocket.close(handle);
+}
+
+test fn reactorSpawnPanicSurvival(): Void {
+    // A throwing closure rejects its promise with the thrown message; the loop
+    // thread survives and the next task still runs (substrate pool catch_unwind
+    // precedent: the worker completes the task with an error and keeps running).
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let throwP = RtReactorPocket.spawnTask(handle, (): Int throws => {
+        throw "task boom";
+    });
+    let doneCell = 518000840;
+    AtomicInt.byId(doneCell).set(0);
+    let okP = RtReactorPocket.spawnTask(handle, (): Int => {
+        AtomicInt.byId(doneCell).set(1);
+        return 99;
+    });
+    assert(reactorPollCell(doneCell, 1, 2000), "second task ran (loop survived the throw)");
+    let tres = throwP.wait();
+    assert(tres.isErr(), "throw task rejected, got " + resultErr(tres));
+    assert(resultErr(tres) == "task boom", "throw message carried, got " + resultErr(tres));
+    let ores = okP.wait();
+    assert(ores.isOk() && ores.unwrapOr(0) == 99, "second task return 99, got " + ores.unwrapOr(0).toString());
+    RtReactorPocket.close(handle);
+}
+
+test fn reactorSpawnClosePendingInterrupted(): Void {
+    // Task A blocks the poll thread (sleeps); tasks B and C stay queued behind it.
+    // close() interrupts the unrun queue: B and C reject "interrupted", A fulfilled.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let aDone = 518000850;
+    AtomicInt.byId(aDone).set(0);
+    let ta = RtReactorPocket.spawnTask(handle, (): Int => {
+        RtTlsPocket.sleepMs(120);
+        AtomicInt.byId(aDone).set(1);
+        return 1;
+    });
+    let tb = RtReactorPocket.spawnTask(handle, (): Int => {
+        return 2;
+    });
+    let tc = RtReactorPocket.spawnTask(handle, (): Int => {
+        return 3;
+    });
+    // Let A start running (blocking the poll thread) so B and C stay pending.
+    RtTlsPocket.sleepMs(30);
+    assert(RtReactorPocket.close(handle) == 1, "close ok");
+    // A ran (fulfilled 1); B and C were pending at close -> INTERRUPTED.
+    let ra = ta.wait();
+    assert(ra.isOk() && ra.unwrapOr(0) == 1, "task A fulfilled 1, got " + ra.unwrapOr(0).toString() + " err=" + resultErr(ra));
+    let rb = tb.wait();
+    assert(rb.isErr() && resultErr(rb) == "interrupted", "task B interrupted, got " + resultErr(rb));
+    let rc = tc.wait();
+    assert(rc.isErr() && resultErr(rc) == "interrupted", "task C interrupted, got " + resultErr(rc));
+}
+
+test fn reactorSpawnAfterCloseErr(): Void {
+    // Spawning on a closed reactor rejects with "reactor closed", not a hang.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    assert(RtReactorPocket.close(handle) == 1, "close ok");
+    let p = RtReactorPocket.spawnTask(handle, (): Int => {
+        return 5;
+    });
+    let res = p.wait();
+    assert(res.isErr(), "spawn after close rejected");
+    assert(resultErr(res) == "reactor closed", "reactor closed reason, got " + resultErr(res));
+}

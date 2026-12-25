@@ -17328,3 +17328,123 @@ tlsClientSessionNew/tlsServerSessionNew, opSsl state, performOp TLS branches wit
 int zero-extension handling, per-reactor op-table Mutex), `compiler/selfhost/runtime/
 tests/reactor_tls.rnx` (new), README. No Rust substrate edits, no reactor bind-row
 changes, no stdlib edits.
+
+## Reactor spawn/task scheduling (landed, Part 22)
+
+`RtReactorPocket.spawnTask(clo)` queues a cooperative task to run on the reactor poll
+thread between IO dispatches — the substrate scheduler equivalent for reactor-bound
+work. Each task settles a `Promise<Int>` with the closure's return; a throwing closure
+rejects its promise and the loop thread survives.
+
+### Substrate executor semantics (evidence)
+
+- Tasks are owner-bound: "a task runs only on the thread that registered it: drain
+  takes just the calling thread's owner id" (scheduler.rs:219-224). The reactor thread
+  is an owner (`bind_owner`, reactor.rs:1021).
+- `signal_int(task, result, err)` pushes the task to its owner's ready queue and pokes
+  the owner (scheduler.rs:734-753). OpSlot completion calls `signal_task` -> `signal_int`
+  (reactor.rs:86-88), so a completed op wakes its bound task on the owner thread.
+- `__rnx_sched_drain(max)` runs the owner's ready closures via `rnx_closure_invoke_many`
+  then `rnx_closure_release` (scheduler.rs:812-841). The owner thread drains its queue.
+- `poll_step` order: epoll_wait -> `drain_queue` (cross-thread submissions) -> per-event
+  `retry_handle`/`process_pending`/`try_request` (reactor.rs:1564-1586). The pocket maps
+  task execution to after the readiness dispatch and before the next wait: pollWait ->
+  deliver/performOp -> one task drain.
+- Pool panic fate: the substrate exec pool wraps `exec_pool_task` in
+  `std::panic::catch_unwind` and on panic completes the task with "pool task panicked",
+  worker survives (native/sync.rs:1009-1013). The selfhost `RtThreadPoolSim.poolRunOneFrom`
+  mirrors it (lib.rnx:14546+, panicked flag -> taskComplete with "pool task panicked").
+
+### spawn API and lifecycle
+
+`spawnTask(handle, clo: fn(): Int) -> Promise<Int>`:
+- The closure is a plain rnx `fn(): Int` stored in the task queue and invoked directly on
+  the poll thread (part 19 closure-dispatch precedent); no fid registry is needed for heap
+  closures. The closure's own `throws` signature (a throwing task is
+  `(): Int throws => { throw ... }`) is preserved on the closure object.
+- `RtReactorState` gained `taskCbs: Array<fn(): Int>`, `taskPromises: Array<Promise<Int>>`,
+  and `taskHead` (FIFO cursor), guarded by the per-reactor lock (part 21 Mutex).
+- spawnTask locks, pushes the closure + promise, unlocks, then wakes the eventfd so an
+  idle `pollWait` (100ms cap) returns promptly. Returns the promise.
+- Lifecycle: pushed at spawn, drained at execution (one per iteration), compacted when
+  the queue is fully drained (`taskCbs`/`taskPromises` reset, `taskHead = 0`) to bound
+  growth. rnx ARC manages the closure heap object; no manual fid leak.
+
+### Ordering contract
+
+The loop iteration is: `pollWait` (timeout 0 while the task queue is non-empty so the loop
+spins to drain tasks; 100ms when idle) -> readiness dispatch (deliver/performOp for every
+event) -> drain ONE queued task. Fairness bound: one task slice per iteration; IO
+readiness is processed in full each iteration, so a long task queue drains one task per
+iteration interleaved with IO, never starving readiness. Tasks execute FIFO (taskHead
+cursor). A task spawned while idle is woken by the eventfd and runs without waiting the
+full 100ms cap (measured < 50ms).
+
+### Panic fate
+
+A throwing closure's throw is deferred by the `fn(): Int` call site to a pending error
+that would escape as uncaught. `drainTask` invokes the closure through `__invokeTask`
+(a `throws` context, `static fn __invokeTask(clo: fn(): Int): Int throws { return clo(); }`),
+so the pending throw surfaces at `__invokeTask`'s return and reaches `drainTask`'s
+try/catch. The promise rejects with the thrown message and the loop thread survives; the
+next task still runs. This mirrors the substrate pool's catch_unwind fate (task completed
+with an error, worker keeps running).
+
+### Close and spawn-after-close
+
+`close()` interrupts the queued (unrun) tasks: each pending task's promise rejects with
+"interrupted" (consistent with the part 19/20 pending-op INTERRUPTED fate), and
+`taskHead` is advanced past the queue. Spawning on a closed reactor rejects with
+"reactor closed", not a hang.
+
+### Pool division (boundary, not merged this part)
+
+Reactor tasks (`spawnTask`) are IO-cooperative, reactor-bound work driven by readiness on
+the poll thread; they must never block the loop (a blocking task stalls every fd on that
+reactor). Blocking/CPU tasks belong on the thread pool: the substrate exec pool
+(native/sync.rs `exec_pool_task`, catch_unwind) and its selfhost model `RtThreadPoolSim`
+(lib.rnx:13983+, with the panicked-flag taskComplete fate), or plain `Thread.spawn`
+workers (@std/sync). The division: reactor = IO-cooperative async work interleaved with
+readiness dispatch; pool = blocking/CPU work on worker threads. The two are not merged
+this part; a consumer picks reactor tasks for IO-completion work and pool tasks for
+blocking work.
+
+A loud guard for loop-blocking tasks is not added this part: the contract is that reactor
+tasks must not block, and a blocking task is detectable as a stalled reactor (the completion
+counter stops advancing while the queue is non-empty), but in-flight misuse detection is
+follow-up.
+
+### Proofs (tests/reactor_spawn.rnx, bounded waits everywhere)
+
+| Test | Scenario | Result |
+| --- | --- | --- |
+| reactorSpawnFifo | three tasks execute in spawn order (seq 1/2/3), each fulfilling its distinct return (11/22/33) | PASS 2.4ms |
+| reactorSpawnIoTaskInterleave | a read-ready fd fires its op (seq 1) before the spawned task runs (seq 2) in the same iteration | PASS 2.4ms |
+| reactorSpawnWakeFromIdle | spawn while idle: eventfd wake runs the task < 50ms (not the 100ms cap) | PASS 17.6ms |
+| reactorSpawnPanicSurvival | throwing closure rejects with its message; loop survives; the next task still runs (return 99) | PASS 2.5ms |
+| reactorSpawnClosePendingInterrupted | a blocking task runs (fulfilled 1); tasks queued behind it reject "interrupted" at close | PASS 120ms |
+| reactorSpawnAfterCloseErr | spawn on a closed reactor rejects "reactor closed" | PASS 0.4ms |
+
+All 6 pass. Bounded waits: done-cells polled with a cap, promises awaited only after the
+cell signals settlement, loop pollWait capped (100ms idle / 0 while tasks queued), joins
+bounded.
+
+Loop audit: the task drain runs one task per iteration; the queue is finite per wake cycle
+and compacts when drained; pollWait is capped; shutdown is checked each iteration. A
+wedged loop test fails loud via the done-cell poll cap, not a suite hang. The throwing
+task's throw is caught by drainTask's try/catch (via __invokeTask), so the loop thread
+never dies on a task panic.
+
+### Census
+
+No new foreign decls (spawnTask uses the existing Thread/Mutex/Promise/closure machinery;
+the eventfd decl landed in part 19). compiler/runtime untouched. RtForeignDecls (io/clock,
+15) and RtSocketForeignDecls (rnx_net_*/rnx_dns_*, 20) unchanged. No pin updates demanded;
+census tests pass within the suite.
+
+Suite: 827 -> 833 (six new tests), all green. reactor filter 76/0, tls 33/0, epoll 15/0.
+
+Files changed: `compiler/selfhost/runtime/lib.rnx` (spawnTask/drainTask/__invokeTask,
+task-queue state on RtReactorState, runLoop task-drain point + zero-timeout-while-queued,
+close task-interrupt), `compiler/selfhost/runtime/tests/reactor_spawn.rnx` (new), README.
+No Rust substrate edits, no futures/scheduler pocket rewrites, no stdlib edits.
