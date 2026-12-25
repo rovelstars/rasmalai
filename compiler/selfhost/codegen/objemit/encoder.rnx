@@ -1,0 +1,1135 @@
+//! Mode B x86-64 byte encoder (REQ-BE-01.4, REQ-BE-05): table-driven
+//! REX/ModRM/SIB/immediate encoders for the 83-form census in PLAN.md
+//! section 2. Every form is byte-identical to gas (cc -c) on the
+//! build VM; anything outside the census is a loud E108 at the call
+//! site, never a guessed byte. Branch forms use the long-form-only
+//! policy (E9 rel32 / 0F 80+cc rel32) so a single pass fixes offsets.
+///
+export const R_AX: Int = 0;
+export const R_CX: Int = 1;
+export const R_DX: Int = 2;
+export const R_BX: Int = 3;
+export const R_SP: Int = 4;
+export const R_BP: Int = 5;
+export const R_SI: Int = 6;
+export const R_DI: Int = 7;
+export const R_8: Int = 8;
+export const R_9: Int = 9;
+export const R_10: Int = 10;
+export const R_11: Int = 11;
+export const R_12: Int = 12;
+export const R_13: Int = 13;
+export const R_14: Int = 14;
+export const R_15: Int = 15;
+
+export const CC_O: Int = 0;
+export const CC_NO: Int = 1;
+export const CC_B: Int = 2;
+export const CC_AE: Int = 3;
+export const CC_E: Int = 4;
+export const CC_NE: Int = 5;
+export const CC_BE: Int = 6;
+export const CC_A: Int = 7;
+export const CC_S: Int = 8;
+export const CC_NS: Int = 9;
+export const CC_P: Int = 10;
+export const CC_NP: Int = 11;
+export const CC_L: Int = 12;
+export const CC_GE: Int = 13;
+export const CC_LE: Int = 14;
+export const CC_G: Int = 15;
+
+export const MEM_BASE: Int = 0;
+export const MEM_DISP8: Int = 1;
+export const MEM_DISP32: Int = 2;
+export const MEM_RIP: Int = 3;
+
+export const RELOC_X86_64_64: Int = 1;
+export const RELOC_X86_64_PC32: Int = 2;
+export const RELOC_X86_64_PLT32: Int = 4;
+
+export const PFX_NONE: Int = 0;
+export const PFX_66: Int = 0x66;
+export const PFX_F2: Int = 0xF2;
+export const PFX_F3: Int = 0xF3;
+
+fn push(t: Array<Int>, b: Int): Void {
+    t.push(b);
+}
+
+fn push8(t: Array<Int>, v: Int): Void {
+    t.push(v & 255);
+}
+
+fn push16(t: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 2 {
+        t.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn push32(t: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 4 {
+        t.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn push64(t: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 8 {
+        t.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn pushZeros(t: Array<Int>, count: Int): Void {
+    let i = 0;
+    while i < count {
+        t.push(0);
+        i = i + 1;
+    }
+}
+
+fn fitsImm8(v: Int): Bool {
+    return v >= -128 && v <= 127;
+}
+
+fn fitsImm32(v: Int): Bool {
+    return v >= -2147483648 && v <= 2147483647;
+}
+
+fn patchRel32(t: Array<Int>, patchOff: Int, targetOff: Int): Void {
+    let disp = targetOff - (patchOff + 4);
+    let i = 0;
+    while i < 4 {
+        t[patchOff + i] = (disp >> (8 * i)) & 255;
+        i = i + 1;
+    }
+}
+
+fn rexForce(t: Array<Int>, w: Bool, r: Bool, b: Bool): Void {
+    let v = 0;
+    if w {
+        v = v + 8;
+    }
+    if r {
+        v = v + 4;
+    }
+    if b {
+        v = v + 1;
+    }
+    t.push(64 + v);
+}
+
+fn rex(t: Array<Int>, w: Bool, r: Bool, b: Bool): Void {
+    let v = 0;
+    if w {
+        v = v + 8;
+    }
+    if r {
+        v = v + 4;
+    }
+    if b {
+        v = v + 1;
+    }
+    if v != 0 {
+        t.push(64 + v);
+    }
+}
+
+fn rexX(t: Array<Int>, w: Bool, r: Bool, x: Bool, b: Bool): Void {
+    let v = 0;
+    if w {
+        v = v + 8;
+    }
+    if r {
+        v = v + 4;
+    }
+    if x {
+        v = v + 2;
+    }
+    if b {
+        v = v + 1;
+    }
+    if v != 0 {
+        t.push(64 + v);
+    }
+}
+
+// Byte registers 4..7 (spl, bpl, sil, dil) require a bare 0x40 REX prefix
+// so they do not decode as ah, ch, dh, bh.
+fn rexByteReg(t: Array<Int>, r: Int): Void {
+    if r >= 4 {
+        rexForce(t, false, false, r >= 8);
+    }
+}
+
+fn modrm(t: Array<Int>, mod: Int, reg: Int, rm: Int): Void {
+    t.push(mod * 64 + (reg & 7) * 8 + (rm & 7));
+}
+
+fn sib(t: Array<Int>, scale: Int, index: Int, base: Int): Void {
+    t.push(scale * 64 + (index & 7) * 8 + (base & 7));
+}
+
+fn memModeForDisp(base: Int, disp: Int): Int {
+    if disp == 0 && (base & 7) != 5 {
+        return MEM_BASE;
+    }
+    if fitsImm8(disp) {
+        return MEM_DISP8;
+    }
+    return MEM_DISP32;
+}
+
+// mode: 0=[base], 1=[base+disp8], 2=[base+disp32], 3=[rip+disp32].
+// rm=100 (rsp/r12) forces SIB; mod=00 rm=101 (rbp/r13) means rip-relative,
+// so [rbp]/[r13] with no displacement is encoded as mod=01 disp8=0.
+fn memOp(t: Array<Int>, reg: Int, base: Int, mode: Int, disp: Int): Void {
+    if mode == MEM_RIP {
+        modrm(t, 0, reg, 5);
+        push32(t, 0);
+        return;
+    }
+    let lowBase = base & 7;
+    let useSib = lowBase == 4;
+    let mod = mode;
+    let d = disp;
+    if mode == MEM_BASE && lowBase == 5 {
+        mod = MEM_DISP8;
+        d = 0;
+    }
+    if useSib {
+        modrm(t, mod, reg, 4);
+        sib(t, 0, 4, lowBase);
+    } else {
+        modrm(t, mod, reg, lowBase);
+    }
+    if mod == MEM_DISP8 {
+        push8(t, d);
+    }
+    if mod == MEM_DISP32 {
+        push32(t, d);
+    }
+}
+
+fn memOpAuto(t: Array<Int>, reg: Int, base: Int, disp: Int): Void {
+    memOp(t, reg, base, memModeForDisp(base, disp), disp);
+}
+
+// Caller must ensure index != R_SP (4); R_12 (12) is valid with REX.X=1.
+fn memOpSib(t: Array<Int>, reg: Int, base: Int, index: Int, scale: Int, disp: Int): Void {
+    let lowBase = base & 7;
+    let mod = memModeForDisp(base, disp);
+    modrm(t, mod, reg, 4);
+    sib(t, scale, index, lowBase);
+    if mod == MEM_DISP8 {
+        push8(t, disp);
+    }
+    if mod == MEM_DISP32 {
+        push32(t, disp);
+    }
+}
+
+fn sseOp2(t: Array<Int>, prefix: Int, op: Int, dst: Int, src: Int): Void {
+    if prefix != PFX_NONE {
+        push(t, prefix);
+    }
+    rex(t, false, dst >= 8, src >= 8);
+    push(t, 0x0F);
+    push(t, op);
+    modrm(t, 3, dst, src);
+}
+
+fn sseOp2Imm(t: Array<Int>, prefix: Int, op: Int, dst: Int, src: Int, imm8: Int): Void {
+    sseOp2(t, prefix, op, dst, src);
+    push8(t, imm8);
+}
+
+fn sseOpMem(t: Array<Int>, prefix: Int, op: Int, reg: Int, base: Int, mode: Int, disp: Int): Void {
+    if prefix != PFX_NONE {
+        push(t, prefix);
+    }
+    rex(t, false, reg >= 8, base >= 8);
+    push(t, 0x0F);
+    push(t, op);
+    memOp(t, reg, base, mode, disp);
+}
+
+fn aluR64R64(t: Array<Int>, op: Int, dst: Int, src: Int): Void {
+    rex(t, true, src >= 8, dst >= 8);
+    push(t, op);
+    modrm(t, 3, src, dst);
+}
+
+fn aluR64Imm(t: Array<Int>, raxOp: Int, ext: Int, dst: Int, imm: Int): Void {
+    if fitsImm8(imm) {
+        rex(t, true, false, dst >= 8);
+        push(t, 0x83);
+        modrm(t, 3, ext, dst);
+        push8(t, imm);
+        return;
+    }
+    rex(t, true, false, dst >= 8);
+    if dst == R_AX {
+        push(t, raxOp);
+        push32(t, imm);
+        return;
+    }
+    push(t, 0x81);
+    modrm(t, 3, ext, dst);
+    push32(t, imm);
+}
+
+// Family 1: GP mov / movabs / movzx / movsx
+
+fn movR64R64(t: Array<Int>, dst: Int, src: Int): Void {
+    aluR64R64(t, 0x89, dst, src);
+}
+
+fn movR32R32(t: Array<Int>, dst: Int, src: Int): Void {
+    rex(t, false, src >= 8, dst >= 8);
+    push(t, 0x89);
+    modrm(t, 3, src, dst);
+}
+
+fn movR64Mem(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    rex(t, true, dst >= 8, base >= 8);
+    push(t, 0x8B);
+    memOp(t, dst, base, mode, disp);
+}
+
+fn movMemR64(t: Array<Int>, base: Int, mode: Int, disp: Int, src: Int): Void {
+    rex(t, true, src >= 8, base >= 8);
+    push(t, 0x89);
+    memOp(t, src, base, mode, disp);
+}
+
+// Returns the disp32 patch offset for R_X86_64_PC32 (addend -4).
+fn movR64Rip(t: Array<Int>, dst: Int): Int {
+    rex(t, true, dst >= 8, false);
+    push(t, 0x8B);
+    modrm(t, 0, dst, 5);
+    let patchOff = t.length();
+    push32(t, 0);
+    return patchOff;
+}
+
+// Returns the disp32 patch offset for R_X86_64_PC32 (addend -4).
+fn movRipR64(t: Array<Int>, src: Int): Int {
+    rex(t, true, src >= 8, false);
+    push(t, 0x89);
+    modrm(t, 0, src, 5);
+    let patchOff = t.length();
+    push32(t, 0);
+    return patchOff;
+}
+
+fn movR32Mem(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    rex(t, false, dst >= 8, base >= 8);
+    push(t, 0x8B);
+    memOp(t, dst, base, mode, disp);
+}
+
+fn movR32MemSib(t: Array<Int>, dst: Int, base: Int, index: Int, scale: Int, disp: Int): Void {
+    rexX(t, false, dst >= 8, index >= 8, base >= 8);
+    push(t, 0x8B);
+    memOpSib(t, dst, base, index, scale, disp);
+}
+
+fn movMemR32(t: Array<Int>, base: Int, mode: Int, disp: Int, src: Int): Void {
+    rex(t, false, src >= 8, base >= 8);
+    push(t, 0x89);
+    memOp(t, src, base, mode, disp);
+}
+
+fn movMemR8(t: Array<Int>, base: Int, mode: Int, disp: Int, src: Int): Void {
+    if src >= 4 || base >= 8 {
+        rexForce(t, false, src >= 8, base >= 8);
+    }
+    push(t, 0x88);
+    memOp(t, src, base, mode, disp);
+}
+
+fn movR32Imm32(t: Array<Int>, dst: Int, imm: Int): Void {
+    rex(t, false, false, dst >= 8);
+    push(t, 0xB8 + (dst & 7));
+    push32(t, imm);
+}
+
+fn movR64Imm32(t: Array<Int>, dst: Int, imm: Int): Void {
+    rex(t, true, false, dst >= 8);
+    push(t, 0xC7);
+    modrm(t, 3, 0, dst);
+    push32(t, imm);
+}
+
+fn movMemImm32(t: Array<Int>, base: Int, mode: Int, disp: Int, imm: Int): Void {
+    rex(t, true, false, base >= 8);
+    push(t, 0xC7);
+    memOp(t, 0, base, mode, disp);
+    push32(t, imm);
+}
+
+fn movMem32Imm32(t: Array<Int>, base: Int, mode: Int, disp: Int, imm: Int): Void {
+    rex(t, false, false, base >= 8);
+    push(t, 0xC7);
+    memOp(t, 0, base, mode, disp);
+    push32(t, imm);
+}
+
+fn movabsR64Imm64(t: Array<Int>, dst: Int, imm: Int): Void {
+    rex(t, true, false, dst >= 8);
+    push(t, 0xB8 + (dst & 7));
+    push64(t, imm);
+}
+
+fn xorR32R32(t: Array<Int>, dst: Int, src: Int): Void {
+    rex(t, false, src >= 8, dst >= 8);
+    push(t, 0x31);
+    modrm(t, 3, src, dst);
+}
+
+fn movR64ImmAuto(t: Array<Int>, dst: Int, imm: Int): Void {
+    if imm == 0 {
+        xorR32R32(t, dst, dst);
+        return;
+    }
+    if imm > 0 && imm <= 4294967295 {
+        movR32Imm32(t, dst, imm);
+        return;
+    }
+    if fitsImm32(imm) {
+        movR64Imm32(t, dst, imm);
+        return;
+    }
+    movabsR64Imm64(t, dst, imm);
+}
+
+fn movzxR32R8(t: Array<Int>, dst: Int, src: Int): Void {
+    if dst >= 8 || src >= 4 {
+        rexForce(t, false, dst >= 8, src >= 8);
+    }
+    push(t, 0x0F);
+    push(t, 0xB6);
+    modrm(t, 3, dst, src);
+}
+
+fn movzxR32Mem8(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    rex(t, false, dst >= 8, base >= 8);
+    push(t, 0x0F);
+    push(t, 0xB6);
+    memOp(t, dst, base, mode, disp);
+}
+
+fn movsxR64R32(t: Array<Int>, dst: Int, src: Int): Void {
+    rex(t, true, dst >= 8, src >= 8);
+    push(t, 0x63);
+    modrm(t, 3, dst, src);
+}
+
+// Family 2: XMM / GPR moves
+
+fn movqXmmR64(t: Array<Int>, dst: Int, src: Int): Void {
+    push(t, PFX_66);
+    rex(t, true, dst >= 8, src >= 8);
+    push(t, 0x0F);
+    push(t, 0x6E);
+    modrm(t, 3, dst, src);
+}
+
+fn movqR64Xmm(t: Array<Int>, dst: Int, src: Int): Void {
+    push(t, PFX_66);
+    rex(t, true, src >= 8, dst >= 8);
+    push(t, 0x0F);
+    push(t, 0x7E);
+    modrm(t, 3, src, dst);
+}
+
+fn movqXmmMem(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    sseOpMem(t, PFX_F3, 0x7E, dst, base, mode, disp);
+}
+
+fn movqMemXmm(t: Array<Int>, base: Int, mode: Int, disp: Int, src: Int): Void {
+    sseOpMem(t, PFX_66, 0xD6, src, base, mode, disp);
+}
+
+fn movqMemR64(t: Array<Int>, base: Int, mode: Int, disp: Int, src: Int): Void {
+    movMemR64(t, base, mode, disp, src);
+}
+
+fn movdXmmR32(t: Array<Int>, dst: Int, src: Int): Void {
+    push(t, PFX_66);
+    rex(t, false, dst >= 8, src >= 8);
+    push(t, 0x0F);
+    push(t, 0x6E);
+    modrm(t, 3, dst, src);
+}
+
+fn movdR32Xmm(t: Array<Int>, dst: Int, src: Int): Void {
+    push(t, PFX_66);
+    rex(t, false, src >= 8, dst >= 8);
+    push(t, 0x0F);
+    push(t, 0x7E);
+    modrm(t, 3, src, dst);
+}
+
+fn movsdXmmMem(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    sseOpMem(t, PFX_F2, 0x10, dst, base, mode, disp);
+}
+
+fn movsdXmmXmm(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F2, 0x10, dst, src);
+}
+
+fn movsdMemXmm(t: Array<Int>, base: Int, mode: Int, disp: Int, src: Int): Void {
+    sseOpMem(t, PFX_F2, 0x11, src, base, mode, disp);
+}
+
+fn movssXmmMem(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    sseOpMem(t, PFX_F3, 0x10, dst, base, mode, disp);
+}
+
+fn movssXmmXmm(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F3, 0x10, dst, src);
+}
+
+fn movssMemXmm(t: Array<Int>, base: Int, mode: Int, disp: Int, src: Int): Void {
+    sseOpMem(t, PFX_F3, 0x11, src, base, mode, disp);
+}
+
+fn movapsXmmXmm(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x28, dst, src);
+}
+
+fn movlhpsXmmXmm(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x16, dst, src);
+}
+
+fn movhpdXmmMem(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    sseOpMem(t, PFX_66, 0x16, dst, base, mode, disp);
+}
+
+fn pextrqR64XmmImm8(t: Array<Int>, dst: Int, src: Int, imm8: Int): Void {
+    push(t, PFX_66);
+    rex(t, true, src >= 8, dst >= 8);
+    push(t, 0x0F);
+    push(t, 0x3A);
+    push(t, 0x16);
+    modrm(t, 3, src, dst);
+    push8(t, imm8);
+}
+
+fn pextrdR32XmmImm8(t: Array<Int>, dst: Int, src: Int, imm8: Int): Void {
+    push(t, PFX_66);
+    rex(t, false, src >= 8, dst >= 8);
+    push(t, 0x0F);
+    push(t, 0x3A);
+    push(t, 0x16);
+    modrm(t, 3, src, dst);
+    push8(t, imm8);
+}
+
+// Family 3: lea
+
+// Returns the disp32 patch offset for R_X86_64_PC32 (addend -4).
+fn leaRip(t: Array<Int>, dst: Int): Int {
+    rex(t, true, dst >= 8, false);
+    push(t, 0x8D);
+    modrm(t, 0, dst, 5);
+    let patchOff = t.length();
+    push32(t, 0);
+    return patchOff;
+}
+
+fn leaR64Mem(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    rex(t, true, dst >= 8, base >= 8);
+    push(t, 0x8D);
+    memOp(t, dst, base, mode, disp);
+}
+
+fn leaR64MemAuto(t: Array<Int>, dst: Int, base: Int, disp: Int): Void {
+    leaR64Mem(t, dst, base, memModeForDisp(base, disp), disp);
+}
+
+// Family 4: Integer ALU
+
+fn addR64R64(t: Array<Int>, dst: Int, src: Int): Void {
+    aluR64R64(t, 0x01, dst, src);
+}
+
+fn subR64R64(t: Array<Int>, dst: Int, src: Int): Void {
+    aluR64R64(t, 0x29, dst, src);
+}
+
+fn andR64R64(t: Array<Int>, dst: Int, src: Int): Void {
+    aluR64R64(t, 0x21, dst, src);
+}
+
+fn orR64R64(t: Array<Int>, dst: Int, src: Int): Void {
+    aluR64R64(t, 0x09, dst, src);
+}
+
+fn xorR64R64(t: Array<Int>, dst: Int, src: Int): Void {
+    aluR64R64(t, 0x31, dst, src);
+}
+
+fn cmpR64R64(t: Array<Int>, lhs: Int, rhs: Int): Void {
+    aluR64R64(t, 0x39, lhs, rhs);
+}
+
+fn testR64R64(t: Array<Int>, lhs: Int, rhs: Int): Void {
+    aluR64R64(t, 0x85, lhs, rhs);
+}
+
+fn addR64Imm(t: Array<Int>, dst: Int, imm: Int): Void {
+    aluR64Imm(t, 0x05, 0, dst, imm);
+}
+
+fn orR64Imm(t: Array<Int>, dst: Int, imm: Int): Void {
+    aluR64Imm(t, 0x0D, 1, dst, imm);
+}
+
+fn andR64Imm(t: Array<Int>, dst: Int, imm: Int): Void {
+    aluR64Imm(t, 0x25, 4, dst, imm);
+}
+
+fn subR64Imm(t: Array<Int>, dst: Int, imm: Int): Void {
+    aluR64Imm(t, 0x2D, 5, dst, imm);
+}
+
+fn xorR64Imm(t: Array<Int>, dst: Int, imm: Int): Void {
+    aluR64Imm(t, 0x35, 6, dst, imm);
+}
+
+fn cmpR64Imm(t: Array<Int>, dst: Int, imm: Int): Void {
+    aluR64Imm(t, 0x3D, 7, dst, imm);
+}
+
+fn testR64Imm(t: Array<Int>, dst: Int, imm: Int): Void {
+    rex(t, true, false, dst >= 8);
+    if dst == R_AX {
+        push(t, 0xA9);
+        push32(t, imm);
+        return;
+    }
+    push(t, 0xF7);
+    modrm(t, 3, 0, dst);
+    push32(t, imm);
+}
+
+fn testR8Imm8(t: Array<Int>, dst: Int, imm8: Int): Void {
+    rexByteReg(t, dst);
+    push(t, 0xF6);
+    modrm(t, 3, 0, dst);
+    push8(t, imm8);
+}
+
+fn andR32Imm(t: Array<Int>, dst: Int, imm: Int): Void {
+    if fitsImm8(imm) {
+        rex(t, false, false, dst >= 8);
+        push(t, 0x83);
+        modrm(t, 3, 4, dst);
+        push8(t, imm);
+        return;
+    }
+    rex(t, false, false, dst >= 8);
+    if dst == R_AX {
+        push(t, 0x25);
+        push32(t, imm);
+        return;
+    }
+    push(t, 0x81);
+    modrm(t, 3, 4, dst);
+    push32(t, imm);
+}
+
+fn cmpR64Mem(t: Array<Int>, lhs: Int, base: Int, mode: Int, disp: Int): Void {
+    rex(t, true, lhs >= 8, base >= 8);
+    push(t, 0x3B);
+    memOp(t, lhs, base, mode, disp);
+}
+
+fn imulR64R64(t: Array<Int>, dst: Int, src: Int): Void {
+    rex(t, true, dst >= 8, src >= 8);
+    push(t, 0x0F);
+    push(t, 0xAF);
+    modrm(t, 3, dst, src);
+}
+
+fn mulR64(t: Array<Int>, src: Int): Void {
+    rex(t, true, false, src >= 8);
+    push(t, 0xF7);
+    modrm(t, 3, 4, src);
+}
+
+fn divR64(t: Array<Int>, src: Int): Void {
+    rex(t, true, false, src >= 8);
+    push(t, 0xF7);
+    modrm(t, 3, 6, src);
+}
+
+fn idivR64(t: Array<Int>, src: Int): Void {
+    rex(t, true, false, src >= 8);
+    push(t, 0xF7);
+    modrm(t, 3, 7, src);
+}
+
+fn idivMem32(t: Array<Int>, base: Int, mode: Int, disp: Int): Void {
+    rex(t, false, false, base >= 8);
+    push(t, 0xF7);
+    memOp(t, 7, base, mode, disp);
+}
+
+fn negR64(t: Array<Int>, dst: Int): Void {
+    rex(t, true, false, dst >= 8);
+    push(t, 0xF7);
+    modrm(t, 3, 3, dst);
+}
+
+fn shlR64Imm8(t: Array<Int>, dst: Int, imm8: Int): Void {
+    rex(t, true, false, dst >= 8);
+    if imm8 == 1 {
+        push(t, 0xD1);
+        modrm(t, 3, 4, dst);
+        return;
+    }
+    push(t, 0xC1);
+    modrm(t, 3, 4, dst);
+    push8(t, imm8);
+}
+
+fn shrR64Imm8(t: Array<Int>, dst: Int, imm8: Int): Void {
+    rex(t, true, false, dst >= 8);
+    if imm8 == 1 {
+        push(t, 0xD1);
+        modrm(t, 3, 5, dst);
+        return;
+    }
+    push(t, 0xC1);
+    modrm(t, 3, 5, dst);
+    push8(t, imm8);
+}
+
+fn sarR64Imm8(t: Array<Int>, dst: Int, imm8: Int): Void {
+    rex(t, true, false, dst >= 8);
+    if imm8 == 1 {
+        push(t, 0xD1);
+        modrm(t, 3, 7, dst);
+        return;
+    }
+    push(t, 0xC1);
+    modrm(t, 3, 7, dst);
+    push8(t, imm8);
+}
+
+fn shlR64Cl(t: Array<Int>, dst: Int): Void {
+    rex(t, true, false, dst >= 8);
+    push(t, 0xD3);
+    modrm(t, 3, 4, dst);
+}
+
+fn shrR64Cl(t: Array<Int>, dst: Int): Void {
+    rex(t, true, false, dst >= 8);
+    push(t, 0xD3);
+    modrm(t, 3, 5, dst);
+}
+
+fn sarR64Cl(t: Array<Int>, dst: Int): Void {
+    rex(t, true, false, dst >= 8);
+    push(t, 0xD3);
+    modrm(t, 3, 7, dst);
+}
+
+fn cqo(t: Array<Int>): Void {
+    rex(t, true, false, false);
+    push(t, 0x99);
+}
+
+fn cdq(t: Array<Int>): Void {
+    push(t, 0x99);
+}
+
+fn btsR64Imm8(t: Array<Int>, dst: Int, imm8: Int): Void {
+    rex(t, true, false, dst >= 8);
+    push(t, 0x0F);
+    push(t, 0xBA);
+    modrm(t, 3, 5, dst);
+    push8(t, imm8);
+}
+
+// Family 5: Stack / control transfer (long-form-only policy for branches)
+
+fn pushR64(t: Array<Int>, reg: Int): Void {
+    rex(t, false, false, reg >= 8);
+    push(t, 0x50 + (reg & 7));
+}
+
+fn pushImm8(t: Array<Int>, imm8: Int): Void {
+    push(t, 0x6A);
+    push8(t, imm8);
+}
+
+fn pushImm32(t: Array<Int>, imm32: Int): Void {
+    push(t, 0x68);
+    push32(t, imm32);
+}
+
+fn pushImm(t: Array<Int>, imm: Int): Void {
+    if fitsImm8(imm) {
+        pushImm8(t, imm);
+        return;
+    }
+    pushImm32(t, imm);
+}
+
+fn popR64(t: Array<Int>, reg: Int): Void {
+    rex(t, false, false, reg >= 8);
+    push(t, 0x58 + (reg & 7));
+}
+
+fn nop(t: Array<Int>): Void {
+    push(t, 0x90);
+}
+
+fn leave(t: Array<Int>): Void {
+    push(t, 0xC9);
+}
+
+fn ret(t: Array<Int>): Void {
+    push(t, 0xC3);
+}
+
+fn ud2(t: Array<Int>): Void {
+    push(t, 0x0F);
+    push(t, 0x0B);
+}
+
+// Returns the rel32 patch offset for local patching or R_X86_64_PLT32 (addend -4).
+fn callRel32(t: Array<Int>): Int {
+    push(t, 0xE8);
+    let patchOff = t.length();
+    push32(t, 0);
+    return patchOff;
+}
+
+fn callPlt32(t: Array<Int>): Int {
+    return callRel32(t);
+}
+
+// Long-form-only policy: always emit E9 rel32 (5 bytes) so label offsets
+// stay fixed in a single pass without relaxation.
+fn jmpRel32(t: Array<Int>): Int {
+    push(t, 0xE9);
+    let patchOff = t.length();
+    push32(t, 0);
+    return patchOff;
+}
+
+fn jmpPlt32(t: Array<Int>): Int {
+    return jmpRel32(t);
+}
+
+fn jmpRel32Disp(t: Array<Int>, disp: Int): Void {
+    push(t, 0xE9);
+    push32(t, disp);
+}
+
+fn jmpRel8Disp(t: Array<Int>, disp: Int): Void {
+    push(t, 0xEB);
+    push8(t, disp);
+}
+
+// Family 6: Conditional jumps (long-form-only policy)
+
+fn jccRel32(t: Array<Int>, cond: Int): Int {
+    push(t, 0x0F);
+    push(t, 0x80 + (cond & 15));
+    let patchOff = t.length();
+    push32(t, 0);
+    return patchOff;
+}
+
+fn jccRel32Disp(t: Array<Int>, cond: Int, disp: Int): Void {
+    push(t, 0x0F);
+    push(t, 0x80 + (cond & 15));
+    push32(t, disp);
+}
+
+fn jccRel8Disp(t: Array<Int>, cond: Int, disp: Int): Void {
+    push(t, 0x70 + (cond & 15));
+    push8(t, disp);
+}
+
+fn jeRel32(t: Array<Int>): Int {
+    return jccRel32(t, CC_E);
+}
+
+fn jneRel32(t: Array<Int>): Int {
+    return jccRel32(t, CC_NE);
+}
+
+fn jbRel32(t: Array<Int>): Int {
+    return jccRel32(t, CC_B);
+}
+
+fn jbeRel32(t: Array<Int>): Int {
+    return jccRel32(t, CC_BE);
+}
+
+fn jaeRel32(t: Array<Int>): Int {
+    return jccRel32(t, CC_AE);
+}
+
+fn jsRel32(t: Array<Int>): Int {
+    return jccRel32(t, CC_S);
+}
+
+fn jpRel32(t: Array<Int>): Int {
+    return jccRel32(t, CC_P);
+}
+
+fn jlRel32(t: Array<Int>): Int {
+    return jccRel32(t, CC_L);
+}
+
+fn jleRel32(t: Array<Int>): Int {
+    return jccRel32(t, CC_LE);
+}
+
+// Family 7: setcc
+
+fn setccR8(t: Array<Int>, cond: Int, dst: Int): Void {
+    rexByteReg(t, dst);
+    push(t, 0x0F);
+    push(t, 0x90 + (cond & 15));
+    modrm(t, 3, 0, dst);
+}
+
+fn setccAl(t: Array<Int>, cond: Int): Void {
+    setccR8(t, cond, R_AX);
+}
+
+fn setccMem8(t: Array<Int>, cond: Int, base: Int, mode: Int, disp: Int): Void {
+    rex(t, false, false, base >= 8);
+    push(t, 0x0F);
+    push(t, 0x90 + (cond & 15));
+    memOp(t, 0, base, mode, disp);
+}
+
+fn seteR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_E, dst);
+}
+
+fn setneR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_NE, dst);
+}
+
+fn setbR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_B, dst);
+}
+
+fn setbeR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_BE, dst);
+}
+
+fn setaR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_A, dst);
+}
+
+fn setaeR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_AE, dst);
+}
+
+fn setlR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_L, dst);
+}
+
+fn setleR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_LE, dst);
+}
+
+fn setgR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_G, dst);
+}
+
+fn setgeR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_GE, dst);
+}
+
+fn setpR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_P, dst);
+}
+
+fn setnpR8(t: Array<Int>, dst: Int): Void {
+    setccR8(t, CC_NP, dst);
+}
+
+// Family 8: Scalar float
+
+fn addss(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F3, 0x58, dst, src);
+}
+
+fn subss(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F3, 0x5C, dst, src);
+}
+
+fn mulss(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F3, 0x59, dst, src);
+}
+
+fn divss(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F3, 0x5E, dst, src);
+}
+
+fn addsd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F2, 0x58, dst, src);
+}
+
+fn subsd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F2, 0x5C, dst, src);
+}
+
+fn mulsd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F2, 0x59, dst, src);
+}
+
+fn divsd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F2, 0x5E, dst, src);
+}
+
+fn cvtss2sd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F3, 0x5A, dst, src);
+}
+
+fn cvtsd2ss(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_F2, 0x5A, dst, src);
+}
+
+fn cvtsi2sdR64(t: Array<Int>, dst: Int, src: Int): Void {
+    push(t, PFX_F2);
+    rex(t, true, dst >= 8, src >= 8);
+    push(t, 0x0F);
+    push(t, 0x2A);
+    modrm(t, 3, dst, src);
+}
+
+fn cvtsi2sdMem64(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    push(t, PFX_F2);
+    rex(t, true, dst >= 8, base >= 8);
+    push(t, 0x0F);
+    push(t, 0x2A);
+    memOp(t, dst, base, mode, disp);
+}
+
+fn cvtsi2ssR64(t: Array<Int>, dst: Int, src: Int): Void {
+    push(t, PFX_F3);
+    rex(t, true, dst >= 8, src >= 8);
+    push(t, 0x0F);
+    push(t, 0x2A);
+    modrm(t, 3, dst, src);
+}
+
+fn cvtsi2ssMem64(t: Array<Int>, dst: Int, base: Int, mode: Int, disp: Int): Void {
+    push(t, PFX_F3);
+    rex(t, true, dst >= 8, base >= 8);
+    push(t, 0x0F);
+    push(t, 0x2A);
+    memOp(t, dst, base, mode, disp);
+}
+
+fn cvttsd2siR64(t: Array<Int>, dst: Int, src: Int): Void {
+    push(t, PFX_F2);
+    rex(t, true, dst >= 8, src >= 8);
+    push(t, 0x0F);
+    push(t, 0x2C);
+    modrm(t, 3, dst, src);
+}
+
+fn ucomisd(t: Array<Int>, lhs: Int, rhs: Int): Void {
+    sseOp2(t, PFX_66, 0x2E, lhs, rhs);
+}
+
+fn ucomiss(t: Array<Int>, lhs: Int, rhs: Int): Void {
+    sseOp2(t, PFX_NONE, 0x2E, lhs, rhs);
+}
+
+// Family 9: SSE vector
+
+fn andps(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x54, dst, src);
+}
+
+fn andnps(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x55, dst, src);
+}
+
+fn orps(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x56, dst, src);
+}
+
+fn xorps(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x57, dst, src);
+}
+
+fn xorpd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_66, 0x57, dst, src);
+}
+
+fn addps(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x58, dst, src);
+}
+
+fn subps(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x5C, dst, src);
+}
+
+fn mulps(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x59, dst, src);
+}
+
+fn divps(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x5E, dst, src);
+}
+
+fn sqrtps(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_NONE, 0x51, dst, src);
+}
+
+fn shufps(t: Array<Int>, dst: Int, src: Int, imm8: Int): Void {
+    sseOp2Imm(t, PFX_NONE, 0xC6, dst, src, imm8);
+}
+
+fn cmpps(t: Array<Int>, dst: Int, src: Int, imm8: Int): Void {
+    sseOp2Imm(t, PFX_NONE, 0xC2, dst, src, imm8);
+}
+
+fn pcmpeqd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_66, 0x76, dst, src);
+}
+
+// Standard 2-operand SSE2 form; emit.rnx:2459,2466 uses 3-operand syntax.
+fn pcmpgtd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_66, 0x66, dst, src);
+}
+
+fn paddd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_66, 0xFE, dst, src);
+}
+
+fn psubd(t: Array<Int>, dst: Int, src: Int): Void {
+    sseOp2(t, PFX_66, 0xFA, dst, src);
+}
+
+fn pmulld(t: Array<Int>, dst: Int, src: Int): Void {
+    push(t, PFX_66);
+    rex(t, false, dst >= 8, src >= 8);
+    push(t, 0x0F);
+    push(t, 0x38);
+    push(t, 0x40);
+    modrm(t, 3, dst, src);
+}

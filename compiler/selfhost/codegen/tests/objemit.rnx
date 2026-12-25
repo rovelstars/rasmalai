@@ -1,0 +1,987 @@
+//! Mode B B1 objemit goldens: every encoder form byte-identical to
+//! gas (cc -c) on the build VM (evidence2.md families a-e plus the
+//! PLAN.md section 2 census forms gas-checked in the B1 proof), and
+//! ElfObjectBuilder structure assertions. Import shape mirrors
+//! aarch64/abi.rnx: plain fns/classes imported by name, consts
+//! imported by name. No codegen/lib.rnx registration (aarch64
+//! precedent: subdir imported directly, not re-exported).
+import {
+    R_AX, R_CX, R_DX, R_BX, R_SP, R_BP, R_SI, R_DI,
+    R_8, R_9, R_10, R_11, R_12, R_13, R_14, R_15,
+    CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A,
+    CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G,
+    MEM_BASE, MEM_DISP8, MEM_DISP32, MEM_RIP,
+    RELOC_X86_64_64, RELOC_X86_64_PC32, RELOC_X86_64_PLT32,
+    pushR64, popR64, nop, leave, ret, ud2,
+    movR64R64, movR32R32, movR64Mem, movMemR64, movR64Rip, movRipR64,
+    movR32Mem, movR32MemSib, movMemR32, movMemR8,
+    movR32Imm32, movR64Imm32, movMemImm32, movMem32Imm32,
+    movabsR64Imm64, movR64ImmAuto, movzxR32R8, movzxR32Mem8,
+    movsxR64R32, movqXmmR64, movqR64Xmm, movqXmmMem, movqMemXmm,
+    movqMemR64, movdXmmR32, movdR32Xmm, movsdXmmMem, movsdXmmXmm,
+    movsdMemXmm, movssXmmMem, movssXmmXmm, movssMemXmm,
+    movapsXmmXmm, movlhpsXmmXmm, movhpdXmmMem,
+    pextrqR64XmmImm8, pextrdR32XmmImm8,
+    leaRip, leaR64Mem, leaR64MemAuto,
+    addR64R64, subR64R64, andR64R64, orR64R64, xorR64R64,
+    cmpR64R64, testR64R64, xorR32R32,
+    addR64Imm, orR64Imm, andR64Imm, subR64Imm, xorR64Imm, cmpR64Imm,
+    testR64Imm, testR8Imm8, andR32Imm, cmpR64Mem,
+    imulR64R64, mulR64, divR64, idivR64, idivMem32, negR64,
+    shlR64Imm8, shrR64Imm8, sarR64Imm8, shlR64Cl, shrR64Cl, sarR64Cl,
+    cqo, cdq, btsR64Imm8,
+    pushImm8, pushImm32, pushImm, callRel32, callPlt32,
+    jmpRel32, jmpPlt32, jmpRel32Disp, jmpRel8Disp,
+    jccRel32, jccRel32Disp, jccRel8Disp,
+    jeRel32, jneRel32, jbRel32, jbeRel32, jaeRel32, jsRel32,
+    jpRel32, jlRel32, jleRel32,
+    setccR8, setccAl, setccMem8,
+    seteR8, setneR8, setbR8, setbeR8, setaR8, setaeR8,
+    setlR8, setleR8, setgR8, setgeR8, setpR8, setnpR8,
+    addss, subss, mulss, divss, addsd, subsd, mulsd, divsd,
+    cvtss2sd, cvtsd2ss, cvtsi2sdR64, cvtsi2sdMem64,
+    cvtsi2ssR64, cvtsi2ssMem64, cvttsd2siR64,
+    ucomisd, ucomiss,
+    andps, andnps, orps, xorps, xorpd, addps, mulps, subps, divps,
+    sqrtps, shufps, cmpps, pcmpeqd, pcmpgtd, paddd, psubd, pmulld,
+    patchRel32
+} from "../objemit/encoder";
+import {
+    ElfObjectBuilder, ObjectImage, ObjectBuildResult,
+    R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
+    SHT_NULL, SHT_PROGBITS, SHT_SYMTAB, SHT_NOBITS, SHT_RELA,
+    STT_NOTYPE, STT_FUNC, STT_SECTION, STB_LOCAL, STB_GLOBAL
+} from "../objemit/object";
+import { ByteBuffer } from "@std/bytes";
+
+fn bytesEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn check(label: String, got: Array<Int>, want: Array<Int>): Void {
+    assert(bytesEq(got, want), label + ": got " + got.length().toString() + " bytes, want " + want.length().toString());
+}
+
+fn containsText(haystack: String, needle: String): Bool {
+    let n = haystack.length();
+    let m = needle.length();
+    let i = 0;
+    while i + m <= n {
+        if haystack.slice(i, i + m) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bbEq(a: ByteBuffer, b: ByteBuffer): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a.readUInt8(i) != b.readUInt8(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+test fn objemitFamAGoldens() {
+    let t: Array<Int> = [];
+    pushR64(t, R_BP);
+    check("push rbp", t, [0x55]);
+    t = [];
+    movR64R64(t, R_BP, R_SP);
+    check("mov rbp, rsp", t, [0x48, 0x89, 0xe5]);
+    t = [];
+    pushR64(t, R_12);
+    check("push r12", t, [0x41, 0x54]);
+    t = [];
+    pushR64(t, R_13);
+    check("push r13", t, [0x41, 0x55]);
+    t = [];
+    movR32Imm32(t, R_AX, 7);
+    check("mov eax, 7", t, [0xb8, 0x07, 0x00, 0x00, 0x00]);
+    t = [];
+    movR32Imm32(t, R_11, 9);
+    check("mov r11d, 9", t, [0x41, 0xbb, 0x09, 0x00, 0x00, 0x00]);
+    t = [];
+    movR64Imm32(t, R_AX, 123456789);
+    check("mov rax, 123456789", t, [0x48, 0xc7, 0xc0, 0x15, 0xcd, 0x5b, 0x07]);
+    t = [];
+    movR64Imm32(t, R_11, 987654321);
+    check("mov r11, 987654321", t, [0x49, 0xc7, 0xc3, 0xb1, 0x68, 0xde, 0x3a]);
+    t = [];
+    movabsR64Imm64(t, R_10, 0x1122334455667788);
+    check("movabs r10, imm64", t, [0x49, 0xba, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    t = [];
+    addR64Imm(t, R_AX, 1);
+    check("add rax, 1", t, [0x48, 0x83, 0xc0, 0x01]);
+    t = [];
+    addR64Imm(t, R_AX, 0x7fffffff);
+    check("add rax, 0x7fffffff", t, [0x48, 0x05, 0xff, 0xff, 0xff, 0x7f]);
+    t = [];
+    subR64Imm(t, R_AX, 2);
+    check("sub rax, 2", t, [0x48, 0x83, 0xe8, 0x02]);
+    t = [];
+    subR64Imm(t, R_AX, 0x12345678);
+    check("sub rax, 0x12345678", t, [0x48, 0x2d, 0x78, 0x56, 0x34, 0x12]);
+    t = [];
+    cmpR64Imm(t, R_AX, 3);
+    check("cmp rax, 3", t, [0x48, 0x83, 0xf8, 0x03]);
+    t = [];
+    cmpR64Imm(t, R_AX, 0x77777777);
+    check("cmp rax, 0x77777777", t, [0x48, 0x3d, 0x77, 0x77, 0x77, 0x77]);
+    t = [];
+    testR64R64(t, R_AX, R_AX);
+    check("test rax, rax", t, [0x48, 0x85, 0xc0]);
+    t = [];
+    testR64Imm(t, R_AX, 0xff);
+    check("test rax, 0xff", t, [0x48, 0xa9, 0xff, 0x00, 0x00, 0x00]);
+    t = [];
+    andR64Imm(t, R_AX, 0xf0);
+    check("and rax, 0xf0", t, [0x48, 0x25, 0xf0, 0x00, 0x00, 0x00]);
+    t = [];
+    orR64Imm(t, R_AX, 0xf);
+    check("or rax, 0xf", t, [0x48, 0x83, 0xc8, 0x0f]);
+    t = [];
+    xorR64Imm(t, R_AX, 0xaa);
+    check("xor rax, 0xaa", t, [0x48, 0x35, 0xaa, 0x00, 0x00, 0x00]);
+    t = [];
+    andR64R64(t, R_11, R_AX);
+    check("and r11, rax", t, [0x49, 0x21, 0xc3]);
+    t = [];
+    xorR64R64(t, R_11, R_11);
+    check("xor r11, r11", t, [0x4d, 0x31, 0xdb]);
+    t = [];
+    movR64Mem(t, R_AX, R_BP, MEM_DISP8, -8);
+    check("mov rax, [rbp-8]", t, [0x48, 0x8b, 0x45, 0xf8]);
+    t = [];
+    movR64Mem(t, R_AX, R_BP, MEM_DISP8, -16);
+    check("mov rax, [rbp-16]", t, [0x48, 0x8b, 0x45, 0xf0]);
+    t = [];
+    movMemR64(t, R_BP, MEM_DISP8, -8, R_AX);
+    check("mov [rbp-8], rax", t, [0x48, 0x89, 0x45, 0xf8]);
+    t = [];
+    movMemR64(t, R_BP, MEM_DISP8, -16, R_11);
+    check("mov [rbp-16], r11", t, [0x4c, 0x89, 0x5d, 0xf0]);
+    t = [];
+    movR64Mem(t, R_AX, R_SP, MEM_DISP8, 8);
+    check("mov rax, [rsp+8]", t, [0x48, 0x8b, 0x44, 0x24, 0x08]);
+    t = [];
+    movR64Mem(t, R_AX, R_SP, MEM_BASE, 0);
+    check("mov rax, [rsp]", t, [0x48, 0x8b, 0x04, 0x24]);
+    t = [];
+    movMemR64(t, R_SP, MEM_DISP8, 8, R_AX);
+    check("mov [rsp+8], rax", t, [0x48, 0x89, 0x44, 0x24, 0x08]);
+    t = [];
+    movMemR64(t, R_SP, MEM_BASE, 0, R_11);
+    check("mov [rsp], r11", t, [0x4c, 0x89, 0x1c, 0x24]);
+    t = [];
+    movR64Mem(t, R_AX, R_12, MEM_BASE, 0);
+    check("mov rax, [r12]", t, [0x49, 0x8b, 0x04, 0x24]);
+    t = [];
+    movR64Mem(t, R_AX, R_13, MEM_DISP8, -8);
+    check("mov rax, [r13-8]", t, [0x49, 0x8b, 0x45, 0xf8]);
+    t = [];
+    movMemR64(t, R_12, MEM_DISP8, 16, R_AX);
+    check("mov [r12+16], rax", t, [0x49, 0x89, 0x44, 0x24, 0x10]);
+    t = [];
+    leave(t);
+    check("leave", t, [0xc9]);
+    t = [];
+    ret(t);
+    check("ret", t, [0xc3]);
+}
+
+test fn objemitFamBGoldens() {
+    let t: Array<Int> = [];
+    pushImm8(t, 5);
+    check("push 5", t, [0x6a, 0x05]);
+    t = [];
+    pushImm32(t, 0x1234);
+    check("push 0x1234", t, [0x68, 0x34, 0x12, 0x00, 0x00]);
+    t = [];
+    pushImm(t, 5);
+    check("pushImm 5", t, [0x6a, 0x05]);
+    t = [];
+    pushImm(t, 0x1234);
+    check("pushImm 0x1234", t, [0x68, 0x34, 0x12, 0x00, 0x00]);
+    t = [];
+    popR64(t, R_AX);
+    check("pop rax", t, [0x58]);
+    t = [];
+    popR64(t, R_11);
+    check("pop r11", t, [0x41, 0x5b]);
+    t = [];
+    nop(t);
+    check("nop", t, [0x90]);
+    t = [];
+    let p1 = callRel32(t);
+    check("callRel32", t, [0xe8, 0x00, 0x00, 0x00, 0x00]);
+    assert(p1 == 1, "callRel32 patchOff");
+    t = [];
+    let p2 = callPlt32(t);
+    check("callPlt32", t, [0xe8, 0x00, 0x00, 0x00, 0x00]);
+    assert(p2 == 1, "callPlt32 patchOff");
+    t = [];
+    let p3 = jmpRel32(t);
+    check("jmpRel32", t, [0xe9, 0x00, 0x00, 0x00, 0x00]);
+    assert(p3 == 1, "jmpRel32 patchOff");
+    t = [];
+    let p4 = jmpPlt32(t);
+    check("jmpPlt32", t, [0xe9, 0x00, 0x00, 0x00, 0x00]);
+    assert(p4 == 1, "jmpPlt32 patchOff");
+    t = [];
+    jmpRel32Disp(t, 208);
+    check("jmpRel32Disp 208", t, [0xe9, 0xd0, 0x00, 0x00, 0x00]);
+    t = [];
+    jmpRel8Disp(t, 0);
+    check("jmpRel8Disp 0", t, [0xeb, 0x00]);
+    t = [];
+    jccRel32Disp(t, CC_NE, -217);
+    check("jccRel32Disp jne -217", t, [0x0f, 0x85, 0x27, 0xff, 0xff, 0xff]);
+    t = [];
+    jccRel8Disp(t, CC_E, 9);
+    check("jccRel8Disp je 9", t, [0x74, 0x09]);
+    t = [];
+    movR32Imm32(t, R_SI, 3);
+    check("mov esi, 3", t, [0xbe, 0x03, 0x00, 0x00, 0x00]);
+    t = [];
+    subR64Imm(t, R_SP, 32);
+    check("sub rsp, 32", t, [0x48, 0x83, 0xec, 0x20]);
+    t = [];
+    movR64Imm32(t, R_DI, 100);
+    check("mov rdi, 100", t, [0x48, 0xc7, 0xc7, 0x64, 0x00, 0x00, 0x00]);
+    t = [];
+    cmpR64Imm(t, R_AX, 0);
+    check("cmp rax, 0", t, [0x48, 0x83, 0xf8, 0x00]);
+    t = [];
+    ud2(t);
+    check("ud2", t, [0x0f, 0x0b]);
+    // patchRel32 mutates in place: jmpRel32 then patch to 0 gives disp -5
+    let u: Array<Int> = [];
+    let up = jmpRel32(u);
+    patchRel32(u, up, 0);
+    check("jmp patched to 0", u, [0xe9, 0xfb, 0xff, 0xff, 0xff]);
+}
+
+test fn objemitSetccGoldens() {
+    let t: Array<Int> = [];
+    seteR8(t, R_AX);
+    check("sete al", t, [0x0f, 0x94, 0xc0]);
+    t = [];
+    setneR8(t, R_AX);
+    check("setne al", t, [0x0f, 0x95, 0xc0]);
+    t = [];
+    setbR8(t, R_AX);
+    check("setb al", t, [0x0f, 0x92, 0xc0]);
+    t = [];
+    setbeR8(t, R_AX);
+    check("setbe al", t, [0x0f, 0x96, 0xc0]);
+    t = [];
+    setaR8(t, R_AX);
+    check("seta al", t, [0x0f, 0x97, 0xc0]);
+    t = [];
+    setaeR8(t, R_AX);
+    check("setae al", t, [0x0f, 0x93, 0xc0]);
+    t = [];
+    setlR8(t, R_AX);
+    check("setl al", t, [0x0f, 0x9c, 0xc0]);
+    t = [];
+    setleR8(t, R_AX);
+    check("setle al", t, [0x0f, 0x9e, 0xc0]);
+    t = [];
+    setgR8(t, R_AX);
+    check("setg al", t, [0x0f, 0x9f, 0xc0]);
+    t = [];
+    setgeR8(t, R_AX);
+    check("setge al", t, [0x0f, 0x9d, 0xc0]);
+    t = [];
+    setpR8(t, R_AX);
+    check("setp al", t, [0x0f, 0x9a, 0xc0]);
+    t = [];
+    setnpR8(t, R_AX);
+    check("setnp al", t, [0x0f, 0x9b, 0xc0]);
+    t = [];
+    setccAl(t, CC_E);
+    check("setccAl e", t, [0x0f, 0x94, 0xc0]);
+    t = [];
+    setccR8(t, CC_G, R_15);
+    check("setccR8 g r15", t, [0x41, 0x0f, 0x9f, 0xc7]);
+    t = [];
+    setccMem8(t, CC_E, R_BP, MEM_DISP8, -8);
+    check("sete [rbp-8]", t, [0x0f, 0x94, 0x45, 0xf8]);
+    t = [];
+    setccMem8(t, CC_NE, R_BP, MEM_DISP8, -16);
+    check("setne [rbp-16]", t, [0x0f, 0x95, 0x45, 0xf0]);
+    t = [];
+    setccMem8(t, CC_B, R_12, MEM_BASE, 0);
+    check("setb [r12]", t, [0x41, 0x0f, 0x92, 0x04, 0x24]);
+    t = [];
+    setccMem8(t, CC_AE, R_SP, MEM_DISP8, 8);
+    check("setae [rsp+8]", t, [0x0f, 0x93, 0x44, 0x24, 0x08]);
+}
+
+test fn objemitLeaGoldens() {
+    let t: Array<Int> = [];
+    let p = leaRip(t, R_DI);
+    check("lea rdi, [rip]", t, [0x48, 0x8d, 0x3d, 0x00, 0x00, 0x00, 0x00]);
+    assert(p == 3, "leaRip patchOff");
+    t = [];
+    leaR64Mem(t, R_AX, R_BP, MEM_DISP8, -8);
+    check("lea rax, [rbp-8]", t, [0x48, 0x8d, 0x45, 0xf8]);
+    t = [];
+    leaR64Mem(t, R_AX, R_SP, MEM_DISP8, 8);
+    check("lea rax, [rsp+8]", t, [0x48, 0x8d, 0x44, 0x24, 0x08]);
+    t = [];
+    leaR64Mem(t, R_AX, R_SP, MEM_BASE, 0);
+    check("lea rax, [rsp]", t, [0x48,  0x8d, 0x04, 0x24]);
+    t = [];
+    leaR64Mem(t, R_11, R_12, MEM_BASE, 0);
+    check("lea r11, [r12]", t, [0x4d, 0x8d, 0x1c, 0x24]);
+    t = [];
+    leaR64Mem(t, R_11, R_13, MEM_DISP8, -8);
+    check("lea r11, [r13-8]", t, [0x4d, 0x8d, 0x5d, 0xf8]);
+    t = [];
+    leaR64MemAuto(t, R_AX, R_BP, -8);
+    check("leaR64MemAuto [rbp-8]", t, [0x48, 0x8d, 0x45, 0xf8]);
+    t = [];
+    leaR64MemAuto(t, R_AX, R_BP, 0);
+    check("leaR64MemAuto [rbp]", t, [0x48, 0x8d, 0x45, 0x00]);
+    t = [];
+    leaR64MemAuto(t, R_AX, R_SP, 8);
+    check("leaR64MemAuto [rsp+8]", t, [0x48, 0x8d, 0x44, 0x24, 0x08]);
+}
+
+test fn objemitFloatGoldens() {
+    let t: Array<Int> = [];
+    cvtsi2sdR64(t, 0, R_AX);
+    check("cvtsi2sd xmm0, rax", t, [0xf2, 0x48, 0x0f, 0x2a, 0xc0]);
+    t = [];
+    cvtsi2ssR64(t, 1, R_AX);
+    check("cvtsi2ss xmm1, rax", t, [0xf3, 0x48, 0x0f, 0x2a, 0xc8]);
+    t = [];
+    cvtsd2ss(t, 2, 0);
+    check("cvtsd2ss xmm2, xmm0", t, [0xf2, 0x0f, 0x5a, 0xd0]);
+    t = [];
+    cvtss2sd(t, 3, 1);
+    check("cvtss2sd xmm3, xmm1", t, [0xf3, 0x0f, 0x5a, 0xd9]);
+    t = [];
+    cvttsd2siR64(t, R_DX, 0);
+    check("cvttsd2si rdx, xmm0", t, [0xf2, 0x48, 0x0f, 0x2c, 0xd0]);
+    t = [];
+    movsdXmmMem(t, 4, R_BP, MEM_DISP8, -8);
+    check("movsd xmm4, [rbp-8]", t, [0xf2, 0x0f, 0x10, 0x65, 0xf8]);
+    t = [];
+    movssXmmMem(t, 5, R_BP, MEM_DISP8, -16);
+    check("movss xmm5, [rbp-16]", t, [0xf3, 0x0f, 0x10, 0x6d, 0xf0]);
+    t = [];
+    ucomisd(t, 0, 1);
+    check("ucomisd xmm0, xmm1", t, [0x66, 0x0f, 0x2e, 0xc1]);
+    t = [];
+    ucomiss(t, 2, 3);
+    check("ucomiss xmm2, xmm3", t, [0x0f, 0x2e, 0xd3]);
+    t = [];
+    addss(t, 0, 1);
+    check("addss xmm0, xmm1", t, [0xf3, 0x0f, 0x58, 0xc1]);
+    t = [];
+    subsd(t, 2, 3);
+    check("subsd xmm2, xmm3", t, [0xf2, 0x0f, 0x5c, 0xd3]);
+    t = [];
+    movqR64Xmm(t, R_AX, 0);
+    check("movq rax, xmm0", t, [0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+    t = [];
+    movqMemXmm(t, R_BP, MEM_DISP8, -24, 0);
+    check("movq [rbp-24], xmm0", t, [0x66, 0x0f, 0xd6, 0x45, 0xe8]);
+    t = [];
+    cvtsi2sdMem64(t, 0, R_BP, MEM_DISP8, -8);
+    check("cvtsi2sd xmm0, [rbp-8]", t, [0xf2, 0x48, 0x0f, 0x2a, 0x45, 0xf8]);
+    t = [];
+    cvtsi2ssMem64(t, 0, R_BP, MEM_DISP8, -8);
+    check("cvtsi2ss xmm0, [rbp-8]", t, [0xf3, 0x48, 0x0f, 0x2a, 0x45, 0xf8]);
+    t = [];
+    movsdXmmXmm(t, 1, 0);
+    check("movsd xmm1, xmm0", t, [0xf2, 0x0f, 0x10, 0xc8]);
+    t = [];
+    movsdMemXmm(t, R_BP, MEM_DISP8, -8, 0);
+    check("movsd [rbp-8], xmm0", t, [0xf2, 0x0f, 0x11, 0x45, 0xf8]);
+    t = [];
+    movssXmmXmm(t, 2, 1);
+    check("movss xmm2, xmm1", t, [0xf3, 0x0f, 0x10, 0xd1]);
+    t = [];
+    movssMemXmm(t, R_BP, MEM_DISP8, -8, 0);
+    check("movss [rbp-8], xmm0", t, [0xf3, 0x0f, 0x11, 0x45, 0xf8]);
+    t = [];
+    subss(t, 0, 1);
+    check("subss", t, [0xf3, 0x0f, 0x5c, 0xc1]);
+    t = [];
+    mulss(t, 0, 1);
+    check("mulss", t, [0xf3, 0x0f, 0x59, 0xc1]);
+    t = [];
+    divss(t, 0, 1);
+    check("divss", t, [0xf3, 0x0f, 0x5e, 0xc1]);
+    t = [];
+    addsd(t, 0, 1);
+    check("addsd", t, [0xf2, 0x0f, 0x58, 0xc1]);
+    t = [];
+    mulsd(t, 0, 1);
+    check("mulsd", t, [0xf2, 0x0f, 0x59, 0xc1]);
+    t = [];
+    divsd(t, 0, 1);
+    check("divsd", t, [0xf2, 0x0f, 0x5e, 0xc1]);
+}
+
+test fn objemitNewFormGoldens() {
+    let t: Array<Int> = [];
+    movR32R32(t, R_AX, R_BX);
+    check("mov eax, ebx", t, [0x89, 0xd8]);
+    t = [];
+    movR32Mem(t, R_AX, R_BP, MEM_DISP8, -8);
+    check("mov eax, [rbp-8]", t, [0x8b, 0x45, 0xf8]);
+    t = [];
+    movR32MemSib(t, R_AX, R_SP, R_DX, 0, 0);
+    check("mov eax, [rsp+rdx]", t, [0x8b, 0x04, 0x14]);
+    t = [];
+    movR32MemSib(t, R_AX, R_SP, R_DX, 2, 0);
+    check("mov eax, [rsp+rdx*4]", t, [0x8b, 0x04, 0x94]);
+    t = [];
+    movR32MemSib(t, R_11, R_BP, R_CX, 0, 0);
+    check("mov r11d, [rbp+rcx]", t, [0x44, 0x8b, 0x5c, 0x0d, 0x00]);
+    t = [];
+    movR32MemSib(t, R_11, R_12, R_13, 1, 0);
+    check("mov r11d, [r12+r13*2]", t, [0x47, 0x8b, 0x1c, 0x6c]);
+    t = [];
+    movMemR32(t, R_BP, MEM_DISP8, -8, R_AX);
+    check("mov [rbp-8], eax", t, [0x89, 0x45, 0xf8]);
+    t = [];
+    movMemR8(t, R_SP, MEM_DISP8, 8, R_DI);
+    check("mov [rsp+8], dil", t, [0x40, 0x88, 0x7c, 0x24, 0x08]);
+    t = [];
+    movMemR8(t, R_BP, MEM_DISP8, -8, R_DI);
+    check("mov [rbp-8], dil", t, [0x40, 0x88, 0x7d, 0xf8]);
+    t = [];
+    movMemImm32(t, R_BP, MEM_DISP8, -8, 40);
+    check("mov [rbp-8], 40", t, [0x48, 0xc7, 0x45, 0xf8, 0x28, 0x00, 0x00, 0x00]);
+    t = [];
+    movMem32Imm32(t, R_BP, MEM_DISP8, -8, 40);
+    check("mov [rbp-8], 40 (32-bit)", t, [0xc7, 0x45, 0xf8, 0x28, 0x00, 0x00, 0x00]);
+    t = [];
+    movR64ImmAuto(t, R_AX, 0);
+    check("movR64ImmAuto 0", t, [0x31, 0xc0]);
+    t = [];
+    movR64ImmAuto(t, R_AX, 5);
+    check("movR64ImmAuto 5", t, [0xb8, 0x05, 0x00, 0x00, 0x00]);
+    t = [];
+    movR64ImmAuto(t, R_AX, 123456789);
+    check("movR64ImmAuto 123456789", t, [0xb8, 0x15, 0xcd, 0x5b, 0x07]);
+    t = [];
+    movR64ImmAuto(t, R_AX, -1);
+    check("movR64ImmAuto -1", t, [0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff]);
+    t = [];
+    movR64ImmAuto(t, R_10, 0x1122334455667788);
+    check("movR64ImmAuto imm64", t, [0x49, 0xba, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    t = [];
+    movzxR32R8(t, R_AX, R_DI);
+    check("movzx eax, dil", t, [0x40, 0x0f, 0xb6, 0xc7]);
+    t = [];
+    movzxR32Mem8(t, R_AX, R_BP, MEM_DISP8, -8);
+    check("movzx eax, [rbp-8]", t, [0x0f, 0xb6, 0x45, 0xf8]);
+    t = [];
+    movsxR64R32(t, R_AX, R_AX);
+    check("movsx rax, eax", t, [0x48, 0x63, 0xc0]);
+    t = [];
+    movqXmmR64(t, 0, R_AX);
+    check("movq xmm0, rax", t, [0x66, 0x48, 0x0f, 0x6e, 0xc0]);
+    t = [];
+    movqXmmMem(t, 1, R_BP, MEM_DISP8, -8);
+    check("movq xmm1, [rbp-8] (F3 form)", t, [0xf3, 0x0f, 0x7e, 0x4d, 0xf8]);
+    t = [];
+    movqXmmMem(t, 2, R_12, MEM_BASE, 0);
+    check("movq xmm2, [r12] (F3 form)", t, [0xf3, 0x41, 0x0f, 0x7e, 0x14, 0x24]);
+    t = [];
+    movqMemR64(t, R_BP, MEM_DISP8, -8, R_AX);
+    check("movq [rbp-8], rax (alias)", t, [0x48, 0x89, 0x45, 0xf8]);
+    t = [];
+    movdXmmR32(t, 0, R_AX);
+    check("movd xmm0, eax", t, [0x66, 0x0f, 0x6e, 0xc0]);
+    t = [];
+    movdR32Xmm(t, R_AX, 0);
+    check("movd eax, xmm0", t, [0x66, 0x0f, 0x7e, 0xc0]);
+    t = [];
+    movapsXmmXmm(t, 0, 1);
+    check("movaps xmm0, xmm1", t, [0x0f, 0x28, 0xc1]);
+    t = [];
+    movlhpsXmmXmm(t, 0, 1);
+    check("movlhps xmm0, xmm1", t, [0x0f, 0x16, 0xc1]);
+    t = [];
+    movhpdXmmMem(t, 0, R_BP, MEM_DISP8, -8);
+    check("movhpd xmm0, [rbp-8]", t, [0x66, 0x0f, 0x16, 0x45, 0xf8]);
+    t = [];
+    pextrqR64XmmImm8(t, R_AX, 0, 1);
+    check("pextrq rax, xmm0, 1", t, [0x66, 0x48, 0x0f, 0x3a, 0x16, 0xc0, 0x01]);
+    t = [];
+    pextrdR32XmmImm8(t, R_AX, 0, 0);
+    check("pextrd eax, xmm0, 0", t, [0x66, 0x0f, 0x3a, 0x16, 0xc0, 0x00]);
+    t = [];
+    let pr = movR64Rip(t, R_AX);
+    check("mov rax, [rip]", t, [0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00]);
+    assert(pr == 3, "movR64Rip patchOff");
+    t = [];
+    let ps = movRipR64(t, R_AX);
+    check("mov [rip], rax", t, [0x48, 0x89, 0x05, 0x00, 0x00, 0x00, 0x00]);
+    assert(ps == 3, "movRipR64 patchOff");
+    t = [];
+    addR64R64(t, R_AX, R_BX);
+    check("add rax, rbx", t, [0x48, 0x01, 0xd8]);
+    t = [];
+    subR64R64(t, R_AX, R_BX);
+    check("sub rax, rbx", t, [0x48, 0x29, 0xd8]);
+    t = [];
+    imulR64R64(t, R_AX, R_BX);
+    check("imul rax, rbx", t, [0x48, 0x0f, 0xaf, 0xc3]);
+    t = [];
+    mulR64(t, R_BX);
+    check("mul rbx", t, [0x48, 0xf7, 0xe3]);
+    t = [];
+    divR64(t, R_BX);
+    check("div rbx", t, [0x48, 0xf7, 0xf3]);
+    t = [];
+    idivR64(t, R_BX);
+    check("idiv rbx", t, [0x48, 0xf7, 0xfb]);
+    t = [];
+    idivMem32(t, R_BP, MEM_DISP8, -8);
+    check("idiv [rbp-8]", t, [0xf7, 0x7d, 0xf8]);
+    t = [];
+    andR64R64(t, R_AX, R_BX);
+    check("and rax, rbx", t, [0x48, 0x21, 0xd8]);
+    t = [];
+    orR64R64(t, R_AX, R_BX);
+    check("or rax, rbx", t, [0x48, 0x09, 0xd8]);
+    t = [];
+    xorR64R64(t, R_AX, R_BX);
+    check("xor rax, rbx", t, [0x48, 0x31, 0xd8]);
+    t = [];
+    negR64(t, R_AX);
+    check("neg rax", t, [0x48, 0xf7, 0xd8]);
+    t = [];
+    shlR64Imm8(t, R_AX, 1);
+    check("shl rax, 1", t, [0x48, 0xd1, 0xe0]);
+    t = [];
+    shlR64Imm8(t, R_AX, 3);
+    check("shl rax, 3", t, [0x48, 0xc1, 0xe0, 0x03]);
+    t = [];
+    shrR64Imm8(t, R_AX, 2);
+    check("shr rax, 2", t, [0x48, 0xc1, 0xe8, 0x02]);
+    t = [];
+    shrR64Cl(t, R_AX);
+    check("shr rax, cl", t, [0x48, 0xd3, 0xe8]);
+    t = [];
+    sarR64Imm8(t, R_AX, 1);
+    check("sar rax, 1", t, [0x48, 0xd1, 0xf8]);
+    t = [];
+    sarR64Cl(t, R_AX);
+    check("sar rax, cl", t, [0x48, 0xd3, 0xf8]);
+    t = [];
+    cmpR64R64(t, R_AX, R_BX);
+    check("cmp rax, rbx", t, [0x48, 0x39, 0xd8]);
+    t = [];
+    cmpR64Mem(t, R_AX, R_BP, MEM_DISP8, -8);
+    check("cmp rax, [rbp-8]", t, [0x48, 0x3b, 0x45, 0xf8]);
+    t = [];
+    testR64R64(t, R_AX, R_BX);
+    check("test rax, rbx", t, [0x48, 0x85, 0xd8]);
+    t = [];
+    testR8Imm8(t, R_DI, 1);
+    check("test dil, 1", t, [0x40, 0xf6, 0xc7, 0x01]);
+    t = [];
+    andR32Imm(t, R_CX, 1);
+    check("and ecx, 1", t, [0x83, 0xe1, 0x01]);
+    t = [];
+    addR64Imm(t, R_11, 1);
+    check("add r11, 1", t, [0x49, 0x83, 0xc3, 0x01]);
+    t = [];
+    subR64Imm(t, R_11, 0x12345678);
+    check("sub r11, 0x12345678", t, [0x49, 0x81, 0xeb, 0x78, 0x56, 0x34, 0x12]);
+    t = [];
+    cmpR64Imm(t, R_11, 0x77777777);
+    check("cmp r11, 0x77777777", t, [0x49, 0x81, 0xfb, 0x77, 0x77, 0x77, 0x77]);
+    t = [];
+    testR64Imm(t, R_11, 0x12345678);
+    check("test r11, 0x12345678", t, [0x49, 0xf7, 0xc3, 0x78, 0x56, 0x34, 0x12]);
+    t = [];
+    orR64Imm(t, R_11, 0x12345678);
+    check("or r11, 0x12345678", t, [0x49, 0x81, 0xcb, 0x78, 0x56, 0x34, 0x12]);
+    t = [];
+    andR64Imm(t, R_11, 1);
+    check("and r11, 1", t, [0x49, 0x83, 0xe3, 0x01]);
+    t = [];
+    xorR64Imm(t, R_11, 1);
+    check("xor r11, 1", t, [0x49, 0x83, 0xf3, 0x01]);
+    t = [];
+    cqo(t);
+    check("cqo", t, [0x48, 0x99]);
+    t = [];
+    cdq(t);
+    check("cdq", t, [0x99]);
+    t = [];
+    btsR64Imm8(t, R_AX, 2);
+    check("bts rax, 2", t, [0x48, 0x0f, 0xba, 0xe8, 0x02]);
+    t = [];
+    let pj = jccRel32(t, CC_E);
+    check("jccRel32 je", t, [0x0f, 0x84, 0x00, 0x00, 0x00, 0x00]);
+    assert(pj == 2, "jccRel32 patchOff");
+    t = [];
+    jeRel32(t);
+    check("jeRel32", t, [0x0f, 0x84, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    jneRel32(t);
+    check("jneRel32", t, [0x0f, 0x85, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    jbRel32(t);
+    check("jbRel32", t, [0x0f, 0x82, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    jbeRel32(t);
+    check("jbeRel32", t, [0x0f, 0x86, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    jaeRel32(t);
+    check("jaeRel32", t, [0x0f, 0x83, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    jsRel32(t);
+    check("jsRel32", t, [0x0f, 0x88, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    jpRel32(t);
+    check("jpRel32", t, [0x0f, 0x8a, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    jlRel32(t);
+    check("jlRel32", t, [0x0f, 0x8c, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    jleRel32(t);
+    check("jleRel32", t, [0x0f, 0x8e, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    andps(t, 0, 1);
+    check("andps", t, [0x0f, 0x54, 0xc1]);
+    t = [];
+    andnps(t, 0, 1);
+    check("andnps", t, [0x0f, 0x55, 0xc1]);
+    t = [];
+    orps(t, 0, 1);
+    check("orps", t, [0x0f, 0x56, 0xc1]);
+    t = [];
+    xorps(t, 0, 1);
+    check("xorps", t, [0x0f, 0x57, 0xc1]);
+    t = [];
+    xorpd(t, 0, 1);
+    check("xorpd", t, [0x66, 0x0f, 0x57, 0xc1]);
+    t = [];
+    addps(t, 0, 1);
+    check("addps", t, [0x0f, 0x58, 0xc1]);
+    t = [];
+    mulps(t, 0, 1);
+    check("mulps", t, [0x0f, 0x59, 0xc1]);
+    t = [];
+    subps(t, 0, 1);
+    check("subps", t, [0x0f, 0x5c, 0xc1]);
+    t = [];
+    divps(t, 0, 1);
+    check("divps", t, [0x0f, 0x5e, 0xc1]);
+    t = [];
+    sqrtps(t, 0, 1);
+    check("sqrtps", t, [0x0f, 0x51, 0xc1]);
+    t = [];
+    shufps(t, 0, 1, 0);
+    check("shufps imm 0", t, [0x0f, 0xc6, 0xc1, 0x00]);
+    t = [];
+    cmpps(t, 0, 1, 4);
+    check("cmpps imm 4", t, [0x0f, 0xc2, 0xc1, 0x04]);
+    t = [];
+    pcmpeqd(t, 0, 1);
+    check("pcmpeqd", t, [0x66, 0x0f, 0x76, 0xc1]);
+    t = [];
+    pcmpgtd(t, 0, 1);
+    check("pcmpgtd", t, [0x66, 0x0f, 0x66, 0xc1]);
+    t = [];
+    paddd(t, 0, 1);
+    check("paddd", t, [0x66, 0x0f, 0xfe, 0xc1]);
+    t = [];
+    psubd(t, 0, 1);
+    check("psubd", t, [0x66, 0x0f, 0xfa, 0xc1]);
+    t = [];
+    pmulld(t, 0, 1);
+    check("pmulld", t, [0x66, 0x0f, 0x38, 0x40, 0xc1]);
+    t = [];
+    shrR64Imm8(t, R_AX, 1);
+    check("shr rax, 1", t, [0x48, 0xd1, 0xe8]);
+    t = [];
+    sarR64Imm8(t, R_AX, 3);
+    check("sar rax, 3", t, [0x48, 0xc1, 0xf8, 0x03]);
+    t = [];
+    shlR64Cl(t, R_AX);
+    check("shl rax, cl", t, [0x48, 0xd3, 0xe0]);
+}
+
+test fn objemitBuilderEmptyHeader() {
+    let obj = new ElfObjectBuilder();
+    let r = obj.build();
+    assert(r.ok, "empty build ok: " + r.error);
+    assert(r.image != null, "image present");
+    let img = r.image as ObjectImage;
+    assert(img.sections.length() == 11, "11 sections");
+    assert(img.symbols.length() == 4, "null + .text + .rodata + .bss");
+    assert(img.relas.length() == 0, "no relas");
+    assert(img.hasSymstr, "hasSymstr");
+    let bb = r.bytes;
+    assert(bb.readUInt8(0) == 127, "ELF magic 0x7f");
+    assert(bb.readUInt8(1) == 69, "ELF magic E");
+    assert(bb.readUInt8(2) == 76, "ELF magic L");
+    assert(bb.readUInt8(3) == 70, "ELF magic F");
+    assert(bb.readUInt8(4) == 2, "ELFCLASS64");
+    assert(bb.readUInt8(5) == 1, "ELFDATA2LSB");
+    assert(bb.readUInt8(6) == 1, "EV_CURRENT");
+    assert(bb.readUInt16LE(16) == 1, "ET_REL");
+    assert(bb.readUInt16LE(18) == 62, "EM_X86_64");
+    assert(bb.readUInt32LE(20) == 1, "e_version");
+    assert(bb.readInt64LE(32) == 0, "e_entry 0");
+    assert(bb.readUInt16LE(58) == 64, "e_ehsize");
+    assert(bb.readUInt16LE(60) == 11, "e_shnum");
+    assert(bb.readUInt16LE(62) == 10, "e_shstrndx");
+    assert(img.sections[0].kind == SHT_NULL, "section 0 NULL");
+    assert(img.sections[1].kind == SHT_PROGBITS, ".text PROGBITS");
+    assert(img.sections[1].flags == 6, ".text flags ALLOC|EXEC");
+    assert(img.sections[1].size == 0, "empty .text");
+    assert(img.sections[3].kind == SHT_NOBITS, ".bss NOBITS");
+    assert(img.sections[3].size == 0, "empty .bss");
+    assert(img.sections[4].kind == SHT_PROGBITS, ".rodata PROGBITS");
+    assert(img.symbols[0].name == 0, "null symbol name");
+    assert(img.symbols[0].kind == STT_NOTYPE, "null symbol NOTYPE");
+    assert(img.symbols[1].kind == STT_SECTION, ".text SECTION");
+    assert(img.symbols[1].shndx == 1, ".text shndx");
+    assert(img.symbols[3].kind == STT_SECTION, ".bss SECTION");
+    assert(img.symbols[3].shndx == 3, ".bss shndx");
+    assert(img.symbols[2].shndx == 4, ".rodata shndx");
+    assert(img.shstrOff == img.sections[10].off, "shstrOff matches header");
+    assert(img.shstrSize == img.sections[10].size, "shstrSize matches header");
+    assert(img.symstrOff == img.sections[9].off, "symstrOff matches header");
+    assert(img.symstrSize == img.sections[9].size, "symstrSize matches header");
+    assert(img.data.length() == bb.length(), "image.data is the built buffer");
+}
+
+test fn objemitBuilderOneFunc() {
+    let obj = new ElfObjectBuilder();
+    let fnOff = obj.text.length();
+    pushR64(obj.text, R_BP);
+    movR64R64(obj.text, R_BP, R_SP);
+    subR64Imm(obj.text, R_SP, 16);
+    movMemR64(obj.text, R_BP, MEM_DISP8, -8, R_DI);
+    movR64Mem(obj.text, R_AX, R_BP, MEM_DISP8, -8);
+    addR64Imm(obj.text, R_AX, 1);
+    movR64R64(obj.text, R_SP, R_BP);
+    let epiOff = obj.text.length() - fnOff;
+    popR64(obj.text, R_BP);
+    ret(obj.text);
+    let fnSize = obj.text.length() - fnOff;
+    assert(fnOff == 0, "fn at 0");
+    assert(fnSize == 25, "fn size 25");
+    assert(epiOff == 23, "epilogue (pop) at 23");
+    obj.defineFunc("addone", fnOff, fnSize, false);
+    obj.addStandardFde(fnOff, fnSize, epiOff);
+    let r = obj.build();
+    assert(r.ok, "build ok: " + r.error);
+    let img = r.image as ObjectImage;
+    assert(img.sections[1].size == 25, ".text size");
+    assert(img.symbols.length() == 5, "4 locals + addone");
+    let sym = img.symbols[4];
+    assert(sym.kind == STT_FUNC, "addone FUNC");
+    assert(sym.bind == STB_GLOBAL, "addone GLOBAL");
+    assert(sym.shndx == 1, "addone in .text");
+    assert(sym.value == 0, "addone value");
+    assert(sym.size == 25, "addone size");
+    assert(img.relas.length() == 1, "one eh_frame reloc");
+    assert(img.relas[0].kind == R_X86_64_PC32, "eh reloc PC32");
+    assert(img.relas[0].addend == 0, "eh reloc addend fnOff");
+    assert(img.relas[0].offset == 32, "eh reloc pc_begin field at 32");
+    // .text bytes: push rbp; mov rbp,rsp; sub rsp,16; mov [rbp-8],rdi;
+    // mov rax,[rbp-8]; add rax,1; mov rsp,rbp; pop rbp; ret
+    let want = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10,
+        0x48, 0x89, 0x7d, 0xf8, 0x48, 0x8b, 0x45, 0xf8,
+        0x48, 0x83, 0xc0, 0x01, 0x48, 0x89, 0xec, 0x5d, 0xc3];
+    assert(bbEq(r.bytes.slice(64, 64 + want.length()), ByteBuffer.fromArray(want)), ".text bytes at 64");
+    // FDE: CIE 24 bytes then FDE total 40 (ops 17, bodyLen 30, align8(34)=40)
+    assert(obj.ehframe.length() == 64, "ehframe CIE+FDE = 64");
+    assert(obj.ehframe[0] == 0x14, "CIE length 20");
+    assert(obj.ehframe[24] == 36, "FDE length 36 (total 40)");
+    assert(obj.ehframe[28] == 28, "FDE CIE_pointer = fdeStart+4");
+    assert(obj.ehframe[32] == 0, "FDE pc_begin placeholder 0");
+    assert(obj.ehframe[36] == 25, "FDE pc_range = fnSize");
+    assert(obj.ehframe[40] == 0, "FDE enc 0");
+    assert(obj.ehframe[41] == 0x41, "FDE advance_loc1 1");
+    assert(obj.ehframe[42] == 0x0e, "FDE def_cfa_offset");
+    assert(obj.ehframe[43] == 0x10, "FDE def_cfa_offset 16");
+    assert(obj.ehframe[44] == 0x86, "FDE offset rbp");
+    assert(obj.ehframe[45] == 0x02, "FDE offset -16");
+    assert(obj.ehframe[46] == 0x43, "FDE advance_loc1 3");
+    assert(obj.ehframe[47] == 0x0d, "FDE def_cfa_register");
+    assert(obj.ehframe[48] == 0x06, "FDE def_cfa_register rbp");
+    // epiDelta = 23-4 = 19 -> advance_loc1 0x53
+    assert(obj.ehframe[49] == 0x53, "FDE advance_loc1 epiDelta");
+    assert(obj.ehframe[50] == 0x0d, "FDE def_cfa_register rsp");
+    assert(obj.ehframe[51] == 0x07, "FDE def_cfa_register 7");
+    assert(obj.ehframe[52] == 0x0e, "FDE def_cfa_offset 16");
+    assert(obj.ehframe[53] == 0x10, "FDE def_cfa_offset 16 value");
+    assert(obj.ehframe[54] == 0x41, "FDE advance_loc1 1 (pop)");
+    assert(obj.ehframe[55] == 0xc6, "FDE restore rbp");
+    assert(obj.ehframe[56] == 0x0e, "FDE def_cfa_offset 8");
+    assert(obj.ehframe[57] == 0x08, "FDE def_cfa_offset 8 value");
+    assert(obj.ehframe[58] == 0, "FDE pad");
+    assert(obj.ehframe[59] == 0, "FDE pad");
+}
+
+test fn objemitBuilderStringAndBss() {
+    let obj = new ElfObjectBuilder();
+    let s1 = obj.addStringLiteral([100, 105, 118, 49, 48], 5, true);
+    assert(s1 == 0, "first string at 0");
+    assert(obj.rodata.length() == 38, "string struct 38 bytes");
+    assert(obj.rodata[0] == 0xff, "refcount -1 low byte");
+    assert(obj.rodata[4] == 1, "kind ascii 1");
+    assert(obj.rodata[16] == 5, "byte len 5");
+    assert(obj.rodata[24] == 6, "cap textLen+1 = 6");
+    // rodata bytes after the 32-byte header: 100 105 118 49 48 0
+    assert(obj.rodata[32] == 100 && obj.rodata[33] == 105, "string bytes div");
+    assert(obj.rodata[36] == 48 && obj.rodata[37] == 0, "string bytes 48, NUL");
+    let s2 = obj.addStringLiteral([120], 1, false);
+    assert(s2 == 40, "second string aligned to 40");
+    assert(obj.rodata.length() == 74, "second struct 34 bytes");
+    assert(obj.rodata[44] == 2, "kind utf8 2");
+    let b1 = obj.allocBssCell8();
+    assert(b1 == 0, "first bss cell at 0");
+    let b2 = obj.allocBssCell8();
+    assert(b2 == 8, "second bss cell at 8");
+    assert(obj.bssSize == 16, "bssSize 16");
+    let r = obj.build();
+    assert(r.ok, "build ok: " + r.error);
+    let img = r.image as ObjectImage;
+    assert(img.sections[4].size == 74, ".rodata size 74");
+    assert(img.sections[4].off % 8 == 0, ".rodata aligned 8");
+    assert(img.sections[3].size == 16, ".bss size 16");
+    assert(img.sections[3].off == img.sections[6].off, ".bss shares .eh_frame offset (NOBITS)");
+}
+
+test fn objemitBuilderLoudDefers() {
+    let obj = new ElfObjectBuilder();
+    obj.addTextReloc(0, 3, "x", 0);
+    let r = obj.build();
+    assert(!r.ok, "unsupported reloc kind 3 fails loud");
+    assert(containsText(r.error, "unsupported relocation kind 3"), "kind named in error: " + r.error);
+    assert(containsText(r.error, "E108"), "E108 in error");
+    let obj2 = new ElfObjectBuilder();
+    obj2.addEhReloc(0, 8, "x", 0);
+    let r2 = obj2.build();
+    assert(!r2.ok, "unsupported eh reloc kind fails loud");
+    assert(containsText(r2.error, "unsupported eh_frame relocation kind 8"), "eh kind named");
+    let obj3 = new ElfObjectBuilder();
+    obj3.defineFunc("dup", 0, 8, false);
+    obj3.defineFunc("dup", 8, 8, false);
+    let r3 = obj3.build();
+    assert(!r3.ok, "duplicate global fails loud");
+    assert(containsText(r3.error, "duplicate global symbol dup"), "dup named");
+    let obj4 = new ElfObjectBuilder();
+    obj4.alignText(3);
+    let r4 = obj4.build();
+    assert(!r4.ok, "non-pow2 text align fails loud");
+    assert(containsText(r4.error, "not a power of two"), "align named");
+    // alignText pads with zeros and records the alignment
+    let obj5 = new ElfObjectBuilder();
+    pushR64(obj5.text, R_BP);
+    obj5.alignText(16);
+    assert(obj5.text.length() == 16, "alignText(16) pads to 16");
+    assert(obj5.text[1] == 0 && obj5.text[15] == 0, "pad zeros");
+    let r5 = obj5.build();
+    assert(r5.ok, "aligned build ok: " + r5.error);
+    assert((r5.image as ObjectImage).sections[1].align == 16, ".text align 16");
+}
+
+fn mk(): ElfObjectBuilder {
+    let obj = new ElfObjectBuilder();
+    pushR64(obj.text, R_BP);
+    movR64R64(obj.text, R_BP, R_SP);
+    subR64Imm(obj.text, R_SP, 16);
+    movMemR64(obj.text, R_BP, MEM_DISP8, -8, R_DI);
+    let p = leaRip(obj.text, R_DI);
+    let sOff = obj.addStringLiteral([100, 105, 118, 49, 48], 5, true);
+    obj.addTextReloc(p, RELOC_X86_64_PC32, ".rodata", sOff - 4);
+    let cp = callPlt32(obj.text);
+    obj.addTextReloc(cp, RELOC_X86_64_PLT32, "rnx_fatal_span", -4);
+    let epi = obj.text.length();
+    movR64R64(obj.text, R_SP, R_BP);
+    popR64(obj.text, R_BP);
+    ret(obj.text);
+    obj.defineFunc("addone", 0, obj.text.length(), false);
+    obj.addStandardFde(0, obj.text.length(), epi);
+    return obj;
+}
+
+test fn objemitBuilderDeterminism() {
+    let a = mk().build();
+    let b = mk().build();
+    assert(a.ok && b.ok, "both builds ok");
+    assert(a.image != null && b.image != null, "images present");
+    let ai = a.image as ObjectImage;
+    let bi = b.image as ObjectImage;
+    assert(bbEq(a.bytes, b.bytes), "deterministic bytes");
+    assert(ai.symbols.length() == bi.symbols.length(), "same symtab");
+    assert(ai.relas.length() == 3, "text relocs + eh reloc");
+    assert(ai.relas[0].kind == R_X86_64_PC32, "first reloc PC32");
+    assert(ai.relas[0].addend == -4, "lea addend -4");
+    assert(ai.relas[1].kind == R_X86_64_PLT32, "second reloc PLT32");
+    assert(ai.relas[1].addend == -4, "call addend -4");
+    // extern symbol materialized by build()
+    let found = false;
+    let i = 0;
+    while i < ai.symbols.length() {
+        if ai.symbols[i].kind == STT_NOTYPE && ai.symbols[i].shndx == 0 {
+            found = true;
+        }
+        i = i + 1;
+    }
+    assert(found, "extern NOTYPE UND symbol present");
+}
+
+test fn objemitBuilderFdeLargeEpiDelta() {
+    // pad to 100, then mov rsp,rbp (3 bytes) -> pop at 103
+    // epiDelta = 103-4 = 99 >= 64 -> advance_loc2 form (0x02, 99)
+    let obj = new ElfObjectBuilder();
+    let fnOff = 0;
+    pushR64(obj.text, R_BP);
+    movR64R64(obj.text, R_BP, R_SP);
+    while obj.text.length() < 100 {
+        nop(obj.text);
+    }
+    movR64R64(obj.text, R_SP, R_BP);
+    let epiOff = obj.text.length();
+    popR64(obj.text, R_BP);
+    ret(obj.text);
+    obj.defineFunc("big", fnOff, obj.text.length(), false);
+    obj.addStandardFde(fnOff, obj.text.length(), epiOff);
+    assert(epiOff == 103, "pop at 103");
+    assert(obj.ehframe.length() == 64, "ehframe 64 (ops 18, fdeTotal 40)");
+    assert(obj.ehframe[49] == 0x02, "advance_loc2 opcode for delta 99");
+    assert(obj.ehframe[50] == 99, "advance_loc2 operand 99");
+    assert(obj.ehframe[51] == 0x0d, "def_cfa_register after advance_loc2");
+    let r = obj.build();
+    assert(r.ok, "build ok: " + r.error);
+    assert((r.image as ObjectImage).relas.length() == 1, "one eh reloc");
+    assert((r.image as ObjectImage).relas[0].offset == 32, "pc_begin at 32");
+}

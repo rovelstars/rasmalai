@@ -1,0 +1,741 @@
+//! Mode B ELF64 relocatable-object writer (REQ-OBJ-03/04): canonical
+//! 11-section layout, deterministic symtab order, zR CIE/FDE synthesis.
+//! Standalone ObjSection/ObjSymbol/ObjRela mirror linker/obj.rnx so
+//! the byte path has no relative-path dependency until B3.
+///
+import { ByteBuffer } from "@std/bytes";
+
+export const EM_X86_64: Int = 62;
+export const ET_REL: Int = 1;
+
+export const SHN_UNDEF: Int = 0;
+
+export const SHT_NULL: Int = 0;
+export const SHT_PROGBITS: Int = 1;
+export const SHT_SYMTAB: Int = 2;
+export const SHT_STRTAB: Int = 3;
+export const SHT_RELA: Int = 4;
+export const SHT_NOBITS: Int = 8;
+
+export const SHF_WRITE: Int = 1;
+export const SHF_ALLOC: Int = 2;
+export const SHF_EXECINSTR: Int = 4;
+export const SHF_INFO_LINK: Int = 64;
+
+export const STB_LOCAL: Int = 0;
+export const STB_GLOBAL: Int = 1;
+
+export const STT_NOTYPE: Int = 0;
+export const STT_OBJECT: Int = 1;
+export const STT_FUNC: Int = 2;
+export const STT_SECTION: Int = 3;
+
+export const R_X86_64_64: Int = 1;
+export const R_X86_64_PC32: Int = 2;
+export const R_X86_64_PLT32: Int = 4;
+
+// Canonical section order matching PLAN.md and the gas layout observed on Linux.
+export const SEC_NULL: Int = 0;
+export const SEC_TEXT: Int = 1;
+export const SEC_RELA_TEXT: Int = 2;
+export const SEC_BSS: Int = 3;
+export const SEC_RODATA: Int = 4;
+export const SEC_NOTE_GNU_STACK: Int = 5;
+export const SEC_EH_FRAME: Int = 6;
+export const SEC_RELA_EH_FRAME: Int = 7;
+export const SEC_SYMTAB: Int = 8;
+export const SEC_STRTAB: Int = 9;
+export const SEC_SHSTRTAB: Int = 10;
+export const SEC_COUNT: Int = 11;
+
+export class ObjSection {
+    let name: Int;
+    let kind: Int;
+    let flags: Int;
+    let link: Int;
+    let info: Int;
+    let align: Int;
+    let off: Int;
+    let size: Int;
+
+    init(name: Int, kind: Int, flags: Int, link: Int, info: Int, align: Int, off: Int, size: Int) {
+        this.name = name;
+        this.kind = kind;
+        this.flags = flags;
+        this.link = link;
+        this.info = info;
+        this.align = align;
+        this.off = off;
+        this.size = size;
+    }
+}
+
+export class ObjSymbol {
+    let name: Int;
+    let bind: Int;
+    let kind: Int;
+    let vis: Int;
+    let shndx: Int;
+    let value: Int;
+    let size: Int;
+
+    init(name: Int, bind: Int, kind: Int, vis: Int, shndx: Int, value: Int, size: Int) {
+        this.name = name;
+        this.bind = bind;
+        this.kind = kind;
+        this.vis = vis;
+        this.shndx = shndx;
+        this.value = value;
+        this.size = size;
+    }
+}
+
+export class ObjRela {
+    let section: Int;
+    let offset: Int;
+    let kind: Int;
+    let sym: Int;
+    let addend: Int;
+
+    init(section: Int, offset: Int, kind: Int, sym: Int, addend: Int) {
+        this.section = section;
+        this.offset = offset;
+        this.kind = kind;
+        this.sym = sym;
+        this.addend = addend;
+    }
+}
+
+// Mirrors linker/obj.rnx parsed shape so B3 can bypass objParse.
+export class ObjectImage {
+    let sections: Array<ObjSection>;
+    let symbols: Array<ObjSymbol>;
+    let relas: Array<ObjRela>;
+    let data: ByteBuffer;
+    let shstrOff: Int;
+    let shstrSize: Int;
+    let symstrOff: Int;
+    let symstrSize: Int;
+    let hasSymstr: Bool;
+
+    init(
+        sections: Array<ObjSection>,
+        symbols: Array<ObjSymbol>,
+        relas: Array<ObjRela>,
+        data: ByteBuffer,
+        shstrOff: Int,
+        shstrSize: Int,
+        symstrOff: Int,
+        symstrSize: Int,
+        hasSymstr: Bool
+    ) {
+        this.sections = sections;
+        this.symbols = symbols;
+        this.relas = relas;
+        this.data = data;
+        this.shstrOff = shstrOff;
+        this.shstrSize = shstrSize;
+        this.symstrOff = symstrOff;
+        this.symstrSize = symstrSize;
+        this.hasSymstr = hasSymstr;
+    }
+}
+
+export class ObjectBuildResult {
+    let ok: Bool;
+    let bytes: ByteBuffer;
+    let image: ObjectImage?;
+    let error: String;
+
+    init(ok: Bool, bytes: ByteBuffer, image: ObjectImage?, error: String) {
+        this.ok = ok;
+        this.bytes = bytes;
+        this.image = image;
+        this.error = error;
+    }
+}
+
+class PendingSym {
+    let name: String;
+    let bind: Int;
+    let kind: Int;
+    let shndx: Int;
+    let value: Int;
+    let size: Int;
+
+    init(name: String, bind: Int, kind: Int, shndx: Int, value: Int, size: Int) {
+        this.name = name;
+        this.bind = bind;
+        this.kind = kind;
+        this.shndx = shndx;
+        this.value = value;
+        this.size = size;
+    }
+}
+
+class PendingRela {
+    let offset: Int;
+    let kind: Int;
+    let symName: String;
+    let addend: Int;
+
+    init(offset: Int, kind: Int, symName: String, addend: Int) {
+        this.offset = offset;
+        this.kind = kind;
+        this.symName = symName;
+        this.addend = addend;
+    }
+}
+
+fn alignTo(n: Int, align: Int): Int {
+    if align <= 1 {
+        return n;
+    }
+    return (n + align - 1) / align * align;
+}
+
+fn align8(n: Int): Int {
+    return (n + 7) / 8 * 8;
+}
+
+fn isPow2(n: Int): Bool {
+    if n <= 0 {
+        return false;
+    }
+    let v = n;
+    while v > 1 {
+        if v % 2 != 0 {
+            return false;
+        }
+        v = v / 2;
+    }
+    return true;
+}
+
+fn isSupportedRelocKind(kind: Int): Bool {
+    return kind == R_X86_64_64 || kind == R_X86_64_PC32 || kind == R_X86_64_PLT32;
+}
+
+fn appendInt32LE(out: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 4 {
+        out.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn appendInt64LE(out: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 8 {
+        out.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn appendStrBytes(out: Array<Int>, s: String): Int {
+    let off = out.length();
+    let i = 0;
+    while i < s.length() {
+        out.push(s.charCodeAt(i) & 255);
+        i = i + 1;
+    }
+    out.push(0);
+    return off;
+}
+
+fn appendAdvanceLoc(ops: Array<Int>, delta: Int): Void {
+    if delta <= 0 {
+        return;
+    }
+    if delta < 64 {
+        ops.push(0x40 + delta);
+        return;
+    }
+    if delta < 256 {
+        ops.push(0x02);
+        ops.push(delta & 255);
+        return;
+    }
+    if delta < 65536 {
+        ops.push(0x03);
+        ops.push(delta & 255);
+        ops.push((delta >> 8) & 255);
+        return;
+    }
+    ops.push(0x04);
+    appendInt32LE(ops, delta);
+}
+
+fn writeRela(bb: ByteBuffer, at: Int, off: Int, sym: Int, kind: Int, addend: Int): Void {
+    bb.writeInt64LE(at, off);
+    bb.writeInt64LE(at + 8, sym * 4294967296 + kind);
+    bb.writeInt64LE(at + 16, addend);
+}
+
+fn writeSym(bb: ByteBuffer, at: Int, name: Int, info: Int, shndx: Int, value: Int, size: Int): Void {
+    bb.writeUInt32LE(at, name);
+    bb.writeUInt8(at + 4, info);
+    bb.writeUInt8(at + 5, 0);
+    bb.writeUInt16LE(at + 6, shndx);
+    bb.writeInt64LE(at + 8, value);
+    bb.writeInt64LE(at + 16, size);
+}
+
+fn writeShdr(bb: ByteBuffer, at: Int, name: Int, kind: Int, flags: Int, off: Int, size: Int, link: Int, info: Int, align: Int, entsize: Int): Void {
+    bb.writeUInt32LE(at, name);
+    bb.writeUInt32LE(at + 4, kind);
+    bb.writeInt64LE(at + 8, flags);
+    bb.writeInt64LE(at + 16, 0);
+    bb.writeInt64LE(at + 24, off);
+    bb.writeInt64LE(at + 32, size);
+    bb.writeUInt32LE(at + 40, link);
+    bb.writeUInt32LE(at + 44, info);
+    bb.writeInt64LE(at + 48, align);
+    bb.writeInt64LE(at + 56, entsize);
+}
+
+fn findSymIndex(syms: Array<PendingSym>, name: String): Int {
+    let i = 0;
+    while i < syms.length() {
+        if syms[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export class ElfObjectBuilder {
+    let text: Array<Int>;
+    let textAlign: Int;
+    let rodata: Array<Int>;
+    let bssSize: Int;
+    let ehframe: Array<Int>;
+    let hasCie: Bool;
+    let localSyms: Array<PendingSym>;
+    let globalSyms: Array<PendingSym>;
+    let externSyms: Array<PendingSym>;
+    let textRelas: Array<PendingRela>;
+    let ehRelas: Array<PendingRela>;
+    let failed: Bool;
+    let errMsg: String;
+
+    init() {
+        this.text = [];
+        this.textAlign = 1;
+        this.rodata = [];
+        this.bssSize = 0;
+        this.ehframe = [];
+        this.hasCie = false;
+        this.localSyms = [];
+        this.globalSyms = [];
+        this.externSyms = [];
+        this.textRelas = [];
+        this.ehRelas = [];
+        this.failed = false;
+        this.errMsg = "";
+    }
+
+    fn fail(msg: String): Void {
+        if !this.failed {
+            this.failed = true;
+            this.errMsg = msg;
+        }
+    }
+
+    fn alignText(align: Int): Void {
+        if align <= 1 {
+            return;
+        }
+        if !isPow2(align) {
+            this.fail("E108: object: text alignment " + align.toString() + " is not a power of two");
+            return;
+        }
+        if align > this.textAlign {
+            this.textAlign = align;
+        }
+        let target = alignTo(this.text.length(), align);
+        while this.text.length() < target {
+            this.text.push(0);
+        }
+    }
+
+    fn alignRodata8(): Void {
+        let target = align8(this.rodata.length());
+        while this.rodata.length() < target {
+            this.rodata.push(0);
+        }
+    }
+
+    // Matches emit.rnx runtime string struct: refcount=-1, kind (1=ascii, 2=utf8),
+    // data ptr placeholder (0), byte len, cap (textLen + 1), UTF-8 bytes + NUL.
+    fn addStringLiteral(bytes: Array<Int>, textLen: Int, isAscii: Bool): Int {
+        this.alignRodata8();
+        let off = this.rodata.length();
+        appendInt32LE(this.rodata, -1);
+        if isAscii {
+            appendInt32LE(this.rodata, 1);
+        } else {
+            appendInt32LE(this.rodata, 2);
+        }
+        appendInt64LE(this.rodata, 0);
+        appendInt64LE(this.rodata, bytes.length());
+        appendInt64LE(this.rodata, textLen + 1);
+        let i = 0;
+        while i < bytes.length() {
+            this.rodata.push(bytes[i] & 255);
+            i = i + 1;
+        }
+        this.rodata.push(0);
+        return off;
+    }
+
+    fn allocBssCell8(): Int {
+        let off = align8(this.bssSize);
+        this.bssSize = off + 8;
+        return off;
+    }
+
+    fn defineFunc(name: String, value: Int, size: Int, isLocal: Bool): Void {
+        if isLocal {
+            this.localSyms.push(new PendingSym(name, STB_LOCAL, STT_FUNC, SEC_TEXT, value, size));
+            return;
+        }
+        if findSymIndex(this.globalSyms, name) >= 0 {
+            this.fail("E108: object: duplicate global symbol " + name);
+            return;
+        }
+        this.globalSyms.push(new PendingSym(name, STB_GLOBAL, STT_FUNC, SEC_TEXT, value, size));
+    }
+
+    fn defineObject(name: String, shndx: Int, value: Int, size: Int, isLocal: Bool): Void {
+        if isLocal {
+            this.localSyms.push(new PendingSym(name, STB_LOCAL, STT_OBJECT, shndx, value, size));
+            return;
+        }
+        if findSymIndex(this.globalSyms, name) >= 0 {
+            this.fail("E108: object: duplicate global symbol " + name);
+            return;
+        }
+        this.globalSyms.push(new PendingSym(name, STB_GLOBAL, STT_OBJECT, shndx, value, size));
+    }
+
+    fn requireExtern(name: String): Void {
+        if name == ".text" || name == ".rodata" || name == ".bss" {
+            return;
+        }
+        if findSymIndex(this.globalSyms, name) >= 0 {
+            return;
+        }
+        if findSymIndex(this.localSyms, name) >= 0 {
+            return;
+        }
+        if findSymIndex(this.externSyms, name) < 0 {
+            this.externSyms.push(new PendingSym(name, STB_GLOBAL, STT_NOTYPE, SHN_UNDEF, 0, 0));
+        }
+    }
+
+    fn addTextReloc(offset: Int, kind: Int, symName: String, addend: Int): Void {
+        if !isSupportedRelocKind(kind) {
+            this.fail("E108: object: unsupported relocation kind " + kind.toString() + " for " + symName);
+            return;
+        }
+        this.textRelas.push(new PendingRela(offset, kind, symName, addend));
+    }
+
+    fn addEhReloc(offset: Int, kind: Int, symName: String, addend: Int): Void {
+        if !isSupportedRelocKind(kind) {
+            this.fail("E108: object: unsupported eh_frame relocation kind " + kind.toString() + " for " + symName);
+            return;
+        }
+        this.ehRelas.push(new PendingRela(offset, kind, symName, addend));
+    }
+
+    // Standard x86-64 zR CIE verbatim from proto.rnx / gas oracle (24 bytes):
+    // length=20, id=0, ver=1, aug="zR", code_align=1, data_align=-8, ra=16,
+    // aug_len=1, fde_enc=pcrel|sdata4 (0x1b), def_cfa rsp+8, offset rip cfa-8.
+    fn ensureEhCie(): Void {
+        if this.hasCie {
+            return;
+        }
+        let cie: Array<Int> = [
+            0x14, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x01, 0x7A, 0x52, 0x00,
+            0x01, 0x78, 0x10, 0x01,
+            0x1B, 0x0C, 0x07, 0x08,
+            0x90, 0x01, 0x00, 0x00
+        ];
+        let i = 0;
+        while i < cie.length() {
+            this.ehframe.push(cie[i]);
+            i = i + 1;
+        }
+        this.hasCie = true;
+    }
+
+    fn appendFde(fnOff: Int, fnSize: Int, cfiOps: Array<Int>): Void {
+        this.ensureEhCie();
+        let fdeStart = this.ehframe.length();
+        // Record length excludes the 4-byte length field itself.
+        let bodyLen = 4 + 4 + 4 + 1 + cfiOps.length();
+        let fdeTotal = align8(4 + bodyLen);
+        let fdeLen = fdeTotal - 4;
+        let ciePtr = fdeStart + 4;
+        appendInt32LE(this.ehframe, fdeLen);
+        appendInt32LE(this.ehframe, ciePtr);
+        let pcBeginOff = this.ehframe.length();
+        appendInt32LE(this.ehframe, 0);
+        appendInt32LE(this.ehframe, fnSize);
+        this.ehframe.push(0);
+        let i = 0;
+        while i < cfiOps.length() {
+            this.ehframe.push(cfiOps[i] & 255);
+            i = i + 1;
+        }
+        while this.ehframe.length() < fdeStart + fdeTotal {
+            this.ehframe.push(0);
+        }
+        this.addEhReloc(pcBeginOff, R_X86_64_PC32, ".text", fnOff);
+    }
+
+    // Matches the fixed emit.rnx prologue/epilogue CFI stream:
+    // push rbp (1B), mov rbp, rsp (3B), body up to epilogueOff, pop rbp (1B), ret.
+    fn addStandardFde(fnOff: Int, fnSize: Int, epilogueOff: Int): Void {
+        let ops: Array<Int> = [];
+        appendAdvanceLoc(ops, 1);
+        ops.push(0x0E);
+        ops.push(0x10);
+        ops.push(0x86);
+        ops.push(0x02);
+        appendAdvanceLoc(ops, 3);
+        ops.push(0x0D);
+        ops.push(0x06);
+        let epiDelta = epilogueOff - 4;
+        if epiDelta > 0 {
+            appendAdvanceLoc(ops, epiDelta);
+        }
+        ops.push(0x0D);
+        ops.push(0x07);
+        ops.push(0x0E);
+        ops.push(0x10);
+        appendAdvanceLoc(ops, 1);
+        ops.push(0xC6);
+        ops.push(0x0E);
+        ops.push(0x08);
+        this.appendFde(fnOff, fnSize, ops);
+    }
+
+    fn build(): ObjectBuildResult {
+        if this.failed {
+            return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, this.errMsg);
+        }
+
+        let secNames: Array<String> = [
+            "",
+            ".text",
+            ".rela.text",
+            ".bss",
+            ".rodata",
+            ".note.GNU-stack",
+            ".eh_frame",
+            ".rela.eh_frame",
+            ".symtab",
+            ".strtab",
+            ".shstrtab"
+        ];
+        let shstrBytes: Array<Int> = [0];
+        let shstrOffs: Array<Int> = [];
+        let ni = 0;
+        while ni < secNames.length() {
+            if ni == 0 {
+                shstrOffs.push(0);
+            } else {
+                shstrOffs.push(appendStrBytes(shstrBytes, secNames[ni]));
+            }
+            ni = ni + 1;
+        }
+
+        // Deterministic symtab order: null, section locals, user locals, globals, externs.
+        let allSyms: Array<PendingSym> = [];
+        allSyms.push(new PendingSym("", STB_LOCAL, STT_NOTYPE, SHN_UNDEF, 0, 0));
+        allSyms.push(new PendingSym(".text", STB_LOCAL, STT_SECTION, SEC_TEXT, 0, 0));
+        allSyms.push(new PendingSym(".rodata", STB_LOCAL, STT_SECTION, SEC_RODATA, 0, 0));
+        allSyms.push(new PendingSym(".bss", STB_LOCAL, STT_SECTION, SEC_BSS, 0, 0));
+        let i = 0;
+        while i < this.localSyms.length() {
+            allSyms.push(this.localSyms[i]);
+            i = i + 1;
+        }
+        let firstGlobal = allSyms.length();
+        i = 0;
+        while i < this.globalSyms.length() {
+            allSyms.push(this.globalSyms[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while i < this.textRelas.length() {
+            this.requireExtern(this.textRelas[i].symName);
+            i = i + 1;
+        }
+        i = 0;
+        while i < this.ehRelas.length() {
+            this.requireExtern(this.ehRelas[i].symName);
+            i = i + 1;
+        }
+        i = 0;
+        while i < this.externSyms.length() {
+            allSyms.push(this.externSyms[i]);
+            i = i + 1;
+        }
+
+        let strtabBytes: Array<Int> = [0];
+        let objSyms: Array<ObjSymbol> = [];
+        i = 0;
+        while i < allSyms.length() {
+            let ps = allSyms[i];
+            let nameOff = 0;
+            if ps.name.length() > 0 && ps.kind != STT_SECTION {
+                nameOff = appendStrBytes(strtabBytes, ps.name);
+            }
+            objSyms.push(new ObjSymbol(nameOff, ps.bind, ps.kind, 0, ps.shndx, ps.value, ps.size));
+            i = i + 1;
+        }
+
+        let objRelas: Array<ObjRela> = [];
+        let resolvedTextRelas: Array<ObjRela> = [];
+        i = 0;
+        while i < this.textRelas.length() {
+            let pr = this.textRelas[i];
+            let symIdx = findSymIndex(allSyms, pr.symName);
+            if symIdx < 0 {
+                return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: object: unresolved reloc symbol " + pr.symName);
+            }
+            let r = new ObjRela(SEC_TEXT, pr.offset, pr.kind, symIdx, pr.addend);
+            resolvedTextRelas.push(r);
+            objRelas.push(r);
+            i = i + 1;
+        }
+        let resolvedEhRelas: Array<ObjRela> = [];
+        i = 0;
+        while i < this.ehRelas.length() {
+            let pr = this.ehRelas[i];
+            let symIdx = findSymIndex(allSyms, pr.symName);
+            if symIdx < 0 {
+                return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: object: unresolved eh_frame reloc symbol " + pr.symName);
+            }
+            let r = new ObjRela(SEC_EH_FRAME, pr.offset, pr.kind, symIdx, pr.addend);
+            resolvedEhRelas.push(r);
+            objRelas.push(r);
+            i = i + 1;
+        }
+
+        let textOff = alignTo(64, this.textAlign);
+        let rodataOff = align8(textOff + this.text.length());
+        let noteOff = rodataOff + this.rodata.length();
+        let bssOff = align8(noteOff);
+        let ehOff = align8(noteOff);
+        let relaTextOff = align8(ehOff + this.ehframe.length());
+        let relaTextLen = resolvedTextRelas.length() * 24;
+        let relaEhOff = relaTextOff + relaTextLen;
+        let relaEhLen = resolvedEhRelas.length() * 24;
+        let symtabOff = align8(relaEhOff + relaEhLen);
+        let symtabLen = objSyms.length() * 24;
+        let strtabOff = symtabOff + symtabLen;
+        let strtabLen = strtabBytes.length();
+        let shstrOff = align8(strtabOff + strtabLen);
+        let shstrLen = shstrBytes.length();
+        let shoff = align8(shstrOff + shstrLen);
+        let total = shoff + SEC_COUNT * 64;
+
+        // ByteBuffer.allocate returns zeroed memory, satisfying REQ-OBJ-03 padding.
+        let bb = ByteBuffer.allocate(total);
+        bb.writeUInt8(0, 127);
+        bb.writeUInt8(1, 69);
+        bb.writeUInt8(2, 76);
+        bb.writeUInt8(3, 70);
+        bb.writeUInt8(4, 2);
+        bb.writeUInt8(5, 1);
+        bb.writeUInt8(6, 1);
+        bb.writeUInt16LE(16, ET_REL);
+        bb.writeUInt16LE(18, EM_X86_64);
+        bb.writeUInt32LE(20, 1);
+        bb.writeInt64LE(32, 0);
+        bb.writeInt64LE(40, shoff);
+        bb.writeUInt16LE(58, 64);
+        bb.writeUInt16LE(60, SEC_COUNT);
+        bb.writeUInt16LE(62, SEC_SHSTRTAB);
+
+        i = 0;
+        while i < this.text.length() {
+            bb.writeUInt8(textOff + i, this.text[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while i < this.rodata.length() {
+            bb.writeUInt8(rodataOff + i, this.rodata[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while i < this.ehframe.length() {
+            bb.writeUInt8(ehOff + i, this.ehframe[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while i < resolvedTextRelas.length() {
+            let rr = resolvedTextRelas[i];
+            writeRela(bb, relaTextOff + i * 24, rr.offset, rr.sym, rr.kind, rr.addend);
+            i = i + 1;
+        }
+        i = 0;
+        while i < resolvedEhRelas.length() {
+            let rr = resolvedEhRelas[i];
+            writeRela(bb, relaEhOff + i * 24, rr.offset, rr.sym, rr.kind, rr.addend);
+            i = i + 1;
+        }
+        i = 0;
+        while i < objSyms.length() {
+            let os = objSyms[i];
+            writeSym(bb, symtabOff + i * 24, os.name, os.bind * 16 + os.kind, os.shndx, os.value, os.size);
+            i = i + 1;
+        }
+        i = 0;
+        while i < strtabBytes.length() {
+            bb.writeUInt8(strtabOff + i, strtabBytes[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while i < shstrBytes.length() {
+            bb.writeUInt8(shstrOff + i, shstrBytes[i]);
+            i = i + 1;
+        }
+
+        let sections: Array<ObjSection> = [
+            new ObjSection(0, SHT_NULL, 0, 0, 0, 0, 0, 0),
+            new ObjSection(shstrOffs[SEC_TEXT], SHT_PROGBITS, SHF_ALLOC + SHF_EXECINSTR, 0, 0, this.textAlign, textOff, this.text.length()),
+            new ObjSection(shstrOffs[SEC_RELA_TEXT], SHT_RELA, SHF_INFO_LINK, SEC_SYMTAB, SEC_TEXT, 8, relaTextOff, relaTextLen),
+            new ObjSection(shstrOffs[SEC_BSS], SHT_NOBITS, SHF_WRITE + SHF_ALLOC, 0, 0, 8, bssOff, this.bssSize),
+            new ObjSection(shstrOffs[SEC_RODATA], SHT_PROGBITS, SHF_ALLOC, 0, 0, 8, rodataOff, this.rodata.length()),
+            new ObjSection(shstrOffs[SEC_NOTE_GNU_STACK], SHT_PROGBITS, 0, 0, 0, 1, noteOff, 0),
+            new ObjSection(shstrOffs[SEC_EH_FRAME], SHT_PROGBITS, SHF_ALLOC, 0, 0, 8, ehOff, this.ehframe.length()),
+            new ObjSection(shstrOffs[SEC_RELA_EH_FRAME], SHT_RELA, SHF_INFO_LINK, SEC_SYMTAB, SEC_EH_FRAME, 8, relaEhOff, relaEhLen),
+            new ObjSection(shstrOffs[SEC_SYMTAB], SHT_SYMTAB, 0, SEC_STRTAB, firstGlobal, 8, symtabOff, symtabLen),
+            new ObjSection(shstrOffs[SEC_STRTAB], SHT_STRTAB, 0, 0, 0, 1, strtabOff, strtabLen),
+            new ObjSection(shstrOffs[SEC_SHSTRTAB], SHT_STRTAB, 0, 0, 0, 1, shstrOff, shstrLen)
+        ];
+
+        i = 0;
+        while i < sections.length() {
+            let s = sections[i];
+            let ent = 0;
+            if s.kind == SHT_RELA || s.kind == SHT_SYMTAB {
+                ent = 24;
+            }
+            writeShdr(bb, shoff + i * 64, s.name, s.kind, s.flags, s.off, s.size, s.link, s.info, s.align, ent);
+            i = i + 1;
+        }
+
+        let image = new ObjectImage(sections, objSyms, objRelas, bb, shstrOff, shstrLen, strtabOff, strtabLen, true);
+        return new ObjectBuildResult(true, bb, image, "");
+    }
+}
