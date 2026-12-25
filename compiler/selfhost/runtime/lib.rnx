@@ -23,6 +23,7 @@ import {
     Mutex,
     Thread
 } from "@std/sync";
+import { Promise } from "@std/async";
 import {
     fn malloc(n: Int): Int,
     fn free(p: Int): Void
@@ -100,7 +101,12 @@ import {
     fn epoll_wait(epfd: Int, events: Int, maxEvents: Int, timeoutMs: Int): Int,
     fn __errno_location(): Int,
     fn eventfd(count: Int, flags: Int): Int,
-    fn rnx_clock_monotonic_nanos(): Int
+    fn rnx_clock_monotonic_nanos(): Int,
+    fn recv(fd: Int, buf: Int, len: Int, flags: Int): Int,
+    fn send(fd: Int, buf: Int, len: Int, flags: Int): Int,
+    fn accept4(fd: Int, addr: Int, addrlen: Int, flags: Int): Int,
+    fn fcntl(fd: Int, cmd: Int, arg: Int): Int,
+    fn getsockopt(fd: Int, level: Int, optname: Int, optval: Int, optlen: Int): Int
 } from native "c";
 
 export class ScanCarry {
@@ -33107,6 +33113,17 @@ export class RtReactorState {
     let taskList: Array<Int>;
     let firedList: Array<Int>;
     let cbs: Array<fn(Int, Int): Void>;
+    // Part 20 op state, parallel to tokList. opKind: -1 closure-only (part 19
+    // path), 0 connect, 1 read, 2 write, 3 accept, -2 done (op settled, ignore
+    // further level-triggered re-fires). opBuf is the recv buffer (read) or send
+    // buffer (write); opLen is the read cap or write length; opOff is the write
+    // offset (0 for read/connect/accept). opPromise settles on completion.
+    let opKind: Array<Int>;
+    let opFd: Array<Int>;
+    let opBuf: Array<Int>;
+    let opLen: Array<Int>;
+    let opOff: Array<Int>;
+    let opPromise: Array<Promise<Int>>;
 
     init(epfd: Int, wakeFd: Int, base: Int) {
         this.epfd = epfd;
@@ -33122,6 +33139,12 @@ export class RtReactorState {
         this.taskList = [];
         this.firedList = [];
         this.cbs = [];
+        this.opKind = [];
+        this.opFd = [];
+        this.opBuf = [];
+        this.opLen = [];
+        this.opOff = [];
+        this.opPromise = [];
     }
 }
 
@@ -33190,7 +33213,106 @@ export class RtReactorPocket {
         st.taskList.push(taskId);
         st.firedList.push(0);
         st.cbs.push(clo);
+        // Part 20 op defaults: closure-only slot (opKind -1). opPromise is a
+        // settled dummy never touched on this path (deliver and close only read
+        // it when opKind >= 0).
+        st.opKind.push(-1);
+        st.opFd.push(0);
+        st.opBuf.push(0);
+        st.opLen.push(0);
+        st.opOff.push(0);
+        st.opPromise.push(Promise.resolve<Int>(0));
         return token;
+    }
+
+    // Register an IO op on the reactor's poll fd. The pocket sets O_NONBLOCK on
+    // the fd (F_SETFL, 4; O_NONBLOCK, 2048) at register time, for both listener
+    // and stream fds, so the loop's recv/send/accept4 return EAGAIN instead of
+    // blocking. kind: 0 connect, 1 read, 2 write, 3 accept. buf is the recv/send
+    // buffer pointer; len is the read cap (read) or write length (write); off is
+    // the write offset (0 otherwise). Returns a Promise<Int> settled by the loop
+    // on completion (fulfill with the result code, rejectWith on error or
+    // close-interrupt). clo is fired once on completion with (token, code): code
+    // is the fulfilled value (byte count, conn fd, 0 for connect) or -1 for an
+    // error or interrupt; a partial write fires only when fully flushed.
+    static fn registerOp(handle: Int, fd: Int, events: Int, taskId: Int, kind: Int, buf: Int, len: Int, off: Int, clo: fn(Int, Int): Void): Promise<Int> {
+        let wr = Promise.withResolvers<Int>();
+        let p: Promise<Int> = wr.promise;
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            p.rejectWith("bad reactor handle");
+            return p;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            p.rejectWith("reactor closed");
+            return p;
+        }
+        // O_NONBLOCK so the loop's IO never blocks the poll thread.
+        unsafe {
+            fcntl(fd, 4, 2048);
+        }
+        let token: Int = AtomicInt.byId(st.tokenCell).fetchAdd(1) + 1;
+        let added = RtPollPocket.pollAddFd(st.epfd, fd, events, token);
+        if added != 1 {
+            // The fd is already on the epoll set (a prior op or closure
+            // registration); update the mask and data token via MOD rather than
+            // failing EEXIST. This slice keeps one active registration per fd,
+            // matching sequential ops; the substrate queues ops per handle, so
+            // concurrent read+write on one fd is follow-up.
+            let modded = RtPollPocket.pollModFd(st.epfd, fd, events, token);
+            if modded != 1 {
+                p.rejectWith("epoll add/mod failed");
+                return p;
+            }
+        }
+        let slot: Int = st.tokList.length();
+        st.tokList.push(token);
+        st.taskList.push(taskId);
+        st.firedList.push(0);
+        st.cbs.push(clo);
+        st.opKind.push(kind);
+        st.opFd.push(fd);
+        st.opBuf.push(buf);
+        st.opLen.push(len);
+        st.opOff.push(off);
+        st.opPromise.push(p);
+        return p;
+    }
+
+    // Accept op: on EPOLLIN readiness the loop calls accept4(listener, SOCK_CLOEXEC
+    // | SOCK_NONBLOCK) inline (one accept per readiness, substrate parity) and
+    // fulfills with the new nonblocking conn fd. WouldBlock re-arms level-triggered.
+    static fn acceptOp(handle: Int, listenerFd: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
+        return RtReactorPocket.registerOp(handle, listenerFd, 1, taskId, 3, 0, 0, 0, clo);
+    }
+
+    // Connect op: fd is a socket with connect() in progress (EINPROGRESS) or
+    // already resolved. The loop registers EPOLLOUT|EPOLLERR|EPOLLHUP and, on
+    // readiness, checks getsockopt(SO_ERROR): 0 fulfills with 0, nonzero rejects
+    // with the errno (substrate completes with the raw os error code).
+    static fn connectOp(handle: Int, fd: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
+        // EPOLLOUT 4 | EPOLLERR 8 | EPOLLHUP 16 = 28.
+        return RtReactorPocket.registerOp(handle, fd, 28, taskId, 0, 0, 0, 0, clo);
+    }
+
+    // Read op: on EPOLLIN (or EPOLLHUP for EOF) readiness the loop performs one
+    // recv(fd, buf, min(len, 65536)) inline (substrate parity: one recv per
+    // readiness). n > 0 fulfills with n; n == 0 fulfills with 0 (EOF); EAGAIN
+    // re-arms level-triggered; other errors reject.
+    static fn readOp(handle: Int, fd: Int, buf: Int, max: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
+        // EPOLLIN 1 | EPOLLHUP 16 = 17.
+        return RtReactorPocket.registerOp(handle, fd, 17, taskId, 1, buf, max, 0, clo);
+    }
+
+    // Write op: the loop sends from opOff until the buffer is fully flushed or
+    // would-block. A partial flush keeps the op registered (EPOLLOUT level-
+    // triggered re-fires) and continues from opOff on the next readiness; the
+    // promise fulfills with the total length only once everything is out (substrate
+    // parity: complete with the total byte count once drained). EPOLLERR/HUP
+    // without EPOLLOUT rejects.
+    static fn writeOp(handle: Int, fd: Int, buf: Int, len: Int, taskId: Int, clo: fn(Int, Int): Void): Promise<Int> {
+        // EPOLLOUT 4 | EPOLLERR 8 | EPOLLHUP 16 = 28.
+        return RtReactorPocket.registerOp(handle, fd, 28, taskId, 2, buf, len, 0, clo);
     }
 
     // Wake the poll thread: write 1 to the eventfd so an idle pollWait returns.
@@ -33242,6 +33364,13 @@ export class RtReactorPocket {
         while i < st.tokList.length() {
             if st.firedList[i] == 0 {
                 st.firedList[i] = 1;
+                let kind = st.opKind[i];
+                // Part 20 fate: a pending op (not done) completes INTERRUPTED.
+                // Reject its promise and drop its IO state consistently.
+                if kind >= 0 && kind != -2 {
+                    st.opPromise[i].rejectWith("interrupted");
+                    st.opKind[i] = -2;
+                }
                 st.cbs[i](st.tokList[i], -1);
             }
             i = i + 1;
@@ -33273,19 +33402,175 @@ export class RtReactorPocket {
     }
 
     // Deliver one readiness event: bump the completion counter, record the last
-    // token/mask/task in atomic cells, and invoke the task's closure on the poll
-    // thread with (token, mask).
+    // token/mask/task in atomic cells, then either perform the op's IO inline
+    // (part 20) or invoke the closure (part 19 path). A done op (opKind -2) is
+    // ignored, so level-triggered re-fires never double-complete.
     static fn deliver(st: RtReactorState, token: Int, mask: Int): Void {
         let slot = RtReactorPocket.slotForToken(st, token);
         if slot < 0 {
             return;
         }
-        st.firedList[slot] = 1;
+        let kind = st.opKind[slot];
+        if kind == -2 {
+            return;
+        }
         AtomicInt.byId(st.completionCell).fetchAdd(1);
         AtomicInt.byId(st.lastTaskCell).set(st.taskList[slot]);
         AtomicInt.byId(st.lastMaskCell).set(mask);
         AtomicInt.byId(st.lastTokenCell).set(token);
+        if kind >= 0 {
+            RtReactorPocket.performOp(st, slot, mask);
+            return;
+        }
+        st.firedList[slot] = 1;
         st.cbs[slot](token, mask);
+    }
+
+    // Perform one op's IO inline on the poll thread, then settle its promise and
+    // fire its closure once. EAGAIN/EWOULDBLOCK (11) re-arms level-triggered
+    // without completing (the next readiness continues); EINTR (4) is treated as
+    // blocked for boundedness. Error codes: connect rejects with the SO_ERROR
+    // errno (substrate surfaces the raw os error); read/write/accept reject with
+    // -1-class messages. The closure fires (token, code) where code is the
+    // fulfilled value or -1.
+    static fn performOp(st: RtReactorState, slot: Int, mask: Int): Void {
+        let kind = st.opKind[slot];
+        let fd = st.opFd[slot];
+        let pr = st.opPromise[slot];
+        let token = st.tokList[slot];
+        if kind == 0 {
+            // Connect: getsockopt(SOL_SOCKET=1, SO_ERROR=4).
+            let soVal: Int = unsafe {
+                malloc(4)
+            };
+            let soLen: Int = unsafe {
+                malloc(4)
+            };
+            let err: Int = 0;
+            unsafe {
+                Pointer.fromAddress<Int>(soVal).write(0);
+                Pointer.fromAddress<Int>(soLen).write(4);
+                getsockopt(fd, 1, 4, soVal, soLen);
+                err = Pointer.fromAddress<Int>(soVal).read();
+                free(soLen);
+                free(soVal);
+            }
+            st.firedList[slot] = 1;
+            st.opKind[slot] = -2;
+            if err == 0 {
+                pr.fulfill(0);
+                st.cbs[slot](token, 0);
+            } else {
+                pr.rejectWith("connect failed: " + err.toString());
+                st.cbs[slot](token, -1);
+            }
+            return;
+        }
+        if kind == 1 {
+            // Read: one recv per readiness, cap min(len, 65536).
+            let cap = st.opLen[slot];
+            if cap > 65536 {
+                cap = 65536;
+            }
+            if cap <= 0 {
+                cap = 1;
+            }
+            let n: Int = unsafe {
+                recv(fd, st.opBuf[slot], cap, 0)
+            };
+            st.firedList[slot] = 1;
+            st.opKind[slot] = -2;
+            if n > 0 {
+                pr.fulfill(n);
+                st.cbs[slot](token, n);
+            } else if n == 0 {
+                pr.fulfill(0);
+                st.cbs[slot](token, 0);
+            } else {
+                let e = RtPollPocket.errno();
+                if e == 11 || e == 4 {
+                    // EAGAIN/EWOULDBLOCK or EINTR: re-arm level-triggered, no
+                    // completion. Restore the pending kind so the next readiness
+                    // retries.
+                    st.opKind[slot] = 1;
+                    st.firedList[slot] = 0;
+                    return;
+                }
+                st.cbs[slot](token, -1);
+                pr.rejectWith("recv failed");
+            }
+            return;
+        }
+        if kind == 2 {
+            // Write: send from opOff until flushed or would-block.
+            let buf = st.opBuf[slot];
+            let len = st.opLen[slot];
+            let off = st.opOff[slot];
+            // EPOLLERR (8) or EPOLLHUP (16) without EPOLLOUT (4): peer gone.
+            if (mask & 8) != 0 || ((mask & 16) != 0 && (mask & 4) == 0) {
+                st.firedList[slot] = 1;
+                st.opKind[slot] = -2;
+                pr.rejectWith("send failed");
+                st.cbs[slot](token, -1);
+                return;
+            }
+            let sent = off;
+            while sent < len {
+                let n: Int = unsafe {
+                    send(fd, buf + sent, len - sent, 0)
+                };
+                if n > 0 {
+                    sent = sent + n;
+                } else if n == 0 {
+                    break;
+                } else {
+                    let e = RtPollPocket.errno();
+                    if e == 11 || e == 4 {
+                        // Would-block or interrupted: partial flush, re-arm.
+                        break;
+                    }
+                    st.opOff[slot] = sent;
+                    st.firedList[slot] = 1;
+                    st.opKind[slot] = -2;
+                    pr.rejectWith("send failed");
+                    st.cbs[slot](token, -1);
+                    return;
+                }
+            }
+            st.opOff[slot] = sent;
+            if sent >= len {
+                st.firedList[slot] = 1;
+                st.opKind[slot] = -2;
+                pr.fulfill(len);
+                st.cbs[slot](token, len);
+            }
+            // else: partial, keep opKind 2 and EPOLLOUT registered; the next
+            // readiness continues from opOff.
+            return;
+        }
+        if kind == 3 {
+            // Accept: one accept4 per readiness, SOCK_CLOEXEC|SOCK_NONBLOCK.
+            let connFd: Int = unsafe {
+                accept4(fd, 0, 0, 526336)
+            };
+            st.firedList[slot] = 1;
+            st.opKind[slot] = -2;
+            if connFd >= 0 {
+                pr.fulfill(connFd);
+                st.cbs[slot](token, connFd);
+            } else {
+                let e = RtPollPocket.errno();
+                if e == 11 || e == 4 {
+                    // No pending connection: re-arm level-triggered.
+                    st.opKind[slot] = 3;
+                    st.firedList[slot] = 0;
+                    return;
+                }
+                pr.rejectWith("accept failed");
+                st.cbs[slot](token, -1);
+            }
+            return;
+        }
     }
 
     // The poll loop for one reactor. Bounded: pollWait timeout 100ms, shutdown

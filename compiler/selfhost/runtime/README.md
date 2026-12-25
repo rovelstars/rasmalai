@@ -17047,3 +17047,140 @@ RtReactorPocket + eventfd/clock decls), `compiler/selfhost/runtime/tests/
 reactor_pocket.rnx` (new), `compiler/selfhost/runtime/tests/epoll_pocket.rnx`
 (clock decl import moved to lib), README. No Rust substrate edits, no reactor.rs
 changes, no stdlib edits.
+
+## Reactor IO ops (landed, Part 20)
+
+`RtReactorPocket` now performs socket IO inside the poll loop, completing the
+substrate reactor replacement core: accept, connect, read, and write tasks run
+inline on readiness (the substrate model where `try_request` does recv/send/accept
+inline and completes the OpSlot with a result, byte count, or error). Each op
+settles a `Promise<Int>` and fires its closure once with `(token, code)`.
+
+### Substrate op semantics (evidence from reactor.rs)
+
+| Op | Substrate behavior (cite) | Pocket mirror |
+| --- | --- | --- |
+| Connect | On EPOLLOUT readiness, `take_error()` (SO_ERROR); error completes with the raw os error code, success with 0; NotConnected requeues (try_request, reactor.rs:1164-1190) | getsockopt(SO_ERROR): 0 fulfills 0, nonzero rejects with the errno |
+| Read | One `stream.read()` per readiness, cap `min(max, MAX_CHUNK=65536)`; WouldBlock requeues (LT re-fires); error completes -1 (try_request, reactor.rs:1192-1245) | One `recv(fd, buf, min(max, 65536))` per readiness; n>0 fulfills n, n==0 fulfills 0 (EOF), EAGAIN re-arms, other errors reject |
+| Write | Loop fills write_buf to `WRITE_BUF_CAP`, `flush_entry_write` loops `stream.write` until drained or WouldBlock; partial re-arms EPOLLOUT; completes with the total count once drained (try_request reactor.rs:1247-1277, flush_entry_write reactor.rs:363) | `send` from offset until flushed or would-block; partial keeps the op registered (EPOLLOUT LT re-fires) and continues from the offset; fulfills the total length once fully flushed |
+| Accept | One `listener.accept()` per readiness; WouldBlock parks (LT re-fires); success registers the stream READABLE and completes with the stream handle (try_accept, reactor.rs:1282-1345) | One `accept4(listener, SOCK_CLOEXEC\|SOCK_NONBLOCK)` per readiness; fulfills the new nonblocking conn fd; EAGAIN re-arms |
+
+OpSlot completion is idempotent (done flag, reactor.rs:59-89); the pocket mirrors
+this with the `opKind == -2` done guard so level-triggered re-fires never
+double-complete. Cancellation completes with -4 (reactor.rs:91-109); the pocket's
+close-interrupt rejects pending ops with "interrupted".
+
+### API added
+
+- `acceptOp(handle, listenerFd, taskId, clo) -> Promise<Int>` — fulfills the new
+  nonblocking conn fd on EPOLLIN readiness.
+- `connectOp(handle, fd, taskId, clo) -> Promise<Int>` — fd has connect() in
+  progress; fulfills 0 on SO_ERROR 0, rejects with the errno otherwise.
+- `readOp(handle, fd, buf, max, taskId, clo) -> Promise<Int>` — one recv per
+  readiness; fulfills the byte count (0 for EOF).
+- `writeOp(handle, fd, buf, len, taskId, clo) -> Promise<Int>` — sends until
+  flushed; fulfills the total length once drained, partial flushes re-arm.
+
+`clo: fn(Int, Int): Void` fires once on completion with `(token, code)`: code is
+the fulfilled value (byte count, conn fd, 0 for connect) or -1 for an error or
+close-interrupt. A partial write fires only when fully flushed.
+
+### Nonblocking and would-block
+
+The pocket sets O_NONBLOCK (fcntl F_SETFL=4, O_NONBLOCK=2048) on every fd at op
+register time, for both listener and stream fds, so the loop's recv/send/accept4
+return EAGAIN instead of blocking the poll thread. Would-block (EAGAIN/EWOULDBLOCK,
+errno 11) and EINTR (4) re-arm level-triggered without completing: the next
+readiness continues. This is the retry mechanism — no edge drain loop is needed
+because level-triggered readiness re-fires while the condition holds (state: the
+substrate is LT, mio never sets EPOLLET).
+
+Partial IO decisions, with evidence:
+- Read: one recv per readiness, not a drain loop (substrate try_request Op::Read
+  does a single `stream.read`, reactor.rs:1212/1227). The caller submits another
+  readOp for the next chunk.
+- Write: loops `send` until flushed or would-block, completing with the total count
+  once drained (substrate flush_entry_write loops `stream.write` until the buffer
+  is empty, reactor.rs:363-405; Op::Write completes with `req.max`, the total,
+  reactor.rs:1250/1260). A partial flush keeps the op registered and continues from
+  the offset on the next EPOLLOUT readiness.
+
+One active registration per fd: re-registering an fd already on the epoll set uses
+EPOLL_CTL_MOD (update mask + data token) rather than failing EEXIST. This supports
+sequential ops per fd; concurrent read+write on one fd needs the substrate's
+per-handle op queue and is follow-up.
+
+### Connect completion
+
+connectOp registers EPOLLOUT|EPOLLERR|EPOLLHUP. On readiness, getsockopt(SOL_SOCKET=1,
+SO_ERROR=4): 0 fulfills 0 (handshake complete, including the kernel completing the
+TCP handshake into the listener's backlog without accept() being called), nonzero
+rejects with the errno (ECONNREFUSED 111 for a refused connect). EPOLLERR or
+EPOLLHUP-without-EPOLLOUT on a write rejects (peer gone).
+
+### Cancellation on close
+
+close() completes pending (unfired) ops with INTERRUPTED: the promise rejects with
+"interrupted" and the closure fires -1, dropping the op's IO state consistently
+(opKind set to -2). This matches the part 19 fate (pending tasks complete INTERRUPTED)
+extended to ops. Double-complete is impossible: the op is marked done (opKind -2)
+before settling, and deliver ignores done tokens on level-triggered re-fires.
+
+### TLS reactor integration (design note, not implemented)
+
+The pocket TLS sessions (parts 14-17) are blocking-fd based. Nonblocking TLS maps
+onto the read/write ops: SSL_set_fd on a nonblocking fd, then SSL_read/SSL_write
+returning WANT_READ/WANT_WRITE (kinds from parts 14-17) driven by the loop. The
+integration shape: a TlsRead op registers the session's fd for EPOLLIN and, on
+readiness, calls SSL_read in the loop; WANT_READ re-arms EPOLLIN, WANT_WRITE arms
+EPOLLOUT and drives a TlsWrite op (SSL_write in the loop), WANT_DONE completes the
+promise with the byte count, other errors reject. The substrate bind_tls rows
+(`__rnx_reactor_bind_*` for TlsHandshake/TlsRead/TlsWrite, reactor.rs Op variants
+165-174) would need a pocket op per TLS kind carrying the SSL* handle, with the
+loop performing SSL_read/SSL_write inline and settling the task's promise. The
+handshake op would drive SSL_connect across multiple EPOLLOUT/EPOLLIN readinesses
+(WANT_READ/WANT_WRITE). Not landed this part.
+
+### Proofs (tests/reactor_ops.rnx, bounded waits everywhere)
+
+| Test | Scenario | Result |
+| --- | --- | --- |
+| `reactorOpsAcceptEcho` | accept task fires on client connect; conn fd usable for echo via read/write ops ("ping" in, "pong" out) | PASS 6.7ms |
+| `reactorOpsConnectSoError` | connect completes on the listener's accept queue (SO_ERROR 0 path), fulfills 0 | PASS 2.6ms |
+| `reactorOpsReadChunks` | writer writes 3 chunks with delays; reader collects via sequential readOps, each getting one chunk's exact bytes | PASS 42ms |
+| `reactorOpsWritePartial` | 200KB buf exceeds the socket buffer with a slow reader; write op completes the full count eventually, bounded | PASS 2.5ms |
+| `reactorOpsConnectRefused` | no listener: rejects with ECONNREFUSED (111), not a hang | PASS 2.5ms |
+| `reactorOpsClosePendingInterrupted` | close with a pending read op: promise rejects "interrupted", closure fires -1 | PASS 50ms |
+| `reactorOpsDoubleCompleteGuard` | single completion per op: level-triggered re-fire ignored (opKind -2), closure fires once | PASS 102ms |
+
+All 7 pass. Bounded waits: closure-set cells polled with a cap, promises awaited
+only after the cell signals settlement (so wait() returns immediately), loop waits
+timeout-capped (100ms pollWait), joins bounded.
+
+### Adoption sites (follow-up, not landed)
+
+The substrate `__rnx_reactor_bind_*` rows (connect/recv/send/recv_buf/send_buf/
+accept) and the `rnx_net_*` sync APIs (rnx_net_connect_start/wait, recv_or_wait,
+send_or_wait, listener_bind/accept_start/accept_wait) are the consumer surface.
+A pocket-backed reactor would replace their underlying pump: bind rows register
+the op onto the pocket's epoll fd, readiness delivery performs the IO inline, and
+OpSlot completion settles the task's promise. The `rnx_net_*` sync wrappers would
+park on the pocket op's promise. Consumers adopt later; no stdlib reactor/net
+wrapper edits this part.
+
+### Census
+
+No substrate exports (compiler/runtime untouched). The new "c" decls (recv, send,
+accept4, fcntl, getsockopt) follow the mmap/eventfd precedent (rnx-side native-c,
+outside the RtForeignDecls io/clock cluster of 15 and the RtSocketForeignDecls
+rnx_net_*/rnx_dns_* cluster of 20). No pin updates demanded; census tests pass
+within the suite.
+
+Suite: 815 -> 822 (seven new tests), all green. tls 28/0, epoll 15/0, reactor
+filter 65/0 unchanged.
+
+Files changed: `compiler/selfhost/runtime/lib.rnx` (RtReactorPocket IO ops:
+registerOp/acceptOp/connectOp/readOp/writeOp/performOp, op-state arrays, MOD
+fallback, close-interrupt; recv/send/accept4/fcntl/getsockopt decls; Promise
+import), `compiler/selfhost/runtime/tests/reactor_ops.rnx` (new), README. No Rust
+substrate edits, no reactor.rs changes, no stdlib edits.

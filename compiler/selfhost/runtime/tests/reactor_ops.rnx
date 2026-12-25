@@ -1,0 +1,599 @@
+//! Reactor IO ops proof (Part 20).
+//!
+//! Exercises RtReactorPocket's inline-IO ops over the poll loop: accept, connect,
+//! read, write tasks performed inside the loop (substrate model: try_request does
+//! recv/send/accept inline on readiness, completes the slot with result/byte-count/
+//! error). Each op settles a Promise<Int> on completion and fires its closure once
+//! with (token, code). Bounded waits everywhere: closure-set cells polled with a
+//! cap, promise awaited only after the cell signals settlement (so wait() returns
+//! immediately), loop waits timeout-capped.
+//!
+//! Substrate op semantics mirrored (compiler/runtime/src/reactor.rs):
+//! - Connect: EPOLLOUT readiness -> getsockopt(SO_ERROR); 0 fulfills, nonzero
+//!   rejects with the raw errno (try_request Op::Connect, reactor.rs:1164).
+//! - Read: one recv per readiness, cap min(max, 65536); WouldBlock re-arms LT
+//!   (try_request Op::Read, reactor.rs:1192).
+//! - Write: send from offset until flushed or would-block; partial re-arms LT,
+//!   completes with the total count once drained (try_request Op::Write,
+//!   reactor.rs:1247; flush_entry_write reactor.rs:363).
+//! - Accept: one accept4 per readiness; WouldBlock re-arms LT (try_accept,
+//!   reactor.rs:1282).
+import {
+    RtReactorPocket,
+    RtPollPocket,
+    RtTlsPocket,
+    socket,
+    bind,
+    listen,
+    connect,
+    accept4,
+    fcntl,
+    getsockopt,
+    recv,
+    send,
+    write,
+    read,
+    close,
+    socketpair,
+    malloc,
+    free,
+    rnx_clock_monotonic_nanos
+} from "../lib";
+import { AtomicInt, Thread } from "@std/sync";
+import { Promise } from "@std/async";
+
+// EPOLLIN 1, EPOLLOUT 4, EPOLLERR 8, EPOLLHUP 16.
+// AF_INET 2, SOCK_STREAM 1. SOL_SOCKET 1, SO_ERROR 4.
+// F_SETFL 4, O_NONBLOCK 2048. SOCK_CLOEXEC|SOCK_NONBLOCK = 526336.
+// EAGAIN/EWOULDBLOCK 11, ECONNREFUSED 111, EINPROGRESS 115, EINTR 4.
+
+fn epSocketPair(): Array<Int> {
+    let sv: Int = unsafe {
+        malloc(8)
+    };
+    let rc: Int = unsafe {
+        socketpair(1, 1, 0, sv)
+    };
+    assert(rc == 0, "socketpair rc=" + rc.toString());
+    let raw: Int = unsafe {
+        Pointer.fromAddress<Int>(sv).read()
+    };
+    let r: Int = raw & 0xFFFFFFFF;
+    let w: Int = (raw >> 32) & 0xFFFFFFFF;
+    unsafe {
+        free(sv);
+    }
+    return [r, w];
+}
+
+// Bounded poll of an atomic cell until it equals target or timeoutMs elapses.
+fn reactorPollCell(cellId: Int, target: Int, timeoutMs: Int): Bool {
+    let waited = 0;
+    while waited < timeoutMs {
+        if AtomicInt.byId(cellId).get() == target {
+            return true;
+        }
+        RtTlsPocket.sleepMs(2);
+        waited = waited + 2;
+    }
+    return AtomicInt.byId(cellId).get() == target;
+}
+
+// Extract the Err payload of a Result<Int, String> ("" for Ok).
+fn resultErr(r: Result<Int, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+// Pack a 16-byte sockaddr_in for 127.0.0.1:port. family u16=2 at 0, port u16
+// (network order) at 2, addr u32 at 4 (127.0.0.1 in network order stored as a
+// little-endian u32 = 0x0100007F, so the bytes land [0x7F,0,0,1]), sin_zero zeroed.
+fn makeSockaddr(port: Int): Int {
+    let sa: Int = unsafe {
+        malloc(16)
+    };
+    let portBE: Int = ((port & 0xFF) << 8) | (port >> 8);
+    let familyPort: Int = 2 | (portBE << 16);
+    unsafe {
+        Pointer.fromAddress<Int>(sa).write(familyPort);
+        Pointer.fromAddress<Int>(sa + 4).write(0x0100007F);
+        Pointer.fromAddress<Int>(sa + 8).write(0);
+    }
+    return sa;
+}
+
+// A listening TCP socket on 127.0.0.1:port, set nonblocking. Returns the fd.
+fn makeListener(port: Int): Int {
+    let fd: Int = unsafe {
+        socket(2, 1, 0)
+    };
+    assert(fd >= 0, "listener socket fd=" + fd.toString());
+    let sa = makeSockaddr(port);
+    let rc: Int = unsafe {
+        bind(fd, sa, 16)
+    };
+    assert(rc == 0, "bind rc=" + rc.toString());
+    unsafe {
+        free(sa);
+    }
+    let lr: Int = unsafe {
+        listen(fd, 8)
+    };
+    assert(lr == 0, "listen rc=" + lr.toString());
+    unsafe {
+        fcntl(fd, 4, 2048);
+    }
+    return fd;
+}
+
+// A nonblocking client socket connected (or connecting) to 127.0.0.1:port.
+// connect() returns 0 (immediate) or -1 EINPROGRESS (115) for nonblock.
+fn makeClient(port: Int): Int {
+    let fd: Int = unsafe {
+        socket(2, 1, 0)
+    };
+    assert(fd >= 0, "client socket fd=" + fd.toString());
+    unsafe {
+        fcntl(fd, 4, 2048);
+    }
+    let sa = makeSockaddr(port);
+    unsafe {
+        connect(fd, sa, 16);
+    }
+    unsafe {
+        free(sa);
+    }
+    return fd;
+}
+
+test fn reactorOpsAcceptEcho(): Void {
+    // Accept task fires on client connect (conn fd usable for echo via read/write).
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create, handle=" + handle.toString());
+    let listener = makeListener(19471);
+    let doneCell = 518000500;
+    let connCell = 518000501;
+    AtomicInt.byId(doneCell).set(0);
+    AtomicInt.byId(connCell).set(0);
+    let clo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(connCell).set(c);
+        AtomicInt.byId(doneCell).set(1);
+    };
+    let acceptP = RtReactorPocket.acceptOp(handle, listener, 100, clo);
+    // Blocking client: connect() completes the handshake (returns 0), so the
+    // subsequent write/read block reliably for the echo.
+    let client: Int = unsafe {
+        socket(2, 1, 0)
+    };
+    assert(client >= 0, "client socket");
+    let csa = makeSockaddr(19471);
+    let crc: Int = unsafe {
+        connect(client, csa, 16)
+    };
+    assert(crc == 0, "client connect rc=" + crc.toString());
+    unsafe {
+        free(csa);
+    }
+    let fired = reactorPollCell(doneCell, 1, 2000);
+    assert(fired, "accept op fired on client connect");
+    let connFd = AtomicInt.byId(connCell).get();
+    assert(connFd >= 0, "conn fd=" + connFd.toString());
+    let res = acceptP.wait();
+    assert(res.isOk(), "accept promise ok");
+    assert(res.unwrapOr(0) == connFd, "accept value = conn fd, got " + res.unwrapOr(0).toString());
+
+    // Client writes "ping"; readOp on the conn fd collects it.
+    let pbuf: Int = unsafe {
+        malloc(8)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(pbuf).write(112);
+        Pointer.fromAddress<Byte>(pbuf + 1).write(105);
+        Pointer.fromAddress<Byte>(pbuf + 2).write(110);
+        Pointer.fromAddress<Byte>(pbuf + 3).write(103);
+    }
+    unsafe {
+        write(client, pbuf, 4);
+    }
+    let rbuf: Int = unsafe {
+        malloc(16)
+    };
+    let rdone = 518000502;
+    AtomicInt.byId(rdone).set(0);
+    let rclo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(rdone).set(1);
+    };
+    let readP = RtReactorPocket.readOp(handle, connFd, rbuf, 16, 101, rclo);
+    let rfired = reactorPollCell(rdone, 1, 2000);
+    assert(rfired, "read op fired");
+    let rres = readP.wait();
+    assert(rres.isOk(), "read ok");
+    assert(rres.unwrapOr(0) == 4, "read 4 bytes, got " + rres.unwrapOr(0).toString());
+    // "ping" as u32 LE = 0x676E6970.
+    let word: Int = unsafe {
+        Pointer.fromAddress<Int>(rbuf).read()
+    } & 0xFFFFFFFF;
+    assert(word == 0x676E6970, "read bytes = ping, got 0x" + word.toString());
+
+    // writeOp on the conn fd sends "pong"; client reads it.
+    let wbuf: Int = unsafe {
+        malloc(8)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(wbuf).write(112);
+        Pointer.fromAddress<Byte>(wbuf + 1).write(111);
+        Pointer.fromAddress<Byte>(wbuf + 2).write(110);
+        Pointer.fromAddress<Byte>(wbuf + 3).write(103);
+    }
+    let wdone = 518000504;
+    AtomicInt.byId(wdone).set(0);
+    let wclo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(wdone).set(1);
+    };
+    let writeP = RtReactorPocket.writeOp(handle, connFd, wbuf, 4, 102, wclo);
+    let wfired = reactorPollCell(wdone, 1, 2000);
+    assert(wfired, "write op fired");
+    let wres = writeP.wait();
+    assert(wres.isOk() && wres.unwrapOr(0) == 4, "write 4 bytes, got " + wres.unwrapOr(0).toString());
+    let cbuf: Int = unsafe {
+        malloc(8)
+    };
+    let got2: Int = unsafe {
+        read(client, cbuf, 4)
+    };
+    assert(got2 == 4, "client read 4 pong bytes, got " + got2.toString());
+    let pong: Int = unsafe {
+        Pointer.fromAddress<Int>(cbuf).read()
+    } & 0xFFFFFFFF;
+    assert(pong == 0x676E6F70, "client got pong, got 0x" + pong.toString());
+
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(client);
+        close(listener);
+        free(pbuf);
+        free(rbuf);
+        free(wbuf);
+        free(cbuf);
+    }
+}
+
+test fn reactorOpsConnectSoError(): Void {
+    // Connect task completes on the listener's accept queue (SO_ERROR 0 path):
+    // the kernel completes the TCP handshake into the backlog, so connect resolves
+    // 0 without accept() being called.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let listener = makeListener(19472);
+    let doneCell = 518000510;
+    let codeCell = 518000511;
+    AtomicInt.byId(doneCell).set(0);
+    AtomicInt.byId(codeCell).set(0);
+    let clo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(codeCell).set(c);
+        AtomicInt.byId(doneCell).set(1);
+    };
+    let client = makeClient(19472);
+    let connP = RtReactorPocket.connectOp(handle, client, 200, clo);
+    let fired = reactorPollCell(doneCell, 1, 2000);
+    assert(fired, "connect op fired (SO_ERROR path)");
+    let res = connP.wait();
+    assert(res.isOk(), "connect fulfilled, err=" + resultErr(res));
+    assert(res.unwrapOr(0) == 0, "connect code 0, got " + res.unwrapOr(0).toString());
+    assert(AtomicInt.byId(codeCell).get() == 0, "closure code 0");
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(client);
+        close(listener);
+    }
+}
+
+test fn reactorOpsReadChunks(): Void {
+    // Writer writes 3 chunks with delays; reader collects via sequential readOps,
+    // each op performing one recv per readiness and getting one chunk's exact bytes.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let b1: Int = unsafe {
+        malloc(16)
+    };
+    let b2: Int = unsafe {
+        malloc(16)
+    };
+    let b3: Int = unsafe {
+        malloc(16)
+    };
+    // "hello" "world" "!!!"
+    unsafe {
+        Pointer.fromAddress<Byte>(b1).write(104);
+        Pointer.fromAddress<Byte>(b1 + 1).write(101);
+        Pointer.fromAddress<Byte>(b1 + 2).write(108);
+        Pointer.fromAddress<Byte>(b1 + 3).write(108);
+        Pointer.fromAddress<Byte>(b1 + 4).write(111);
+        Pointer.fromAddress<Byte>(b2).write(119);
+        Pointer.fromAddress<Byte>(b2 + 1).write(111);
+        Pointer.fromAddress<Byte>(b2 + 2).write(114);
+        Pointer.fromAddress<Byte>(b2 + 3).write(108);
+        Pointer.fromAddress<Byte>(b2 + 4).write(100);
+        Pointer.fromAddress<Byte>(b3).write(33);
+        Pointer.fromAddress<Byte>(b3 + 1).write(33);
+        Pointer.fromAddress<Byte>(b3 + 2).write(33);
+    }
+    // Writer thread: chunk1, delay, chunk2, delay, chunk3.
+    let writer = Thread.spawn((): Int => {
+        unsafe {
+            write(w, b1, 5);
+        }
+        RtTlsPocket.sleepMs(20);
+        unsafe {
+            write(w, b2, 5);
+        }
+        RtTlsPocket.sleepMs(20);
+        unsafe {
+            write(w, b3, 5);
+        }
+        return 0;
+    });
+    // Sequential readOps on r: each gets the next chunk.
+    let d1 = 518000520;
+    let d2 = 518000521;
+    let d3 = 518000522;
+    let e1 = 518000523;
+    let e2 = 518000524;
+    let e3 = 518000525;
+    AtomicInt.byId(d1).set(0);
+    AtomicInt.byId(d2).set(0);
+    AtomicInt.byId(d3).set(0);
+    AtomicInt.byId(e1).set(0);
+    AtomicInt.byId(e2).set(0);
+    AtomicInt.byId(e3).set(0);
+    let c1 = (t: Int, c: Int): Void => {
+        AtomicInt.byId(e1).set(RtPollPocket.errno());
+        AtomicInt.byId(d1).set(1);
+    };
+    let c2 = (t: Int, c: Int): Void => {
+        AtomicInt.byId(e2).set(RtPollPocket.errno());
+        AtomicInt.byId(d2).set(1);
+    };
+    let c3 = (t: Int, c: Int): Void => {
+        AtomicInt.byId(e3).set(RtPollPocket.errno());
+        AtomicInt.byId(d3).set(1);
+    };
+    let p1 = RtReactorPocket.readOp(handle, r, b1, 16, 301, c1);
+    assert(reactorPollCell(d1, 1, 2000), "chunk1 read fired");
+    let r1 = p1.wait();
+    assert(r1.isOk() && r1.unwrapOr(0) == 5, "chunk1 = 5 bytes, got " + r1.unwrapOr(0).toString() + " errno=" + AtomicInt.byId(e1).get().toString() + " err=" + resultErr(r1));
+    let p2 = RtReactorPocket.readOp(handle, r, b2, 16, 302, c2);
+    assert(reactorPollCell(d2, 1, 2000), "chunk2 read fired");
+    let r2 = p2.wait();
+    assert(r2.isOk() && r2.unwrapOr(0) == 5, "chunk2 = 5 bytes, got " + r2.unwrapOr(0).toString() + " errno=" + AtomicInt.byId(e2).get().toString() + " err=" + resultErr(r2));
+    let p3 = RtReactorPocket.readOp(handle, r, b3, 16, 303, c3);
+    assert(reactorPollCell(d3, 1, 2000), "chunk3 read fired");
+    let r3 = p3.wait();
+    assert(r3.isOk() && r3.unwrapOr(0) == 5, "chunk3 = 5 bytes, got " + r3.unwrapOr(0).toString() + " errno=" + AtomicInt.byId(e3).get().toString() + " err=" + resultErr(r3));
+    // Verify exact bytes: "hello"=0x6F6C6C6568, "world"=0x646C726F77, "!!!"=0x212121.
+    let v1: Int = unsafe {
+        Pointer.fromAddress<Int>(b1).read()
+    } & 0xFFFFFFFFFF;
+    let v2: Int = unsafe {
+        Pointer.fromAddress<Int>(b2).read()
+    } & 0xFFFFFFFFFF;
+    let v3: Int = unsafe {
+        Pointer.fromAddress<Int>(b3).read()
+    } & 0xFFFFFF;
+    assert(v1 == 0x6F6C6C6568, "chunk1 bytes hello, got 0x" + v1.toString());
+    assert(v2 == 0x646C726F77, "chunk2 bytes world, got 0x" + v2.toString());
+    assert(v3 == 0x212121, "chunk3 bytes !!!, got 0x" + v3.toString());
+    let wj = writer.join();
+    assert(wj.isOk(), "writer joined");
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(r);
+        close(w);
+        free(b1);
+        free(b2);
+        free(b3);
+    }
+}
+
+test fn reactorOpsWritePartial(): Void {
+    // Large buf (200KB) exceeds the socket buffer; a slow reader drains it. The
+    // write op completes with the full count once everything is flushed (partial
+    // flushes re-arm level-triggered), bounded.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let big: Int = unsafe {
+        malloc(200000)
+    };
+    // Fill with a pattern.
+    let i = 0;
+    while i < 200000 {
+        unsafe {
+            Pointer.fromAddress<Byte>(big + i).write(i & 0xFF);
+        }
+        i = i + 1;
+    }
+    let doneCell = 518000530;
+    AtomicInt.byId(doneCell).set(0);
+    let clo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(doneCell).set(1);
+    };
+    let writeP = RtReactorPocket.writeOp(handle, w, big, 200000, 400, clo);
+    // Reader thread drains r until 200000 bytes collected (blocking read; r is
+    // not registered so the pocket left it blocking).
+    let collectedCell = 518000531;
+    AtomicInt.byId(collectedCell).set(0);
+    let reader = Thread.spawn((): Int => {
+        let buf: Int = unsafe {
+            malloc(200000)
+        };
+        let collected = 0;
+        while collected < 200000 {
+            let n: Int = unsafe {
+                read(r, buf + collected, 200000 - collected)
+            };
+            if n <= 0 {
+                break;
+            }
+            collected = collected + n;
+            AtomicInt.byId(collectedCell).set(collected);
+        }
+        unsafe {
+            free(buf);
+        }
+        return collected;
+    });
+    let fired = reactorPollCell(doneCell, 1, 4000);
+    assert(fired, "write op completed (full count)");
+    let res = writeP.wait();
+    assert(res.isOk(), "write fulfilled");
+    assert(res.unwrapOr(0) == 200000, "write full count 200000, got " + res.unwrapOr(0).toString());
+    let rj = reader.join();
+    assert(rj.isOk(), "reader joined");
+    let collected = AtomicInt.byId(collectedCell).get();
+    assert(collected == 200000, "reader collected 200000, got " + collected.toString());
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(r);
+        close(w);
+        free(big);
+    }
+}
+
+test fn reactorOpsConnectRefused(): Void {
+    // No listener on the target port: connect rejects with ECONNREFUSED (111),
+    // not a hang. The EPOLLOUT/EPOLLHUP readiness fires, SO_ERROR = 111.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let doneCell = 518000540;
+    let codeCell = 518000541;
+    AtomicInt.byId(doneCell).set(0);
+    AtomicInt.byId(codeCell).set(0);
+    let clo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(codeCell).set(c);
+        AtomicInt.byId(doneCell).set(1);
+    };
+    // Port 19499 has nothing listening.
+    let client = makeClient(19499);
+    let connP = RtReactorPocket.connectOp(handle, client, 500, clo);
+    let fired = reactorPollCell(doneCell, 1, 2000);
+    assert(fired, "refused connect fired (not hang)");
+    let res = connP.wait();
+    assert(res.isErr(), "refused connect rejected");
+    let reason = resultErr(res);
+    assert(reason.contains("111"), "reason carries ECONNREFUSED 111, got " + reason);
+    let code = AtomicInt.byId(codeCell).get();
+    assert(code == -1, "closure code -1 for error, got " + code.toString());
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(client);
+    }
+}
+
+test fn reactorOpsClosePendingInterrupted(): Void {
+    // A pending read op with no data never fires in-loop; close() completes it
+    // INTERRUPTED: the promise rejects with "interrupted" and the closure fires -1.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let buf: Int = unsafe {
+        malloc(16)
+    };
+    let doneCell = 518000550;
+    let codeCell = 518000551;
+    AtomicInt.byId(doneCell).set(0);
+    AtomicInt.byId(codeCell).set(0);
+    let clo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(codeCell).set(c);
+        AtomicInt.byId(doneCell).set(1);
+    };
+    let readP = RtReactorPocket.readOp(handle, r, buf, 16, 600, clo);
+    // No peer write: the op never fires in-loop.
+    RtTlsPocket.sleepMs(50);
+    assert(AtomicInt.byId(doneCell).get() == 0, "read op did not fire in-loop (no data)");
+    assert(RtReactorPocket.close(handle) == 1, "close ok");
+    // close() interrupted the pending op.
+    assert(AtomicInt.byId(doneCell).get() == 1, "closure fired on close-interrupt");
+    assert(AtomicInt.byId(codeCell).get() == -1, "closure code -1, got " + AtomicInt.byId(codeCell).get().toString());
+    let res = readP.wait();
+    assert(res.isErr(), "pending op rejected on interrupt");
+    assert(resultErr(res) == "interrupted", "interrupt reason, got " + resultErr(res));
+    unsafe {
+        close(r);
+        close(w);
+        free(buf);
+    }
+}
+
+test fn reactorOpsDoubleCompleteGuard(): Void {
+    // Single completion per op: after the read op settles, level-triggered re-fires
+    // (a second chunk arriving) are ignored (opKind -2), so the closure fires once.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let buf: Int = unsafe {
+        malloc(16)
+    };
+    let countCell = 518000560;
+    let codeCell = 518000561;
+    let errnoCell = 518000563;
+    AtomicInt.byId(countCell).set(0);
+    AtomicInt.byId(codeCell).set(0);
+    AtomicInt.byId(errnoCell).set(0);
+    let clo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(countCell).fetchAdd(1);
+        AtomicInt.byId(codeCell).set(c);
+        AtomicInt.byId(errnoCell).set(RtPollPocket.errno());
+    };
+    let readP = RtReactorPocket.readOp(handle, r, buf, 16, 700, clo);
+    // First chunk: op fires, fulfills 5, closure fires once.
+    let cbuf: Int = unsafe {
+        malloc(8)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(cbuf).write(65);
+        Pointer.fromAddress<Byte>(cbuf + 1).write(66);
+        Pointer.fromAddress<Byte>(cbuf + 2).write(67);
+        Pointer.fromAddress<Byte>(cbuf + 3).write(68);
+        Pointer.fromAddress<Byte>(cbuf + 4).write(69);
+    }
+    unsafe {
+        write(w, cbuf, 5);
+    }
+    // Wait for the first completion via the promise (bounded by a cell poll).
+    let doneCell = 518000562;
+    AtomicInt.byId(doneCell).set(0);
+    // The closure already fired; poll the count reaching 1.
+    assert(reactorPollCell(countCell, 1, 2000), "first completion fired");
+    let res = readP.wait();
+    let cc = AtomicInt.byId(codeCell).get();
+    let en = AtomicInt.byId(errnoCell).get();
+    let val = res.unwrapOr(0);
+    assert(res.isOk() && val == 5, "first read = 5 bytes, code=" + cc.toString() + " errno=" + en.toString() + " val=" + val.toString() + " err=" + resultErr(res));
+    // Second chunk arrives: LT re-fires the token, but the op is done (kind -2),
+    // so the closure must NOT fire again.
+    unsafe {
+        write(w, cbuf, 5);
+    }
+    RtTlsPocket.sleepMs(100);
+    let count = AtomicInt.byId(countCell).get();
+    assert(count == 1, "closure fired exactly once despite LT re-fire, got " + count.toString());
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(r);
+        close(w);
+        free(buf);
+        free(cbuf);
+    }
+}
