@@ -7415,9 +7415,28 @@ pub mod freestanding_floor {
 
     static HEAP_TRACK_FS: SpinMutex<BTreeMap<usize, TrackInfo>> = SpinMutex::new(BTreeMap::new());
 
+    // Parity with host_items heap_tracked: read the allocation header first
+    // (TRACKED_BIT + kind/align/size validity), which mark_tracked populates for
+    // every tracked pointer, then fall back to the registry. The floor previously
+    // read only HEAP_TRACK_FS, so a pointer tracked via mark_tracked without an
+    // rnx_heap_track registry entry was missed here while the host found it via
+    // the header; that diverged rnx_any_retain/release accounting.
     pub(crate) fn heap_tracked(any: u64) -> Option<TrackInfo> {
         if any_inline_tag(any).is_some() || any < MIN_HEAP_ADDR || any & ANY_BOX_MASK != 0 {
             return None;
+        }
+        if any >> 48 != 0 {
+            return None;
+        }
+        let word = unsafe { ((any as *const u8).sub(8) as *const u64).read_unaligned() };
+        if word & TRACKED_BIT != 0 {
+            let kind = (word >> HDR_KIND_SHIFT) & 0x7F;
+            let align_exp = (word >> 48) & 0xFF;
+            let size = word & ((1u64 << 48) - 1);
+            if (1..=5).contains(&kind) && (3..=10).contains(&align_exp) && size >= 16 {
+                let (aux1, aux2) = unsafe { read_track_aux(any as *const u8) };
+                return Some(TrackInfo { kind, aux1, aux2 });
+            }
         }
         HEAP_TRACK_FS.with(|map| map.get(&(any as usize)).copied())
     }
@@ -7545,6 +7564,16 @@ pub mod freestanding_floor {
 
     static CLOSURE_CODE_FS: SpinMutex<BTreeMap<u64, usize>> = SpinMutex::new(BTreeMap::new());
 
+    // Parity with the host epoch-aware code cache (host_items CLOSURE_REG_EPOCH
+    // + CLOSURE_CODE_CACHE). The floor is single-threaded, so a static cache
+    // replaces the host thread_local; the epoch is bumped only when an unregister
+    // actually removes a global entry, so a register that overwrites a live fid
+    // leaves the cache stale and dispatches the stale address exactly as the host
+    // does, while an unregister invalidates the cache and dispatches fresh.
+    static CLOSURE_REG_EPOCH_FS: SpinMutex<u64> = SpinMutex::new(0);
+    static CLOSURE_CODE_CACHE_FS: SpinMutex<(u64, BTreeMap<u64, usize>)> =
+        SpinMutex::new((0, BTreeMap::new()));
+
     // NEXT_CLOSURE_ID_FS spinlock replaces the host AtomicU64, absent on thumbv7em.
     static NEXT_CLOSURE_ID_FS: SpinMutex<u64> = SpinMutex::new(1);
 
@@ -7570,17 +7599,51 @@ pub mod freestanding_floor {
         });
     }
 
-    // Freestanding has no per-thread code cache (closure_code reads the map
-    // directly), so unregister only needs the removal; no epoch to bump.
+    // Parity with host_items: unregister removes the global entry and bumps the
+    // registration epoch only when it actually removed one, so every thread's
+    // code cache is invalidated lazily on the next lookup (epoch mismatch ->
+    // clear + refill). This makes retire-then-rebind dispatch the fresh address
+    // instead of the stale cached one.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rnx_closure_unregister(fid: u64) {
-        CLOSURE_CODE_FS.with_mut(|code| {
-            code.remove(&fid);
-        });
+        let removed = CLOSURE_CODE_FS.with_mut(|code| code.remove(&fid));
+        if removed.is_some() {
+            CLOSURE_REG_EPOCH_FS.with_mut(|epoch| {
+                *epoch = epoch.wrapping_add(1);
+            });
+        }
     }
 
+    // Parity with host_items closure_code: consult the static code cache under
+    // the current registration epoch; on a miss (or epoch change) read the global
+    // map and refill the cache, clearing it when the epoch changed or it reached
+    // the 1024-entry cap. A register that overwrites a live fid does not bump the
+    // epoch, so a cached fid dispatches the stale address (host behavior); an
+    // unregister bumps the epoch, invalidating the cache so the next lookup
+    // refills fresh.
     pub(crate) fn closure_code(fid: u64) -> Option<usize> {
-        CLOSURE_CODE_FS.with(|code| code.get(&fid).copied())
+        let cur = CLOSURE_REG_EPOCH_FS.with(|epoch| *epoch);
+        let hit = CLOSURE_CODE_CACHE_FS.with(|cell| {
+            if cell.0 == cur {
+                cell.1.get(&fid).copied()
+            } else {
+                None
+            }
+        });
+        if let Some(code) = hit {
+            return Some(code);
+        }
+        let code = CLOSURE_CODE_FS.with(|code| code.get(&fid).copied());
+        CLOSURE_CODE_CACHE_FS.with_mut(|cell| {
+            if cell.0 != cur || cell.1.len() >= 1024 {
+                cell.0 = cur;
+                cell.1.clear();
+            }
+            if let Some(code) = code {
+                cell.1.insert(fid, code);
+            }
+        });
+        code
     }
 
     pub(crate) fn closure_decay_dead(b: *const u8) -> bool {
