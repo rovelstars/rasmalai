@@ -16757,3 +16757,82 @@ Rust substrate trampoline (a shim matching the OpenSSL callback signature that
 invokes a registered rnx closure via the closure registry and writes the
 out-params); the machine-code stencil is the no-substrate-change equivalent landed
 here.
+
+## SNI servername callback trampoline (landed, Part 17)
+
+The Part 16 STOP-proposal lands: a Rust substrate trampoline gives the pocket
+server per-connection SNI dispatch. When a client sends `server_name` during the
+handshake, OpenSSL invokes the trampoline, which selects behavior through an rnx
+closure registered in the closure registry.
+
+### The trampoline
+
+`__rnx_tls_sni_cb(ssl, alert, arg) -> c_int` (collections.rs host_items) matches
+the OpenSSL servername callback ABI `int (SSL *ssl, int *ad, void *arg)`. `arg`
+carries the rnx closure fid packed as a pointer-sized word. The shim:
+
+- resolves the fid through `closure_code`; an unregistered or retired fid yields
+  `SSL_TLSEXT_ERR_NOACK` (3) so the handshake proceeds without SNI selection
+  instead of crashing inside `SSL_accept` (the loud-safe stale-fid path);
+- reads the client's server name via `SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name=0)`
+  through the same foreign resolver (`resolve_foreign("ssl", ...)`) the pocket's
+  `from native "ssl"` decls use, so the handler never needs the libssl symbol;
+- dispatches the handler through `closure_call` with `(ssl, alert, servername)`
+  delivered in GP registers (rdi/rsi/rdx);
+- clamps the handler's return word to a valid `SSL_TLSEXT_ERR` code (tls1.h:
+  OK 0, ALERT_WARNING 1, ALERT_FATAL 2, NOACK 3); a return outside that set is
+  clamped to NOACK.
+
+Reentrancy: `closure_code` holds the registry mutex only for the map read and
+`closure_call` holds no lock during the invoke, so a handler that re-enters the
+registry cannot deadlock. The callback runs on the thread calling `SSL_accept`.
+
+`__rnx_tls_sni_cb_addr() -> u64` returns the trampoline's address so the pocket
+installs it as the CTX callback. Both are substrate exports (host_exports.txt).
+
+### Pocket wiring
+
+- `tlsServerSetSniCallback(ctx, fid)` installs the trampoline via
+  `SSL_CTX_callback_ctrl(ctx, 53, cb)` (the `SSL_CTX_set_tlsext_servername_callback`
+  macro) and the fid via `SSL_CTX_ctrl(ctx, 54, 0, fid)` (the
+  `SSL_CTX_set_tlsext_servername_arg` macro). The fid must be registered with
+  `rnx_closure_register(fid, handler_addr)` first.
+- `tlsServerClearSniCallback(ctx)` resets cb and arg to NULL (handler-less
+  behavior: SNI is still parsed and readable via `tlsSessionServerName`).
+
+Handler convention: the closure receives `(ssl, alert, servername)` as Int and
+returns an `SSL_TLSEXT_ERR` code. A handler can be machine code (the exec-pocket
+precedent) registered under a reserved fid; the tests use a first-byte name
+compare that returns OK for one name and ALERT_FATAL for another.
+
+### Proofs (`tests/tls_pocket.rnx`)
+
+| Test | Scenario | Result |
+| --- | --- | --- |
+| `tlsSniCallbackAcceptsAndRejectsByServerName` | handler accepts names starting with 'a'; python client `alpha.test` handshakes + echoes (server-side SNI getter reads it), `beta.test` is rejected by the server's fatal alert (accept-failed, python prints REJECTED), no crash | PASS |
+| `tlsSniCallbackStaleFidNoack` | fid unregistered after install; trampoline returns NOACK, handshake proceeds, echo completes | PASS |
+| `tlsSniCallbackGarbageReturnClamped` | handler returns 999 (outside the TLSEXT set); clamped to NOACK, handshake proceeds | PASS |
+| `tlsSniServerNameReadable` | Part 16 regression: handler-less ctx still accepts and reads SNI | PASS |
+
+Rust unit tests (collections.rs): unregistered fid returns NOACK; registered
+handlers dispatch with return values 0/2 passing through and a garbage return
+(0x1234) clamped to NOACK.
+
+The runtime suite goes 797 -> 800 (three new tests), all green. tls filter 28/0.
+
+Census: two new substrate exports (`__rnx_tls_sni_cb`, `__rnx_tls_sni_cb_addr`)
+added to host_exports.txt; the `host_exports_match_runtime_source` pin passes.
+The pocket reaches `__rnx_tls_sni_cb_addr` through a direct `from native "c"`
+declaration (the `rnx_closure_register` precedent), so no `RtForeignDecls` /
+`RtReactorBindForeignDecls` census class changes.
+
+Freestanding: a loud stub (`__rnx_tls_sni_cb` returns NOACK 3, per tls1.h) keeps
+the part 12/13 export parity. The freestanding feature check is pre-existing
+broken on the host target (263 errors on the unmodified tree: the `alloc`/no_std
+plumbing in `native/mod.rs` is a submodule inner attribute that does not take
+effect); the stub itself is core-type-only and adds no errors. The none-target
+check fails cross-compiling the `winnow` dependency, also pre-existing.
+
+Reactor follow-up unchanged: the session fd + WANT_READ/WANT_WRITE kinds still map
+onto the `__rnx_reactor_bind_tls_*` contract. The SNI trampoline is now a real
+substrate shim, so a reactor-driven server can install it the same way.

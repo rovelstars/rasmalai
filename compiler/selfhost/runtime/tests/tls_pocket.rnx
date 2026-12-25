@@ -21,7 +21,7 @@
 //!     client), byte-exact,
 //!   - a wrong key file or missing cert failing as an Err handle 0, not a crash,
 //!   - accept on a closed listener fd failing as an Err, not a crash.
-import { RtTlsPocket } from "../lib";
+import { RtTlsPocket, RtExecPocket, rnx_closure_register, rnx_closure_unregister } from "../lib";
 import { Process, ChildProcess } from "@std/process";
 import { AtomicInt, Thread } from "@std/sync";
 import fs from "@std/fs";
@@ -557,6 +557,192 @@ test fn tlsSniServerNameReadable(): Void {
     let j = t.join();
     assert(j.isOk(), "server worker joined");
     assert(tlsObsCell()[0] == "sni.example.test", "server reads SNI sni.example.test, got " + tlsObsCell()[0]);
+    RtTlsPocket.closeFd(listenerFd);
+    RtTlsPocket.tlsServerClose(ctx);
+}
+
+// SNI dispatch handler stencil (Part 17). Machine code dispatched through the
+// closure registry by the substrate trampoline __rnx_tls_sni_cb during
+// SSL_accept. Entry receives rdi=ssl, rsi=alert, rdx=servername pointer (the
+// trampoline reads it via SSL_get_servername). Returns SSL_TLSEXT_ERR_OK (0)
+// when the name's first byte equals targetByte, SSL_TLSEXT_ERR_ALERT_FATAL (2)
+// otherwise or when no name was sent.
+//
+//   0: 48 85 D2        test rdx, rdx
+//   3: 74 07           jz +7    -> 12 (fatal)
+//   5: 0F B6 00        movzx eax, byte [rdx]
+//   8: 3C tt           cmp al, targetByte
+//  10: 74 06           je +6    -> 18 (ok)
+//  12: B8 02 00 00 00  mov eax, 2
+//  17: C3              ret
+//  18: 31 C0           xor eax, eax
+//  20: C3              ret
+fn tlsSniHandlerStencil(targetByte: Int): Array<Int> {
+    return [72, 133, 210, 116, 7, 15, 182, 0, 60, targetByte, 116, 6, 184, 2, 0, 0, 0, 195, 49, 192, 195];
+}
+
+// A python3 ssl client sending server_hostname=name (hostname verification off
+// so the cert CN is not the decider): on handshake success it sends a line and
+// prints the echo; on handshake failure (the server's fatal alert from the SNI
+// handler) it prints REJECTED.
+fn tlsSniPythonClientSource(): String {
+    return "import ssl, socket, sys\n"
+        + "port = int(sys.argv[1])\n"
+        + "ca = sys.argv[2]\n"
+        + "name = sys.argv[3]\n"
+        + "ctx = ssl.create_default_context(cafile=ca)\n"
+        + "ctx.check_hostname = False\n"
+        + "s = socket.create_connection((\"127.0.0.1\", port))\n"
+        + "try:\n"
+        + "    tc = ctx.wrap_socket(s, server_hostname=name)\n"
+        + "except Exception:\n"
+        + "    sys.stdout.write(\"REJECTED\\n\")\n"
+        + "    sys.exit(0)\n"
+        + "tc.sendall(b\"sni-python-payload\\n\")\n"
+        + "data = tc.recv(65536)\n"
+        + "sys.stdout.write(data.decode())\n"
+        + "tc.close()\n";
+}
+
+test fn tlsSniCallbackAcceptsAndRejectsByServerName(): Void {
+    // Pocket server with an SNI dispatch callback: the handler accepts names
+    // starting with 'a' (OK) and fatally rejects the rest. A python client
+    // sending server_hostname=alpha.test handshakes and echoes; server_hostname=
+    // beta.test is rejected by the server's fatal alert, observed on both sides,
+    // no crash. The server-side SNI getter still reads the accepted name.
+    let port = 19460;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "server ctx");
+    let addr = RtExecPocket.allocRwx(4096);
+    assert(addr != 0, "handler page allocated");
+    let stencil = tlsSniHandlerStencil(97);
+    let i = 0;
+    while i < stencil.length() {
+        RtExecPocket.putByte(addr, i, stencil[i]);
+        i = i + 1;
+    }
+    let fid = RtExecPocket.reserveFid();
+    unsafe {
+        rnx_closure_register(fid, addr);
+    }
+    assert(RtTlsPocket.tlsServerSetSniCallback(ctx, fid) == 1, "sni callback installed");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    fs.writeText(dir + "/sni_client.py", tlsSniPythonClientSource(), .Overwrite);
+    // Phase 1: alpha.test -> handler sees first byte 'a' -> OK.
+    tlsObsCell()[0] = "";
+    tlsObsCell()[3] = "";
+    let t1 = Thread.spawn(tlsExtServerWorker);
+    let p1 = Process.run("python3", [dir + "/sni_client.py", port.toString(), cert, "alpha.test"]);
+    assert(p1.exitCode == 0, "phase 1 python client exited cleanly, code " + p1.exitCode.toString());
+    assert(p1.stdoutText() == "sni-python-payload\n", "phase 1 echoed, got \"" + p1.stdoutText() + "\"");
+    let j1 = t1.join();
+    assert(j1.isOk(), "phase 1 worker joined");
+    assert(tlsObsCell()[3] == "accepted", "phase 1 accepted, obs=" + tlsObsCell()[3]);
+    assert(tlsObsCell()[0] == "alpha.test", "server-side SNI getter reads alpha.test, got " + tlsObsCell()[0]);
+    // Phase 2: beta.test -> handler rejects -> server fatal alert, accept fails.
+    tlsObsCell()[0] = "";
+    tlsObsCell()[3] = "";
+    let t2 = Thread.spawn(tlsExtServerWorker);
+    let p2 = Process.run("python3", [dir + "/sni_client.py", port.toString(), cert, "beta.test"]);
+    assert(p2.exitCode == 0, "phase 2 python client exited cleanly, code " + p2.exitCode.toString());
+    assert(p2.stdoutText() == "REJECTED\n", "phase 2 rejected by the handler, got \"" + p2.stdoutText() + "\"");
+    let j2 = t2.join();
+    assert(j2.isOk(), "phase 2 worker joined");
+    assert(tlsObsCell()[3] == "accept-failed", "phase 2 accept failed, obs=" + tlsObsCell()[3]);
+    RtTlsPocket.closeFd(listenerFd);
+    RtTlsPocket.tlsServerClose(ctx);
+}
+
+test fn tlsSniCallbackStaleFidNoack(): Void {
+    // A fid unregistered after installation (retire/stale): the trampoline
+    // resolves nothing and returns NOACK, so the handshake proceeds without SNI
+    // selection. No crash on either side; the echo completes.
+    let port = 19461;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "server ctx");
+    let addr = RtExecPocket.allocRwx(4096);
+    assert(addr != 0, "handler page allocated");
+    let stencil = tlsSniHandlerStencil(97);
+    let i = 0;
+    while i < stencil.length() {
+        RtExecPocket.putByte(addr, i, stencil[i]);
+        i = i + 1;
+    }
+    let fid = RtExecPocket.reserveFid();
+    unsafe {
+        rnx_closure_register(fid, addr);
+    }
+    assert(RtTlsPocket.tlsServerSetSniCallback(ctx, fid) == 1, "sni callback installed");
+    unsafe {
+        rnx_closure_unregister(fid);
+    }
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    tlsObsCell()[0] = "";
+    tlsObsCell()[3] = "";
+    let t = Thread.spawn(tlsExtServerWorker);
+    fs.writeText(dir + "/sni_client.py", tlsSniPythonClientSource(), .Overwrite);
+    let p = Process.run("python3", [dir + "/sni_client.py", port.toString(), cert, "alpha.test"]);
+    assert(p.exitCode == 0, "python client exited cleanly, code " + p.exitCode.toString());
+    assert(p.stdoutText() == "sni-python-payload\n", "NOACK path echoed, got \"" + p.stdoutText() + "\"");
+    let j = t.join();
+    assert(j.isOk(), "worker joined");
+    assert(tlsObsCell()[3] == "accepted", "accept succeeded on the NOACK path, obs=" + tlsObsCell()[3]);
+    RtTlsPocket.closeFd(listenerFd);
+    RtTlsPocket.tlsServerClose(ctx);
+}
+
+test fn tlsSniCallbackGarbageReturnClamped(): Void {
+    // A handler returning a value outside the SSL_TLSEXT_ERR set (999) is
+    // clamped to NOACK (3) by the trampoline: the handshake proceeds, no crash.
+    let port = 19462;
+    let dir = tlsScratchDir(port);
+    tlsEnsureAssets(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    assert(listenerFd >= 0, "listener fd");
+    let ctx = RtTlsPocket.tlsServerContext(cert, key);
+    assert(ctx != 0, "server ctx");
+    let addr = RtExecPocket.allocRwx(4096);
+    assert(addr != 0, "handler page allocated");
+    // mov eax, 999; ret -> B8 E7 03 00 00 C3.
+    let garbage: Array<Int> = [184, 231, 3, 0, 0, 195];
+    let i = 0;
+    while i < garbage.length() {
+        RtExecPocket.putByte(addr, i, garbage[i]);
+        i = i + 1;
+    }
+    let fid = RtExecPocket.reserveFid();
+    unsafe {
+        rnx_closure_register(fid, addr);
+    }
+    assert(RtTlsPocket.tlsServerSetSniCallback(ctx, fid) == 1, "sni callback installed");
+    AtomicInt.byId(518000102).set(ctx);
+    AtomicInt.byId(518000103).set(listenerFd);
+    tlsObsCell()[0] = "";
+    tlsObsCell()[3] = "";
+    let t = Thread.spawn(tlsExtServerWorker);
+    fs.writeText(dir + "/sni_client.py", tlsSniPythonClientSource(), .Overwrite);
+    let p = Process.run("python3", [dir + "/sni_client.py", port.toString(), cert, "alpha.test"]);
+    assert(p.exitCode == 0, "python client exited cleanly, code " + p.exitCode.toString());
+    assert(p.stdoutText() == "sni-python-payload\n", "clamped NOACK echoed, got \"" + p.stdoutText() + "\"");
+    let j = t.join();
+    assert(j.isOk(), "worker joined");
+    assert(tlsObsCell()[3] == "accepted", "accept succeeded on the clamped path, obs=" + tlsObsCell()[3]);
     RtTlsPocket.closeFd(listenerFd);
     RtTlsPocket.tlsServerClose(ctx);
 }

@@ -38,7 +38,8 @@ import {
     fn rnx_closure_new(fid: Int, ncaps: Int): Int,
     fn rnx_closure_invoke0(box: Int): Int,
     fn rnx_closure_release(box: Int): Int,
-    fn rnx_sleep_nanos(nanos: Int): Void
+    fn rnx_sleep_nanos(nanos: Int): Void,
+    fn __rnx_tls_sni_cb_addr(): Int
 } from native "c";
 
 // TLS-over-system-library pocket (Part 14): the blocking client binds OpenSSL
@@ -74,7 +75,9 @@ import {
     fn SSL_CTX_set_alpn_select_cb(ctx: Int, cb: Int, arg: Int): Void,
     fn SSL_get0_alpn_selected(ssl: Int, data: Int, len: Int): Void,
     fn SSL_get_servername(ssl: Int, type: Int): Int,
-    fn SSL_get_verify_result(ssl: Int): Int
+    fn SSL_get_verify_result(ssl: Int): Int,
+    fn SSL_CTX_callback_ctrl(ctx: Int, cmd: Int, fp: Int): Int,
+    fn SSL_CTX_ctrl(ctx: Int, cmd: Int, larg: Int, parg: Int): Int
 } from native "ssl";
 import {
     fn ERR_get_error(): Int,
@@ -32742,6 +32745,58 @@ export class RtTlsPocket {
             return "";
         }
         return RtTlsPocket.readNulString(ptr);
+    }
+
+    // Install a per-connection SNI servername callback on the server CTX. The
+    // substrate trampoline __rnx_tls_sni_cb is the OpenSSL callback, installed
+    // via SSL_CTX_callback_ctrl ctx 53 (the SSL_CTX_set_tlsext_servername_callback
+    // macro); arg carries the rnx closure fid via SSL_CTX_ctrl ctx 54 (the
+    // SSL_CTX_set_tlsext_servername_arg macro), packed as a pointer-sized word.
+    // During SSL_accept the trampoline resolves the fid through the closure
+    // registry and dispatches the handler with (ssl, alert, servername) in GP
+    // registers; the handler returns an SSL_TLSEXT_ERR code (tls1.h: OK 0,
+    // ALERT_WARNING 1, ALERT_FATAL 2, NOACK 3). The fid must be registered with
+    // rnx_closure_register(fid, handler_addr) before this call; an unregistered
+    // or retired fid makes the trampoline return NOACK (the handshake proceeds
+    // without SNI selection, no crash). Returns 1 on success, 0 on failure
+    // (tlsLastError).
+    static fn tlsServerSetSniCallback(ctxHandle: Int, fid: Int): Int {
+        if ctxHandle == 0 || fid <= 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        let cb: Int = unsafe {
+            __rnx_tls_sni_cb_addr()
+        };
+        if cb == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            SSL_CTX_callback_ctrl(ctxHandle, 53, cb);
+        }
+        unsafe {
+            SSL_CTX_ctrl(ctxHandle, 54, 0, fid);
+        }
+        return 1;
+    }
+
+    // Clear the SNI servername callback and arg (cb NULL, arg NULL). The CTX
+    // returns to handler-less behavior: SNI is still parsed and readable via
+    // tlsSessionServerName, but no per-connection dispatch runs. Returns 1 on
+    // success, 0 on failure (tlsLastError).
+    static fn tlsServerClearSniCallback(ctxHandle: Int): Int {
+        if ctxHandle == 0 {
+            RtTlsPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            SSL_CTX_callback_ctrl(ctxHandle, 53, 0);
+        }
+        unsafe {
+            SSL_CTX_ctrl(ctxHandle, 54, 0, 0);
+        }
+        return 1;
     }
 
     // The certificate verification result for a session (0 = X509_V_OK). On a

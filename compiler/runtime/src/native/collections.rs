@@ -5040,6 +5040,96 @@ pub(crate) fn closure_call(code: usize, caps: &[u64]) -> u64 {
     }
 }
 
+// SNI servername trampoline (Part 17). OpenSSL invokes this during SSL_accept
+// when the client offered a server_name extension. arg carries the rnx closure
+// fid packed as a pointer-sized word (installed via SSL_CTX_ctrl ctx 54, the
+// SSL_CTX_set_tlsext_servername_arg macro); the shim resolves it through the
+// closure registry and dispatches the handler with (ssl, alert, servername)
+// delivered in GP registers by closure_call. The servername is read here via
+// SSL_get_servername (TLSEXT_NAMETYPE_host_name = 0) through the same foreign
+// resolver the pocket's `from native "ssl"` decls use, so the handler never
+// needs the libssl symbol itself. The handler's return word is clamped to a
+// valid SSL_TLSEXT_ERR code (tls1.h: OK 0, ALERT_WARNING 1, ALERT_FATAL 2,
+// NOACK 3); an unregistered or retired fid, or a return outside that set,
+// yields NOACK so the handshake proceeds without SNI selection instead of
+// crashing inside accept. Reentrancy: closure_code holds the registry mutex
+// only for the map read and closure_call holds no lock during the invoke, so
+// a handler that re-enters the registry cannot deadlock; the callback runs on
+// the thread calling SSL_accept.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_tls_sni_cb(ssl: *mut u8, alert: *mut i32, arg: *mut u8) -> i32 {
+    let fid = arg as u64;
+    let code = match closure_code(fid) {
+        Some(c) => c,
+        None => return 3,
+    };
+    let mut name: u64 = 0;
+    if let Some(p) = resolve_foreign("ssl", "SSL_get_servername") {
+        let f: unsafe extern "C" fn(*mut u8, i32) -> *mut u8 = std::mem::transmute(p);
+        name = f(ssl, 0) as u64;
+    }
+    let caps = [ssl as u64, alert as u64, name];
+    let ret = closure_call(code, &caps);
+    let clamped = ret as u32;
+    if clamped <= 3 {
+        clamped as i32
+    } else {
+        3
+    }
+}
+
+// Address of the SNI trampoline, for the pocket to install as the CTX
+// servername callback (SSL_CTX_callback_ctrl ctx 53; the header macro
+// SSL_CTX_set_tlsext_servername_callback casts the cb to void (*)(void)).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_tls_sni_cb_addr() -> u64 {
+    __rnx_tls_sni_cb as *const () as u64
+}
+
+#[cfg(test)]
+mod sni_cb_tests {
+    use super::*;
+
+    unsafe extern "C" fn ok_handler(_ssl: u64, _alert: u64, _name: u64) -> u64 {
+        0
+    }
+
+    unsafe extern "C" fn fatal_handler(_ssl: u64, _alert: u64, _name: u64) -> u64 {
+        2
+    }
+
+    unsafe extern "C" fn garbage_handler(_ssl: u64, _alert: u64, _name: u64) -> u64 {
+        0x1234
+    }
+
+    #[test]
+    fn sni_cb_unregistered_fid_returns_noack() {
+        // A zeroed 16 KiB buffer stands in for the SSL object: the shim reads
+        // the servername through SSL_get_servername, which answers NULL on a
+        // zeroed struct, and the unregistered fid path returns NOACK before any
+        // dispatch.
+        let ssl: &'static mut [u8] = vec![0u8; 16384].leak();
+        let alert: &'static mut [i32] = vec![0i32; 4].leak();
+        unsafe {
+            assert_eq!(__rnx_tls_sni_cb(ssl.as_mut_ptr(), alert.as_mut_ptr(), 987654 as *mut u8), 3);
+        }
+    }
+
+    #[test]
+    fn sni_cb_dispatches_and_clamps() {
+        rnx_closure_register(7101, ok_handler as *const () as usize);
+        rnx_closure_register(7102, fatal_handler as *const () as usize);
+        rnx_closure_register(7103, garbage_handler as *const () as usize);
+        let ssl: &'static mut [u8] = vec![0u8; 16384].leak();
+        let alert: &'static mut [i32] = vec![0i32; 4].leak();
+        unsafe {
+            assert_eq!(__rnx_tls_sni_cb(ssl.as_mut_ptr(), alert.as_mut_ptr(), 7101 as *mut u8), 0);
+            assert_eq!(__rnx_tls_sni_cb(ssl.as_mut_ptr(), alert.as_mut_ptr(), 7102 as *mut u8), 2);
+            assert_eq!(__rnx_tls_sni_cb(ssl.as_mut_ptr(), alert.as_mut_ptr(), 7103 as *mut u8), 3);
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_closure_invoke0(box_ptr: *mut u8) -> u64 {
     if closure_decay_dead(box_ptr) {
@@ -7737,6 +7827,21 @@ pub mod freestanding_floor {
                 }
             }
         }
+    }
+
+    // Freestanding loud stub (Part 17): no closure-dispatch floor for the SNI
+    // trampoline. Returns SSL_TLSEXT_ERR_NOACK (tls1.h: `#define
+    // SSL_TLSEXT_ERR_NOACK 3`) so a server behind this shim proceeds without
+    // acknowledging SNI. The TLS pocket is host-only (system libssl); this
+    // exists for the part 12/13 export-parity discipline.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_tls_sni_cb(_ssl: *mut u8, _alert: *mut i32, _arg: *mut u8) -> i32 {
+        3
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_tls_sni_cb_addr() -> u64 {
+        __rnx_tls_sni_cb as *const () as u64
     }
 
     #[unsafe(no_mangle)]

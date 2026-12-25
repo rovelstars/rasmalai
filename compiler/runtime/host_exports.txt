@@ -83,6 +83,8 @@ __rnx_sync_evict
 __rnx_sysreg_read
 __rnx_sysreg_write
 __rnx_tls_load
+__rnx_tls_sni_cb
+__rnx_tls_sni_cb_addr
 __rnx_tls_store
 rnx_a64_exception
 rnx_alloc
