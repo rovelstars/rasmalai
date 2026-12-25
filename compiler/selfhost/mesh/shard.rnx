@@ -1,0 +1,1304 @@
+import { ByteBuffer } from "@std/bytes";
+import {
+    Map,
+    sortInPlaceBy
+} from "@std/collections";
+import { JSON } from "@std/json";
+import { sha256Hex } from "./cas";
+
+export const EVENT_PREFIX: String = "__RNX_TEST_EVENT__";
+export const SAFETY_FACTOR_NUM: Int = 6;
+export const SAFETY_FACTOR_DEN: Int = 5;
+export const OOM_RESIZE_NUM: Int = 5;
+export const OOM_RESIZE_DEN: Int = 4;
+export const DEFAULT_EST_RAM_MB: Int = 512;
+export const DEFAULT_EST_TEST_MS: Int = 100;
+export const EWMA_ALPHA_NUM: Int = 3;
+export const EWMA_ALPHA_DEN: Int = 10;
+
+export enum ShardMode {
+    Range,
+    Hash
+}
+
+export enum TestStatus {
+    Pass,
+    Fail,
+    Skip
+}
+
+export enum ShardStatus {
+    Pass,
+    Fail,
+    Timeout,
+    LostWorker,
+    PreflightBuildFailure,
+    Oom,
+    Cancelled
+}
+
+export class TestMember {
+    let pkg: String;
+    let file: String;
+    let name: String;
+    let serial: Bool;
+    let estMs: Int;
+
+    init(pkg: String, file: String, name: String, serial: Bool, estMs: Int) {
+        this.pkg = pkg;
+        this.file = file;
+        this.name = name;
+        this.serial = serial;
+        this.estMs = estMs;
+    }
+}
+
+export class Segment {
+    let file: String;
+    let tests: Array<TestMember>;
+    let serial: Bool;
+
+    init(file: String, tests: Array<TestMember>, serial: Bool) {
+        this.file = file;
+        this.tests = tests;
+        this.serial = serial;
+    }
+}
+
+export class Shard {
+    let shardId: Int;
+    let partition: String;
+    let membershipDigest: String;
+    let members: Array<TestMember>;
+    let serialPinned: Array<String>;
+    let estDurationMs: Int;
+
+    init(shardId: Int, partition: String, membershipDigest: String, members: Array<TestMember>, serialPinned: Array<String>, estDurationMs: Int) {
+        this.shardId = shardId;
+        this.partition = partition;
+        this.membershipDigest = membershipDigest;
+        this.members = members;
+        this.serialPinned = serialPinned;
+        this.estDurationMs = estDurationMs;
+    }
+}
+
+export class ShardPlan {
+    let mode: ShardMode;
+    let totalShards: Int;
+    let membershipDigest: String;
+    let frozenOrder: Array<TestMember>;
+    let shards: Array<Shard>;
+
+    init(mode: ShardMode, totalShards: Int, membershipDigest: String, frozenOrder: Array<TestMember>, shards: Array<Shard>) {
+        this.mode = mode;
+        this.totalShards = totalShards;
+        this.membershipDigest = membershipDigest;
+        this.frozenOrder = frozenOrder;
+        this.shards = shards;
+    }
+}
+
+export class TestEvent {
+    let kind: String;
+    let file: String;
+    let name: String;
+    let ns: Int;
+    let message: String;
+
+    init(kind: String, file: String, name: String, ns: Int, message: String) {
+        this.kind = kind;
+        this.file = file;
+        this.name = name;
+        this.ns = ns;
+        this.message = message;
+    }
+}
+
+export class InlineSnapshot {
+    let file: String;
+    let key: String;
+    let value: String;
+
+    init(file: String, key: String, value: String) {
+        this.file = file;
+        this.key = key;
+        this.value = value;
+    }
+}
+
+export class CoveragePoint {
+    let file: String;
+    let name: String;
+    let offset: Int;
+
+    init(file: String, name: String, offset: Int) {
+        this.file = file;
+        this.name = name;
+        this.offset = offset;
+    }
+}
+
+export class TestResult {
+    let pkg: String;
+    let file: String;
+    let name: String;
+    let status: TestStatus;
+    let ms: Int;
+    let message: String;
+    let stdout: String;
+    let attempts: Int;
+    let flaky: Bool;
+
+    init(pkg: String, file: String, name: String, status: TestStatus, ms: Int, message: String, stdout: String, attempts: Int, flaky: Bool) {
+        this.pkg = pkg;
+        this.file = file;
+        this.name = name;
+        this.status = status;
+        this.ms = ms;
+        this.message = message;
+        this.stdout = stdout;
+        this.attempts = attempts;
+        this.flaky = flaky;
+    }
+}
+
+export class ParsedStream {
+    let results: Array<TestResult>;
+    let orphanStdout: Array<String>;
+    let snapshotsWritten: Int;
+    let inlineSnapshots: Array<InlineSnapshot>;
+    let coverageIndex: Array<CoveragePoint>;
+    let coverageHits: Array<CoveragePoint>;
+    let sawDone: Bool;
+
+    init(results: Array<TestResult>, orphanStdout: Array<String>, snapshotsWritten: Int, inlineSnapshots: Array<InlineSnapshot>, coverageIndex: Array<CoveragePoint>, coverageHits: Array<CoveragePoint>, sawDone: Bool) {
+        this.results = results;
+        this.orphanStdout = orphanStdout;
+        this.snapshotsWritten = snapshotsWritten;
+        this.inlineSnapshots = inlineSnapshots;
+        this.coverageIndex = coverageIndex;
+        this.coverageHits = coverageHits;
+        this.sawDone = sawDone;
+    }
+}
+
+export class ShardAttempt {
+    let jobId: Int;
+    let shardId: Int;
+    let attempt: Int;
+    let host: String;
+    let status: ShardStatus;
+    let durationMs: Int;
+    let results: Array<TestResult>;
+    let evidenceRef: String;
+    let note: String;
+
+    init(jobId: Int, shardId: Int, attempt: Int, host: String, status: ShardStatus, durationMs: Int, results: Array<TestResult>, evidenceRef: String, note: String) {
+        this.jobId = jobId;
+        this.shardId = shardId;
+        this.attempt = attempt;
+        this.host = host;
+        this.status = status;
+        this.durationMs = durationMs;
+        this.results = results;
+        this.evidenceRef = evidenceRef;
+        this.note = note;
+    }
+}
+
+export class Attribution {
+    let shardId: Int;
+    let attempt: Int;
+    let host: String;
+    let status: ShardStatus;
+    let file: String;
+    let name: String;
+    let message: String;
+    let evidenceRef: String;
+
+    init(shardId: Int, attempt: Int, host: String, status: ShardStatus, file: String, name: String, message: String, evidenceRef: String) {
+        this.shardId = shardId;
+        this.attempt = attempt;
+        this.host = host;
+        this.status = status;
+        this.file = file;
+        this.name = name;
+        this.message = message;
+        this.evidenceRef = evidenceRef;
+    }
+}
+
+export class MergedResults {
+    let results: Array<TestResult>;
+    let passed: Int;
+    let failed: Int;
+    let skipped: Int;
+    let flakyCount: Int;
+    let missingKeys: Array<String>;
+    let unexpectedKeys: Array<String>;
+    let duplicateKeys: Array<String>;
+    let infraFailures: Array<Attribution>;
+    let testFailures: Array<Attribution>;
+    let preservedEvidence: Array<String>;
+    let dedupedAttempts: Int;
+    let green: Bool;
+
+    init(results: Array<TestResult>, passed: Int, failed: Int, skipped: Int, flakyCount: Int, missingKeys: Array<String>, unexpectedKeys: Array<String>, duplicateKeys: Array<String>, infraFailures: Array<Attribution>, testFailures: Array<Attribution>, preservedEvidence: Array<String>, dedupedAttempts: Int, green: Bool) {
+        this.results = results;
+        this.passed = passed;
+        this.failed = failed;
+        this.skipped = skipped;
+        this.flakyCount = flakyCount;
+        this.missingKeys = missingKeys;
+        this.unexpectedKeys = unexpectedKeys;
+        this.duplicateKeys = duplicateKeys;
+        this.infraFailures = infraFailures;
+        this.testFailures = testFailures;
+        this.preservedEvidence = preservedEvidence;
+        this.dedupedAttempts = dedupedAttempts;
+        this.green = green;
+    }
+}
+
+export class SizeHistoryEntry {
+    let digestClass: String;
+    let estRamMb: Int;
+    let estDurationMs: Int;
+    let samples: Int;
+
+    init(digestClass: String, estRamMb: Int, estDurationMs: Int, samples: Int) {
+        this.digestClass = digestClass;
+        this.estRamMb = estRamMb;
+        this.estDurationMs = estDurationMs;
+        this.samples = samples;
+    }
+}
+
+export class ShardEstimate {
+    let estDurationMs: Int;
+    let estRamMb: Int;
+    let estCpuUnits: Int;
+
+    init(estDurationMs: Int, estRamMb: Int, estCpuUnits: Int) {
+        this.estDurationMs = estDurationMs;
+        this.estRamMb = estRamMb;
+        this.estCpuUnits = estCpuUnits;
+    }
+}
+
+fn compareStr(a: String, b: String): Int {
+    let i = 0;
+    let al = a.length();
+    let bl = b.length();
+    let n = al;
+    if bl < n {
+        n = bl;
+    }
+    while i < n {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if al == bl {
+        return 0;
+    }
+    if al < bl {
+        return -1;
+    }
+    return 1;
+}
+
+fn intText(value: Int): String {
+    return "" + value;
+}
+
+fn joinText(items: Array<String>, sep: String): String {
+    let out = "";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + sep;
+        }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hasStr(items: Array<String>, target: String): Bool {
+    let i = 0;
+    while i < items.length() {
+        if items[i] == target {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pushUniqueStr(items: Array<String>, value: String): Void {
+    if !hasStr(items, value) {
+        items.push(value);
+    }
+}
+
+fn isWhitespace(c: Int): Bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+fn trimAscii(text: String): String {
+    let start = 0;
+    let end = text.length();
+    while start < end && isWhitespace(text.charCodeAt(start)) {
+        start = start + 1;
+    }
+    while end > start && isWhitespace(text.charCodeAt(end - 1)) {
+        end = end - 1;
+    }
+    return text.slice(start, end);
+}
+
+fn hexValue(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return 0;
+}
+
+// Use 7 hex digits (28 bits) so the bucket value fits signed 32-bit ints.
+fn hashBucket(key: String, partitions: Int): Int {
+    let digest = sha256Hex(ByteBuffer.fromString(key).toArray());
+    let limit = digest.length();
+    if limit > 7 {
+        limit = 7;
+    }
+    let acc = 0;
+    let i = 0;
+    while i < limit {
+        acc = (acc * 16) + hexValue(digest.charCodeAt(i));
+        i = i + 1;
+    }
+    return acc % partitions;
+}
+
+fn memberKey(file: String, name: String): String {
+    return file + "::" + name;
+}
+
+fn compareMembers(a: TestMember, b: TestMember): Int {
+    let fc = compareStr(a.file, b.file);
+    if fc != 0 {
+        return fc;
+    }
+    let nc = compareStr(a.name, b.name);
+    if nc != 0 {
+        return nc;
+    }
+    return compareStr(a.pkg, b.pkg);
+}
+
+fn sortFrozenMembers(members: Array<TestMember>): Array<TestMember> {
+    let copy: Array<TestMember> = [];
+    let i = 0;
+    while i < members.length() {
+        copy.push(members[i]);
+        i = i + 1;
+    }
+    sortInPlaceBy(copy, (a: TestMember, b: TestMember): Int => compareMembers(a, b));
+    return copy;
+}
+
+fn serializeMembership(members: Array<TestMember>): String {
+    let sorted = sortFrozenMembers(members);
+    let out = "";
+    let i = 0;
+    while i < sorted.length() {
+        let m = sorted[i];
+        out = out + m.pkg + "\t" + m.file + "\t" + m.name + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+fn membershipDigest(members: Array<TestMember>): String {
+    return sha256Hex(ByteBuffer.fromString(serializeMembership(members)).toArray());
+}
+
+fn memberEstDurationMs(member: TestMember, defaultTestMs: Int): Int {
+    if member.estMs > 0 {
+        return member.estMs;
+    }
+    return defaultTestMs;
+}
+
+fn sumDurationMs(members: Array<TestMember>, defaultTestMs: Int): Int {
+    let total = 0;
+    let i = 0;
+    while i < members.length() {
+        total = total + memberEstDurationMs(members[i], defaultTestMs);
+        i = i + 1;
+    }
+    return total;
+}
+
+// Mirrors test_runner.rs segment_plan per file so consecutive serial tests stay uncut.
+fn segmentMembers(members: Array<TestMember>): Array<Segment> {
+    let segments: Array<Segment> = [];
+    let i = 0;
+    while i < members.length() {
+        let m = members[i];
+        if m.serial {
+            let n = segments.length();
+            if n > 0 && segments[n - 1].serial && segments[n - 1].file == m.file {
+                segments[n - 1].tests.push(m);
+            } else {
+                segments.push(new Segment(m.file, [m], true));
+            }
+        } else {
+            segments.push(new Segment(m.file, [m], false));
+        }
+        i = i + 1;
+    }
+    return segments;
+}
+
+fn segmentHashKey(seg: Segment): String {
+    if seg.tests.length() == 0 {
+        return seg.file;
+    }
+    let first = seg.tests[0];
+    if seg.serial {
+        return seg.file + "::serial::" + first.name;
+    }
+    return memberKey(first.file, first.name);
+}
+
+fn verifyShardCoverage(frozen: Array<TestMember>, shards: Array<Shard>): Result<Void, String> {
+    let expected: Array<String> = [];
+    let i = 0;
+    while i < frozen.length() {
+        let key = memberKey(frozen[i].file, frozen[i].name);
+        if hasStr(expected, key) {
+            return Result.Err<Void, String>("duplicate member in frozen list: " + key);
+        }
+        expected.push(key);
+        i = i + 1;
+    }
+    let seen: Array<String> = [];
+    let s = 0;
+    while s < shards.length() {
+        let shard = shards[s];
+        let j = 0;
+        while j < shard.members.length() {
+            let key = memberKey(shard.members[j].file, shard.members[j].name);
+            if !hasStr(expected, key) {
+                return Result.Err<Void, String>("unexpected shard member: " + key);
+            }
+            if hasStr(seen, key) {
+                return Result.Err<Void, String>("duplicate shard member: " + key);
+            }
+            seen.push(key);
+            j = j + 1;
+        }
+        s = s + 1;
+    }
+    let k = 0;
+    while k < expected.length() {
+        if !hasStr(seen, expected[k]) {
+            return Result.Err<Void, String>("missing shard member: " + expected[k]);
+        }
+        k = k + 1;
+    }
+    return Result.Ok<Void, String>(null);
+}
+
+fn partitionLabel(mode: ShardMode, shardId: Int, partitions: Int): String {
+    switch mode {
+        case.Range:
+        return "range:" + intText(shardId) + "/" + intText(partitions);
+        case.Hash:
+        return "hash:" + intText(shardId) + "/" + intText(partitions);
+    }
+}
+
+fn planShardsOrThrow(members: Array<TestMember>, partitions: Int, mode: ShardMode): ShardPlan throws {
+    if partitions < 1 {
+        throw "partition count must be at least 1";
+    }
+    let frozen = sortFrozenMembers(members);
+    let i = 0;
+    while i < frozen.length() {
+        if i > 0 {
+            let prev = frozen[i - 1];
+            let cur = frozen[i];
+            if prev.file == cur.file && prev.name == cur.name {
+                throw "duplicate member in frozen list: " + memberKey(cur.file, cur.name);
+            }
+        }
+        i = i + 1;
+    }
+    // Flat assignment, parallel arrays: a nested Array<Array<TestMember>>
+    // local trips the JIT subset check ("non-scalar local"), so each
+    // member is recorded once with its shard id instead of in buckets.
+    let assignedMembers: Array<TestMember> = [];
+    let assignedShardIds: Array<Int> = [];
+    let segments = segmentMembers(frozen);
+    let totalTests = frozen.length();
+    switch mode {
+        case.Range:
+        let currentShard = 0;
+        let assigned = 0;
+        let rSeg = 0;
+        while rSeg < segments.length() {
+            let target = ((currentShard + 1) * totalTests + partitions - 1) / partitions;
+            while currentShard < partitions - 1 && assigned >= target {
+                currentShard = currentShard + 1;
+                target = ((currentShard + 1) * totalTests + partitions - 1) / partitions;
+            }
+            let seg = segments[rSeg];
+            let rt = 0;
+            while rt < seg.tests.length() {
+                assignedMembers.push(seg.tests[rt]);
+                assignedShardIds.push(currentShard);
+                assigned = assigned + 1;
+                rt = rt + 1;
+            }
+            rSeg = rSeg + 1;
+        }
+        pass;
+        case.Hash:
+        let hSeg = 0;
+        while hSeg < segments.length() {
+            let seg = segments[hSeg];
+            let slot = hashBucket(segmentHashKey(seg), partitions);
+            let ht = 0;
+            while ht < seg.tests.length() {
+                assignedMembers.push(seg.tests[ht]);
+                assignedShardIds.push(slot);
+                ht = ht + 1;
+            }
+            hSeg = hSeg + 1;
+        }
+        pass;
+    }
+    let shards: Array<Shard> = [];
+    let idx = 0;
+    while idx < partitions {
+        let rawBucket: Array<TestMember> = [];
+        let j = 0;
+        while j < assignedShardIds.length() {
+            if assignedShardIds[j] == idx {
+                rawBucket.push(assignedMembers[j]);
+            }
+            j = j + 1;
+        }
+        let bucket = sortFrozenMembers(rawBucket);
+        let pinned: Array<String> = [];
+        let t = 0;
+        while t < bucket.length() {
+            if bucket[t].serial {
+                pinned.push(memberKey(bucket[t].file, bucket[t].name));
+            }
+            t = t + 1;
+        }
+        shards.push(new Shard(
+            idx,
+            partitionLabel(mode, idx, partitions),
+            membershipDigest(bucket),
+            bucket,
+            pinned,
+            sumDurationMs(bucket, DEFAULT_EST_TEST_MS)));
+            idx = idx + 1;
+    }
+    // Explicit isErr check, not `?`: a `?` on Result<Void, String> would
+    // leave a Void-typed local, and Void is outside the JIT subset list.
+    if verifyShardCoverage(frozen, shards).isErr() {
+        throw "shard coverage check failed";
+    }
+    return new ShardPlan(mode, partitions, membershipDigest(frozen), frozen, shards);
+}
+
+fn planShards(members: Array<TestMember>, partitions: Int, mode: ShardMode): Result<ShardPlan, String> {
+    try {
+        return Result.Ok<ShardPlan, String>(planShardsOrThrow(members, partitions, mode));
+    } catch (err) {
+        return Result.Err<ShardPlan, String>(err as String);
+    }
+}
+
+// Mirrors compiler/cli/src/term.rs strip_ansi for CSI sequences.
+fn stripAnsi(text: String): String {
+    let out = "";
+    let i = 0;
+    let n = text.length();
+    while i < n {
+        let c = text.charCodeAt(i);
+        if c == 27 {
+            i = i + 1;
+            if i < n && text.charCodeAt(i) == 91 {
+                i = i + 1;
+                while i < n {
+                    let esc = text.charCodeAt(i);
+                    i = i + 1;
+                    if esc >= 64 && esc <= 126 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out = out + text.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn isJsonObject(value: Any): Bool {
+    let text = JSON.stringify(value);
+    return text.length() > 0 && text.charCodeAt(0) == 123;
+}
+
+fn optMapStr(m: Map<String, Any>, key: String): String {
+    if !m.has(key) {
+        return "";
+    }
+    let value: Any = m.get(key) ?? null;
+    if typeOf(value) != "String" {
+        return "";
+    }
+    return value as String;
+}
+
+fn optMapInt(m: Map<String, Any>, key: String): Int {
+    if !m.has(key) {
+        return 0;
+    }
+    let value: Any = m.get(key) ?? null;
+    if typeOf(value) != "Int" {
+        return 0;
+    }
+    return value as Int;
+}
+
+// Matches test_runner.rs parse_event: valid non-object JSON yields empty defaults.
+fn parseEventJsonOrThrow(raw: String): TestEvent throws {
+    let parsed = JSON.tryParse(raw)?;
+    if !isJsonObject(parsed) {
+        return new TestEvent("", "", "", 0, "");
+    }
+    let m = JSON.asMap(parsed);
+    return new TestEvent(
+        optMapStr(m, "kind"),
+        optMapStr(m, "file"),
+        optMapStr(m, "name"),
+        optMapInt(m, "ns"),
+        optMapStr(m, "message"));
+}
+
+fn parseTestEventLine(line: String): TestEvent? {
+    let plain = stripAnsi(line);
+    if !plain.startsWith(EVENT_PREFIX) {
+        return null;
+    }
+    let raw = plain.slice(EVENT_PREFIX.length(), plain.length());
+    try {
+        return parseEventJsonOrThrow(raw);
+    } catch (_err) {
+        return null;
+    }
+}
+
+fn parseEventStream(pkg: String, defaultFile: String, lines: Array<String>): ParsedStream {
+    let results: Array<TestResult> = [];
+    let orphanStdout: Array<String> = [];
+    let snapshotsWritten = 0;
+    let inlineSnapshots: Array<InlineSnapshot> = [];
+    let coverageIndex: Array<CoveragePoint> = [];
+    let coverageHits: Array<CoveragePoint> = [];
+    let sawDone = false;
+    let hasCurrent = false;
+    let currentFile = "";
+    let currentName = "";
+    let capture: Array<String> = [];
+
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        let event = parseTestEventLine(line);
+        if event != null {
+            let ev = event as TestEvent;
+            if ev.kind == "test_start" {
+                hasCurrent = true;
+                currentFile = ev.file;
+                currentName = ev.name;
+                capture = [];
+            } else if ev.kind == "test_pass" || ev.kind == "test_fail" || ev.kind == "test_skip" {
+                let name = ev.name;
+                if name == "" && hasCurrent {
+                    name = currentName;
+                }
+                let fileName = ev.file;
+                if fileName == "" {
+                    if hasCurrent {
+                        fileName = currentFile;
+                    } else {
+                        fileName = defaultFile;
+                    }
+                }
+                let stdoutText = joinText(capture, "\n");
+                let status = TestStatus.Fail;
+                if ev.kind == "test_pass" {
+                    status = TestStatus.Pass;
+                } else if ev.kind == "test_skip" {
+                    status = TestStatus.Skip;
+                }
+                let message = "";
+                if ev.kind == "test_fail" {
+                    if ev.message != "" {
+                        message = ev.message;
+                    } else {
+                        message = trimAscii(stdoutText);
+                    }
+                } else if ev.kind == "test_skip" {
+                    message = ev.message;
+                }
+                results.push(new TestResult(pkg, fileName, name, status, ev.ns / 1000000, message, stdoutText, 1, false));
+                hasCurrent = false;
+                currentFile = "";
+                currentName = "";
+                capture = [];
+            } else if ev.kind == "snapshot_written" {
+                snapshotsWritten = snapshotsWritten + 1;
+            } else if ev.kind == "inline_snapshot" {
+                inlineSnapshots.push(new InlineSnapshot(ev.file, ev.name, ev.message));
+            } else if ev.kind == "coverage_index" {
+                coverageIndex.push(new CoveragePoint(ev.file, ev.name, ev.ns));
+            } else if ev.kind == "coverage_hit" {
+                coverageHits.push(new CoveragePoint(ev.file, ev.name, ev.ns));
+            } else if ev.kind == "file_done" || ev.kind == "summary" {
+                sawDone = true;
+            }
+        } else if hasCurrent {
+            capture.push(line);
+        } else {
+            orphanStdout.push(line);
+        }
+        i = i + 1;
+    }
+
+    return new ParsedStream(results, orphanStdout, snapshotsWritten, inlineSnapshots, coverageIndex, coverageHits, sawDone);
+}
+
+fn testStatusStr(status: TestStatus): String {
+    switch status {
+        case.Pass:
+        return "pass";
+        case.Fail:
+        return "fail";
+        case.Skip:
+        return "skip";
+    }
+}
+
+fn isTestPass(status: TestStatus): Bool {
+    switch status {
+        case.Pass:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn isTestFail(status: TestStatus): Bool {
+    switch status {
+        case.Fail:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn isTestSkip(status: TestStatus): Bool {
+    switch status {
+        case.Skip:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn shardStatusStr(status: ShardStatus): String {
+    switch status {
+        case.Pass:
+        return "pass";
+        case.Fail:
+        return "fail";
+        case.Timeout:
+        return "timeout";
+        case.LostWorker:
+        return "lost_worker";
+        case.PreflightBuildFailure:
+        return "preflight_build_failure";
+        case.Oom:
+        return "oom";
+        case.Cancelled:
+        return "cancelled";
+    }
+}
+
+fn isInfraLoss(status: ShardStatus): Bool {
+    switch status {
+        case.Timeout:
+        return true;
+        case.LostWorker:
+        return true;
+        case.PreflightBuildFailure:
+        return true;
+        case.Oom:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn shouldRetryShard(status: ShardStatus): Bool {
+    return isInfraLoss(status);
+}
+
+fn isShardCancelled(status: ShardStatus): Bool {
+    switch status {
+        case.Cancelled:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn countsAsNodeStrike(status: ShardStatus): Bool {
+    switch status {
+        case.Timeout:
+        return true;
+        case.LostWorker:
+        return true;
+        case.PreflightBuildFailure:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn copyResult(r: TestResult): TestResult {
+    return new TestResult(r.pkg, r.file, r.name, r.status, r.ms, r.message, r.stdout, r.attempts, r.flaky);
+}
+
+// Mirrors test_runner.rs merge_attempt: pass-then-fail retains Pass without flaky.
+fn mergeAttempt(base: Array<TestResult>, attempt: Array<TestResult>): Array<TestResult> {
+    let out: Array<TestResult> = [];
+    let i = 0;
+    while i < base.length() {
+        out.push(copyResult(base[i]));
+        i = i + 1;
+    }
+    let j = 0;
+    while j < attempt.length() {
+        let next = attempt[j];
+        let found = -1;
+        let k = 0;
+        while k < out.length() {
+            if out[k].file == next.file && out[k].name == next.name {
+                found = k;
+                break;
+            }
+            k = k + 1;
+        }
+        if found >= 0 {
+            let existing = out[found];
+            let nextAttempts = existing.attempts + 1;
+            let nextStatus = existing.status;
+            let nextFlaky = existing.flaky;
+            let nextMessage = existing.message;
+            if isTestPass(next.status) {
+                if isTestFail(existing.status) {
+                    nextFlaky = true;
+                }
+                nextStatus = TestStatus.Pass;
+                nextMessage = "";
+            } else if !isTestPass(existing.status) {
+                nextStatus = next.status;
+                nextMessage = next.message;
+            }
+            out[found] = new TestResult(existing.pkg, existing.file, existing.name, nextStatus, next.ms, nextMessage, next.stdout, nextAttempts, nextFlaky);
+        } else {
+            out.push(copyResult(next));
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+fn compareAttempts(a: ShardAttempt, b: ShardAttempt): Int {
+    if a.shardId != b.shardId {
+        if a.shardId < b.shardId {
+            return -1;
+        }
+        return 1;
+    }
+    if a.attempt != b.attempt {
+        if a.attempt < b.attempt {
+            return -1;
+        }
+        return 1;
+    }
+    if a.jobId < b.jobId {
+        return -1;
+    }
+    if a.jobId > b.jobId {
+        return 1;
+    }
+    return 0;
+}
+
+fn findResultByKey(items: Array<TestResult>, file: String, name: String): Int {
+    let i = 0;
+    while i < items.length() {
+        if items[i].file == file && items[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn findShardRecord(shardIds: Array<Int>, shardId: Int): Int {
+    let i = 0;
+    while i < shardIds.length() {
+        if shardIds[i] == shardId {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn mergeShardAttempts(frozenOrder: Array<TestMember>, attempts: Array<ShardAttempt>): MergedResults {
+    let sortedAttempts: Array<ShardAttempt> = [];
+    let i = 0;
+    while i < attempts.length() {
+        sortedAttempts.push(attempts[i]);
+        i = i + 1;
+    }
+    sortInPlaceBy(sortedAttempts, (a: ShardAttempt, b: ShardAttempt): Int => compareAttempts(a, b));
+
+    let expectedKeys: Array<String> = [];
+    let e = 0;
+    while e < frozenOrder.length() {
+        pushUniqueStr(expectedKeys, memberKey(frozenOrder[e].file, frozenOrder[e].name));
+        e = e + 1;
+    }
+
+    let seenAttemptIds: Array<String> = [];
+    let dedupedAttempts = 0;
+    let preservedEvidence: Array<String> = [];
+    let infraFailures: Array<Attribution> = [];
+    let folded: Array<TestResult> = [];
+    let unexpectedKeys: Array<String> = [];
+    let duplicateKeys: Array<String> = [];
+    let ownerKeys: Array<String> = [];
+    let ownerShards: Array<Int> = [];
+    let lastAttemptNum: Array<Int> = [];
+    let lastAttemptHost: Array<String> = [];
+    let lastAttemptEvidence: Array<String> = [];
+    let lastAttemptStatus: Array<ShardStatus> = [];
+    let shardIds: Array<Int> = [];
+    let shardLatestStatus: Array<ShardStatus> = [];
+
+    let a = 0;
+    while a < sortedAttempts.length() {
+        let att = sortedAttempts[a];
+        let attemptToken = intText(att.shardId) + ":" + intText(att.attempt);
+        if hasStr(seenAttemptIds, attemptToken) {
+            dedupedAttempts = dedupedAttempts + 1;
+            a = a + 1;
+            continue;
+        }
+        seenAttemptIds.push(attemptToken);
+        if att.evidenceRef != "" {
+            pushUniqueStr(preservedEvidence, att.evidenceRef);
+        }
+        let sIdx = findShardRecord(shardIds, att.shardId);
+        if sIdx < 0 {
+            shardIds.push(att.shardId);
+            shardLatestStatus.push(att.status);
+        } else {
+            shardLatestStatus[sIdx] = att.status;
+        }
+        if isInfraLoss(att.status) || isShardCancelled(att.status) {
+            infraFailures.push(new Attribution(att.shardId, att.attempt, att.host, att.status, "", "", att.note, att.evidenceRef));
+            a = a + 1;
+            continue;
+        }
+        let keysInAttempt: Array<String> = [];
+        let cleanResults: Array<TestResult> = [];
+        let r = 0;
+        while r < att.results.length() {
+            let res = att.results[r];
+            let key = memberKey(res.file, res.name);
+            if !hasStr(expectedKeys, key) {
+                pushUniqueStr(unexpectedKeys, key);
+                r = r + 1;
+                continue;
+            }
+            if hasStr(keysInAttempt, key) {
+                pushUniqueStr(duplicateKeys, key);
+                r = r + 1;
+                continue;
+            }
+            keysInAttempt.push(key);
+            let ownerIdx = -1;
+            let oi = 0;
+            while oi < ownerKeys.length() {
+                if ownerKeys[oi] == key {
+                    ownerIdx = oi;
+                    break;
+                }
+                oi = oi + 1;
+            }
+            if ownerIdx >= 0 {
+                if ownerShards[ownerIdx] != att.shardId {
+                    pushUniqueStr(duplicateKeys, key);
+                    r = r + 1;
+                    continue;
+                }
+                lastAttemptNum[ownerIdx] = att.attempt;
+                lastAttemptHost[ownerIdx] = att.host;
+                lastAttemptEvidence[ownerIdx] = att.evidenceRef;
+                lastAttemptStatus[ownerIdx] = att.status;
+            } else {
+                ownerKeys.push(key);
+                ownerShards.push(att.shardId);
+                lastAttemptNum.push(att.attempt);
+                lastAttemptHost.push(att.host);
+                lastAttemptEvidence.push(att.evidenceRef);
+                lastAttemptStatus.push(att.status);
+            }
+            cleanResults.push(res);
+            r = r + 1;
+        }
+        folded = mergeAttempt(folded, cleanResults);
+        a = a + 1;
+    }
+
+    let ordered: Array<TestResult> = [];
+    let missingKeys: Array<String> = [];
+    let passed = 0;
+    let failed = 0;
+    let skipped = 0;
+    let flakyCount = 0;
+    let testFailures: Array<Attribution> = [];
+
+    let f = 0;
+    while f < frozenOrder.length() {
+        let member = frozenOrder[f];
+        let key = memberKey(member.file, member.name);
+        let idx = findResultByKey(folded, member.file, member.name);
+        if idx < 0 {
+            pushUniqueStr(missingKeys, key);
+            f = f + 1;
+            continue;
+        }
+        let item = folded[idx];
+        ordered.push(item);
+        if isTestPass(item.status) {
+            passed = passed + 1;
+        } else if isTestFail(item.status) {
+            failed = failed + 1;
+            let oIdx = -1;
+            let oi = 0;
+            while oi < ownerKeys.length() {
+                if ownerKeys[oi] == key {
+                    oIdx = oi;
+                    break;
+                }
+                oi = oi + 1;
+            }
+            if oIdx >= 0 {
+                testFailures.push(new Attribution(ownerShards[oIdx], lastAttemptNum[oIdx], lastAttemptHost[oIdx], lastAttemptStatus[oIdx], item.file, item.name, item.message, lastAttemptEvidence[oIdx]));
+            } else {
+                testFailures.push(new Attribution(-1, 0, "", ShardStatus.Fail, item.file, item.name, item.message, ""));
+            }
+        } else {
+            skipped = skipped + 1;
+        }
+        if item.flaky {
+            flakyCount = flakyCount + 1;
+        }
+        f = f + 1;
+    }
+
+    let unresolvedInfra = false;
+    let u = 0;
+    while u < shardLatestStatus.length() {
+        if isInfraLoss(shardLatestStatus[u]) || isShardCancelled(shardLatestStatus[u]) {
+            unresolvedInfra = true;
+            break;
+        }
+        u = u + 1;
+    }
+
+    let green = missingKeys.length() == 0
+    && unexpectedKeys.length() == 0
+    && duplicateKeys.length() == 0
+    && failed == 0
+    && !unresolvedInfra;
+
+    return new MergedResults(
+        ordered,
+        passed,
+        failed,
+        skipped,
+        flakyCount,
+        missingKeys,
+        unexpectedKeys,
+        duplicateKeys,
+        infraFailures,
+        testFailures,
+        preservedEvidence,
+        dedupedAttempts,
+        green);
+}
+
+fn ewmaInt(prev: Int, sample: Int): Int {
+    return (EWMA_ALPHA_NUM * sample + (EWMA_ALPHA_DEN - EWMA_ALPHA_NUM) * prev) / EWMA_ALPHA_DEN;
+}
+
+fn bumpRamOnOom(estRamMb: Int): Int {
+    let base = estRamMb;
+    if base < 1 {
+        base = DEFAULT_EST_RAM_MB;
+    }
+    return (base * OOM_RESIZE_NUM + OOM_RESIZE_DEN - 1) / OOM_RESIZE_DEN;
+}
+
+fn fitsPeerMemory(peerRamFreeMb: Int, peerReservedRamMb: Int, peerMaxActionRamMb: Int, estRamMb: Int): Bool {
+    if estRamMb > peerMaxActionRamMb {
+        return false;
+    }
+    let avail = peerRamFreeMb - peerReservedRamMb;
+    if avail < 0 {
+        return false;
+    }
+    return avail * SAFETY_FACTOR_DEN >= estRamMb * SAFETY_FACTOR_NUM;
+}
+
+fn estimateShardSize(shard: Shard, defaultTestMs: Int, baseRamMb: Int, ramPerTestMb: Int, concurrency: Int): ShardEstimate {
+    let estDurationMs = sumDurationMs(shard.members, defaultTestMs);
+    let estRamMb = baseRamMb + shard.members.length() * ramPerTestMb;
+    let segments = segmentMembers(shard.members);
+    let estCpuUnits = segments.length();
+    let cap = concurrency;
+    if cap < 1 {
+        cap = 1;
+    }
+    if estCpuUnits > cap {
+        estCpuUnits = cap;
+    }
+    return new ShardEstimate(estDurationMs, estRamMb, estCpuUnits);
+}
+
+fn compareHistoryEntries(a: SizeHistoryEntry, b: SizeHistoryEntry): Int {
+    return compareStr(a.digestClass, b.digestClass);
+}
+
+fn recordShardSample(history: Array<SizeHistoryEntry>, digestClass: String, obsRamMb: Int, obsDurationMs: Int): Array<SizeHistoryEntry> {
+    let out: Array<SizeHistoryEntry> = [];
+    let updated = false;
+    let i = 0;
+    while i < history.length() {
+        let entry = history[i];
+        if entry.digestClass == digestClass {
+            out.push(new SizeHistoryEntry(
+                digestClass,
+                ewmaInt(entry.estRamMb, obsRamMb),
+                ewmaInt(entry.estDurationMs, obsDurationMs),
+                entry.samples + 1));
+                updated = true;
+        } else {
+            out.push(entry);
+        }
+        i = i + 1;
+    }
+    if !updated {
+        out.push(new SizeHistoryEntry(digestClass, obsRamMb, obsDurationMs, 1));
+    }
+    sortInPlaceBy(out, (a: SizeHistoryEntry, b: SizeHistoryEntry): Int => compareHistoryEntries(a, b));
+    return out;
+}
+
+fn recordShardOom(history: Array<SizeHistoryEntry>, digestClass: String, fallbackRamMb: Int): Array<SizeHistoryEntry> {
+    let out: Array<SizeHistoryEntry> = [];
+    let updated = false;
+    let i = 0;
+    while i < history.length() {
+        let entry = history[i];
+        if entry.digestClass == digestClass {
+            out.push(new SizeHistoryEntry(digestClass, bumpRamOnOom(entry.estRamMb), entry.estDurationMs, entry.samples + 1));
+            updated = true;
+        } else {
+            out.push(entry);
+        }
+        i = i + 1;
+    }
+    if !updated {
+        out.push(new SizeHistoryEntry(digestClass, bumpRamOnOom(fallbackRamMb), 0, 1));
+    }
+    sortInPlaceBy(out, (a: SizeHistoryEntry, b: SizeHistoryEntry): Int => compareHistoryEntries(a, b));
+    return out;
+}
+
+fn estShardRam(history: Array<SizeHistoryEntry>, digestClass: String): Int {
+    let i = 0;
+    while i < history.length() {
+        if history[i].digestClass == digestClass {
+            return history[i].estRamMb;
+        }
+        i = i + 1;
+    }
+    return DEFAULT_EST_RAM_MB;
+}
+
+fn isBlockedTestEnvKey(key: String): Bool {
+    if key == "" || key == "RNX_MESH_TOKEN" || key == "GITHUB_STEP_SUMMARY" {
+        return true;
+    }
+    if key.startsWith("RNX_RUST_LTO") {
+        return true;
+    }
+    return false;
+}
+
+fn sanitizeEnvAllowlist(requested: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < requested.length() {
+        let key = requested[i];
+        if !isBlockedTestEnvKey(key) {
+            pushUniqueStr(out, key);
+        }
+        i = i + 1;
+    }
+    sortInPlaceBy(out, (a: String, b: String): Int => compareStr(a, b));
+    return out;
+}

@@ -1,0 +1,320 @@
+import {
+    EVENT_PREFIX,
+    DEFAULT_EST_RAM_MB,
+    ShardMode,
+    TestStatus,
+    ShardStatus,
+    TestMember,
+    Segment,
+    Shard,
+    ShardPlan,
+    TestEvent,
+    TestResult,
+    ParsedStream,
+    ShardAttempt,
+    MergedResults,
+    SizeHistoryEntry,
+    ShardEstimate,
+    memberKey,
+    sortFrozenMembers,
+    membershipDigest,
+    segmentMembers,
+    verifyShardCoverage,
+    planShards,
+    stripAnsi,
+    parseTestEventLine,
+    parseEventStream,
+    testStatusStr,
+    shardStatusStr,
+    isInfraLoss,
+    shouldRetryShard,
+    countsAsNodeStrike,
+    mergeAttempt,
+    mergeShardAttempts,
+    ewmaInt,
+    bumpRamOnOom,
+    fitsPeerMemory,
+    estimateShardSize,
+    recordShardSample,
+    recordShardOom,
+    estShardRam,
+    isBlockedTestEnvKey,
+    sanitizeEnvAllowlist
+} from "../lib";
+
+fn mkMember(file: String, name: String, serial: Bool, estMs: Int): TestMember {
+    return new TestMember("app", file, name, serial, estMs);
+}
+
+fn mkResult(file: String, name: String, status: TestStatus, ms: Int, message: String): TestResult {
+    return new TestResult("app", file, name, status, ms, message, "", 1, false);
+}
+
+fn eventLine(kind: String, file: String, name: String, ns: Int, message: String): String {
+    return EVENT_PREFIX + "\{\"kind\":\"" + kind + "\",\"file\":\"" + file + "\",\"name\":\"" + name + "\",\"ns\":" + ns + ",\"message\":\"" + message + "\"}";
+}
+
+fn shardOfMember(plan: ShardPlan, file: String, name: String): Int {
+    let i = 0;
+    while i < plan.shards.length() {
+        let shard = plan.shards[i];
+        let j = 0;
+        while j < shard.members.length() {
+            if shard.members[j].file == file && shard.members[j].name == name {
+                return shard.shardId;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+test fn planShardsRangeKeepsSerialSegmentUncut() {
+    let members: Array<TestMember> = [
+        mkMember("tests/a.rnx", "t1", false, 50),
+        mkMember("tests/a.rnx", "t2", true, 100),
+        mkMember("tests/a.rnx", "t3", true, 120),
+        mkMember("tests/a.rnx", "t4", true, 80),
+        mkMember("tests/a.rnx", "t5", false, 60)];
+        let planned = planShards(members, 2, ShardMode.Range);
+        assert(planned.isOk(), "range plan succeeds");
+        let plan = planned.unwrap() as ShardPlan;
+        assert(plan.totalShards == 2, "two shards created");
+        let s2 = shardOfMember(plan, "tests/a.rnx", "t2");
+        let s3 = shardOfMember(plan, "tests/a.rnx", "t3");
+        let s4 = shardOfMember(plan, "tests/a.rnx", "t4");
+        assert(s2 == s3 && s3 == s4, "serial run stays in one shard");
+        assert(plan.shards[s2].serialPinned.length() == 3, "all three serial tests pinned");
+        assert(verifyShardCoverage(plan.frozenOrder, plan.shards).isOk(), "coverage disjoint and exhaustive");
+}
+
+test fn planShardsHashIsDeterministicAndKeepsSerialSegmentsIntact() {
+    let members: Array<TestMember> = [
+        mkMember("tests/b.rnx", "z", false, 10),
+        mkMember("tests/a.rnx", "s2", true, 20),
+        mkMember("tests/a.rnx", "s1", true, 30),
+        mkMember("tests/b.rnx", "a", false, 40),
+        mkMember("tests/c.rnx", "m", false, 50)];
+        let reversed: Array<TestMember> = [];
+        let i = members.length() - 1;
+        while i >= 0 {
+            reversed.push(members[i]);
+            i = i - 1;
+        }
+    let p1 = planShards(members, 3, ShardMode.Hash).unwrap() as ShardPlan;
+    let p2 = planShards(reversed, 3, ShardMode.Hash).unwrap() as ShardPlan;
+    assert(p1.membershipDigest == p2.membershipDigest, "digest independent of input order");
+    assert(membershipDigest(members) == membershipDigest(reversed), "direct digest matches");
+    let s1 = shardOfMember(p1, "tests/a.rnx", "s1");
+    let s2 = shardOfMember(p1, "tests/a.rnx", "s2");
+    assert(s1 == s2, "hash mode never splits a serial segment");
+    assert(shardOfMember(p2, "tests/a.rnx", "s1") == s1, "hash placement stable across input order");
+    assert(verifyShardCoverage(p1.frozenOrder, p1.shards).isOk(), "hash coverage exact");
+}
+
+test fn segmentMembersSplitsSerialAcrossFiles() {
+    let ordered: Array<TestMember> = [
+        mkMember("tests/a.rnx", "t1", true, 10),
+        mkMember("tests/b.rnx", "t2", true, 10),
+        mkMember("tests/b.rnx", "t3", true, 10)];
+        let segs = segmentMembers(ordered);
+        assert(segs.length() == 2, "file boundary splits serial segments");
+        assert(segs[0].tests.length() == 1 && segs[0].file == "tests/a.rnx", "first file isolated");
+        assert(segs[1].tests.length() == 2 && segs[1].file == "tests/b.rnx", "second file grouped");
+}
+
+test fn planShardsRejectsInvalidPartitionsAndDuplicates() {
+    let single: Array<TestMember> = [mkMember("tests/a.rnx", "t1", false, 10)];
+    assert(planShards(single, 0, ShardMode.Range).isErr(), "zero partitions rejected");
+    let dups: Array<TestMember> = [
+        mkMember("tests/a.rnx", "t1", false, 10),
+        mkMember("tests/a.rnx", "t1", false, 20)];
+        assert(planShards(dups, 2, ShardMode.Range).isErr(), "duplicate members rejected");
+}
+
+test fn parseTestEventLineHandlesAnsiAndMalformedInputs() {
+    let raw = "\u{1b}[32m" + eventLine("test_pass", "tests/a.rnx", "add", 2500000, "") + "\u{1b}[0m";
+    let parsed = parseTestEventLine(raw);
+    assert(parsed != null, "ansi-wrapped event line parsed");
+    let ev = parsed as TestEvent;
+    assert(ev.kind == "test_pass", "kind matches");
+    assert(ev.file == "tests/a.rnx", "file matches");
+    assert(ev.name == "add", "name matches");
+    assert(ev.ns == 2500000, "ns matches");
+    assert(ev.message == "", "message empty");
+    assert(stripAnsi("\u{1b}[1;31merr\u{1b}[0m") == "err", "stripAnsi removes CSI sequences");
+    assert(parseTestEventLine("plain log line") == null, "non-event line ignored");
+    assert(parseTestEventLine(EVENT_PREFIX + "not-json") == null, "bad json ignored");
+    let wrongTypes = parseTestEventLine(EVENT_PREFIX + "\{\"kind\":42,\"ns\":\"bad\"}");
+    assert(wrongTypes != null, "valid json with wrong field types still yields Event");
+    let wt = wrongTypes as TestEvent;
+    assert(wt.kind == "" && wt.ns == 0, "wrong-typed fields fall back to defaults");
+}
+
+test fn parseEventStreamCapturesStdoutAndSpecialKinds() {
+    let lines: Array<String> = [
+        "banner line",
+        eventLine("test_start", "tests/a.rnx", "boom", 0, ""),
+        "assert detail 1",
+        "assert detail 2",
+        eventLine("test_fail", "", "", 5000000, ""),
+        eventLine("test_start", "tests/a.rnx", "later", 0, ""),
+        eventLine("test_skip", "tests/a.rnx", "later", 0, "needs gpu"),
+        eventLine("snapshot_written", "tests/a.rnx", "snap", 0, ""),
+        eventLine("inline_snapshot", "tests/a.rnx", "k1", 0, "v1"),
+        eventLine("coverage_index", "tests/a.rnx", "fnA", 12, ""),
+        eventLine("coverage_hit", "tests/a.rnx", "fnA", 12, ""),
+        eventLine("file_done", "", "", 7000000, "0,1,1")];
+        let stream = parseEventStream("app", "tests/default.rnx", lines);
+        assert(stream.sawDone, "file_done sets sawDone");
+        assert(stream.orphanStdout.length() == 1 && stream.orphanStdout[0] == "banner line", "orphan stdout preserved");
+        assert(stream.results.length() == 2, "two test results emitted");
+        let r0 = stream.results[0];
+        assert(r0.file == "tests/a.rnx" && r0.name == "boom", "empty fail fields fall back to test_start");
+        assert(testStatusStr(r0.status) == "fail", "fail status");
+        assert(r0.ms == 5, "ns converted to integer ms");
+        assert(r0.message == "assert detail 1\nassert detail 2", "empty fail message falls back to captured stdout");
+        let r1 = stream.results[1];
+        assert(testStatusStr(r1.status) == "skip" && r1.message == "needs gpu", "skip reason kept");
+        assert(stream.snapshotsWritten == 1, "snapshot_written counted");
+        assert(stream.inlineSnapshots.length() == 1 && stream.inlineSnapshots[0].value == "v1", "inline_snapshot captured");
+        assert(stream.coverageIndex.length() == 1 && stream.coverageIndex[0].offset == 12, "coverage_index captured");
+        assert(stream.coverageHits.length() == 1 && stream.coverageHits[0].offset == 12, "coverage_hit captured");
+}
+
+test fn mergeAttemptMarksFlakyAndMatchesRustRules() {
+    let base: Array<TestResult> = [
+        mkResult("tests/a.rnx", "flake", TestStatus.Fail, 10, "timeout"),
+        mkResult("tests/a.rnx", "solid", TestStatus.Pass, 5, "")];
+        let rerun: Array<TestResult> = [
+            mkResult("tests/a.rnx", "flake", TestStatus.Pass, 12, ""),
+            mkResult("tests/a.rnx", "solid", TestStatus.Fail, 9, "transient")];
+            let merged = mergeAttempt(base, rerun);
+            assert(merged.length() == 2, "same keys fold in place");
+            assert(testStatusStr(merged[0].status) == "pass", "fail then pass becomes pass");
+            assert(merged[0].flaky, "fail then pass marks flaky");
+            assert(merged[0].attempts == 2, "attempt count incremented");
+            assert(merged[0].message == "", "message cleared on pass");
+            assert(testStatusStr(merged[1].status) == "pass", "pass then fail keeps pass per test_runner.rs");
+            assert(!merged[1].flaky && merged[1].attempts == 2, "pass then fail stays non-flaky with attempts=2");
+}
+
+test fn mergeShardAttemptsOrdersDeterministicallyAndDedupesHedges() {
+    let frozen: Array<TestMember> = sortFrozenMembers([
+        mkMember("tests/a.rnx", "alpha", false, 10),
+        mkMember("tests/a.rnx", "beta", false, 10),
+        mkMember("tests/b.rnx", "gamma", false, 10)]);
+        let a1 = new ShardAttempt(101, 1, 1, "worker-b", ShardStatus.Pass, 50, [
+            mkResult("tests/b.rnx", "gamma", TestStatus.Pass, 50, "")], "sha-s1-a1", "");
+            let a0 = new ShardAttempt(100, 0, 1, "worker-a", ShardStatus.Pass, 40, [
+                mkResult("tests/a.rnx", "alpha", TestStatus.Pass, 20, ""),
+                mkResult("tests/a.rnx", "beta", TestStatus.Pass, 20, "")], "sha-s0-a1", "");
+                let hedge = new ShardAttempt(102, 0, 1, "worker-c", ShardStatus.Pass, 42, [
+                    mkResult("tests/a.rnx", "alpha", TestStatus.Pass, 22, ""),
+                    mkResult("tests/a.rnx", "beta", TestStatus.Pass, 22, "")], "sha-s0-hedge", "");
+                    let merged = mergeShardAttempts(frozen, [a1, hedge, a0]);
+                    assert(merged.green, "all present and passing");
+                    assert(merged.dedupedAttempts == 1, "hedge duplicate collapsed");
+                    assert(merged.results.length() == 3, "three ordered results");
+                    assert(merged.results[0].name == "alpha" && merged.results[1].name == "beta" && merged.results[2].name == "gamma", "results follow frozen manifest order");
+                    assert(merged.passed == 3 && merged.failed == 0 && merged.skipped == 0, "summary counts exact");
+}
+
+test fn mergeShardAttemptsDistinguishesInfraLossFromTestFail() {
+    assert(isInfraLoss(ShardStatus.Timeout) && shouldRetryShard(ShardStatus.Timeout) && countsAsNodeStrike(ShardStatus.Timeout), "timeout retries and strikes");
+    assert(isInfraLoss(ShardStatus.LostWorker) && shouldRetryShard(ShardStatus.LostWorker) && countsAsNodeStrike(ShardStatus.LostWorker), "lost worker retries and strikes");
+    assert(isInfraLoss(ShardStatus.Oom) && shouldRetryShard(ShardStatus.Oom) && !countsAsNodeStrike(ShardStatus.Oom), "oom retries without node strike");
+    assert(!isInfraLoss(ShardStatus.Fail) && !shouldRetryShard(ShardStatus.Fail) && !countsAsNodeStrike(ShardStatus.Fail), "test fail is terminal");
+    assert(!isInfraLoss(ShardStatus.Cancelled) && !shouldRetryShard(ShardStatus.Cancelled), "cancelled is terminal");
+
+    let frozen: Array<TestMember> = sortFrozenMembers([
+        mkMember("tests/a.rnx", "t1", false, 10),
+        mkMember("tests/a.rnx", "t2", false, 10)]);
+        let lost = new ShardAttempt(1, 0, 1, "aorus", ShardStatus.LostWorker, 500, [
+            mkResult("tests/a.rnx", "t1", TestStatus.Pass, 10, "")], "sha-dead-0", "tcp reset");
+            let partialMerge = mergeShardAttempts(frozen, [lost]);
+            assert(!partialMerge.green, "infra loss never green");
+            assert(partialMerge.infraFailures.length() == 1, "infra failure attributed");
+            assert(partialMerge.missingKeys.length() == 2, "partial results from lost attempt ignored");
+            assert(partialMerge.preservedEvidence.length() == 1 && partialMerge.preservedEvidence[0] == "sha-dead-0", "dead attempt evidence preserved");
+
+            let recovered = new ShardAttempt(2, 0, 2, "aosp", ShardStatus.Pass, 60, [
+                mkResult("tests/a.rnx", "t1", TestStatus.Pass, 30, ""),
+                mkResult("tests/a.rnx", "t2", TestStatus.Pass, 30, "")], "sha-ok-0", "");
+                let okMerge = mergeShardAttempts(frozen, [lost, recovered]);
+                assert(okMerge.green, "recovery attempt completes shard");
+                assert(okMerge.infraFailures.length() == 1, "prior infra loss still audited");
+                assert(okMerge.preservedEvidence.length() == 2, "both dead and live evidence kept");
+
+                let testFail = new ShardAttempt(3, 0, 1, "aosp", ShardStatus.Fail, 60, [
+                    mkResult("tests/a.rnx", "t1", TestStatus.Pass, 30, ""),
+                    mkResult("tests/a.rnx", "t2", TestStatus.Fail, 30, "expected 4")], "sha-fail-0", "");
+                    let failMerge = mergeShardAttempts(frozen, [testFail]);
+                    assert(!failMerge.green, "test failure blocks green");
+                    assert(failMerge.infraFailures.length() == 0, "test fail not tagged as infra loss");
+                    assert(failMerge.testFailures.length() == 1, "test failure attributed");
+                    assert(failMerge.testFailures[0].host == "aosp" && failMerge.testFailures[0].name == "t2", "failure names host and test");
+                    assert(shardStatusStr(failMerge.testFailures[0].status) == "fail", "attribution status is fail");
+}
+
+test fn mergeShardAttemptsRejectsCrossShardDuplicatesAndUnexpectedTests() {
+    let frozen: Array<TestMember> = sortFrozenMembers([
+        mkMember("tests/a.rnx", "t1", false, 10),
+        mkMember("tests/a.rnx", "t2", false, 10)]);
+        let s0 = new ShardAttempt(1, 0, 1, "h1", ShardStatus.Pass, 20, [
+            mkResult("tests/a.rnx", "t1", TestStatus.Pass, 10, ""),
+            mkResult("tests/a.rnx", "extra", TestStatus.Pass, 10, "")], "", "");
+            let s1 = new ShardAttempt(2, 1, 1, "h2", ShardStatus.Pass, 20, [
+                mkResult("tests/a.rnx", "t1", TestStatus.Pass, 10, ""),
+                mkResult("tests/a.rnx", "t2", TestStatus.Pass, 10, "")], "", "");
+                let merged = mergeShardAttempts(frozen, [s0, s1]);
+                assert(!merged.green, "duplicate and unexpected reject green");
+                assert(merged.duplicateKeys.length() == 1 && merged.duplicateKeys[0] == memberKey("tests/a.rnx", "t1"), "cross-shard duplicate flagged");
+                assert(merged.unexpectedKeys.length() == 1 && merged.unexpectedKeys[0] == memberKey("tests/a.rnx", "extra"), "unexpected test flagged");
+}
+
+test fn sizerEstimatesEwmaOomAndMemoryFit() {
+    let members: Array<TestMember> = [
+        mkMember("tests/a.rnx", "t1", false, 200),
+        mkMember("tests/a.rnx", "t2", false, 0),
+        mkMember("tests/a.rnx", "t3", true, 500)];
+        let shard = new Shard(0, "range:0/1", "dig", members, ["tests/a.rnx::t3"], 700);
+        let est = estimateShardSize(shard, 100, 256, 32, 2);
+        assert(est.estDurationMs == 800, "uses per-test durations with fallback for 0");
+        assert(est.estRamMb == 352, "base plus per-test stub ram");
+        assert(est.estCpuUnits == 2, "segment count capped by concurrency");
+
+        assert(ewmaInt(1000, 2000) == 1300, "ewma uses 0.3 alpha");
+        assert(bumpRamOnOom(1000) == 1250, "oom bump exact 1.25x");
+        assert(bumpRamOnOom(1001) == 1252, "oom bump rounds up");
+        assert(fitsPeerMemory(2000, 500, 1600, 1250), "1500 avail fits 1250 * 1.2 = 1500");
+        assert(!fitsPeerMemory(1999, 500, 1600, 1250), "1499 avail rejects 1250 * 1.2");
+        assert(!fitsPeerMemory(4000, 0, 1000, 1250), "max action ram cap enforced");
+
+        let hist: Array<SizeHistoryEntry> = [];
+        assert(estShardRam(hist, "cls-a") == DEFAULT_EST_RAM_MB, "unknown class returns default");
+        hist = recordShardSample(hist, "cls-a", 1000, 4000);
+        hist = recordShardSample(hist, "cls-a", 2000, 5000);
+        assert(estShardRam(hist, "cls-a") == 1300, "ewma persisted per class");
+        hist = recordShardOom(hist, "cls-a", 512);
+        assert(estShardRam(hist, "cls-a") == 1625, "oom bumps stored ram by 1.25x");
+}
+
+test fn sanitizeEnvAllowlistStripsSecretsAndLtoOverrides() {
+    assert(isBlockedTestEnvKey("RNX_MESH_TOKEN"), "mesh token blocked");
+    assert(isBlockedTestEnvKey("GITHUB_STEP_SUMMARY"), "github summary blocked");
+    assert(isBlockedTestEnvKey("RNX_RUST_LTO"), "lto toggle blocked");
+    assert(isBlockedTestEnvKey("RNX_RUST_LTO_MODE"), "lto mode blocked");
+    let cleaned = sanitizeEnvAllowlist([
+        "TMPDIR",
+        "RNX_MESH_TOKEN",
+        "CARGO_TARGET_DIR",
+        "RNX_RUST_LTO_MODE",
+        "GITHUB_STEP_SUMMARY",
+        "NO_COLOR",
+        "TMPDIR",
+        "RNX_VENDOR_DIR"]);
+        assert(cleaned.length() == 4, "blocked and duplicate keys removed");
+        assert(cleaned[0] == "CARGO_TARGET_DIR" && cleaned[1] == "NO_COLOR" && cleaned[2] == "RNX_VENDOR_DIR" && cleaned[3] == "TMPDIR", "sorted safe allowlist kept");
+}
