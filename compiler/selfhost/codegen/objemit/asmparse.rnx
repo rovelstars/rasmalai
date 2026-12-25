@@ -1128,6 +1128,111 @@ fn parseAsmFile(text: String): ObjectBuildResult {
     return parseAsmOnBuilder(text, obj, strKeys, strOffs, bssKeys, bssOffs);
 }
 
+
+fn brStart(patchOff: Int, size: Int): Int {
+    if size == 6 {
+        return patchOff - 2;
+    }
+    return patchOff - 1;
+}
+
+fn brShiftBefore(pos: Int, patchOffs: Array<Int>, sizes: Array<Int>, shrink: Array<Int>): Int {
+    let total = 0;
+    let i = 0;
+    while i < patchOffs.length() {
+        if shrink[i] > 0 && brStart(patchOffs[i], sizes[i]) < pos {
+            total = total + shrink[i];
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn removeAtByte(a: Array<Int>, idx: Int): Void {
+    let i = idx;
+    while i < a.length() - 1 {
+        a[i] = a[i + 1];
+        i = i + 1;
+    }
+    a.pop();
+}
+
+// Rel8 relaxation to fixpoint: shrink long-form jmp/jcc whose target is in
+// [-128, +127] of the next instruction. Sizes only decrease (jmp 5->2,
+// jcc 6->2), bounded below by rel8, so <= branch-count iterations.
+// Returns "" on success; patches disp fields in place. shrinkOut is
+// pre-sized to patchOffs.length() and filled with 0 / 3 / 4 per branch.
+fn relaxBranches(obj: ElfObjectBuilder, patchOffs: Array<Int>, targets: Array<String>, sizes: Array<Int>, labels: Array<String>, labelOffs: Array<Int>, shrinkOut: Array<Int>): String {
+    let n = patchOffs.length();
+    let i = 0;
+    while i < n {
+        shrinkOut[i] = 0;
+        i = i + 1;
+    }
+    let changed = true;
+    while changed {
+        changed = false;
+        let bi = 0;
+        while bi < n {
+            if sizes[bi] > 0 && shrinkOut[bi] == 0 {
+                let tgt = findLabelOffset(labels, labelOffs, targets[bi]);
+                if tgt >= 0 {
+                    let fo = patchOffs[bi] - brShiftBefore(brStart(patchOffs[bi], sizes[bi]), patchOffs, sizes, shrinkOut);
+                    let tgtCur = tgt - brShiftBefore(tgt, patchOffs, sizes, shrinkOut);
+                    if brStart(patchOffs[bi], sizes[bi]) < tgt {
+                        tgtCur = tgtCur - (sizes[bi] == 5 ? 3 : 4);
+                    }
+                    let disp = tgtCur - (sizes[bi] == 5 ? fo + 1 : fo);
+                    if disp >= -128 && disp <= 127 {
+                        shrinkOut[bi] = sizes[bi] == 5 ? 3 : 4;
+                        changed = true;
+                    }
+                }
+            }
+            bi = bi + 1;
+        }
+    }
+    let k = n - 1;
+    while k >= 0 {
+        if shrinkOut[k] > 0 {
+            let fo = patchOffs[k];
+            if sizes[k] == 5 {
+                obj.text[fo - 1] = 0xEB;
+                let r = fo + 3;
+                while r > fo {
+                    removeAtByte(obj.text, r);
+                    r = r - 1;
+                }
+            } else {
+                let r = fo + 3;
+                while r > fo {
+                    removeAtByte(obj.text, r);
+                    r = r - 1;
+                }
+                obj.text[fo - 1] = obj.text[fo - 1] - 16;
+                removeAtByte(obj.text, fo - 2);
+            }
+        }
+        k = k - 1;
+    }
+    let pi = 0;
+    while pi < n {
+        let tgt = findLabelOffset(labels, labelOffs, targets[pi]);
+        if tgt < 0 {
+            return "unresolved label " + targets[pi];
+        }
+        let fo = patchOffs[pi] - brShiftBefore(brStart(patchOffs[pi], sizes[pi]), patchOffs, sizes, shrinkOut) - (sizes[pi] == 6 && shrinkOut[pi] > 0 ? 1 : 0);
+        let tgtCur = tgt - brShiftBefore(tgt, patchOffs, sizes, shrinkOut);
+        if shrinkOut[pi] > 0 {
+            obj.text[fo] = (tgtCur - (fo + 1)) & 255;
+        } else {
+            patchRel32(obj.text, fo, tgtCur);
+        }
+        pi = pi + 1;
+    }
+    return "";
+}
+
 fn parseAsmOnBuilder(text: String, obj: ElfObjectBuilder, strKeys: Array<String>, strOffs: Array<Int>, bssKeys: Array<String>, bssOffs: Array<Int>): ObjectBuildResult {
     let lines = text.split("\n");
     let section = "none";
@@ -1135,6 +1240,8 @@ fn parseAsmOnBuilder(text: String, obj: ElfObjectBuilder, strKeys: Array<String>
     let labelOffs: Array<Int> = [];
     let pendPatch: Array<Int> = [];
     let pendLabel: Array<String> = [];
+    let pendBrSize: Array<Int> = [];
+    let pendBrCc: Array<Int> = [];
     let pendRipPatch: Array<Int> = [];
     let pendRipLabel: Array<String> = [];
     let pendRipLocPatch: Array<Int> = [];
@@ -1145,6 +1252,10 @@ fn parseAsmOnBuilder(text: String, obj: ElfObjectBuilder, strKeys: Array<String>
     let fnIsLocal = false;
     let fnPrologue = false;
     let fnEpi = -1;
+    let fnEpiMark = -1;
+    let fnRelaStart = 0;
+    let fnRipStart = 0;
+    let fnRipLocStart = 0;
     let pendLabelName = "";
     let pendLabelOff = 0;
     let li = 0;
@@ -1197,12 +1308,44 @@ fn parseAsmOnBuilder(text: String, obj: ElfObjectBuilder, strKeys: Array<String>
                     fnIsLocal = isLocalSym(fnName);
                     fnPrologue = false;
                     fnEpi = -1;
+                    fnEpiMark = -1;
+                    fnRelaStart = obj.textRelas.length();
+                    fnRipStart = pendRipPatch.length();
+                    fnRipLocStart = pendRipLocPatch.length();
                     inFn = true;
                 }
                 continue;
             }
             if d == ".cfi_endproc" {
                 if inFn {
+                    let shrinkOut: Array<Int> = [];
+                    let si = 0;
+                    while si < pendPatch.length() {
+                        shrinkOut.push(0);
+                        si = si + 1;
+                    }
+                    let rerr = relaxBranches(obj, pendPatch, pendLabel, pendBrSize, labels, labelOffs, shrinkOut);
+                    if rerr.length() > 0 {
+                        return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: asmparse: line " + lineNo.toString() + ": " + rerr);
+                    }
+                    if fnPrologue && fnEpiMark >= 0 {
+                        fnEpi = fnEpiMark - brShiftBefore(fnEpiMark, pendPatch, pendBrSize, shrinkOut) + 3;
+                    }
+                    let ai = fnRelaStart;
+                    while ai < obj.textRelas.length() {
+                        obj.textRelas[ai].offset = obj.textRelas[ai].offset - brShiftBefore(obj.textRelas[ai].offset, pendPatch, pendBrSize, shrinkOut);
+                        ai = ai + 1;
+                    }
+                    let aj = fnRipStart;
+                    while aj < pendRipPatch.length() {
+                        pendRipPatch[aj] = pendRipPatch[aj] - brShiftBefore(pendRipPatch[aj], pendPatch, pendBrSize, shrinkOut);
+                        aj = aj + 1;
+                    }
+                    let ak = fnRipLocStart;
+                    while ak < pendRipLocPatch.length() {
+                        pendRipLocPatch[ak] = pendRipLocPatch[ak] - brShiftBefore(pendRipLocPatch[ak], pendPatch, pendBrSize, shrinkOut);
+                        ak = ak + 1;
+                    }
                     let fnSize = obj.text.length() - fnOff;
                     if fnPrologue && fnEpi >= 0 {
                         obj.addStandardFde(fnOff, fnSize, fnEpi);
@@ -1213,17 +1356,10 @@ fn parseAsmOnBuilder(text: String, obj: ElfObjectBuilder, strKeys: Array<String>
                     if fnName != ".Larray_string_slot_drop" {
                         obj.defineFunc(fnName, fnOff, fnSize, fnIsLocal);
                     }
-                    let pi = 0;
-                    while pi < pendPatch.length() {
-                        let tgt = findLabelOffset(labels, labelOffs, pendLabel[pi]);
-                        if tgt < 0 {
-                            return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: asmparse: line " + lineNo.toString() + ": unresolved label " + pendLabel[pi]);
-                        }
-                        patchRel32(obj.text, pendPatch[pi], tgt);
-                        pi = pi + 1;
-                    }
                     pendPatch = [];
                     pendLabel = [];
+                    pendBrSize = [];
+                    pendBrCc = [];
                 }
                 inFn = false;
                 continue;
@@ -1251,7 +1387,7 @@ fn parseAsmOnBuilder(text: String, obj: ElfObjectBuilder, strKeys: Array<String>
             fnPrologue = true;
         }
         if mn == "mov" && ops.length() == 2 && ops[0] == "rsp" && ops[1] == "rbp" {
-            fnEpi = obj.text.length() + 3;
+            fnEpiMark = obj.text.length();
         }
         // Local branches and local calls: encode now, patch at .cfi_endproc.
         if (mn == "jmp" || mn == "je" || mn == "jne" || mn == "jb" || mn == "jbe" ||
@@ -1271,8 +1407,12 @@ fn parseAsmOnBuilder(text: String, obj: ElfObjectBuilder, strKeys: Array<String>
                 }
                 obj.text[p] = 128 + ccOf(mn);
                 pendPatch.push(p + 1);
+                pendBrSize.push(mn == "jmp" ? 5 : 6);
+                pendBrCc.push(ccOf(mn));
             } else {
                 pendPatch.push(p);
+                pendBrSize.push(5);
+                pendBrCc.push(-1);
             }
             pendLabel.push(ops[0]);
             continue;
@@ -1280,6 +1420,8 @@ fn parseAsmOnBuilder(text: String, obj: ElfObjectBuilder, strKeys: Array<String>
         if mn == "call" && ops.length() == 1 && isLocalSym(ops[0]) {
             let p = callRel32(obj.text);
             pendPatch.push(p);
+            pendBrSize.push(0);
+            pendBrCc.push(-1);
             pendLabel.push(ops[0]);
             continue;
         }
