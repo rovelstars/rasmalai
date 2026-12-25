@@ -651,6 +651,138 @@ test fn valueInvokeGolden() {
     }
 }
 
+test fn switchIntArmGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/switches.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    movz x10, #7\n    cmp x11, x10\n    b.eq .Lbb1"), "int arm compares against the loaded constant:\n" + out.text);
+        assert(containsLines(out, "    movk x10, #1, lsl #32\n    cmp x11, x10\n    b.eq .Lbb2\n    b .Lbb3"), "large constant uses movk and the chain falls through to default:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse switches: " + e);
+        pass;
+    }
+}
+
+test fn switchRangeGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/switch_range.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x11, [x29, #-8]\n    movn x10, #2\n    cmp x11, x10\n    b.lt .Lsw0_0\n    movn x10, #0\n    cmp x11, x10\n    b.le .Lbb1\n.Lsw0_0:"), "signed range uses b.lt skip and b.le take:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse switch_range: " + e);
+        pass;
+    }
+}
+
+test fn enumTagGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/enum_return.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x9, [x29, #-8]\n    ldr x0, [x9, #16]\n    str x0, [x29, #-16]"), "enum tag loads the variant word at offset 16:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse enum_return: " + e);
+        pass;
+    }
+}
+
+test fn enumNewGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/enum_return.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-48]\n    mov w1, #4\n    adrp x2, __enum_dtor_Outcome\n    add x2, x2, :lo12:__enum_dtor_Outcome\n    mov w3, #32\n    bl rnx_heap_track\n    ldr x0, [x29, #-48]\n    mov w1, #0\n    mov w2, #0\n    adrp x3, .Lstr_3\n    add x3, x3, :lo12:.Lstr_3\n    bl rnx_note_enum"), "enum new tracks kind 4 with the enum dtor and notes the variant:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse enum_return: " + e);
+        pass;
+    }
+}
+
+test fn tupleMultiSlotGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/tuple_ret.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    bl divRem\n    str x0, [x29, #-24]\n    str x1, [x29, #-32]"), "multi-dst call reads results from x0 and x1:\n" + out.text);
+        assert(containsLines(out, "    mov x1, x9\n    ldr x9, [x29, #-24]\n    mov x0, x9\n    mov sp, x29"), "multi-slot return places slots in x0 and x1:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse tuple_ret: " + e);
+        pass;
+    }
+}
+
+test fn genrefGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/genref_empty.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-24]\n    bl rnx_genref_create\n    str x0, [x29, #-32]"), "genref create returns the reference word:\n" + out.text);
+        assert(containsLines(out, "    ldr x0, [x29, #-8]\n    bl rnx_genref_get\n    str x0, [x29, #-16]"), "genref get dereferences through the runtime:\n" + out.text);
+        assert(containsLines(out, "    ldr x0, [x29, #-8]\n    bl rnx_genref_invalidate"), "genref invalidate bumps the sequence lock:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse genref_empty: " + e);
+        pass;
+    }
+}
+
+test fn vecArithGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/vec_ops.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ins v0.d[1], v2.d[0]\n    ldr d1, [x29, #-56]\n    ldr d3, [x29, #-576]\n    ins v1.d[1], v3.d[0]\n    fadd v0.4s, v0.4s, v1.4s\n    str d0, [x29, #-104]\n    umov x10, v0.d[1]"), "vec4f add reassembles both halves and stores the pair:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse vec_ops: " + e);
+        pass;
+    }
+}
+
+test fn fmaGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/float_scalar.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr d0, [x29, #-8]\n    ldr d1, [x29, #-16]\n    ldr d2, [x29, #-24]\n    fmadd d0, d0, d1, d2\n    str d0, [x29, #-32]"), "f64 fma uses the NEON fused multiply-add:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse float_scalar: " + e);
+        pass;
+    }
+}
+
 test fn retainNullShapeGolden() {
     let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
     let instrs: Array<Instr> = [Instr.Retain(sp(), 0, false)];
@@ -804,7 +936,7 @@ test fn corpusAarch64InProcessRun() {
             ei = ei + 1;
         }
         println!("corpus census: " + okN.toString() + " of " + total.toString() + " emitted");
-        assert(okN == 155, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
+        assert(okN == 181, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
         pass;
         case.Err(e):
         assert(false, "corpus readDir failed: " + e);

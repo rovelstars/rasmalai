@@ -39,6 +39,7 @@ import {
     NumKind,
     ConvertKind,
     ClassDesc,
+    EnumDesc,
     CatchBinding,
     ReleaseOldRes,
     DominatorTree,
@@ -59,6 +60,15 @@ import {
     objNameOf,
     innerOf,
     typeKey,
+    SwitchCase,
+    SwitchPat,
+    IsDecision,
+    VecKind,
+    VecOp,
+    VecUnaryOp,
+    enumIdOf,
+    enumMaxPayloads,
+    prettyVariantDesc,
     NamespaceDesc,
     prettyFieldDesc,
     prettyNamespaceDesc,
@@ -79,6 +89,7 @@ import {
     TAG_CLOSURE,
     TAG_GENREF,
     TAG_RANGE,
+    TAG_POOL,
     TAG_VOID,
     TAG_I64,
     TAG_U64,
@@ -180,6 +191,31 @@ fn a64Utf8Bytes(s: String): Array<Int> {
     return out;
 }
 
+fn retRegA64(i: Int): String {
+    if i == 0 {
+        return "x0";
+    }
+    if i == 1 {
+        return "x1";
+    }
+    if i == 2 {
+        return "x2";
+    }
+    if i == 3 {
+        return "x3";
+    }
+    if i == 4 {
+        return "x4";
+    }
+    if i == 5 {
+        return "x5";
+    }
+    if i == 6 {
+        return "x6";
+    }
+    return "x7";
+}
+
 fn a64ShortClassName(name: String): String {
     let cut = -1;
     let i = 0;
@@ -221,6 +257,7 @@ class A64Emitter {
     let module: Module;
     let curFn: Int;
     let trapN: Int;
+    let swN: Int;
     let lines: Array<String>;
     let ok: Bool;
     let error: String;
@@ -251,6 +288,7 @@ class A64Emitter {
         this.module = module;
         this.curFn = 0;
         this.trapN = 0;
+        this.swN = 0;
         this.lines = [];
         this.ok = true;
         this.error = "";
@@ -336,7 +374,7 @@ class A64Emitter {
             return;
         }
         if v < 0 && v > -2048 {
-            this.line("    movn x9, xzr, #" + (-v - 1).toString());
+            this.line("    movn x9, #" + (-v - 1).toString());
             return;
         }
         let chunks = a64ImmChunks(v);
@@ -412,7 +450,18 @@ class A64Emitter {
             }
             bi = bi + 1;
         }
-        let raw = this.nlocals * 8 + stackBytes;
+        let vecExtra = 0;
+        let vi = 0;
+        while vi < this.vecSlots.length() {
+            if this.vecSlots[vi] >= this.nlocals {
+                let need = this.vecSlots[vi] - this.nlocals + 1;
+                if need > vecExtra {
+                    vecExtra = need;
+                }
+            }
+            vi = vi + 1;
+        }
+        let raw = this.nlocals * 8 + stackBytes + vecExtra * 8;
         this.frame = ((raw + 15) / 16) * 16;
     }
 
@@ -785,28 +834,72 @@ class A64Emitter {
         if !this.ok {
             return;
         }
-        let tys = this.callArgTypes(f, cd);
-        let places = abiAssignArgs(this.table, tys);
-        let pi = 0;
-        while pi < places.length() {
-            let p = places[pi];
-            let src = cd.args[pi];
-            if p.kind == 2 {
-                this.loadGp(f, "x9", src);
-                this.line("    str x9, [sp, #" + (p.stackIndex * 8).toString() + "]");
-            } else if p.kind == 1 {
-                let tag = lirTypeTag(this.localTy(f, src));
-                if tag == TAG_F32 {
-                    this.loadFp(f, "s0", src);
-                    this.line("    fmov " + p.reg + ", s0");
+        let gpCur = 0;
+        let fpCur = 0;
+        let ai = 0;
+        while ai < cd.args.length() {
+            let src = cd.args[ai];
+            let tag = lirTypeTag(this.localTy(f, src));
+            if tag == TAG_F64 || tag == TAG_F32 {
+                if fpCur < this.table.fpArgRegs.length() {
+                    let reg = this.table.fpArgRegs[fpCur];
+                    if tag == TAG_F32 {
+                        this.loadFp(f, "s0", src);
+                        this.line("    fmov " + reg + ", s0");
+                    } else {
+                        this.loadFp(f, "d0", src);
+                        this.line("    fmov " + reg + ", d0");
+                    }
+                    fpCur = fpCur + 1;
                 } else {
-                    this.loadFp(f, "d0", src);
-                    this.line("    fmov " + p.reg + ", d0");
+                    if tag == TAG_F32 {
+                        this.loadFp(f, "s0", src);
+                        this.line("    fmov w9, s0");
+                    } else {
+                        this.loadFp(f, "d0", src);
+                        this.line("    umov x9, d0");
+                    }
+                    this.line("    str x9, [sp, #" + (gpCur * 8).toString() + "]");
+                    gpCur = gpCur + 1;
+                }
+            } else if tag == TAG_VEC4F {
+                if fpCur + 4 <= this.table.fpArgRegs.length() {
+                    this.vecLoadA64(f, src, "v0");
+                    let b = fpCur;
+                    this.line("    mov v" + b.toString() + ".16b, v0.16b");
+                    this.line("    ins v" + (b + 1).toString() + ".s[0], v0.s[1]");
+                    this.line("    ins v" + (b + 2).toString() + ".s[0], v0.s[2]");
+                    this.line("    ins v" + (b + 3).toString() + ".s[0], v0.s[3]");
+                    fpCur = fpCur + 4;
+                } else {
+                    this.vecLoadA64(f, src, "v0");
+                    this.line("    str q0, [sp, #" + (gpCur * 8).toString() + "]");
+                    gpCur = gpCur + 2;
+                }
+            } else if tag == TAG_VEC4I {
+                if gpCur + 4 <= this.table.gpArgRegs.length() {
+                    this.vecLoadA64(f, src, "v0");
+                    this.line("    umov w" + gpCur.toString() + ", v0.s[0]");
+                    this.line("    umov w" + (gpCur + 1).toString() + ", v0.s[1]");
+                    this.line("    umov w" + (gpCur + 2).toString() + ", v0.s[2]");
+                    this.line("    umov w" + (gpCur + 3).toString() + ", v0.s[3]");
+                    gpCur = gpCur + 4;
+                } else {
+                    this.vecLoadA64(f, src, "v0");
+                    this.line("    str q0, [sp, #" + (gpCur * 8).toString() + "]");
+                    gpCur = gpCur + 2;
                 }
             } else {
-                this.loadGp(f, p.reg, src);
+                if gpCur < this.table.gpArgRegs.length() {
+                    this.loadGp(f, this.table.gpArgRegs[gpCur], src);
+                    gpCur = gpCur + 1;
+                } else {
+                    this.loadGp(f, "x9", src);
+                    this.line("    str x9, [sp, #" + (gpCur * 8).toString() + "]");
+                    gpCur = gpCur + 1;
+                }
             }
-            pi = pi + 1;
+            ai = ai + 1;
         }
         this.line("    bl " + name);
         if cd.dsts.length() > 0 {
@@ -828,13 +921,36 @@ class A64Emitter {
             } else if foreignRet != null {
                 retTy = foreignRet as LirType;
             }
-            let retTag = lirTypeTag(retTy);
-            if retTag == TAG_F64 {
-                this.line("    str d0, [x29, #-" + this.slotOff(dst2).toString() + "]");
-            } else if retTag == TAG_F32 {
-                this.line("    str s0, [x29, #-" + this.slotOff(dst2).toString() + "]");
+            if cd.dsts.length() > 1 {
+                let retSlots = flatSig(retTy);
+                let di = 0;
+                while di < cd.dsts.length() {
+                    let mdst = cd.dsts[di];
+                    let want = lirTypeTag(this.localTy(f, mdst));
+                    let retTag = di < retSlots.length()? lirTypeTag(retSlots[di]): TAG_VOID;
+                    if retTag == TAG_VEC4F || retTag == TAG_VEC4I {
+                        this.vecStoreA64(f, mdst);
+                    } else {
+                        let reg = retRegA64(di);
+                        if a64MixedFloatWidths(retTag, want) {
+                            this.line("    mov x9, " + reg);
+                            this.a64ConvertFloatBits(want == TAG_F32);
+                            this.storeGp(f, mdst, "x9");
+                        } else {
+                            this.storeGp(f, mdst, reg);
+                        }
+                    }
+                    di = di + 1;
+                }
             } else {
-                this.storeGp(f, dst2, "x0");
+                let retTag = lirTypeTag(retTy);
+                if retTag == TAG_F64 {
+                    this.line("    str d0, [x29, #-" + this.slotOff(dst2).toString() + "]");
+                } else if retTag == TAG_F32 {
+                    this.line("    str s0, [x29, #-" + this.slotOff(dst2).toString() + "]");
+                } else {
+                    this.storeGp(f, dst2, "x0");
+                }
             }
             if freshResult {
                 let rdi = 0;
@@ -962,6 +1078,422 @@ class A64Emitter {
         this.trapQueue.push(label);
         this.line("    cbz x9, " + label);
         return label;
+    }
+
+    fn a64ConvertFloatBits(narrow: Bool): Void {
+        if narrow {
+            this.line("    mov d0, x9");
+            this.line("    fcvt s0, d0");
+            this.line("    fmov w9, s0");
+        } else {
+            this.line("    mov s0, w9");
+            this.line("    fcvt d0, s0");
+            this.line("    umov x9, d0");
+        }
+    }
+
+    fn vecLoadA64(f: Function, n: Int, target: String): Void {
+        if target == "v1" {
+            this.loadFp(f, "d1", n);
+        } else {
+            this.loadFp(f, "d0", n);
+        }
+        let hi = this.vecHigh(n);
+        if hi >= 0 {
+            this.loadFp(f, "d2", hi);
+            this.line("    ins " + target + ".d[1], v2.d[0]");
+        }
+    }
+
+    fn vecStoreA64(f: Function, dst: Int): Void {
+        this.line("    str d0, [x29, #-" + this.slotOff(dst).toString() + "]");
+        let hi = this.vecHigh(dst);
+        if hi >= 0 {
+            this.line("    umov x10, v0.d[1]");
+            this.line("    str x10, [x29, #-" + this.slotOff(hi).toString() + "]");
+        }
+    }
+
+    fn emitVecNewA64(f: Function, dst: Int, kind: VecKind, x: Int, y: Int, z: Int, w: Int): Void {
+        if !this.checkLocal(f, dst, "VecNew dst") || !this.checkLocal(f, x, "VecNew x") || !this.checkLocal(f, y, "VecNew y") || !this.checkLocal(f, z, "VecNew z") || !this.checkLocal(f, w, "VecNew w") {
+            return;
+        }
+        if kind == VecKind.F {
+            this.loadFloatA64(f, x, "s0", true);
+            this.loadFloatA64(f, y, "s1", true);
+            this.loadFloatA64(f, z, "s2", true);
+            this.loadFloatA64(f, w, "s3", true);
+            this.line("    stp s2, s3, [sp, #-16]!");
+            this.line("    stp s0, s1, [sp, #-8]!");
+            this.line("    ldr q0, [sp]");
+            this.line("    add sp, sp, #24");
+        } else {
+            this.line("    ldr w9, [x29, #-" + this.slotOff(x).toString() + "]");
+            this.line("    ldr w10, [x29, #-" + this.slotOff(y).toString() + "]");
+            this.line("    ldr w11, [x29, #-" + this.slotOff(z).toString() + "]");
+            this.line("    ldr w12, [x29, #-" + this.slotOff(w).toString() + "]");
+            this.line("    stp w11, w12, [sp, #-16]!");
+            this.line("    stp w9, w10, [sp, #-8]!");
+            this.line("    ldr q0, [sp]");
+            this.line("    add sp, sp, #24");
+        }
+        this.vecStoreA64(f, dst);
+    }
+
+    fn emitVecSplatA64(f: Function, dst: Int, kind: VecKind, val: Int): Void {
+        if !this.checkLocal(f, dst, "VecSplat dst") || !this.checkLocal(f, val, "VecSplat val") {
+            return;
+        }
+        if kind == VecKind.F {
+            this.loadFloatA64(f, val, "s0", true);
+            this.line("    dup v0.16b, v0.16b");
+        } else {
+            this.line("    ldr w9, [x29, #-" + this.slotOff(val).toString() + "]");
+            this.line("    dup v0.4s, w9");
+        }
+        this.vecStoreA64(f, dst);
+    }
+
+    fn emitVecExtractA64(f: Function, dst: Int, vec: Int, lane: Int): Void {
+        if !this.checkLocal(f, dst, "VecExtract dst") || !this.checkLocal(f, vec, "VecExtract vec") || !this.checkLocal(f, lane, "VecExtract lane") {
+            return;
+        }
+        let label = ".Lnz" + this.curFn.toString() + "_" + this.trapN.toString();
+        this.trapN = this.trapN + 1;
+        this.trapQueue.push(label);
+        this.loadGp(f, "x9", lane);
+        this.line("    cmp x9, #4");
+        this.line("    b.hs " + label);
+        this.vecLoadA64(f, vec, "v0");
+        this.line("    str q0, [sp, #-16]!");
+        this.line("    lsl x9, x9, #2");
+        if lirTypeTag(this.localTy(f, vec)) == TAG_VEC4F {
+            this.line("    ldr w10, [sp, x9]");
+            this.line("    add sp, sp, #16");
+            this.line("    fmov s0, w10");
+            this.line("    fcvt d0, s0");
+            this.line("    umov x0, d0");
+            this.storeGp(f, dst, "x0");
+        } else {
+            this.line("    ldrsw x10, [sp, x9]");
+            this.line("    add sp, sp, #16");
+            this.storeGp(f, dst, "x10");
+        }
+    }
+
+    fn emitVecInsertA64(f: Function, dst: Int, vec: Int, lane: Int, val: Int): Void {
+        if !this.checkLocal(f, dst, "VecInsert dst") || !this.checkLocal(f, vec, "VecInsert vec") || !this.checkLocal(f, val, "VecInsert val") {
+            return;
+        }
+        this.vecLoadA64(f, vec, "v0");
+        this.line("    str q0, [sp, #-16]!");
+        if lirTypeTag(this.localTy(f, vec)) == TAG_VEC4F {
+            this.loadFloatA64(f, val, "s0", true);
+            this.line("    fmov w10, s0");
+        } else {
+            this.line("    ldr w10, [x29, #-" + this.slotOff(val).toString() + "]");
+        }
+        this.line("    str w10, [sp, #" + (lane * 4).toString() + "]");
+        this.line("    ldr q0, [sp]");
+        this.line("    add sp, sp, #16");
+        this.vecStoreA64(f, dst);
+    }
+
+    fn emitVecArithA64(f: Function, dst: Int, op: VecOp, kind: VecKind, lhs: Int, rhs: Int): Void {
+        if !this.checkLocal(f, dst, "VecArith dst") || !this.checkLocal(f, lhs, "VecArith lhs") || !this.checkLocal(f, rhs, "VecArith rhs") {
+            return;
+        }
+        this.loadFp(f, "d0", lhs);
+        let lhi = this.vecHigh(lhs);
+        if lhi >= 0 {
+            this.loadFp(f, "d2", lhi);
+            this.line("    ins v0.d[1], v2.d[0]");
+        }
+        this.loadFp(f, "d1", rhs);
+        let rhi = this.vecHigh(rhs);
+        if rhi >= 0 {
+            this.loadFp(f, "d3", rhi);
+            this.line("    ins v1.d[1], v3.d[0]");
+        }
+        if kind == VecKind.F {
+            if op == VecOp.Add {
+                this.line("    fadd v0.4s, v0.4s, v1.4s");
+            } else if op == VecOp.Sub {
+                this.line("    fsub v0.4s, v0.4s, v1.4s");
+            } else if op == VecOp.Mul {
+                this.line("    fmul v0.4s, v0.4s, v1.4s");
+            } else if op == VecOp.Div {
+                this.line("    fdiv v0.4s, v0.4s, v1.4s");
+            } else if op == VecOp.Min {
+                this.line("    fmin v0.4s, v0.4s, v1.4s");
+            } else if op == VecOp.Max {
+                this.line("    fmax v0.4s, v0.4s, v1.4s");
+            }
+        } else {
+            if op == VecOp.Add {
+                this.line("    add v0.16b, v0.16b, v1.16b");
+            } else if op == VecOp.Sub {
+                this.line("    sub v0.16b, v0.16b, v1.16b");
+            } else if op == VecOp.Mul {
+                this.line("    smul v0.4s, v0.4s, v1.4s");
+            } else if op == VecOp.Div {
+                this.line("    sdiv v0.4s, v0.4s, v1.4s");
+            } else if op == VecOp.Min {
+                this.line("    cmgt v2.4s, v1.4s, v0.4s");
+                this.line("    bic v3.16b, v0.16b, v2.16b");
+                this.line("    and v4.16b, v1.16b, v2.16b");
+                this.line("    orr v3.16b, v3.16b, v4.16b");
+                this.line("    mov v0.16b, v3.16b");
+            } else if op == VecOp.Max {
+                this.line("    cmgt v2.4s, v0.4s, v1.4s");
+                this.line("    bic v3.16b, v0.16b, v2.16b");
+                this.line("    and v4.16b, v1.16b, v2.16b");
+                this.line("    orr v3.16b, v3.16b, v4.16b");
+                this.line("    mov v0.16b, v3.16b");
+            }
+        }
+        this.vecStoreA64(f, dst);
+    }
+
+    fn emitVecUnaryA64(f: Function, dst: Int, op: VecUnaryOp, src: Int): Void {
+        if !this.checkLocal(f, dst, "VecUnary dst") || !this.checkLocal(f, src, "VecUnary src") {
+            return;
+        }
+        this.vecLoadA64(f, src, "v0");
+        if op == VecUnaryOp.Sqrt {
+            this.line("    fsqrt v0.4s, v0.4s");
+        }
+        this.vecStoreA64(f, dst);
+    }
+
+    fn emitVecDotA64(f: Function, dst: Int, lhs: Int, rhs: Int): Void {
+        if !this.checkLocal(f, dst, "VecDot dst") || !this.checkLocal(f, lhs, "VecDot lhs") || !this.checkLocal(f, rhs, "VecDot rhs") {
+            return;
+        }
+        this.loadFp(f, "d0", lhs);
+        let lhi = this.vecHigh(lhs);
+        if lhi >= 0 {
+            this.loadFp(f, "d2", lhi);
+            this.line("    ins v0.d[1], v2.d[0]");
+        }
+        this.loadFp(f, "d1", rhs);
+        let rhi = this.vecHigh(rhs);
+        if rhi >= 0 {
+            this.loadFp(f, "d3", rhi);
+            this.line("    ins v1.d[1], v3.d[0]");
+        }
+        this.line("    fmul v0.4s, v0.4s, v1.4s");
+        this.line("    faddv s0, v0.4s");
+        this.line("    fcvt d0, s0");
+        this.line("    umov x0, d0");
+        this.storeGp(f, dst, "x0");
+    }
+
+    fn loadFloatA64(f: Function, src: Int, reg: String, narrow: Bool): Void {
+        let tag = lirTypeTag(this.localTy(f, src));
+        if tag == TAG_F32 {
+            if narrow {
+                this.loadFp(f, reg, src);
+            } else {
+                this.loadFp(f, "s0", src);
+                this.line("    fmov " + reg + ", s0");
+            }
+            return;
+        }
+        if tag == TAG_F64 {
+            if narrow {
+                this.loadFp(f, "d0", src);
+                this.line("    fmov " + reg + ", d0");
+            } else {
+                this.loadFp(f, reg, src);
+            }
+            return;
+        }
+        if tag == TAG_I64 || tag == TAG_I8 {
+            this.loadGp(f, "x9", src);
+            if narrow {
+                this.line("    scvtf " + reg + ", x9");
+            } else {
+                this.line("    scvtf " + reg + ", x9");
+            }
+            return;
+        }
+        this.a64Defer("float operand", "M", "expected a float or signed integer local");
+    }
+
+    fn a64LoadImmReg(reg: String, v: Int): Void {
+        if v == 0 {
+            this.line("    mov " + reg + ", xzr");
+            return;
+        }
+        if v > 0 && v < 4096 {
+            this.line("    movz " + reg + ", #" + v.toString());
+            return;
+        }
+        if v < 0 && v > -2048 {
+            this.line("    movn " + reg + ", #" + (-v - 1).toString());
+            return;
+        }
+        let chunks = a64ImmChunks(v);
+        this.line("    movz " + reg + ", #" + chunks[0].toString());
+        let i = 1;
+        while i < 4 {
+            if chunks[i] != 0 {
+                this.line("    movk " + reg + ", #" + chunks[i].toString() + ", lsl #" + (i * 16).toString());
+            }
+            i = i + 1;
+        }
+    }
+
+    fn a64SwitchEqualReg(reg: String, value: Int, target: String): Void {
+        this.a64LoadImmReg("x10", value);
+        this.line("    cmp " + reg + ", x10");
+        this.line("    b.eq " + target);
+    }
+
+    fn switchClassMatchesA64(child: Int, ancestor: Int): Bool {
+        let ci = child;
+        let remaining = this.module.classes.length();
+        while remaining > 0 && ci >= 0 && ci < this.module.classes.length() {
+            if ci == ancestor {
+                return true;
+            }
+            let desc = this.module.classes[ci];
+            ci = desc.parentSentinel;
+            if ci < 0 {
+                ci = desc.parentIdx();
+            }
+            remaining = remaining - 1;
+        }
+        return false;
+    }
+
+    fn emitSwitchIsA64(f: Function, scrut: Int, source: Int, decision: IsDecision, target: String): Void {
+        if !this.checkLocal(f, source, "Switch Is source") {
+            return;
+        }
+        let classHelper = "rnx_obj_class";
+        if lirTypeTag(this.localTy(f, source)) == TAG_ERROR {
+            classHelper = "rnx_error_class";
+        }
+        switch decision {
+            case.Const(matches):
+            if matches {
+                this.line("    b " + target);
+            }
+            pass;
+            case.Tag(tag):
+            this.loadGp(f, "x0", source);
+            this.line("    bl rnx_any_tag");
+            this.a64SwitchEqualReg("x0", tag, target);
+            pass;
+            case.Class(ci):
+            if ci < 0 || ci >= this.module.classes.length() {
+                this.fail("aarch64 emitter A2f: Switch Is class id out of range");
+                return;
+            }
+            this.loadGp(f, "x0", source);
+            this.line("    bl " + classHelper);
+            let i = 0;
+            while i < this.module.classes.length() {
+                if this.switchClassMatchesA64(i, ci) {
+                    this.a64SwitchEqualReg("x0", i + 1, target);
+                }
+                i = i + 1;
+            }
+            pass;
+            case.Iface(iface):
+            this.loadGp(f, "x0", source);
+            this.line("    bl " + classHelper);
+            let i2 = 0;
+            let found = false;
+            while i2 < this.module.classes.length() {
+                if a64HasInt(this.module.classes[i2].ifaces, iface) {
+                    found = true;
+                    this.a64SwitchEqualReg("x0", i2 + 1, target);
+                }
+                i2 = i2 + 1;
+            }
+            if !found {
+                this.a64SwitchEqualReg("x0", 0, target);
+            }
+            pass;
+            case.EnumVar(_, variant):
+            if lirTypeTag(this.localTy(f, scrut)) != TAG_ENUM {
+                this.fail("aarch64 emitter A2f: Switch Is enum arm on non-enum scrutinee");
+                return;
+            }
+            this.loadGp(f, "x11", scrut);
+            this.line("    ldr x11, [x11, #16]");
+            this.a64SwitchEqualReg("x11", variant, target);
+            pass;
+        }
+    }
+
+    fn emitSwitchA64(f: Function, scrut: Int, cases: Array<SwitchCase>, defBb: Int): Void {
+        if !this.checkLocal(f, scrut, "Switch scrutinee") {
+            return;
+        }
+        let tag = lirTypeTag(this.localTy(f, scrut));
+        let i = 0;
+        while i < cases.length() {
+            let arm = cases[i];
+            let target = ".Lbb" + arm.bb.toString();
+            switch arm.pat {
+                case.Int(n):
+                this.loadGp(f, "x11", scrut);
+                if tag == TAG_ENUM {
+                    this.line("    ldr x11, [x11, #16]");
+                }
+                this.a64SwitchEqualReg("x11", n, target);
+                pass;
+                case.Enum(_, variant):
+                this.loadGp(f, "x11", scrut);
+                if tag == TAG_ENUM {
+                    this.line("    ldr x11, [x11, #16]");
+                }
+                this.a64SwitchEqualReg("x11", variant, target);
+                pass;
+                case.Is(_, source, decision):
+                this.emitSwitchIsA64(f, scrut, source, decision, target);
+                pass;
+                case.Range(lo, hi, inclusive):
+                if tag != TAG_I64 && tag != TAG_I8 && tag != TAG_U64 {
+                    this.a64Defer("Switch(Range)", "M", "range bounds require an integer scrutinee");
+                    return;
+                }
+                let next = ".Lsw" + this.curFn.toString() + "_" + this.swN.toString();
+                this.swN = this.swN + 1;
+                this.loadGp(f, "x11", scrut);
+                if tag == TAG_U64 {
+                    this.a64LoadImmReg("x10", lo);
+                    this.line("    cmp x11, x10");
+                    this.line("    b.lo " + next);
+                    this.a64LoadImmReg("x10", hi);
+                    this.line("    cmp x11, x10");
+                    if inclusive {
+                        this.line("    b.ls " + target);
+                    } else {
+                        this.line("    b.lo " + target);
+                    }
+                } else {
+                    this.a64LoadImmReg("x10", lo);
+                    this.line("    cmp x11, x10");
+                    this.line("    b.lt " + next);
+                    this.a64LoadImmReg("x10", hi);
+                    this.line("    cmp x11, x10");
+                    if inclusive {
+                        this.line("    b.le " + target);
+                    } else {
+                        this.line("    b.lt " + target);
+                    }
+                }
+                this.line(next + ":");
+                pass;
+            }
+            i = i + 1;
+        }
+        this.line("    b .Lbb" + defBb.toString());
     }
 
     fn emitFieldAddr(f: Function, objReg: String, field: Int): Void {
@@ -5735,6 +6267,182 @@ class A64Emitter {
         this.line("    bl rnx_heap_track");
     }
 
+    fn emitEnumNewA64(f: Function, dst: Int, enu: Int, variant: Int, payload: Array<Int>): Void {
+        if !this.checkLocal(f, dst, "EnumNew dst") {
+            return;
+        }
+        if enu < 0 || enu >= this.module.enums.length() {
+            this.fail("aarch64 emitter A2f: EnumNew unknown enum in fn " + f.name);
+            return;
+        }
+        let desc = this.module.enums[enu];
+        if variant < 0 || variant >= desc.variants.length() {
+            this.fail("aarch64 emitter A2f: EnumNew unknown variant in fn " + f.name);
+            return;
+        }
+        let vdesc = desc.variants[variant];
+        if payload.length() != vdesc.payload.length() {
+            this.fail("aarch64 emitter A2f: EnumNew payload arity in fn " + f.name);
+            return;
+        }
+        let pi = 0;
+        while pi < payload.length() {
+            let c = payload[pi];
+            if !this.checkLocal(f, c, "EnumNew payload") {
+                return;
+            }
+            let pty = vdesc.payload[pi];
+            let ptag = lirTypeTag(pty);
+            let heapPayload = ptag == TAG_STR || ptag == TAG_ENUM || ptag == TAG_CLOSURE || ptag == TAG_OBJ || (ptag == TAG_ARRAY && this.admittedArrayElemTag(lirTypeTag(innerOf(pty))));
+            if (ptag == TAG_ARRAY && !heapPayload) || ptag == TAG_TUPLE || ptag == TAG_RANGE || ptag == TAG_VEC4F || ptag == TAG_VEC4I || ptag == TAG_GENREF || ptag == TAG_POOL || ptag == TAG_ERROR {
+                this.a64Defer("EnumNew payload", "M", "only scalar, String, object, admitted-array, enum, closure and Any payloads are proven");
+                return;
+            }
+            if !lirTypeEq(pty, this.localTy(f, c)) && ptag != TAG_ANY {
+                this.a64Defer("EnumNew payload", "M", "payload slot type does not match the variant");
+                return;
+            }
+            pi = pi + 1;
+        }
+        let maxPayloads = enumMaxPayloads(desc);
+        let size = 24 + maxPayloads * 8;
+        if this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(f, dst);
+        }
+        this.line("    mov w0, #" + size.toString());
+        this.line("    mov w1, #8");
+        this.line("    bl rnx_alloc");
+        this.storeGp(f, dst, "x0");
+        this.line("    mov w2, #1");
+        this.line("    str w2, [x0]");
+        this.line("    str wzr, [x0, #4]");
+        let enuWord = 0 - 9223372036854775807 - 1 + enu;
+        this.a64LoadImmReg("x3", enuWord);
+        this.line("    str x3, [x0, #8]");
+        this.line("    mov w2, #" + variant.toString());
+        this.line("    str x2, [x0, #16]");
+        pi = 0;
+        while pi < payload.length() {
+            let c = payload[pi];
+            let ptag = lirTypeTag(vdesc.payload[pi]);
+            if ptag == TAG_STR || ptag == TAG_ENUM || ptag == TAG_CLOSURE || ptag == TAG_OBJ || ptag == TAG_ARRAY {
+                this.retainObjectLocal(f, c);
+            }
+            if ptag == TAG_ANY {
+                this.loadGp(f, "x0", c);
+                this.line("    bl rnx_any_retain");
+            }
+            this.loadGp(f, "x0", dst);
+            this.loadGp(f, "x1", c);
+            this.line("    str x1, [x0, #" + (24 + pi * 8).toString() + "]");
+            pi = pi + 1;
+        }
+        pi = payload.length();
+        while pi < maxPayloads {
+            this.loadGp(f, "x0", dst);
+            this.line("    str xzr, [x0, #" + (24 + pi * 8).toString() + "]");
+            pi = pi + 1;
+        }
+        let dtorId = this.classDtorIdOfEnum(desc);
+        this.loadGp(f, "x0", dst);
+        this.line("    mov w1, #4");
+        if dtorId >= 0 && dtorId < this.module.functions.length() {
+            let sym = this.module.functions[dtorId].name;
+            this.line("    adrp x2, " + sym);
+            this.line("    add x2, x2, :lo12:" + sym);
+        } else {
+            this.line("    mov x2, xzr");
+        }
+        this.line("    mov w3, #" + size.toString());
+        this.line("    bl rnx_heap_track");
+        let descText = prettyVariantDesc(vdesc);
+        this.loadGp(f, "x0", dst);
+        this.line("    mov w1, #" + enu.toString());
+        this.line("    mov w2, #" + variant.toString());
+        this.line("    adrp x3, .Lstr_" + this.strIdx(descText).toString());
+        this.line("    add x3, x3, :lo12:.Lstr_" + this.strIdx(descText).toString());
+        this.line("    bl rnx_note_enum");
+    }
+
+    fn classDtorIdOfEnum(d: EnumDesc): Int {
+        if d.dtorSentinel >= 0 {
+            return d.dtorSentinel;
+        }
+        return d.dtorIdx();
+    }
+
+    fn emitEnumPayloadA64(f: Function, dst: Int, scrut: Int, index: Int): Void {
+        if !this.checkLocal(f, dst, "EnumPayload dst") || !this.checkLocal(f, scrut, "EnumPayload scrut") {
+            return;
+        }
+        let sty = this.localTy(f, scrut);
+        if lirTypeTag(sty) != TAG_ENUM {
+            this.fail("aarch64 emitter A2f: EnumPayload on non-enum local in fn " + f.name);
+            return;
+        }
+        let enu = enumIdOf(sty);
+        if enu < 0 || enu >= this.module.enums.length() {
+            this.fail("aarch64 emitter A2f: EnumPayload unknown enum in fn " + f.name);
+            return;
+        }
+        if index < 0 || index >= enumMaxPayloads(this.module.enums[enu]) {
+            this.fail("aarch64 emitter A2f: EnumPayload index out of bounds in fn " + f.name);
+            return;
+        }
+        let dtag = lirTypeTag(this.localTy(f, dst));
+        let heapDst = dtag == TAG_OBJ || dtag == TAG_STR || dtag == TAG_ENUM || dtag == TAG_CLOSURE || (dtag == TAG_ARRAY && this.isAdmittedArraySlot(f, dst));
+        if dtag == TAG_ANY {
+            if this.ownsObjectLocal(dst) {
+                this.releaseObjectLocal(f, dst);
+            }
+            this.loadGp(f, "x9", scrut);
+            this.line("    ldr x0, [x9, #" + (24 + index * 8).toString() + "]");
+            this.storeGp(f, dst, "x0");
+            if !f.name.startsWith("__enum_dtor_") {
+                this.loadGp(f, "x0", dst);
+                this.line("    bl rnx_any_retain");
+            }
+            return;
+        }
+        if !heapDst && !this.guardHeapDst(f, dst, "EnumPayload") {
+            return;
+        }
+        if heapDst && this.ownsObjectLocal(dst) {
+            this.releaseObjectLocal(f, dst);
+        }
+        this.loadGp(f, "x9", scrut);
+        this.line("    ldr x0, [x9, #" + (24 + index * 8).toString() + "]");
+        this.storeGp(f, dst, "x0");
+        if heapDst {
+            this.retainObjectLocal(f, dst);
+        }
+    }
+
+    fn emitFmaA64(f: Function, dst: Int, a: Int, b: Int, c: Int): Void {
+        if !this.checkLocal(f, dst, "Fma dst") || !this.checkLocal(f, a, "Fma a") || !this.checkLocal(f, b, "Fma b") || !this.checkLocal(f, c, "Fma c") {
+            return;
+        }
+        let dt = lirTypeTag(this.localTy(f, dst));
+        if dt != TAG_F32 && dt != TAG_F64 {
+            this.a64Defer("Fma(dst)", "M", "expected a scalar float destination");
+            return;
+        }
+        let narrow = dt == TAG_F32;
+        if narrow {
+            this.loadFloatA64(f, a, "s0", true);
+            this.loadFloatA64(f, b, "s1", true);
+            this.loadFloatA64(f, c, "s2", true);
+            this.line("    fmadd s0, s0, s1, s2");
+            this.line("    str s0, [x29, #-" + this.slotOff(dst).toString() + "]");
+        } else {
+            this.loadFloatA64(f, a, "d0", false);
+            this.loadFloatA64(f, b, "d1", false);
+            this.loadFloatA64(f, c, "d2", false);
+            this.line("    fmadd d0, d0, d1, d2");
+            this.line("    str d0, [x29, #-" + this.slotOff(dst).toString() + "]");
+        }
+    }
+
     fn emitToStrA64(f: Function, dst: Int, src: Int): Void {
         if !this.checkLocal(f, dst, "ToStr dst") || !this.checkLocal(f, src, "ToStr src") {
             return;
@@ -5977,7 +6685,7 @@ class A64Emitter {
             this.emitCall(f, cd, arc == ARC_CALL);
             pass;
             case.Fma(_, dst, a, b, c):
-            this.fail("aarch64 emitter A2a: Fma not in scalar subset");
+            this.emitFmaA64(f, dst, a, b, c);
             pass;
             case.Concat(_, dst, lhs, rhs):
             if this.checkLocal(f, dst, "Concat dst") && this.checkLocal(f, lhs, "Concat lhs") && this.checkLocal(f, rhs, "Concat rhs") {
@@ -6133,19 +6841,42 @@ class A64Emitter {
             this.fail("aarch64 emitter A2a: StackAlloc not in scalar subset");
             pass;
             case.EnumNew(_, dst, enu, variant, payload):
-            this.fail("aarch64 emitter A2a: EnumNew not in scalar subset");
+            this.emitEnumNewA64(f, dst, enu, variant, payload);
             pass;
             case.EnumPayload(_, dst, scrut, index):
-            this.fail("aarch64 emitter A2a: EnumPayload not in scalar subset");
+            this.emitEnumPayloadA64(f, dst, scrut, index);
             pass;
             case.EnumTag(_, dst, scrut):
-            this.fail("aarch64 emitter A2a: EnumTag not in scalar subset");
+            if !this.checkLocal(f, dst, "EnumTag dst") || !this.checkLocal(f, scrut, "EnumTag scrut") {
+                return;
+            }
+            if lirTypeTag(this.localTy(f, scrut)) != TAG_ENUM {
+                this.fail("aarch64 emitter A2f: EnumTag on non-enum local in fn " + f.name);
+                return;
+            }
+            this.loadGp(f, "x9", scrut);
+            this.line("    ldr x0, [x9, #16]");
+            this.storeGp(f, dst, "x0");
             pass;
             case.Extract(_, dst, base, index, field):
             this.fail("aarch64 emitter A2a: Extract not in scalar subset");
             pass;
             case.AddrOf(_, dst, src):
-            this.fail("aarch64 emitter A2a: AddrOf (adrp pair) not in scalar subset");
+            if !this.checkLocal(f, dst, "AddrOf dst") || !this.checkLocal(f, src, "AddrOf src") {
+                return;
+            }
+            if this.ownsObjectLocal(src) {
+                this.a64Defer("AddrOf(object local)", "M", "indirect writes to owned slots need ARC tracking");
+                return;
+            }
+            let aoff = this.slotOff(src);
+            if aoff <= 4095 {
+                this.line("    sub x9, x29, #" + aoff.toString());
+            } else {
+                this.line("    sub x9, x29, #2048");
+                this.line("    sub x9, x9, #" + (aoff - 2048).toString());
+            }
+            this.storeGp(f, dst, "x9");
             pass;
             case.RangeLo(_, dst, rangeLocal):
             this.fail("aarch64 emitter A2a: RangeLo not in scalar subset");
@@ -6184,58 +6915,180 @@ class A64Emitter {
             this.emitClosureNewA64(f, dst, func, captures, decayThis);
             pass;
             case.GenRefOf(_, dst, obj):
-            this.fail("aarch64 emitter A2a: GenRefOf not in scalar subset");
+            if this.checkLocal(f, dst, "GenRefOf dst") && this.checkLocal(f, obj, "GenRefOf obj") {
+                this.loadGp(f, "x0", obj);
+                this.line("    bl rnx_genref_create");
+                this.storeGp(f, dst, "x0");
+            }
             pass;
             case.GenRefEmpty(_, dst):
-            this.fail("aarch64 emitter A2a: GenRefEmpty not in scalar subset");
+            if this.checkLocal(f, dst, "GenRefEmpty dst") {
+                this.line("    str xzr, [x29, #-" + this.slotOff(dst).toString() + "]");
+            }
             pass;
             case.GenRefGet(_, dst, gref):
-            this.fail("aarch64 emitter A2a: GenRefGet not in scalar subset");
+            if this.checkLocal(f, dst, "GenRefGet dst") && this.checkLocal(f, gref, "GenRefGet gref") {
+                if this.ownsObjectLocal(dst) {
+                    this.releaseObjectLocal(f, dst);
+                }
+                this.loadGp(f, "x0", gref);
+                this.line("    bl rnx_genref_get");
+                this.storeGp(f, dst, "x0");
+            }
             pass;
             case.GenRefInvalidate(_, obj):
-            this.fail("aarch64 emitter A2a: GenRefInvalidate not in scalar subset");
+            if this.checkLocal(f, obj, "GenRefInvalidate obj") {
+                this.loadGp(f, "x0", obj);
+                this.line("    bl rnx_genref_invalidate");
+            }
             pass;
             case.ThreadSpawn(_, dst, func, closure, retTag):
-            this.fail("aarch64 emitter A2a: ThreadSpawn not in scalar subset");
+            if this.checkLocal(f, dst, "ThreadSpawn dst") {
+                let cloVal = 0;
+                if closure != null {
+                    cloVal = closure as Int;
+                }
+                if closure != null || func == -1 {
+                    if this.checkLocal(f, cloVal, "ThreadSpawn closure") {
+                        this.loadGp(f, "x0", cloVal);
+                        this.line("    mov w1, #" + retTag.toString());
+                        this.line("    bl rnx_thread_spawn_closure");
+                        this.storeGp(f, dst, "x0");
+                    }
+                } else if func >= 0 && func < this.module.functions.length() {
+                    let tsym = this.module.functions[func].name;
+                    this.line("    adrp x0, " + tsym);
+                    this.line("    add x0, x0, :lo12:" + tsym);
+                    this.line("    mov x1, xzr");
+                    this.line("    bl rnx_thread_spawn");
+                    this.storeGp(f, dst, "x0");
+                } else {
+                    this.fail("aarch64 emitter A2f: ThreadSpawn without a closure or function in fn " + f.name);
+                }
+            }
             pass;
             case.ThreadJoin(_, dst, handle):
-            this.fail("aarch64 emitter A2a: ThreadJoin not in scalar subset");
+            if this.checkLocal(f, dst, "ThreadJoin dst") && this.checkLocal(f, handle, "ThreadJoin handle") {
+                this.loadGp(f, "x0", handle);
+                this.line("    bl rnx_thread_join");
+                this.storeGp(f, dst, "x0");
+            }
             pass;
             case.PoolInit(_, dst, idLocal, workers):
-            this.fail("aarch64 emitter A2a: PoolInit not in scalar subset");
+            if this.checkLocal(f, dst, "PoolInit dst") && this.checkLocal(f, idLocal, "PoolInit id") && this.checkLocal(f, workers, "PoolInit workers") {
+                this.loadGp(f, "x0", idLocal);
+                this.loadGp(f, "x1", workers);
+                this.line("    bl rnx_thread_pool_init");
+                this.loadGp(f, "x0", idLocal);
+                this.storeGp(f, dst, "x0");
+            }
             pass;
             case.PoolSubmit(_, dst, pool, func, arg, closure, retTag):
-            this.fail("aarch64 emitter A2a: PoolSubmit not in scalar subset");
+            if this.checkLocal(f, dst, "PoolSubmit dst") && this.checkLocal(f, pool, "PoolSubmit pool") {
+                this.loadGp(f, "x0", pool);
+                let clo2 = 0;
+                if closure != null {
+                    clo2 = closure as Int;
+                }
+                if closure != null || func == -1 {
+                    if this.checkLocal(f, clo2, "PoolSubmit closure") {
+                        this.loadGp(f, "x1", clo2);
+                        if arg != null {
+                            let av = arg as Int;
+                            if this.checkLocal(f, av, "PoolSubmit arg") {
+                                this.loadGp(f, "x2", av);
+                                this.line("    mov w3, #1");
+                            }
+                        } else {
+                            this.line("    mov x2, xzr");
+                            this.line("    mov w3, wzr");
+                        }
+                        this.line("    mov w4, #" + retTag.toString());
+                        this.line("    bl rnx_thread_pool_submit_closure");
+                        this.storeGp(f, dst, "x0");
+                    }
+                } else if func >= 0 && func < this.module.functions.length() {
+                    let psym = this.module.functions[func].name;
+                    this.line("    adrp x1, " + psym);
+                    this.line("    add x1, x1, :lo12:" + psym);
+                    if arg != null {
+                        let av2 = arg as Int;
+                        if this.checkLocal(f, av2, "PoolSubmit arg") {
+                            this.loadGp(f, "x2", av2);
+                            this.line("    mov w3, #1");
+                        }
+                    } else {
+                        this.line("    mov x2, xzr");
+                        this.line("    mov w3, wzr");
+                    }
+                    this.line("    mov w4, #" + retTag.toString());
+                    this.line("    bl rnx_thread_pool_submit_handle");
+                    this.storeGp(f, dst, "x0");
+                } else {
+                    this.fail("aarch64 emitter A2f: PoolSubmit without a closure or function in fn " + f.name);
+                }
+            }
             pass;
             case.PoolParallelFor(_, pool, start, end, chunk, func, closure):
-            this.fail("aarch64 emitter A2a: PoolParallelFor not in scalar subset");
+            if this.checkLocal(f, pool, "PoolParallelFor pool") && this.checkLocal(f, start, "PoolParallelFor start") && this.checkLocal(f, end, "PoolParallelFor end") && this.checkLocal(f, chunk, "PoolParallelFor chunk") {
+                this.loadGp(f, "x0", pool);
+                let clo3 = 0;
+                if closure != null {
+                    clo3 = closure as Int;
+                }
+                if closure != null || func == -1 {
+                    if this.checkLocal(f, clo3, "PoolParallelFor closure") {
+                        this.loadGp(f, "x1", clo3);
+                        this.loadGp(f, "x2", start);
+                        this.loadGp(f, "x3", end);
+                        this.loadGp(f, "x4", chunk);
+                        this.line("    bl rnx_thread_pool_parallel_closure");
+                    }
+                } else if func >= 0 && func < this.module.functions.length() {
+                    let ppsym = this.module.functions[func].name;
+                    this.line("    adrp x1, " + ppsym);
+                    this.line("    add x1, x1, :lo12:" + ppsym);
+                    this.loadGp(f, "x2", start);
+                    this.loadGp(f, "x3", end);
+                    this.loadGp(f, "x4", chunk);
+                    this.line("    bl rnx_thread_pool_parallel_for");
+                } else {
+                    this.fail("aarch64 emitter A2f: PoolParallelFor without a closure or function in fn " + f.name);
+                }
+            }
             pass;
             case.PoolJoin(_, pool):
-            this.fail("aarch64 emitter A2a: PoolJoin not in scalar subset");
+            if this.checkLocal(f, pool, "PoolJoin pool") {
+                this.loadGp(f, "x0", pool);
+                this.line("    bl rnx_thread_pool_join");
+            }
             pass;
             case.PoolShutdown(_, pool):
-            this.fail("aarch64 emitter A2a: PoolShutdown not in scalar subset");
+            if this.checkLocal(f, pool, "PoolShutdown pool") {
+                this.loadGp(f, "x0", pool);
+                this.line("    bl rnx_thread_pool_shutdown");
+            }
             pass;
             case.VecNew(_, dst, kind, x, y, z, wLocal):
-            this.fail("aarch64 emitter A2a: VecNew not in scalar subset");
+            this.emitVecNewA64(f, dst, kind, x, y, z, wLocal);
             pass;
             case.VecSplat(_, dst, kind, val):
-            this.fail("aarch64 emitter A2a: VecSplat not in scalar subset");
+            this.emitVecSplatA64(f, dst, kind, val);
             pass;
             case.VecExtract(_, dst, vec, lane):
-            this.fail("aarch64 emitter A2a: VecExtract not in scalar subset");
+            this.emitVecExtractA64(f, dst, vec, lane);
             pass;
             case.VecInsert(_, dst, vec, lane, val):
-            this.fail("aarch64 emitter A2a: VecInsert not in scalar subset");
+            this.emitVecInsertA64(f, dst, vec, lane, val);
             pass;
             case.VecArith(_, dst, op, kind, lhs, rhs):
-            this.fail("aarch64 emitter A2a: VecArith not in scalar subset");
+            this.emitVecArithA64(f, dst, op, kind, lhs, rhs);
             pass;
             case.VecUnary(_, dst, op, src):
-            this.fail("aarch64 emitter A2a: VecUnary not in scalar subset");
+            this.emitVecUnaryA64(f, dst, op, src);
             pass;
             case.VecDot(_, dst, lhs, rhs):
-            this.fail("aarch64 emitter A2a: VecDot not in scalar subset");
+            this.emitVecDotA64(f, dst, lhs, rhs);
             pass;
             case.ReleaseField(_, obj, field, local):
             this.emitReleaseField(f, obj, field, local);
@@ -6302,8 +7155,52 @@ class A64Emitter {
         switch term {
             case.Ret(vals):
             if vals.length() > 1 {
-                this.fail("aarch64 emitter A2a: multi-slot return not in scalar subset");
-                return;
+                let flatRet = flatSig(f.ret);
+                if lirTypeTag(f.ret) == TAG_VOID || vals.length() != flatRet.length() || vals.length() > 7 {
+                    this.fail("aarch64 emitter A2f: Ret slot count does not match the signature in fn " + f.name);
+                    return;
+                }
+                let vi = 0;
+                while vi < vals.length() {
+                    if !this.checkLocal(f, vals[vi], "Ret value") {
+                        return;
+                    }
+                    let slotTag = lirTypeTag(flatRet[vi]);
+                    if a64IsHeapTag(slotTag) && vals[vi] < f.params.length() && !this.ownsObjectLocal(vals[vi]) {
+                        this.a64Defer("Ret(heap result)", "M", "returning a borrowed heap value in a tuple requires ownership proof");
+                        return;
+                    }
+                    vi = vi + 1;
+                }
+                this.emitExitCleanupMulti(vals);
+                vi = vals.length() - 1;
+                while vi >= 0 {
+                    let slotTag = lirTypeTag(flatRet[vi]);
+                    if slotTag == TAG_VEC4F || slotTag == TAG_VEC4I {
+                        this.vecLoadA64(f, vals[vi], "v0");
+                    } else {
+                        let vreg = retRegA64(vi);
+                        this.loadGp(f, "x9", vals[vi]);
+                        let want = lirTypeTag(flatRet[vi]);
+                        if a64MixedFloatWidths(lirTypeTag(this.localTy(f, vals[vi])), want) {
+                            this.a64ConvertFloatBits(want == TAG_F32);
+                        }
+                        if vreg != "x9" {
+                            this.line("    mov " + vreg + ", x9");
+                        }
+                    }
+                    vi = vi - 1;
+                }
+                if this.pin19 {
+                    this.line("    ldp x19, x20, [x29]");
+                    this.line("    mov sp, x29");
+                    this.line("    add sp, sp, #16");
+                } else {
+                    this.line("    mov sp, x29");
+                }
+                this.line("    ldp x29, x30, [sp], #16");
+                this.line("    ret");
+                pass;
             }
             let keepLocal = -1;
             if vals.length() == 1 {
@@ -6382,7 +7279,7 @@ class A64Emitter {
             this.line("    b .Lbb" + nextBb.toString());
             pass;
             case.Switch(_, scrut, cases, defaultBb):
-            this.fail("aarch64 emitter A2a: Switch not in scalar subset");
+            this.emitSwitchA64(f, scrut, cases, defaultBb);
             pass;
             case.Throw(_, src, catchOpt):
             this.emitThrow(f, src, catchOpt);
@@ -6539,11 +7436,29 @@ class A64Emitter {
         let p = 0;
         while p < np {
             let ptag = lirTypeTag(f.params[p]);
-            if ptag == TAG_VEC4F || ptag == TAG_VEC4I {
-                this.a64Defer("fn " + f.name, "H", "too many vector parameters for the v register file");
-                return;
-            }
-            if ptag == TAG_F64 || ptag == TAG_F32 {
+            if ptag == TAG_VEC4F {
+                if s + 4 > 8 {
+                    this.a64Defer("fn " + f.name, "H", "too many vector parameters for the v register file");
+                    return;
+                }
+                this.line("    ins v0.s[0], v" + s.toString() + ".s[0]");
+                this.line("    ins v0.s[1], v" + (s + 1).toString() + ".s[0]");
+                this.line("    ins v0.s[2], v" + (s + 2).toString() + ".s[0]");
+                this.line("    ins v0.s[3], v" + (s + 3).toString() + ".s[0]");
+                this.vecStoreA64(f, p);
+                s = s + 4;
+            } else if ptag == TAG_VEC4I {
+                if g + 4 > 8 {
+                    this.a64Defer("fn " + f.name, "H", "too many vector parameters for the register file");
+                    return;
+                }
+                this.line("    stp w" + (g + 2).toString() + ", w" + (g + 3).toString() + ", [sp, #-16]!");
+                this.line("    stp w" + g.toString() + ", w" + (g + 1).toString() + ", [sp, #-8]!");
+                this.line("    ldr q0, [sp]");
+                this.line("    add sp, sp, #24");
+                this.vecStoreA64(f, p);
+                g = g + 4;
+            } else if ptag == TAG_F64 || ptag == TAG_F32 {
                 if s >= 8 {
                     this.a64Defer("fn " + f.name, "H", "too many float parameters for the v register file");
                     return;
