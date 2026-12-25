@@ -336,7 +336,7 @@ test fn objnewShapeGolden() {
         m.functions.push(mkFn("objnewfn", [], LirType.I64, locals, blocks));
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    mov w0, #24\n    mov w1, #8\n    bl rnx_alloc\n    str x0, [x29, #-8]\n    mov w2, #1\n    str w2, [x0]\n    str wzr, [x0, #4]\n    mov w2, #1\n    str x2, [x0, #8]\n    str wzr, [x0, #16]\n    ldr x0, [x29, #-8]\n    mov w1, #3\n    mov x2, xzr\n    mov w3, #24\n    bl rnx_heap_track"), "objnew alloc+header+track:\n" + out.text);
+        assert(containsLines(out, "    mov w0, #24\n    mov w1, #8\n    bl rnx_alloc\n    str x0, [x29, #-8]\n    mov w2, #1\n    str w2, [x0]\n    str wzr, [x0, #4]\n    mov w2, #1\n    str x2, [x0, #8]\n    str wzr, [x0, #16]\n    mov w0, #1\n    adrp x1, .Lstr_0\n    add x1, x1, :lo12:.Lstr_0\n    bl rnx_note_type\n    ldr x0, [x29, #-8]\n    mov w1, #3\n    mov x2, xzr\n    mov w3, #24\n    bl rnx_heap_track\n    mov w0, #1\n    adrp x1, .Lstr_1\n    add x1, x1, :lo12:.Lstr_1\n    bl rnx_note_fields"), "objnew alloc+header+track:\n" + out.text);
 }
 
 test fn objnewBigSizeMovkGolden() {
@@ -429,32 +429,78 @@ test fn setfieldScalarGolden() {
 }
 
 test fn setfieldHeapStoreGolden() {
-    let fields: Array<FieldDesc> = [new FieldDesc("child", LirType.Obj("C"), false, "C")];
-    let fidx = new Map<String, Int>();
-    fidx.set("child", 0);
-    let m = modWithClass(fields, fidx, -1);
-    let instrs: Array<Instr> = [
-        Instr.ObjNew(sp(), 0, 0, 24),
-        Instr.ObjNew(sp(), 1, 0, 24),
-        Instr.SetField(sp(), 0, 0, 1)];
-        let locals: Array<LirType> = [LirType.Obj("C"), LirType.Obj("C")];
-        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
-        m.functions.push(mkFn("heapsetter", [], LirType.I64, locals, blocks));
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/arc_field_store_checked_success.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    ldr x0, [x29, #-16]\n    bl rnx_retain\n    ldr x11, [x29, #-16]\n    ldr x12, [x10]\n    str x11, [x10]\n    mov x0, x12\n    mov w1, #24\n    mov x2, xzr\n    bl rnx_release"), "heap field store retains value and releases old:\n" + out.text);
+        assert(containsLines(out, "    ldr x0, [x29, #-88]\n    bl rnx_retain\n    ldr x9, [x29, #-16]\n    cbz x9, .Lnz6_3\n    add x10, x9, #16\n    ldr x11, [x29, #-88]\n    ldr x12, [x10]\n    str x11, [x10]\n    mov x0, x12\n    mov w1, #24\n    adrp x2, dropProbe\n    add x2, x2, :lo12:dropProbe\n    bl rnx_release"), "heap field store retains value and releases old:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse arc_field_store_checked_success: " + e);
+        pass;
+    }
+}
+
+test fn borrowArgElisionGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/arc_borrow_arg.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "borrow:\n    stp x29, x30, [sp, #-16]!\n    stp x19, x20, [sp, #-16]!\n    mov x29, sp\n    sub sp, sp, #16\n    str x0, [x29, #-8]\n.Lbb0:\n    mov x9, x19\n    cbz x9, .Lnz3_2\n    add x10, x9, #16\n    ldr x0, [x10]\n    str x0, [x29, #-16]\n    bl observe\n    ldp x19, x20, [x29]\n    mov sp, x29\n    add sp, sp, #16\n    ldp x29, x30, [sp], #16\n    ret"), "borrowed param used without retain or release:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse arc_borrow_arg: " + e);
+        pass;
+    }
+}
+
+test fn checkedDiscardNoopGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/arc_checked_ok.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    bl checked\n    str x0, [x29, #-40]\n    bl rnx_error_take"), "checked-call discard release emits nothing before the error take:\n" + out.text);
+        assert(containsLines(out, ".Lbb1:\n    ldr x9, [x29, #-40]\n    str xzr, [x29, #-40]\n    str x9, [x29, #-64]\n    bl observe"), "checked success path moves the result into the observed slot:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse arc_checked_ok: " + e);
+        pass;
+    }
+}
+
+test fn freshMoveNoRetainGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/arc_copy_fresh.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    bl make\n    str x0, [x29, #-16]\n    ldr x9, [x29, #-16]\n    str xzr, [x29, #-16]\n    str x9, [x29, #-24]"), "fresh result move emits no retain:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse arc_copy_fresh: " + e);
+        pass;
+    }
 }
 
 test fn retainNullShapeGolden() {
     let m = modWithClass(fieldX(), fieldIdxMap(1), -1);
-    let instrs: Array<Instr> = [
-        Instr.ObjNew(sp(), 0, 0, 24),
-        Instr.Retain(sp(), 0, false)];
-        let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
-        m.functions.push(mkFn("retainer", [], LirType.I64, [LirType.Obj("C")], blocks));
-        let out = emitAarch64Module(m);
-        assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    ldr x0, [x29, #-8]\n    bl rnx_retain"), "retain shape:\n" + out.text);
+    let instrs: Array<Instr> = [Instr.Retain(sp(), 0, false)];
+    let blocks: Array<Block> = [new Block(instrs, Terminator.Ret([0]))];
+    m.functions.push(mkFn("retainer", [LirType.Obj("C")], LirType.Obj("C"), [LirType.Obj("C")], blocks));
+    let out = emitAarch64Module(m);
+    assert(out.ok, "emit ok: " + out.error);
+    assert(containsLines(out, "    str x0, [x29, #-8]\n.Lbb0:\n    ldr x0, [x29, #-8]\n    bl rnx_retain\n    ldr x0, [x29, #-8]\n    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret"), "terminal retain shape:\n" + out.text);
 }
 
 test fn releaseOwnedGolden() {
@@ -600,7 +646,7 @@ test fn corpusAarch64InProcessRun() {
             ei = ei + 1;
         }
         println!("corpus census: " + okN.toString() + " of " + total.toString() + " emitted");
-        assert(okN == 99, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
+        assert(okN == 112, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
         pass;
         case.Err(e):
         assert(false, "corpus readDir failed: " + e);
