@@ -4,6 +4,8 @@
 //! `linkStaticBytes`, and compares the image byte-for-byte against the Rust
 //! oracle at `compiler/linker` (build it once with `cargo build` inside
 //! `/tmp/opencode/linkoracle`; point `LINK_ORACLE` elsewhere to override).
+//! llvm-mc is resolved by searching PATH for llvm-mc and versioned names
+//! (llvm-mc-23 ...); point `LLVM_MC` at an explicit binary to override.
 import { linkStaticBytes } from "../lib";
 import fs from "@std/fs";
 import { Env } from "@std/env";
@@ -43,12 +45,55 @@ fn sandboxRoot(): String {
     return root;
 }
 
+fn resolveMc(): String {
+    let override = Env.get("LLVM_MC");
+    if override != "" {
+        if fs.isFile(override) {
+            return override;
+        }
+    }
+    let names: Array<String> = ["llvm-mc", "llvm-mc-23", "llvm-mc-22", "llvm-mc-21", "llvm-mc-20", "llvm-mc-19", "llvm-mc-18"];
+    let dirs = Env.get("PATH").split(":");
+    let i = 0;
+    while i < dirs.length() {
+        let d = dirs[i];
+        if d == "" {
+            d = ".";
+        }
+        let j = 0;
+        while j < names.length() {
+            let cand = d + "/" + names[j];
+            if fs.isFile(cand) {
+                return cand;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let joined = "";
+    let k = 0;
+    while k < names.length() {
+        if k > 0 {
+            joined = joined + ", ";
+        }
+        joined = joined + names[k];
+        k = k + 1;
+    }
+    let hint = "llvm-mc not found: searched PATH dirs for " + joined;
+    if override != "" {
+        hint = hint + " (LLVM_MC=" + override + " is not an existing file)";
+    }
+    hint = hint + "; install LLVM (apt install llvm or brew install llvm) or set LLVM_MC to the llvm-mc path";
+    assert(false, hint);
+    return "";
+}
+
 fn assemble(work: String, name: String, triple: String, asm: String): ByteBuffer throws {
     let srcPath = work + "/" + name + ".s";
     let objPath = work + "/" + name + ".o";
     let w = fs.writeText(srcPath, asm, .Overwrite);
     assert(w.isOk(), "write asm " + name);
-    let mc = Process.run("llvm-mc", ["-triple", triple, "-filetype=obj", "-o", objPath, srcPath]);
+    let mc = Process.run(resolveMc(), ["-triple", triple, "-filetype=obj", "-o", objPath, srcPath]);
     assert(mc.exitCode == 0, "llvm-mc " + name + ": " + mc.stderrText());
     let r = fs.readBytes(objPath);
     assert(r.isOk(), "read obj " + name);
