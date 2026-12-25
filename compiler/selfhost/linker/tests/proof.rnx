@@ -1,0 +1,39 @@
+import { linkStaticBytes } from "../lib";
+import fs from "@std/fs";
+import { Process } from "@std/process";
+
+const STUB_X86: String = ".intel_syntax noprefix\n.text\n.globl rnx_print_i64\nrnx_print_i64:\n    ret\n.globl rnx_print_str\nrnx_print_str:\n    ret\n.globl rnx_init\nrnx_init:\n    ret\n.globl rnx_set_assert_strict\nrnx_set_assert_strict:\n    mov eax, 42\n    ret\n.globl rnx_report_fatal\nrnx_report_fatal:\n    xor eax, eax\n    ret\n.globl rnx_error_take\nrnx_error_take:\n    xor rax, rax\n    ret\n.globl rnx_report_uncaught\nrnx_report_uncaught:\n    xor eax, eax\n    ret\n.globl rnx_error_release\nrnx_error_release:\n    ret\n.globl _start\n_start:\n    call main\n    mov edi, 42\n    mov eax, 60\n    xor esi, esi\n    syscall\n";
+
+test fn consumptionProofT1Arith() throws {
+    let work = "/tmp/opencode/proof";
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+    let stubSrc = work + "/stub.s";
+    let stubObjPath = work + "/stub.o";
+    assert(fs.writeText(stubSrc, STUB_X86, .Overwrite).isOk(), "write stub asm");
+    let mc = Process.run("llvm-mc", ["-triple", "x86_64-unknown-linux-gnu", "-filetype=obj", "-o", stubObjPath, stubSrc]);
+    assert(mc.exitCode == 0, "llvm-mc stub: " + mc.stderrText());
+    let stub = fs.readBytes(stubObjPath).unwrap();
+    let user = fs.readBytes("/home/aosp/distwork/rasmalai-glimmer-modeb/target/b2-agy/t1_arith.o").unwrap();
+    let res = linkStaticBytes([user, stub], ["t1_arith.o", "stub.o"], [true, true], "_start", 62, true, false, true, false, 0x400000);
+    let outPath = work + "/proof.bin";
+    assert(fs.writeBytes(outPath, res.out.buffer(), .Overwrite).isOk(), "write proof bin");
+    let chmod = Process.run("chmod", ["+x", outPath]);
+    assert(chmod.exitCode == 0, "chmod proof");
+    let run = Process.run(outPath, []);
+    assert(run.exitCode == 42, "proof exit " + decOf(run.exitCode));
+}
+
+fn decOf(v: Int): String {
+    if v == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    let out = "";
+    while v > 0 {
+        let d = v % 10;
+        out = digits.slice(d, d + 1) + out;
+        v = v / 10;
+    }
+    return out;
+}
