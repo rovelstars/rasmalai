@@ -1,0 +1,136 @@
+import {
+    Module,
+    lowerModule,
+    verify,
+    dumpModule,
+    parseDumpModule
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+
+fn arenaLower(src: String): Module {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        return res.module;
+        case.Err(d):
+        return new Module();
+        pass;
+    }
+    pass;
+    return new Module();
+}
+
+fn arenaFirstErr(src: String): String {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let res = lowerModule(m2);
+        if res.hasErr {
+            let di = res.diags;
+            let i = 0;
+            while i < di.length() {
+                if di[i].message.length() > 0 {
+                    return di[i].message;
+                }
+                i = i + 1;
+            }
+        }
+        return "";
+        case.Err(d):
+        return "";
+        pass;
+    }
+    pass;
+    return "";
+}
+
+fn containsStr(hay: String, needle: String): Bool {
+    let i = 0;
+    while i <= hay.length() - needle.length() {
+        if hay.slice(i, i + needle.length()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn arenaSrc(): String {
+    return "class FrameArena \{\n    let handle: Int;\n    init(h: Int) \{\n        this.handle = h;\n    }\n}\nclass Probe \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nfn Main(): Int \{\n    let a = new FrameArena(4096);\n    let r = 0;\n    arena a \{\n        let p = new Probe(7);\n        r = p.id;\n    }\n    return r;\n}\n";
+}
+
+test fn arenaBasicEmitsObjNewArenaAndExit() {
+    let mod = arenaLower(arenaSrc());
+    assert(verify(mod).length() == 0, "arena module verifies clean");
+    let d = dumpModule(mod);
+    assert(containsStr(d, "ObjNewArena"), "dump emits ObjNewArena");
+    assert(containsStr(d, "__rnx_arena_pop_tracked"), "exit loop calls __rnx_arena_pop_tracked");
+    assert(containsStr(d, "__rnx_arena_reset"), "exit calls __rnx_arena_reset");
+}
+
+test fn arenaNestedEmitsTwoArenaAllocs() {
+    let src = "class FrameArena \{\n    let handle: Int;\n    init(h: Int) \{\n        this.handle = h;\n    }\n}\nclass A \{\n    let x: Int;\n    init(x: Int) \{\n        this.x = x;\n    }\n}\nclass B \{\n    let y: Int;\n    init(y: Int) \{\n        this.y = y;\n    }\n}\nfn Main(): Int \{\n    let fa = new FrameArena(4096);\n    let r = 0;\n    arena fa \{\n        let a = new A(1);\n        arena fa \{\n            let b = new B(2);\n            r = a.x + b.y;\n        }\n    }\n    return r;\n}\n";
+    let mod = arenaLower(src);
+    assert(verify(mod).length() == 0, "nested arena verifies clean");
+    let d = dumpModule(mod);
+    let count = 0;
+    let i = 0;
+    while i < d.length() {
+        if d.slice(i, i + 11) == "ObjNewArena" {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    assert(count == 2, "two nested ObjNewArena allocs");
+}
+
+test fn arenaReturnExitsArena() {
+    let src = "class FrameArena \{\n    let handle: Int;\n    init(h: Int) \{\n        this.handle = h;\n    }\n}\nclass A \{\n    let x: Int;\n    init(x: Int) \{\n        this.x = x;\n    }\n}\nfn Main(): Int \{\n    let fa = new FrameArena(4096);\n    arena fa \{\n        let a = new A(5);\n        return a.x;\n    }\n}\n";
+    let mod = arenaLower(src);
+    assert(verify(mod).length() == 0, "return-in-arena verifies clean");
+    let d = dumpModule(mod);
+    assert(containsStr(d, "__rnx_arena_pop_tracked"), "return exits the arena");
+}
+
+test fn arenaEscapeReturnIsE108() {
+    let src = "class FrameArena \{\n    let handle: Int;\n    init(h: Int) \{\n        this.handle = h;\n    }\n}\nclass A \{\n    let x: Int;\n    init(x: Int) \{\n        this.x = x;\n    }\n}\nfn Main(): A \{\n    let fa = new FrameArena(4096);\n    arena fa \{\n        let a = new A(5);\n        return a;\n    }\n}\n";
+    let msg = arenaFirstErr(src);
+    assert(msg.length() > 0, "escape produces a diagnostic");
+    assert(containsStr(msg, "frame object escapes its arena block"), "escape message: " + msg);
+}
+
+test fn arenaMissingFrameArenaIsE108() {
+    let src = "class Probe \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nfn Main(): Int \{\n    let p = new Probe(1);\n    let r = 0;\n    arena p \{\n        let q = new Probe(2);\n        r = q.id;\n    }\n    return r;\n}\n";
+    let msg = arenaFirstErr(src);
+    assert(containsStr(msg, "arena block needs a `FrameArena`"), "missing FrameArena message: " + msg);
+}
+
+test fn arenaMissingHandleIsE108() {
+    let src = "class FrameArena \{\n    let cap: Int;\n    init(c: Int) \{\n        this.cap = c;\n    }\n}\nclass Probe \{\n    let id: Int;\n    init(id: Int) \{\n        this.id = id;\n    }\n}\nfn Main(): Int \{\n    let a = new FrameArena(4096);\n    let r = 0;\n    arena a \{\n        let p = new Probe(7);\n        r = p.id;\n    }\n    return r;\n}\n";
+    let msg = arenaFirstErr(src);
+    assert(containsStr(msg, "with a `handle` field"), "missing handle message: " + msg);
+}
+
+test fn arenaDumpIsDeterministic() {
+    let d1 = dumpModule(arenaLower(arenaSrc()));
+    let d2 = dumpModule(arenaLower(arenaSrc()));
+    assert(d1 == d2, "arena dump deterministic");
+    assert(d1.slice(0, 7) == "lir 1.0", "dump carries versioned header");
+}
+
+test fn arenaDumpRoundTrip() {
+    let mod = arenaLower(arenaSrc());
+    let d = dumpModule(mod);
+    let pr = parseDumpModule(d);
+    switch pr {
+        case.Ok(m2):
+        let d2 = dumpModule(m2);
+        assert(d2 == d, "arena dump round-trips byte-identical");
+        pass;
+        case.Err(msg):
+        assert(false, "arena dump parse failed: " + msg);
+        pass;
+    }
+    pass;
+}

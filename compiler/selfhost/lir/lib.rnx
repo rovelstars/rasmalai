@@ -475,7 +475,9 @@ export {
     OptLocal,
     ScopeEntry,
     LoopCtx,
-    CatchCtx
+    CatchCtx,
+    ArenaCtx,
+    ArenaDone
 } from "./builder";
 export {
     lowerModule,

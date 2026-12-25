@@ -106,6 +106,10 @@ import {
     unionVariantFor,
     isUnionEnum,
     typeKey,
+    classIdxByName,
+    instrSpan,
+    flattenInstrs,
+    containsInt,
 } from "./instr";
 import {
     LowerState,
@@ -134,6 +138,8 @@ import {
     Builder,
     LoopCtx,
     CatchCtx,
+    ArenaCtx,
+    ArenaDone,
     OptLocal,
     OptLirList,
     ScopeEntry,
@@ -1965,8 +1971,8 @@ fn lowerStmt(b: Builder, st: Stmt, span: Span): Void {
         case.UnsafeBlock(blk2):
         lowerUnsafeStmt(b, blk2);
         pass;
-        case.ArenaBlock(_, _):
-        b.deferred("arena statement", span);
+        case.ArenaBlock(arenaExpr, arenaBody):
+        lowerArenaBlock(b, arenaExpr, arenaBody, span);
         pass;
         case.Throw(tv):
         lowerThrowStmt(b, tv, span);
@@ -2071,7 +2077,7 @@ fn lowerWhile(b: Builder, cond: Spanned<Expr>, body: Block, span: Span): Void {
     let c = b.nubCond(cr.local, cond.span);
     b.setTerm(Terminator.BrIf(span, c, lbody, merge));
     let depth = b.deferCount;
-    b.loopStack.push(new LoopCtx(merge, header, depth, 0));
+    b.loopStack.push(new LoopCtx(merge, header, depth, b.arenaStack.length()));
     b.setCurrent(lbody);
     lowerBlock(b, body);
     if b.failed {
@@ -2103,7 +2109,7 @@ fn lowerDoWhile(b: Builder, body: Block, cond: Spanned<Expr>, span: Span): Void 
     let merge = b.newBlock();
     b.setTerm(Terminator.Br(lbody));
     let depth = b.deferCount;
-    b.loopStack.push(new LoopCtx(merge, header, depth, 0));
+    b.loopStack.push(new LoopCtx(merge, header, depth, b.arenaStack.length()));
     b.setCurrent(lbody);
     lowerBlock(b, body);
     if b.failed {
@@ -2134,6 +2140,7 @@ fn lowerBreak(b: Builder, span: Span): Void {
     }
     let ctx = b.loopStack[b.loopStack.length() - 1];
     b.emitRunDefers(ctx.deferDepth);
+    emitArenaExitsDownTo(b, ctx.arenaDepth, span);
     b.setTerm(Terminator.Br(ctx.breakBb));
 }
 
@@ -2148,6 +2155,7 @@ fn lowerContinue(b: Builder, span: Span): Void {
     }
     let ctx = b.loopStack[b.loopStack.length() - 1];
     b.emitRunDefers(ctx.deferDepth);
+    emitArenaExitsDownTo(b, ctx.arenaDepth, span);
     b.setTerm(Terminator.Br(ctx.contBb));
 }
 
@@ -3028,6 +3036,7 @@ fn lowerReturn(b: Builder, v: Spanned<Expr>?, span: Span): Void {
         vals = got;
     }
     b.emitRunDefers(0);
+    emitArenaExitsDownTo(b, 0, span);
     let seen: Array<Bool> = [];
     let si = 0;
     while si < b.func.locals.length() {
@@ -4506,6 +4515,8 @@ fn setThrowTerm(b: Builder, span: Span, src: Int, target: CatchTarget): Void {
     let binding: CatchBinding? = null;
     if target.present {
         binding = new CatchBinding(target.bb, target.bindLocal, target.depth);
+    } else {
+        emitArenaExitsDownTo(b, 0, span);
     }
     b.setTerm(Terminator.Throw(span, src, binding));
 }
@@ -4680,7 +4691,7 @@ fn lowerConstruct(b: Builder, ci: Int, args: Array<CallArg>, span: Span): ExprRe
     let desc = b.state.out.classes[ci];
     let cname = desc.name;
     let obj = b.localOf(LirType.Obj(cname));
-    b.emit(Instr.ObjNew(span, obj, ci, instanceSize(desc.fields.length())));
+    emitObjAlloc(b, obj, ci, instanceSize(desc.fields.length()), span);
     let saveSelf = b.selfLocal;
     let saveHas = b.hasSelfLocal;
     b.selfLocal = obj;
@@ -12727,7 +12738,9 @@ fn lowerTryStmt(b: Builder, body: Block, catchPresent: Bool, catchName: String, 
     let catchBb = b.newBlock();
     let errLocal = b.localOf(LirType.Error);
     let depth = b.deferCount;
-    b.catchStack.push(new CatchCtx(tramp, errLocal, depth));
+    let arenaDepth = b.arenaStack.length();
+    let arenaSeqMark = b.arenaSeqNext;
+    b.catchStack.push(new CatchCtx(tramp, errLocal, depth, arenaDepth, arenaSeqMark));
     lowerBlock(b, body);
     if b.failed {
         return;
@@ -12737,11 +12750,12 @@ fn lowerTryStmt(b: Builder, body: Block, catchPresent: Bool, catchName: String, 
     }
     popCatch(b);
     b.setCurrent(tramp);
+    emitArenaTryTrampolineExits(b, arenaSeqMark);
     b.setTerm(Terminator.Br(catchBb));
     b.setCurrent(catchBb);
     b.pushScope();
     b.def(catchName, errLocal, Simple.Other, LirType.Error);
-    b.catchStack.push(new CatchCtx(-1, errLocal, depth));
+    b.catchStack.push(new CatchCtx(-1, errLocal, depth, arenaDepth, arenaSeqMark));
     lowerBlock(b, catchBody);
     if b.failed {
         return;
@@ -12923,7 +12937,7 @@ fn lowerForIter(b: Builder, bound: String, it: Int, itTy: LirType, body: Block, 
     b.setTerm(Terminator.Br(header));
     b.setCurrent(header);
     let depth = b.deferCount;
-    b.loopStack.push(new LoopCtx(merge, header, depth, 0));
+    b.loopStack.push(new LoopCtx(merge, header, depth, b.arenaStack.length()));
     let noTargs2: Array<Type> = [];
     let noArgs2: Array<CallArg> = [];
     let base2 = new Spanned<Expr>(Expr.Ident(iterVar), zspan);
@@ -13059,7 +13073,7 @@ fn lowerForStmt(b: Builder, binding: ForBinding, iter: Spanned<Expr>, body: Bloc
     b.emit(Instr.Cmp(span, CmpOp.Lt, NumKind.Int, cmpLocal, idx, hi));
     b.setTerm(Terminator.BrIf(span, cmpLocal, lbody, merge));
     let depth2 = b.deferCount;
-    b.loopStack.push(new LoopCtx(merge, header, depth2, 0));
+    b.loopStack.push(new LoopCtx(merge, header, depth2, b.arenaStack.length()));
     let stepBb = b.newBlock();
     let topCtx = b.loopStack[b.loopStack.length() - 1];
     topCtx.contBb = stepBb;
@@ -16025,4 +16039,457 @@ fn lowerOpHookW(b: Builder, obj: Int, opName: String, sym: String, argExprs: Arr
     }
     b.failDiag(b.err(Code.E108, "operator `" + sym + "` is not defined for type `" + shortName(cname) + "`", span));
     return new ExprRes(-1, Simple.Other);
+}
+
+fn arenaInsertSortedUnique(xs: Array<Int>, val: Int): Void {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == val {
+            return;
+        }
+        i = i + 1;
+    }
+    xs.push(val);
+    let j = xs.length() - 1;
+    while j > 0 && xs[j - 1] > xs[j] {
+        let tmp = xs[j - 1];
+        xs[j - 1] = xs[j];
+        xs[j] = tmp;
+        j = j - 1;
+    }
+}
+
+fn popArenaCtx(b: Builder): ArenaCtx {
+    let top = b.arenaStack[b.arenaStack.length() - 1];
+    let kept: Array<ArenaCtx> = [];
+    let i = 0;
+    while i < b.arenaStack.length() - 1 {
+        kept.push(b.arenaStack[i]);
+        i = i + 1;
+    }
+    b.arenaStack = kept;
+    return top;
+}
+
+fn cloneIntArray(xs: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn emitArenaExit(b: Builder, handle: Int, obj: Int, classes: Array<Int>, span: Span): Void {
+    if classes.length() == 0 {
+        return;
+    }
+    let header = b.newBlock();
+    let bodyBb = b.newBlock();
+    let doneBb = b.newBlock();
+    let joinBb = b.newBlock();
+    b.setTerm(Terminator.Br(header));
+    b.setCurrent(header);
+    let ptr = b.localOf(LirType.I64);
+    let zero = b.localOf(LirType.I64);
+    let one = b.localOf(LirType.I64);
+    let four = b.localOf(LirType.I64);
+    let eight = b.localOf(LirType.I64);
+    let maxv = b.localOf(LirType.I64);
+    b.emit(Instr.Const(span, zero, Lit.Int(0)));
+    b.emit(Instr.Const(span, one, Lit.Int(1)));
+    b.emit(Instr.Const(span, four, Lit.Int(4)));
+    b.emit(Instr.Const(span, eight, Lit.Int(8)));
+    b.emit(Instr.Const(span, maxv, Lit.Int(4294967295)));
+    let noErr: Int? = null;
+    b.emit(Instr.Call(new CallData(span, [ptr], noErr, CallTarget.Builtin("__rnx_arena_pop_tracked"), [handle])));
+    let notnull = b.localOf(LirType.Bool);
+    b.emit(Instr.Cmp(span, CmpOp.NotEq, NumKind.Int, notnull, ptr, zero));
+    b.setTerm(Terminator.BrIf(span, notnull, bodyBb, doneBb));
+    b.setCurrent(bodyBb);
+    let cwPtr = b.localOf(LirType.I64);
+    b.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, cwPtr, ptr, eight));
+    let cw = b.localOf(LirType.I64);
+    b.emit(Instr.PtrLoad(span, cw, cwPtr, false));
+    let idx = b.localOf(LirType.I64);
+    b.emit(Instr.Arith(span, ArithOp.Sub, NumKind.Int, idx, cw, one));
+    let caseCis: Array<Int> = [];
+    let caseBbs: Array<Int> = [];
+    let pats: Array<SwitchCase> = [];
+    let ciIdx = 0;
+    while ciIdx < classes.length() {
+        let ci = classes[ciIdx];
+        let caseBb = b.newBlock();
+        caseCis.push(ci);
+        caseBbs.push(caseBb);
+        pats.push(new SwitchCase(SwitchPat.Int(ci), caseBb));
+        ciIdx = ciIdx + 1;
+    }
+    b.setTerm(Terminator.Switch(span, idx, pats, joinBb));
+    let k = 0;
+    while k < caseCis.length() {
+        let ci2 = caseCis[k];
+        b.setCurrent(caseBbs[k]);
+        b.emit(Instr.Call(new CallData(span, [], noErr, CallTarget.Builtin("__rnx_arena_dtor:" + ci2.toString()), [ptr])));
+        let genPtr = b.localOf(LirType.I64);
+        b.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, genPtr, ptr, four));
+        b.emit(Instr.PtrStore(span, genPtr, maxv, false));
+        b.setTerm(Terminator.Br(joinBb));
+        k = k + 1;
+    }
+    b.setCurrent(joinBb);
+    b.setTerm(Terminator.Br(header));
+    b.setCurrent(doneBb);
+    b.emit(Instr.Call(new CallData(span, [], noErr, CallTarget.Builtin("__rnx_arena_reset"), [handle])));
+}
+
+fn emitArenaExitsDownTo(b: Builder, depth: Int, span: Span): Void {
+    let i = b.arenaStack.length() - 1;
+    while i >= depth {
+        let ctx = b.arenaStack[i];
+        emitArenaExit(b, ctx.handle, ctx.obj, cloneIntArray(ctx.classes), span);
+        i = i - 1;
+    }
+}
+
+fn emitArenaTryTrampolineExits(b: Builder, arenaSeqMark: Int): Void {
+    let i = b.arenaDone.length() - 1;
+    while i >= 0 {
+        let done = b.arenaDone[i];
+        if done.seq >= arenaSeqMark {
+            emitArenaExit(b, done.handle, done.obj, cloneIntArray(done.classes), Span(0, 0));
+        }
+        i = i - 1;
+    }
+}
+
+fn arenaEscapeHit(ins: Instr, locals: Array<Int>): Bool {
+    switch ins {
+        case.SetField(_, _, _, value):
+        return containsInt(locals, value);
+        case.SetFieldByName(_, _, _, value):
+        return containsInt(locals, value);
+        case.ArraySet(_, _, _, value, _, _):
+        return containsInt(locals, value);
+        case.ArrayPush(_, _, value, _):
+        return containsInt(locals, value);
+        case.StaticStore(_, _, src):
+        return containsInt(locals, src);
+        case.PtrStore(_, _, val, _):
+        return containsInt(locals, val);
+        case.ClosureNew(_, _, _, captures, _, _):
+        let ci = 0;
+        while ci < captures.length() {
+            if containsInt(locals, captures[ci]) {
+                return true;
+            }
+            ci = ci + 1;
+        }
+        return false;
+        case.ThreadSpawn(_, _, _, closure, _):
+        if closure != null {
+            return containsInt(locals, closure as Int);
+        }
+        return false;
+        case.PoolSubmit(_, _, _, _, arg, closure, _):
+        if arg != null && containsInt(locals, arg as Int) {
+            return true;
+        }
+        if closure != null && containsInt(locals, closure as Int) {
+            return true;
+        }
+        return false;
+        case.PoolParallelFor(_, _, _, _, _, _, closure):
+        if closure != null {
+            return containsInt(locals, closure as Int);
+        }
+        return false;
+        case.EnumNew(_, _, _, _, payload):
+        let pi = 0;
+        while pi < payload.length() {
+            if containsInt(locals, payload[pi]) {
+                return true;
+            }
+            pi = pi + 1;
+        }
+        return false;
+        case.Const(_, _, _): return false;
+        case.Copy(_, _, _): return false;
+        case.Cast(_, _, _): return false;
+        case.Convert(_, _, _, _): return false;
+        case.Arith(_, _, _, _, _, _): return false;
+        case.Fma(_, _, _, _, _): return false;
+        case.Cmp(_, _, _, _, _, _): return false;
+        case.Not(_, _, _): return false;
+        case.Neg(_, _, _, _): return false;
+        case.Concat(_, _, _, _): return false;
+        case.ToStr(_, _, _): return false;
+        case.Range(_, _, _, _, _): return false;
+        case.Stride(_, _, _, _): return false;
+        case.ArrayNew(_, _, _, _): return false;
+        case.ArrayPop(_, _, _): return false;
+        case.ArrayLen(_, _, _): return false;
+        case.ArrayGet(_, _, _, _, _, _): return false;
+        case.ObjNew(_, _, _, _): return false;
+        case.ObjNewArena(_, _, _, _, _): return false;
+        case.StackAlloc(_, _, _, _): return false;
+        case.EnumPayload(_, _, _, _): return false;
+        case.EnumTag(_, _, _): return false;
+        case.Extract(_, _, _, _, _): return false;
+        case.AddrOf(_, _, _): return false;
+        case.PtrLoad(_, _, _, _): return false;
+        case.RangeLo(_, _, _): return false;
+        case.RangeHi(_, _, _): return false;
+        case.RangeStep(_, _, _): return false;
+        case.GetField(_, _, _, _): return false;
+        case.GetFieldByName(_, _, _, _): return false;
+        case.Call(_): return false;
+        case.GenRefOf(_, _, _): return false;
+        case.GenRefEmpty(_, _): return false;
+        case.GenRefGet(_, _, _): return false;
+        case.GenRefInvalidate(_, _): return false;
+        case.ThreadJoin(_, _, _): return false;
+        case.PoolInit(_, _, _, _): return false;
+        case.PoolJoin(_, _): return false;
+        case.PoolShutdown(_, _): return false;
+        case.VecNew(_, _, _, _, _, _, _): return false;
+        case.VecSplat(_, _, _, _): return false;
+        case.VecExtract(_, _, _, _): return false;
+        case.VecInsert(_, _, _, _, _): return false;
+        case.VecArith(_, _, _, _, _, _): return false;
+        case.VecUnary(_, _, _, _): return false;
+        case.VecDot(_, _, _, _): return false;
+        case.ReleaseField(_, _, _, _): return false;
+        case.Retain(_, _, _): return false;
+        case.Release(_, _, _): return false;
+        case.ReleaseAs(_, _, _, _): return false;
+        case.Defer(_, _): return false;
+        case.RunDefers(_, _): return false;
+        case.Assert(_, _, _): return false;
+        case.Panic(_, _): return false;
+        case.StaticLoad(_, _, _): return false;
+        case.InlineAsm(_): return false;
+        case.AsmLabel(_, _): return false;
+    }
+    return false;
+}
+
+fn arenaPropagateCopyOrCast(ins: Instr, expanded: Array<Int>): Bool {
+    switch ins {
+        case.Copy(_, dst, src):
+        if containsInt(expanded, src) && !containsInt(expanded, dst) {
+            expanded.push(dst);
+            return true;
+        }
+        return false;
+        case.Cast(_, dst, src):
+        if containsInt(expanded, src) && !containsInt(expanded, dst) {
+            expanded.push(dst);
+            return true;
+        }
+        return false;
+        case.Const(_, _, _): return false;
+        case.Convert(_, _, _, _): return false;
+        case.Arith(_, _, _, _, _, _): return false;
+        case.Fma(_, _, _, _, _): return false;
+        case.Cmp(_, _, _, _, _, _): return false;
+        case.Not(_, _, _): return false;
+        case.Neg(_, _, _, _): return false;
+        case.Concat(_, _, _, _): return false;
+        case.ToStr(_, _, _): return false;
+        case.Range(_, _, _, _, _): return false;
+        case.Stride(_, _, _, _): return false;
+        case.ArrayNew(_, _, _, _): return false;
+        case.ArrayPush(_, _, _, _): return false;
+        case.ArrayPop(_, _, _): return false;
+        case.ArrayLen(_, _, _): return false;
+        case.ArrayGet(_, _, _, _, _, _): return false;
+        case.ArraySet(_, _, _, _, _, _): return false;
+        case.ObjNew(_, _, _, _): return false;
+        case.ObjNewArena(_, _, _, _, _): return false;
+        case.StackAlloc(_, _, _, _): return false;
+        case.EnumNew(_, _, _, _, _): return false;
+        case.EnumPayload(_, _, _, _): return false;
+        case.EnumTag(_, _, _): return false;
+        case.Extract(_, _, _, _, _): return false;
+        case.AddrOf(_, _, _): return false;
+        case.PtrLoad(_, _, _, _): return false;
+        case.PtrStore(_, _, _, _): return false;
+        case.RangeLo(_, _, _): return false;
+        case.RangeHi(_, _, _): return false;
+        case.RangeStep(_, _, _): return false;
+        case.GetField(_, _, _, _): return false;
+        case.GetFieldByName(_, _, _, _): return false;
+        case.SetField(_, _, _, _): return false;
+        case.SetFieldByName(_, _, _, _): return false;
+        case.ClosureNew(_, _, _, _, _, _): return false;
+        case.Call(_): return false;
+        case.GenRefOf(_, _, _): return false;
+        case.GenRefEmpty(_, _): return false;
+        case.GenRefGet(_, _, _): return false;
+        case.GenRefInvalidate(_, _): return false;
+        case.ThreadSpawn(_, _, _, _, _): return false;
+        case.ThreadJoin(_, _, _): return false;
+        case.PoolInit(_, _, _, _): return false;
+        case.PoolSubmit(_, _, _, _, _, _, _): return false;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return false;
+        case.PoolJoin(_, _): return false;
+        case.PoolShutdown(_, _): return false;
+        case.VecNew(_, _, _, _, _, _, _): return false;
+        case.VecSplat(_, _, _, _): return false;
+        case.VecExtract(_, _, _, _): return false;
+        case.VecInsert(_, _, _, _, _): return false;
+        case.VecArith(_, _, _, _, _, _): return false;
+        case.VecUnary(_, _, _, _): return false;
+        case.VecDot(_, _, _, _): return false;
+        case.ReleaseField(_, _, _, _): return false;
+        case.Retain(_, _, _): return false;
+        case.Release(_, _, _): return false;
+        case.ReleaseAs(_, _, _, _): return false;
+        case.Defer(_, _): return false;
+        case.RunDefers(_, _): return false;
+        case.Assert(_, _, _): return false;
+        case.Panic(_, _): return false;
+        case.StaticLoad(_, _, _): return false;
+        case.StaticStore(_, _, _): return false;
+        case.InlineAsm(_): return false;
+        case.AsmLabel(_, _): return false;
+    }
+    return false;
+}
+
+fn arenaRetHits(term: Terminator, locals: Array<Int>): Bool {
+    switch term {
+        case.Ret(vals):
+        let i = 0;
+        while i < vals.length() {
+            if containsInt(locals, vals[i]) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.Br(_): return false;
+        case.BrIf(_, _, _, _): return false;
+        case.BrErr(_, _, _, _, _, _): return false;
+        case.Switch(_, _, _, _): return false;
+        case.Throw(_, _, _): return false;
+        case.Rethrow(_, _, _, _): return false;
+        case.Unreachable(_): return false;
+    }
+    return false;
+}
+
+fn arenaEscapeCheck(b: Builder, ctx: ArenaCtx, span: Span): Bool {
+    let expanded = cloneIntArray(ctx.locals);
+    let changed = true;
+    while changed {
+        changed = false;
+        let bi = 0;
+        while bi < b.blocks.length() {
+            let flat = flattenInstrs(b.blocks[bi]);
+            let ii = 0;
+            while ii < flat.length() {
+                if arenaPropagateCopyOrCast(flat[ii], expanded) {
+                    changed = true;
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+    }
+    let found = false;
+    let foundSpan = span;
+    let bi2 = 0;
+    while bi2 < b.blocks.length() && !found {
+        let flat2 = flattenInstrs(b.blocks[bi2]);
+        let ii2 = 0;
+        while ii2 < flat2.length() && !found {
+            if arenaEscapeHit(flat2[ii2], expanded) {
+                found = true;
+                foundSpan = instrSpan(flat2[ii2]);
+            }
+            ii2 = ii2 + 1;
+        }
+        bi2 = bi2 + 1;
+    }
+    if !found {
+        let ti = 0;
+        while ti < b.terms.length() && !found {
+            if b.hasTerm[ti] && arenaRetHits(b.terms[ti], expanded) {
+                found = true;
+                foundSpan = span;
+            }
+            ti = ti + 1;
+        }
+    }
+    if found {
+        let d = b.err(Code.E108, "frame object escapes its arena block", foundSpan);
+        d.withHint("frame object escapes its arena block");
+        b.failDiag(d);
+        return false;
+    }
+    return true;
+}
+
+fn lowerArenaBlock(b: Builder, arenaExpr: Spanned<Expr>, body: Block, span: Span): Void {
+    let ar = lowerExprSpanned(b, arenaExpr);
+    if b.failed {
+        return;
+    }
+    let arenaObj = ar.local;
+    let ciRes = classIdxByName(b.state.out, "FrameArena");
+    let ci = -1;
+    switch ciRes {
+        case.Ok(foundCi):
+        ci = foundCi;
+        pass;
+        case.Err(msg):
+        b.failDiag(b.err(Code.E108, "arena block needs a `FrameArena`: " + msg, arenaExpr.span));
+        return;
+    }
+    pass;
+    let desc = b.state.out.classes[ci];
+    if !desc.fieldIndex.has("handle") {
+        b.failDiag(b.err(Code.E108, "arena block needs a `FrameArena` with a `handle` field", arenaExpr.span));
+        return;
+    }
+    let fi = desc.fieldIndex.get("handle") as Int;
+    let handle = b.localOf(LirType.I64);
+    b.emit(Instr.GetField(arenaExpr.span, handle, arenaObj, fi));
+    b.emit(Instr.Retain(arenaExpr.span, arenaObj, false));
+    let seq = b.arenaSeqNext;
+    b.arenaSeqNext = b.arenaSeqNext + 1;
+    let emptyClasses: Array<Int> = [];
+    let emptyLocals: Array<Int> = [];
+    b.arenaStack.push(new ArenaCtx(handle, arenaObj, emptyClasses, emptyLocals, seq));
+    lowerBlock(b, body);
+    let bodyFailed = b.failed;
+    if b.arenaStack.length() == 0 {
+        b.failDiag(b.err(Code.E108, "arena context lost", span));
+        return;
+    }
+    let ctx = popArenaCtx(b);
+    b.arenaDone.push(new ArenaDone(ctx.handle, ctx.obj, cloneIntArray(ctx.classes), ctx.seq));
+    if bodyFailed {
+        return;
+    }
+    if !arenaEscapeCheck(b, ctx, span) {
+        return;
+    }
+    if !b.terminated {
+        emitArenaExit(b, ctx.handle, ctx.obj, ctx.classes, span);
+    }
+}
+
+fn emitObjAlloc(b: Builder, obj: Int, ci: Int, size: Int, span: Span): Void {
+    if b.arenaStack.length() > 0 {
+        let ctx = b.arenaStack[b.arenaStack.length() - 1];
+        arenaInsertSortedUnique(ctx.locals, obj);
+        arenaInsertSortedUnique(ctx.classes, ci);
+        b.emit(Instr.ObjNewArena(span, obj, ctx.handle, ci, size));
+    } else {
+        b.emit(Instr.ObjNew(span, obj, ci, size));
+    }
 }

@@ -134,11 +134,45 @@ export class CatchCtx {
     let catchBb: Int;
     let errLocal: Int;
     let deferDepth: Int;
+    let arenaDepth: Int;
+    let arenaSeqMark: Int;
 
-    init(catchBb: Int, errLocal: Int, deferDepth: Int) {
+    init(catchBb: Int, errLocal: Int, deferDepth: Int, arenaDepth: Int, arenaSeqMark: Int) {
         this.catchBb = catchBb;
         this.errLocal = errLocal;
         this.deferDepth = deferDepth;
+        this.arenaDepth = arenaDepth;
+        this.arenaSeqMark = arenaSeqMark;
+    }
+}
+
+export class ArenaCtx {
+    let handle: Int;
+    let obj: Int;
+    let classes: Array<Int>;
+    let locals: Array<Int>;
+    let seq: Int;
+
+    init(handle: Int, obj: Int, classes: Array<Int>, locals: Array<Int>, seq: Int) {
+        this.handle = handle;
+        this.obj = obj;
+        this.classes = classes;
+        this.locals = locals;
+        this.seq = seq;
+    }
+}
+
+export class ArenaDone {
+    let handle: Int;
+    let obj: Int;
+    let classes: Array<Int>;
+    let seq: Int;
+
+    init(handle: Int, obj: Int, classes: Array<Int>, seq: Int) {
+        this.handle = handle;
+        this.obj = obj;
+        this.classes = classes;
+        this.seq = seq;
     }
 }
 
@@ -263,6 +297,9 @@ export class Builder {
     let fallPos: Int;
     let hasFall: Bool;
     let catchStack: Array<CatchCtx>;
+    let arenaStack: Array<ArenaCtx>;
+    let arenaDone: Array<ArenaDone>;
+    let arenaSeqNext: Int;
     let closureSeq: Int;
     let pending: Array<PendingClosure>;
     let patchBb: Array<Int>;
@@ -358,6 +395,9 @@ export class Builder {
         this.fallPos = 0;
         this.hasFall = false;
         this.catchStack = [];
+        this.arenaStack = [];
+        this.arenaDone = [];
+        this.arenaSeqNext = 0;
         this.closureSeq = 0;
         this.pending = [];
         this.patchBb = [];
