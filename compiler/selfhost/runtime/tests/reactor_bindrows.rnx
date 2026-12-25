@@ -1,0 +1,499 @@
+//! Reactor bind-row shaped API proof (Part 23).
+//!
+//! Exercises RtReactorPocket's bind rows: substrate __rnx_reactor_bind_* shaped
+//! methods (bindAccept/bindConnect/bindRead/bindWrite/bindTlsHandshake/bindTlsRead/
+//! bindTlsWrite/bindCancel/bindWait). Each registers an op under a caller-provided
+//! task id; the loop's completion settles the task slot (RtReactorTaskSlot) with the
+//! op's result code, and bindWait polls it. Return codes mirror the substrate: 0
+//! submitted, -1 not-live/closed/bad-handle. Completion values mirror OpSlot::
+//! complete: byte counts, conn fd, 0 for connect, -1 error, -4 cancelled.
+//! Bounded waits everywhere: bindWait is timeout-capped, loop pollWait capped.
+import {
+    RtReactorPocket,
+    RtPollPocket,
+    RtTlsPocket,
+    socket,
+    bind,
+    listen,
+    connect,
+    accept4,
+    fcntl,
+    recv,
+    send,
+    write,
+    read,
+    close,
+    socketpair,
+    malloc,
+    free
+} from "../lib";
+import { AtomicInt } from "@std/sync";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+
+// EPOLLIN 1, EPOLLOUT 4. AF_INET 2, SOCK_STREAM 1. F_SETFL 4, O_NONBLOCK 2048.
+// SOCK_CLOEXEC|SOCK_NONBLOCK = 526336.
+
+fn epSocketPair(): Array<Int> {
+    let sv: Int = unsafe {
+        malloc(8)
+    };
+    let rc: Int = unsafe {
+        socketpair(1, 1, 0, sv)
+    };
+    assert(rc == 0, "socketpair rc=" + rc.toString());
+    let raw: Int = unsafe {
+        Pointer.fromAddress<Int>(sv).read()
+    };
+    let r: Int = raw & 0xFFFFFFFF;
+    let w: Int = (raw >> 32) & 0xFFFFFFFF;
+    unsafe {
+        free(sv);
+    }
+    return [r, w];
+}
+
+fn makeSockaddr(port: Int): Int {
+    let sa: Int = unsafe {
+        malloc(16)
+    };
+    let portBE: Int = ((port & 0xFF) << 8) | (port >> 8);
+    let familyPort: Int = 2 | (portBE << 16);
+    unsafe {
+        Pointer.fromAddress<Int>(sa).write(familyPort);
+        Pointer.fromAddress<Int>(sa + 4).write(0x0100007F);
+        Pointer.fromAddress<Int>(sa + 8).write(0);
+    }
+    return sa;
+}
+
+fn makeListener(port: Int): Int {
+    let fd: Int = unsafe {
+        socket(2, 1, 0)
+    };
+    assert(fd >= 0, "listener socket fd=" + fd.toString());
+    let sa = makeSockaddr(port);
+    let rc: Int = unsafe {
+        bind(fd, sa, 16)
+    };
+    assert(rc == 0, "bind rc=" + rc.toString());
+    unsafe {
+        free(sa);
+    }
+    let lr: Int = unsafe {
+        listen(fd, 8)
+    };
+    assert(lr == 0, "listen rc=" + lr.toString());
+    unsafe {
+        fcntl(fd, 4, 2048);
+    }
+    return fd;
+}
+
+// Read n bytes from a buffer into an Array<Int>.
+fn bufBytes(buf: Int, n: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < n {
+        out.push(unsafe {
+            Pointer.fromAddress<Byte>(buf + i).read()
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bytesEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn writeStr(fd: Int, s: Array<Int>) {
+    let buf: Int = unsafe {
+        malloc(16)
+    };
+    let i = 0;
+    while i < s.length() {
+        unsafe {
+            Pointer.fromAddress<Byte>(buf + i).write(s[i]);
+        }
+        i = i + 1;
+    }
+    unsafe {
+        write(fd, buf, s.length());
+    }
+    unsafe {
+        free(buf);
+    }
+}
+
+// Fill a malloc'd buffer in place with the given bytes.
+fn fillBuf(buf: Int, s: Array<Int>) {
+    let i = 0;
+    while i < s.length() {
+        unsafe {
+            Pointer.fromAddress<Byte>(buf + i).write(s[i]);
+        }
+        i = i + 1;
+    }
+}
+
+test fn reactorBindAccept(): Void {
+    // bindAccept settles the task with the new conn fd on client connect; the accepted
+    // fd is usable for a subsequent bindRead.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let listener = makeListener(19481);
+    assert(RtReactorPocket.bindAccept(handle, listener, 901) == 0, "bindAccept 0");
+    let client: Int = unsafe {
+        socket(2, 1, 0)
+    };
+    assert(client >= 0, "client socket");
+    let csa = makeSockaddr(19481);
+    let crc: Int = unsafe {
+        connect(client, csa, 16)
+    };
+    assert(crc == 0, "client connect rc=" + crc.toString());
+    unsafe {
+        free(csa);
+    }
+    let connFd = RtReactorPocket.bindWait(901, 2000);
+    assert(connFd >= 0, "accept task settled with conn fd, got " + connFd.toString());
+    // The accepted fd carries a bindRead.
+    let rbuf: Int = unsafe {
+        malloc(16)
+    };
+    assert(RtReactorPocket.bindRead(handle, connFd, rbuf, 16, 902) == 0, "bindRead on conn fd");
+    writeStr(client, [104, 105]);
+    let n = RtReactorPocket.bindWait(902, 2000);
+    assert(n == 2, "conn fd read 2 bytes, got " + n.toString());
+    assert(bytesEq(bufBytes(rbuf, 2), [104, 105]), "conn fd bytes hi");
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(client);
+        close(listener);
+        free(rbuf);
+    }
+}
+
+test fn reactorBindReadMatchesReadOp(): Void {
+    // bindRead delivers the same count and buffer content as a direct readOp on an
+    // identical socketpair payload.
+    let h1 = RtReactorPocket.create();
+    let h2 = RtReactorPocket.create();
+    assert(h1 >= 0 && h2 >= 0, "create both");
+    let sp1 = epSocketPair();
+    let sp2 = epSocketPair();
+    let payload: Array<Int> = [104, 101, 108, 108, 111];
+    writeStr(sp1[1], payload);
+    writeStr(sp2[1], payload);
+    let b1: Int = unsafe {
+        malloc(16)
+    };
+    let b2: Int = unsafe {
+        malloc(16)
+    };
+    assert(RtReactorPocket.bindRead(h1, sp1[0], b1, 16, 903) == 0, "bindRead");
+    let doneCell = 518000910;
+    AtomicInt.byId(doneCell).set(0);
+    let rclo = (t: Int, c: Int): Void => {
+        AtomicInt.byId(doneCell).set(1);
+    };
+    let readP = RtReactorPocket.readOp(h2, sp2[0], b2, 16, 904, rclo);
+    let waited = 0;
+    while waited < 2000 && AtomicInt.byId(doneCell).get() == 0 {
+        RtTlsPocket.sleepMs(2);
+        waited = waited + 2;
+    }
+    let res = readP.wait();
+    assert(res.isOk() && res.unwrapOr(0) == 5, "readOp 5 bytes, got " + res.unwrapOr(0).toString());
+    let n = RtReactorPocket.bindWait(903, 2000);
+    assert(n == 5, "bindRead 5 bytes, got " + n.toString());
+    assert(bytesEq(bufBytes(b1, 5), payload), "bindRead content matches payload");
+    assert(bytesEq(bufBytes(b2, 5), bufBytes(b1, 5)), "bindRead content matches readOp content");
+    RtReactorPocket.close(h1);
+    RtReactorPocket.close(h2);
+    unsafe {
+        close(sp1[0]);
+        close(sp1[1]);
+        close(sp2[0]);
+        close(sp2[1]);
+        free(b1);
+        free(b2);
+    }
+}
+
+test fn reactorBindWrite(): Void {
+    // bindWrite settles the task with the total flushed byte count; the peer receives
+    // the bytes.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let sp = epSocketPair();
+    let msg: Array<Int> = [119, 111, 114, 108, 100];
+    let sbuf: Int = unsafe {
+        malloc(16)
+    };
+    let i = 0;
+    while i < msg.length() {
+        unsafe {
+            Pointer.fromAddress<Byte>(sbuf + i).write(msg[i]);
+        }
+        i = i + 1;
+    }
+    assert(RtReactorPocket.bindWrite(handle, sp[1], sbuf, 5, 905) == 0, "bindWrite 0");
+    let n = RtReactorPocket.bindWait(905, 2000);
+    assert(n == 5, "bindWrite total 5, got " + n.toString());
+    let rbuf: Int = unsafe {
+        malloc(16)
+    };
+    let got: Int = unsafe {
+        recv(sp[0], rbuf, 16, 0)
+    };
+    assert(got == 5, "peer recv 5, got " + got.toString());
+    assert(bytesEq(bufBytes(rbuf, 5), msg), "peer bytes world");
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(sp[0]);
+        close(sp[1]);
+        free(sbuf);
+        free(rbuf);
+    }
+}
+
+// TLS setup for the bind-row echo: self-signed cert (CN/SAN localhost), server ctx +
+// listener, client TCP connect, server accept, both non-connected sessions. Returns
+// true on success; stashes handles in cells.
+const TLS_DIR: Int = 518000920;
+const TLS_SRV_CTX: Int = 518000921;
+const TLS_LISTENER: Int = 518000922;
+const TLS_CLIENT: Int = 518000923;
+const TLS_CONN: Int = 518000924;
+const TLS_SRV_SESS: Int = 518000925;
+const TLS_CLI_SESS: Int = 518000926;
+
+fn bindrowsTlsSetup(port: Int): Bool {
+    let dir = "/tmp/rnx-bindrows-tls";
+    fs.mkdirAll(dir);
+    let cert = dir + "/cert.pem";
+    let key = dir + "/key.pem";
+    let gen = Process.run("openssl", [
+        "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+        "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost"
+    ]);
+    if gen.exitCode != 0 {
+        return false;
+    }
+    let srvCtx = RtTlsPocket.tlsServerContext(cert, key);
+    if srvCtx == 0 {
+        return false;
+    }
+    AtomicInt.byId(TLS_SRV_CTX).set(srvCtx);
+    let listenerFd = RtTlsPocket.tlsServerListen(port);
+    if listenerFd < 0 {
+        return false;
+    }
+    AtomicInt.byId(TLS_LISTENER).set(listenerFd);
+    RtTlsPocket.useCaFile(cert);
+    let clientFd = RtTlsPocket.tcpConnect("127.0.0.1", port);
+    if clientFd < 0 {
+        return false;
+    }
+    AtomicInt.byId(TLS_CLIENT).set(clientFd);
+    let connFd: Int = unsafe {
+        accept4(listenerFd, 0, 0, 526336)
+    };
+    if connFd < 0 {
+        return false;
+    }
+    AtomicInt.byId(TLS_CONN).set(connFd);
+    let srvSess = RtTlsPocket.tlsServerSessionNew(srvCtx, connFd);
+    if srvSess == 0 {
+        return false;
+    }
+    AtomicInt.byId(TLS_SRV_SESS).set(srvSess);
+    let cliSess = RtTlsPocket.tlsClientSessionNew(clientFd, "localhost", "", "", []);
+    if cliSess == 0 {
+        return false;
+    }
+    AtomicInt.byId(TLS_CLI_SESS).set(cliSess);
+    return true;
+}
+
+test fn reactorBindTlsEcho(): Void {
+    // Client<->server TLS echo driven entirely through bind rows: bindTlsHandshake on
+    // both reactors, bindTlsWrite client, bindTlsRead server, bindTlsWrite server
+    // echo, bindTlsRead client. No direct op calls.
+    assert(bindrowsTlsSetup(19484), "tls setup");
+    let srvReactor = RtReactorPocket.create();
+    let cliReactor = RtReactorPocket.create();
+    assert(srvReactor >= 0 && cliReactor >= 0, "create reactors");
+    let srvSess = AtomicInt.byId(TLS_SRV_SESS).get();
+    let cliSess = AtomicInt.byId(TLS_CLI_SESS).get();
+    assert(RtReactorPocket.bindTlsHandshake(cliReactor, cliSess, 910) == 0, "client handshake bind");
+    assert(RtReactorPocket.bindTlsHandshake(srvReactor, srvSess, 911) == 0, "server handshake bind");
+    let cliHs = RtReactorPocket.bindWait(910, 5000);
+    assert(cliHs == 0, "client handshake done, got " + cliHs.toString());
+    let srvHs = RtReactorPocket.bindWait(911, 5000);
+    assert(srvHs == 0, "server handshake done, got " + srvHs.toString());
+    // Client writes "ping".
+    let pbuf: Int = unsafe {
+        malloc(16)
+    };
+    fillBuf(pbuf, [112, 105, 110, 103]);
+    assert(RtReactorPocket.bindTlsWrite(cliReactor, cliSess, pbuf, 4, 912) == 0, "client write bind");
+    let cw = RtReactorPocket.bindWait(912, 5000);
+    assert(cw == 4, "client tls write 4, got " + cw.toString());
+    // Server reads "ping".
+    let rbuf: Int = unsafe {
+        malloc(64)
+    };
+    assert(RtReactorPocket.bindTlsRead(srvReactor, srvSess, rbuf, 64, 913) == 0, "server read bind");
+    let sr = RtReactorPocket.bindWait(913, 5000);
+    assert(sr == 4, "server tls read 4, got " + sr.toString());
+    assert(bytesEq(bufBytes(rbuf, 4), [112, 105, 110, 103]), "server received ping");
+    // Server echoes "pong".
+    let qbuf: Int = unsafe {
+        malloc(16)
+    };
+    fillBuf(qbuf, [112, 111, 110, 103]);
+    assert(RtReactorPocket.bindTlsWrite(srvReactor, srvSess, qbuf, 4, 914) == 0, "server write bind");
+    let sw = RtReactorPocket.bindWait(914, 5000);
+    assert(sw == 4, "server tls write 4, got " + sw.toString());
+    // Client reads "pong".
+    let rbuf2: Int = unsafe {
+        malloc(64)
+    };
+    assert(RtReactorPocket.bindTlsRead(cliReactor, cliSess, rbuf2, 64, 915) == 0, "client read bind");
+    let cr = RtReactorPocket.bindWait(915, 5000);
+    assert(cr == 4, "client tls read 4, got " + cr.toString());
+    assert(bytesEq(bufBytes(rbuf2, 4), [112, 111, 110, 103]), "client received pong");
+    RtReactorPocket.close(srvReactor);
+    RtReactorPocket.close(cliReactor);
+    unsafe {
+        close(AtomicInt.byId(TLS_CLIENT).get());
+        close(AtomicInt.byId(TLS_CONN).get());
+        close(AtomicInt.byId(TLS_LISTENER).get());
+        free(pbuf);
+        free(qbuf);
+        free(rbuf);
+        free(rbuf2);
+    }
+}
+
+test fn reactorBindClosedAndBadHandle(): Void {
+    // Bind rows on a closed reactor return -1; a bad handle returns -1; a null TLS
+    // session returns -1 (substrate tls_live check).
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    assert(RtReactorPocket.close(handle) == 1, "close ok");
+    let sp = epSocketPair();
+    let buf: Int = unsafe {
+        malloc(16)
+    };
+    assert(RtReactorPocket.bindRead(handle, sp[0], buf, 16, 906) == -1, "bindRead closed -1");
+    assert(RtReactorPocket.bindAccept(handle, sp[1], 907) == -1, "bindAccept closed -1");
+    assert(RtReactorPocket.bindConnect(handle, sp[0], 908) == -1, "bindConnect closed -1");
+    assert(RtReactorPocket.bindWrite(handle, sp[1], buf, 4, 909) == -1, "bindWrite closed -1");
+    assert(RtReactorPocket.bindTlsHandshake(handle, 12345, 910) == -1, "bindTlsHandshake closed -1");
+    assert(RtReactorPocket.bindTlsRead(handle, 12345, buf, 16, 911) == -1, "bindTlsRead closed -1");
+    assert(RtReactorPocket.bindTlsWrite(handle, 12345, buf, 4, 912) == -1, "bindTlsWrite closed -1");
+    // Bad handle (out of range).
+    let bad = RtReactorPocket.states().length() + 5;
+    assert(RtReactorPocket.bindRead(bad, sp[0], buf, 16, 913) == -1, "bindRead bad handle -1");
+    assert(RtReactorPocket.bindAccept(bad, sp[1], 914) == -1, "bindAccept bad handle -1");
+    // Null TLS session on a live reactor.
+    let live = RtReactorPocket.create();
+    assert(live >= 0, "create live");
+    assert(RtReactorPocket.bindTlsHandshake(live, 0, 915) == -1, "bindTlsHandshake null sess -1");
+    assert(RtReactorPocket.bindTlsRead(live, 0, buf, 16, 916) == -1, "bindTlsRead null sess -1");
+    assert(RtReactorPocket.bindTlsWrite(live, 0, buf, 4, 917) == -1, "bindTlsWrite null sess -1");
+    RtReactorPocket.close(live);
+    unsafe {
+        close(sp[0]);
+        close(sp[1]);
+        free(buf);
+    }
+}
+
+test fn reactorBindDoubleBind(): Void {
+    // Two bind reads on two fds sharing one task id: the task settles with the first
+    // completion; the second op still runs (its buffer is filled) but its signal is
+    // skipped (substrate signal_int removes the task on first signal, scheduler.rs:
+    // 736, so a second signal returns -1 with no observable effect).
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let sp1 = epSocketPair();
+    let sp2 = epSocketPair();
+    let b1: Int = unsafe {
+        malloc(16)
+    };
+    let b2: Int = unsafe {
+        malloc(16)
+    };
+    assert(RtReactorPocket.bindRead(handle, sp1[0], b1, 16, 918) == 0, "bindRead fd1");
+    writeStr(sp1[1], [97, 98, 99]);
+    let n1 = RtReactorPocket.bindWait(918, 2000);
+    assert(n1 == 3, "first completion settles task 918 with 3, got " + n1.toString());
+    // Second bind on the same task id, after the task is settled.
+    assert(RtReactorPocket.bindRead(handle, sp2[0], b2, 16, 918) == 0, "bindRead fd2 same task");
+    writeStr(sp2[1], [100, 101]);
+    RtTlsPocket.sleepMs(30);
+    // The task still reports the first completion's result.
+    let n2 = RtReactorPocket.bindWait(918, 2000);
+    assert(n2 == 3, "task 918 stays 3 after second completion, got " + n2.toString());
+    // The second op ran (its buffer holds "de"), proving completion happened but the
+    // task signal was skipped.
+    assert(bytesEq(bufBytes(b2, 2), [100, 101]), "second op filled its buffer");
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(sp1[0]);
+        close(sp1[1]);
+        close(sp2[0]);
+        close(sp2[1]);
+        free(b1);
+        free(b2);
+    }
+}
+
+test fn reactorBindCancelBeforeReadiness(): Void {
+    // bindCancel before readiness settles the task with -4 (OpSlot::cancel result,
+    // reactor.rs:102); the pending op still completes when data arrives but its signal
+    // is skipped. bindWait on an unsettled task times out with -1.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "create");
+    let sp = epSocketPair();
+    let buf: Int = unsafe {
+        malloc(16)
+    };
+    assert(RtReactorPocket.bindRead(handle, sp[0], buf, 16, 919) == 0, "bindRead");
+    assert(RtReactorPocket.bindCancel(919) == 0, "bindCancel 0");
+    let n = RtReactorPocket.bindWait(919, 2000);
+    assert(n == -4, "cancelled task -4, got " + n.toString());
+    // Data arrives; the op completes (recv consumes it) but the task stays -4.
+    writeStr(sp[1], [120, 121]);
+    RtTlsPocket.sleepMs(30);
+    let n2 = RtReactorPocket.bindWait(919, 100);
+    assert(n2 == -4, "task stays -4 after op completion, got " + n2.toString());
+    // bindCancel on task <= 0 is -1 (substrate cancel_task).
+    assert(RtReactorPocket.bindCancel(0) == -1, "bindCancel task 0 -1");
+    // Timeout path: an unsettled task returns -1.
+    let t = RtReactorPocket.bindWait(999, 30);
+    assert(t == -1, "unsettled task timeout -1, got " + t.toString());
+    RtReactorPocket.close(handle);
+    unsafe {
+        close(sp[0]);
+        close(sp[1]);
+        free(buf);
+    }
+}

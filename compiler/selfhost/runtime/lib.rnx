@@ -33299,6 +33299,29 @@ export class RtPollPocket {
 // concurrent-register probe (518000120), and the reactor test cells (518000430-
 // 470) so a high handle never aliases another reactor or a test cell.
 
+// Part 23: pocket analogue of the substrate OpSlot task channel. A caller-provided
+// task id maps to one slot; op completion settles it (result code, done flag) and
+// bindWait(taskId, timeoutMs) polls it. Mirrors OpSlot semantics: complete() sets
+// the result once (later completions are skipped, reactor.rs:64), cancel() yields
+// result -4 (reactor.rs:102), and the substrate signals the bound task via
+// signal_int on completion (reactor.rs:86-88). Guarded by the global task mutex
+// (518003900), taken after any per-reactor lock (deliver holds the reactor lock
+// while performOp signals the task; no path takes the task lock before a reactor
+// lock, so no deadlock).
+export class RtReactorTaskSlot {
+    let id: Int;
+    let done: Int;
+    let result: Int;
+    let cancelled: Int;
+
+    init(id: Int) {
+        this.id = id;
+        this.done = 0;
+        this.result = 0;
+        this.cancelled = 0;
+    }
+}
+
 export class RtReactorState {
     let epfd: Int;
     let wakeFd: Int;
@@ -33633,6 +33656,296 @@ export class RtReactorPocket {
         return RtReactorPocket.registerOp(handle, fd, 28, taskId, 6, buf, len, 0, ssl, clo);
     }
 
+    // ---- Bind-row shaped API (Part 23) ----
+    //
+    // Pocket equivalents of the substrate __rnx_reactor_bind_* rows: register an op
+    // under a caller-provided task id; the loop's completion settles the task slot
+    // (RtReactorTaskSlot) with the op's result code, and bindWait polls it. The
+    // substrate rows take (handle, task) where handle resolves to a conn-table entry;
+    // the pocket has no conn table, so each row carries the raw fd the substrate
+    // handle would resolve to (stated divergence). Return codes mirror the substrate:
+    // 0 submitted, -1 not-live/closed/bad-handle. Completion values mirror OpSlot::
+    // complete: byte counts, conn fd, 0 for connect, -1 error, -4 cancelled.
+    //
+    // Threading: substrate bind rows run on any thread (submit_op_bound + wake_if_idle,
+    // reactor.rs:1600-1618). The pocket bind rows take the per-reactor lock (registerOp)
+    // then the global task lock (taskSlotFor), so they are callable from any thread.
+    //
+    // Double-bind on one task id: each bind creates its own op slot (substrate creates
+    // a new OpSlot per row); both ops complete, but the task slot settles once - the
+    // first completion signals, later ones skip (substrate signal_int removes the task
+    // from the pending set, scheduler.rs:736, so a second signal returns -1 with no
+    // observable effect). bindWait returns the first completion's result.
+
+    static fn taskSlots(): Array<RtReactorTaskSlot> {
+        static let s: Array<RtReactorTaskSlot> = [];
+        return s;
+    }
+
+    static fn taskLockId(): Int {
+        return 518003900;
+    }
+
+    // Look up (or create) the task slot for a caller-provided task id. Caller holds
+    // the global task lock.
+    static fn taskSlotLocked(taskId: Int): RtReactorTaskSlot {
+        let slots = RtReactorPocket.taskSlots();
+        let i = 0;
+        while i < slots.length() {
+            if slots[i].id == taskId {
+                return slots[i];
+            }
+            i = i + 1;
+        }
+        let slot = new RtReactorTaskSlot(taskId);
+        slots.push(slot);
+        return slot;
+    }
+
+    // Settle the task slot with an op's completion code. taskId <= 0 skips (the
+    // substrate only signals tasks with task > 0, reactor.rs:86). A slot already done
+    // skips (OpSlot::complete early-return, reactor.rs:64).
+    static fn __signalTask(taskId: Int, code: Int): Void {
+        if taskId <= 0 {
+            return;
+        }
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        let slot = RtReactorPocket.taskSlotLocked(taskId);
+        if slot.done == 0 {
+            slot.done = 1;
+            slot.result = code;
+        }
+        m.unlock();
+    }
+
+    // Accept bind row (substrate __rnx_reactor_bind_accept, reactor.rs:2493): the
+    // listener fd must be on the reactor's epoll set (registerOp adds it); completion
+    // settles the task with the new conn fd. Returns 0, or -1 for a bad/closed handle.
+    static fn bindAccept(handle: Int, listenerFd: Int, task: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return -1;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            return -1;
+        }
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        RtReactorPocket.taskSlotLocked(task);
+        m.unlock();
+        // EPOLLIN 1; kind 3 accept.
+        RtReactorPocket.registerOp(handle, listenerFd, 1, task, 3, 0, 0, 0, 0, (t: Int, c: Int): Void => {});
+        RtReactorPocket.wake(handle);
+        return 0;
+    }
+
+    // Connect bind row (substrate __rnx_reactor_bind_connect, reactor.rs:2297): fd is
+    // a socket with connect() in progress or resolved; completion settles the task with
+    // 0 (success) or -1 (SO_ERROR path). Returns 0, or -1 for a bad/closed handle.
+    static fn bindConnect(handle: Int, fd: Int, task: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return -1;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            return -1;
+        }
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        RtReactorPocket.taskSlotLocked(task);
+        m.unlock();
+        // EPOLLOUT|EPOLLERR|EPOLLHUP 28; kind 0 connect.
+        RtReactorPocket.registerOp(handle, fd, 28, task, 0, 0, 0, 0, 0, (t: Int, c: Int): Void => {});
+        RtReactorPocket.wake(handle);
+        return 0;
+    }
+
+    // Read bind row (substrate __rnx_reactor_bind_recv, reactor.rs:2306, and the
+    // recv_buf form 2324): the pocket has no internal recv buffer to fetch from, so
+    // the caller's buffer pointer is explicit. Completion settles the task with the
+    // byte count (0 = EOF), or -1 on error. Returns 0, or -1 for a bad/closed handle.
+    static fn bindRead(handle: Int, fd: Int, buf: Int, max: Int, task: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return -1;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            return -1;
+        }
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        RtReactorPocket.taskSlotLocked(task);
+        m.unlock();
+        // EPOLLIN|EPOLLHUP 17; kind 1 read.
+        RtReactorPocket.registerOp(handle, fd, 17, task, 1, buf, max, 0, 0, (t: Int, c: Int): Void => {});
+        RtReactorPocket.wake(handle);
+        return 0;
+    }
+
+    // Write bind row (substrate __rnx_reactor_bind_send, reactor.rs:2315, and the
+    // send_buf form 2352): the pocket has no direct-send fast path, so every write
+    // queues. Completion settles the task with the total flushed byte count, or -1 on
+    // error. Returns 0, or -1 for a bad/closed handle.
+    static fn bindWrite(handle: Int, fd: Int, buf: Int, len: Int, task: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return -1;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            return -1;
+        }
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        RtReactorPocket.taskSlotLocked(task);
+        m.unlock();
+        // EPOLLOUT|EPOLLERR|EPOLLHUP 28; kind 2 write.
+        RtReactorPocket.registerOp(handle, fd, 28, task, 2, buf, len, 0, 0, (t: Int, c: Int): Void => {});
+        RtReactorPocket.wake(handle);
+        return 0;
+    }
+
+    // TLS handshake bind row (substrate __rnx_reactor_bind_handshake, tls.rs:304):
+    // sess == 0 is not-live -> -1 (substrate tls_live check). Completion settles the
+    // task with 0 on handshake done, -5/-6/-1 on the part 21 error mapping.
+    static fn bindTlsHandshake(handle: Int, sess: Int, task: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return -1;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            return -1;
+        }
+        if sess == 0 {
+            return -1;
+        }
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        RtReactorPocket.taskSlotLocked(task);
+        m.unlock();
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(sess).read()
+        };
+        let fd: Int = unsafe {
+            Pointer.fromAddress<Int>(sess + 16).read()
+        };
+        // EPOLLIN|EPOLLOUT 5; kind 4 handshake.
+        RtReactorPocket.registerOp(handle, fd, 5, task, 4, sess, 0, 0, ssl, (t: Int, c: Int): Void => {});
+        RtReactorPocket.wake(handle);
+        return 0;
+    }
+
+    // TLS read bind row (substrate __rnx_reactor_bind_tls_recv, tls.rs:325): sess == 0
+    // not-live -> -1. Completion settles the task with the byte count (0 = clean EOF),
+    // or -5/-1 on error.
+    static fn bindTlsRead(handle: Int, sess: Int, buf: Int, max: Int, task: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return -1;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            return -1;
+        }
+        if sess == 0 {
+            return -1;
+        }
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        RtReactorPocket.taskSlotLocked(task);
+        m.unlock();
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(sess).read()
+        };
+        let fd: Int = unsafe {
+            Pointer.fromAddress<Int>(sess + 16).read()
+        };
+        // EPOLLIN|EPOLLHUP 17; kind 5 tls read.
+        RtReactorPocket.registerOp(handle, fd, 17, task, 5, buf, max, 0, ssl, (t: Int, c: Int): Void => {});
+        RtReactorPocket.wake(handle);
+        return 0;
+    }
+
+    // TLS write bind row (substrate __rnx_reactor_bind_tls_send, tls.rs:338): sess == 0
+    // not-live -> -1. Completion settles the task with the total flushed byte count,
+    // or -5/-6/-1 on error.
+    static fn bindTlsWrite(handle: Int, sess: Int, buf: Int, len: Int, task: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return -1;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            return -1;
+        }
+        if sess == 0 {
+            return -1;
+        }
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        RtReactorPocket.taskSlotLocked(task);
+        m.unlock();
+        let ssl: Int = unsafe {
+            Pointer.fromAddress<Int>(sess).read()
+        };
+        let fd: Int = unsafe {
+            Pointer.fromAddress<Int>(sess + 16).read()
+        };
+        // EPOLLOUT|EPOLLERR|EPOLLHUP 28; kind 6 tls write.
+        RtReactorPocket.registerOp(handle, fd, 28, task, 6, buf, len, 0, ssl, (t: Int, c: Int): Void => {});
+        RtReactorPocket.wake(handle);
+        return 0;
+    }
+
+    // Cancel surface (substrate __rnx_reactor_cancel_task, reactor.rs:2428): task <= 0
+    // -> -1. Otherwise mark the task slot cancelled with result -4 (OpSlot::cancel,
+    // reactor.rs:91-109); a pending op for the task completes later but its signal is
+    // skipped (slot already done), so bindWait returns -4 - the substrate try_request
+    // tombstone path (reactor.rs:1144-1151). Returns 0.
+    static fn bindCancel(task: Int): Int {
+        if task <= 0 {
+            return -1;
+        }
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        let slot = RtReactorPocket.taskSlotLocked(task);
+        slot.cancelled = 1;
+        slot.done = 1;
+        slot.result = -4;
+        m.unlock();
+        return 0;
+    }
+
+    // Wait for a task slot to settle, bounded by timeoutMs. Returns the completion
+    // code (byte count, conn fd, 0, -1, -4) once done, or -1 on timeout. Stated
+    // divergence: the substrate OpSlot::park_timeout loops until done (no timeout
+    // return; a deadline completes the slot with -3, reactor.rs:310), while the
+    // pocket bindWait returns -1 on timeout and the pocket has no deadline machinery
+    // for bind ops (gap, noted in the report).
+    static fn bindWait(task: Int, timeoutMs: Int): Int {
+        let m = Mutex.byId(RtReactorPocket.taskLockId());
+        m.lock();
+        let slot = RtReactorPocket.taskSlotLocked(task);
+        let done = slot.done;
+        let result = slot.result;
+        m.unlock();
+        if done == 1 {
+            return result;
+        }
+        let waited = 0;
+        while waited < timeoutMs {
+            RtTlsPocket.sleepMs(1);
+            waited = waited + 1;
+            let m2 = Mutex.byId(RtReactorPocket.taskLockId());
+            m2.lock();
+            let d = slot.done;
+            let r = slot.result;
+            m2.unlock();
+            if d == 1 {
+                return r;
+            }
+        }
+        return -1;
+    }
+
     // Wake the poll thread: write 1 to the eventfd so an idle pollWait returns.
     static fn wake(handle: Int): Int {
         if handle < 0 || handle >= RtReactorPocket.states().length() {
@@ -33695,6 +34008,10 @@ export class RtReactorPocket {
                     st.opKind[i] = -2;
                 }
                 st.cbs[i](st.tokList[i], -1);
+                // Part 23: a pending bound op completes -1 (substrate socket-close
+                // fate, reactor.rs:2009 take_handle_all -> complete(-1)), settling
+                // its task slot so bindWait returns -1 instead of timing out.
+                RtReactorPocket.__signalTask(st.taskList[i], -1);
             }
             i = i + 1;
         }
@@ -33798,9 +34115,11 @@ export class RtReactorPocket {
             if err == 0 {
                 pr.fulfill(0);
                 st.cbs[slot](token, 0);
+                RtReactorPocket.__signalTask(st.taskList[slot], 0);
             } else {
                 pr.rejectWith("connect failed: " + err.toString());
                 st.cbs[slot](token, -1);
+                RtReactorPocket.__signalTask(st.taskList[slot], -1);
             }
             return;
         }
@@ -33821,9 +34140,11 @@ export class RtReactorPocket {
             if n > 0 {
                 pr.fulfill(n);
                 st.cbs[slot](token, n);
+                RtReactorPocket.__signalTask(st.taskList[slot], n);
             } else if n == 0 {
                 pr.fulfill(0);
                 st.cbs[slot](token, 0);
+                RtReactorPocket.__signalTask(st.taskList[slot], 0);
             } else {
                 let e = RtPollPocket.errno();
                 if e == 11 || e == 4 {
@@ -33836,6 +34157,7 @@ export class RtReactorPocket {
                 }
                 st.cbs[slot](token, -1);
                 pr.rejectWith("recv failed");
+                RtReactorPocket.__signalTask(st.taskList[slot], -1);
             }
             return;
         }
@@ -33850,6 +34172,7 @@ export class RtReactorPocket {
                 st.opKind[slot] = -2;
                 pr.rejectWith("send failed");
                 st.cbs[slot](token, -1);
+                RtReactorPocket.__signalTask(st.taskList[slot], -1);
                 return;
             }
             let sent = off;
@@ -33872,6 +34195,7 @@ export class RtReactorPocket {
                     st.opKind[slot] = -2;
                     pr.rejectWith("send failed");
                     st.cbs[slot](token, -1);
+                    RtReactorPocket.__signalTask(st.taskList[slot], -1);
                     return;
                 }
             }
@@ -33881,6 +34205,7 @@ export class RtReactorPocket {
                 st.opKind[slot] = -2;
                 pr.fulfill(len);
                 st.cbs[slot](token, len);
+                RtReactorPocket.__signalTask(st.taskList[slot], len);
             }
             // else: partial, keep opKind 2 and EPOLLOUT registered; the next
             // readiness continues from opOff.
@@ -33896,6 +34221,7 @@ export class RtReactorPocket {
             if connFd >= 0 {
                 pr.fulfill(connFd);
                 st.cbs[slot](token, connFd);
+                RtReactorPocket.__signalTask(st.taskList[slot], connFd);
             } else {
                 let e = RtPollPocket.errno();
                 if e == 11 || e == 4 {
@@ -33906,6 +34232,7 @@ export class RtReactorPocket {
                 }
                 pr.rejectWith("accept failed");
                 st.cbs[slot](token, -1);
+                RtReactorPocket.__signalTask(st.taskList[slot], -1);
             }
             return;
         }
@@ -33935,6 +34262,7 @@ export class RtReactorPocket {
                 st.opKind[slot] = -2;
                 pr.fulfill(0);
                 st.cbs[slot](token, 0);
+                RtReactorPocket.__signalTask(st.taskList[slot], 0);
                 return;
             }
             let err: Int = unsafe {
@@ -33957,12 +34285,15 @@ export class RtReactorPocket {
             if err == 5 {
                 pr.rejectWith("handshake failed: syscall");
                 st.cbs[slot](token, -5);
+                RtReactorPocket.__signalTask(st.taskList[slot], -5);
             } else if err == 6 {
                 pr.rejectWith("handshake failed: eof");
                 st.cbs[slot](token, -6);
+                RtReactorPocket.__signalTask(st.taskList[slot], -6);
             } else {
                 pr.rejectWith("handshake failed");
                 st.cbs[slot](token, -1);
+                RtReactorPocket.__signalTask(st.taskList[slot], -1);
             }
             return;
         }
@@ -33990,6 +34321,7 @@ export class RtReactorPocket {
                 st.opKind[slot] = -2;
                 pr.fulfill(n);
                 st.cbs[slot](token, n);
+                RtReactorPocket.__signalTask(st.taskList[slot], n);
                 return;
             }
             let err: Int = unsafe {
@@ -34012,12 +34344,15 @@ export class RtReactorPocket {
             if err == 6 {
                 pr.fulfill(0);
                 st.cbs[slot](token, 0);
+                RtReactorPocket.__signalTask(st.taskList[slot], 0);
             } else if err == 5 {
                 pr.rejectWith("recv failed: syscall");
                 st.cbs[slot](token, -5);
+                RtReactorPocket.__signalTask(st.taskList[slot], -5);
             } else {
                 pr.rejectWith("recv failed");
                 st.cbs[slot](token, -1);
+                RtReactorPocket.__signalTask(st.taskList[slot], -1);
             }
             return;
         }
@@ -34036,6 +34371,7 @@ export class RtReactorPocket {
                 st.opKind[slot] = -2;
                 pr.rejectWith("send failed");
                 st.cbs[slot](token, -1);
+                RtReactorPocket.__signalTask(st.taskList[slot], -1);
                 return;
             }
             let sent = off;
@@ -34066,12 +34402,15 @@ export class RtReactorPocket {
                     if err == 6 {
                         pr.rejectWith("send failed: eof");
                         st.cbs[slot](token, -6);
+                        RtReactorPocket.__signalTask(st.taskList[slot], -6);
                     } else if err == 5 {
                         pr.rejectWith("send failed: syscall");
                         st.cbs[slot](token, -5);
+                        RtReactorPocket.__signalTask(st.taskList[slot], -5);
                     } else {
                         pr.rejectWith("send failed");
                         st.cbs[slot](token, -1);
+                        RtReactorPocket.__signalTask(st.taskList[slot], -1);
                     }
                     return;
                 }
@@ -34082,6 +34421,7 @@ export class RtReactorPocket {
                 st.opKind[slot] = -2;
                 pr.fulfill(len);
                 st.cbs[slot](token, len);
+                RtReactorPocket.__signalTask(st.taskList[slot], len);
                 return;
             }
             // partial: re-arm per the wanted interest, keep opKind 6.

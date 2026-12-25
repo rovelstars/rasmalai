@@ -17448,3 +17448,152 @@ Files changed: `compiler/selfhost/runtime/lib.rnx` (spawnTask/drainTask/__invoke
 task-queue state on RtReactorState, runLoop task-drain point + zero-timeout-while-queued,
 close task-interrupt), `compiler/selfhost/runtime/tests/reactor_spawn.rnx` (new), README.
 No Rust substrate edits, no futures/scheduler pocket rewrites, no stdlib edits.
+
+## Bind-row shaped pocket API (landed, Part 23)
+
+Pocket equivalents of the substrate `__rnx_reactor_bind_*` rows: register an op under a
+caller-provided task id; the loop's completion settles a task slot with the op's result
+code; `bindWait(taskId, timeoutMs)` polls it. This is the adoption bridge for Stage B -
+stdlib net could call the rnx pocket instead of the Rust `__rnx_reactor_bind_*` exports.
+No stdlib/Rust rewiring this part.
+
+### Substrate bind-row contract (evidence)
+
+| Row | Signature | Return codes | Task completion value |
+| --- | --- | --- | --- |
+| bind_connect | (handle, task) -> Int | 0 submitted, -1 enqueue fail (reactor.rs:2297) | 0 connect success, -1 SO_ERROR path |
+| bind_recv | (handle, max, task) -> Int | 0/-1 (reactor.rs:2306) | byte count n>0, 0 EOF, -1 error |
+| bind_send | (handle, byte, task) -> Int | 0/-1 (reactor.rs:2315) | byte count 1, -1 error |
+| bind_recv_buf | (handle, buf, off, len, task, timeoutMs) -> Int | 0/-1 (reactor.rs:2324) | byte count; deadline -3 |
+| bind_send_buf | (handle, buf, off, len, task, timeoutMs) -> Int | -1 buf==0/OOB; task==0 -> direct code (n, -2 wouldblock, -1); task!=0: direct != -2 -> signal_int(task, direct), return 0; else enqueue 0/-1 (reactor.rs:2352) | byte count; deadline -3 |
+| bind_accept | (handle, task) -> Int | -1 listener missing/closed; 0 on enqueue or inline try_accept completion (reactor.rs:2493) | new stream handle, -1 error |
+| bind_handshake | (handle, task) -> Int | -1 !tls_live; 0 (tls.rs:304) | 0 done, -1/-5/-6 error |
+| bind_tls_recv | (handle, max, task) -> Int | -1 !tls_live; 0/-1 (tls.rs:325) | byte count, 0 EOF, -1 |
+| bind_tls_send | (handle, byte, task) -> Int | -1 !tls_live; 0/-1 (tls.rs:338) | byte count 1, -1 |
+| bind_dns | (slot, task) -> Int | 0 slot exists (bind_task), -1 missing (reactor.rs:2517) | 0 resolved, -1 failure |
+| cancel_task | (task) -> Int | -1 task <= 0; 0 otherwise (reactor.rs:2428) | slot cancelled -> result -4 |
+
+Threading: bind rows run on any thread (`submit_op_bound` + `wake_if_idle`,
+reactor.rs:1600-1618). Task completion: OpSlot::complete sets the result once (later
+completions skip, reactor.rs:64), signals the bound task via `signal_int` when task > 0
+(reactor.rs:86-88); `signal_int` removes the task from the pending set (scheduler.rs:736),
+so a second signal for the same task returns -1 with no observable effect. Cancel:
+OpSlot::cancel yields result -4 (reactor.rs:102); the try_request tombstone path returns
+-4 (reactor.rs:1144-1151). Late-bind: bind_task on an already-done, non-cancelled slot
+signals immediately (reactor.rs:46-57).
+
+### Pocket API
+
+`RtReactorTaskSlot` (global table, mutex 518003900, taken after any per-reactor lock):
+`id`, `done`, `result`, `cancelled`. Mirrors OpSlot: settle-once, cancel -> -4.
+
+- `bindAccept(handle, listenerFd, task) -> Int`
+- `bindConnect(handle, fd, task) -> Int`
+- `bindRead(handle, fd, buf, max, task) -> Int`
+- `bindWrite(handle, fd, buf, len, task) -> Int`
+- `bindTlsHandshake(handle, sess, task) -> Int`
+- `bindTlsRead(handle, sess, buf, max, task) -> Int`
+- `bindTlsWrite(handle, sess, buf, len, task) -> Int`
+- `bindCancel(task) -> Int`
+- `bindWait(task, timeoutMs) -> Int`
+
+Each bind row: validate handle (bad/closed -> -1), ensure the task slot, register the op
+via the part 20/21 machinery with the caller's task id, wake the reactor, return 0. The
+substrate rows take `(handle, task)` where handle resolves to a conn-table entry; the
+pocket has no conn table, so each row carries the raw fd (stated divergence). TLS rows
+return -1 for a null session (substrate tls_live check). Completion settles the task slot
+with the op's result code (byte count, conn fd, 0, -1, -4) at every performOp completion
+point. `close()` settles pending bound ops' tasks with -1 (substrate socket-close fate,
+reactor.rs:2009 take_handle_all -> complete(-1)).
+
+Stated divergences: bindRead/bindWrite carry an explicit buffer (the pocket has no
+internal recv buffer to fetch from, unlike substrate bind_recv/bind_send_buf); bindWrite
+always queues (no direct-send fast path for task==0); bindWait returns -1 on timeout
+(the substrate OpSlot::park_timeout loops until done, deadlines complete with -3,
+reactor.rs:310; the pocket has no deadline machinery for bind ops).
+
+### Double-bind behavior (pinned)
+
+Each bind creates its own op slot (substrate creates a new OpSlot per row). Both ops
+complete, but the task slot settles once: the first completion signals, later ones skip
+(`__signalTask` skips a done slot, mirroring OpSlot::complete's early return and
+signal_int's task removal). `bindWait` returns the first completion's result. Proof:
+reactorBindDoubleBind (two fds sharing task 918; task settles 3 from fd1; fd2's op still
+fills its buffer but the task stays 3).
+
+### Cancel (bindCancel)
+
+`bindCancel(task)`: task <= 0 -> -1 (substrate cancel_task). Otherwise mark the slot
+cancelled with result -4 (OpSlot::cancel). A pending op for the task completes when data
+arrives but its signal is skipped (slot already done), so bindWait returns -4 - the
+substrate try_request tombstone path. Proof: reactorBindCancelBeforeReadiness.
+
+### Adoption note (stdlib net call sites that would switch)
+
+`compiler/stdlib/src/net/lib.rnx` (decl block lines 80-89, calls):
+- connect: `__rnx_reactor_bind_connect(h, task)` line 213 -> bindConnect
+- read: `__rnx_reactor_bind_recv(h, max_bytes, task)` line 262 -> bindRead
+- readInto: `__rnx_reactor_bind_recv_buf(...)` lines 316, 366 -> bindRead
+- direct send: `__rnx_reactor_bind_send_buf(..., 0, timeoutMs)` lines 402, 442 -> bindWrite
+- accept: `__rnx_reactor_bind_accept(h, task)` line 667 -> bindAccept
+- TLS handshake: `__rnx_reactor_bind_handshake(t, task)` line 802 -> bindTlsHandshake
+- TLS read: `__rnx_reactor_bind_tls_recv(h, max_bytes, task)` line 856 -> bindTlsRead
+- DNS: `__rnx_reactor_bind_dns(slot, task)` line 1096 -> GAP (pocket has no dns bind row)
+- write helper: `__rnx_reactor_bind_send_buf(...)` line 1222 -> bindWrite
+- writeByte: `__rnx_reactor_bind_send(h, byte, task)` line 1262 -> bindWrite
+- TLS writeByte: `__rnx_reactor_bind_tls_send(h, byte, task)` line 1311 -> bindTlsWrite
+
+`compiler/stdlib/src/webserver/lib.rnx` (decl line 68, call line 3191):
+`__rnx_reactor_bind_recv_buf(...)` -> bindRead.
+
+The completion-callback pattern (`task = __rnx_sched_register(done)` then bind row, net
+lines 208-217, 258-266) maps to the pocket task slot: the caller provides the task id,
+the loop settles it, bindWait polls it. The substrate `__rnx_sched_cancel(task)` on bind
+failure maps to bindCancel.
+
+After stdlib rewires, the substrate bind exports become dead: __rnx_reactor_bind_connect/
+recv/recv_buf/send/send_buf/accept/handshake/tls_recv/tls_send (dns remains - pocket gap),
+plus __rnx_reactor_cancel_task (-> bindCancel) and __rnx_reactor_bind_existing (trampoline
+target for dns). Census impact: the bind rows are substrate foreign exports today
+(RtReactorBindForeignDecls, 10 rows, weakened class). The pocket bind API is rnx-internal
+(static methods, no new foreign decls), so the census is unchanged this part. The substrate
+rows become removable only after stdlib rewires; census reclassification (weakened ->
+direct/removable) is follow-up with parent sequencing. Stated honestly: no census change
+this part.
+
+### Proofs (tests/reactor_bindrows.rnx, bounded waits everywhere)
+
+| Test | Scenario | Result |
+| --- | --- | --- |
+| reactorBindAccept | bindAccept settles task with conn fd on client connect; accepted fd carries a bindRead ("hi") | PASS 2.9ms |
+| reactorBindReadMatchesReadOp | bindRead delivers the same count (5) and buffer content as a direct readOp | PASS 2.6ms |
+| reactorBindWrite | bindWrite settles the task with the total flushed count (5); peer receives "world" | PASS 1.4ms |
+| reactorBindTlsEcho | client<->server TLS echo through bind rows only: handshake both, write/read/write/read, "ping"/"pong" | PASS 127ms |
+| reactorBindClosedAndBadHandle | closed reactor -> -1 for all rows; bad handle -> -1; null TLS session -> -1 | PASS 0.4ms |
+| reactorBindDoubleBind | two fds sharing one task: task settles with the first completion (3); second op runs but signal skipped | PASS 31.6ms |
+| reactorBindCancelBeforeReadiness | bindCancel before readiness -> -4; op completes later but task stays -4; unsettled task -> -1 timeout | PASS 62.8ms |
+
+All 7 pass. Bounded waits: bindWait is timeout-capped, done-cells polled with a cap, loop
+pollWait capped (100ms idle / 0 while tasks queued).
+
+Loop audit: bind rows dispatch through the existing part 20/21 performOp re-arm paths
+(EAGAIN re-arms LT, TLS WANT_READ/WANT_WRITE re-arm via MOD), one op completion per
+readiness, task slot settles once. bindWait is bounded by timeoutMs. No new spin paths;
+runLoop is unchanged this part (only performOp completion points, close, and new statics).
+Termination unchanged: shutdown flag checked each iteration, close() wakes the eventfd.
+
+### Census
+
+No new foreign decls (the bind API is rnx-internal static methods over the existing
+registerOp/wake/Mutex/Promise machinery). compiler/runtime untouched. RtReactorBindForeignDecls
+(10 substrate bind rows) unchanged. No pin updates demanded; census tests pass within the
+suite (reactorBindForeignDecl* tests green).
+
+Suite: 833 -> 840 (seven new tests), all green. reactor filter 83/0, tls 33/0, epoll 15/0,
+spawn 6/0.
+
+Files changed: `compiler/selfhost/runtime/lib.rnx` (RtReactorTaskSlot, bind
+statics/bindCancel/bindWait/__signalTask, task-queue state untouched, performOp task
+signaling at every completion point, close task settle), `compiler/selfhost/runtime/
+tests/reactor_bindrows.rnx` (new), README. No Rust substrate edits, no stdlib edits,
+no futures/scheduler pocket rewrites.
