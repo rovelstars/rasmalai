@@ -1,0 +1,262 @@
+//! epoll poll-driver pocket proof (Part 18).
+//!
+//! Exercises RtPollPocket's readiness core over libc epoll against loopback
+//! sockets: socketpair read-end EPOLLIN with an exact token round-trip, write-end
+//! EPOLLOUT on an empty socket, bounded-timeout expiry returning zero events
+//! (wall measured against the timeout), modFd disable/enable mask effect, delFd
+//! removing one token while another fires, close-then-wait failing as an Err not
+//! a crash, and 100 fds registered concurrently from two threads on one poll fd
+//! all wait-visible.
+//!
+//! The substrate reactor drives a mio::Registry (mio-over-epoll, level-triggered)
+//! with an eventfd waker and OpSlot completion; this pocket exposes the raw epoll
+//! readiness primitives over the same surface. struct epoll_event is __EPOLL_PACKED
+//! (sizeof 12, events u32 @ 0, data u64 @ 4, verified on the VM).
+import { RtPollPocket, socketpair, write, read, socket, close, malloc, free } from "../lib";
+import { AtomicInt, Thread } from "@std/sync";
+import { fn rnx_clock_monotonic_nanos(): Int } from native "c";
+
+// EPOLLIN 0x001, EPOLLOUT 0x004 (sys/epoll.h). AF_UNIX 1, AF_INET 2, SOCK_STREAM 1.
+fn epSocketPair(): Array<Int> {
+    let sv: Int = unsafe {
+        malloc(8)
+    };
+    let rc: Int = unsafe {
+        socketpair(1, 1, 0, sv)
+    };
+    assert(rc == 0, "socketpair rc=" + rc.toString() + " err=" + RtPollPocket.lastError());
+    let raw: Int = unsafe {
+        Pointer.fromAddress<Int>(sv).read()
+    };
+    let r: Int = raw & 0xFFFFFFFF;
+    let w: Int = (raw >> 32) & 0xFFFFFFFF;
+    unsafe {
+        free(sv);
+    }
+    return [r, w];
+}
+
+test fn pollReadReady(): Void {
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let epfd = RtPollPocket.pollCreate();
+    assert(epfd > 0, "poll create, err=" + RtPollPocket.lastError());
+    assert(RtPollPocket.pollAddFd(epfd, r, 1, 4242) == 1, "add read end EPOLLIN token 4242");
+    let buf: Int = unsafe {
+        malloc(4)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(buf).write(88);
+    }
+    let wn: Int = unsafe {
+        write(w, buf, 1)
+    };
+    assert(wn == 1, "peer write 1 byte, got " + wn.toString());
+    let events = RtPollPocket.pollWait(epfd, 1000, 8);
+    assert(events.length() == 2, "one event (token+mask), got len " + events.length().toString());
+    assert(events[0] == 4242, "token round-trips, got " + events[0].toString());
+    assert((events[1] & 1) != 0, "EPOLLIN set, mask=" + events[1].toString());
+    unsafe {
+        free(buf);
+    }
+    RtPollPocket.pollClose(epfd);
+    unsafe {
+        close(r);
+        close(w);
+    }
+}
+
+test fn pollWriteReady(): Void {
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let epfd = RtPollPocket.pollCreate();
+    assert(epfd > 0, "poll create");
+    // An empty socket is writable, so EPOLLOUT is ready immediately.
+    assert(RtPollPocket.pollAddFd(epfd, w, 4, 777) == 1, "add write end EPOLLOUT");
+    let events = RtPollPocket.pollWait(epfd, 1000, 8);
+    assert(events.length() == 2, "one event, got " + events.length().toString());
+    assert(events[0] == 777, "token 777, got " + events[0].toString());
+    assert((events[1] & 4) != 0, "EPOLLOUT set, mask=" + events[1].toString());
+    RtPollPocket.pollClose(epfd);
+    unsafe {
+        close(r);
+        close(w);
+    }
+}
+
+test fn pollTimeoutEmpty(): Void {
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let epfd = RtPollPocket.pollCreate();
+    assert(epfd > 0, "poll create");
+    assert(RtPollPocket.pollAddFd(epfd, r, 1, 555) == 1, "add EPOLLIN, no activity");
+    let t0: Int = unsafe {
+        rnx_clock_monotonic_nanos()
+    };
+    let events = RtPollPocket.pollWait(epfd, 200, 8);
+    let t1: Int = unsafe {
+        rnx_clock_monotonic_nanos()
+    };
+    let wallMs: Int = (t1 - t0) / 1000000;
+    assert(events.length() == 0, "timeout yields 0 events, got " + events.length().toString());
+    assert(wallMs >= 150 && wallMs <= 900, "wall ~200ms (bounded), got " + wallMs.toString());
+    RtPollPocket.pollClose(epfd);
+    unsafe {
+        close(r);
+        close(w);
+    }
+}
+
+test fn pollModDisableEnable(): Void {
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let epfd = RtPollPocket.pollCreate();
+    assert(epfd > 0, "poll create");
+    assert(RtPollPocket.pollAddFd(epfd, r, 1, 100) == 1, "add EPOLLIN");
+    let buf: Int = unsafe {
+        malloc(4)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(buf).write(89);
+    }
+    let wn: Int = unsafe {
+        write(w, buf, 1)
+    };
+    assert(wn == 1, "peer write");
+    // Disable EPOLLIN (mask 0): the pending byte is no longer watched.
+    assert(RtPollPocket.pollModFd(epfd, r, 0, 100) == 1, "mod disable");
+    let evOff = RtPollPocket.pollWait(epfd, 100, 8);
+    assert(evOff.length() == 0, "disabled mask yields 0 events, got " + evOff.length().toString());
+    // Re-enable EPOLLIN: level-triggered re-fires the still-pending data.
+    assert(RtPollPocket.pollModFd(epfd, r, 1, 100) == 1, "mod enable");
+    let evOn = RtPollPocket.pollWait(epfd, 1000, 8);
+    assert(evOn.length() == 2, "re-enabled fires EPOLLIN, got " + evOn.length().toString());
+    assert(evOn[0] == 100, "token 100, got " + evOn[0].toString());
+    assert((evOn[1] & 1) != 0, "EPOLLIN set");
+    unsafe {
+        free(buf);
+    }
+    RtPollPocket.pollClose(epfd);
+    unsafe {
+        close(r);
+        close(w);
+    }
+}
+
+test fn pollDelFd(): Void {
+    let p1 = epSocketPair();
+    let p2 = epSocketPair();
+    let r1 = p1[0];
+    let w1 = p1[1];
+    let r2 = p2[0];
+    let w2 = p2[1];
+    let epfd = RtPollPocket.pollCreate();
+    assert(epfd > 0, "poll create");
+    assert(RtPollPocket.pollAddFd(epfd, r1, 1, 200) == 1, "add r1 token 200");
+    assert(RtPollPocket.pollAddFd(epfd, r2, 1, 300) == 1, "add r2 token 300");
+    assert(RtPollPocket.pollDelFd(epfd, r1, 200) == 1, "del r1");
+    let buf: Int = unsafe {
+        malloc(4)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(buf).write(90);
+    }
+    let a: Int = unsafe {
+        write(w1, buf, 1)
+    };
+    let b: Int = unsafe {
+        write(w2, buf, 1)
+    };
+    assert(a == 1 && b == 1, "both peers wrote");
+    let events = RtPollPocket.pollWait(epfd, 1000, 8);
+    let saw200 = false;
+    let saw300 = false;
+    let i = 0;
+    while i < events.length() {
+        if events[i] == 200 {
+            saw200 = true;
+        }
+        if events[i] == 300 {
+            saw300 = true;
+        }
+        i = i + 2;
+    }
+    assert(!saw200, "deleted token 200 absent");
+    assert(saw300, "token 300 fires");
+    unsafe {
+        free(buf);
+    }
+    RtPollPocket.pollClose(epfd);
+    unsafe {
+        close(r1);
+        close(w1);
+        close(r2);
+        close(w2);
+    }
+}
+
+test fn pollCloseThenWait(): Void {
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let epfd = RtPollPocket.pollCreate();
+    assert(epfd > 0, "poll create");
+    assert(RtPollPocket.pollAddFd(epfd, r, 1, 600) == 1, "add");
+    assert(RtPollPocket.pollClose(epfd) == 1, "close poll fd");
+    // Waiting on the closed poll fd fails as an Err (empty result), not a crash.
+    let events = RtPollPocket.pollWait(epfd, 100, 8);
+    assert(events.length() == 0, "closed poll fd yields 0 events, got " + events.length().toString());
+    assert(RtPollPocket.lastErrorCode() != 0, "lastError set (EBADF), code=" + RtPollPocket.lastErrorCode().toString());
+    unsafe {
+        close(r);
+        close(w);
+    }
+}
+
+fn pollRegA(): Int {
+    let epfd: Int = AtomicInt.byId(518000120).get();
+    let i = 0;
+    while i < 50 {
+        let fd: Int = unsafe {
+            socket(2, 1, 0)
+        };
+        RtPollPocket.pollAddFd(epfd, fd, 4, i);
+        i = i + 1;
+    }
+    return i;
+}
+
+fn pollRegB(): Int {
+    let epfd: Int = AtomicInt.byId(518000120).get();
+    let i = 50;
+    while i < 100 {
+        let fd: Int = unsafe {
+            socket(2, 1, 0)
+        };
+        RtPollPocket.pollAddFd(epfd, fd, 4, i);
+        i = i + 1;
+    }
+    return i;
+}
+
+test fn pollConcurrentRegister100(): Void {
+    let epfd = RtPollPocket.pollCreate();
+    assert(epfd > 0, "poll create");
+    AtomicInt.byId(518000120).set(epfd);
+    let ta = Thread.spawn(pollRegA);
+    let tb = Thread.spawn(pollRegB);
+    let ja = ta.join();
+    let jb = tb.join();
+    assert(ja.isOk(), "thread A joined");
+    assert(jb.isOk(), "thread B joined");
+    // 100 fresh sockets are all EPOLLOUT-ready; epoll_ctl is thread-safe
+    // kernel-side, so the concurrent registrations all landed.
+    let events = RtPollPocket.pollWait(epfd, 2000, 128);
+    let count: Int = events.length() / 2;
+    assert(count == 100, "100 fds wait-visible, got " + count.toString());
+    RtPollPocket.pollClose(epfd);
+}

@@ -90,7 +90,14 @@ import {
     fn accept(fd: Int, addr: Int, addrlen: Int): Int,
     fn bind(fd: Int, addr: Int, addrlen: Int): Int,
     fn listen(fd: Int, backlog: Int): Int,
-    fn setsockopt(fd: Int, level: Int, optname: Int, optval: Int, optlen: Int): Int
+    fn setsockopt(fd: Int, level: Int, optname: Int, optval: Int, optlen: Int): Int,
+    fn socketpair(domain: Int, type: Int, protocol: Int, sv: Int): Int,
+    fn write(fd: Int, buf: Int, count: Int): Int,
+    fn read(fd: Int, buf: Int, count: Int): Int,
+    fn epoll_create1(flags: Int): Int,
+    fn epoll_ctl(epfd: Int, op: Int, fd: Int, event: Int): Int,
+    fn epoll_wait(epfd: Int, events: Int, maxEvents: Int, timeoutMs: Int): Int,
+    fn __errno_location(): Int
 } from native "c";
 
 export class ScanCarry {
@@ -32843,6 +32850,202 @@ export class RtTlsPocket {
         if rc != 1 {
             RtTlsPocket.recordErr();
             return 0;
+        }
+        return 1;
+    }
+}
+
+// ---- epoll poll-driver pocket (Part 18) ----
+//
+// rnx-native readiness core over the libc epoll decls, mirroring the substrate
+// reactor's observable contract (compiler/runtime/src/reactor.rs). The substrate
+// drives a mio::Registry (mio-over-epoll, level-triggered: mio maps Interest to
+// EPOLLIN/EPOLLOUT and never sets EPOLLET), a dedicated reactor thread loops on
+// registry.wait (epoll_wait), wakes it through a mio::Waker (an eventfd registered
+// at token 0), and completes ops through OpSlot::complete + a condvar. This pocket
+// exposes the raw readiness primitives over the same epoll surface.
+//
+// struct epoll_event is __EPOLL_PACKED on x86_64 Linux (sys/epoll.h): sizeof 12,
+// events u32 at offset 0, data u64 at offset 4 (confirmed by a sizeof/offsetof
+// probe on the VM). The token rides in data.u64, so no pocket-side token map is
+// needed: the caller's u64 token round-trips through epoll_data. epoll_ctl is
+// thread-safe kernel-side, so concurrent registration on one poll fd needs no
+// pocket lock. The substrate's single-poller invariant is substrate-internal (one
+// reactor thread owns the Registry); the pocket instead allows any number of poll
+// fds and documents the caller contract rather than enforcing one poller.
+//
+// Constants (sys/epoll.h): EPOLLIN 0x001, EPOLLOUT 0x004, EPOLLERR 0x008,
+// EPOLLHUP 0x010, EPOLLONESHOT 1<<30, EPOLLET 1<<31; EPOLL_CTL_ADD 1,
+// EPOLL_CTL_DEL 2, EPOLL_CTL_MOD 3. Level-triggered default matching the
+// substrate; EPOLLET is available per-add but not exercised (the substrate is LT).
+
+export class RtPollPocket {
+    // errno cell, namespaced away from the TLS (518000101-106) and hot-slot
+    // (518000001-3) cells.
+    static fn errCell(): AtomicInt {
+        return AtomicInt.byId(518000110);
+    }
+
+    static fn errno(): Int {
+        let loc: Int = unsafe {
+            __errno_location()
+        };
+        if loc == 0 {
+            return 0;
+        }
+        let e: Int = unsafe {
+            Pointer.fromAddress<Int>(loc).read()
+        };
+        return e;
+    }
+
+    static fn lastErrorCode(): Int {
+        return RtPollPocket.errCell().get();
+    }
+
+    static fn lastError(): String {
+        let code: Int = RtPollPocket.lastErrorCode();
+        if code == 0 {
+            return "";
+        }
+        return "epoll errno " + code.toString();
+    }
+
+    static fn recordErr(): Void {
+        RtPollPocket.errCell().set(RtPollPocket.errno());
+    }
+
+    // Create an epoll instance. epoll_create1(0) returns a fd >= 0, or -1 on
+    // failure. Returns the fd, or 0 on failure (lastError holds errno).
+    static fn pollCreate(): Int {
+        let fd: Int = unsafe {
+            epoll_create1(0)
+        };
+        if fd < 0 {
+            RtPollPocket.recordErr();
+            return 0;
+        }
+        return fd;
+    }
+
+    // Write a packed 12-byte epoll_event into buf (>= 12 bytes): events u32 at
+    // offset 0, data u64 (token) at offset 4. A u64 store at offset 0 lays events
+    // in bytes 0-3 (zero-extending into 4-7), then the u64 store at offset 4 lays
+    // the full token in bytes 4-11.
+    static fn putEvent(buf: Int, events: Int, token: Int): Void {
+        unsafe {
+            Pointer.fromAddress<Int>(buf).write(events);
+            Pointer.fromAddress<Int>(buf + 4).write(token);
+        }
+    }
+
+    // epoll_ctl on the poll fd. op: 1 ADD, 2 DEL, 3 MOD. The fd carries tokenId
+    // as its epoll_data u64. Returns 1 on success, 0 on failure (lastError errno).
+    static fn ctlFd(epfd: Int, op: Int, fd: Int, events: Int, tokenId: Int): Int {
+        if epfd <= 0 || fd < 0 {
+            RtPollPocket.recordErr();
+            return 0;
+        }
+        let buf: Int = unsafe {
+            malloc(16)
+        };
+        if buf == 0 {
+            RtPollPocket.recordErr();
+            return 0;
+        }
+        RtPollPocket.putEvent(buf, events, tokenId);
+        let rc: Int = unsafe {
+            epoll_ctl(epfd, op, fd, buf)
+        };
+        unsafe {
+            free(buf);
+        }
+        if rc != 0 {
+            RtPollPocket.recordErr();
+            return 0;
+        }
+        return 1;
+    }
+
+    static fn pollAddFd(epfd: Int, fd: Int, events: Int, tokenId: Int): Int {
+        return RtPollPocket.ctlFd(epfd, 1, fd, events, tokenId);
+    }
+
+    static fn pollModFd(epfd: Int, fd: Int, events: Int, tokenId: Int): Int {
+        return RtPollPocket.ctlFd(epfd, 3, fd, events, tokenId);
+    }
+
+    static fn pollDelFd(epfd: Int, fd: Int, tokenId: Int): Int {
+        return RtPollPocket.ctlFd(epfd, 2, fd, 0, tokenId);
+    }
+
+    // Wait up to timeoutMs for readiness, decoding at most maxEvents events.
+    // Returns a flat Array<Int> of (token, eventMask) pairs: [t0, m0, t1, m1,
+    // ...]; length / 2 is the count. Empty on timeout (epoll_wait returns 0) or
+    // error (epoll_wait returns -1, lastError errno). A signal interrupting the
+    // wait (EINTR, errno 4) is retried up to eight times so a bounded timeout is
+    // not cut short by a stray signal. The decode loop is bounded by maxEvents.
+    static fn pollWait(epfd: Int, timeoutMs: Int, maxEvents: Int): Array<Int> {
+        let out: Array<Int> = [];
+        if epfd <= 0 || maxEvents <= 0 {
+            return out;
+        }
+        let buf: Int = unsafe {
+            malloc(maxEvents * 12)
+        };
+        if buf == 0 {
+            RtPollPocket.recordErr();
+            return out;
+        }
+        let n: Int = 0;
+        let attempts: Int = 0;
+        while attempts < 8 {
+            n = unsafe {
+                epoll_wait(epfd, buf, maxEvents, timeoutMs)
+            };
+            if n >= 0 {
+                break;
+            }
+            if RtPollPocket.errno() != 4 {
+                break;
+            }
+            attempts = attempts + 1;
+        }
+        if n < 0 {
+            RtPollPocket.recordErr();
+            unsafe {
+                free(buf);
+            }
+            return out;
+        }
+        let i: Int = 0;
+        while i < n && i < maxEvents {
+            let base: Int = buf + i * 12;
+            let rawEvents: Int = unsafe {
+                Pointer.fromAddress<Int>(base).read()
+            };
+            let mask: Int = rawEvents & 0xFFFFFFFF;
+            let token: Int = unsafe {
+                Pointer.fromAddress<Int>(base + 4).read()
+            };
+            out.push(token);
+            out.push(mask);
+            i = i + 1;
+        }
+        unsafe {
+            free(buf);
+        }
+        return out;
+    }
+
+    // Close the poll fd. Returns 1 on success, 0 on failure (lastError errno).
+    static fn pollClose(epfd: Int): Int {
+        if epfd <= 0 {
+            RtPollPocket.recordErr();
+            return 0;
+        }
+        unsafe {
+            close(epfd);
         }
         return 1;
     }

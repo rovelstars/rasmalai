@@ -16836,3 +16836,97 @@ check fails cross-compiling the `winnow` dependency, also pre-existing.
 Reactor follow-up unchanged: the session fd + WANT_READ/WANT_WRITE kinds still map
 onto the `__rnx_reactor_bind_tls_*` contract. The SNI trampoline is now a real
 substrate shim, so a reactor-driven server can install it the same way.
+
+## epoll poll-driver pocket (landed, Part 18, first slice)
+
+`RtPollPocket` is the rnx-native readiness core over the libc epoll decls, the
+first slice of the no-Rust endgame for the reactor substrate. The substrate poll
+driver today is permanent Rust (`compiler/runtime/src/reactor.rs`): a dedicated
+reactor thread owns a `mio::Registry` (mio-over-epoll) for life, fds/queues/
+token_map/OpSlots are Rust-locked, and the TLS collapse binds there. This pocket
+mirrors the substrate's observable contract over raw epoll.
+
+### Substrate contract (surveyed)
+
+| Aspect | Substrate (reactor.rs) | RtPollPocket |
+| --- | --- | --- |
+| Poller | `mio::Registry` (mio-over-epoll: epoll_create1/ctl/wait) | raw libc epoll decls |
+| Trigger | level-triggered (mio maps Interest to EPOLLIN/EPOLLOUT, never sets EPOLLET) | level-triggered default; EPOLLET available per-add, not exercised |
+| Wait | reactor thread loops on `registry.wait` (epoll_wait) | `pollWait(epfd, timeoutMs, maxEvents)` = one bounded epoll_wait |
+| Wake | `mio::Waker` = an eventfd registered at token 0 | none needed for the readiness core (wait blocks directly) |
+| Token | `TokenIndex` maps mio::Token (u32) <-> handle i64, with recycling | caller u64 token rides in `epoll_data.u64`, round-trips; no pocket-side map |
+| Completion | `OpSlot::complete(result)` + condvar, task woken | follow-up: OpSlot dispatch maps token -> task |
+| Cross-thread register | `registry.register` from any thread (mio serializes; epoll_ctl is kernel thread-safe) | `epoll_ctl` thread-safe kernel-side; no pocket lock |
+| Single-poller | substrate-internal invariant (one reactor thread owns the Registry) | pocket allows any number of poll fds; caller contract documented instead |
+
+Deltas stated honestly: the substrate's single-poller invariant is substrate-internal
+(one thread owns the Registry lock for life); the pocket imposes no such invariant
+— the kernel allows many epoll fds and concurrent `epoll_ctl`, so the pocket
+documents the caller contract rather than enforcing one poller. The substrate's
+eventfd waker exists to wake its blocking `registry.wait` from other threads; the
+pocket's `pollWait` is a direct blocking call, so no waker is needed for the
+readiness core (a reactor follow-up would add the eventfd wake).
+
+### Struct layout evidence
+
+`struct epoll_event` is `__EPOLL_PACKED` on x86_64 Linux (`sys/epoll.h`):
+`{ uint32_t events; epoll_data_t data; }`. A sizeof/offsetof probe on the VM
+confirms `sizeof = 12`, `events` at offset 0, `data.u64` at offset 4 (no 8-byte
+padding). `putEvent` lays a u64 at offset 0 (events zero-extends into bytes 0-3,
+zeros into 4-7) then a u64 at offset 4 (the full token in bytes 4-11). `pollWait`
+decodes each event at stride 12: mask = low 32 bits of the u64 at `i*12`, token =
+the u64 at `i*12 + 4`.
+
+Constants (`sys/epoll.h`): EPOLLIN 0x001, EPOLLOUT 0x004, EPOLLERR 0x008,
+EPOLLHUP 0x010, EPOLLONESHOT 1<<30, EPOLLET 1<<31; EPOLL_CTL_ADD 1,
+EPOLL_CTL_DEL 2, EPOLL_CTL_MOD 3. `epoll_wait` chosen over `epoll_pwait` (the
+substrate's mio uses plain epoll_wait; pwait's signal-mask path is not needed —
+a stray EINTR is retried up to eight times inside `pollWait` so a bounded timeout
+is not cut short).
+
+### API
+
+- `pollCreate() -> Int` — epoll_create1(0); fd, or 0 on failure (lastError errno).
+- `pollAddFd(epfd, fd, events, tokenId)` / `pollModFd(...)` / `pollDelFd(...)` —
+  epoll_ctl ADD(1)/MOD(3)/DEL(2); 1 on success, 0 on failure.
+- `pollWait(epfd, timeoutMs, maxEvents) -> Array<Int>` — flat (token, mask) pairs
+  `[t0, m0, t1, m1, ...]`; empty on timeout or error (lastError errno). Bounded:
+  maxEvents caps the decode loop; EINTR retried up to eight times.
+- `pollClose(epfd)` — close; 1 on success, 0 on failure.
+
+Error reporting uses errno via `__errno_location` (cell 518000110, namespaced away
+from the TLS and hot-slot cells); `lastError()` returns "epoll errno N".
+
+### Proofs (`tests/epoll_pocket.rnx`)
+
+| Test | Scenario | Result |
+| --- | --- | --- |
+| `pollReadReady` | socketpair read-end EPOLLIN, peer writes a byte; wait(1000) returns token 4242 + EPOLLIN | PASS |
+| `pollWriteReady` | write-end EPOLLOUT on an empty socket; wait returns token 777 + EPOLLOUT | PASS |
+| `pollTimeoutEmpty` | registered fd, no activity; wait(200) returns 0 events, wall measured ~200ms (150..900ms bound) | PASS |
+| `pollModDisableEnable` | mod mask 0 disables EPOLLIN (pending byte not watched, 0 events); mod back re-fires it level-triggered | PASS |
+| `pollDelFd` | del one fd; wait fires only the other token (200 absent, 300 present) | PASS |
+| `pollCloseThenWait` | close the poll fd; wait fails as an Err (empty, lastError EBADF), not a crash | PASS |
+| `pollConcurrentRegister100` | 100 fds registered from two threads on one poll fd (epoll_ctl kernel thread-safe); all 100 wait-visible | PASS |
+
+ET is not probed: the substrate is level-triggered (mio never sets EPOLLET), so the
+pocket aligns to LT and ET is named rather than exercised.
+
+Suite: 800 -> 807 (seven new tests), all green. tls filter 28/0 unchanged.
+
+Census: the new decls are rnx-side native-c (epoll/socketpair/write/read in libc,
+the mmap precedent), not substrate exports. host_exports.txt, the trampoline map,
+`RtForeignDecls` (io/clock cluster, count 15), and `RtSocketForeignDecls`
+(substrate rnx_net_*/rnx_dns_* cluster, count 20) are unchanged; the census tests
+pass without any pin update.
+
+Reactor integration (follow-up design only): an OpSlot completion would map a
+waited token to its task — the poll fd's epoll_data.u64 carries the token, the
+reactor loop decodes readiness, performs the op (accept/recv/send/TLS pump), and
+calls the task's OpSlot::complete(result), waking the task future. The pocket's
+`pollWait` replaces the substrate's `registry.wait` as the readiness source; the
+eventfd waker would wake a blocking `pollWait` from registering threads.
+
+Files changed: `compiler/selfhost/runtime/lib.rnx` (epoll decls + RtPollPocket),
+`compiler/selfhost/runtime/tests/epoll_pocket.rnx` (new), README. No Rust
+substrate edits, no reactor wiring.
