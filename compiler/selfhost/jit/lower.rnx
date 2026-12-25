@@ -20,11 +20,13 @@ import {
     termDump
 } from "../lir/dump";
 import {
+    StencilModule,
     StencilProgram,
-    StencilUse
+    StencilUse,
+    stencilSequenceSize
 } from "./patch";
 import { StencilOp } from "./stencils";
-import { __LiteralLayout } from "./literals";
+import { __LiteralLayout, __LiteralPool } from "./literals";
 
 export class StencilLowerError {
     let functionName: String;
@@ -42,18 +44,106 @@ export class StencilLowerError {
 
 // Accepts verified LIR with explicit ownership transitions and native symbol bindings.
 fn lowerStencilFunction(f: Function, module: Module, symbols: Map<String, Int>): Result<StencilProgram, StencilLowerError> {
-    let lower = new __StencilLower(f, module, symbols);
+    let lower = new __StencilLower(f, module, symbols, new __LiteralPool(), false);
     lower.run();
     if lower.errors.length() != 0 {
         return Result.Err(lower.errors[0]);
     }
-    return Result.Ok(new StencilProgram(lower.code, lower.literals.data));
+    return Result.Ok(new StencilProgram(lower.code, lower.literals.pool.data));
 }
 
 fn stencilFunctionIssues(f: Function, module: Module, symbols: Map<String, Int>): Array<StencilLowerError> {
-    let lower = new __StencilLower(f, module, symbols);
+    let lower = new __StencilLower(f, module, symbols, new __LiteralPool(), false);
     lower.run();
     return lower.errors;
+}
+
+// One page per module: every function is lowered independently, then laid out
+// sequentially with per-function entry offsets and a shared rodata pool.
+// Call.Fn targets are internal rel32 calls between those offsets; helpers are
+// never dispatched through the closure registry.
+fn lowerStencilModule(module: Module, symbols: Map<String, Int>): Result<StencilModule, StencilLowerError> {
+    if module.functions.length() == 0 {
+        return Result.Err(new StencilLowerError("<module>", -1, -1, "Module.Empty"));
+    }
+    let pool = new __LiteralPool();
+    let lowers: Array<__StencilLower> = [];
+    let errors: Array<StencilLowerError> = [];
+    let i = 0;
+    while i < module.functions.length() {
+        let lower = new __StencilLower(module.functions[i], module, symbols, pool, true);
+        lower.run();
+        let j = 0;
+        while j < lower.errors.length() {
+            errors.push(lower.errors[j]);
+            j = j + 1;
+        }
+        lowers.push(lower);
+        i = i + 1;
+    }
+    if errors.length() != 0 {
+        return Result.Err(errors[0]);
+    }
+    let fnSize: Array<Int> = [];
+    let fnInstrs: Array<Int> = [];
+    i = 0;
+    while i < lowers.length() {
+        fnSize.push(stencilSequenceSize(lowers[i].code));
+        fnInstrs.push(lowers[i].code.length());
+        i = i + 1;
+    }
+    let offsets: Array<Int> = [];
+    let bases: Array<Int> = [];
+    let fnOffset = 0;
+    let instrBase = 0;
+    i = 0;
+    while i < lowers.length() {
+        offsets.push(fnOffset);
+        bases.push(instrBase);
+        fnOffset = fnOffset + fnSize[i];
+        instrBase = instrBase + fnInstrs[i];
+        i = i + 1;
+    }
+    let code: Array<StencilUse> = [];
+    i = 0;
+    while i < lowers.length() {
+        let lower = lowers[i];
+        let j = 0;
+        while j < lower.code.length() {
+            let use = lower.code[j];
+            if use.op == StencilOp.Br || use.op == StencilOp.BrIfNotEqual {
+                use.operands[0] = bases[i] + use.operands[0];
+            }
+            if use.op == StencilOp.CallPage {
+                use.operands[0] = offsets[use.operands[0]];
+            }
+            j = j + 1;
+        }
+        let k = 0;
+        while k < lower.code.length() {
+            code.push(lower.code[k]);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return Result.Ok(new StencilModule(code, pool.data, offsets));
+}
+
+fn stencilModuleIssues(module: Module, symbols: Map<String, Int>): Array<StencilLowerError> {
+    let pool = new __LiteralPool();
+    let errors: Array<StencilLowerError> = [];
+    let i = 0;
+    while i < module.functions.length() {
+        let lower = new __StencilLower(module.functions[i], module, symbols, pool, true);
+        lower.run();
+        let j = 0;
+        while j < lower.errors.length() {
+            errors.push(lower.errors[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return errors;
 }
 
 fn __word(ty: LirType): Bool {
@@ -64,6 +154,18 @@ fn __word(ty: LirType): Bool {
         case.Pointer(_): return true;
         default: return false;
     }
+}
+
+// Word-shaped in the dispatch ABI: every invoke_many argument travels as a
+// raw u64, so strings, objects, arrays, genrefs and float bits all qualify.
+fn __wordShape(ty: LirType): Bool {
+    if __word(ty) || __float(ty) || __genref(ty) {
+        return true;
+    }
+    if lirTypeEq(ty, LirType.Str) || objNameOf(ty) != "" || __scalar_array(ty) {
+        return true;
+    }
+    return false;
 }
 
 fn __float(ty: LirType): Bool {
@@ -105,8 +207,9 @@ class __StencilLower {
     let jumps: Array<Int>;
     let frame: Int;
     let literals: __LiteralLayout;
+    let moduleMode: Bool;
 
-    init(f: Function, module: Module, symbols: Map<String, Int>) {
+    init(f: Function, module: Module, symbols: Map<String, Int>, pool: __LiteralPool, moduleMode: Bool) {
         this.f = f;
         this.module = module;
         this.symbols = symbols;
@@ -115,7 +218,8 @@ class __StencilLower {
         this.labels = [];
         this.jumps = [];
         this.frame = ((16 + f.locals.length() * 8 + 15) / 16) * 16 + 8;
-        this.literals = new __LiteralLayout();
+        this.literals = new __LiteralLayout(pool);
+        this.moduleMode = moduleMode;
     }
 
     fn emit(op: StencilOp, operands: Array<Int>): Void {
@@ -232,7 +336,9 @@ class __StencilLower {
             if !lirTypeEq(ty, LirType.Str) {
                 return "Const.StrType";
             }
-            this.emit(StencilOp.LiteralAddressRax, [this.literals.intern(text).offset]);
+            // Str locals hold header-shaped pointers like dynamic strings, so
+            // the corpus +32 payload skip works uniformly for literals.
+            this.emit(StencilOp.LiteralAddressHeaderRax, [this.literals.intern(text).offset]);
             this.store(dst);
             return "";
         }
@@ -267,17 +373,12 @@ class __StencilLower {
             if op != ArithOp.Add || kind != NumKind.Int || !lirTypeEq(this.local(lhs), LirType.Str) || !this.literals.isOffset(rhs) {
                 return "Arith.StringAddress";
             }
-            if this.literals.isFreshLiteral(lhs) {
-                // The slot already holds the payload address, so the LIR header skip is a copy.
-                this.load(lhs, 0);
-                this.store(dst);
-            } else {
-                // A dynamic Str local holds a heap header; add the header skip for real.
-                this.load(lhs, 0);
-                this.load(rhs, 1);
-                this.emit(StencilOp.AddRaxRcx, []);
-                this.store(dst);
-            }
+            // The Str local holds a header-shaped pointer; add the 32-byte
+            // header skip for real to reach the payload.
+            this.load(lhs, 0);
+            this.load(rhs, 1);
+            this.emit(StencilOp.AddRaxRcx, []);
+            this.store(dst);
             return "";
         }
         let name = "Arith." + arithOpText(op);
@@ -458,6 +559,57 @@ class __StencilLower {
         return "";
     }
 
+    fn internalCall(cd: CallData, callee: Int): String {
+        if callee < 0 || callee >= this.module.functions.length() {
+            return "Call.Fn.Index";
+        }
+        if !this.moduleMode && callee != 0 {
+            // A single-function page only contains function 0; a rel32 to any
+            // other function has no target in the image.
+            return "Call.Fn.External";
+        }
+        let target = this.module.functions[callee];
+        if cd.args.length() != target.params.length() || target.params.length() > 8 {
+            return "Call.Fn.Arity";
+        }
+        if lirTypeEq(target.ret, LirType.Void) {
+            if cd.dsts.length() != 0 {
+                return "Call.Fn.Return";
+            }
+        } else if cd.dsts.length() != 1 || !__wordShape(target.ret) || !__wordShape(this.local(cd.dsts[0])) {
+            return "Call.Fn.Return";
+        }
+        let regs: Array<Int> = [7, 6, 2, 1, 8, 9];
+        let gp = 0;
+        let i = 0;
+        while i < cd.args.length() {
+            let id = cd.args[i];
+            let argTy = this.local(id);
+            if lirTypeEq(argTy, LirType.Void) {
+                if !this.literals.isAddress(id) {
+                    return "Call.Fn.Argument";
+                }
+            } else if !__wordShape(argTy) || !__wordShape(target.locals[i]) {
+                return "Call.Fn.Argument";
+            }
+            if gp < regs.length() {
+                this.load(id, regs[gp]);
+            } else {
+                this.load(id, 0);
+                this.emit(StencilOp.StoreStackRax, [(gp - 6) * 8]);
+            }
+            gp = gp + 1;
+            i = i + 1;
+        }
+        // In module mode the operand is the callee function index; the module
+        // pass rewrites it to the callee's byte offset for the rel32 patch.
+        this.emit(StencilOp.CallPage, [callee]);
+        if cd.dsts.length() == 1 {
+            this.store(cd.dsts[0]);
+        }
+        return "";
+    }
+
     fn call(cd: CallData): String {
         if cd.err != null || cd.errSentinel >= 0 {
             return "Call.Error";
@@ -465,7 +617,7 @@ class __StencilLower {
         switch cd.target {
             case.Builtin(name): return this.builtin(cd, name);
             case.Foreign(lib, sym): return this.foreign(cd, lib, sym);
-            case.Fn(_): return "Call.Fn";
+            case.Fn(callee): return this.internalCall(cd, callee);
             case.Method(_, _): return "Call.Method";
             case.Dyn(_, _): return "Call.Dyn";
             case.Value(_): return "Call.Value";
@@ -477,7 +629,18 @@ class __StencilLower {
             case.Const(_, dst, lit): return this.literal(dst, lit);
             case.Copy(_, dst, src):
             let ty = this.local(src);
-            if !lirTypeEq(ty, this.local(dst)) || (!__word(ty) && !__float(ty) && !__genref(ty)) {
+            let dstTy = this.local(dst);
+            if lirTypeEq(ty, LirType.Void) {
+                // Address slots carry raw payload words; copying one into a
+                // word-shaped or Str home is a plain stack-slot mov.
+                if !this.literals.isAddress(src) || !(__wordShape(dstTy) || lirTypeEq(dstTy, LirType.Str)) {
+                    return "Copy.Type";
+                }
+                this.load(src, 0);
+                this.store(dst);
+                return "";
+            }
+            if !lirTypeEq(ty, dstTy) || !__wordShape(ty) {
                 return "Copy.Type";
             }
             this.load(src, 0);
@@ -551,7 +714,7 @@ class __StencilLower {
             if values.length() == 0 && lirTypeEq(this.f.ret, LirType.Void) {
                 this.emit(StencilOp.ConstI32, [0]);
             } else if values.length() == 1 && lirTypeEq(this.local(values[0]), this.f.ret) &&
-            (__word(this.f.ret) || __float(this.f.ret)) {
+            (__wordShape(this.f.ret) || lirTypeEq(this.f.ret, LirType.Null)) {
                 this.load(values[0], 0);
             } else {
                 return "Ret.Type";
@@ -576,8 +739,14 @@ class __StencilLower {
     }
 
     fn run(): Void {
-        if this.f.params.length() != 0 || this.f.sigParams.length() != 0 || this.f.methodSelf || this.f.isClosure {
+        if this.f.isClosure {
             this.error(-1, -1, "Function.Parameters");
+        }
+        if this.f.sigParams.length() != this.f.params.length() {
+            this.error(-1, -1, "Function.Parameters");
+        }
+        if this.f.params.length() > 8 {
+            this.error(-1, -1, "Function.ParamCount");
         }
         if this.f.throwsFlag || this.f.naked || this.f.targetFeatures.length() != 0 {
             this.error(-1, -1, "Function.Abi");
@@ -594,6 +763,7 @@ class __StencilLower {
             this.store(slot);
             slot = slot + 1;
         }
+        this.paramShim();
         let b = 0;
         while b < this.f.blocks.length() {
             this.labels.push(this.code.length());
@@ -622,6 +792,32 @@ class __StencilLower {
                 branch.operands[0] = this.labels[target];
             }
             i = i + 1;
+        }
+    }
+
+    // The dispatch ABI (closure_call in the substrate) transmutes the entry to
+    // fn(u64, ...) -> u64, so every parameter arrives in a GP register: the
+    // first six in rdi/rsi/rdx/rcx/r8/r9, parameters seven and eight on the
+    // incoming stack above the frame. Copy each into its zeroed local home.
+    fn paramShim(): Void {
+        let moves: Array<StencilOp> = [
+            StencilOp.MoveRdiRax,
+            StencilOp.MoveRsiRax,
+            StencilOp.MoveRdxRax,
+            StencilOp.MoveRcxRax,
+            StencilOp.MoveR8Rax,
+            StencilOp.MoveR9Rax];
+        let gp = 0;
+        let slot = 0;
+        while slot < this.f.params.length() {
+            if gp < 6 {
+                this.emit(moves[gp], []);
+            } else {
+                this.emit(StencilOp.LoadStackLow, [132, this.frame + 8 + (gp - 6) * 8]);
+            }
+            this.store(slot);
+            gp = gp + 1;
+            slot = slot + 1;
         }
     }
 }

@@ -41,13 +41,11 @@ class __LiteralSlot {
     }
 }
 
-class __LiteralLayout {
-    let slots: Array<__LiteralSlot>;
+class __LiteralPool {
     let entries: Map<String, __LiteralEntry>;
     let data: Array<Int>;
 
     init() {
-        this.slots = [];
         this.entries = new Map<String, __LiteralEntry>();
         this.data = [];
     }
@@ -67,6 +65,20 @@ class __LiteralLayout {
         }
         this.data.push(0);
         return entry;
+    }
+}
+
+class __LiteralLayout {
+    let slots: Array<__LiteralSlot>;
+    let pool: __LiteralPool;
+
+    init(pool: __LiteralPool) {
+        this.slots = [];
+        this.pool = pool;
+    }
+
+    fn intern(text: String): __LiteralEntry {
+        return this.pool.intern(text);
     }
 
     fn valid(id: Int): Bool {

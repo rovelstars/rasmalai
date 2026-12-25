@@ -1,0 +1,159 @@
+import { Map } from "@std/collections";
+import {
+    ArithOp,
+    Block,
+    CallData,
+    CallTarget,
+    CmpOp,
+    ConvertKind,
+    FloatKind,
+    Function,
+    Instr,
+    LirType,
+    Lit,
+    Module,
+    NumKind,
+    Terminator
+} from "../../lir/instr";
+import { Span } from "../../diagnostics/lib";
+import {
+    ExecStencilModulePage,
+    StencilProgram,
+    lowerStencilModule
+} from "../lib";
+import { __runtime_symbol } from "./call_cases";
+
+fn __fn(name: String, params: Array<LirType>, ret: LirType, locals: Array<LirType>, blocks: Array<Block>): Function {
+    return new Function(name, params, params, ret, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+fn moduleSymbols(execute: Bool): Map<String, Int> {
+    let symbols = new Map<String, Int>();
+    let names: Array<String> = ["rnx_alloc", "rnx_print_i64", "rnx_print_str", "rnx_retain", "rnx_release",
+        "rnx_array_new", "rnx_array_push", "rnx_array_get", "rnx_release_array",
+        "rnx_genref_create", "rnx_genref_get", "rnx_genref_invalidate"];
+    let i = 0;
+    while i < names.length() {
+        let addr = 1;
+        if execute {
+            addr = __runtime_symbol(names[i]);
+        }
+        symbols.set("runtime:" + names[i], addr);
+        i = i + 1;
+    }
+    return symbols;
+}
+
+fn runModuleFunction(module: Module, fnIndex: Int, args: Array<Int>, symbols: Map<String, Int>): Int {
+    let program = lowerStencilModule(module, symbols).unwrap();
+    let page = new ExecStencilModulePage(program.entries);
+    assert(page.installProgram(new StencilProgram(program.code, program.data)).isOk(), "install module page");
+    let value = unsafe {
+        page.call(fnIndex, args).unwrap()
+    };
+    assert(page.close().isOk(), "close module page");
+    return value;
+}
+
+// helper(x) = x + 7; Main calls it with 5. Exercises Call.Fn rel32 between
+// sequential function layouts and the parameter shim in the helper.
+fn helperModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let helper = __fn("helper", [i64], i64, [i64, i64], [
+        new Block([
+            Instr.Const(s, 1, Lit.Int(7)),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 1, 0, 1)], Terminator.Ret([1]))]);
+    let main = __fn("Main", [], i64, [i64, i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(5)),
+            Instr.Call(new CallData(s, [1], null, CallTarget.Fn(0), [0]))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(helper);
+    module.functions.push(main);
+    return module;
+}
+
+// add3(a,b,c) = a+b+c with three register parameters; sum8 exercises the
+// incoming stack arguments for parameters seven and eight.
+fn paramModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let add3 = __fn("add3", [i64, i64, i64], i64, [i64, i64, i64, i64], [
+        new Block([
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 0, 1),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 3, 2)], Terminator.Ret([3]))]);
+    let sum8 = __fn("sum8", [i64, i64, i64, i64, i64, i64, i64, i64], i64,
+        [i64, i64, i64, i64, i64, i64, i64, i64, i64, i64], [
+            new Block([
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 8, 0, 1),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 8, 8, 2),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 8, 8, 3),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 8, 8, 4),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 8, 8, 5),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 8, 8, 6),
+                Instr.Arith(s, ArithOp.Add, NumKind.Int, 8, 8, 7)], Terminator.Ret([8]))]);
+    let module = new Module();
+    module.functions.push(add3);
+    module.functions.push(sum8);
+    return module;
+}
+
+// greet(s) returns its Str parameter unchanged (header-shaped); Main prints
+// it through the +32 payload skip with a declared length.
+fn stringModule(): Module {
+    let s = Span(0, 0);
+    let greet = __fn("greet", [LirType.Str], LirType.Str, [LirType.Str], [
+        new Block([], Terminator.Ret([0]))]);
+    let main = __fn("Main", [], LirType.I64, [LirType.Str, LirType.I64, LirType.I64, LirType.I64, LirType.I64, LirType.I64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Str("hi")),
+            Instr.Call(new CallData(s, [1], null, CallTarget.Fn(0), [0])),
+            Instr.Const(s, 2, Lit.Int(32)),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 1, 2),
+            Instr.Const(s, 4, Lit.Int(2)),
+            Instr.Call(new CallData(s, [], null, CallTarget.Builtin("rnx_print_str"), [3, 4])),
+            Instr.Const(s, 5, Lit.Int(0))], Terminator.Ret([5]))]);
+    let module = new Module();
+    module.functions.push(greet);
+    module.functions.push(main);
+    return module;
+}
+
+// bits2int(f) truncates a float parameter carried as raw bits in a GP arg.
+fn floatModule(): Module {
+    let s = Span(0, 0);
+    let f64 = LirType.F64(FloatKind.Strict);
+    let bits2int = __fn("bits2int", [f64], LirType.I64, [f64, LirType.I64], [
+        new Block([
+            Instr.Convert(s, 1, 0, ConvertKind.FloatToInt)], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(bits2int);
+    return module;
+}
+
+// fact(n): n <= 0 -> 1, else n * fact(n-1). Self-call rel32 to the function's
+// own entry; Main invokes it with 5.
+fn recursionModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let fact = __fn("fact", [i64], i64, [i64, i64, i64, LirType.Bool, i64, i64], [
+        new Block([
+            Instr.Const(s, 1, Lit.Int(0)),
+            Instr.Cmp(s, CmpOp.LtEq, NumKind.Int, 3, 0, 1)], Terminator.BrIf(s, 3, 1, 2)),
+        new Block([
+            Instr.Const(s, 2, Lit.Int(1))], Terminator.Ret([2])),
+        new Block([
+            Instr.Const(s, 4, Lit.Int(1)),
+            Instr.Arith(s, ArithOp.Sub, NumKind.Int, 4, 0, 4),
+            Instr.Call(new CallData(s, [5], null, CallTarget.Fn(0), [4])),
+            Instr.Arith(s, ArithOp.Mul, NumKind.Int, 5, 0, 5)], Terminator.Ret([5]))]);
+    let main = __fn("Main", [], i64, [i64, i64], [
+        new Block([
+            Instr.Const(s, 0, Lit.Int(5)),
+            Instr.Call(new CallData(s, [1], null, CallTarget.Fn(0), [0]))], Terminator.Ret([1]))]);
+    let module = new Module();
+    module.functions.push(fact);
+    module.functions.push(main);
+    return module;
+}

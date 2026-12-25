@@ -53,7 +53,15 @@ export enum StencilOp {
     SetCmpRax,
     FloatToIntSaturating,
     MoveR10Rax,
-    LiteralAddressRax
+    LiteralAddressRax,
+    LiteralAddressHeaderRax,
+    MoveRdiRax,
+    MoveRsiRax,
+    MoveRdxRax,
+    MoveRcxRax,
+    MoveR8Rax,
+    MoveR9Rax,
+    CallPage
 }
 
 export enum PatchKind {
@@ -65,7 +73,8 @@ export enum PatchKind {
     CallAddress,
     StackRegister,
     SetCondition,
-    DataRelative
+    DataRelative,
+    PageCall
 }
 
 export class PatchField {
@@ -146,6 +155,17 @@ fn x64Stencil(op: StencilOp): Stencil {
         case.SetCmpRax: return new Stencil([0x0f, 0x94, 0xc0, 0x48, 0x0f, 0xb6, 0xc0], [new PatchField(1, 1, PatchKind.SetCondition)]);
         case.MoveR10Rax: return new Stencil([0x4c, 0x89, 0xd0], []);
         case.LiteralAddressRax: return new Stencil([0x48, 0x8d, 0x05, 0, 0, 0, 0], [new PatchField(3, 4, PatchKind.DataRelative)]);
+        // lea rax, [rip+disp32] then sub rax, 32: Str locals hold header-shaped
+        // pointers like dynamic strings, so the corpus +32 payload skip works
+        // uniformly for literals and call results.
+        case.LiteralAddressHeaderRax: return new Stencil([0x48, 0x8d, 0x05, 0, 0, 0, 0, 0x48, 0x83, 0xe8, 0x20], [new PatchField(3, 4, PatchKind.DataRelative)]);
+        case.MoveRdiRax: return new Stencil([0x48, 0x89, 0xf8], []);
+        case.MoveRsiRax: return new Stencil([0x48, 0x89, 0xf0], []);
+        case.MoveRdxRax: return new Stencil([0x48, 0x89, 0xd0], []);
+        case.MoveRcxRax: return new Stencil([0x48, 0x89, 0xc8], []);
+        case.MoveR8Rax: return new Stencil([0x4c, 0x89, 0xc0], []);
+        case.MoveR9Rax: return new Stencil([0x4c, 0x89, 0xc8], []);
+        case.CallPage: return new Stencil([0xe8, 0, 0, 0, 0], [new PatchField(1, 4, PatchKind.PageCall)]);
         case.FloatToIntSaturating:
         // CVTTSD2SI already yields i64::MIN on negative overflow. NaN and
         // positive overflow need separate paths to match LIR conversion.

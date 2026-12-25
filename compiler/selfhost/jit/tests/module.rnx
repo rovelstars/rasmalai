@@ -1,0 +1,74 @@
+import { OS } from "@std/os";
+import { StencilProgram, composeStencilProgramAt, lowerStencilModule } from "../lib";
+import {
+    floatModule,
+    helperModule,
+    moduleSymbols,
+    paramModule,
+    recursionModule,
+    runModuleFunction,
+    stringModule
+} from "./module_cases";
+
+test fn moduleDispatchesHelperWithParameters() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(helperModule(), 1, [], moduleSymbols(true)) == 12, "helper adds seven to five");
+}
+
+test fn paramShimReadsRegistersAndStackArguments() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    let symbols = moduleSymbols(true);
+    let params = paramModule();
+    assert(runModuleFunction(params, 0, [1, 2, 3], symbols) == 6, "three register parameters");
+    assert(runModuleFunction(params, 1, [1, 2, 3, 4, 5, 6, 7, 8], symbols) == 36, "six register and two stack parameters");
+}
+
+test fn moduleStringParameterRoundTripsThroughPrint() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(stringModule(), 1, [], moduleSymbols(true)) == 0, "greet module prints hi and returns zero");
+}
+
+test fn floatParameterArrivesAsRawBits() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    let bits = Float.fromBits(0x4033c00000000000).toBits();
+    assert(runModuleFunction(floatModule(), 0, [bits], moduleSymbols(true)) == 19, "truncate 19.75");
+}
+
+test fn moduleRecursionReturnsFactorial() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    let symbols = moduleSymbols(true);
+    let module = recursionModule();
+    assert(runModuleFunction(module, 0, [5], symbols) == 120, "fact 5 through the self call");
+    assert(runModuleFunction(module, 1, [], symbols) == 120, "fact 5 through Main");
+}
+
+test fn moduleLoweringIsDeterministic() {
+    let symbols = moduleSymbols(false);
+    let module = helperModule();
+    let first = lowerStencilModule(module, symbols).unwrap();
+    let second = lowerStencilModule(module, symbols).unwrap();
+    assert(first.entries.length() == second.entries.length(), "entry count");
+    let i = 0;
+    while i < first.entries.length() {
+        assert(first.entries[i] == second.entries[i], "entry offsets equal");
+        i = i + 1;
+    }
+    let a = composeStencilProgramAt(new StencilProgram(first.code, first.data), 0x1000).unwrap();
+    let b = composeStencilProgramAt(new StencilProgram(second.code, second.data), 0x9000).unwrap();
+    assert(a.length() == b.length(), "deterministic image size");
+    let j = 0;
+    while j < a.length() {
+        assert(a.readUInt8(j) == b.readUInt8(j), "RIP and rel32 displacements are base-independent");
+        j = j + 1;
+    }
+}

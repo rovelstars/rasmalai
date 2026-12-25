@@ -27,6 +27,20 @@ export class StencilProgram {
     }
 }
 
+// One page per module: functions laid out sequentially, entries holding each
+// function's byte offset, one shared rodata pool.
+export class StencilModule {
+    let code: Array<StencilUse>;
+    let data: Array<Int>;
+    let entries: Array<Int>;
+
+    init(code: Array<StencilUse>, data: Array<Int>, entries: Array<Int>) {
+        this.code = code;
+        this.data = data;
+        this.entries = entries;
+    }
+}
+
 fn __fits_signed(value: Int, width: Int): Bool {
     if width == 1 {
         return value >= -128 && value <= 127;
@@ -48,6 +62,7 @@ fn __valid_patch(field: PatchField, value: Int): Bool {
         case.StackRegister: return field.width == 1 && value >= 0x84 && value <= 0xbc && value % 8 == 4;
         case.SetCondition: return field.width == 1 && value >= 0x90 && value <= 0x9f;
         case.DataRelative: return field.width == 4 && __fits_signed(value, 4);
+        case.PageCall: return field.width == 4 && __fits_signed(value, 4);
     }
 }
 
@@ -186,6 +201,14 @@ fn composeStencilProgramAt(program: StencilProgram, base: Int): Result<ByteBuffe
                     return Result.Err("literal offset is outside stencil data");
                 }
                 value = dataStart + value - (offsets[i] + field.offset + field.width);
+                pass;
+                case.PageCall:
+                // Internal call: the target is a page offset, so the mapping
+                // base cancels out of the rel32 displacement.
+                value = value - (offsets[i] + field.offset + field.width);
+                if !__fits_signed(value, 4) {
+                    return Result.Err("internal call target is out of range");
+                }
                 pass;
             }
             resolved.push(value);

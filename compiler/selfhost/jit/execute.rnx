@@ -8,11 +8,65 @@ import {
     __rnx_exec_call0
 } from "../runtime/lib";
 import {
+    rnx_closure_register,
+    rnx_closure_new,
+    rnx_closure_invoke0,
+    rnx_closure_release
+} from "../runtime/lib";
+import {
     StencilUse,
     StencilProgram,
     composeStencilProgramAt,
     stencilProgramSize
 } from "./patch";
+
+// Dispatch through the substrate closure registry with plain u64 arguments:
+// a zero-capture-free box carrying the arguments as captures dispatches the
+// registered entry through invoke0, whose closure_call transmutes the entry
+// to fn(u64, ...) -> u64, so parameters arrive in GP registers. The
+// reservation gate (reserved and not retired) is replicated here because
+// RtExecPocket exposes only the zero-argument call0; lane B can fold this
+// into the pocket as callMany.
+fn __invokeMany(code: Int, fid: Int, args: Array<Int>): Int {
+    if code == 0 || fid <= 0 || args.length() > 8 {
+        return 0;
+    }
+    if !RtExecPocket.isReserved(fid) || RtExecPocket.isRetired(fid) {
+        return 0;
+    }
+    unsafe {
+        rnx_closure_register(fid, code);
+    }
+    let box: Int = unsafe {
+        rnx_closure_new(fid, args.length())
+    };
+    if box == 0 {
+        return 0;
+    }
+    // closure_new zero-fills the box; capture i lives at box + 24 + i*16 with
+    // a u32 tag and a u64 value at box + 32 + i*16. Tag 0 is not TAG_GENREF,
+    // so closure_args passes the value through untouched.
+    let i = 0;
+    while i < args.length() {
+        __putWord(box + 32 + i * 16, args[i]);
+        i = i + 1;
+    }
+    let result: Int = unsafe {
+        rnx_closure_invoke0(box)
+    };
+    unsafe {
+        rnx_closure_release(box);
+    }
+    return result;
+}
+
+fn __putWord(addr: Int, value: Int): Void {
+    let i = 0;
+    while i < 8 {
+        RtExecPocket.putByte(addr, i, (value >> (i * 8)) & 255);
+        i = i + 1;
+    }
+}
 
 export class ExecStencilPage {
     let __fid: Int;
@@ -100,6 +154,15 @@ export class ExecStencilPage {
         return Result.Ok(__rnx_exec_call0(this.__addr, this.__fid));
     }
 
+    // Dispatch with up to eight u64 arguments through invoke_many; the entry
+    // shim copies them into its parameter locals.
+    unsafe fn call(args: Array<Int>): Result<Int, String> {
+        if this.__addr == 0 {
+            return Result.Err("stencil page is not installed");
+        }
+        return Result.Ok(__invokeMany(this.__addr, this.__fid, args));
+    }
+
     fn close(): Result<Int, String> {
         if this.__addr == 0 {
             return Result.Err("stencil page is not installed");
@@ -117,5 +180,83 @@ fn __copy_bytes(addr: Int, bytes: ByteBuffer): Void {
     while i < size {
         RtExecPocket.putByte(addr, i, bytes.readUInt8(i));
         i = i + 1;
+    }
+}
+
+// One page per module: functions laid out sequentially, one reserved fid per
+// function, entries holding each function's byte offset. Internal Call.Fn
+// stays a rel32 inside the page; only the invoked entry goes through the
+// registry. close retires every function fid before unmapping.
+export class ExecStencilModulePage {
+    let __fids: Array<Int>;
+    let __entries: Array<Int>;
+    let __addr: Int;
+    let __size: Int;
+
+    init(entries: Array<Int>) {
+        this.__fids = [];
+        this.__entries = entries;
+        let i = 0;
+        while i < entries.length() {
+            this.__fids.push(RtExecPocket.reserveFid());
+            i = i + 1;
+        }
+        this.__addr = 0;
+        this.__size = 0;
+    }
+
+    fn installProgram(program: StencilProgram): Result<Int, String> {
+        if OS.platform() != "linux" || OS.arch() != "x86_64" {
+            return Result.Err("stencil execution requires Linux x86-64");
+        }
+        if this.__size != 0 {
+            return Result.Err("stencil module page is already installed");
+        }
+        if program.code.length() == 0 {
+            return Result.Err("empty stencil program");
+        }
+        let size = stencilProgramSize(program);
+        let addr = __rnx_exec_alloc_rw(size);
+        if addr == 0 {
+            return Result.Err("stencil page allocation failed");
+        }
+        switch composeStencilProgramAt(program, addr) {
+            case.Err(message):
+            __rnx_exec_free(addr, size);
+            return Result.Err(message);
+            case.Ok(bytes):
+            __copy_bytes(addr, bytes);
+            if __rnx_exec_protect(addr, size, RtExecPocket.protRead() | RtExecPocket.protExec()) != 0 {
+                __rnx_exec_free(addr, size);
+                return Result.Err("failed to seal stencil page");
+            }
+            this.__addr = addr;
+            this.__size = size;
+            return Result.Ok(size);
+        }
+    }
+
+    unsafe fn call(fnIndex: Int, args: Array<Int>): Result<Int, String> {
+        if this.__addr == 0 {
+            return Result.Err("stencil module page is not installed");
+        }
+        if fnIndex < 0 || fnIndex >= this.__fids.length() {
+            return Result.Err("no such module function");
+        }
+        return Result.Ok(__invokeMany(this.__addr + this.__entries[fnIndex], this.__fids[fnIndex], args));
+    }
+
+    fn close(): Result<Int, String> {
+        if this.__addr == 0 {
+            return Result.Err("stencil module page is not installed");
+        }
+        let i = 0;
+        while i < this.__fids.length() {
+            RtExecPocket.retireFid(this.__fids[i]);
+            i = i + 1;
+        }
+        __rnx_exec_free(this.__addr, this.__size);
+        this.__addr = 0;
+        return Result.Ok(this.__size);
     }
 }
