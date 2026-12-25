@@ -1556,6 +1556,7 @@ fn execute_negotiated(
         &mut conn,
         &Frame::Run {
             action: candidate.action.clone(),
+            test_job: None,
         },
         &[],
     ) {
@@ -2099,7 +2100,7 @@ mod tests {
                                     }
                                 }
                             }
-                            Frame::Run { action } => {
+                            Frame::Run { action, .. } => {
                                 *c_runs.lock().unwrap() += 1;
                                 let ack = Frame::RunAck {
                                     accepted: true,

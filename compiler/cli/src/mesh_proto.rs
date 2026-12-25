@@ -324,6 +324,62 @@ pub struct OutputFile {
     pub size: u64,
 }
 
+// Wire payload for one test shard, carried in `Frame::Run` after `action`.
+// Additive: `#[serde(default)]` lets new peers decode old Run heads, and
+// serde_json ignores the unknown field on old peers, so no version bump.
+// See REPORT-p2b1.md for the full design and compat verdicts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestJob {
+    // = Action.id; also the action_id on the Result.
+    pub job_id: u64,
+    // i of N.
+    pub shard_id: u32,
+    // N.
+    pub total_shards: u32,
+    // "hash:0/4" or "range:0/4".
+    pub partition: String,
+    // Frozen source snapshot digest.
+    pub snapshot_digest: String,
+    // sha256 of the frozen membership ("file::name\n" lines, sorted).
+    pub membership_digest: String,
+    // "file::name", frozen (file, name) sorted order.
+    pub membership: Vec<String>,
+    // "file::name" tests pinned to this shard (serial runs).
+    pub serial_pinned: Vec<String>,
+    // "per-unit-tmp" or "per-shard-tmp".
+    pub sandbox_policy: String,
+    // e.g. "ci".
+    pub profile: String,
+    // Test filter substring; "" means all tests.
+    pub filter: String,
+    // Forwarded env keys, already sanitized (no RNX_MESH_TOKEN / LTO).
+    pub env_allowlist: Vec<String>,
+    // Absolute-on-worker per-shard TMPDIR (S301-safe, outside `target`).
+    pub tmpdir_rel: String,
+    // REQ-MESH-04 footprint; 0 means unsized.
+    pub est_ram_mb: u64,
+    // REQ-MESH-04 footprint; 0 means unsized.
+    pub est_cpu_units: u32,
+    // REQ-MESH-04 footprint; 0 means unsized.
+    pub est_cost_ms: u64,
+}
+
+// `Result.status` tag for a shard completion (a String, so no enum break).
+pub const SHARD_STATUS: &str = "shard";
+// `OutputFile.rel_path` of the event-stream blob in a shard Result.
+pub const SHARD_EVENTS_REL_PATH: &str = "shard-events";
+// Placeholder RAM estimate when a shard has no history (matches shard.rnx).
+pub const DEFAULT_EST_RAM_MB: u64 = 512;
+// Placeholder per-test duration when a shard has no history (shard.rnx).
+pub const DEFAULT_EST_TEST_MS: u64 = 100;
+
+// Compact machine summary carried in `stderr_tail` for shard Results:
+// "pass=<n> fail=<n> skip=<n> flaky=<n>". Build Results keep the human
+// stderr tail instead.
+pub fn shard_result_summary(passed: u32, failed: u32, skipped: u32, flaky: u32) -> String {
+    format!("pass={passed} fail={failed} skip={skipped} flaky={flaky}")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Frame {
@@ -357,6 +413,10 @@ pub enum Frame {
     },
     Run {
         action: Action,
+        // Additive: omitted when None (build Runs stay byte-identical);
+        // defaults to None when absent (old Run heads decode on new peers).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_job: Option<TestJob>,
     },
     RunAck {
         accepted: bool,
@@ -795,5 +855,161 @@ mod tests {
         assert!(err.starts_with(MISSING_PACK_PREFIX), "{err}");
         assert!(err.contains("aarch64-unknown-linux-gnu"), "{err}");
         assert!(err.contains(&sysroot_pack_key("aarch64-unknown-linux-gnu", &digest)), "{err}");
+    }
+
+    fn sample_action() -> Action {
+        Action {
+            id: 7,
+            toolchain_digest: "ab".repeat(32),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            manifest: "manifest.json".to_string(),
+            entry_rel: "src/main.rnx".to_string(),
+            vendor_rel: Some("vendor".to_string()),
+            target_pkg: "app".to_string(),
+            files: vec![FileInput {
+                rel_path: "src/main.rnx".to_string(),
+                digest: "cd".repeat(32),
+            }],
+        }
+    }
+
+    fn sample_test_job() -> TestJob {
+        TestJob {
+            job_id: 7,
+            shard_id: 0,
+            total_shards: 4,
+            partition: "hash:0/4".to_string(),
+            snapshot_digest: "11".repeat(32),
+            membership_digest: "22".repeat(32),
+            membership: vec![
+                "tests/a.rnx::t1".to_string(),
+                "tests/a.rnx::t2".to_string(),
+                "tests/b.rnx::t1".to_string(),
+            ],
+            serial_pinned: vec!["tests/a.rnx::t1".to_string()],
+            sandbox_policy: "per-unit-tmp".to_string(),
+            profile: "ci".to_string(),
+            filter: String::new(),
+            env_allowlist: vec![
+                "CARGO_TARGET_DIR".to_string(),
+                "NO_COLOR".to_string(),
+                "RNX_VENDOR_DIR".to_string(),
+                "TMPDIR".to_string(),
+            ],
+            tmpdir_rel: "/home/aosp/distwork/tmp/mesh-0-1".to_string(),
+            est_ram_mb: 512,
+            est_cpu_units: 2,
+            est_cost_ms: 300,
+        }
+    }
+
+    #[test]
+    fn run_with_test_job_encodes_golden_bytes() {
+        let frame = Frame::Run {
+            action: sample_action(),
+            test_job: Some(sample_test_job()),
+        };
+        let text = serde_json::to_string(&frame).unwrap();
+        assert_eq!(
+            text,
+            r#"{"op":"run","action":{"id":7,"toolchain_digest":"abababababababababababababababababababababababababababababababab","target_triple":"x86_64-unknown-linux-gnu","manifest":"manifest.json","entry_rel":"src/main.rnx","vendor_rel":"vendor","target_pkg":"app","files":[{"rel_path":"src/main.rnx","digest":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}]},"test_job":{"job_id":7,"shard_id":0,"total_shards":4,"partition":"hash:0/4","snapshot_digest":"1111111111111111111111111111111111111111111111111111111111111111","membership_digest":"2222222222222222222222222222222222222222222222222222222222222222","membership":["tests/a.rnx::t1","tests/a.rnx::t2","tests/b.rnx::t1"],"serial_pinned":["tests/a.rnx::t1"],"sandbox_policy":"per-unit-tmp","profile":"ci","filter":"","env_allowlist":["CARGO_TARGET_DIR","NO_COLOR","RNX_VENDOR_DIR","TMPDIR"],"tmpdir_rel":"/home/aosp/distwork/tmp/mesh-0-1","est_ram_mb":512,"est_cpu_units":2,"est_cost_ms":300}}"#,
+            "test_job follows action, fields in declaration order"
+        );
+        let decoded: Frame = serde_json::from_str(&text).unwrap();
+        match decoded {
+            Frame::Run { action, test_job } => {
+                assert_eq!(action.id, 7);
+                let job = test_job.expect("test_job present");
+                assert_eq!(job.job_id, action.id, "job_id = Action.id");
+                assert_eq!(job.shard_id, 0);
+                assert_eq!(job.total_shards, 4);
+                assert_eq!(job.partition, "hash:0/4");
+                assert_eq!(job.membership.len(), 3);
+                assert_eq!(job.env_allowlist.len(), 4);
+            }
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_without_test_job_is_byte_identical_to_mesh1_golden() {
+        let frame = Frame::Run {
+            action: sample_action(),
+            test_job: None,
+        };
+        // Mesh1 golden HEAD|run: no test_job key at all.
+        assert_eq!(
+            serde_json::to_string(&frame).unwrap(),
+            r#"{"op":"run","action":{"id":7,"toolchain_digest":"abababababababababababababababababababababababababababababababab","target_triple":"x86_64-unknown-linux-gnu","manifest":"manifest.json","entry_rel":"src/main.rnx","vendor_rel":"vendor","target_pkg":"app","files":[{"rel_path":"src/main.rnx","digest":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}]}}"#,
+        );
+    }
+
+    #[test]
+    fn old_run_bytes_decode_with_new_code_as_no_test_job() {
+        let old = r#"{"op":"run","action":{"id":7,"toolchain_digest":"abababababababababababababababababababababababababababababababab","target_triple":"x86_64-unknown-linux-gnu","manifest":"manifest.json","entry_rel":"src/main.rnx","vendor_rel":"vendor","target_pkg":"app","files":[{"rel_path":"src/main.rnx","digest":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}]}}"#;
+        match serde_json::from_str::<Frame>(old).unwrap() {
+            Frame::Run { test_job, .. } => assert!(test_job.is_none(), "serde default -> None"),
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn old_peer_decodes_new_run_bytes_ignoring_test_job() {
+        let frame = Frame::Run {
+            action: sample_action(),
+            test_job: Some(sample_test_job()),
+        };
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&frame).unwrap()).unwrap();
+        assert!(value.get("test_job").is_some(), "new bytes carry test_job");
+        // serde_json ignores unknown fields by default (no deny_unknown_fields).
+        value.as_object_mut().unwrap().remove("test_job");
+        match serde_json::from_str::<Frame>(&serde_json::to_string(&value).unwrap()).unwrap() {
+            Frame::Run { test_job, .. } => assert!(test_job.is_none()),
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shard_result_encodes_golden_bytes() {
+        let frame = Frame::Result {
+            action_id: 7,
+            status: SHARD_STATUS.to_string(),
+            outputs: vec![OutputFile {
+                rel_path: SHARD_EVENTS_REL_PATH.to_string(),
+                chunks: vec!["ab".repeat(32)],
+                size: 4,
+            }],
+            duration_ms: 12,
+            stderr_tail: shard_result_summary(2, 1, 0, 1),
+        };
+        assert_eq!(
+            serde_json::to_string(&frame).unwrap(),
+            r#"{"op":"result","action_id":7,"status":"shard","outputs":[{"rel_path":"shard-events","chunks":["abababababababababababababababababababababababababababababababab"],"size":4}],"duration_ms":12,"stderr_tail":"pass=2 fail=1 skip=0 flaky=1"}"#,
+        );
+        match serde_json::from_str::<Frame>(&serde_json::to_string(&frame).unwrap()).unwrap() {
+            Frame::Result {
+                status, outputs, ..
+            } => {
+                assert_eq!(status, "shard");
+                assert_eq!(outputs.len(), 1);
+                assert_eq!(outputs[0].rel_path, "shard-events");
+            }
+            other => panic!("expected result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shard_result_summary_format() {
+        assert_eq!(
+            shard_result_summary(2, 1, 0, 1),
+            "pass=2 fail=1 skip=0 flaky=1"
+        );
+        assert_eq!(
+            shard_result_summary(0, 0, 0, 0),
+            "pass=0 fail=0 skip=0 flaky=0"
+        );
+        assert_eq!(DEFAULT_EST_RAM_MB, 512);
+        assert_eq!(DEFAULT_EST_TEST_MS, 100);
     }
 }

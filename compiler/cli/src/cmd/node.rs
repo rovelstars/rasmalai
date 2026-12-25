@@ -325,7 +325,7 @@ fn handle_conn(mut stream: Box<dyn ReadWrite>, shared: Arc<Shared>) {
                     }
                 }
             },
-            Frame::Run { action } => {
+            Frame::Run { action, .. } => {
                 if !shared.try_acquire_slot() {
                     let ack = Frame::RunAck {
                         accepted: false,

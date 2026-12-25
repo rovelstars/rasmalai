@@ -3,17 +3,22 @@ import {
     FileInput,
     Action,
     OutputFile,
+    TestJob,
     Beacon,
     ProbeQuery,
     PROTO_VERSION,
     DISCOVERY_PORT,
     MAX_FRAME_BYTES,
+    SHARD_STATUS,
+    SHARD_EVENTS_REL_PATH,
     encodeFrameHead,
     encodeFrame,
     decodeFrameHead,
     decodeFrameHeadOrThrow,
     decodeFrame,
     decodeFrameOrThrow,
+    testJobJson,
+    shardResultSummary,
     beaconJson,
     beaconFromJson,
     probeJson,
@@ -112,7 +117,7 @@ test fn frameGoldensMatchSerde() {
     assert(putAck == "\{\"op\":\"put_ack\",\"ok\":false,\"error\":\"disk full\",\"payload_len\":0}", "put_ack golden");
 
     let act = new Action(7, digestA(), "x86_64-unknown-linux-gnu", "manifest.json", "src/main.rnx", "vendor", "app", [new FileInput("src/main.rnx", "cd".repeat(32))]);
-    let run = textOf(encodeFrameHead(Frame.Run(act), 0));
+    let run = textOf(encodeFrameHead(Frame.Run(act, null), 0));
     let runWant = "\{\"op\":\"run\",\"action\":\{\"id\":7,\"toolchain_digest\":\"" + digestA() + "\",\"target_triple\":\"x86_64-unknown-linux-gnu\",\"manifest\":\"manifest.json\",\"entry_rel\":\"src/main.rnx\",\"vendor_rel\":\"vendor\",\"target_pkg\":\"app\",\"files\":[\{\"rel_path\":\"src/main.rnx\",\"digest\":\"" + "cd".repeat(32) + "\"}]},\"payload_len\":0}";
     assert(run == runWant, "run golden");
 
@@ -147,7 +152,7 @@ test fn frameRoundTripAllVariants() {
         Frame.PutAck(true, null),
         Frame.Get("ef".repeat(32)),
         Frame.GetAck("ef".repeat(32)),
-        Frame.Run(act),
+        Frame.Run(act, null),
         Frame.RunAck(false, "busy"),
         Frame.Result(7, "ok", [new OutputFile("out/app", [digestA()], 4)], 12, ""),
         Frame.Cancel(7),
@@ -189,8 +194,9 @@ test fn decodesHandWrittenFrames() {
     assert(runRes.isOk(), "hand-written run");
     let run = runRes.unwrap();
     switch run.frame {
-        case.Run(action):
+        case.Run(action, testJob):
         assert(action.id == 9 && action.vendorRel == null && action.files.length() == 0, "hand-written run fields");
+        assert(testJob == null, "hand-written run has no test_job");
         pass;
         default:
         assert(false, "run variant");
@@ -287,4 +293,62 @@ test fn probeRoundTrip() {
     assert(back.isOk(), "probe decode");
     let p = back.unwrap();
     assert(p.probe == 3 && p.nonce == "nonce-abc", "probe fields");
+}
+
+fn sampleAction(): Action {
+    return new Action(7, digestA(), "x86_64-unknown-linux-gnu", "manifest.json", "src/main.rnx", "vendor", "app", [new FileInput("src/main.rnx", "cd".repeat(32))]);
+}
+
+fn sampleTestJob(): TestJob {
+    return new TestJob(7, 0, 4, "hash:0/4", "11".repeat(32), "22".repeat(32), ["tests/a.rnx::t1", "tests/a.rnx::t2", "tests/b.rnx::t1"], ["tests/a.rnx::t1"], "per-unit-tmp", "ci", "", ["CARGO_TARGET_DIR", "NO_COLOR", "RNX_VENDOR_DIR", "TMPDIR"], "/home/aosp/distwork/tmp/mesh-0-1", 512, 2, 300);
+}
+
+fn actionGolden(): String {
+    return "\{\"id\":7,\"toolchain_digest\":\"" + digestA() + "\",\"target_triple\":\"x86_64-unknown-linux-gnu\",\"manifest\":\"manifest.json\",\"entry_rel\":\"src/main.rnx\",\"vendor_rel\":\"vendor\",\"target_pkg\":\"app\",\"files\":[\{\"rel_path\":\"src/main.rnx\",\"digest\":\"" + "cd".repeat(32) + "\"}]}";
+}
+
+test fn runWithTestJobGoldenMatchesRust() {
+    let run = textOf(encodeFrameHead(Frame.Run(sampleAction(), sampleTestJob()), 0));
+    let want = "\{\"op\":\"run\",\"action\":" + actionGolden() + ",\"test_job\":\{\"job_id\":7,\"shard_id\":0,\"total_shards\":4,\"partition\":\"hash:0/4\",\"snapshot_digest\":\"" + "11".repeat(32) + "\",\"membership_digest\":\"" + "22".repeat(32) + "\",\"membership\":[\"tests/a.rnx::t1\",\"tests/a.rnx::t2\",\"tests/b.rnx::t1\"],\"serial_pinned\":[\"tests/a.rnx::t1\"],\"sandbox_policy\":\"per-unit-tmp\",\"profile\":\"ci\",\"filter\":\"\",\"env_allowlist\":[\"CARGO_TARGET_DIR\",\"NO_COLOR\",\"RNX_VENDOR_DIR\",\"TMPDIR\"],\"tmpdir_rel\":\"/home/aosp/distwork/tmp/mesh-0-1\",\"est_ram_mb\":512,\"est_cpu_units\":2,\"est_cost_ms\":300},\"payload_len\":0}";
+    assert(run == want, "run with test_job golden");
+
+    let decoded = decodeFrameHead(run);
+    assert(decoded.isOk(), "run with test_job decodes");
+    switch decoded.unwrap().frame {
+        case.Run(action, testJob):
+        assert(action.id == 7 && testJob != null, "decoded run carries test_job");
+        let job = testJob as TestJob;
+        assert(job.jobId == 7 && job.shardId == 0 && job.totalShards == 4, "decoded job head fields");
+        assert(job.partition == "hash:0/4" && job.membership.length() == 3, "decoded job membership");
+        assert(job.serialPinned.length() == 1 && job.envAllowlist.length() == 4, "decoded job lists");
+        assert(job.estRamMb == 512 && job.estCpuUnits == 2 && job.estCostMs == 300, "decoded job est fields");
+        pass;
+        default:
+        assert(false, "decoded run variant");
+    }
+}
+
+test fn runWithoutTestJobMatchesMesh1Golden() {
+    let run = textOf(encodeFrameHead(Frame.Run(sampleAction(), null), 0));
+    assert(run == "\{\"op\":\"run\",\"action\":" + actionGolden() + ",\"payload_len\":0}", "build run head unchanged");
+    assert(SHARD_STATUS == "shard", "shard status tag");
+    assert(SHARD_EVENTS_REL_PATH == "shard-events", "shard events rel path");
+}
+
+test fn shardResultGoldenMatchesRust() {
+    assert(shardResultSummary(2, 1, 0, 1) == "pass=2 fail=1 skip=0 flaky=1", "summary format");
+    assert(shardResultSummary(0, 0, 0, 0) == "pass=0 fail=0 skip=0 flaky=0", "summary zeros");
+    let frame = Frame.Result(7, SHARD_STATUS, [new OutputFile(SHARD_EVENTS_REL_PATH, [digestA()], 4)], 12, shardResultSummary(2, 1, 0, 1));
+    let head = textOf(encodeFrameHead(frame, 0));
+    assert(head == "\{\"op\":\"result\",\"action_id\":7,\"status\":\"shard\",\"outputs\":[\{\"rel_path\":\"shard-events\",\"chunks\":[\"" + digestA() + "\"],\"size\":4}],\"duration_ms\":12,\"stderr_tail\":\"pass=2 fail=1 skip=0 flaky=1\",\"payload_len\":0}", "shard result golden");
+    let decoded = decodeFrameHead(head);
+    assert(decoded.isOk(), "shard result decodes");
+    switch decoded.unwrap().frame {
+        case.Result(actionId, status, outputs, durationMs, stderrTail):
+        assert(actionId == 7 && status == "shard" && outputs.length() == 1 && durationMs == 12, "decoded shard result fields");
+        assert(outputs[0].relPath == "shard-events" && stderrTail == "pass=2 fail=1 skip=0 flaky=1", "decoded shard result payload");
+        pass;
+        default:
+        assert(false, "decoded result variant");
+    }
 }

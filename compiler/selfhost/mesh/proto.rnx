@@ -5,6 +5,10 @@ import { ByteBuffer } from "@std/bytes";
 export const PROTO_VERSION: Int = 1;
 export const DISCOVERY_PORT: Int = 49711;
 export const MAX_FRAME_BYTES: Int = 268435456;
+// `Result.status` tag for a shard completion (a String, no enum break).
+export const SHARD_STATUS: String = "shard";
+// `OutputFile.relPath` of the event-stream blob in a shard Result.
+export const SHARD_EVENTS_REL_PATH: String = "shard-events";
 
 export class FileInput {
     let relPath: String;
@@ -50,6 +54,48 @@ export class OutputFile {
     }
 }
 
+// Wire payload for one test shard, carried in `Frame.Run` after `action`.
+// Additive: `#[serde(default)]` lets new peers decode old Run heads, and
+// serde_json ignores the unknown field on old peers, so no version bump.
+// Mirrors `mesh_proto.rs` TestJob field for field, in declaration order.
+export class TestJob {
+    let jobId: Int;
+    let shardId: Int;
+    let totalShards: Int;
+    let partition: String;
+    let snapshotDigest: String;
+    let membershipDigest: String;
+    let membership: Array<String>;
+    let serialPinned: Array<String>;
+    let sandboxPolicy: String;
+    let profile: String;
+    let filter: String;
+    let envAllowlist: Array<String>;
+    let tmpdirRel: String;
+    let estRamMb: Int;
+    let estCpuUnits: Int;
+    let estCostMs: Int;
+
+    init(jobId: Int, shardId: Int, totalShards: Int, partition: String, snapshotDigest: String, membershipDigest: String, membership: Array<String>, serialPinned: Array<String>, sandboxPolicy: String, profile: String, filter: String, envAllowlist: Array<String>, tmpdirRel: String, estRamMb: Int, estCpuUnits: Int, estCostMs: Int) {
+        this.jobId = jobId;
+        this.shardId = shardId;
+        this.totalShards = totalShards;
+        this.partition = partition;
+        this.snapshotDigest = snapshotDigest;
+        this.membershipDigest = membershipDigest;
+        this.membership = membership;
+        this.serialPinned = serialPinned;
+        this.sandboxPolicy = sandboxPolicy;
+        this.profile = profile;
+        this.filter = filter;
+        this.envAllowlist = envAllowlist;
+        this.tmpdirRel = tmpdirRel;
+        this.estRamMb = estRamMb;
+        this.estCpuUnits = estCpuUnits;
+        this.estCostMs = estCostMs;
+    }
+}
+
 export enum Frame {
     Hello(String?),
     HelloAck(String, String, Int, String),
@@ -59,7 +105,7 @@ export enum Frame {
     PutAck(Bool, String?),
     Get(String),
     GetAck(String),
-    Run(Action),
+    Run(Action, TestJob?),
     RunAck(Bool, String?),
     Result(Int, String, Array<OutputFile>, Int, String),
     Cancel(Int),
@@ -162,6 +208,33 @@ fn actionJson(action: Action): String {
     return out + "}";
 }
 
+fn testJobJson(job: TestJob): String {
+    let out = "\{\"job_id\":" + jsonInt(job.jobId);
+    out = out + ",\"shard_id\":" + jsonInt(job.shardId);
+    out = out + ",\"total_shards\":" + jsonInt(job.totalShards);
+    out = out + ",\"partition\":" + jsonQuote(job.partition);
+    out = out + ",\"snapshot_digest\":" + jsonQuote(job.snapshotDigest);
+    out = out + ",\"membership_digest\":" + jsonQuote(job.membershipDigest);
+    out = out + ",\"membership\":" + jsonStrList(job.membership);
+    out = out + ",\"serial_pinned\":" + jsonStrList(job.serialPinned);
+    out = out + ",\"sandbox_policy\":" + jsonQuote(job.sandboxPolicy);
+    out = out + ",\"profile\":" + jsonQuote(job.profile);
+    out = out + ",\"filter\":" + jsonQuote(job.filter);
+    out = out + ",\"env_allowlist\":" + jsonStrList(job.envAllowlist);
+    out = out + ",\"tmpdir_rel\":" + jsonQuote(job.tmpdirRel);
+    out = out + ",\"est_ram_mb\":" + jsonInt(job.estRamMb);
+    out = out + ",\"est_cpu_units\":" + jsonInt(job.estCpuUnits);
+    out = out + ",\"est_cost_ms\":" + jsonInt(job.estCostMs);
+    return out + "}";
+}
+
+// Compact machine summary carried in `stderr_tail` for shard Results:
+// "pass=<n> fail=<n> skip=<n> flaky=<n>". Build Results keep the human
+// stderr tail instead.
+fn shardResultSummary(passed: Int, failed: Int, skipped: Int, flaky: Int): String {
+    return "pass=" + jsonInt(passed) + " fail=" + jsonInt(failed) + " skip=" + jsonInt(skipped) + " flaky=" + jsonInt(flaky);
+}
+
 fn outputListJson(items: Array<OutputFile>): String {
     let out = "[";
     let i = 0;
@@ -193,8 +266,12 @@ fn frameBody(frame: Frame): String {
         return "\"op\":\"get\",\"digest\":" + jsonQuote(digest);
         case.GetAck(digest):
         return "\"op\":\"get_ack\",\"digest\":" + jsonQuote(digest);
-        case.Run(action):
-        return "\"op\":\"run\",\"action\":" + actionJson(action);
+        case.Run(action, testJob):
+        let out = "\"op\":\"run\",\"action\":" + actionJson(action);
+        if testJob != null {
+            out = out + ",\"test_job\":" + testJobJson(testJob as TestJob);
+        }
+        return out;
         case.RunAck(accepted, reason):
         return "\"op\":\"run_ack\",\"accepted\":" + jsonBool(accepted) + ",\"reason\":" + jsonOptStr(reason);
         case.Result(actionId, status, outputs, durationMs, stderrTail):
@@ -407,6 +484,26 @@ fn outputListFromMap(m: Map<String, Any>): Array < OutputFile > throws {
     return out;
 }
 
+fn testJobFromMap(m: Map<String, Any>): TestJob throws {
+    return new TestJob(
+        requireInt(m, "job_id"),
+        requireInt(m, "shard_id"),
+        requireInt(m, "total_shards"),
+        requireStr(m, "partition"),
+        requireStr(m, "snapshot_digest"),
+        requireStr(m, "membership_digest"),
+        requireStrList(m, "membership"),
+        requireStrList(m, "serial_pinned"),
+        requireStr(m, "sandbox_policy"),
+        requireStr(m, "profile"),
+        requireStr(m, "filter"),
+        requireStrList(m, "env_allowlist"),
+        requireStr(m, "tmpdir_rel"),
+        requireInt(m, "est_ram_mb"),
+        requireInt(m, "est_cpu_units"),
+        requireInt(m, "est_cost_ms"));
+}
+
 fn frameFromMap(m: Map<String, Any>): Frame throws {
     let op = requireStr(m, "op");
     if op == "hello" {
@@ -434,7 +531,11 @@ fn frameFromMap(m: Map<String, Any>): Frame throws {
         return Frame.GetAck(requireStr(m, "digest"));
     }
     if op == "run" {
-        return Frame.Run(actionFromMap(m));
+        let job: TestJob? = null;
+        if m.has("test_job") {
+            job = testJobFromMap(requireObject(m, "test_job"));
+        }
+        return Frame.Run(actionFromMap(m), job);
     }
     if op == "run_ack" {
         return Frame.RunAck(requireBool(m, "accepted"), optionalFieldStr(m, "reason"));
