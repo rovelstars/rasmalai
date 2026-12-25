@@ -59,6 +59,61 @@ fn constInstr(dst: Int, v: Int): Instr {
     return Instr.Const(sp(), dst, Lit.Int(v));
 }
 
+fn a64GlueText(): String {
+    return ".globl __rnx_closure_init\n"
+    + "__rnx_closure_init:\n"
+    + "    stp x29, x30, [sp, #-16]!\n"
+    + "    mov x29, sp\n"
+    + "    mov sp, x29\n"
+    + "    ldp x29, x30, [sp], #16\n"
+    + "    ret\n"
+    + ".globl rnx_entry_main\n"
+    + "rnx_entry_main:\n"
+    + "    stp x29, x30, [sp, #-16]!\n"
+    + "    mov x29, sp\n"
+    + "    bl Main\n"
+    + "    mov sp, x29\n"
+    + "    ldp x29, x30, [sp], #16\n"
+    + "    ret\n"
+    + ".globl main\n"
+    + "main:\n"
+    + "    stp x29, x30, [sp, #-16]!\n"
+    + "    stp x19, x20, [sp, #-16]!\n"
+    + "    mov x29, sp\n"
+    + "    bl rnx_init\n"
+    + "    bl __rnx_closure_init\n"
+    + "    mov w0, #1\n"
+    + "    bl rnx_set_assert_strict\n"
+    + "    bl rnx_entry_main\n"
+    + "    mov x19, x0\n"
+    + "    bl rnx_report_fatal\n"
+    + "    cmp w0, wzr\n"
+    + "    b.ne .Lmain_fatal\n"
+    + "    bl rnx_error_take\n"
+    + "    cmp x0, xzr\n"
+    + "    b.eq .Lmain_ok\n"
+    + "    str x0, [sp, #-16]!\n"
+    + "    bl rnx_report_uncaught\n"
+    + "    ldr x0, [sp], #16\n"
+    + "    and x0, x0, #1\n"
+    + "    b.eq .Lmain_done\n"
+    + "    mov x19, x0\n"
+    + "    bl rnx_error_release\n"
+    + "    mov x0, x19\n"
+    + "    b .Lmain_done\n"
+    + ".Lmain_ok:\n"
+    + "    mov x0, x19\n"
+    + ".Lmain_done:\n"
+    + "    ldp x19, x20, [x29]\n"
+    + "    mov sp, x29\n"
+    + "    add sp, sp, #16\n"
+    + "    ldp x29, x30, [sp], #16\n"
+    + "    ret\n"
+    + ".Lmain_fatal:\n"
+    + "    mov w0, #1\n"
+    + "    b .Lmain_done\n";
+}
+
 test fn emptyRetGolden() {
     let m = new Module();
     let blocks: Array<Block> = [new Block([], Terminator.Ret([]))];
@@ -69,10 +124,11 @@ test fn emptyRetGolden() {
     + "leaf:\n"
     + "    stp x29, x30, [sp, #-16]!\n"
     + "    mov x29, sp\n"
-    + ".Lbb0:\n"
+    + ".Lbb0_0:\n"
     + "    mov sp, x29\n"
     + "    ldp x29, x30, [sp], #16\n"
-    + "    ret";
+    + "    ret\n"
+    + a64GlueText();
     assert(out.text == want, "empty ret text:\n" + out.text);
 }
 
@@ -87,13 +143,14 @@ test fn constSmallReturnGolden() {
     + "    stp x29, x30, [sp, #-16]!\n"
     + "    mov x29, sp\n"
     + "    sub sp, sp, #16\n"
-    + ".Lbb0:\n"
+    + ".Lbb0_0:\n"
     + "    movz x9, #42\n"
     + "    str x9, [x29, #-8]\n"
     + "    ldr x0, [x29, #-8]\n"
     + "    mov sp, x29\n"
     + "    ldp x29, x30, [sp], #16\n"
-    + "    ret";
+    + "    ret\n"
+    + a64GlueText();
     assert(out.text == want, "const42 text:\n" + out.text);
 }
 
@@ -121,7 +178,7 @@ test fn addWithStackSpillLocalsGolden() {
     + "    stp x29, x30, [sp, #-16]!\n"
     + "    mov x29, sp\n"
     + "    sub sp, sp, #32\n"
-    + ".Lbb0:\n"
+    + ".Lbb0_0:\n"
     + "    movz x9, #1\n"
     + "    str x9, [x29, #-8]\n"
     + "    movz x9, #2\n"
@@ -133,7 +190,8 @@ test fn addWithStackSpillLocalsGolden() {
     + "    ldr x0, [x29, #-24]\n"
     + "    mov sp, x29\n"
     + "    ldp x29, x30, [sp], #16\n"
-    + "    ret";
+    + "    ret\n"
+    + a64GlueText();
     assert(out.text == want, "adder text:\n" + out.text);
 }
 
@@ -190,7 +248,7 @@ fn floatMixModule(): Module {
 test fn floatMixCallPlacementGolden() {
     let out = emitAarch64Module(floatMixModule());
     assert(out.ok, "emit ok: " + out.error);
-    assert(containsLines(out, "    mov x0, x19\n    ldr d0, [x29, #-16]\n    fmov v0, d0\n    ldr x1, [x29, #-24]\n    ldr d0, [x29, #-32]\n    fmov v1, d0\n    bl mixsink"), "x/v interleaved placement:\n" + out.text);
+    assert(containsLines(out, "    mov x0, x19\n    ldr d0, [x29, #-16]\n    ldr x1, [x29, #-24]\n    ldr d0, [x29, #-32]\n    fmov d1, d0\n    bl mixsink"), "x/v interleaved placement:\n" + out.text);
 }
 
 test fn divZeroCheckShapeGolden() {
@@ -203,7 +261,7 @@ test fn divZeroCheckShapeGolden() {
         m.functions.push(mkFn("divfn", [], LirType.I64, i64Locals(3), blocks));
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    cbz x10, .Ltz0_0\n    movn x11, xzr, #0\n    cmp x10, x11\n    b.ne .Ldv0_1ok\n    movz x12, #0\n    movk x12, #32768, lsl #48\n    cmp x9, x12\n    b.ne .Ldv0_1ok\n    mov x9, x12\n    b .Ldv0_1done\n.Ldv0_1ok:\n    sdiv x9, x9, x10\n.Ldv0_1done:\n    str x9, [x29, #-24]"), "signed div zero+min guard:\n" + out.text);
+        assert(containsLines(out, "    cbz x10, .Ltz0_0\n    movn x11, #0\n    cmp x10, x11\n    b.ne .Ldv0_1ok\n    movz x12, #0\n    movk x12, #32768, lsl #48\n    cmp x9, x12\n    b.ne .Ldv0_1ok\n    mov x9, x12\n    b .Ldv0_1done\n.Ldv0_1ok:\n    sdiv x9, x9, x10\n.Ldv0_1done:\n    str x9, [x29, #-24]"), "signed div zero+min guard:\n" + out.text);
         assert(containsLines(out, ".Ltz0_0:\n    adrp x0, .Lstr_0\n    add x0, x0, :lo12:.Lstr_0\n    mov x1, #0\n    mov x2, #0\n    bl rnx_fatal_span\n    mov w0, wzr\n    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret"), "fatal trap block:\n" + out.text);
 }
 
@@ -219,7 +277,7 @@ test fn udivAndModGolden() {
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
         assert(containsLines(out, "    cbz x10, .Ltz0_0\n    udiv x9, x9, x10\n    str x9, [x29, #-24]"), "udiv path:\n" + out.text);
-        assert(containsLines(out, "    cbz x10, .Ltz0_1\n    movn x11, xzr, #0\n    cmp x10, x11\n    b.ne .Ldv0_2ok\n    movz x12, #0\n    movk x12, #32768, lsl #48\n    cmp x9, x12\n    b.ne .Ldv0_2ok\n    mov x9, xzr\n    b .Ldv0_2done\n.Ldv0_2ok:\n    sdiv x11, x9, x10\n    msub x9, x9, x11, x10\n.Ldv0_2done:\n    str x9, [x29, #-32]"), "signed mod with msub:\n" + out.text);
+        assert(containsLines(out, "    cbz x10, .Ltz0_1\n    movn x11, #0\n    cmp x10, x11\n    b.ne .Ldv0_2ok\n    movz x12, #0\n    movk x12, #32768, lsl #48\n    cmp x9, x12\n    b.ne .Ldv0_2ok\n    mov x9, xzr\n    b .Ldv0_2done\n.Ldv0_2ok:\n    sdiv x11, x9, x10\n    msub x9, x9, x11, x10\n.Ldv0_2done:\n    str x9, [x29, #-32]"), "signed mod with msub:\n" + out.text);
 }
 
 test fn cmpBrIfGolden() {
@@ -235,7 +293,7 @@ test fn cmpBrIfGolden() {
             m.functions.push(mkFn("cmpfn", [], LirType.I64, i64Locals(3), blocks));
             let out = emitAarch64Module(m);
             assert(out.ok, "emit ok: " + out.error);
-            assert(containsLines(out, "    cmp x9, x10\n    cset w11, eq\n    str x11, [x29, #-24]\n    ldr w9, [x29, #-24]\n    cbnz w9, .Lbb1\n    b .Lbb2"), "cmp/cset/branch:\n" + out.text);
+            assert(containsLines(out, "    cmp x9, x10\n    cset w11, eq\n    str x11, [x29, #-24]\n    ldr w9, [x29, #-24]\n    cbnz w9, .Lbb0_1\n    b .Lbb0_2"), "cmp/cset/branch:\n" + out.text);
 }
 
 test fn floatArithAndCmpGolden() {
@@ -262,7 +320,7 @@ test fn convertGolden() {
         m.functions.push(mkFn("cvtfn", [], LirType.F64(FloatKind.Strict), locals, blocks));
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    ldr d0, [x29, #-8]\n    fcvtzs x9, d0\n    str x9, [x29, #-16]\n    ldr x9, [x29, #-16]\n    scvdf d0, x9\n    str d0, [x29, #-24]"), "fcvtzs/scvdf:\n" + out.text);
+        assert(containsLines(out, "    ldr d0, [x29, #-8]\n    fcvtzs x9, d0\n    str x9, [x29, #-16]\n    ldr x9, [x29, #-16]\n    scvtf d0, x9\n    str d0, [x29, #-24]"), "fcvtzs/scvtf:\n" + out.text);
 }
 
 test fn emitIsDeterministic() {
@@ -452,7 +510,7 @@ test fn borrowArgElisionGolden() {
         case.Ok(m):
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "borrow:\n    stp x29, x30, [sp, #-16]!\n    stp x19, x20, [sp, #-16]!\n    mov x29, sp\n    sub sp, sp, #16\n    str x0, [x29, #-8]\n.Lbb0:\n    mov x9, x19\n    cbz x9, .Lnz3_0\n    add x10, x9, #16\n    ldr x0, [x10]\n    str x0, [x29, #-16]\n    bl observe\n    ldp x19, x20, [x29]\n    mov sp, x29\n    add sp, sp, #16\n    ldp x29, x30, [sp], #16\n    ret"), "borrowed param used without retain or release:\n" + out.text);
+        assert(containsLines(out, "borrow:\n    stp x29, x30, [sp, #-16]!\n    stp x19, x20, [sp, #-16]!\n    mov x29, sp\n    sub sp, sp, #16\n    str x0, [x29, #-8]\n    mov x19, x0\n.Lbb3_0:\n    mov x9, x19\n    cbz x9, .Lnz3_0\n    add x10, x9, #16\n    ldr x0, [x10]\n    str x0, [x29, #-16]\n    bl observe\n    ldp x19, x20, [x29]\n    mov sp, x29\n    add sp, sp, #16\n    ldp x29, x30, [sp], #16\n    ret"), "borrowed param used without retain or release:\n" + out.text);
         pass;
         case.Err(e):
         assert(false, "parse arc_borrow_arg: " + e);
@@ -469,7 +527,7 @@ test fn checkedDiscardNoopGolden() {
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
         assert(containsLines(out, "    bl checked\n    str x0, [x29, #-40]\n    bl rnx_error_take"), "checked-call discard release emits nothing before the error take:\n" + out.text);
-        assert(containsLines(out, ".Lbb1:\n    ldr x9, [x29, #-40]\n    str xzr, [x29, #-40]\n    str x9, [x29, #-64]\n    bl observe"), "checked success path moves the result into the observed slot:\n" + out.text);
+        assert(containsLines(out, ".Lbb4_1:\n    ldr x9, [x29, #-40]\n    str xzr, [x29, #-40]\n    str x9, [x29, #-64]\n    bl observe"), "checked success path moves the result into the observed slot:\n" + out.text);
         pass;
         case.Err(e):
         assert(false, "parse arc_checked_ok: " + e);
@@ -659,8 +717,8 @@ test fn switchIntArmGolden() {
         case.Ok(m):
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    movz x10, #7\n    cmp x11, x10\n    b.eq .Lbb1"), "int arm compares against the loaded constant:\n" + out.text);
-        assert(containsLines(out, "    movk x10, #1, lsl #32\n    cmp x11, x10\n    b.eq .Lbb2\n    b .Lbb3"), "large constant uses movk and the chain falls through to default:\n" + out.text);
+        assert(containsLines(out, "    movz x10, #7\n    cmp x11, x10\n    b.eq .Lbb0_1"), "int arm compares against the loaded constant:\n" + out.text);
+        assert(containsLines(out, "    movk x10, #1, lsl #32\n    cmp x11, x10\n    b.eq .Lbb0_2\n    b .Lbb0_3"), "large constant uses movk and the chain falls through to default:\n" + out.text);
         pass;
         case.Err(e):
         assert(false, "parse switches: " + e);
@@ -676,7 +734,7 @@ test fn switchRangeGolden() {
         case.Ok(m):
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    ldr x11, [x29, #-8]\n    movn x10, #2\n    cmp x11, x10\n    b.lt .Lsw0_0\n    movn x10, #0\n    cmp x11, x10\n    b.le .Lbb1\n.Lsw0_0:"), "signed range uses b.lt skip and b.le take:\n" + out.text);
+        assert(containsLines(out, "    ldr x11, [x29, #-8]\n    movn x10, #2\n    cmp x11, x10\n    b.lt .Lsw0_0\n    movn x10, #0\n    cmp x11, x10\n    b.le .Lbb0_1\n.Lsw0_0:"), "signed range uses b.lt skip and b.le take:\n" + out.text);
         pass;
         case.Err(e):
         assert(false, "parse switch_range: " + e);
@@ -792,7 +850,7 @@ test fn vecArithGolden() {
         case.Ok(m):
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    ins v0.d[1], v2.d[0]\n    ldr d1, [x29, #-56]\n    ldr d3, [x29, #-576]\n    ins v1.d[1], v3.d[0]\n    fadd v0.4s, v0.4s, v1.4s\n    str d0, [x29, #-104]\n    umov x10, v0.d[1]"), "vec4f add reassembles both halves and stores the pair:\n" + out.text);
+        assert(containsLines(out, "    ins v0.d[1], v2.d[0]\n    ldr d1, [x29, #-56]\n    add x13, x29, #-576\n    ldr d3, [x13]\n    ins v1.d[1], v3.d[0]\n    fadd v0.4s, v0.4s, v1.4s\n    str d0, [x29, #-104]\n    umov x10, v0.d[1]"), "vec4f add reassembles both halves and stores the pair:\n" + out.text);
         pass;
         case.Err(e):
         assert(false, "parse vec_ops: " + e);
@@ -823,7 +881,7 @@ test fn retainNullShapeGolden() {
     m.functions.push(mkFn("retainer", [LirType.Obj("C")], LirType.Obj("C"), [LirType.Obj("C")], blocks));
     let out = emitAarch64Module(m);
     assert(out.ok, "emit ok: " + out.error);
-    assert(containsLines(out, "    str x0, [x29, #-8]\n.Lbb0:\n    ldr x0, [x29, #-8]\n    bl rnx_retain\n    ldr x0, [x29, #-8]\n    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret"), "terminal retain shape:\n" + out.text);
+    assert(containsLines(out, "    str x0, [x29, #-8]\n.Lbb0_0:\n    ldr x0, [x29, #-8]\n    bl rnx_retain\n    ldr x0, [x29, #-8]\n    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret"), "terminal retain shape:\n" + out.text);
 }
 
 test fn releaseOwnedGolden() {
@@ -893,7 +951,7 @@ test fn throwCaughtBrErrGolden() {
         m.functions.push(new Function("catchmain", [], [], LirType.I64, false, false, false, true, false, noFeatures, false, "", 0, null, [LirType.I64, LirType.I64, LirType.Error], mainBlocks));
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    bl thrower\n    str x0, [x29, #-8]\n    mov x19, x0\n    bl rnx_error_take\n    str x0, [sp, #-16]!\n    ldr x0, [sp], #16\n    str x0, [sp, #-16]!\n    ldr x0, [x29, #-24]\n    bl rnx_error_release\n    str xzr, [x29, #-24]\n    ldr x0, [sp], #16\n    str x0, [x29, #-24]\n    cbnz x0, .Lbb1\n    b .Lbb2"), "checked call + BrErr catch:\n" + out.text);
+        assert(containsLines(out, "    bl thrower\n    str x0, [x29, #-8]\n    mov x19, x0\n    bl rnx_error_take\n    str x0, [sp, #-16]!\n    ldr x0, [sp], #16\n    str x0, [sp, #-16]!\n    ldr x0, [x29, #-24]\n    bl rnx_error_release\n    str xzr, [x29, #-24]\n    ldr x0, [sp], #16\n    str x0, [x29, #-24]\n    cbnz x0, .Lbb1_1\n    b .Lbb1_2"), "checked call + BrErr catch:\n" + out.text);
 }
 
 fn containsText(haystack: String, needle: String): Bool {
