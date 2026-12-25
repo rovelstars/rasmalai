@@ -66,12 +66,55 @@ fn sandboxRoot(): String {
     return root;
 }
 
+fn resolveTool(envName: String, base: String): String {
+    let override = Env.get(envName);
+    if override != "" {
+        if fs.isFile(override) {
+            return override;
+        }
+    }
+    let names: Array<String> = [base, base + "-23", base + "-22", base + "-21", base + "-20", base + "-19", base + "-18"];
+    let dirs = Env.get("PATH").split(":");
+    let i = 0;
+    while i < dirs.length() {
+        let d = dirs[i];
+        if d == "" {
+            d = ".";
+        }
+        let j = 0;
+        while j < names.length() {
+            let cand = d + "/" + names[j];
+            if fs.isFile(cand) {
+                return cand;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let joined = "";
+    let k = 0;
+    while k < names.length() {
+        if k > 0 {
+            joined = joined + ", ";
+        }
+        joined = joined + names[k];
+        k = k + 1;
+    }
+    let hint = base + " not found: searched PATH dirs for " + joined;
+    if override != "" {
+        hint = hint + " (" + envName + "=" + override + " is not an existing file)";
+    }
+    hint = hint + "; install LLVM (apt install llvm or brew install llvm) or set " + envName + " to the " + base + " path";
+    assert(false, hint);
+    return "";
+}
+
 fn assemble(work: String, name: String, triple: String, asm: String) throws {
     let srcPath = work + "/" + name + ".s";
     let objPath = work + "/" + name + ".o";
     let w = fs.writeText(srcPath, asm, .Overwrite);
     assert(w.isOk(), "write asm " + name);
-    let mc = Process.run("llvm-mc", ["-triple", triple, "-filetype=obj", "-o", objPath, srcPath]);
+    let mc = Process.run(resolveTool("LLVM_MC", "llvm-mc"), ["-triple", triple, "-filetype=obj", "-o", objPath, srcPath]);
     assert(mc.exitCode == 0, "llvm-mc " + name + ": " + mc.stderrText());
     let r = fs.readBytes(objPath);
     assert(r.isOk(), "read obj " + name);
@@ -219,7 +262,7 @@ test fn x86ArchivePipelineMatchesOracle() throws {
     let work = sandboxRoot() + "/linker-macho-x86-arch";
     let start = assemble(work, "start", "x86_64-apple-darwin", START_X86);
     let foo = assemble(work, "foo", "x86_64-apple-darwin", FOO_X86);
-    let ar = Process.run("llvm-ar", ["rcs", work + "/libfoo.a", work + "/foo.o"]);
+    let ar = Process.run(resolveTool("LLVM_AR", "llvm-ar"), ["rcs", work + "/libfoo.a", work + "/foo.o"]);
     assert(ar.exitCode == 0, "llvm-ar: " + ar.stderrText());
     let lib = fs.readBytes(work + "/libfoo.a");
     assert(lib.isOk(), "read archive");
