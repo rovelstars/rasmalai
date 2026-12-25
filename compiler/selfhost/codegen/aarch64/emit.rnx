@@ -266,6 +266,11 @@ class A64Emitter {
     let frame: Int;
     let hasCall: Bool;
     let trapQueue: Array<String>;
+    let trapStrs: Array<Int>;
+    let trapStarts: Array<Int>;
+    let trapEnds: Array<Int>;
+    let curSpanStart: Int;
+    let curSpanEnd: Int;
     let objectDrops: Array<Int>;
     let strings: Array<String>;
     let errorBinds: Array<Int>;
@@ -297,6 +302,11 @@ class A64Emitter {
         this.frame = 0;
         this.hasCall = false;
         this.trapQueue = [];
+        this.trapStrs = [];
+        this.trapStarts = [];
+        this.trapEnds = [];
+        this.curSpanStart = 0;
+        this.curSpanEnd = 0;
         this.objectDrops = [];
         this.strings = [];
         this.errorBinds = [];
@@ -462,6 +472,9 @@ class A64Emitter {
             vi = vi + 1;
         }
         let raw = this.nlocals * 8 + stackBytes + vecExtra * 8;
+        if this.deferBodies.length() > 0 && vecExtra == 0 {
+            raw = raw + 8;
+        }
         this.frame = ((raw + 15) / 16) * 16;
     }
 
@@ -640,6 +653,9 @@ class A64Emitter {
         this.line(doneLabel + ":");
         this.storeGp(f, dst, "x9");
         this.trapQueue.push(tz);
+        this.trapStrs.push(this.strIdx("division by zero"));
+        this.trapStarts.push(this.curSpanStart);
+        this.trapEnds.push(this.curSpanEnd);
     }
 
     fn emitCmp(f: Function, op: CmpOp, kind: NumKind, dst: Int, lhs: Int, rhs: Int): Void {
@@ -1076,6 +1092,9 @@ class A64Emitter {
         let label = ".Lnz" + this.curFn.toString() + "_" + this.trapN.toString();
         this.trapN = this.trapN + 1;
         this.trapQueue.push(label);
+        this.trapStrs.push(this.strIdx(msg));
+        this.trapStarts.push(this.curSpanStart);
+        this.trapEnds.push(this.curSpanEnd);
         this.line("    cbz x9, " + label);
         return label;
     }
@@ -1161,6 +1180,9 @@ class A64Emitter {
         let label = ".Lnz" + this.curFn.toString() + "_" + this.trapN.toString();
         this.trapN = this.trapN + 1;
         this.trapQueue.push(label);
+        this.trapStrs.push(this.strIdx("vector lane out of range"));
+        this.trapStarts.push(this.curSpanStart);
+        this.trapEnds.push(this.curSpanEnd);
         this.loadGp(f, "x9", lane);
         this.line("    cmp x9, #4");
         this.line("    b.hs " + label);
@@ -1944,19 +1966,20 @@ class A64Emitter {
         this.deferRun = this.deferRun + 1;
         this.line(prefix + ":");
         this.line("    bl rnx_defer_len");
-        let bound = f.locals.length() + keep;
-        if bound < 4096 {
-            this.line("    mov w1, #" + bound.toString());
+        this.line("    ldr x1, [x29, #-" + ((f.locals.length() + 1) * 8).toString() + "]");
+        if keep < 4096 {
+            this.line("    add x1, x1, #" + keep.toString());
         } else {
-            let chunks = a64ImmChunks(bound);
-            this.line("    movz w1, #" + chunks[0].toString());
+            let chunks = a64ImmChunks(keep);
+            this.line("    movz x2, #" + chunks[0].toString());
             let ci = 1;
             while ci < 4 {
                 if chunks[ci] != 0 {
-                    this.line("    movk w1, #" + chunks[ci].toString() + ", lsl #" + (ci * 16).toString());
+                    this.line("    movk x2, #" + chunks[ci].toString() + ", lsl #" + (ci * 16).toString());
                 }
                 ci = ci + 1;
             }
+            this.line("    add x1, x1, x2");
         }
         this.line("    cmp x0, x1");
         this.line("    b.hi " + prefix + "_body");
@@ -4275,7 +4298,7 @@ class A64Emitter {
                                 anyCopies = true;
                             }
                             let param = src < f.params.length() && lirTypeTag(f.params[src]) == lirTypeTag(this.localTy(f, dst));
-                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || castBorrows[src] || this.ownsObjectLocal(src) || this.enumNewProducer(f, bi, ii, src) || this.genrefGetProducer(f, bi, ii, src) || (lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ)) {
+                            if plans[bi][ii] == ARC_NONE && (param || copies[src] || castBorrows[src] || this.ownsObjectLocal(src) || this.enumNewProducer(f, bi, ii, src) || this.genrefGetProducer(f, bi, ii, src) || this.arrayGetObjProducer(f, bi, ii, src)) {
                                 let site = this.objectCopySite(f, bi, ii, dst, true);
                                 if site >= 0 {
                                     let facts = this.arcFacts as ReleaseOldRes;
@@ -4403,7 +4426,7 @@ class A64Emitter {
                                         castMoves[dst] = true;
                                         anyCopies = true;
                                     }
-                                    if plans[bi][ii] == ARC_NONE && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ {
+                                    if plans[bi][ii] == ARC_NONE && lirTypeTag(this.localTy(f, dst)) == TAG_OBJ && lirTypeTag(this.localTy(f, src)) == TAG_OBJ && this.arrayGetObjProducer(f, bi, ii, src) {
                                         plans[bi][ii] = copies[dst]? ARC_OVERWRITE: ARC_MOVE;
                                         sources[src] = true;
                                         changed = changed || !copies[dst] || !castMoves[dst];
@@ -6642,7 +6665,9 @@ class A64Emitter {
             case.Convert(_, dst, src, kind):
             this.emitConvert(f, kind, dst, src);
             pass;
-            case.Arith(_, op, kind, dst, lhs, rhs):
+            case.Arith(span, op, kind, dst, lhs, rhs):
+            this.curSpanStart = span.start;
+            this.curSpanEnd = span.end;
             this.emitArith(f, op, kind, dst, lhs, rhs);
             pass;
             case.Cmp(_, op, kind, dst, lhs, rhs):
@@ -6711,7 +6736,9 @@ class A64Emitter {
             case.ArrayNew(_, dst, cap, elemSize):
             this.emitArrayNew(f, dst, cap, elemSize);
             pass;
-            case.ArrayPush(_, arr, value, elemSize):
+            case.ArrayPush(span, arr, value, elemSize):
+            this.curSpanStart = span.start;
+            this.curSpanEnd = span.end;
             if this.checkArrayElement(f, "ArrayPush", arr, value, elemSize) {
                 if this.isStringLocal(f, value) {
                     this.retainObjectLocal(f, value);
@@ -6734,7 +6761,9 @@ class A64Emitter {
             case.ArrayPop(_, dst, arr):
             this.fail("aarch64 emitter A2a: typed ArrayPop not in subset");
             pass;
-            case.ArrayLen(_, dst, arr):
+            case.ArrayLen(span, dst, arr):
+            this.curSpanStart = span.start;
+            this.curSpanEnd = span.end;
             if this.checkLocal(f, dst, "ArrayLen dst") && this.arrayElement(f, "ArrayLen", arr, this.arrayElemWidthA64(this.localTy(f, arr))) != null {
                 if lirTypeTag(this.localTy(f, dst)) != TAG_I64 {
                     this.a64Defer("ArrayLen", "R", "length destination must be Int");
@@ -6887,7 +6916,9 @@ class A64Emitter {
             case.RangeStep(_, dst, rangeLocal):
             this.fail("aarch64 emitter A2a: RangeStep not in scalar subset");
             pass;
-            case.GetField(_, dst, obj, field):
+            case.GetField(span, dst, obj, field):
+            this.curSpanStart = span.start;
+            this.curSpanEnd = span.end;
             this.emitGetField(f, dst, obj, field, arc);
             pass;
             case.GetFieldByName(_, dst, obj, fieldName):
@@ -6899,7 +6930,9 @@ class A64Emitter {
                 }
             }
             pass;
-            case.SetField(_, obj, field, value):
+            case.SetField(span, obj, field, value):
+            this.curSpanStart = span.start;
+            this.curSpanEnd = span.end;
             this.emitSetField(f, obj, field, value, arc);
             pass;
             case.SetFieldByName(_, obj, fieldName, value):
@@ -7075,7 +7108,9 @@ class A64Emitter {
             case.VecSplat(_, dst, kind, val):
             this.emitVecSplatA64(f, dst, kind, val);
             pass;
-            case.VecExtract(_, dst, vec, lane):
+            case.VecExtract(span, dst, vec, lane):
+            this.curSpanStart = span.start;
+            this.curSpanEnd = span.end;
             this.emitVecExtractA64(f, dst, vec, lane);
             pass;
             case.VecInsert(_, dst, vec, lane, val):
@@ -7200,7 +7235,7 @@ class A64Emitter {
                 }
                 this.line("    ldp x29, x30, [sp], #16");
                 this.line("    ret");
-                pass;
+                return;
             }
             let keepLocal = -1;
             if vals.length() == 1 {
@@ -7308,6 +7343,11 @@ class A64Emitter {
     fn emitFunction(f: Function): Void {
         this.objectDrops = [];
         this.errorBinds = [];
+        this.trapQueue = [];
+        this.trapStrs = [];
+        this.trapStarts = [];
+        this.trapEnds = [];
+        this.trapN = 0;
         this.deferBodies = [];
         this.deferChildren = [];
         this.deferId = 0;
@@ -7480,6 +7520,10 @@ class A64Emitter {
             }
             p = p + 1;
         }
+        if this.deferBodies.length() > 0 {
+            this.line("    bl rnx_defer_len");
+            this.line("    str x0, [x29, #-" + ((this.nlocals + 1) * 8).toString() + "]");
+        }
         let bi = 0;
         while bi < f.blocks.length() {
             this.line(".Lbb" + bi.toString() + ":");
@@ -7518,7 +7562,47 @@ class A64Emitter {
         let ti = 0;
         while ti < this.trapQueue.length() {
             this.line(this.trapQueue[ti] + ":");
-            this.line("    brk #0");
+            this.line("    adrp x0, .Lstr_" + this.trapStrs[ti].toString());
+            this.line("    add x0, x0, :lo12:.Lstr_" + this.trapStrs[ti].toString());
+            let st = this.trapStarts[ti];
+            if st < 4096 && st >= 0 {
+                this.line("    mov x1, #" + st.toString());
+            } else {
+                let schunks = a64ImmChunks(st);
+                this.line("    movz x1, #" + schunks[0].toString());
+                let sc = 1;
+                while sc < 4 {
+                    if schunks[sc] != 0 {
+                        this.line("    movk x1, #" + schunks[sc].toString() + ", lsl #" + (sc * 16).toString());
+                    }
+                    sc = sc + 1;
+                }
+            }
+            let en = this.trapEnds[ti];
+            if en < 4096 && en >= 0 {
+                this.line("    mov x2, #" + en.toString());
+            } else {
+                let echunks = a64ImmChunks(en);
+                this.line("    movz x2, #" + echunks[0].toString());
+                let ec = 1;
+                while ec < 4 {
+                    if echunks[ec] != 0 {
+                        this.line("    movk x2, #" + echunks[ec].toString() + ", lsl #" + (ec * 16).toString());
+                    }
+                    ec = ec + 1;
+                }
+            }
+            this.line("    bl rnx_fatal_span");
+            this.line("    mov w0, wzr");
+            if this.pin19 {
+                this.line("    ldp x19, x20, [x29]");
+                this.line("    mov sp, x29");
+                this.line("    add sp, sp, #16");
+            } else {
+                this.line("    mov sp, x29");
+            }
+            this.line("    ldp x29, x30, [sp], #16");
+            this.line("    ret");
             ti = ti + 1;
         }
     }

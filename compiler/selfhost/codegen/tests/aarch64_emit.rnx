@@ -204,7 +204,7 @@ test fn divZeroCheckShapeGolden() {
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
         assert(containsLines(out, "    cbz x10, .Ltz0_0\n    movn x11, xzr, #0\n    cmp x10, x11\n    b.ne .Ldv0_1ok\n    movz x12, #0\n    movk x12, #32768, lsl #48\n    cmp x9, x12\n    b.ne .Ldv0_1ok\n    mov x9, x12\n    b .Ldv0_1done\n.Ldv0_1ok:\n    sdiv x9, x9, x10\n.Ldv0_1done:\n    str x9, [x29, #-24]"), "signed div zero+min guard:\n" + out.text);
-        assert(containsLines(out, ".Ltz0_0:\n    brk #0"), "fatal trap block:\n" + out.text);
+        assert(containsLines(out, ".Ltz0_0:\n    adrp x0, .Lstr_0\n    add x0, x0, :lo12:.Lstr_0\n    mov x1, #0\n    mov x2, #0\n    bl rnx_fatal_span\n    mov w0, wzr\n    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret"), "fatal trap block:\n" + out.text);
 }
 
 test fn udivAndModGolden() {
@@ -371,7 +371,7 @@ test fn getfieldScalarNullGuardGolden() {
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
         assert(containsLines(out, "    ldr x9, [x29, #-8]\n    cbz x9, .Lnz0_0\n    add x10, x9, #16\n    ldr x0, [x10]\n    str x0, [x29, #-16]"), "null-guarded field load:\n" + out.text);
-        assert(containsLines(out, ".Lnz0_0:\n    brk #0"), "trap block:\n" + out.text);
+        assert(containsLines(out, ".Lnz0_0:\n    adrp x0, .Lstr_2\n    add x0, x0, :lo12:.Lstr_2\n    mov x1, #0\n    mov x2, #0\n    bl rnx_fatal_span\n    mov w0, wzr\n    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret"), "trap block:\n" + out.text);
 }
 
 test fn getfieldLargeOffsetTwoAddGolden() {
@@ -436,7 +436,7 @@ test fn setfieldHeapStoreGolden() {
         case.Ok(m):
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    ldr x0, [x29, #-88]\n    bl rnx_retain\n    ldr x9, [x29, #-16]\n    cbz x9, .Lnz6_3\n    add x10, x9, #16\n    ldr x11, [x29, #-88]\n    ldr x12, [x10]\n    str x11, [x10]\n    mov x0, x12\n    mov w1, #24\n    adrp x2, dropProbe\n    add x2, x2, :lo12:dropProbe\n    bl rnx_release"), "heap field store retains value and releases old:\n" + out.text);
+        assert(containsLines(out, "    ldr x0, [x29, #-88]\n    bl rnx_retain\n    ldr x9, [x29, #-16]\n    cbz x9, .Lnz6_0\n    add x10, x9, #16\n    ldr x11, [x29, #-88]\n    ldr x12, [x10]\n    str x11, [x10]\n    mov x0, x12\n    mov w1, #24\n    adrp x2, dropProbe\n    add x2, x2, :lo12:dropProbe\n    bl rnx_release"), "heap field store retains value and releases old:\n" + out.text);
         pass;
         case.Err(e):
         assert(false, "parse arc_field_store_checked_success: " + e);
@@ -452,7 +452,7 @@ test fn borrowArgElisionGolden() {
         case.Ok(m):
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "borrow:\n    stp x29, x30, [sp, #-16]!\n    stp x19, x20, [sp, #-16]!\n    mov x29, sp\n    sub sp, sp, #16\n    str x0, [x29, #-8]\n.Lbb0:\n    mov x9, x19\n    cbz x9, .Lnz3_2\n    add x10, x9, #16\n    ldr x0, [x10]\n    str x0, [x29, #-16]\n    bl observe\n    ldp x19, x20, [x29]\n    mov sp, x29\n    add sp, sp, #16\n    ldp x29, x30, [sp], #16\n    ret"), "borrowed param used without retain or release:\n" + out.text);
+        assert(containsLines(out, "borrow:\n    stp x29, x30, [sp, #-16]!\n    stp x19, x20, [sp, #-16]!\n    mov x29, sp\n    sub sp, sp, #16\n    str x0, [x29, #-8]\n.Lbb0:\n    mov x9, x19\n    cbz x9, .Lnz3_0\n    add x10, x9, #16\n    ldr x0, [x10]\n    str x0, [x29, #-16]\n    bl observe\n    ldp x19, x20, [x29]\n    mov sp, x29\n    add sp, sp, #16\n    ldp x29, x30, [sp], #16\n    ret"), "borrowed param used without retain or release:\n" + out.text);
         pass;
         case.Err(e):
         assert(false, "parse arc_borrow_arg: " + e);
@@ -708,7 +708,7 @@ test fn enumNewGolden() {
         case.Ok(m):
         let out = emitAarch64Module(m);
         assert(out.ok, "emit ok: " + out.error);
-        assert(containsLines(out, "    ldr x0, [x29, #-48]\n    mov w1, #4\n    adrp x2, __enum_dtor_Outcome\n    add x2, x2, :lo12:__enum_dtor_Outcome\n    mov w3, #32\n    bl rnx_heap_track\n    ldr x0, [x29, #-48]\n    mov w1, #0\n    mov w2, #0\n    adrp x3, .Lstr_3\n    add x3, x3, :lo12:.Lstr_3\n    bl rnx_note_enum"), "enum new tracks kind 4 with the enum dtor and notes the variant:\n" + out.text);
+        assert(containsLines(out, "    ldr x0, [x29, #-48]\n    mov w1, #4\n    adrp x2, __enum_dtor_Outcome\n    add x2, x2, :lo12:__enum_dtor_Outcome\n    mov w3, #32\n    bl rnx_heap_track\n    ldr x0, [x29, #-48]\n    mov w1, #0\n    mov w2, #0\n    adrp x3, .Lstr_5\n    add x3, x3, :lo12:.Lstr_5\n    bl rnx_note_enum"), "enum new tracks kind 4 with the enum dtor and notes the variant:\n" + out.text);
         pass;
         case.Err(e):
         assert(false, "parse enum_return: " + e);
@@ -729,6 +729,39 @@ test fn tupleMultiSlotGolden() {
         pass;
         case.Err(e):
         assert(false, "parse tuple_ret: " + e);
+        pass;
+    }
+}
+
+test fn retainCopyGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/arc_field_load_inner.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x10]\n    str x0, [x29, #-16]\n    ldr x0, [x29, #-16]\n    bl rnx_retain\n    ldr x9, [x29, #-16]\n    str xzr, [x29, #-16]\n    str x9, [x29, #-24]"), "retaining copy retains the field load then moves it to the destination:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse arc_field_load_inner: " + e);
+        pass;
+    }
+}
+
+test fn tupleHeapParityGolden() {
+    let dir = corpusDir();
+    let text = fs.readText(dir + "/tuple_heap.lir").unwrap();
+    let parsed = new DumpParser().run(text);
+    switch parsed {
+        case.Ok(m):
+        let out = emitAarch64Module(m);
+        assert(out.ok, "emit ok: " + out.error);
+        assert(containsLines(out, "    ldr x0, [x29, #-8]\n    str xzr, [x29, #-8]\n    bl rnx_any_release\n    mov w0, #24\n    mov w1, #8\n    bl rnx_alloc"), "makePair releases the stale slot once before allocating:\n" + out.text);
+        assert(containsLines(out, "    movz x9, #3\n    str x9, [x29, #-24]\n    ldr x9, [x29, #-24]\n    mov x1, x9\n    ldr x9, [x29, #-8]\n    mov x0, x9\n    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret\n.Lnz2_0:\n    adrp x0, .Lstr_3\n    add x0, x0, :lo12:.Lstr_3\n    mov x1, #0\n    mov x2, #0\n    bl rnx_fatal_span\n    mov w0, wzr\n    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret\n.globl runPair"), "multi-slot ret fills x0 and x1 and ends without a fallthrough release:\n" + out.text);
+        pass;
+        case.Err(e):
+        assert(false, "parse tuple_heap: " + e);
         pass;
     }
 }
@@ -936,7 +969,7 @@ test fn corpusAarch64InProcessRun() {
             ei = ei + 1;
         }
         println!("corpus census: " + okN.toString() + " of " + total.toString() + " emitted");
-        assert(okN == 181, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
+        assert(okN == 195, "corpus census mismatch, emitted " + okN.toString() + "\n" + failed.join("\n"));
         pass;
         case.Err(e):
         assert(false, "corpus readDir failed: " + e);
