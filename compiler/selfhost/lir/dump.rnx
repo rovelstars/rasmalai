@@ -829,16 +829,38 @@ fn pdLocalList(inner: String): Array<Int> {
 }
 
 fn pdSplit(inner: String): Array<String> {
+    // Top-level comma split, mirroring codegen splitTopLevel: angle
+    // brackets nest like (), [] and {}, so commas inside tuple<...>,
+    // array<...> (including nested angle forms) do not split. A >
+    // right after - (a -> arrow in a switch case) does not close
+    // an angle nest. Quotes are honoured like codegen. The loop
+    // advances i by one each iteration, so it runs at most
+    // inner.length() iterations; nest may go negative on malformed
+    // input, which still terminates (a comma then sits at nest != 0
+    // and does not split). Empty input gives no parts.
     let out: Array<String> = [];
+    if inner.length() == 0 {
+        return out;
+    }
     let nest = 0;
     let start = 0;
+    let quoted = false;
+    let escaped = false;
     let i = 0;
     while i < inner.length() {
         let cc = inner.charCodeAt(i);
-        if cc == 91 || cc == 40 || cc == 123 {
+        if quoted || cc == 34 {
+            if cc == 34 && !escaped {
+                quoted = !quoted;
+            }
+            escaped = cc == 92 && !escaped;
+            i = i + 1;
+            continue;
+        }
+        if cc == 91 || cc == 40 || cc == 123 || cc == 60 {
             nest = nest + 1;
         }
-        if cc == 93 || cc == 41 || cc == 125 {
+        if cc == 93 || cc == 41 || cc == 125 || (cc == 62 && (i == 0 || inner.charCodeAt(i - 1) != 45)) {
             nest = nest - 1;
         }
         if cc == 44 && nest == 0 {
@@ -856,7 +878,7 @@ fn text1(s: String, i: Int): String {
 }
 
 fn pdFloatKind(t: String): FloatKind {
-    if t == "fast" {
+    if t == "fast" || t == "Fast" {
         return FloatKind.Fast;
     }
     return FloatKind.Strict;
@@ -908,13 +930,45 @@ fn pdType(t: String, errs: Array<String>): LirType {
     if t == "ptr" {
         return LirType.Pointer(LirType.I64);
     }
+    // Capitalized spellings, mirroring codegen parseType (the lir
+    // typeKey dump side only emits the lowercase forms below).
+    if t == "I64" {
+        return LirType.I64;
+    }
+    if t == "U64" {
+        return LirType.U64;
+    }
+    if t == "I8" {
+        return LirType.I8;
+    }
+    if t == "Bool" {
+        return LirType.Bool;
+    }
+    if t == "Str" {
+        return LirType.Str;
+    }
+    if t == "Null" {
+        return LirType.Null;
+    }
+    if t == "Any" {
+        return LirType.Any;
+    }
+    if t == "Void" {
+        return LirType.Void;
+    }
+    if t == "Vec4f" {
+        return LirType.Vec4f;
+    }
+    if t == "Vec4i" {
+        return LirType.Vec4i;
+    }
     if t.startsWith("f64:") {
         return LirType.F64(pdFloatKind(t.slice(4, t.length())));
     }
     if t.startsWith("f32:") {
         return LirType.F32(pdFloatKind(t.slice(4, t.length())));
     }
-    if t.startsWith("obj:") {
+    if t.startsWith("obj:") || t.startsWith("Obj:") {
         return LirType.Obj(t.slice(4, t.length()));
     }
     if t.startsWith("enum:") {
@@ -1762,14 +1816,42 @@ fn pdParseClass(m: Module, t: String, errs: Array<String>): Void {
         let parts = pdSplit(fInner);
         let i = 0;
         while i < parts.length() {
+            // Field form: name:type:priv:owner. priv and owner are
+            // the last two colon-separated segments of the rest;
+            // the type is everything before them, so types that
+            // themselves carry colons (obj:Probe, genref:Node,
+            // f64:Strict, enum:0, ...) survive whole instead of
+            // being truncated at their first colon.
             let c1 = pdIndexOf(parts[i], ":");
-            let c2 = pdIndexOf(parts[i].slice(c1 + 1, parts[i].length()), ":");
-            let privTok = parts[i].slice(c1 + 1 + c2 + 1, parts[i].length());
-            let c3 = pdIndexOf(privTok, ":");
             let fname = parts[i].slice(0, c1);
-            let fty = pdType(parts[i].slice(c1 + 1, c1 + 1 + c2), errs);
-            let fpriv = privTok.slice(0, c3) == "true";
-            let fowner = privTok.slice(c3 + 1, privTok.length());
+            let rest = parts[i].slice(c1 + 1, parts[i].length());
+            let lastColon = -1;
+            let prevColon = -1;
+            let j = rest.length() - 1;
+            while j >= 0 {
+                if rest.slice(j, j + 1) == ":" {
+                    if lastColon < 0 {
+                        lastColon = j;
+                    } else {
+                        prevColon = j;
+                        break;
+                    }
+                }
+                j = j - 1;
+            }
+            let fty: LirType;
+            let fpriv: Bool;
+            let fowner: String;
+            if prevColon < 0 {
+                errs.push("bad field " + parts[i]);
+                fty = pdType(rest, errs);
+                fpriv = false;
+                fowner = "";
+            } else {
+                fty = pdType(rest.slice(0, prevColon), errs);
+                fpriv = rest.slice(prevColon + 1, lastColon) == "true";
+                fowner = rest.slice(lastColon + 1, rest.length());
+            }
             fieldList.push(new FieldDesc(fname, fty, fpriv, fowner));
             i = i + 1;
         }

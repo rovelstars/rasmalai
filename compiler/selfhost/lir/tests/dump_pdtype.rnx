@@ -1,0 +1,181 @@
+//! pdType grammar gaps: tuple<...> inside bracketed lists, obj:/genref:
+//! class fields, array of tuple, and codegen-parity spellings. The
+//! corpus-wide tests pin the parse count and the dump1 ==
+//! dump2 round-trip for every fixture (197 at census, 203 by the
+//! targeted rerun after sibling lanes added fixtures).
+import {
+    Module,
+    LirType,
+    typeKey,
+    dumpModule,
+    parseDumpModule
+} from "../lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+
+fn fnLine(params: String, sigParams: String, ret: String, locals: String): String {
+    return "fn 0 name=probe params=[" + params + "] sig_params=[" + sigParams + "] ret=" + ret + " throws=false unsafe=false self=false pub=false closure=false features=[] naked=false section= align=0 asm_export=- locals=[" + locals + "]";
+}
+
+fn parseText(text: String): Result<Module, String> {
+    return parseDumpModule(text);
+}
+
+fn keysOf(xs: Array<LirType>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(typeKey(xs[i]));
+        i = i + 1;
+    }
+    return parts.join(",");
+}
+
+fn corpusDir(): String {
+    let dir = Env.get("RNX_CORPUS_DIR");
+    if dir == "" {
+        dir = "/home/aosp/distwork/rasmalai-verify/compiler/selfhost/codegen/tests/corpus";
+    }
+    return dir;
+}
+
+fn corpusFiles(): Array<String> {
+    let entries = fs.glob(corpusDir() + "/*").unwrapOr([]);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < entries.length() {
+        if entries[i].endsWith(".lir") {
+            out.push(entries[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn parseCorpusFile(path: String): Module {
+    let r = fs.readText(path);
+    assert(r.isOk(), "read " + path);
+    let pr = parseDumpModule(r.unwrap());
+    assert(pr.isOk(), "parse " + path);
+    return pr.unwrap();
+}
+
+test fn tupleInParamsListParses() {
+    let r = parseText("module\n" + fnLine("tuple<i64,i64>,i64", "tuple<i64,i64>,i64", "i64", "tuple<i64,i64>") + "\nend\n");
+    assert(r.isOk(), "tuple in bracketed list parses");
+    let m = r.unwrap();
+    assert(m.functions.length() == 1, "one fn");
+    assert(keysOf(m.functions[0].params) == "tuple<i64,i64>,i64", "params: " + keysOf(m.functions[0].params));
+    assert(keysOf(m.functions[0].locals) == "tuple<i64,i64>", "locals: " + keysOf(m.functions[0].locals));
+}
+
+test fn tupleNestedParses() {
+    let r = parseText("module\n" + fnLine("tuple<tuple<i64,i64>,str>", "tuple<tuple<i64,i64>,str>", "i64", "tuple<tuple<i64,i64>,str>") + "\nend\n");
+    assert(r.isOk(), "nested tuple parses");
+    let m = r.unwrap();
+    assert(keysOf(m.functions[0].params) == "tuple<tuple<i64,i64>,str>", "params: " + keysOf(m.functions[0].params));
+}
+
+test fn arrayOfTupleParses() {
+    let r = parseText("module\n" + fnLine("array<tuple<i64,i64>>", "array<tuple<i64,i64>>", "array<array<tuple<str,i64>>>", "array<tuple<obj:Probe,i64>>") + "\nend\n");
+    assert(r.isOk(), "array of tuple parses");
+    let m = r.unwrap();
+    assert(keysOf(m.functions[0].params) == "array<tuple<i64,i64>>", "params: " + keysOf(m.functions[0].params));
+    assert(typeKey(m.functions[0].ret) == "array<array<tuple<str,i64>>>", "ret: " + typeKey(m.functions[0].ret));
+    assert(keysOf(m.functions[0].locals) == "array<tuple<obj:Probe,i64>>", "locals: " + keysOf(m.functions[0].locals));
+}
+
+test fn objAndGenrefTypesParse() {
+    let r = parseText("module\n" + fnLine("obj:Probe", "obj:Probe", "obj:Node", "genref:Node,genref:any,obj:std.fs.File") + "\nend\n");
+    assert(r.isOk(), "obj/genref parse");
+    let m = r.unwrap();
+    assert(typeKey(m.functions[0].ret) == "obj:Node", "ret obj");
+    assert(keysOf(m.functions[0].locals) == "genref:Node,genref:any,obj:std.fs.File", "locals: " + keysOf(m.functions[0].locals));
+}
+
+test fn sigParamsKeepTupleWhileParamsAreFlat() {
+    let r = parseText("module\n" + fnLine("i64,i64", "tuple<i64,i64>", "i64", "tuple<i64,i64>") + "\nend\n");
+    assert(r.isOk(), "sig_params tuple parses");
+    let m = r.unwrap();
+    assert(keysOf(m.functions[0].params) == "i64,i64", "params flat");
+    assert(keysOf(m.functions[0].sigParams) == "tuple<i64,i64>", "sig_params: " + keysOf(m.functions[0].sigParams));
+}
+
+test fn capitalizedCodegenParityFormsParse() {
+    let r = parseText("module\n" + fnLine("I64,U64,I8,Bool,Str,Null,Any,Void,Vec4f,Vec4i", "I64,U64,I8,Bool,Str,Null,Any,Void,Vec4f,Vec4i", "f64:Fast", "f64:Fast,f32:Fast,Obj:Probe") + "\nend\n");
+    assert(r.isOk(), "capitalized forms parse");
+    let m = r.unwrap();
+    assert(keysOf(m.functions[0].params) == "i64,u64,i8,bool,str,null,any,void,vec4f,vec4i", "params normalized: " + keysOf(m.functions[0].params));
+    assert(typeKey(m.functions[0].ret) == "f64:Fast", "ret f64:Fast");
+    assert(keysOf(m.functions[0].locals) == "f64:Fast,f32:Fast,obj:Probe", "locals: " + keysOf(m.functions[0].locals));
+}
+
+test fn unknownTypeStillErrors() {
+    let r = parseText("module\n" + fnLine("nosuchtype", "nosuchtype", "i64", "i64") + "\nend\n");
+    assert(r.isErr(), "unknown type rejected");
+    switch r {
+        case.Err(e):
+            assert(e.indexOf("unknown type") >= 0, "names unknown type: " + e);
+            return;
+        default:
+            assert(false, "err case");
+    }
+}
+
+test fn classFieldColonTypesParse() {
+    let line = "class 0 name=Holder struct=false tparams=[] fields=[a:obj:Probe:false:Holder,b:genref:Node:true:B,c:f64:Strict:false:C,d:array<tuple<i64,i64>>:false:D,e:i64:false:E] field_index=\{a=0,b=1,c=2,d=3,e=4\\} methods=\{\\} deinit=-1 dtor=-1 ifaces=[] parent=-1";
+    let r = parseText("module\n" + line + "\nend\n");
+    assert(r.isOk(), "class with colon types parses");
+    let m = r.unwrap();
+    assert(m.classes.length() == 1, "one class");
+    let f = m.classes[0].fields;
+    assert(f.length() == 5, "five fields");
+    assert(f[0].name == "a" && typeKey(f[0].ty) == "obj:Probe" && f[0].priv == false && f[0].owner == "Holder", "field a");
+    assert(f[1].name == "b" && typeKey(f[1].ty) == "genref:Node" && f[1].priv == true && f[1].owner == "B", "field b");
+    assert(f[2].name == "c" && typeKey(f[2].ty) == "f64:Strict" && f[2].priv == false && f[2].owner == "C", "field c");
+    assert(f[3].name == "d" && typeKey(f[3].ty) == "array<tuple<i64,i64>>" && f[3].priv == false && f[3].owner == "D", "field d");
+    assert(f[4].name == "e" && typeKey(f[4].ty) == "i64" && f[4].priv == false && f[4].owner == "E", "field e");
+}
+
+test fn corpusAll197Parse() {
+    let files = corpusFiles();
+    assert(files.length() >= 197, "corpus fixtures, got " + files.length().toString());
+    let ok = 0;
+    let i = 0;
+    while i < files.length() {
+        let r = fs.readText(files[i]);
+        assert(r.isOk(), "read " + files[i]);
+        if parseDumpModule(r.unwrap()).isOk() {
+            ok = ok + 1;
+        }
+        i = i + 1;
+    }
+    assert(ok == files.length(), "parsed " + ok.toString() + " of " + files.length().toString());
+}
+
+test fn corpusRoundTripDumpByteIdentical() {
+    let files = corpusFiles();
+    assert(files.length() >= 197, "fixtures: " + files.length().toString());
+    let i = 0;
+    while i < files.length() {
+        let r = fs.readText(files[i]);
+        assert(r.isOk(), "read " + files[i]);
+        let pr = parseDumpModule(r.unwrap());
+        assert(pr.isOk(), "parse " + files[i]);
+        let d1 = dumpModule(pr.unwrap());
+        assert(d1.split("\n")[0] == "lir 1.0 target=x86_64-linux-gnu", "header normalized for " + files[i]);
+        let pr2 = parseDumpModule(d1);
+        assert(pr2.isOk(), "reparse dump of " + files[i]);
+        assert(dumpModule(pr2.unwrap()) == d1, "dump byte-identical for " + files[i]);
+        i = i + 1;
+    }
+}
+
+test fn localFactsSurviveParse() {
+    let m = parseCorpusFile(corpusDir() + "/array_obj_elem.lir");
+    assert(m.functions.length() > 0, "functions present");
+    let lf = m.functions[0].localFacts;
+    assert(lf.length() == 13, "fn 0 local_facts length: " + lf.length().toString());
+    assert(lf[0] == 1 && lf[4] == 17 && lf[8] == 17 && lf[12] == 17, "fn 0 local_facts values");
+    assert(m.functions[2].localFacts[8] == 26, "fn 2 local_facts[8]");
+}
