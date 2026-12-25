@@ -1,0 +1,335 @@
+//! Reactor op-loop pocket proof (Part 19, first slice).
+//!
+//! Exercises RtReactorPocket over RtPollPocket: a dedicated poll thread owns the
+//! reactor's epoll fd, tokens cycle through task completions delivered by invoking
+//! a per-token closure with (token, mask), and an eventfd waker at token 0
+//! interrupts an idle pollWait for shutdown. Proofs run against loopback sockets
+//! with bounded waits everywhere (pollWait timeouts, bounded cell polling, joins).
+//!
+//! The substrate reactor (reactor.rs) is a process-lifetime singleton whose loop
+//! performs IO inline (process_pending -> try_request) then completes the task's
+//! OpSlot; the pocket delivers readiness to the task closure which then performs
+//! the IO (level-triggered readiness means the data is buffered). The substrate
+//! has no clean shutdown; the pocket completes pending tasks with INTERRUPTED
+//! (mask -1) on close().
+import { RtReactorPocket, RtPollPocket, RtTlsPocket, socketpair, write, read, close, malloc, free, rnx_clock_monotonic_nanos } from "../lib";
+import { AtomicInt, Thread } from "@std/sync";
+import { Promise } from "@std/async";
+
+// EPOLLIN 0x001 (sys/epoll.h).
+fn epSocketPair(): Array<Int> {
+    let sv: Int = unsafe {
+        malloc(8)
+    };
+    let rc: Int = unsafe {
+        socketpair(1, 1, 0, sv)
+    };
+    assert(rc == 0, "socketpair rc=" + rc.toString());
+    let raw: Int = unsafe {
+        Pointer.fromAddress<Int>(sv).read()
+    };
+    let r: Int = raw & 0xFFFFFFFF;
+    let w: Int = (raw >> 32) & 0xFFFFFFFF;
+    unsafe {
+        free(sv);
+    }
+    return [r, w];
+}
+
+// Bounded poll of an atomic cell until it equals target or timeoutMs elapses.
+fn reactorPollCell(cellId: Int, target: Int, timeoutMs: Int): Bool {
+    let waited = 0;
+    while waited < timeoutMs {
+        if AtomicInt.byId(cellId).get() == target {
+            return true;
+        }
+        RtTlsPocket.sleepMs(2);
+        waited = waited + 2;
+    }
+    return AtomicInt.byId(cellId).get() == target;
+}
+
+test fn reactorReadReadyClosure(): Void {
+    // Register the socketpair read-end for EPOLLIN with a recording closure; the
+    // peer writes a byte, the poll thread fires the closure with (token, EPOLLIN).
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "reactor create, handle=" + handle.toString());
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let cellTok = 518000430;
+    let cellMask = 518000431;
+    AtomicInt.byId(cellTok).set(0);
+    AtomicInt.byId(cellMask).set(0);
+    let clo = (t: Int, m: Int): Void => {
+        AtomicInt.byId(cellTok).set(t);
+        AtomicInt.byId(cellMask).set(m);
+    };
+    let token = RtReactorPocket.registerFd(handle, r, 1, 800, clo);
+    assert(token >= 1, "register token=" + token.toString());
+    let buf: Int = unsafe {
+        malloc(4)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(buf).write(88);
+    }
+    let wn: Int = unsafe {
+        write(w, buf, 1)
+    };
+    assert(wn == 1, "peer write");
+    let fired = reactorPollCell(cellTok, token, 2000);
+    assert(fired, "closure fired with the registered token");
+    assert(AtomicInt.byId(cellTok).get() == token, "recorded token=" + AtomicInt.byId(cellTok).get().toString());
+    assert((AtomicInt.byId(cellMask).get() & 1) != 0, "mask has EPOLLIN, mask=" + AtomicInt.byId(cellMask).get().toString());
+    assert(RtReactorPocket.close(handle) == 1, "close ok");
+    unsafe {
+        free(buf);
+        close(r);
+        close(w);
+    }
+}
+
+test fn reactorCompletionCells(): Void {
+    // The reactor's own atomic cells record the completion: counter, last
+    // token/mask/task. The closure also records its token so we can tell a
+    // delivered readiness from a dead loop.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "reactor create, handle=" + handle.toString());
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let base = 518002000 + handle * 8;
+    let cloCell = 518000432;
+    AtomicInt.byId(cloCell).set(0);
+    let clo = (t: Int, m: Int): Void => {
+        AtomicInt.byId(cloCell).set(t);
+    };
+    let token = RtReactorPocket.registerFd(handle, r, 1, 850, clo);
+    assert(token >= 1, "register token=" + token.toString());
+    let buf: Int = unsafe {
+        malloc(4)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(buf).write(89);
+    }
+    unsafe {
+        write(w, buf, 1);
+    }
+    let fired = reactorPollCell(cloCell, token, 2000);
+    assert(fired, "closure fired with the registered token, cloCell=" + AtomicInt.byId(cloCell).get().toString() + " token=" + token.toString());
+    // Level-triggered: the unread byte keeps the read-end ready, so deliver re-fires
+    // every loop iteration and the completion counter climbs per delivery. Assert it
+    // bumped (>= 1); the last-token/mask/task cells are rewritten to stable values.
+    assert(AtomicInt.byId(base + 2).get() >= 1, "completion counter bumped, got " + AtomicInt.byId(base + 2).get().toString());
+    assert(AtomicInt.byId(base + 3).get() == token, "last token cell=" + AtomicInt.byId(base + 3).get().toString());
+    assert((AtomicInt.byId(base + 4).get() & 1) != 0, "last mask cell has EPOLLIN, mask=" + AtomicInt.byId(base + 4).get().toString());
+    assert(AtomicInt.byId(base + 5).get() == 850, "last task cell=850, got " + AtomicInt.byId(base + 5).get().toString());
+    RtReactorPocket.close(handle);
+    unsafe {
+        free(buf);
+        close(r);
+        close(w);
+    }
+}
+
+test fn reactorWakerInterruptsIdle(): Void {
+    // An idle reactor (loop parked in pollWait) shuts down promptly: close() sets
+    // the flag and writes the eventfd waker, so the idle pollWait returns and the
+    // loop exits. Wall measured < 1s.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "reactor create");
+    let t0: Int = unsafe {
+        rnx_clock_monotonic_nanos()
+    };
+    let rc = RtReactorPocket.close(handle);
+    let t1: Int = unsafe {
+        rnx_clock_monotonic_nanos()
+    };
+    let wallMs: Int = (t1 - t0) / 1000000;
+    assert(rc == 1, "close ok (join succeeded), rc=" + rc.toString());
+    assert(wallMs < 1000, "idle wake shutdown < 1s, wall=" + wallMs.toString() + "ms");
+}
+
+fn reactorRegWorker(): Int {
+    // Register a fd from a foreign thread while the reactor loop is idle.
+    let handle: Int = AtomicInt.byId(518000440).get();
+    let fd: Int = AtomicInt.byId(518000441).get();
+    let cellTok = 518000442;
+    let cellMask = 518000443;
+    let clo = (t: Int, m: Int): Void => {
+        AtomicInt.byId(cellTok).set(t);
+        AtomicInt.byId(cellMask).set(m);
+    };
+    let token = RtReactorPocket.registerFd(handle, fd, 1, 700, clo);
+    AtomicInt.byId(518000444).set(token);
+    return token;
+}
+
+test fn reactorRegisterFromOtherThread(): Void {
+    // A foreign thread registers a fd (epoll_ctl is kernel thread-safe); the idle
+    // loop detects the readiness via epoll_wait and fires the closure with no poke
+    // from the main thread beyond the register.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "reactor create");
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    AtomicInt.byId(518000440).set(handle);
+    AtomicInt.byId(518000441).set(r);
+    AtomicInt.byId(518000442).set(0);
+    AtomicInt.byId(518000443).set(0);
+    let t = Thread.spawn(reactorRegWorker);
+    let j = t.join();
+    assert(j.isOk(), "register thread joined");
+    let token = AtomicInt.byId(518000444).get();
+    assert(token >= 1, "registered token from foreign thread=" + token.toString());
+    let buf: Int = unsafe {
+        malloc(4)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(buf).write(90);
+    }
+    unsafe {
+        write(w, buf, 1);
+    }
+    let fired = reactorPollCell(518000442, token, 2000);
+    assert(fired, "loop fired the closure registered from a foreign thread");
+    assert((AtomicInt.byId(518000443).get() & 1) != 0, "mask has EPOLLIN");
+    RtReactorPocket.close(handle);
+    unsafe {
+        free(buf);
+        close(r);
+        close(w);
+    }
+}
+
+test fn reactorShutdownPendingFate(): Void {
+    // A registered fd with no activity never fires during the loop; close()
+    // completes the pending task with INTERRUPTED (mask -1).
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "reactor create");
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let cellTok = 518000450;
+    let cellMask = 518000451;
+    AtomicInt.byId(cellTok).set(0);
+    AtomicInt.byId(cellMask).set(0);
+    let clo = (t: Int, m: Int): Void => {
+        AtomicInt.byId(cellTok).set(t);
+        AtomicInt.byId(cellMask).set(m);
+    };
+    let token = RtReactorPocket.registerFd(handle, r, 1, 600, clo);
+    assert(token >= 1, "register token");
+    // No peer write: the fd never becomes ready, so the closure never fires in-loop.
+    RtTlsPocket.sleepMs(50);
+    assert(AtomicInt.byId(cellMask).get() == 0, "closure did not fire in-loop (no readiness)");
+    assert(RtReactorPocket.close(handle) == 1, "close ok");
+    // close() completed the pending task with INTERRUPTED.
+    assert(AtomicInt.byId(cellTok).get() == token, "interrupted completion carries the token");
+    assert(AtomicInt.byId(cellMask).get() == -1, "interrupted mask=-1, got " + AtomicInt.byId(cellMask).get().toString());
+    unsafe {
+        close(r);
+        close(w);
+    }
+}
+
+test fn reactorTwoIndependent(): Void {
+    // Two reactors keep independent tokens and completion partitions: a readiness
+    // on reactor A fires only A's closure, not B's.
+    let ha = RtReactorPocket.create();
+    let hb = RtReactorPocket.create();
+    assert(ha >= 0 && hb >= 0, "two reactors created");
+    let pa = epSocketPair();
+    let pb = epSocketPair();
+    let cellA = 518000460;
+    let cellB = 518000461;
+    AtomicInt.byId(cellA).set(0);
+    AtomicInt.byId(cellB).set(0);
+    let cloA = (t: Int, m: Int): Void => {
+        AtomicInt.byId(cellA).set(t);
+    };
+    let cloB = (t: Int, m: Int): Void => {
+        AtomicInt.byId(cellB).set(t);
+    };
+    let tokA = RtReactorPocket.registerFd(ha, pa[0], 1, 500, cloA);
+    let tokB = RtReactorPocket.registerFd(hb, pb[0], 1, 501, cloB);
+    assert(tokA >= 1 && tokB >= 1, "tokens registered");
+    let buf: Int = unsafe {
+        malloc(4)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(buf).write(91);
+    }
+    unsafe {
+        write(pa[1], buf, 1);
+    }
+    let firedA = reactorPollCell(cellA, tokA, 2000);
+    assert(firedA, "reactor A fired");
+    RtTlsPocket.sleepMs(50);
+    assert(AtomicInt.byId(cellB).get() == 0, "reactor B did not fire (independent partition)");
+    RtReactorPocket.close(ha);
+    RtReactorPocket.close(hb);
+    unsafe {
+        free(buf);
+        close(pa[0]);
+        close(pa[1]);
+        close(pb[0]);
+        close(pb[1]);
+    }
+}
+
+test fn reactorThreadLifetime(): Void {
+    // After close(), the poll thread is joined (no leaked thread): close() joins
+    // and returns 1 only when the thread exited cleanly.
+    let h1 = RtReactorPocket.create();
+    let h2 = RtReactorPocket.create();
+    assert(h1 >= 0 && h2 >= 0, "reactors created");
+    assert(RtReactorPocket.close(h1) == 1, "h1 close joined cleanly");
+    assert(RtReactorPocket.close(h2) == 1, "h2 close joined cleanly");
+    // Double-close is an Err (0), not a crash.
+    assert(RtReactorPocket.close(h1) == 0, "double-close h1 returns 0");
+    assert(RtReactorPocket.close(h2) == 0, "double-close h2 returns 0");
+}
+
+test fn reactorPromiseFulfillment(): Void {
+    // Futures integration: the poll thread fires a closure that settles a Promise;
+    // the awaiter observes the settlement. Promise settlement is foreign-thread
+    // safe (acquireSync guard + scheduler signal/poke), so the loop thread can
+    // fulfill it.
+    let handle = RtReactorPocket.create();
+    assert(handle >= 0, "reactor create");
+    let sp = epSocketPair();
+    let r = sp[0];
+    let w = sp[1];
+    let wr = Promise.withResolvers<Int>();
+    let doneCell = 518000470;
+    AtomicInt.byId(doneCell).set(0);
+    let clo = (t: Int, m: Int): Void => {
+        wr.resolve(m);
+        AtomicInt.byId(doneCell).set(1);
+    };
+    let token = RtReactorPocket.registerFd(handle, r, 1, 950, clo);
+    assert(token >= 1, "register token");
+    let buf: Int = unsafe {
+        malloc(4)
+    };
+    unsafe {
+        Pointer.fromAddress<Byte>(buf).write(88);
+    }
+    unsafe {
+        write(w, buf, 1);
+    }
+    let fired = reactorPollCell(doneCell, 1, 2000);
+    assert(fired, "poll-thread closure settled the promise");
+    // The promise is already settled, so wait() returns immediately (bounded).
+    let res = wr.promise.wait();
+    assert(res.isOk(), "promise fulfilled");
+    assert(res.unwrapOr(0) == 1, "promise value is the EPOLLIN mask, got " + res.unwrapOr(0).toString());
+    RtReactorPocket.close(handle);
+    unsafe {
+        free(buf);
+        close(r);
+        close(w);
+    }
+}

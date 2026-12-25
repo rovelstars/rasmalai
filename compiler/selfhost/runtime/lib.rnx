@@ -20,7 +20,8 @@
 import { ByteBuffer } from "@std/bytes";
 import {
     AtomicInt,
-    Mutex
+    Mutex,
+    Thread
 } from "@std/sync";
 import {
     fn malloc(n: Int): Int,
@@ -97,7 +98,9 @@ import {
     fn epoll_create1(flags: Int): Int,
     fn epoll_ctl(epfd: Int, op: Int, fd: Int, event: Int): Int,
     fn epoll_wait(epfd: Int, events: Int, maxEvents: Int, timeoutMs: Int): Int,
-    fn __errno_location(): Int
+    fn __errno_location(): Int,
+    fn eventfd(count: Int, flags: Int): Int,
+    fn rnx_clock_monotonic_nanos(): Int
 } from native "c";
 
 export class ScanCarry {
@@ -33048,6 +33051,280 @@ export class RtPollPocket {
             close(epfd);
         }
         return 1;
+    }
+}
+
+// ---- Reactor op-loop pocket (Part 19, first slice) ----
+//
+// rnx-native reactor loop over RtPollPocket, mirroring the substrate contract
+// (compiler/runtime/src/reactor.rs). The substrate reactor is a process-lifetime
+// 'static singleton: a dedicated thread owns a mio::Registry for life, loops on
+// registry.wait (epoll_wait, timeout <= 100ms), wakes via a mio::Waker eventfd at
+// token 0, and on readiness performs the IO inline (process_pending ->
+// try_request does recv/send/accept) then completes the task's OpSlot
+// (OpSlot::complete + condvar notify) so the task future wakes with the result.
+//
+// The pocket's loop is the bounded first slice. It owns one epoll fd per reactor
+// handle on a dedicated Thread.spawn poll thread; tokens cycle through task
+// completions delivered by invoking a per-token closure with (token, mask); an
+// eventfd waker at token 0 interrupts an idle pollWait for shutdown. Delta from
+// the substrate, stated: the substrate performs the IO inline in the loop, while
+// the pocket delivers readiness to the task closure which then performs the IO
+// (level-triggered readiness means the data is already buffered, so the task's
+// read does not block). The substrate singleton has no clean shutdown
+// (no Drop-completes-pending path); the pocket adds one: on close(), pending
+// (unfired) tasks complete with an INTERRUPTED marker (mask -1).
+//
+// Token allocation: monotonic u64 per reactor via an AtomicInt fetchAdd, no
+// recycling (token 0 reserved for the waker, mirroring the substrate's
+// WAKE_TOKEN=0). The substrate recycles u32 mio::Token through a TokenIndex for
+// bind-row compat; the pocket is a standalone substrate replacement, so monotonic
+// u64 is acceptable and documented (bind-row interop is follow-up).
+//
+// Thread ownership: create() spawns the poll thread; the handle keeps the join
+// handle and close() joins it. Termination argument: each loop iteration's
+// pollWait is bounded (100ms), the shutdown flag is checked every iteration, and
+// close() wakes the eventfd so an idle pollWait returns promptly; the loop never
+// waits forever after close.
+//
+// Cell namespace: handle counter 518000299; per-reactor base 518002000 +
+// handle*8 (shutdown, token, completion, last token/mask/task), kept clear of the
+// TLS (518000101-106), poll (518000110), hot-slot (518000001-3), the
+// concurrent-register probe (518000120), and the reactor test cells (518000430-
+// 470) so a high handle never aliases another reactor or a test cell.
+
+export class RtReactorState {
+    let epfd: Int;
+    let wakeFd: Int;
+    let shutdownCell: Int;
+    let tokenCell: Int;
+    let completionCell: Int;
+    let lastTokenCell: Int;
+    let lastMaskCell: Int;
+    let lastTaskCell: Int;
+    let closed: Bool;
+    let tokList: Array<Int>;
+    let taskList: Array<Int>;
+    let firedList: Array<Int>;
+    let cbs: Array<fn(Int, Int): Void>;
+
+    init(epfd: Int, wakeFd: Int, base: Int) {
+        this.epfd = epfd;
+        this.wakeFd = wakeFd;
+        this.shutdownCell = base;
+        this.tokenCell = base + 1;
+        this.completionCell = base + 2;
+        this.lastTokenCell = base + 3;
+        this.lastMaskCell = base + 4;
+        this.lastTaskCell = base + 5;
+        this.closed = false;
+        this.tokList = [];
+        this.taskList = [];
+        this.firedList = [];
+        this.cbs = [];
+    }
+}
+
+export class RtReactorPocket {
+    static fn states(): Array<RtReactorState> {
+        static let s: Array<RtReactorState> = [];
+        return s;
+    }
+
+    static fn threads(): Array<Thread> {
+        static let t: Array<Thread> = [];
+        return t;
+    }
+
+    // Create a reactor: an epoll fd + an eventfd waker (registered at token 0),
+    // and a dedicated poll thread. Returns the handle (>= 0), or -1 on failure.
+    static fn create(): Int {
+        let handle: Int = AtomicInt.byId(518000299).fetchAdd(1);
+        let epfd: Int = RtPollPocket.pollCreate();
+        let wakeFd: Int = 0;
+        if epfd > 0 {
+            // EFD_NONBLOCK (0x800) | EFD_CLOEXEC (0x80000), sys/eventfd.h.
+            wakeFd = unsafe {
+                eventfd(0, 526336)
+            };
+            if wakeFd < 0 {
+                wakeFd = 0;
+            }
+        }
+        let base: Int = 518002000 + handle * 8;
+        let st = new RtReactorState(epfd, wakeFd, base);
+        if epfd > 0 && wakeFd > 0 {
+            // Register the waker at token 0 (mirroring the substrate WAKE_TOKEN).
+            RtPollPocket.pollAddFd(epfd, wakeFd, 1, 0);
+        }
+        RtReactorPocket.states().push(st);
+        // Spawn an inline closure capturing this handle so the thread
+        // deterministically runs this reactor's loop (no shared queue, no
+        // handle/thread mismatch).
+        let t = Thread.spawn((): Int => RtReactorPocket.runLoop(handle));
+        RtReactorPocket.threads().push(t);
+        if epfd <= 0 || wakeFd <= 0 {
+            st.closed = true;
+            return -1;
+        }
+        return handle;
+    }
+
+    // Register fd on the reactor's poll fd with the given event mask. token is a
+    // monotonic u64 (from 1; 0 is the waker). On readiness the loop invokes clo
+    // with (token, mask) on the poll thread. Returns the token, or -1 on failure.
+    static fn registerFd(handle: Int, fd: Int, events: Int, taskId: Int, clo: fn(Int, Int): Void): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return -1;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            return -1;
+        }
+        let token: Int = AtomicInt.byId(st.tokenCell).fetchAdd(1) + 1;
+        if RtPollPocket.pollAddFd(st.epfd, fd, events, token) != 1 {
+            return -1;
+        }
+        let slot: Int = st.tokList.length();
+        st.tokList.push(token);
+        st.taskList.push(taskId);
+        st.firedList.push(0);
+        st.cbs.push(clo);
+        return token;
+    }
+
+    // Wake the poll thread: write 1 to the eventfd so an idle pollWait returns.
+    static fn wake(handle: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return 0;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.wakeFd <= 0 {
+            return 0;
+        }
+        let buf: Int = unsafe {
+            malloc(8)
+        };
+        if buf == 0 {
+            return 0;
+        }
+        unsafe {
+            Pointer.fromAddress<Int>(buf).write(1);
+        }
+        let n: Int = unsafe {
+            write(st.wakeFd, buf, 8)
+        };
+        unsafe {
+            free(buf);
+        }
+        if n == 8 {
+            return 1;
+        }
+        return 0;
+    }
+
+    // Shut down a reactor: set the shutdown flag, wake the loop, join the poll
+    // thread, complete pending (unfired) tasks with INTERRUPTED (mask -1), close
+    // the fds. Returns 1 on success, 0 on failure or double-close.
+    static fn close(handle: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return 0;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.closed {
+            return 0;
+        }
+        AtomicInt.byId(st.shutdownCell).set(1);
+        RtReactorPocket.wake(handle);
+        let t = RtReactorPocket.threads()[handle];
+        let j = t.join();
+        let i = 0;
+        while i < st.tokList.length() {
+            if st.firedList[i] == 0 {
+                st.firedList[i] = 1;
+                st.cbs[i](st.tokList[i], -1);
+            }
+            i = i + 1;
+        }
+        if st.epfd > 0 {
+            RtPollPocket.pollClose(st.epfd);
+        }
+        if st.wakeFd > 0 {
+            unsafe {
+                close(st.wakeFd);
+            }
+        }
+        st.closed = true;
+        if j.isOk() {
+            return 1;
+        }
+        return 0;
+    }
+
+    static fn slotForToken(st: RtReactorState, token: Int): Int {
+        let i = 0;
+        while i < st.tokList.length() {
+            if st.tokList[i] == token {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    // Deliver one readiness event: bump the completion counter, record the last
+    // token/mask/task in atomic cells, and invoke the task's closure on the poll
+    // thread with (token, mask).
+    static fn deliver(st: RtReactorState, token: Int, mask: Int): Void {
+        let slot = RtReactorPocket.slotForToken(st, token);
+        if slot < 0 {
+            return;
+        }
+        st.firedList[slot] = 1;
+        AtomicInt.byId(st.completionCell).fetchAdd(1);
+        AtomicInt.byId(st.lastTaskCell).set(st.taskList[slot]);
+        AtomicInt.byId(st.lastMaskCell).set(mask);
+        AtomicInt.byId(st.lastTokenCell).set(token);
+        st.cbs[slot](token, mask);
+    }
+
+    // The poll loop for one reactor. Bounded: pollWait timeout 100ms, shutdown
+    // checked each iteration. Token 0 drains the waker eventfd.
+    static fn runLoop(handle: Int): Int {
+        if handle < 0 || handle >= RtReactorPocket.states().length() {
+            return -1;
+        }
+        let st = RtReactorPocket.states()[handle];
+        if st.epfd <= 0 {
+            return -1;
+        }
+        let drainBuf: Int = unsafe {
+            malloc(8)
+        };
+        while AtomicInt.byId(st.shutdownCell).get() == 0 {
+            let events = RtPollPocket.pollWait(st.epfd, 100, 64);
+            let i = 0;
+            while i < events.length() {
+                let token: Int = events[i];
+                let mask: Int = events[i + 1];
+                i = i + 2;
+                if token == 0 {
+                    if drainBuf != 0 {
+                        unsafe {
+                            read(st.wakeFd, drainBuf, 8);
+                        }
+                    }
+                    continue;
+                }
+                RtReactorPocket.deliver(st, token, mask);
+            }
+        }
+        if drainBuf != 0 {
+            unsafe {
+                free(drainBuf);
+            }
+        }
+        return 0;
     }
 }
 

@@ -12,9 +12,8 @@
 //! with an eventfd waker and OpSlot completion; this pocket exposes the raw epoll
 //! readiness primitives over the same surface. struct epoll_event is __EPOLL_PACKED
 //! (sizeof 12, events u32 @ 0, data u64 @ 4, verified on the VM).
-import { RtPollPocket, socketpair, write, read, socket, close, malloc, free } from "../lib";
+import { RtPollPocket, socketpair, write, read, socket, close, malloc, free, rnx_clock_monotonic_nanos } from "../lib";
 import { AtomicInt, Thread } from "@std/sync";
-import { fn rnx_clock_monotonic_nanos(): Int } from native "c";
 
 // EPOLLIN 0x001, EPOLLOUT 0x004 (sys/epoll.h). AF_UNIX 1, AF_INET 2, SOCK_STREAM 1.
 fn epSocketPair(): Array<Int> {

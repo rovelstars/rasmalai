@@ -16930,3 +16930,120 @@ eventfd waker would wake a blocking `pollWait` from registering threads.
 Files changed: `compiler/selfhost/runtime/lib.rnx` (epoll decls + RtPollPocket),
 `compiler/selfhost/runtime/tests/epoll_pocket.rnx` (new), README. No Rust
 substrate edits, no reactor wiring.
+
+## Reactor op-loop pocket (landed, Part 19, first slice)
+
+`RtReactorPocket` is the rnx-native reactor loop over `RtPollPocket`: a dedicated
+poll thread owns one epoll fd per reactor handle, tokens cycle through task
+completions, and an eventfd waker interrupts an idle `pollWait` for shutdown. This
+is the first slice of the no-Rust endgame for the substrate reactor.
+
+### Substrate loop semantics (evidence from reactor.rs)
+
+The substrate reactor is a process-lifetime `'static` singleton (`current_reactor()`,
+`&'static Reactor`). Its poll thread (`ensure_reactor_thread`, reactor.rs:1084)
+loops on `state.poll.poll(&mut events, timeout)` — a `mio::Registry` poll
+(epoll_wait) with a timeout capped at 100ms (reactor.rs:1560). Per iteration it
+`drain_queue`s, then for each event skips `WAKE_TOKEN` (0), computes readiness
+(readable/writable/read_closed/write_closed/error), and calls `retry_handle` ->
+`process_pending` -> `try_request`, which performs the IO inline (recv/send/accept)
+and then `req.slot.complete(result)` (OpSlot::complete + condvar notify) so the
+task future wakes with the result. Cross-thread submission (`submit_op_bound`)
+enqueues + `bind_task` + `wake_if_idle` (the eventfd waker). The waker is a
+`mio::Waker` (eventfd) registered at token 0.
+
+Deltas the pocket adopts, stated:
+- The substrate performs the IO inline in the loop; the pocket delivers readiness
+  to a per-token closure with `(token, mask)` and the task code performs the IO
+  afterward. Level-triggered readiness means the data is already buffered, so the
+  task's read does not block.
+- The substrate singleton has no clean shutdown (no Drop-completes-pending path);
+  the pocket adds one: `close()` completes pending (unfired) tasks with an
+  INTERRUPTED marker (mask -1).
+- Token allocation: the substrate recycles u32 `mio::Token` through a `TokenIndex`
+  for bind-row compat; the pocket uses a monotonic u64 per reactor (AtomicInt
+  fetchAdd, no recycling), token 0 reserved for the waker (mirroring WAKE_TOKEN=0).
+  The pocket is a standalone substrate replacement, so monotonic u64 is acceptable
+  and documented; bind-row interop is follow-up.
+
+### Pocket design
+
+- Thread ownership: `create()` spawns the poll thread via an inline closure
+  `(): Int => RtReactorPocket.runLoop(handle)` that captures the handle, so each
+  thread deterministically runs its own reactor's loop (no shared spawn queue, no
+  handle/thread mismatch — an earlier shared-queue version joined the wrong thread
+  and hit the 30s join timeout). The handle keeps the join handle; `close()` joins
+  it.
+- Wake path: `create()` registers the eventfd at token 0 (EPOLLIN). `close()` sets
+  the shutdown flag and writes 1 to the eventfd, so an idle `pollWait` returns
+  promptly with a token-0 event; the loop drains the eventfd and re-checks the
+  shutdown flag. Termination argument: each iteration's `pollWait` is bounded
+  (100ms), the shutdown flag is checked every iteration, and the wake guarantees an
+  idle loop returns — the loop never waits forever after close.
+- Completion: `deliver()` bumps a completion counter, records the last
+  token/mask/task in atomic cells, and invokes the task's closure with
+  `(token, mask)` on the poll thread. Closures are `fn(Int, Int): Void` stored per
+  token; the call dispatches through the closure registry (verified cross-thread).
+- Cell namespace: handle counter 518000299; per-reactor base 518002000 + handle*8
+  (shutdown, token, completion, last token/mask/task), kept clear of the TLS,
+  poll, hot-slot, and reactor-test cells so a high handle never aliases another.
+
+### API
+
+- `create() -> Int` — reactor handle (epoll fd + eventfd waker + poll thread), or
+  -1 on failure.
+- `registerFd(handle, fd, events, taskId, clo) -> Int` — register fd with the event
+  mask; `clo: fn(Int, Int): Void` is invoked with `(token, mask)` on readiness.
+  Returns the monotonic token (from 1), or -1.
+- `wake(handle)` — write the eventfd to interrupt an idle loop.
+- `close(handle)` — shutdown, join, complete pending tasks with INTERRUPTED (mask
+  -1), close fds. Returns 1 on success, 0 on failure or double-close.
+
+### Proofs (`tests/reactor_pocket.rnx`, bounded waits everywhere)
+
+| Test | Scenario | Result |
+| --- | --- | --- |
+| `reactorReadReadyClosure` | socketpair read-end EPOLLIN; peer writes; the poll thread fires the closure with (token, EPOLLIN) | PASS |
+| `reactorCompletionCells` | reactor atomic cells record the completion (counter, last token/mask/task); LT re-fire climbs the counter until the data is consumed | PASS |
+| `reactorWakerInterruptsIdle` | idle reactor shuts down promptly: close() wakes the eventfd, loop exits, wall < 1s | PASS (0.34ms) |
+| `reactorRegisterFromOtherThread` | a foreign thread registers a fd (epoll_ctl kernel thread-safe); the idle loop detects readiness via epoll_wait and fires the closure with no poke beyond the register | PASS |
+| `reactorShutdownPendingFate` | a fd with no activity never fires in-loop; close() completes the pending task with INTERRUPTED (mask -1) | PASS |
+| `reactorTwoIndependent` | two reactors keep independent tokens/partitions: readiness on A fires only A's closure | PASS |
+| `reactorThreadLifetime` | close() joins the poll thread cleanly (no leak); double-close is an Err, not a crash | PASS |
+| `reactorPromiseFulfillment` | the poll thread fires a closure that settles a Promise; the awaiter observes it (foreign-thread settlement is safe: acquireSync guard + scheduler signal/poke) | PASS |
+
+Level-triggered note: an unread ready fd re-fires every loop iteration (the data
+stays buffered), so the completion counter climbs per delivery until the task
+consumes the data or the reactor closes — matching the substrate's LT model.
+
+Suite: 807 -> 815 (eight new tests), all green. tls filter 28/0, epoll 15/0
+unchanged.
+
+Futures integration verdict: WIRED. The Promise pocket's settlement
+(`fulfill`/`rejectWith`, or `PromiseWithResolvers.resolve`) is foreign-thread safe
+— it takes an acquireSync guard, clears the task list, then `__rnx_sched_signal` +
+`__rnx_sched_poke` — so the poll thread can settle a Promise and an awaiter's
+`wait()` (which polls `_state` via `__rnx_sched_drain` / `__rnx_sched_wait_activity`)
+observes it. `reactorPromiseFulfillment` proves the loop thread settling a Promise
+the main thread awaits.
+
+Census: no substrate exports (compiler/runtime untouched). host_exports.txt, the
+trampoline map, `RtForeignDecls` (io/clock cluster, 15), and `RtSocketForeignDecls`
+(substrate rnx_net_*/rnx_dns_*, 20) are unchanged. The new "c" decls (eventfd,
+rnx_clock_monotonic_nanos, socketpair, write, read, epoll_*) follow the mmap
+precedent (rnx-side native-c, outside any census class). Census tests pass within
+the 815 suite without any pin update.
+
+Bind-row replacement follow-up: the substrate's `__rnx_reactor_bind_*` rows
+(RtReactorBindForeignDecls) map a handle/task onto the substrate reactor's
+register/submit/complete path. A pocket-backed reactor would replace those rows'
+underlying pump: `registerFd` onto the pocket's epoll fd, readiness delivery via
+the per-token closure, and OpSlot completion via the task's Promise/future settle.
+The token (monotonic u64) would carry the task id through `epoll_data.u64`, the
+same role the substrate's TokenIndex handle plays. Not landed here.
+
+Files changed: `compiler/selfhost/runtime/lib.rnx` (RtReactorState +
+RtReactorPocket + eventfd/clock decls), `compiler/selfhost/runtime/tests/
+reactor_pocket.rnx` (new), `compiler/selfhost/runtime/tests/epoll_pocket.rnx`
+(clock decl import moved to lib), README. No Rust substrate edits, no reactor.rs
+changes, no stdlib edits.
