@@ -3,6 +3,14 @@ use cranelift_codegen::settings::Configurable;
 
 const LARGE_FUNCTION_INSTRS: usize = 16 * 1024;
 
+// SystemMemoryProvider maps every overflow chunk as its own anonymous region.
+// Under parallel codegen the per-thread glibc malloc arenas (64 MiB each)
+// interleave with those mappings and scatter code blobs across GiB-scale
+// gaps; PCRel4 relocations then overflow the i32 range inside cranelift-jit
+// (compiled_blob.rs perform_relocations). One contiguous arena keeps every
+// blob in a single mapping, so PCRel distances stay at code-size scale.
+const JIT_ARENA_RESERVE: usize = 1 << 34;
+
 pub(super) fn default_codegen_jobs() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
@@ -129,7 +137,7 @@ impl Jit {
         timings.finalize = step.elapsed();
         let static_seq = statics.len();
         let cell_seq = cells.len();
-        Ok((Jit { module, funcs: ids, sizes, vec_rets, hot, slots, slot_names, table, versions: BTreeMap::new(), sigs, rt, bytes_fns, statics, static_seq, cells, cell_seq, foreign_ids, imports: import_addrs, epoch: runtime::native::current_closure_epoch(), global_allocator, global_allocator_done: false, panic_handler, panic_handler_done: false }, timings))
+        Ok((Jit { module: ManuallyDrop::new(module), funcs: ids, sizes, vec_rets, hot, slots, slot_names, table, versions: BTreeMap::new(), sigs, rt, bytes_fns, statics, static_seq, cells, cell_seq, foreign_ids, imports: import_addrs, epoch: runtime::native::current_closure_epoch(), global_allocator, global_allocator_done: false, panic_handler, panic_handler_done: false }, timings))
     }
 
     fn global_allocator_addrs(module: &JITModule, lir: &LirModule, ids: &BTreeMap<Arc<str>, FuncId>) -> Option<(usize, usize)> {
@@ -661,6 +669,10 @@ impl Jit {
         if let Some(loaded) = loaded {
             super::register_loaded_prebuilt_stdlib(&mut builder, lir, loaded);
         }
+        builder.memory_provider(Box::new(
+            ArenaMemoryProvider::new_with_size(JIT_ARENA_RESERVE)
+                .map_err(|e| Diagnostic::new(Code::E108, format!("jit arena reserve: {e}")))?,
+        ));
         let module = JITModule::new(builder);
         Ok(module)
     }
@@ -2408,9 +2420,43 @@ impl Jit {
     }
 
     fn finalize_module(module: &mut JITModule, lir: &LirModule, ids: &BTreeMap<Arc<str>, FuncId>, table: &Option<Box<[AtomicU64]>>, imports: &BTreeMap<Arc<str>, usize>) -> Result<BTreeSet<Arc<str>>, Diagnostic> {
-        module.finalize_definitions().map_err(|e| {
-            Diagnostic::new(Code::E108, format!("finalize: {e}"))
+        let dump = std::env::var_os("RNX_JIT_ADDR_DUMP").is_some();
+        let fin = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| module.finalize_definitions()));
+        if dump {
+            let mut lo = usize::MAX;
+            let mut hi = 0usize;
+            let mut n = 0usize;
+            for f in lir.functions.iter() {
+                if let Some(id) = ids.get(&*f.name) {
+                    if imports.contains_key(&*f.name) {
+                        continue;
+                    }
+                    let p = module.get_finalized_function(*id) as usize;
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                    n += 1;
+                }
+            }
+            let status = if fin.is_ok() { "ok" } else { "PANIC" };
+            eprintln!("[jitdump] {status} blobs n={n} lo={lo:#x} hi={hi:#x} span={:#x}", hi.wrapping_sub(lo));
+            for (name, addr) in imports {
+                eprintln!("[jitdump] import {name} {addr:#x}");
+            }
+            eprintln!(
+                "[jitdump] runtime rnx_alloc={:#x} rnx_retain={:#x}",
+                runtime::native::rnx_alloc as *const u8 as usize,
+                runtime::native::rnx_retain as *const u8 as usize
+            );
+        }
+        let fin = fin.map_err(|p| {
+            let msg = p
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| p.downcast_ref::<String>().map(|s| s.as_str()))
+                .unwrap_or("relocation panic");
+            Diagnostic::new(Code::E108, format!("finalize: {msg}"))
         })?;
+        let _ = fin;
             let mut lo = usize::MAX;
         let mut hi = 0usize;
         for (i, f) in lir.functions.iter().enumerate() {
@@ -2740,7 +2786,7 @@ impl Jit {
             if self.statics.contains_key(&text) {
                 continue;
             }
-            let id = define_static(&mut self.module, &text, &mut self.static_seq)?;
+            let id = define_static(&mut *self.module, &text, &mut self.static_seq)?;
             self.statics.insert(text, id);
         }
         Ok(())
@@ -2748,7 +2794,7 @@ impl Jit {
 
     pub(super) fn intern_cells(&mut self, lir: &LirModule) -> Result<(), Diagnostic> {
         while self.cells.len() < lir.statics.len() {
-            let id = define_cell(&mut self.module, &mut self.cell_seq)?;
+            let id = define_cell(&mut *self.module, &mut self.cell_seq)?;
             self.cells.push(id);
         }
         Ok(())

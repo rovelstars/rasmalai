@@ -318,6 +318,16 @@ pub fn run_file_worker(req: &RunRequest, file: &str, order: &[String]) -> FileOu
     run_file_worker_opts(req, file, order, false)
 }
 
+// A cargo rebuild mid-run replaces the binary; /proc/self/exe then reports the
+// old inode's path with a " (deleted)" suffix and execve fails with ENOENT for
+// every later worker. The stripped path resolves to the replacement binary.
+fn exe_path_without_deleted_marker(path: PathBuf) -> PathBuf {
+    match path.to_string_lossy().strip_suffix(" (deleted)") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path,
+    }
+}
+
 fn run_file_worker_opts(
     req: &RunRequest,
     file: &str,
@@ -328,7 +338,9 @@ fn run_file_worker_opts(
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    let exe = std::env::current_exe().unwrap_or_else(|_| Path::new("rnx").to_path_buf());
+    let exe = std::env::current_exe()
+        .map(exe_path_without_deleted_marker)
+        .unwrap_or_else(|_| Path::new("rnx").to_path_buf());
     let sandbox = SandboxDir::create();
     let mut spawn = Command::new(&exe);
     apply_worker_env(&mut spawn, req, file, order, suppress_setup, sandbox.as_path());

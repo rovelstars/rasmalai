@@ -3,11 +3,12 @@ pub(super) use cranelift_codegen::ir::{types, AbiParam, Function as ClFunction, 
 pub(super) use cranelift_codegen::isa::CallConv;
 pub(super) use cranelift_codegen::{settings, Context};
 pub(super) use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-pub(super) use cranelift_jit::{JITBuilder, JITModule};
+pub(super) use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 pub(super) use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, Linkage, Module, ModuleReloc};
 pub(super) use diagnostics::{Code, Diagnostic};
 pub(super) use lir::instr::{Module as LirModule, Function as LirFunction, *};
 pub(super) use std::collections::{BTreeMap, BTreeSet};
+pub(super) use std::mem::ManuallyDrop;
 pub(super) use std::sync::Arc;
 pub(super) use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -298,7 +299,7 @@ struct RtIds {
 }
 
 pub struct Jit {
-    module: JITModule,
+    module: ManuallyDrop<JITModule>,
     funcs: BTreeMap<Arc<str>, FuncId>,
     sizes: BTreeMap<Arc<str>, usize>,
     vec_rets: BTreeSet<Arc<str>>,
@@ -325,10 +326,15 @@ pub struct Jit {
 
 // Dropping a JITModule releases the memory its code lives in. Workers
 // spawned from that code keep running after the entry function returns, so
-// retiring the epoch first waits for them to leave.
+// retiring the epoch first waits for them to leave. The module sits in
+// ManuallyDrop because free_memory consumes it; without this, long-lived
+// processes that re-JIT (hot-swap loops, multi-module test workers) leak one
+// arena reservation plus all touched code pages per dropped module.
 impl Drop for Jit {
     fn drop(&mut self) {
         runtime::native::rnx_jit_module_retire(self.epoch);
+        let module = unsafe { ManuallyDrop::into_inner(std::ptr::read(&self.module)) };
+        unsafe { module.free_memory() };
     }
 }
 
@@ -481,7 +487,7 @@ impl Jit {
             &self.bytes_fns,
             &self.statics,
             &self.cells,
-            &mut self.module,
+            &mut *self.module,
             &mut codegen_ctx.func,
             &mut ctx,
         )?;
@@ -545,7 +551,7 @@ impl Jit {
             &self.bytes_fns,
             &self.statics,
             &self.cells,
-            &mut self.module,
+            &mut *self.module,
             &mut codegen_ctx.func,
             &mut ctx,
         )?;
