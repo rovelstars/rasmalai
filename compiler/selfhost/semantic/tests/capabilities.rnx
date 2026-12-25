@@ -11,6 +11,7 @@ import {
     capabilityTierName,
     capabilityEquals,
     grantCovers,
+    targetGrantsByName,
     GrantIndex,
     analyzeCapabilities,
     analyzeFileGraph,
@@ -471,4 +472,84 @@ test fn grantIndexMatchesLinear(): Void {
         assert(idx.covers(req) == linear, "index matches linear for " + reqStrs[ri]);
         ri = ri + 1;
     }
+}
+
+test fn targetGrantMatrixLinux(): Void {
+    let t = "x86_64-unknown-linux-gnu";
+    assert(targetGrantsByName("alloc", t), "linux alloc");
+    assert(targetGrantsByName("console", t), "linux console");
+    assert(targetGrantsByName("clock", t), "linux clock");
+    assert(targetGrantsByName("fs", t), "linux fs");
+    assert(targetGrantsByName("log", t), "linux log");
+    assert(targetGrantsByName("net", t), "linux net");
+    assert(targetGrantsByName("process", t), "linux process");
+    assert(targetGrantsByName("random", t), "linux random");
+    assert(targetGrantsByName("threads", t), "linux threads");
+    assert(!targetGrantsByName("firmware", t), "linux no firmware");
+    assert(!targetGrantsByName("hardware", t), "linux no hardware");
+}
+
+test fn targetGrantMatrixFreestanding(): Void {
+    let t = "x86_64-unknown-none";
+    assert(targetGrantsByName("alloc", t), "freestanding alloc");
+    assert(targetGrantsByName("hardware", t), "freestanding hardware");
+    assert(!targetGrantsByName("fs", t), "freestanding no fs");
+    assert(!targetGrantsByName("clock", t), "freestanding no clock");
+    assert(!targetGrantsByName("random", t), "freestanding no random");
+    assert(!targetGrantsByName("threads", t), "freestanding no threads");
+    assert(!targetGrantsByName("net", t), "freestanding no net");
+    assert(!targetGrantsByName("process", t), "freestanding no process");
+    assert(!targetGrantsByName("console", t), "freestanding no console");
+    assert(!targetGrantsByName("log", t), "freestanding no log");
+}
+
+test fn targetGrantMatrixWasi(): Void {
+    let t = "wasm32-unknown-wasi";
+    assert(targetGrantsByName("alloc", t), "wasi alloc");
+    assert(targetGrantsByName("console", t), "wasi console");
+    assert(targetGrantsByName("clock", t), "wasi clock");
+    assert(targetGrantsByName("fs", t), "wasi fs");
+    assert(targetGrantsByName("log", t), "wasi log");
+    assert(targetGrantsByName("random", t), "wasi random");
+    assert(!targetGrantsByName("process", t), "wasi no process");
+    assert(!targetGrantsByName("threads", t), "wasi no threads");
+    assert(!targetGrantsByName("net", t), "wasi no net");
+    assert(!targetGrantsByName("firmware", t), "wasi no firmware");
+}
+
+test fn targetGrantMatrixUefi(): Void {
+    let t = "x86_64-unknown-uefi";
+    assert(targetGrantsByName("alloc", t), "uefi alloc");
+    assert(targetGrantsByName("console", t), "uefi console");
+    assert(targetGrantsByName("clock", t), "uefi clock");
+    assert(targetGrantsByName("random", t), "uefi random");
+    assert(targetGrantsByName("firmware", t), "uefi firmware");
+    assert(!targetGrantsByName("fs", t), "uefi no fs");
+    assert(!targetGrantsByName("threads", t), "uefi no threads");
+    assert(!targetGrantsByName("net", t), "uefi no net");
+    assert(!targetGrantsByName("process", t), "uefi no process");
+    assert(!targetGrantsByName("log", t), "uefi no log");
+}
+
+// The fs.isFile lowering path gates on the Fs arm; clock/random follow their
+// own rows. linux+wasi grant fs.isFile; freestanding+uefi deny it.
+test fn fsIsFileGatePerTarget(): Void {
+    let linux = "x86_64-unknown-linux-gnu";
+    let wasi = "wasm32-unknown-wasi";
+    let freestanding = "x86_64-unknown-none";
+    let uefi = "x86_64-unknown-uefi";
+    assert(targetGrantsByName("fs", linux), "fs.isFile allowed on linux");
+    assert(targetGrantsByName("fs", wasi), "fs.isFile allowed on wasi");
+    assert(!targetGrantsByName("fs", freestanding), "fs.isFile denied on freestanding");
+    assert(!targetGrantsByName("fs", uefi), "fs.isFile denied on uefi");
+    assert(targetGrantsByName("clock", linux), "clock allowed on linux");
+    assert(targetGrantsByName("clock", wasi), "clock allowed on wasi");
+    assert(targetGrantsByName("clock", uefi), "clock allowed on uefi");
+    assert(!targetGrantsByName("clock", freestanding), "clock denied on freestanding");
+    assert(targetGrantsByName("random", linux), "random allowed on linux");
+    assert(targetGrantsByName("random", wasi), "random allowed on wasi");
+    assert(targetGrantsByName("random", uefi), "random allowed on uefi");
+    assert(!targetGrantsByName("random", freestanding), "random denied on freestanding");
+    assert(!targetGrantsByName("bogus", linux), "unknown capability denies");
+    assert(!targetGrantsByName("fs", "no-such-triple"), "unknown triple denies");
 }

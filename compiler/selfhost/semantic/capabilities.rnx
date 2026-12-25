@@ -90,6 +90,11 @@ import {
     RuntimeDecl,
     lookupRuntime
 } from "./runtime";
+import {
+    Capability as SysCapability,
+    Target,
+    buildTargetTable
+} from "../sysroot/lib";
 
 export enum CapabilityTier {
     Pure,
@@ -521,6 +526,97 @@ fn grantCovers(grant: Capability, requirement: Capability): Bool {
     }
     if gr == 16 {
         return g == "*" || g == r;
+    }
+    return false;
+}
+
+fn sysCapListHas(caps: Array<String>, name: String): Bool {
+    let i = 0;
+    while i < caps.length() {
+        if caps[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Per-target capability gate, exhaustive over sysroot.core.Capability. Each
+// arm asks the target row's capability list (sysroot/core.rnx buildTargetTable:
+// macos/linux/windows grant alloc,console,clock,fs,log,net,process,random,threads;
+// wasi grants alloc,console,clock,fs,log,random; uefi grants alloc,console,clock,
+// random,firmware; freestanding grants only alloc,hardware). The fs.isFile lowering
+// path gates on the Fs arm; Clock/Random arms deny on freestanding rows, which lack
+// both fields, matching the sibling deny-by-default rows.
+fn targetGrants(sysCap: SysCapability, target: Target): Bool {
+    let caps = target.capabilities;
+    switch sysCap {
+        case.SysCapability.Alloc: return sysCapListHas(caps, "alloc");
+        case.SysCapability.Console: return sysCapListHas(caps, "console");
+        case.SysCapability.Clock: return sysCapListHas(caps, "clock");
+        case.SysCapability.Fs: return sysCapListHas(caps, "fs");
+        case.SysCapability.Log: return sysCapListHas(caps, "log");
+        case.SysCapability.Net: return sysCapListHas(caps, "net");
+        case.SysCapability.Process: return sysCapListHas(caps, "process");
+        case.SysCapability.Random: return sysCapListHas(caps, "random");
+        case.SysCapability.Threads: return sysCapListHas(caps, "threads");
+        case.SysCapability.Firmware: return sysCapListHas(caps, "firmware");
+        case.SysCapability.Hardware: return sysCapListHas(caps, "hardware");
+    }
+}
+
+fn parseSysCap(s: String): SysCapability? {
+    if s == "alloc" {
+        return SysCapability.Alloc;
+    }
+    if s == "console" {
+        return SysCapability.Console;
+    }
+    if s == "clock" {
+        return SysCapability.Clock;
+    }
+    if s == "fs" {
+        return SysCapability.Fs;
+    }
+    if s == "log" {
+        return SysCapability.Log;
+    }
+    if s == "net" {
+        return SysCapability.Net;
+    }
+    if s == "process" {
+        return SysCapability.Process;
+    }
+    if s == "random" {
+        return SysCapability.Random;
+    }
+    if s == "threads" {
+        return SysCapability.Threads;
+    }
+    if s == "firmware" {
+        return SysCapability.Firmware;
+    }
+    if s == "hardware" {
+        return SysCapability.Hardware;
+    }
+    return null;
+}
+
+// Public gate: does `triple` grant capability `cap`? Unknown capability or
+// unknown triple denies. C-ABI string surface because export fn params cannot
+// be enums/classes; the exhaustive switch lives in targetGrants above.
+export fn targetGrantsByName(cap: String, triple: String): Bool {
+    let parsed = parseSysCap(cap);
+    if parsed == null {
+        return false;
+    }
+    let all = buildTargetTable();
+    let i = 0;
+    while i < all.length() {
+        if all[i].triple == triple {
+            return targetGrants(parsed as SysCapability, all[i]);
+        }
+        i = i + 1;
     }
     return false;
 }

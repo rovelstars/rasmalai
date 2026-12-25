@@ -24,6 +24,7 @@ export {
     capabilityFromStr,
     parseCapability,
     grantCovers,
+    targetGrantsByName,
     capabilityEquals,
     GrantIndex,
     SecurityDiagnostic,
