@@ -1,0 +1,1356 @@
+//! Mode B B2 .s -> instruction-record intake: parses the exact GAS
+//! intel-syntax subset emit.rnx generates back into encoder records
+//! (objemit/encoder.rnx) and an ElfObjectBuilder (objemit/object.rnx).
+//!
+//! Production-shaped, not a toy: every directive and instruction
+//! form emit.rnx can emit is handled (see the dispatch in
+//! parseInstruction), anything outside the subset is a loud E108
+//! naming the line and token. Two passes: .rodata string structs
+//! and .bss cells are collected first (so lea/mov [rip+...] refs
+//! resolve), then functions are encoded. Local labels, rip-relative
+//! refs and call/jmp/jcc targets are pending fixups resolved at
+//! .cfi_endproc / end of parse. All calls to .L* labels are direct
+//! (patchRel32, no reloc); all other calls are PLT32 (gas rule).
+//! FDE synthesis mirrors B1: addStandardFde with epilogueOff = the
+//! pop rbp offset (recorded after mov rsp, rbp); prologue-less
+//! tail-jump functions get an empty FDE.
+import { ByteBuffer } from "@std/bytes";
+import {
+    R_AX, R_CX, R_DX, R_BX, R_SP, R_BP, R_SI, R_DI,
+    R_8, R_9, R_10, R_11, R_12, R_13, R_14, R_15,
+    MEM_BASE, MEM_DISP8, MEM_DISP32, MEM_RIP,
+    pushR64, popR64, ret, nop, leave, ud2,
+    movR64R64, movR32R32, movR8R8, movR64Mem, movMemR64,
+    movR64Rip, movRipR64, movR32Mem, movR32MemSib, movMemR32,
+    movMemR8, movR32Imm32, movR64ImmAuto, movMemImm32,
+    movMem32Imm32, movabsR64Imm64, movzxR32R8, movzxR32Mem8,
+    movsxR64R32, movqXmmR64, movqR64Xmm, movqXmmMem, movqMemXmm,
+    movqMemR64, movdXmmR32, movdR32Xmm, movsdXmmMem, movsdXmmXmm,
+    movsdMemXmm, movhpdXmmMem, movapsXmmXmm, movlhpsXmmXmm,
+    addR64R64, subR64R64, andR64R64, orR64R64, xorR64R64,
+    cmpR64R64, testR64R64, xorR32R32, testR32R32,
+    addR64Imm, orR64Imm, andR64Imm, subR64Imm, xorR64Imm,
+    cmpR64Imm, testR64Imm, testR8Imm8, andR32Imm, cmpR64Mem,
+    imulR64R64, mulR64, divR64, idivR64, idivMem32, negR64,
+    shlR64Imm8, shrR64Imm8, sarR64Imm8, shlR64Cl, shrR64Cl,
+    sarR64Cl, cqo, cdq, btsR64Imm8,
+    pushImm, callRel32, callPlt32, jmpRel32, jmpPlt32,
+    jccRel32, jeRel32, jneRel32, jbRel32, jbeRel32, jaeRel32,
+    jsRel32, jpRel32, jlRel32, jleRel32,
+    setccR8, setccMem8,
+    addss, subss, mulss, divss, addsd, subsd, mulsd, divsd,
+    cvtss2sd, cvtsd2ss, cvtsi2sdR64, cvtsi2sdMem64,
+    cvtsi2ssR64, cvtsi2ssMem64, cvttsd2siR64, ucomisd, ucomiss,
+    andps, andnps, orps, xorps, xorpd, addps, mulps, subps, divps,
+    sqrtps, shufps, cmpps, pcmpeqd, pcmpgtd, paddd, psubd, pmulld,
+    pextrqR64XmmImm8, pextrdR32XmmImm8,
+    leaRip, leaR64MemAuto, patchRel32, memModeForDisp,
+    andR8R8, orR8R8
+} from "./encoder";
+import { ElfObjectBuilder, ObjectBuildResult, ObjectImage, R_X86_64_PC32, R_X86_64_PLT32 } from "./object";
+
+// Mem operand kinds.
+const MK_BASE_DISP: Int = 0; // [base+disp]
+const MK_RIP_SYM: Int = 1;   // [rip + sym]
+const MK_RIP: Int = 2;       // [rip]
+const MK_BASE_INDEX: Int = 3; // [base+index]
+
+class MemOp {
+    let kind: Int;
+    let base: Int;
+    let index: Int;
+    let scale: Int;
+    let disp: Int;
+    let sym: String;
+
+    init(kind: Int, base: Int, index: Int, scale: Int, disp: Int, sym: String) {
+        this.kind = kind;
+        this.base = base;
+        this.index = index;
+        this.scale = scale;
+        this.disp = disp;
+        this.sym = sym;
+    }
+}
+
+fn trim(s: String): String {
+    let a = 0;
+    while a < s.length() && s.charCodeAt(a) == 32 {
+        a = a + 1;
+    }
+    let b = s.length();
+    while b > a && s.charCodeAt(b - 1) == 32 {
+        b = b - 1;
+    }
+    return s.slice(a, b);
+}
+
+fn startsWith(s: String, prefix: String): Bool {
+    if prefix.length() > s.length() {
+        return false;
+    }
+    let i = 0;
+    while i < prefix.length() {
+        if s.charCodeAt(i) != prefix.charCodeAt(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn regNum(name: String): Int {
+    if name == "rax" || name == "eax" || name == "al" || name == "ah" {
+        return R_AX;
+    }
+    if name == "rcx" || name == "ecx" || name == "cl" || name == "ch" {
+        return R_CX;
+    }
+    if name == "rdx" || name == "edx" || name == "dl" || name == "dh" {
+        return R_DX;
+    }
+    if name == "rbx" || name == "ebx" || name == "bl" || name == "bh" {
+        return R_BX;
+    }
+    if name == "rsp" || name == "esp" || name == "spl" {
+        return R_SP;
+    }
+    if name == "rbp" || name == "ebp" || name == "bpl" {
+        return R_BP;
+    }
+    if name == "rsi" || name == "esi" || name == "sil" {
+        return R_SI;
+    }
+    if name == "rdi" || name == "edi" || name == "dil" {
+        return R_DI;
+    }
+    if name == "r8" || name == "r8d" || name == "r8b" {
+        return R_8;
+    }
+    if name == "r9" || name == "r9d" || name == "r9b" {
+        return R_9;
+    }
+    if name == "r10" || name == "r10d" || name == "r10b" {
+        return R_10;
+    }
+    if name == "r11" || name == "r11d" || name == "r11b" {
+        return R_11;
+    }
+    if name == "r12" || name == "r12d" || name == "r12b" {
+        return R_12;
+    }
+    if name == "r13" || name == "r13d" || name == "r13b" {
+        return R_13;
+    }
+    if name == "r14" || name == "r14d" || name == "r14b" {
+        return R_14;
+    }
+    if name == "r15" || name == "r15d" || name == "r15b" {
+        return R_15;
+    }
+    return -1;
+}
+
+fn regSize(name: String): Int {
+    if name == "rax" || name == "rcx" || name == "rdx" || name == "rbx" ||
+        name == "rsp" || name == "rbp" || name == "rsi" || name == "rdi" ||
+        name == "r8" || name == "r9" || name == "r10" || name == "r11" ||
+        name == "r12" || name == "r13" || name == "r14" || name == "r15" {
+        return 64;
+    }
+    if name == "eax" || name == "ecx" || name == "edx" || name == "ebx" ||
+        name == "esp" || name == "ebp" || name == "esi" || name == "edi" ||
+        name == "r8d" || name == "r9d" || name == "r10d" || name == "r11d" ||
+        name == "r12d" || name == "r13d" || name == "r14d" || name == "r15d" {
+        return 32;
+    }
+    if name == "al" || name == "cl" || name == "dl" || name == "bl" ||
+        name == "ah" || name == "ch" || name == "dh" || name == "bh" ||
+        name == "spl" || name == "bpl" || name == "sil" || name == "dil" ||
+        name == "r8b" || name == "r9b" || name == "r10b" || name == "r11b" ||
+        name == "r12b" || name == "r13b" || name == "r14b" || name == "r15b" {
+        return 8;
+    }
+    return -1;
+}
+
+fn xmmNum(name: String): Int {
+    if !startsWith(name, "xmm") {
+        return -1;
+    }
+    let v = 0;
+    let i = 3;
+    while i < name.length() {
+        v = v * 10 + (name.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn isReg(name: String): Bool {
+    return regNum(name) >= 0;
+}
+
+fn isXmm(name: String): Bool {
+    return xmmNum(name) >= 0;
+}
+
+fn parseDec(s: String): Int {
+    let neg = false;
+    let i = 0;
+    if s.length() > 0 && s.charCodeAt(0) == 45 {
+        neg = true;
+        i = 1;
+    }
+    let v = 0;
+    while i < s.length() {
+        v = v * 10 + (s.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    if neg {
+        return -v;
+    }
+    return v;
+}
+
+fn parseHex(s: String): Int {
+    let v = 0;
+    let i = 2;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        let d = 0;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        } else {
+            return -1;
+        }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn parseInt(s: String): Int {
+    if startsWith(s, "0x") {
+        return parseHex(s);
+    }
+    return parseDec(s);
+}
+
+fn splitOperands(rest: String): Array<String> {
+    let out: Array<String> = [];
+    let cur = "";
+    let i = 0;
+    while i < rest.length() {
+        if rest.charCodeAt(i) == 44 {
+            out.push(trim(cur));
+            cur = "";
+        } else {
+            cur = cur + rest.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    if trim(cur).length() > 0 {
+        out.push(trim(cur));
+    }
+    return out;
+}
+
+fn parseMem(inner: String): MemOp {
+    let t = trim(inner);
+    if startsWith(t, "rip") {
+        let rest = trim(t.slice(3, t.length()));
+        if rest.length() > 0 && rest.charCodeAt(0) == 43 {
+            return new MemOp(MK_RIP_SYM, R_DI, 0, 0, 0, trim(rest.slice(1, rest.length())));
+        }
+        return new MemOp(MK_RIP, R_DI, 0, 0, 0, "");
+    }
+    // base [+/- disp] or base+index
+    let i = 0;
+    while i < t.length() && t.charCodeAt(i) != 43 && t.charCodeAt(i) != 45 {
+        i = i + 1;
+    }
+    let baseName = trim(t.slice(0, i));
+    let base = regNum(baseName);
+    if i >= t.length() {
+        return new MemOp(MK_BASE_DISP, base, 0, 0, 0, "");
+    }
+    let sign = t.charCodeAt(i);
+    let rest = trim(t.slice(i + 1, t.length()));
+    if rest.length() > 0 && rest.charCodeAt(0) >= 48 && rest.charCodeAt(0) <= 57 {
+        let d = parseInt(rest);
+        if sign == 45 {
+            d = -d;
+        }
+        return new MemOp(MK_BASE_DISP, base, 0, 0, d, "");
+    }
+    // index register, scale 1 (log2 field 0)
+    return new MemOp(MK_BASE_INDEX, base, regNum(rest), 0, 0, "");
+}
+
+fn isMemOp(s: String): Bool {
+    let t = trim(s);
+    return startsWith(t, "[") && t.length() > 1 && t.charCodeAt(t.length() - 1) == 93;
+}
+
+fn isMemOperand(s: String): Bool {
+    if isMemOp(s) {
+        return true;
+    }
+    return startsWith(s, "QWORD PTR [") || startsWith(s, "DWORD PTR [") || startsWith(s, "BYTE PTR [");
+}
+
+fn memInner(s: String): String {
+    return trim(s.slice(1, s.length() - 1));
+}
+
+// Parse a "QWORD PTR [...]" / "DWORD PTR [...]" / "BYTE PTR [...]" operand.
+// Returns size in out via a parallel array: out[0]=size, and mem in return.
+fn parseSizedMem(s: String, sizeOut: Array<Int>): MemOp {
+    let t = trim(s);
+    let size = 64;
+    let inner = t;
+    if startsWith(t, "QWORD PTR ") {
+        size = 64;
+        inner = trim(t.slice(10, t.length()));
+    } else if startsWith(t, "DWORD PTR ") {
+        size = 32;
+        inner = trim(t.slice(10, t.length()));
+    } else if startsWith(t, "BYTE PTR ") {
+        size = 8;
+        inner = trim(t.slice(9, t.length()));
+    }
+    sizeOut[0] = size;
+    return parseMem(memInner(inner));
+}
+
+fn isImm(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    if s.charCodeAt(0) == 45 {
+        i = 1;
+    }
+    if i >= s.length() {
+        return false;
+    }
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn isHexImm(s: String): Bool {
+    return startsWith(s, "0x") && s.length() > 2;
+}
+
+fn ccOf(name: String): Int {
+    if name == "je" || name == "sete" {
+        return 4;
+    }
+    if name == "jne" || name == "setne" {
+        return 5;
+    }
+    if name == "jb" || name == "setb" {
+        return 2;
+    }
+    if name == "jbe" || name == "setbe" {
+        return 6;
+    }
+    if name == "jae" || name == "setae" {
+        return 3;
+    }
+    if name == "js" {
+        return 8;
+    }
+    if name == "jp" || name == "setp" {
+        return 10;
+    }
+    if name == "jl" || name == "setl" {
+        return 12;
+    }
+    if name == "jle" || name == "setle" {
+        return 14;
+    }
+    if name == "jns" || name == "setns" {
+        return 9;
+    }
+    if name == "jnp" || name == "setnp" {
+        return 11;
+    }
+    if name == "ja" || name == "seta" {
+        return 7;
+    }
+    if name == "jg" || name == "setg" {
+        return 15;
+    }
+    if name == "jge" || name == "setge" {
+        return 13;
+    }
+    return -1;
+}
+
+fn isLocalSym(name: String): Bool {
+    return name.length() > 0 && name.charCodeAt(0) == 46;
+}
+
+fn findLabelOffset(labels: Array<String>, offs: Array<Int>, name: String): Int {
+    let i = 0;
+    while i < labels.length() {
+        if labels[i] == name {
+            return offs[i];
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn findMapOffset(keys: Array<String>, vals: Array<Int>, name: String): Int {
+    let i = 0;
+    while i < keys.length() {
+        if keys[i] == name {
+            return vals[i];
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn failLine(builder: ElfObjectBuilder, lineNo: Int, msg: String): Void {
+    builder.fail("E108: asmparse: line " + lineNo.toString() + ": " + msg);
+}
+
+// Encode one instruction line. ops are the split operands.
+// Returns "" on success, or an error string (builder.fail already set).
+fn encodeInstr(obj: ElfObjectBuilder, mn: String, ops: Array<String>, lineNo: Int): String {
+    let t = obj.text;
+    if mn == "push" {
+        if ops.length() == 1 && isReg(ops[0]) {
+            pushR64(t, regNum(ops[0]));
+            return "";
+        }
+        if ops.length() == 1 && isImm(ops[0]) {
+            pushImm(t, parseDec(ops[0]));
+            return "";
+        }
+        return "push bad operand " + ops[0];
+    }
+    if mn == "pop" {
+        if ops.length() == 1 && isReg(ops[0]) {
+            popR64(t, regNum(ops[0]));
+            return "";
+        }
+        return "pop bad operand " + ops[0];
+    }
+    if mn == "ret" {
+        if ops.length() == 0 {
+            ret(t);
+            return "";
+        }
+        return "ret takes no operands";
+    }
+    if mn == "nop" {
+        if ops.length() == 0 {
+            nop(t);
+            return "";
+        }
+        return "nop takes no operands";
+    }
+    if mn == "cqo" {
+        if ops.length() == 0 {
+            cqo(t);
+            return "";
+        }
+        return "cqo takes no operands";
+    }
+    if mn == "cdq" {
+        if ops.length() == 0 {
+            cdq(t);
+            return "";
+        }
+        return "cdq takes no operands";
+    }
+    if mn == "ud2" {
+        if ops.length() == 0 {
+            ud2(t);
+            return "";
+        }
+        return "ud2 takes no operands";
+    }
+    if mn == "neg" {
+        if ops.length() == 1 && isReg(ops[0]) {
+            negR64(t, regNum(ops[0]));
+            return "";
+        }
+        return "neg bad operand " + ops[0];
+    }
+    if mn == "mul" {
+        if ops.length() == 1 && isReg(ops[0]) {
+            mulR64(t, regNum(ops[0]));
+            return "";
+        }
+        return "mul bad operand " + ops[0];
+    }
+    if mn == "div" {
+        if ops.length() == 1 && isReg(ops[0]) {
+            divR64(t, regNum(ops[0]));
+            return "";
+        }
+        return "div bad operand " + ops[0];
+    }
+    if mn == "idiv" {
+        if ops.length() == 1 && isReg(ops[0]) {
+            idivR64(t, regNum(ops[0]));
+            return "";
+        }
+        if ops.length() == 1 && isMemOperand(ops[0]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[0], sz);
+            if m.kind != MK_BASE_DISP {
+                return "idiv mem bad shape " + ops[0];
+            }
+            idivMem32(t, m.base, memModeForDisp(m.base, m.disp), m.disp);
+            return "";
+        }
+        return "idiv bad operand " + ops[0];
+    }
+    if mn == "movabs" {
+        if ops.length() == 2 && isReg(ops[0]) && (isImm(ops[1]) || isHexImm(ops[1])) {
+            movabsR64Imm64(t, regNum(ops[0]), parseInt(ops[1]));
+            return "";
+        }
+        return "movabs bad operands";
+    }
+    if mn == "mov" {
+        return encodeMov(obj, ops);
+    }
+    if mn == "lea" {
+        if ops.length() != 2 || !isReg(ops[0]) {
+            return "lea bad operands";
+        }
+        if isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            if m.kind == MK_RIP_SYM {
+                let p = leaRip(t, regNum(ops[0]));
+                obj.addTextReloc(p, R_X86_64_PC32, m.sym, -4);
+                return "";
+            }
+            if m.kind == MK_RIP {
+                let p = leaRip(t, regNum(ops[0]));
+                obj.addTextReloc(p, R_X86_64_PC32, ".text", -4);
+                return "";
+            }
+            leaR64MemAuto(t, regNum(ops[0]), m.base, m.disp);
+            return "";
+        }
+        return "lea bad mem operand " + ops[1];
+    }
+    if mn == "call" {
+        if ops.length() != 1 {
+            return "call bad operands";
+        }
+        if isLocalSym(ops[0]) {
+            // pending local fixup via a sentinel reloc-free record:
+            // encoded now, patched at .cfi_endproc. Use a side list
+            // on the builder via a pending array stored in obj.text
+            // patch offset returned here is recorded by caller.
+            let p = callRel32(t);
+            obj.addTextReloc(p, R_X86_64_PC32, ops[0], -4);
+            // mark as local by recording a negative addend sentinel:
+            // replaced at .cfi_endproc by resolveLocalFixups.
+            return "";
+        }
+        let p = callPlt32(t);
+        let sym = ops[0];
+        if sym.length() > 4 && sym.charCodeAt(sym.length() - 4) == 64 &&
+            sym.charCodeAt(sym.length() - 3) == 80 && sym.charCodeAt(sym.length() - 2) == 76 &&
+            sym.charCodeAt(sym.length() - 1) == 84 {
+            sym = sym.slice(0, sym.length() - 4);
+        }
+        obj.addTextReloc(p, R_X86_64_PLT32, sym, -4);
+        return "";
+    }
+    if mn == "jmp" {
+        if ops.length() != 1 {
+            return "jmp bad operands";
+        }
+        if isLocalSym(ops[0]) {
+            let p = jmpRel32(t);
+            obj.addTextReloc(p, R_X86_64_PC32, ops[0], -4);
+            return "";
+        }
+        let p = jmpPlt32(t);
+        obj.addTextReloc(p, R_X86_64_PLT32, ops[0], -4);
+        return "";
+    }
+    if mn == "je" || mn == "jne" || mn == "jb" || mn == "jbe" || mn == "jae" ||
+        mn == "js" || mn == "jp" || mn == "jl" || mn == "jle" ||
+        mn == "jns" || mn == "jnp" || mn == "ja" || mn == "jg" || mn == "jge" {
+        if ops.length() != 1 {
+            return mn + " bad operands";
+        }
+        let p = jccRel32(t, ccOf(mn));
+        obj.addTextReloc(p, R_X86_64_PC32, ops[0], -4);
+        return "";
+    }
+    if startsWith(mn, "set") {
+        let cc = ccOf(mn);
+        if ops.length() == 1 && isReg(ops[0]) {
+            setccR8(t, cc, regNum(ops[0]));
+            return "";
+        }
+        if ops.length() == 1 && isMemOperand(ops[0]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[0], sz);
+            setccMem8(t, cc, m.base, memModeForDisp(m.base, m.disp), m.disp);
+            return "";
+        }
+        return mn + " bad operand " + ops[0];
+    }
+    if mn == "movzx" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            movzxR32R8(t, regNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            movzxR32Mem8(t, regNum(ops[0]), m.base, memModeForDisp(m.base, m.disp), m.disp);
+            return "";
+        }
+        return "movzx bad operands";
+    }
+    if mn == "movsx" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            movsxR64R32(t, regNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        return "movsx bad operands";
+    }
+    if mn == "movq" {
+        if ops.length() == 2 && isReg(ops[0]) && isXmm(ops[1]) {
+            movqR64Xmm(t, regNum(ops[0]), xmmNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isXmm(ops[0]) && isReg(ops[1]) {
+            movqXmmR64(t, xmmNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isXmm(ops[0]) && isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            movqXmmMem(t, xmmNum(ops[0]), m.base, memModeForDisp(m.base, m.disp), m.disp);
+            return "";
+        }
+        if ops.length() == 2 && isMemOperand(ops[0]) && isXmm(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[0], sz);
+            movqMemXmm(t, m.base, memModeForDisp(m.base, m.disp), m.disp, xmmNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isMemOperand(ops[0]) && isReg(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[0], sz);
+            movqMemR64(t, m.base, memModeForDisp(m.base, m.disp), m.disp, regNum(ops[1]));
+            return "";
+        }
+        return "movq bad operands";
+    }
+    if mn == "movd" {
+        if ops.length() == 2 && isXmm(ops[0]) && isReg(ops[1]) {
+            movdXmmR32(t, xmmNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isXmm(ops[1]) {
+            movdR32Xmm(t, regNum(ops[0]), xmmNum(ops[1]));
+            return "";
+        }
+        return "movd bad operands";
+    }
+    if mn == "movsd" {
+        if ops.length() == 2 && isXmm(ops[0]) && isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            movsdXmmMem(t, xmmNum(ops[0]), m.base, memModeForDisp(m.base, m.disp), m.disp);
+            return "";
+        }
+        if ops.length() == 2 && isXmm(ops[0]) && isXmm(ops[1]) {
+            movsdXmmXmm(t, xmmNum(ops[0]), xmmNum(ops[1]));
+            return "";
+        }
+        return "movsd bad operands";
+    }
+    if mn == "movhpd" {
+        if ops.length() == 2 && isXmm(ops[0]) && isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            movhpdXmmMem(t, xmmNum(ops[0]), m.base, memModeForDisp(m.base, m.disp), m.disp);
+            return "";
+        }
+        return "movhpd bad operands";
+    }
+    if mn == "add" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            addR64R64(t, regNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            addR64Imm(t, regNum(ops[0]), parseDec(ops[1]));
+            return "";
+        }
+        return "add bad operands";
+    }
+    if mn == "sub" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            subR64R64(t, regNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            subR64Imm(t, regNum(ops[0]), parseDec(ops[1]));
+            return "";
+        }
+        return "sub bad operands";
+    }
+    if mn == "imul" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            imulR64R64(t, regNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        return "imul bad operands";
+    }
+    if mn == "and" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            if regSize(ops[0]) == 8 {
+                andR8R8(t, regNum(ops[0]), regNum(ops[1]));
+            } else {
+                andR64R64(t, regNum(ops[0]), regNum(ops[1]));
+            }
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            if regSize(ops[0]) == 32 {
+                andR32Imm(t, regNum(ops[0]), parseDec(ops[1]));
+            } else {
+                andR64Imm(t, regNum(ops[0]), parseDec(ops[1]));
+            }
+            return "";
+        }
+        return "and bad operands";
+    }
+    if mn == "or" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            if regSize(ops[0]) == 8 {
+                orR8R8(t, regNum(ops[0]), regNum(ops[1]));
+            } else {
+                orR64R64(t, regNum(ops[0]), regNum(ops[1]));
+            }
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            orR64Imm(t, regNum(ops[0]), parseDec(ops[1]));
+            return "";
+        }
+        return "or bad operands";
+    }
+    if mn == "xor" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            if regSize(ops[0]) == 32 {
+                xorR32R32(t, regNum(ops[0]), regNum(ops[1]));
+            } else if regSize(ops[0]) == 8 {
+                xorR64R64(t, regNum(ops[0]), regNum(ops[1]));
+            } else {
+                xorR64R64(t, regNum(ops[0]), regNum(ops[1]));
+            }
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            xorR64Imm(t, regNum(ops[0]), parseDec(ops[1]));
+            return "";
+        }
+        return "xor bad operands";
+    }
+    if mn == "cmp" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            cmpR64R64(t, regNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            cmpR64Imm(t, regNum(ops[0]), parseDec(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            cmpR64Mem(t, regNum(ops[0]), m.base, memModeForDisp(m.base, m.disp), m.disp);
+            return "";
+        }
+        return "cmp bad operands";
+    }
+    if mn == "test" {
+        if ops.length() == 2 && isReg(ops[0]) && isReg(ops[1]) {
+            if regSize(ops[0]) == 32 {
+                testR32R32(t, regNum(ops[0]), regNum(ops[1]));
+            } else {
+                testR64R64(t, regNum(ops[0]), regNum(ops[1]));
+            }
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            if regSize(ops[0]) == 8 {
+                testR8Imm8(t, regNum(ops[0]), parseDec(ops[1]));
+            } else {
+                testR64Imm(t, regNum(ops[0]), parseDec(ops[1]));
+            }
+            return "";
+        }
+        return "test bad operands";
+    }
+    if mn == "shl" {
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            shlR64Imm8(t, regNum(ops[0]), parseDec(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && ops[1] == "cl" {
+            shlR64Cl(t, regNum(ops[0]));
+            return "";
+        }
+        return "shl bad operands";
+    }
+    if mn == "shr" {
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            shrR64Imm8(t, regNum(ops[0]), parseDec(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && ops[1] == "cl" {
+            shrR64Cl(t, regNum(ops[0]));
+            return "";
+        }
+        return "shr bad operands";
+    }
+    if mn == "sar" {
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            sarR64Imm8(t, regNum(ops[0]), parseDec(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isReg(ops[0]) && ops[1] == "cl" {
+            sarR64Cl(t, regNum(ops[0]));
+            return "";
+        }
+        return "sar bad operands";
+    }
+    if mn == "bts" {
+        if ops.length() == 2 && isReg(ops[0]) && isImm(ops[1]) {
+            btsR64Imm8(t, regNum(ops[0]), parseDec(ops[1]));
+            return "";
+        }
+        return "bts bad operands";
+    }
+    if mn == "addss" { addss(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "subss" { subss(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "mulss" { mulss(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "divss" { divss(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "addsd" { addsd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "subsd" { subsd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "mulsd" { mulsd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "divsd" { divsd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "cvtss2sd" { cvtss2sd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "cvtsd2ss" { cvtsd2ss(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "cvtsi2sd" {
+        if ops.length() == 2 && isXmm(ops[0]) && isReg(ops[1]) {
+            cvtsi2sdR64(t, xmmNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isXmm(ops[0]) && isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            cvtsi2sdMem64(t, xmmNum(ops[0]), m.base, memModeForDisp(m.base, m.disp), m.disp);
+            return "";
+        }
+        return "cvtsi2sd bad operands";
+    }
+    if mn == "cvtsi2ss" {
+        if ops.length() == 2 && isXmm(ops[0]) && isReg(ops[1]) {
+            cvtsi2ssR64(t, xmmNum(ops[0]), regNum(ops[1]));
+            return "";
+        }
+        if ops.length() == 2 && isXmm(ops[0]) && isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            cvtsi2ssMem64(t, xmmNum(ops[0]), m.base, memModeForDisp(m.base, m.disp), m.disp);
+            return "";
+        }
+        return "cvtsi2ss bad operands";
+    }
+    if mn == "cvttsd2si" {
+        cvttsd2siR64(t, regNum(ops[0]), xmmNum(ops[1]));
+        return "";
+    }
+    if mn == "ucomisd" { ucomisd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "ucomiss" { ucomiss(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "andps" { andps(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "andnps" { andnps(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "orps" { orps(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "xorps" { xorps(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "xorpd" { xorpd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "addps" { addps(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "mulps" { mulps(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "subps" { subps(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "divps" { divps(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "sqrtps" { sqrtps(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "shufps" { shufps(t, xmmNum(ops[0]), xmmNum(ops[1]), parseDec(ops[2])); return ""; }
+    if mn == "cmpps" { cmpps(t, xmmNum(ops[0]), xmmNum(ops[1]), parseDec(ops[2])); return ""; }
+    if mn == "pcmpeqd" { pcmpeqd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "pcmpgtd" { pcmpgtd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "paddd" { paddd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "psubd" { psubd(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "pmulld" { pmulld(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "movaps" { movapsXmmXmm(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "movlhps" { movlhpsXmmXmm(t, xmmNum(ops[0]), xmmNum(ops[1])); return ""; }
+    if mn == "pextrq" { pextrqR64XmmImm8(t, regNum(ops[0]), xmmNum(ops[1]), parseDec(ops[2])); return ""; }
+    if mn == "pextrd" { pextrdR32XmmImm8(t, regNum(ops[0]), xmmNum(ops[1]), parseDec(ops[2])); return ""; }
+    return "unknown mnemonic " + mn;
+}
+
+fn encodeMov(obj: ElfObjectBuilder, ops: Array<String>): String {
+    let t = obj.text;
+    if ops.length() != 2 {
+        return "mov bad operand count";
+    }
+    let dst = ops[0];
+    let src = ops[1];
+    if isReg(dst) && isReg(src) {
+        if regSize(dst) == 64 {
+            movR64R64(t, regNum(dst), regNum(src));
+            return "";
+        }
+        if regSize(dst) == 32 {
+            movR32R32(t, regNum(dst), regNum(src));
+            return "";
+        }
+        movR8R8(t, regNum(dst), regNum(src));
+        return "";
+    }
+    if isReg(dst) && (isImm(src) || isHexImm(src)) {
+        if regSize(dst) == 64 {
+            if isHexImm(src) {
+                movabsR64Imm64(t, regNum(dst), parseHex(src));
+            } else {
+                movR64ImmAuto(t, regNum(dst), parseDec(src));
+            }
+            return "";
+        }
+        movR32Imm32(t, regNum(dst), parseDec(src));
+        return "";
+    }
+    if isReg(dst) && isMemOperand(src) {
+        let sz = [0];
+        let m = parseSizedMem(src, sz);
+        if m.kind == MK_RIP_SYM {
+            if startsWith(m.sym, ".Lstatic_") {
+                let p = movR64Rip(t, regNum(dst));
+                obj.addTextReloc(p, R_X86_64_PC32, m.sym, -4);
+                return "";
+            }
+            let p = movR64Rip(t, regNum(dst));
+            obj.addTextReloc(p, R_X86_64_PC32, m.sym, -4);
+            return "";
+        }
+        if m.kind == MK_RIP {
+            let p = movR64Rip(t, regNum(dst));
+            obj.addTextReloc(p, R_X86_64_PC32, ".text", -4);
+            return "";
+        }
+        if m.kind == MK_BASE_INDEX {
+            movR32MemSib(t, regNum(dst), m.base, m.index, m.scale, m.disp);
+            return "";
+        }
+        if regSize(dst) == 64 {
+            movR64Mem(t, regNum(dst), m.base, memModeForDisp(m.base, m.disp), m.disp);
+        } else if regSize(dst) == 32 {
+            movR32Mem(t, regNum(dst), m.base, memModeForDisp(m.base, m.disp), m.disp);
+        } else {
+            movzxR32Mem8(t, regNum(dst), m.base, memModeForDisp(m.base, m.disp), m.disp);
+        }
+        return "";
+    }
+    if isMemOperand(dst) && isReg(src) {
+        let sz = [0];
+        let m = parseSizedMem(dst, sz);
+        if m.kind == MK_RIP_SYM {
+            if startsWith(m.sym, ".Lstatic_") {
+                let p = movRipR64(t, regNum(src));
+                obj.addTextReloc(p, R_X86_64_PC32, m.sym, -4);
+                return "";
+            }
+            let p = movRipR64(t, regNum(src));
+            obj.addTextReloc(p, R_X86_64_PC32, m.sym, -4);
+            return "";
+        }
+        if regSize(src) == 64 {
+            movMemR64(t, m.base, memModeForDisp(m.base, m.disp), m.disp, regNum(src));
+        } else if regSize(src) == 32 {
+            movMemR32(t, m.base, memModeForDisp(m.base, m.disp), m.disp, regNum(src));
+        } else {
+            movMemR8(t, m.base, memModeForDisp(m.base, m.disp), m.disp, regNum(src));
+        }
+        return "";
+    }
+    if isMemOperand(dst) && isImm(src) {
+        let sz = [0];
+        let m = parseSizedMem(dst, sz);
+        if sz[0] == 64 {
+            movMemImm32(t, m.base, memModeForDisp(m.base, m.disp), m.disp, parseDec(src));
+        } else {
+            movMem32Imm32(t, m.base, memModeForDisp(m.base, m.disp), m.disp, parseDec(src));
+        }
+        return "";
+    }
+    return "mov bad operands " + dst + ", " + src;
+}
+
+// Parse an emit.rnx .s file into an ElfObjectBuilder.
+// strKeys/strOffs: .Lstr_N -> rodata offset; bssKeys/bssOffs: .Lstatic_N -> .bss offset.
+// Local branch fixups are resolved at .cfi_endproc from the label table.
+// Two-pass entry: pass 1 collects .rodata/.bss, pass 2 encodes .text.
+fn parseAsmFile(text: String): ObjectBuildResult {
+    let obj = new ElfObjectBuilder();
+    let lines = text.split("\n");
+    let section = "none";
+    let strKeys: Array<String> = [];
+    let strOffs: Array<Int> = [];
+    let bssKeys: Array<String> = [];
+    let bssOffs: Array<Int> = [];
+    let strLabel = "";
+    let strBytes: Array<Int> = [];
+    let strCap = 0;
+    let strKind = 1;
+    let strField = 0;
+    let li = 0;
+    while li < lines.length() {
+        let lineNo = li + 1;
+        let s = trim(lines[li]);
+        li = li + 1;
+        if s.length() == 0 {
+            continue;
+        }
+        if s.length() > 1 && s.charCodeAt(s.length() - 1) == 58 {
+            let name = s.slice(0, s.length() - 1);
+            if section == "rodata" || section == "bss" {
+                strLabel = name;
+                if section == "rodata" {
+                    strBytes = [];
+                    strField = 0;
+                }
+            }
+            continue;
+        }
+        if startsWith(s, ".") {
+            let sp = 0;
+            while sp < s.length() && s.charCodeAt(sp) != 32 {
+                sp = sp + 1;
+            }
+            let d = s.slice(0, sp);
+            let rest = trim(s.slice(sp, s.length()));
+            if d == ".intel_syntax" || d == ".p2align" || d == ".globl" ||
+                d == ".type" || d == ".size" || startsWith(d, ".cfi_") {
+                continue;
+            }
+            if d == ".text" {
+                section = "text";
+                continue;
+            }
+            if d == ".section" {
+                if startsWith(rest, ".rodata") {
+                    section = "rodata";
+                } else if startsWith(rest, ".bss") {
+                    section = "bss";
+                } else {
+                    section = "none";
+                }
+                continue;
+            }
+            if section == "rodata" && (d == ".long" || d == ".quad") {
+                let v = parseInt(rest);
+                if strField == 0 && v != -1 {
+                    return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: asmparse: line " + lineNo.toString() + ": string refcount " + v.toString() + " != -1");
+                }
+                if strField == 1 {
+                    strKind = v;
+                }
+                if strField == 4 {
+                    strCap = v;
+                }
+                strField = strField + 1;
+                continue;
+            }
+            if section == "rodata" && d == ".byte" {
+                let parts = rest.split(",");
+                let pi = 0;
+                while pi < parts.length() {
+                    strBytes.push(parseInt(trim(parts[pi])));
+                    pi = pi + 1;
+                }
+                if strBytes.length() > 0 && strBytes[strBytes.length() - 1] == 0 {
+                    let trimmed: Array<Int> = [];
+                    let ti = 0;
+                    while ti + 1 < strBytes.length() {
+                        trimmed.push(strBytes[ti]);
+                        ti = ti + 1;
+                    }
+                    strBytes = trimmed;
+                }
+                let off = obj.addStringLiteral(strBytes, strCap - 1, strKind == 1);
+                strKeys.push(strLabel);
+                strOffs.push(off);
+                strLabel = "";
+                continue;
+            }
+            if section == "bss" && d == ".zero" {
+                let off = obj.allocBssCell8();
+                bssKeys.push(strLabel);
+                bssOffs.push(off);
+                strLabel = "";
+                continue;
+            }
+            continue;
+        }
+    }
+    return parseAsmOnBuilder(text, obj, strKeys, strOffs, bssKeys, bssOffs);
+}
+
+fn parseAsmOnBuilder(text: String, obj: ElfObjectBuilder, strKeys: Array<String>, strOffs: Array<Int>, bssKeys: Array<String>, bssOffs: Array<Int>): ObjectBuildResult {
+    let lines = text.split("\n");
+    let section = "none";
+    let labels: Array<String> = [];
+    let labelOffs: Array<Int> = [];
+    let pendPatch: Array<Int> = [];
+    let pendLabel: Array<String> = [];
+    let pendRipPatch: Array<Int> = [];
+    let pendRipLabel: Array<String> = [];
+    let pendRipLocPatch: Array<Int> = [];
+    let pendRipLocLabel: Array<String> = [];
+    let inFn = false;
+    let fnName = "";
+    let fnOff = 0;
+    let fnIsLocal = false;
+    let fnPrologue = false;
+    let fnEpi = -1;
+    let pendLabelName = "";
+    let pendLabelOff = 0;
+    let li = 0;
+    while li < lines.length() {
+        let lineNo = li + 1;
+        let s = trim(lines[li]);
+        li = li + 1;
+        if s.length() == 0 {
+            continue;
+        }
+        if s.length() > 1 && s.charCodeAt(s.length() - 1) == 58 {
+            let name = s.slice(0, s.length() - 1);
+            if section == "text" {
+                pendLabelName = name;
+                pendLabelOff = obj.text.length();
+                labels.push(name);
+                labelOffs.push(pendLabelOff);
+            }
+            continue;
+        }
+        if startsWith(s, ".") {
+            let sp = 0;
+            while sp < s.length() && s.charCodeAt(sp) != 32 {
+                sp = sp + 1;
+            }
+            let d = s.slice(0, sp);
+            let rest = trim(s.slice(sp, s.length()));
+            if d == ".intel_syntax" || d == ".p2align" || d == ".globl" ||
+                d == ".type" || d == ".size" {
+                continue;
+            }
+            if d == ".text" {
+                section = "text";
+                continue;
+            }
+            if d == ".section" {
+                if startsWith(rest, ".rodata") {
+                    section = "rodata";
+                } else if startsWith(rest, ".bss") {
+                    section = "bss";
+                } else {
+                    section = "none";
+                }
+                continue;
+            }
+            if d == ".cfi_startproc" {
+                if pendLabelName.length() > 0 {
+                    fnName = pendLabelName;
+                    fnOff = pendLabelOff;
+                    fnIsLocal = isLocalSym(fnName);
+                    fnPrologue = false;
+                    fnEpi = -1;
+                    inFn = true;
+                }
+                continue;
+            }
+            if d == ".cfi_endproc" {
+                if inFn {
+                    let fnSize = obj.text.length() - fnOff;
+                    if fnPrologue && fnEpi >= 0 {
+                        obj.addStandardFde(fnOff, fnSize, fnEpi);
+                    } else {
+                        let ops: Array<Int> = [];
+                        obj.appendFde(fnOff, fnSize, ops);
+                    }
+                    if fnName != ".Larray_string_slot_drop" {
+                        obj.defineFunc(fnName, fnOff, fnSize, fnIsLocal);
+                    }
+                    let pi = 0;
+                    while pi < pendPatch.length() {
+                        let tgt = findLabelOffset(labels, labelOffs, pendLabel[pi]);
+                        if tgt < 0 {
+                            return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: asmparse: line " + lineNo.toString() + ": unresolved label " + pendLabel[pi]);
+                        }
+                        patchRel32(obj.text, pendPatch[pi], tgt);
+                        pi = pi + 1;
+                    }
+                    pendPatch = [];
+                    pendLabel = [];
+                }
+                inFn = false;
+                continue;
+            }
+            if d == ".cfi_def_cfa_offset" || d == ".cfi_def_cfa_register" ||
+                d == ".cfi_offset" || d == ".cfi_restore" {
+                continue;
+            }
+            continue;
+        }
+        if section != "text" {
+            continue;
+        }
+        if !inFn {
+            return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: asmparse: line " + lineNo.toString() + ": instruction outside function");
+        }
+        let sp2 = 0;
+        while sp2 < s.length() && s.charCodeAt(sp2) != 32 {
+            sp2 = sp2 + 1;
+        }
+        let mn = s.slice(0, sp2);
+        let rest = trim(s.slice(sp2, s.length()));
+        let ops = splitOperands(rest);
+        if mn == "push" && ops.length() == 1 && ops[0] == "rbp" {
+            fnPrologue = true;
+        }
+        if mn == "mov" && ops.length() == 2 && ops[0] == "rsp" && ops[1] == "rbp" {
+            fnEpi = obj.text.length() + 3;
+        }
+        // Local branches and local calls: encode now, patch at .cfi_endproc.
+        if (mn == "jmp" || mn == "je" || mn == "jne" || mn == "jb" || mn == "jbe" ||
+            mn == "jae" || mn == "js" || mn == "jp" || mn == "jl" || mn == "jle" ||
+            mn == "jns" || mn == "jnp" || mn == "ja" || mn == "jg" || mn == "jge") &&
+            ops.length() == 1 && isLocalSym(ops[0]) {
+            let p = jmpRel32(obj.text);
+            if mn != "jmp" {
+                // jmpRel32 pushed E9 + 4 placeholder bytes; jcc needs
+                // 0F cc + 4 disp bytes: insert the cc byte by shifting.
+                obj.text[p - 1] = 15;
+                obj.text.push(0);
+                let hi = obj.text.length() - 1;
+                while hi > p {
+                    obj.text[hi] = obj.text[hi - 1];
+                    hi = hi - 1;
+                }
+                obj.text[p] = 128 + ccOf(mn);
+                pendPatch.push(p + 1);
+            } else {
+                pendPatch.push(p);
+            }
+            pendLabel.push(ops[0]);
+            continue;
+        }
+        if mn == "call" && ops.length() == 1 && isLocalSym(ops[0]) {
+            let p = callRel32(obj.text);
+            pendPatch.push(p);
+            pendLabel.push(ops[0]);
+            continue;
+        }
+        // lea/mov rip-relative to .Lstr_/.Lstatic_: defer reloc to end.
+        if mn == "lea" && ops.length() == 2 && isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            if m.kind == MK_RIP_SYM {
+                let p = leaRip(obj.text, regNum(ops[0]));
+                if startsWith(m.sym, ".Lstr_") || startsWith(m.sym, ".Lstatic_") {
+                    pendRipPatch.push(p);
+                    pendRipLabel.push(m.sym);
+                } else {
+                    pendRipLocPatch.push(p);
+                    pendRipLocLabel.push(m.sym);
+                }
+                continue;
+            }
+        }
+        if mn == "mov" && ops.length() == 2 && isMemOperand(ops[1]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[1], sz);
+            if m.kind == MK_RIP_SYM && startsWith(m.sym, ".Lstatic_") {
+                let p = movR64Rip(obj.text, regNum(ops[0]));
+                pendRipPatch.push(p);
+                pendRipLabel.push(m.sym);
+                continue;
+            }
+        }
+        if mn == "mov" && ops.length() == 2 && isMemOperand(ops[0]) {
+            let sz = [0];
+            let m = parseSizedMem(ops[0], sz);
+            if m.kind == MK_RIP_SYM && startsWith(m.sym, ".Lstatic_") {
+                let p = movRipR64(obj.text, regNum(ops[1]));
+                pendRipPatch.push(p);
+                pendRipLabel.push(m.sym);
+                continue;
+            }
+        }
+        let err = encodeInstr(obj, mn, ops, lineNo);
+        if err.length() > 0 {
+            return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: asmparse: line " + lineNo.toString() + ": " + err);
+        }
+    }
+    if inFn {
+        return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: asmparse: unterminated function " + fnName);
+    }
+    let rli = 0;
+    while rli < pendRipLocPatch.length() {
+        let lbl = findLabelOffset(labels, labelOffs, pendRipLocLabel[rli]);
+        if lbl >= 0 && pendRipLocLabel[rli].charCodeAt(0) == 46 {
+            obj.addTextReloc(pendRipLocPatch[rli], R_X86_64_PC32, ".text", lbl - pendRipLocPatch[rli] - 4);
+        } else {
+            obj.addTextReloc(pendRipLocPatch[rli], R_X86_64_PC32, pendRipLocLabel[rli], -4);
+        }
+        rli = rli + 1;
+    }
+    let ri = 0;
+    while ri < pendRipPatch.length() {
+        let off = findMapOffset(strKeys, strOffs, pendRipLabel[ri]);
+        if off >= 0 {
+            obj.addTextReloc(pendRipPatch[ri], R_X86_64_PC32, ".rodata", off - 4);
+        } else {
+            off = findMapOffset(bssKeys, bssOffs, pendRipLabel[ri]);
+            if off >= 0 {
+                obj.addTextReloc(pendRipPatch[ri], R_X86_64_PC32, ".bss", off - 4);
+            } else {
+                return new ObjectBuildResult(false, ByteBuffer.allocate(0), null, "E108: asmparse: unresolved rip label " + pendRipLabel[ri]);
+            }
+        }
+        ri = ri + 1;
+    }
+    return obj.build();
+}

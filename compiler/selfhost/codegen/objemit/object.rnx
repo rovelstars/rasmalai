@@ -38,15 +38,16 @@ export const R_X86_64_PLT32: Int = 4;
 export const SEC_NULL: Int = 0;
 export const SEC_TEXT: Int = 1;
 export const SEC_RELA_TEXT: Int = 2;
-export const SEC_BSS: Int = 3;
-export const SEC_RODATA: Int = 4;
-export const SEC_NOTE_GNU_STACK: Int = 5;
-export const SEC_EH_FRAME: Int = 6;
-export const SEC_RELA_EH_FRAME: Int = 7;
-export const SEC_SYMTAB: Int = 8;
-export const SEC_STRTAB: Int = 9;
-export const SEC_SHSTRTAB: Int = 10;
-export const SEC_COUNT: Int = 11;
+export const SEC_DATA: Int = 3;
+export const SEC_BSS: Int = 4;
+export const SEC_RODATA: Int = 5;
+export const SEC_NOTE_GNU_STACK: Int = 6;
+export const SEC_EH_FRAME: Int = 7;
+export const SEC_RELA_EH_FRAME: Int = 8;
+export const SEC_SYMTAB: Int = 9;
+export const SEC_STRTAB: Int = 10;
+export const SEC_SHSTRTAB: Int = 11;
+export const SEC_COUNT: Int = 12;
 
 export class ObjSection {
     let name: Int;
@@ -421,7 +422,7 @@ export class ElfObjectBuilder {
     }
 
     fn requireExtern(name: String): Void {
-        if name == ".text" || name == ".rodata" || name == ".bss" {
+        if name == ".text" || name == ".rodata" || name == ".bss" || name == ".data" {
             return;
         }
         if findSymIndex(this.globalSyms, name) >= 0 {
@@ -535,6 +536,7 @@ export class ElfObjectBuilder {
             "",
             ".text",
             ".rela.text",
+            ".data",
             ".bss",
             ".rodata",
             ".note.GNU-stack",
@@ -560,8 +562,24 @@ export class ElfObjectBuilder {
         let allSyms: Array<PendingSym> = [];
         allSyms.push(new PendingSym("", STB_LOCAL, STT_NOTYPE, SHN_UNDEF, 0, 0));
         allSyms.push(new PendingSym(".text", STB_LOCAL, STT_SECTION, SEC_TEXT, 0, 0));
-        allSyms.push(new PendingSym(".rodata", STB_LOCAL, STT_SECTION, SEC_RODATA, 0, 0));
-        allSyms.push(new PendingSym(".bss", STB_LOCAL, STT_SECTION, SEC_BSS, 0, 0));
+        let hasRodataReloc = false;
+        let hasBssReloc = false;
+        let ri2 = 0;
+        while ri2 < this.textRelas.length() {
+            if this.textRelas[ri2].symName == ".rodata" {
+                hasRodataReloc = true;
+            }
+            if this.textRelas[ri2].symName == ".bss" {
+                hasBssReloc = true;
+            }
+            ri2 = ri2 + 1;
+        }
+        if hasRodataReloc {
+            allSyms.push(new PendingSym(".rodata", STB_LOCAL, STT_SECTION, SEC_RODATA, 0, 0));
+        }
+        if hasBssReloc {
+            allSyms.push(new PendingSym(".bss", STB_LOCAL, STT_SECTION, SEC_BSS, 0, 0));
+        }
         let i = 0;
         while i < this.localSyms.length() {
             allSyms.push(this.localSyms[i]);
@@ -616,6 +634,27 @@ export class ElfObjectBuilder {
             objRelas.push(r);
             i = i + 1;
         }
+        // Relocs in offset order (gas readelf order), regardless of
+        // registration order (rip fixups register after the function).
+        let si = 0;
+        while si < resolvedTextRelas.length() {
+            let sj = si + 1;
+            while sj < resolvedTextRelas.length() {
+                if resolvedTextRelas[sj].offset < resolvedTextRelas[si].offset {
+                    let tmp = resolvedTextRelas[si];
+                    resolvedTextRelas[si] = resolvedTextRelas[sj];
+                    resolvedTextRelas[sj] = tmp;
+                }
+                sj = sj + 1;
+            }
+            si = si + 1;
+        }
+        objRelas = [];
+        let ri = 0;
+        while ri < resolvedTextRelas.length() {
+            objRelas.push(resolvedTextRelas[ri]);
+            ri = ri + 1;
+        }
         let resolvedEhRelas: Array<ObjRela> = [];
         i = 0;
         while i < this.ehRelas.length() {
@@ -631,9 +670,14 @@ export class ElfObjectBuilder {
         }
 
         let textOff = alignTo(64, this.textAlign);
+        let dataOff = textOff + this.text.length();
+        let bssAlign = 1;
+        if this.bssSize > 0 {
+            bssAlign = 8;
+        }
         let rodataOff = align8(textOff + this.text.length());
         let noteOff = rodataOff + this.rodata.length();
-        let bssOff = align8(noteOff);
+        let bssOff = textOff + this.text.length();
         let ehOff = align8(noteOff);
         let relaTextOff = align8(ehOff + this.ehframe.length());
         let relaTextLen = resolvedTextRelas.length() * 24;
@@ -662,6 +706,7 @@ export class ElfObjectBuilder {
         bb.writeUInt32LE(20, 1);
         bb.writeInt64LE(32, 0);
         bb.writeInt64LE(40, shoff);
+        bb.writeUInt16LE(52, 64);
         bb.writeUInt16LE(58, 64);
         bb.writeUInt16LE(60, SEC_COUNT);
         bb.writeUInt16LE(62, SEC_SHSTRTAB);
@@ -714,7 +759,8 @@ export class ElfObjectBuilder {
             new ObjSection(0, SHT_NULL, 0, 0, 0, 0, 0, 0),
             new ObjSection(shstrOffs[SEC_TEXT], SHT_PROGBITS, SHF_ALLOC + SHF_EXECINSTR, 0, 0, this.textAlign, textOff, this.text.length()),
             new ObjSection(shstrOffs[SEC_RELA_TEXT], SHT_RELA, SHF_INFO_LINK, SEC_SYMTAB, SEC_TEXT, 8, relaTextOff, relaTextLen),
-            new ObjSection(shstrOffs[SEC_BSS], SHT_NOBITS, SHF_WRITE + SHF_ALLOC, 0, 0, 8, bssOff, this.bssSize),
+            new ObjSection(shstrOffs[SEC_DATA], SHT_PROGBITS, SHF_WRITE + SHF_ALLOC, 0, 0, 1, dataOff, 0),
+            new ObjSection(shstrOffs[SEC_BSS], SHT_NOBITS, SHF_WRITE + SHF_ALLOC, 0, 0, bssAlign, bssOff, this.bssSize),
             new ObjSection(shstrOffs[SEC_RODATA], SHT_PROGBITS, SHF_ALLOC, 0, 0, 8, rodataOff, this.rodata.length()),
             new ObjSection(shstrOffs[SEC_NOTE_GNU_STACK], SHT_PROGBITS, 0, 0, 0, 1, noteOff, 0),
             new ObjSection(shstrOffs[SEC_EH_FRAME], SHT_PROGBITS, SHF_ALLOC, 0, 0, 8, ehOff, this.ehframe.length()),

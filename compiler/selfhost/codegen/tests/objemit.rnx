@@ -16,7 +16,7 @@ import {
     movR64R64, movR32R32, movR64Mem, movMemR64, movR64Rip, movRipR64,
     movR32Mem, movR32MemSib, movMemR32, movMemR8,
     movR32Imm32, movR64Imm32, movMemImm32, movMem32Imm32,
-    movabsR64Imm64, movR64ImmAuto, movzxR32R8, movzxR32Mem8,
+    movabsR64Imm64, movR64ImmAuto, movR8R8, andR8R8, orR8R8, testR32R32, movzxR32R8, movzxR32Mem8,
     movsxR64R32, movqXmmR64, movqR64Xmm, movqXmmMem, movqMemXmm,
     movqMemR64, movdXmmR32, movdR32Xmm, movsdXmmMem, movsdXmmXmm,
     movsdMemXmm, movssXmmMem, movssXmmXmm, movssMemXmm,
@@ -53,6 +53,7 @@ import {
     STT_NOTYPE, STT_FUNC, STT_SECTION, STB_LOCAL, STB_GLOBAL
 } from "../objemit/object";
 import { ByteBuffer } from "@std/bytes";
+import { parseAsmFile } from "../objemit/asmparse";
 
 fn bytesEq(a: Array<Int>, b: Array<Int>): Bool {
     if a.length() != b.length() {
@@ -481,13 +482,19 @@ test fn objemitNewFormGoldens() {
     check("mov [rbp-8], 40 (32-bit)", t, [0xc7, 0x45, 0xf8, 0x28, 0x00, 0x00, 0x00]);
     t = [];
     movR64ImmAuto(t, R_AX, 0);
-    check("movR64ImmAuto 0", t, [0x31, 0xc0]);
+    check("movR64ImmAuto 0 (gas C7)", t, [0x48, 0xc7, 0xc0, 0x00, 0x00, 0x00, 0x00]);
     t = [];
     movR64ImmAuto(t, R_AX, 5);
-    check("movR64ImmAuto 5", t, [0xb8, 0x05, 0x00, 0x00, 0x00]);
+    check("movR64ImmAuto 5 (gas C7)", t, [0x48, 0xc7, 0xc0, 0x05, 0x00, 0x00, 0x00]);
     t = [];
     movR64ImmAuto(t, R_AX, 123456789);
-    check("movR64ImmAuto 123456789", t, [0xb8, 0x15, 0xcd, 0x5b, 0x07]);
+    check("movR64ImmAuto 123456789 (gas C7)", t, [0x48, 0xc7, 0xc0, 0x15, 0xcd, 0x5b, 0x07]);
+    t = [];
+    movR64ImmAuto(t, R_AX, 2147483648);
+    check("movR64ImmAuto 2^31 (gas B8 imm64)", t, [0x48, 0xb8, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00]);
+    t = [];
+    movR64ImmAuto(t, R_AX, -2147483649);
+    check("movR64ImmAuto -2^31-1 (gas B8 imm64)", t, [0x48, 0xb8, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff]);
     t = [];
     movR64ImmAuto(t, R_AX, -1);
     check("movR64ImmAuto -1", t, [0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff]);
@@ -723,6 +730,18 @@ test fn objemitNewFormGoldens() {
     pmulld(t, 0, 1);
     check("pmulld", t, [0x66, 0x0f, 0x38, 0x40, 0xc1]);
     t = [];
+    movR8R8(t, R_DI, R_AX);
+    check("mov dil, al", t, [0x40, 0x88, 0xc7]);
+    t = [];
+    andR8R8(t, R_AX, R_CX);
+    check("and al, cl", t, [0x20, 0xc8]);
+    t = [];
+    orR8R8(t, R_AX, R_CX);
+    check("or al, cl", t, [0x08, 0xc8]);
+    t = [];
+    testR32R32(t, R_AX, R_AX);
+    check("test eax, eax", t, [0x85, 0xc0]);
+    t = [];
     shrR64Imm8(t, R_AX, 1);
     check("shr rax, 1", t, [0x48, 0xd1, 0xe8]);
     t = [];
@@ -739,8 +758,8 @@ test fn objemitBuilderEmptyHeader() {
     assert(r.ok, "empty build ok: " + r.error);
     assert(r.image != null, "image present");
     let img = r.image as ObjectImage;
-    assert(img.sections.length() == 11, "11 sections");
-    assert(img.symbols.length() == 4, "null + .text + .rodata + .bss");
+    assert(img.sections.length() == 12, "12 sections");
+    assert(img.symbols.length() == 2, "null + .text (lazy section syms)");
     assert(img.relas.length() == 0, "no relas");
     assert(img.hasSymstr, "hasSymstr");
     let bb = r.bytes;
@@ -755,27 +774,27 @@ test fn objemitBuilderEmptyHeader() {
     assert(bb.readUInt16LE(18) == 62, "EM_X86_64");
     assert(bb.readUInt32LE(20) == 1, "e_version");
     assert(bb.readInt64LE(32) == 0, "e_entry 0");
-    assert(bb.readUInt16LE(58) == 64, "e_ehsize");
-    assert(bb.readUInt16LE(60) == 11, "e_shnum");
-    assert(bb.readUInt16LE(62) == 10, "e_shstrndx");
+    assert(bb.readUInt16LE(52) == 64, "e_ehsize");
+    assert(bb.readUInt16LE(60) == 12, "e_shnum");
+    assert(bb.readUInt16LE(62) == 11, "e_shstrndx");
     assert(img.sections[0].kind == SHT_NULL, "section 0 NULL");
     assert(img.sections[1].kind == SHT_PROGBITS, ".text PROGBITS");
     assert(img.sections[1].flags == 6, ".text flags ALLOC|EXEC");
     assert(img.sections[1].size == 0, "empty .text");
-    assert(img.sections[3].kind == SHT_NOBITS, ".bss NOBITS");
-    assert(img.sections[3].size == 0, "empty .bss");
-    assert(img.sections[4].kind == SHT_PROGBITS, ".rodata PROGBITS");
+    assert(img.sections[4].kind == SHT_NOBITS, ".bss NOBITS");
+    assert(img.sections[4].size == 0, "empty .bss");
+    assert(img.sections[5].kind == SHT_PROGBITS, ".rodata PROGBITS");
     assert(img.symbols[0].name == 0, "null symbol name");
     assert(img.symbols[0].kind == STT_NOTYPE, "null symbol NOTYPE");
     assert(img.symbols[1].kind == STT_SECTION, ".text SECTION");
     assert(img.symbols[1].shndx == 1, ".text shndx");
-    assert(img.symbols[3].kind == STT_SECTION, ".bss SECTION");
-    assert(img.symbols[3].shndx == 3, ".bss shndx");
-    assert(img.symbols[2].shndx == 4, ".rodata shndx");
-    assert(img.shstrOff == img.sections[10].off, "shstrOff matches header");
-    assert(img.shstrSize == img.sections[10].size, "shstrSize matches header");
-    assert(img.symstrOff == img.sections[9].off, "symstrOff matches header");
-    assert(img.symstrSize == img.sections[9].size, "symstrSize matches header");
+    assert(img.symbols[1].kind == STT_SECTION, ".text SECTION");
+    assert(img.symbols[1].shndx == 1, ".text shndx");
+    assert(img.shstrOff == img.sections[11].off, "shstrOff matches header");
+    assert(img.shstrOff == img.sections[11].off, "shstrOff matches header");
+    assert(img.shstrSize == img.sections[11].size, "shstrSize matches header");
+    assert(img.symstrOff == img.sections[10].off, "symstrOff matches header");
+    assert(img.symstrSize == img.sections[10].size, "symstrSize matches header");
     assert(img.data.length() == bb.length(), "image.data is the built buffer");
 }
 
@@ -802,8 +821,8 @@ test fn objemitBuilderOneFunc() {
     assert(r.ok, "build ok: " + r.error);
     let img = r.image as ObjectImage;
     assert(img.sections[1].size == 25, ".text size");
-    assert(img.symbols.length() == 5, "4 locals + addone");
-    let sym = img.symbols[4];
+    assert(img.symbols.length() == 3, "null + .text + addone");
+    let sym = img.symbols[2];
     assert(sym.kind == STT_FUNC, "addone FUNC");
     assert(sym.bind == STB_GLOBAL, "addone GLOBAL");
     assert(sym.shndx == 1, "addone in .text");
@@ -873,10 +892,10 @@ test fn objemitBuilderStringAndBss() {
     let r = obj.build();
     assert(r.ok, "build ok: " + r.error);
     let img = r.image as ObjectImage;
-    assert(img.sections[4].size == 74, ".rodata size 74");
-    assert(img.sections[4].off % 8 == 0, ".rodata aligned 8");
-    assert(img.sections[3].size == 16, ".bss size 16");
-    assert(img.sections[3].off == img.sections[6].off, ".bss shares .eh_frame offset (NOBITS)");
+    assert(img.sections[5].size == 74, ".rodata size 74");
+    assert(img.sections[5].off % 8 == 0, ".rodata aligned 8");
+    assert(img.sections[4].size == 16, ".bss size 16");
+    assert(img.sections[4].off == img.sections[1].off + img.sections[1].size, ".bss offset == .text end (NOBITS)");
 }
 
 test fn objemitBuilderLoudDefers() {
@@ -984,4 +1003,231 @@ test fn objemitBuilderFdeLargeEpiDelta() {
     assert(r.ok, "build ok: " + r.error);
     assert((r.image as ObjectImage).relas.length() == 1, "one eh reloc");
     assert((r.image as ObjectImage).relas[0].offset == 32, "pc_begin at 32");
+}
+
+test fn objemitParseAddone() {
+    let src = "    .intel_syntax noprefix\n"
+    src = src +  "    .text\n"
+    src = src +  "    .globl addone\n"
+    src = src +  "    .type addone, @function\n"
+    src = src +  "addone:\n"
+    src = src +  "    .cfi_startproc\n"
+    src = src +  "    push rbp\n"
+    src = src +  "    .cfi_def_cfa_offset 16\n"
+    src = src +  "    .cfi_offset rbp, -16\n"
+    src = src +  "    mov rbp, rsp\n"
+    src = src +  "    .cfi_def_cfa_register rbp\n"
+    src = src +  "    sub rsp, 16\n"
+    src = src +  "    mov QWORD PTR [rbp-8], rdi\n"
+    src = src +  "    mov rax, QWORD PTR [rbp-8]\n"
+    src = src +  "    add rax, 1\n"
+    src = src +  "    mov QWORD PTR [rbp-16], rax\n"
+    src = src +  "    lea rdi, QWORD PTR [rip + .Lstr_0]\n"
+    src = src +  "    mov esi, 3\n"
+    src = src +  "    call rnx_fatal_span\n"
+    src = src +  "    mov rax, QWORD PTR [rbp-16]\n"
+    src = src +  "    mov rdx, rax\n"
+    src = src +  "    mov rax, QWORD PTR [rip + .Lstatic_0]\n"
+    src = src +  "    mov QWORD PTR [rip + .Lstatic_0], rax\n"
+    src = src +  "    mov rax, rdx\n"
+    src = src +  "    .cfi_def_cfa_register rsp\n"
+    src = src +  "    .cfi_def_cfa_offset 16\n"
+    src = src +  "    mov rsp, rbp\n"
+    src = src +  "    pop rbp\n"
+    src = src +  "    .cfi_restore rbp\n"
+    src = src +  "    .cfi_def_cfa_offset 8\n"
+    src = src +  "    ret\n"
+    src = src +  "    .cfi_endproc\n"
+    src = src +  "    .size addone, .-addone\n"
+    src = src +  "    .text\n"
+    src = src +  "    .globl main\n"
+    src = src +  "    .type main, @function\n"
+    src = src +  "main:\n"
+    src = src +  "    .cfi_startproc\n"
+    src = src +  "    push rbp\n"
+    src = src +  "    .cfi_def_cfa_offset 16\n"
+    src = src +  "    .cfi_offset rbp, -16\n"
+    src = src +  "    mov rbp, rsp\n"
+    src = src +  "    .cfi_def_cfa_register rbp\n"
+    src = src +  "    mov edi, 41\n"
+    src = src +  "    call addone\n"
+    src = src +  "    .cfi_def_cfa_register rsp\n"
+    src = src +  "    .cfi_def_cfa_offset 16\n"
+    src = src +  "    mov rsp, rbp\n"
+    src = src +  "    pop rbp\n"
+    src = src +  "    .cfi_restore rbp\n"
+    src = src +  "    .cfi_def_cfa_offset 8\n"
+    src = src +  "    ret\n"
+    src = src +  "    .cfi_endproc\n"
+    src = src +  "    .size main, .-main\n"
+    src = src +  "    .section .rodata\n"
+    src = src +  "    .p2align 3\n"
+    src = src +  ".Lstr_0:\n"
+    src = src +  "    .long -1\n"
+    src = src +  "    .long 1\n"
+    src = src +  "    .quad 0\n"
+    src = src +  "    .quad 5\n"
+    src = src +  "    .quad 6\n"
+    src = src +  "    .byte 100,105,118,49,48,0\n"
+    src = src +  "    .section .bss\n"
+    src = src +  "    .p2align 3\n"
+    src = src +  ".Lstatic_0:\n"
+    src = src +  "    .zero 8\n"
+    src = src +  "    .section .note.GNU-stack,\"
+\",@progbits\n";
+    let r = parseAsmFile(src);
+    assert(r.ok, "parse ok: " + r.error);
+    let img = r.image as ObjectImage;
+    assert(img.sections[1].size == 89, ".text size 89");
+    assert(img.symbols.length() == 7, "7 symbols");
+    assert(img.symbols[4].kind == STT_FUNC && img.symbols[4].value == 0 && img.symbols[4].size == 70, "addone FUNC 70 @0");
+    assert(img.symbols[5].kind == STT_FUNC && img.symbols[5].value == 70 && img.symbols[5].size == 19, "main FUNC 19 @70");
+    assert(img.sections[5].size == 38, ".rodata size 38");
+    assert(img.sections[4].size == 8, ".bss size 8");
+    assert(img.relas.length() == 7, "5 text relocs + 2 eh relocs");
+    assert(img.relas[0].kind == R_X86_64_PC32 && img.relas[0].addend == -4, "lea PC32 .rodata -4");
+    assert(img.relas[1].kind == R_X86_64_PLT32 && img.relas[1].addend == -4, "call PLT32 -4");
+    assert(img.relas[2].kind == R_X86_64_PC32 && img.relas[2].addend == -4, "mov [rip] PC32 .bss -4");
+    assert(img.relas[3].kind == R_X86_64_PC32 && img.relas[3].addend == -4, "mov [rip] PC32 .bss -4");
+    // .text bytes via the built buffer (text at file offset 64)
+    assert(r.bytes.readUInt8(64) == 0x55, "push rbp");
+    assert(r.bytes.readUInt8(65) == 0x48, "mov rbp, rsp REX");
+    assert(r.bytes.readUInt8(64 + 79) == 0xe8, "main call opcode");
+    assert(r.bytes.readUInt8(64 + 80) == 0, "main call PLT32 disp placeholder");
+    // eh_frame: CIE + 2 FDEs, each 40 bytes (pad to 8)
+    assert(img.sections[7].size == 104, ".eh_frame 24+40+40");
+}
+
+test fn objemitParseLocalBranchAndTailJump() {
+    let src = "    .intel_syntax noprefix\n"
+    src = src +  "    .text\n"
+    src = src +  "    .globl f\n"
+    src = src +  "    .type f, @function\n"
+    src = src +  "f:\n"
+    src = src +  "    .cfi_startproc\n"
+    src = src +  "    push rbp\n"
+    src = src +  "    .cfi_def_cfa_offset 16\n"
+    src = src +  "    .cfi_offset rbp, -16\n"
+    src = src +  "    mov rbp, rsp\n"
+    src = src +  "    .cfi_def_cfa_register rbp\n"
+    src = src +  "    cmp rax, 0\n"
+    src = src +  "    je .Ldone\n"
+    src = src +  "    add rax, 1\n"
+    src = src +  ".Ldone:\n"
+    src = src +  "    mov rsp, rbp\n"
+    src = src +  "    .cfi_def_cfa_register rsp\n"
+    src = src +  "    .cfi_def_cfa_offset 16\n"
+    src = src +  "    pop rbp\n"
+    src = src +  "    .cfi_restore rbp\n"
+    src = src +  "    .cfi_def_cfa_offset 8\n"
+    src = src +  "    ret\n"
+    src = src +  "    .cfi_endproc\n"
+    src = src +  "    .size f, .-f\n"
+    src = src +  "    .text\n"
+    src = src +  ".Larray_string_slot_drop:\n"
+    src = src +  "    .cfi_startproc\n"
+    src = src +  "    jmp rnx_release_str\n"
+    src = src +  "    .cfi_endproc\n"
+;
+    let r = parseAsmFile(src);
+    assert(r.ok, "parse ok: " + r.error);
+    let img = r.image as ObjectImage;
+    assert(img.symbols.length() == 4, "null + .text + f + rnx_release_str extern");
+    // je at offset 8: disp field at 10, target .Ldone at 16 -> disp 2
+    assert(r.bytes.readUInt8(64 + 10) == 4, "je disp 4 to .Ldone");
+    assert(r.bytes.readUInt8(64 + 11) == 0, "je disp hi 0");
+    // tail jump: jmp PLT32, one text reloc
+    assert(img.relas.length() == 3, "one jmp reloc + two eh relocs");
+    assert(img.relas[0].kind == R_X86_64_PLT32, "jmp PLT32");
+    assert(img.relas[0].offset == 24, "jmp disp field at 24");
+    assert(img.sections[7].size == 88, "CIE + 40 + 24 eh_frame");
+}
+
+test fn objemitParseLoudErrors() {
+    let bad1 = "    .text\nf:\n    .cfi_startproc\n    frobnicate rax\n    .cfi_endproc\n";
+    let r1 = parseAsmFile(bad1);
+    assert(!r1.ok, "unknown mnemonic fails");
+    assert(containsText(r1.error, "line 4"), "error names line 4: " + r1.error);
+    assert(containsText(r1.error, "frobnicate"), "error names mnemonic");
+    let bad2 = "    .text\nf:\n    .cfi_startproc\n    push rbp\n";
+    let r2 = parseAsmFile(bad2);
+    assert(!r2.ok, "unterminated function fails");
+    let bad3 = "    .text\nf:\n    .cfi_startproc\n    jmp .Lmissing\n    .cfi_endproc\n";
+    let r3 = parseAsmFile(bad3);
+    assert(!r3.ok, "unresolved label fails");
+    assert(containsText(r3.error, ".Lmissing"), "unresolved label named");
+    let bad4 = "    .section .rodata\n.Lstr_0:\n    .long 5\n    .long 1\n    .quad 0\n    .quad 1\n    .quad 2\n    .byte 65,0\n";
+    let r4 = parseAsmFile(bad4);
+    assert(!r4.ok, "refcount != -1 fails");
+    let bad5 = "    .section .rodata\n.Lstr_0:\n    .long -1\n    .long 1\n    .quad 0\n    .quad 1\n    .quad 2\n    .byte 65,0\n"
+        + "    .text\nf:\n    .cfi_startproc\n    lea rdi, QWORD PTR [rip + .Lstr_9]\n    .cfi_endproc\n";
+    let r5 = parseAsmFile(bad5);
+    assert(!r5.ok, "unresolved .Lstr_9 fails");
+    assert(containsText(r5.error, ".Lstr_9"), "unresolved str named");
+}
+
+test fn objemitParseForms() {
+    let src = "    .intel_syntax noprefix\n"
+    src = src +  "    .text\n"
+    src = src +  "    .globl f\n"
+    src = src +  "    .type f, @function\n"
+    src = src +  "f:\n"
+    src = src +  "    .cfi_startproc\n"
+    src = src +  "    push rbp\n"
+    src = src +  "    .cfi_def_cfa_offset 16\n"
+    src = src +  "    .cfi_offset rbp, -16\n"
+    src = src +  "    mov rbp, rsp\n"
+    src = src +  "    .cfi_def_cfa_register rbp\n"
+    src = src +  "    mov rax, 9223372036854775807\n"
+    src = src +  "    mov eax, 2147483648\n"
+    src = src +  "    movabs rcx, 0x43f0000000000000\n"
+    src = src +  "    mov eax, DWORD PTR [rsp+rdx]\n"
+    src = src +  "    mov QWORD PTR [rax+16], rcx\n"
+    src = src +  "    mov QWORD PTR [rbp-8], 0\n"
+    src = src +  "    mov DWORD PTR [rax], 1\n"
+    src = src +  "    and al, cl\n"
+    src = src +  "    or al, cl\n"
+    src = src +  "    test eax, eax\n"
+    src = src +  "    test dil, 1\n"
+    src = src +  "    shl rcx, 32\n"
+    src = src +  "    shr rax, cl\n"
+    src = src +  "    cqo\n"
+    src = src +  "    cdq\n"
+    src = src +  "    movzx eax, al\n"
+    src = src +  "    movsx rax, eax\n"
+    src = src +  "    movq xmm1, rcx\n"
+    src = src +  "    movq QWORD PTR [rsp+8], r10\n"
+    src = src +  "    movq QWORD PTR [rbp-8], xmm0\n"
+    src = src +  "    movd xmm0, eax\n"
+    src = src +  "    movd eax, xmm0\n"
+    src = src +  "    movsd xmm0, QWORD PTR [rbp-8]\n"
+    src = src +  "    movhpd xmm0, QWORD PTR [rbp-8]\n"
+    src = src +  "    cvtsi2sd xmm0, QWORD PTR [rbp-8]\n"
+    src = src +  "    idiv DWORD PTR [rsp+16]\n"
+    src = src +  "    bts rax, 63\n"
+    src = src +  "    push 0\n"
+    src = src +  "    push 8\n"
+    src = src +  "    pop rax\n"
+    src = src +  "    setnp cl\n"
+    src = src +  "    pextrd eax, xmm0, 0\n"
+    src = src +  "    pextrq r10, xmm0, 1\n"
+    src = src +  "    movaps xmm0, xmm1\n"
+    src = src +  "    movlhps xmm0, xmm1\n"
+    src = src +  "    shufps xmm0, xmm0, 0\n"
+    src = src +  "    cmpps xmm2, xmm1, 4\n"
+    src = src +  "    mov rsp, rbp\n"
+    src = src +  "    .cfi_def_cfa_register rsp\n"
+    src = src +  "    .cfi_def_cfa_offset 16\n"
+    src = src +  "    pop rbp\n"
+    src = src +  "    .cfi_restore rbp\n"
+    src = src +  "    .cfi_def_cfa_offset 8\n"
+    src = src +  "    ret\n"
+    src = src +  "    .cfi_endproc\n"
+    src = src +  "    .size f, .-f\n"
+;
+    let r = parseAsmFile(src);
+    assert(r.ok, "forms parse ok: " + r.error);
+    let img = r.image as ObjectImage;
+    assert(img.symbols.length() == 3, "null + .text + f");
+    assert(img.relas.length() == 1, "only eh reloc");
 }

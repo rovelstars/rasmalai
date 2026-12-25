@@ -394,19 +394,42 @@ fn xorR32R32(t: Array<Int>, dst: Int, src: Int): Void {
 }
 
 fn movR64ImmAuto(t: Array<Int>, dst: Int, imm: Int): Void {
-    if imm == 0 {
-        xorR32R32(t, dst, dst);
-        return;
-    }
-    if imm > 0 && imm <= 4294967295 {
-        movR32Imm32(t, dst, imm);
-        return;
-    }
+    // Gas-exact: fits imm32 -> C7 /0 sign-extend, else B8+r imm64.
     if fitsImm32(imm) {
         movR64Imm32(t, dst, imm);
         return;
     }
     movabsR64Imm64(t, dst, imm);
+}
+
+fn movR8R8(t: Array<Int>, dst: Int, src: Int): Void {
+    if dst >= 4 || src >= 4 {
+        rexForce(t, false, src >= 8, dst >= 8);
+    }
+    push(t, 0x88);
+    modrm(t, 3, src, dst);
+}
+
+fn andR8R8(t: Array<Int>, dst: Int, src: Int): Void {
+    if dst >= 4 || src >= 4 {
+        rexForce(t, false, src >= 8, dst >= 8);
+    }
+    push(t, 0x20);
+    modrm(t, 3, src, dst);
+}
+
+fn orR8R8(t: Array<Int>, dst: Int, src: Int): Void {
+    if dst >= 4 || src >= 4 {
+        rexForce(t, false, src >= 8, dst >= 8);
+    }
+    push(t, 0x08);
+    modrm(t, 3, src, dst);
+}
+
+fn testR32R32(t: Array<Int>, lhs: Int, rhs: Int): Void {
+    rex(t, false, rhs >= 8, lhs >= 8);
+    push(t, 0x85);
+    modrm(t, 3, rhs, lhs);
 }
 
 fn movzxR32R8(t: Array<Int>, dst: Int, src: Int): Void {
