@@ -10,11 +10,14 @@ import {
     Instr,
     LirType,
     Lit,
+    MethodRef,
     Module,
     NumKind,
     SwitchCase,
     IsDecision,
     SwitchPat,
+    EnumDesc,
+    VariantDesc,
     Terminator,
     lirTypeEq,
     objNameOf
@@ -219,6 +222,37 @@ fn __isEnum(ty: LirType): Bool {
         case.Enum(_): return true;
         default: return false;
     }
+}
+
+// The enum id carried by an Enum(id) type token.
+fn __enumIdOf(ty: LirType): Int {
+    switch ty {
+        case.Enum(id): return id;
+        default: return -1;
+    }
+}
+
+// The widest variant payload count of an enum, which fixes its box size.
+fn __enumMaxPayloads(desc: EnumDesc): Int {
+    let max = 0;
+    let i = 0;
+    while i < desc.variants.length() {
+        let n = desc.variants[i].payload.length();
+        if n > max {
+            max = n;
+        }
+        i = i + 1;
+    }
+    return max;
+}
+
+// A payload slot that holds a reference the runtime tracks: String, object,
+// admitted array, enum, closure, or Any. These retain on construction and
+// extraction; scalars and floats are plain words.
+fn __payloadIsHeap(ty: LirType): Bool {
+    return lirTypeEq(ty, LirType.Str) || lirTypeEq(ty, LirType.Any)
+        || lirTypeEq(ty, LirType.Closure) || __isEnum(ty) || objNameOf(ty) != ""
+        || __isArrayTy(ty);
 }
 
 fn __isVec(ty: LirType): Bool {
@@ -1536,6 +1570,169 @@ class __StencilLower {
         return "";
     }
 
+    // An enum value is a heap box: a u32 kind at +0, the enum id word (i64 min +
+    // enu) at +8, the variant tag at +16, and positional payloads from +24. The
+    // box is tracked HEAP_ENUM (kind 4) with the enum's destructor and size so
+    // release runs the finalizer and frees the box.
+    fn enumNew(dst: Int, enu: Int, variant: Int, payload: Array<Int>): String {
+        if enu < 0 || enu >= this.module.enums.length() {
+            return "EnumNew.Enum";
+        }
+        let desc = this.module.enums[enu];
+        if variant < 0 || variant >= desc.variants.length() {
+            return "EnumNew.Variant";
+        }
+        let vdesc = desc.variants[variant];
+        if payload.length() != vdesc.payload.length() {
+            return "EnumNew.PayloadArity";
+        }
+        let pi = 0;
+        while pi < payload.length() {
+            let pty = vdesc.payload[pi];
+            if !__word(pty) && !__float(pty) && !__f32(pty) && !__payloadIsHeap(pty) {
+                return "EnumNew.Payload";
+            }
+            pi = pi + 1;
+        }
+        let maxPayloads = __enumMaxPayloads(desc);
+        let size = 24 + maxPayloads * 8;
+        if this.owns[dst] {
+            let old = this.release(dst, false);
+            if old != "" {
+                return old;
+            }
+        }
+        this.emit(StencilOp.ArgRdiI64, [size]);
+        this.emit(StencilOp.ArgRsiI32, [8]);
+        let alloc = this.runtimeCall("rnx_alloc", "EnumNew", dst);
+        if alloc != "" {
+            return alloc;
+        }
+        this.owns[dst] = true;
+        this.emit(StencilOp.StoreRaxI32, [0, 1]);
+        this.emit(StencilOp.StoreRaxI32, [4, 0]);
+        let enuWord = 0 - 9223372036854775807 - 1 + enu;
+        this.emit(StencilOp.ConstI64, [enuWord]);
+        this.emit(StencilOp.StoreR10Disp32, [8]);
+        this.emit(StencilOp.StoreRaxI32, [16, variant]);
+        pi = 0;
+        while pi < payload.length() {
+            let c = payload[pi];
+            let pty = vdesc.payload[pi];
+            if lirTypeEq(pty, LirType.Any) {
+                this.load(c, 7);
+                let retained = this.runtimeCall("rnx_any_retain", "EnumNew", -1);
+                if retained != "" {
+                    return retained;
+                }
+            } else if __payloadIsHeap(pty) {
+                this.load(c, 7);
+                let retained = this.runtimeCall("rnx_retain", "EnumNew", -1);
+                if retained != "" {
+                    return retained;
+                }
+            }
+            this.load(dst, 0);
+            this.load(c, 1);
+            this.emit(StencilOp.StoreRcxDisp32, [24 + pi * 8]);
+            pi = pi + 1;
+        }
+        pi = payload.length();
+        while pi < maxPayloads {
+            this.emit(StencilOp.StoreRaxI32, [24 + pi * 8, 0]);
+            pi = pi + 1;
+        }
+        this.load(dst, 7);
+        this.emit(StencilOp.ArgRsiI32, [4]);
+        let dtor = desc.dtorSentinel;
+        if dtor < 0 {
+            dtor = desc.dtorIdx();
+        }
+        if dtor >= 0 {
+            if dtor >= this.module.functions.length() || (!this.moduleMode && dtor != 0) {
+                return "EnumNew.Destructor";
+            }
+            this.emit(StencilOp.ArgRdxPageAbs, [dtor]);
+        } else {
+            this.emit(StencilOp.ArgRdxI32, [0]);
+        }
+        this.emit(StencilOp.ArgRcxI32, [size]);
+        let tracked = this.runtimeCall("rnx_heap_track", "EnumNew", -1);
+        if tracked != "" {
+            return tracked;
+        }
+        return "";
+    }
+
+    // EnumPayload reads the positional payload at [enum + 24 + index*8]. A heap
+    // payload (String, object, array, enum, closure) takes a new reference the
+    // destination owns; Any retains through any_retain; scalars are plain words.
+    fn enumPayload(dst: Int, scrut: Int, index: Int): String {
+        let sty = this.local(scrut);
+        if !__isEnum(sty) {
+            return "EnumPayload.Type";
+        }
+        let enu = __enumIdOf(sty);
+        if enu < 0 || enu >= this.module.enums.length() {
+            return "EnumPayload.Enum";
+        }
+        let desc = this.module.enums[enu];
+        if index < 0 || index >= __enumMaxPayloads(desc) {
+            return "EnumPayload.Index";
+        }
+        let dty = this.local(dst);
+        if this.owns[dst] {
+            let old = this.release(dst, false);
+            if old != "" {
+                return old;
+            }
+        }
+        this.load(scrut, 0);
+        this.emit(StencilOp.LoadRax, [24 + index * 8]);
+        this.store(dst);
+        if lirTypeEq(dty, LirType.Any) {
+            this.load(dst, 7);
+            let retained = this.runtimeCall("rnx_any_retain", "EnumPayload", -1);
+            if retained != "" {
+                return retained;
+            }
+        } else if __payloadIsHeap(dty) {
+            this.owns[dst] = true;
+            this.load(dst, 7);
+            let retained = this.runtimeCall("rnx_retain", "EnumPayload", -1);
+            if retained != "" {
+                return retained;
+            }
+        }
+        return "";
+    }
+
+    // EnumTag reads the variant tag at [enum + 16].
+    fn enumTag(dst: Int, scrut: Int): String {
+        if !__isEnum(this.local(scrut)) {
+            return "EnumTag.Type";
+        }
+        this.load(scrut, 0);
+        this.emit(StencilOp.LoadRax, [16]);
+        this.store(dst);
+        return "";
+    }
+
+    // AddrOf materializes the address of a stack-slot local. Owned heap locals
+    // are deferred because indirect writes to them need ARC tracking; everything
+    // else hands the frame-relative address to the destination as a raw word.
+    fn addrOf(dst: Int, src: Int): String {
+        if this.owns[src] {
+            return "AddrOf.Owned";
+        }
+        if lirTypeEq(this.local(src), LirType.Void) {
+            return "AddrOf.Src";
+        }
+        this.emit(StencilOp.LeaNopRspRax, [16 + this.bodyBase + src * 8]);
+        this.store(dst);
+        return "";
+    }
+
     fn release(id: Int, local: Bool): String {
         let ty = this.local(id);
         if local {
@@ -1751,6 +1948,50 @@ class __StencilLower {
             this.load(cd.args[1], 6);
             return this.runtimeCall(name, "Call.Builtin." + name, cd.dsts[0]);
         }
+        // __rnx_obj_class reports the class id a dispatch switch compares against:
+        // class+1. The runtime word carries the __JIT_CLASS_BASE offset, so the
+        // offset is subtracted back out. A dead or non-object receiver yields a
+        // word that matches no arm and falls to the switch default.
+        if (name == "__rnx_obj_class" || name == "rnx_obj_class") && cd.args.length() == 1
+        && cd.dsts.length() == 1 && __wordShape(this.local(cd.args[0])) {
+            this.load(cd.args[0], 7);
+            let classified = this.runtimeCall("rnx_obj_class", "Call.Builtin." + name, -1);
+            if classified != "" {
+                return classified;
+            }
+            this.emit(StencilOp.ArgRcxI64, [__JIT_CLASS_BASE]);
+            this.emit(StencilOp.SubRaxRcx, []);
+            this.store(cd.dsts[0]);
+            return "";
+        }
+        // rnx_any_box packs a tagged payload into an any word: tag in rdi,
+        // payload in rsi.
+        if (name == "__rnx_any_box" || name == "rnx_any_box") && cd.args.length() == 2
+        && cd.dsts.length() == 1 && __wordShape(this.local(cd.args[0])) && __wordShape(this.local(cd.args[1])) {
+            this.load(cd.args[0], 7);
+            this.load(cd.args[1], 6);
+            return this.runtimeCall("rnx_any_box", "Call.Builtin." + name, cd.dsts[0]);
+        }
+        // rnx_any_unbox extracts the payload of an any word.
+        if (name == "__rnx_any_unbox" || name == "rnx_any_unbox") && cd.args.length() == 1
+        && cd.dsts.length() == 1 && __wordShape(this.local(cd.args[0])) {
+            this.load(cd.args[0], 7);
+            return this.runtimeCall("rnx_any_unbox", "Call.Builtin." + name, cd.dsts[0]);
+        }
+        // rnx_any_unbox_heap extracts the heap pointer of an any word.
+        if (name == "__rnx_any_unbox_heap" || name == "rnx_any_unbox_heap") && cd.args.length() == 1
+        && cd.dsts.length() == 1 && __wordShape(this.local(cd.args[0])) {
+            this.load(cd.args[0], 7);
+            return this.runtimeCall("rnx_any_unbox_heap", "Call.Builtin." + name, cd.dsts[0]);
+        }
+        // rnx_array_pop removes and returns the last element: array in rdi,
+        // element size in rsi.
+        if (name == "__rnx_array_pop" || name == "rnx_array_pop") && cd.args.length() == 2
+        && cd.dsts.length() == 1 && __wordShape(this.local(cd.args[0])) && __wordShape(this.local(cd.args[1])) {
+            this.load(cd.args[0], 7);
+            this.load(cd.args[1], 6);
+            return this.runtimeCall("rnx_array_pop", "Call.Builtin." + name, cd.dsts[0]);
+        }
         return "Call.Builtin." + name;
     }
 
@@ -1837,9 +2078,16 @@ class __StencilLower {
             if cd.dsts.length() != 0 {
                 return "Call.Fn.Return";
             }
-        } else if cd.dsts.length() != 1 || !__wordShape(target.ret) || !__wordShape(this.local(cd.dsts[0])) {
+        } else if cd.dsts.length() == 1 {
+            if !__wordShape(target.ret) || !__wordShape(this.local(cd.dsts[0])) {
+                return "Call.Fn.Return";
+            }
+        } else if cd.dsts.length() > 1 {
             return "Call.Fn.Return";
         }
+        // Zero destinations on a non-void return discard the result word: the call
+        // runs for its side effects and the returned handle is dropped, which is
+        // how a mutator like Alpha.init (returning the receiver) is lowered.
         let regs: Array<Int> = [7, 6, 2, 1, 8, 9];
         let gp = 0;
         let i = 0;
@@ -1890,8 +2138,8 @@ class __StencilLower {
             case.Builtin(name): return this.builtin(cd, name);
             case.Foreign(lib, sym): return this.foreign(cd, lib, sym);
             case.Fn(callee): return this.internalCall(cd, callee);
-            case.Method(_, _): return "Call.Method";
-            case.Dyn(_, _): return "Call.Dyn";
+            case.Method(_, mid): return this.internalCall(cd, mid);
+            case.Dyn(obj, mname): return this.dynCall(cd, obj, mname);
             case.Value(v): return this.callValue(cd, v);
         }
     }
@@ -1939,6 +2187,106 @@ class __StencilLower {
         this.emit(StencilOp.LeaNopRspRsi, [16 + this.bodyBase + base * 8]);
         this.emit(StencilOp.ArgRdxI32, [n]);
         return this.runtimeCall("rnx_closure_invoke_many", "Call", dst);
+    }
+
+    // A Dyn dispatch resolves the receiver's class at runtime and calls the
+    // method each matching class implements, passing the receiver as the self
+    // parameter followed by the call arguments. The receiver is unboxed to a
+    // heap pointer and its class word drives a comparison chain; a receiver
+    // matching no implementing class falls to the unknown-method trap.
+    fn dynCall(cd: CallData, obj: Int, mname: String): String {
+        if cd.err != null || cd.errSentinel >= 0 {
+            return "Call.Dyn.Throwing";
+        }
+        let dst = -1;
+        if cd.dsts.length() == 1 {
+            dst = cd.dsts[0];
+        } else if cd.dsts.length() > 1 {
+            return "Call.Dyn.MultiDst";
+        }
+        if !__wordShape(this.local(obj)) {
+            return "Call.Dyn.Receiver";
+        }
+        let matchClasses: Array<Int> = [];
+        let matchMethods: Array<Int> = [];
+        let ci = 0;
+        while ci < this.module.classes.length() {
+            let desc = this.module.classes[ci];
+            if desc.methods.has(mname) {
+                let mref = desc.methods.get(mname) as MethodRef;
+                if mref.id < 0 || mref.id >= this.module.functions.length() {
+                    return "Call.Dyn.MethodId";
+                }
+                matchClasses.push(ci);
+                matchMethods.push(mref.id);
+            }
+            ci = ci + 1;
+        }
+        let n = 1 + cd.args.length();
+        if n > 6 {
+            return "Call.Dyn.Width";
+        }
+        let mi = 0;
+        while mi < matchClasses.length() {
+            let target = this.module.functions[matchMethods[mi]];
+            if target.params.length() != n {
+                return "Call.Dyn.Arity";
+            }
+            mi = mi + 1;
+        }
+        // Unbox the receiver to a heap pointer and read its class word.
+        this.load(obj, 7);
+        let unboxed = this.runtimeCall("rnx_any_unbox_heap", "Call.Dyn", -1);
+        if unboxed != "" {
+            return unboxed;
+        }
+        this.emit(StencilOp.MoveRdiRax, []);
+        let classified = this.runtimeCall("rnx_obj_class", "Call.Dyn", -1);
+        if classified != "" {
+            return classified;
+        }
+        let trapL = this.f.blocks.length() + this.deferCount;
+        if matchClasses.length() == 0 {
+            this.needTrap = true;
+            this.branch(StencilOp.Br, trapL);
+            return "";
+        }
+        let armLabels: Array<Int> = [];
+        mi = 0;
+        while mi < matchClasses.length() {
+            let armL = this.reserveLabel();
+            armLabels.push(armL);
+            this.emit(StencilOp.ArgRcxI64, [matchClasses[mi] + 1 + __JIT_CLASS_BASE]);
+            this.emit(StencilOp.CmpRaxRcx, []);
+            this.branch(StencilOp.BrIfEqual, armL);
+            mi = mi + 1;
+        }
+        this.needTrap = true;
+        this.branch(StencilOp.Br, trapL);
+        let doneL = this.reserveLabel();
+        mi = 0;
+        while mi < matchClasses.length() {
+            this.labels[armLabels[mi]] = this.code.length();
+            let mid = matchMethods[mi];
+            let regs: Array<Int> = [7, 6, 2, 1, 8, 9];
+            this.load(obj, 7);
+            let ai = 0;
+            while ai < cd.args.length() {
+                this.load(cd.args[ai], regs[ai + 1]);
+                ai = ai + 1;
+            }
+            this.emit(StencilOp.CallPage, [mid]);
+            if dst >= 0 {
+                this.store(dst);
+                if this.__isObj(dst) {
+                    this.owns[dst] = true;
+                }
+            }
+            this.branch(StencilOp.Br, doneL);
+            mi = mi + 1;
+        }
+        this.labels[doneL] = this.code.length();
+        return "";
     }
 
     fn instruction(ins: Instr): String {
@@ -2074,9 +2422,13 @@ class __StencilLower {
             }
             // An integer word into an object slot moves the raw handle (a
             // GenRefGet result or a boxed pointer); the destination now owns it.
-            // An object source into an integer slot moves the handle word out,
-            // leaving the source's reference intact.
-            if (__word(ty) && objNameOf(dstTy) != "") || (this.__isObj(src) && __word(dstTy)) {
+            // A heap handle (object, enum, array) into an integer or any slot
+            // moves the handle word out raw, leaving the source's reference
+            // intact; this is how a Dyn receiver boxes an object into an any
+            // slot and how an enum pointer lands in a scratch integer local.
+            if (__word(ty) && objNameOf(dstTy) != "")
+                || ((this.__isObj(src) || __isEnum(ty) || __isArrayTy(ty))
+                    && (__word(dstTy) || lirTypeEq(dstTy, LirType.Any))) {
                 if dst != src && this.__isObj(dst) && this.owns[dst] {
                     let overwritten = this.release(dst, false);
                     if overwritten != "" {
@@ -2175,6 +2527,14 @@ class __StencilLower {
             return "";
             case.ClosureNew(_, dst, func, captures, decay, decayThis):
             return this.closureNew(dst, func, captures, decay, decayThis);
+            case.EnumNew(_, dst, enu, variant, payload):
+            return this.enumNew(dst, enu, variant, payload);
+            case.EnumPayload(_, dst, scrut, index):
+            return this.enumPayload(dst, scrut, index);
+            case.EnumTag(_, dst, scrut):
+            return this.enumTag(dst, scrut);
+            case.AddrOf(_, dst, src):
+            return this.addrOf(dst, src);
             case.GetField(_, dst, obj, field):
             let gdesc = this.classDescFor(this.local(obj));
             if gdesc == null {
@@ -2591,9 +2951,17 @@ class __StencilLower {
         switch term {
             case.Ret(values):
             let retLocal = -1;
-            if values.length() == 1 && lirTypeEq(this.local(values[0]), this.f.ret) &&
-            (__wordShape(this.f.ret) || lirTypeEq(this.f.ret, LirType.Null)) {
-                retLocal = values[0];
+            if values.length() == 1 {
+                let srcTy = this.local(values[0]);
+                if lirTypeEq(srcTy, this.f.ret)
+                    && (__wordShape(this.f.ret) || lirTypeEq(this.f.ret, LirType.Null)) {
+                    retLocal = values[0];
+                } else if lirTypeEq(this.f.ret, LirType.Any) && __wordShape(srcTy) {
+                    // An object, enum, array, or integer word returned from an
+                    // any-typed function moves the handle word out raw; the caller
+                    // reinterprets it through any_unbox or a typed slot.
+                    retLocal = values[0];
+                }
             }
             // Drop object locals that still own a reference at function exit;
             // the returned slot's reference transfers to the caller, so it is

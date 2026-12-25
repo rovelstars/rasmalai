@@ -81,6 +81,7 @@ export enum StencilOp {
     ArgRsiPageAbs,
     ArgR9PageAbs,
     LeaNopRspRsi,
+    LeaNopRspRax,
     MoveRaxRcx,
     CallInstr,
     MovdRaxXmm0,
@@ -253,6 +254,8 @@ fn x64Stencil(op: StencilOp): Stencil {
         case.ArgR9PageAbs: return __arg_i64_abs(0x49, 0xb9);
         // lea rsi, [rsp+disp32]: point rsi at the stacked invoke_many argument array.
         case.LeaNopRspRsi: return new Stencil([0x48, 0x8d, 0xb4, 0x24, 0, 0, 0, 0], [new PatchField(4, 4, PatchKind.Signed)]);
+        // lea rax, [rsp+disp32]: materialize a stack-slot address for AddrOf.
+        case.LeaNopRspRax: return new Stencil([0x48, 0x8d, 0x84, 0x24, 0, 0, 0, 0], [new PatchField(4, 4, PatchKind.Signed)]);
         // mov rcx, rax: carry the drain threshold into the compare register.
         case.MoveRaxRcx: return new Stencil([0x48, 0x89, 0xc1], []);
         // call rel32 to an instruction index inside the same image: the defer

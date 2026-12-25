@@ -8,6 +8,7 @@ import {
     ClassDesc,
     CmpOp,
     ConvertKind,
+    EnumDesc,
     FieldDesc,
     FloatKind,
     Function,
@@ -20,7 +21,8 @@ import {
     SwitchCase,
     SwitchPat,
     IsDecision,
-    Terminator
+    Terminator,
+    VariantDesc
 } from "../../lir/instr";
 import { Span } from "../../diagnostics/lib";
 import {
@@ -53,7 +55,8 @@ fn moduleSymbols(execute: Bool): Map<String, Int> {
         "rnx_float_to_str", "rnx_float32_to_str", "rnx_print_val", "rnx_string_len",
         "rnx_defer_push", "rnx_defer_pop", "rnx_defer_len",
         "rnx_closure_register", "rnx_closure_new", "rnx_closure_set", "rnx_closure_invoke_many",
-        "rnx_any_tag", "rnx_obj_class", "rnx_error_class"];
+        "rnx_any_tag", "rnx_obj_class", "rnx_error_class",
+        "rnx_any_box", "rnx_any_unbox", "rnx_any_unbox_heap", "rnx_array_pop"];
     let i = 0;
     while i < names.length() {
         let addr = 1;
@@ -1265,6 +1268,287 @@ fn closureObjModule(): Module {
     let module = new Module();
     module.classes.push(desc);
     module.classIndex.set("Box", 0);
+    module.functions.push(readBox);
+    module.functions.push(main);
+    return module;
+}
+
+// S3j Call.Method: Box.getId is a self method. Main builds a Box with id 7,
+// calls getId through the method-self shim (receiver is arg0), and returns 7.
+fn dispatchMethodModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let box = LirType.Obj("Box");
+    let fields: Array<FieldDesc> = [new FieldDesc("id", i64, false, "Box")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("id", 0);
+    let methods = new Map<String, MethodRef>();
+    methods.set("getId", new MethodRef(0, false, "Box"));
+    let desc = new ClassDesc("Box", false, [], fields, fieldIndex, methods, null, null, [], null);
+    let getId = __fn("getId", [box], i64, [box, i64, i64], [
+        new Block([
+            Instr.GetField(s, 1, 0, 0)], Terminator.Ret([1]))]);
+    let main = __fn("Main", [], i64, [box, i64, i64, i64], [
+        new Block([
+            Instr.Const(s, 1, Lit.Int(7)),
+            Instr.ObjNew(s, 0, 0, 24),
+            Instr.SetField(s, 0, 0, 1),
+            Instr.Call(new CallData(s, [2], null, CallTarget.Method(0, 0), [0])),
+            Instr.Release(s, 0, false)], Terminator.Ret([2]))]);
+    let module = new Module();
+    module.classes.push(desc);
+    module.classIndex.set("Box", 0);
+    module.functions.push(getId);
+    module.functions.push(main);
+    return module;
+}
+
+// S3j typed dispatch: Alpha and Beta each implement score. pick builds an Alpha
+// with base 10, reads its class through __rnx_obj_class, switches on class+1,
+// and calls the matching method. Alpha.score returns base + 1, so pick yields 11.
+fn dispatchClassSwitchModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let alpha = LirType.Obj("Alpha");
+    let beta = LirType.Obj("Beta");
+    let scorer = LirType.Obj("Scorer");
+    let af: Array<FieldDesc> = [new FieldDesc("base", i64, false, "Alpha")];
+    let afi = new Map<String, Int>();
+    afi.set("base", 0);
+    let am = new Map<String, MethodRef>();
+    am.set("score", new MethodRef(0, false, "Alpha"));
+    let adesc = new ClassDesc("Alpha", false, [], af, afi, am, null, null, [], null);
+    let bf: Array<FieldDesc> = [new FieldDesc("base", i64, false, "Beta")];
+    let bfi = new Map<String, Int>();
+    bfi.set("base", 0);
+    let bm = new Map<String, MethodRef>();
+    bm.set("score", new MethodRef(1, false, "Beta"));
+    let bdesc = new ClassDesc("Beta", false, [], bf, bfi, bm, null, null, [], null);
+    let alphaScore = __fn("Alpha.score", [alpha], i64, [alpha, i64, i64, i64], [
+        new Block([
+            Instr.GetField(s, 1, 0, 0),
+            Instr.Const(s, 2, Lit.Int(1)),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 1, 1, 2)], Terminator.Ret([1]))]);
+    let betaScore = __fn("Beta.score", [beta], i64, [beta, i64, i64, i64], [
+        new Block([
+            Instr.GetField(s, 1, 0, 0),
+            Instr.Const(s, 2, Lit.Int(100)),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 1, 1, 2)], Terminator.Ret([1]))]);
+    let pick = __fn("pick", [], i64, [alpha, scorer, i64, i64, i64, i64, i64, LirType.Str, i64], [
+        new Block([
+            Instr.Const(s, 2, Lit.Int(10)),
+            Instr.ObjNew(s, 0, 0, 24),
+            Instr.SetField(s, 0, 0, 2),
+            Instr.Copy(s, 1, 0),
+            Instr.Call(new CallData(s, [3], null, CallTarget.Builtin("__rnx_obj_class"), [1]))],
+            Terminator.Switch(s, 3, [
+                new SwitchCase(SwitchPat.Int(1), 1),
+                new SwitchCase(SwitchPat.Int(2), 2)], 3)),
+        new Block([
+            Instr.Call(new CallData(s, [4], null, CallTarget.Method(0, 0), [1])),
+            Instr.Copy(s, 6, 4),
+            Instr.Copy(s, 5, 4)], Terminator.Br(4)),
+        new Block([
+            Instr.Call(new CallData(s, [4], null, CallTarget.Method(1, 1), [1])),
+            Instr.Copy(s, 6, 4),
+            Instr.Copy(s, 5, 4)], Terminator.Br(4)),
+        new Block([
+            Instr.Const(s, 7, Lit.Str("dead object")),
+            Instr.RunDefers(s, 0)], Terminator.Throw(s, 7, null)),
+        new Block([
+            Instr.Release(s, 1, false)], Terminator.Ret([6]))]);
+    let main = __fn("Main", [], i64, [i64, i64], [
+        new Block([
+            Instr.Call(new CallData(s, [0], null, CallTarget.Fn(2), []))], Terminator.Ret([0]))]);
+    let module = new Module();
+    module.classes.push(adesc);
+    module.classIndex.set("Alpha", 0);
+    module.classes.push(bdesc);
+    module.classIndex.set("Beta", 1);
+    module.functions.push(alphaScore);
+    module.functions.push(betaScore);
+    module.functions.push(pick);
+    module.functions.push(main);
+    return module;
+}
+
+// S3j enum payload: Shape.Circle carries an i64. Main builds Circle(5), reads
+// the payload slot back through EnumPayload, and returns 5.
+fn enumPayloadModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let shape = LirType.Enum(0);
+    let variants: Array<VariantDesc> = [new VariantDesc("Circle", [i64])];
+    let vindex = new Map<String, Int>();
+    vindex.set("Circle", 0);
+    let edesc = new EnumDesc("Shape", variants, vindex, null);
+    let main = __fn("Main", [], i64, [shape, i64, i64], [
+        new Block([
+            Instr.Const(s, 1, Lit.Int(5)),
+            Instr.EnumNew(s, 0, 0, 0, [1]),
+            Instr.EnumPayload(s, 2, 0, 0)], Terminator.Ret([2]))]);
+    let module = new Module();
+    module.enums.push(edesc);
+    module.enumIndex.set("Shape", 0);
+    module.functions.push(main);
+    return module;
+}
+
+// S3j enum tag: Shape has Circle and Rect. Main builds Rect(1) (variant 1) and
+// reads the variant tag through EnumTag, returning 1.
+fn enumTagModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let shape = LirType.Enum(0);
+    let variants: Array<VariantDesc> = [new VariantDesc("Circle", [i64]), new VariantDesc("Rect", [i64])];
+    let vindex = new Map<String, Int>();
+    vindex.set("Circle", 0);
+    vindex.set("Rect", 1);
+    let edesc = new EnumDesc("Shape", variants, vindex, null);
+    let main = __fn("Main", [], i64, [shape, i64, i64], [
+        new Block([
+            Instr.Const(s, 1, Lit.Int(1)),
+            Instr.EnumNew(s, 0, 0, 1, [1]),
+            Instr.EnumTag(s, 2, 0)], Terminator.Ret([2]))]);
+    let module = new Module();
+    module.enums.push(edesc);
+    module.enumIndex.set("Shape", 0);
+    module.functions.push(main);
+    return module;
+}
+
+// S3j enum object payload: Wrap.Box carries a Probe. Main builds Probe(id=8),
+// wraps it, extracts the object through EnumPayload, reads its id back, and
+// returns 8.
+fn enumPayloadObjModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let probe = LirType.Obj("Probe");
+    let wrap = LirType.Enum(0);
+    let fields: Array<FieldDesc> = [new FieldDesc("id", i64, false, "Probe")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("id", 0);
+    let pdesc = new ClassDesc("Probe", false, [], fields, fieldIndex, new Map<String, MethodRef>(), null, null, [], null);
+    let variants: Array<VariantDesc> = [new VariantDesc("Box", [probe])];
+    let vindex = new Map<String, Int>();
+    vindex.set("Box", 0);
+    let edesc = new EnumDesc("Wrap", variants, vindex, null);
+    let main = __fn("Main", [], i64, [probe, wrap, probe, i64, i64], [
+        new Block([
+            Instr.Const(s, 3, Lit.Int(8)),
+            Instr.ObjNew(s, 0, 0, 24),
+            Instr.SetField(s, 0, 0, 3),
+            Instr.EnumNew(s, 1, 0, 0, [0]),
+            Instr.Release(s, 0, false),
+            Instr.EnumPayload(s, 2, 1, 0),
+            Instr.GetField(s, 3, 2, 0),
+            Instr.Release(s, 2, false),
+            Instr.Release(s, 1, false)], Terminator.Ret([3]))]);
+    let module = new Module();
+    module.classes.push(pdesc);
+    module.classIndex.set("Probe", 0);
+    module.enums.push(edesc);
+    module.enumIndex.set("Wrap", 0);
+    module.functions.push(main);
+    return module;
+}
+
+// S3j Call.Dyn: Alpha implements score (base + 1). Main builds an Alpha with
+// base 10, boxes it into an any slot, dispatches score dynamically through
+// rnx_any_unbox_heap and rnx_obj_class, unboxes the result, and returns 11.
+fn dynModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let alpha = LirType.Obj("Alpha");
+    let fields: Array<FieldDesc> = [new FieldDesc("base", i64, false, "Alpha")];
+    let fieldIndex = new Map<String, Int>();
+    fieldIndex.set("base", 0);
+    let methods = new Map<String, MethodRef>();
+    methods.set("score", new MethodRef(0, false, "Alpha"));
+    let adesc = new ClassDesc("Alpha", false, [], fields, fieldIndex, methods, null, 2, [], null);
+    let alphaScore = __fn("Alpha.score", [alpha], i64, [alpha, i64, i64, i64], [
+        new Block([
+            Instr.GetField(s, 1, 0, 0),
+            Instr.Const(s, 2, Lit.Int(1)),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 3, 1, 2)], Terminator.Ret([3]))]);
+    let main = __fn("Main", [], i64, [alpha, i64, LirType.Any, i64, i64], [
+        new Block([
+            Instr.Const(s, 1, Lit.Int(10)),
+            Instr.ObjNew(s, 0, 0, 24),
+            Instr.SetField(s, 0, 0, 1),
+            Instr.Copy(s, 2, 0),
+            Instr.Call(new CallData(s, [3], null, CallTarget.Dyn(2, "score"), [])),
+            Instr.Call(new CallData(s, [4], null, CallTarget.Builtin("__rnx_any_unbox"), [3])),
+            Instr.Release(s, 0, false)], Terminator.Ret([4]))]);
+    let dtor = __fn("__dtor_Alpha", [alpha], LirType.Void, [alpha], [
+        new Block([], Terminator.Ret([]))]);
+    let module = new Module();
+    module.classes.push(adesc);
+    module.classIndex.set("Alpha", 0);
+    module.functions.push(alphaScore);
+    module.functions.push(main);
+    module.functions.push(dtor);
+    return module;
+}
+
+// S3j array pop plus any boxing: build [10, 20, 30], pop the last element (30),
+// box it as an any, unbox it back, and return 30. Exercises __rnx_array_pop,
+// __rnx_any_box, and __rnx_any_unbox together.
+fn arrayPopModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let arr = LirType.Array(i64);
+    let main = __fn("Main", [], i64, [arr, arr, i64, LirType.Any, i64, i64, i64, i64], [
+        new Block([
+            Instr.ArrayNew(s, 0, 3, 8),
+            Instr.Const(s, 4, Lit.Int(10)),
+            Instr.ArrayPush(s, 0, 4, 8),
+            Instr.Const(s, 4, Lit.Int(20)),
+            Instr.ArrayPush(s, 0, 4, 8),
+            Instr.Const(s, 4, Lit.Int(30)),
+            Instr.ArrayPush(s, 0, 4, 8),
+            Instr.Copy(s, 1, 0),
+            Instr.Const(s, 5, Lit.Int(8)),
+            Instr.Const(s, 6, Lit.Int(0)),
+            Instr.Call(new CallData(s, [2], null, CallTarget.Builtin("__rnx_array_pop"), [1, 5])),
+            Instr.Call(new CallData(s, [3], null, CallTarget.Builtin("__rnx_any_box"), [6, 2])),
+            Instr.Release(s, 2, false),
+            Instr.Call(new CallData(s, [7], null, CallTarget.Builtin("__rnx_any_unbox"), [3])),
+            Instr.Release(s, 3, false),
+            Instr.Release(s, 1, false),
+            Instr.Release(s, 0, false)], Terminator.Ret([7]))]);
+    let module = new Module();
+    module.functions.push(main);
+    return module;
+}
+
+// S3j AddrOf: materialize the stack address of an enum local and pass it to a
+// callee that reads the payload through the address. Main keeps 5 in the slot
+// three positions past the enum pointer, so readBox's EnumPayload read lands on
+// it and returns 5.
+fn addrOfModule(): Module {
+    let s = Span(0, 0);
+    let i64 = LirType.I64;
+    let shape = LirType.Enum(0);
+    let variants: Array<VariantDesc> = [new VariantDesc("Box", [i64])];
+    let vindex = new Map<String, Int>();
+    vindex.set("Box", 0);
+    let edesc = new EnumDesc("Shape", variants, vindex, null);
+    let readBox = __fn("readBox", [shape], i64, [shape, i64], [
+        new Block([
+            Instr.EnumPayload(s, 1, 0, 0)], Terminator.Ret([1]))]);
+    let main = __fn("Main", [], i64, [shape, i64, i64, i64, i64, i64, i64], [
+        new Block([
+            Instr.Const(s, 6, Lit.Int(5)),
+            Instr.Const(s, 1, Lit.Int(5)),
+            Instr.EnumNew(s, 0, 0, 0, [1]),
+            Instr.Copy(s, 3, 0),
+            Instr.AddrOf(s, 4, 3),
+            Instr.Call(new CallData(s, [5], null, CallTarget.Fn(0), [4])),
+            Instr.Release(s, 0, false)], Terminator.Ret([5]))]);
+    let module = new Module();
+    module.enums.push(edesc);
+    module.enumIndex.set("Shape", 0);
     module.functions.push(readBox);
     module.functions.push(main);
     return module;

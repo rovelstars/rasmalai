@@ -1,0 +1,88 @@
+import { OS } from "@std/os";
+import {
+    addrOfModule,
+    arrayPopModule,
+    dispatchClassSwitchModule,
+    dispatchMethodModule,
+    dynModule,
+    enumPayloadModule,
+    enumPayloadObjModule,
+    enumTagModule,
+    moduleSymbols,
+    runModuleFunction
+} from "./module_cases";
+
+// Call.Method with a self method: Box.getId reads the receiver's id field. Main
+// builds a Box with id 7, calls getId through the method-self shim, and returns 7.
+test fn dispatchScalarMethodReturnsField() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(dispatchMethodModule(), 1, [], moduleSymbols(true)) == 7, "box id seven round-trips through a method call");
+}
+
+// Typed class dispatch: pick builds an Alpha (base 10), reads its class through
+// __rnx_obj_class, switches on class+1, and calls Alpha.score, which returns
+// base + 1. The result is 11.
+test fn dispatchClassSwitchCallsAlphaScore() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(dispatchClassSwitchModule(), 3, [], moduleSymbols(true)) == 11, "alpha base ten plus one is eleven");
+}
+
+// Enum payload: Shape.Circle carries an i64. Main builds Circle(5), reads the
+// payload slot through EnumPayload, and returns 5.
+test fn enumPayloadReadsScalarVariant() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(enumPayloadModule(), 0, [], moduleSymbols(true)) == 5, "circle payload five reads back");
+}
+
+// Enum tag: Main builds Rect (variant 1) and reads the variant tag through
+// EnumTag, returning 1.
+test fn enumTagReadsVariantIndex() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(enumTagModule(), 0, [], moduleSymbols(true)) == 1, "rect variant tag is one");
+}
+
+// Enum object payload: Main wraps a Probe (id 8), extracts the object through
+// EnumPayload, reads its id back, and returns 8.
+test fn enumPayloadExtractsObjectField() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(enumPayloadObjModule(), 0, [], moduleSymbols(true)) == 8, "wrapped probe id eight survives extraction");
+}
+
+// Call.Dyn: Main boxes an Alpha (base 10) into an any slot, dispatches score
+// dynamically, unboxes the result, and returns 11. The receiver is unboxed to a
+// heap pointer, its class drives the dispatch, and the method runs with the
+// receiver as the self parameter.
+test fn dynDispatchInvokesScore() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(dynModule(), 1, [], moduleSymbols(true)) == 11, "dynamic score on base ten is eleven");
+}
+
+// Array pop plus any boxing: build [10, 20, 30], pop 30, box it, unbox it, and
+// return 30.
+test fn arrayPopBoxesAndUnboxes() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(arrayPopModule(), 0, [], moduleSymbols(true)) == 30, "popped thirty survives the any box round-trip");
+}
+
+// AddrOf: materialize the address of an enum local and read the payload through
+// it in a callee. The value lands on the slot Main preloaded with 5.
+test fn addrOfIndirectEnumRead() {
+    if OS.platform() != "linux" || OS.arch() != "x86_64" {
+        return;
+    }
+    assert(runModuleFunction(addrOfModule(), 1, [], moduleSymbols(true)) == 5, "address-of enum read lands on five");
+}
