@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::mesh_proto::{
-    install_sysroot_pack, Action, ChunkStore, OutputFile, CHUNK_BYTES, chunk_digests,
-    sha256_hex, toolchain_digest_for,
+    install_sysroot_pack, Action, ChunkStore, OutputFile, TestJob, CHUNK_BYTES,
+    SHARD_EVENTS_REL_PATH, chunk_digests, sha256_hex, shard_result_summary, toolchain_digest_for,
 };
 
 static BUILD_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -102,6 +102,199 @@ pub fn execute_action(
     cas: &dyn crate::mesh_proto::ChunkStore,
 ) -> Result<Vec<crate::mesh_proto::OutputFile>, String> {
     run_action(action, cas).map_err(err_tail)
+}
+
+/// Execute one test shard (P2b part 2). Verifies the membership digest
+/// before running anything, runs the frozen subset in-process, stores
+/// the `__RNX_TEST_EVENT__` stream chunks in the CAS, and returns the
+/// `shard-events` output plus its summary tail.
+pub fn execute_test_job(
+    action: &Action,
+    job: &TestJob,
+    cas: &dyn ChunkStore,
+) -> Result<(OutputFile, String), String> {
+    // Digest verify first: recompute the P2a pocket digest from the
+    // packed membership and the action's package.
+    let recomputed = crate::mesh_proto::membership_digest_pocket(&action.target_pkg, &job.membership);
+    if recomputed != job.membership_digest {
+        return Err(format!(
+            "membership digest mismatch: got {recomputed}, expected {}",
+            job.membership_digest
+        ));
+    }
+    // Materialize the action files (same as run_action), then run the
+    // frozen subset under a stripped env.
+    let scratch = ScratchRoot::create(action.id)?;
+    let root = scratch.0.clone();
+    for file in &action.files {
+        let rel = safe_rel(&file.rel_path)?;
+        let bytes = cas
+            .get(&file.digest)
+            .ok_or_else(|| format!("chunk `{}` vanished from CAS", file.digest))?;
+        if sha256_hex(&bytes) != file.digest {
+            return Err(format!(
+                "chunk `{}` failed its integrity check for `{}`",
+                file.digest, file.rel_path
+            ));
+        }
+        let dest = root.join(&rel);
+        if let Some(parent) = dest.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return Err(format!("cannot create `{}`", parent.display()));
+        }
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| format!("cannot write `{}`: {e}", dest.display()))?;
+    }
+    std::fs::write(
+        root.join(frontend::project::MANIFEST_FILE),
+        action.manifest.as_bytes(),
+    )
+    .map_err(|e| format!("cannot write manifest: {e}"))?;
+
+    // Env strip: only the allowlist survives; secrets never ride along
+    // (precedent shards.py:101-104, PLAN risk 3). Process-wide mutation
+    // is serialized on BUILD_ENV_LOCK, like the build env guard.
+    let saved: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    let _lock: MutexGuard<()> = BUILD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, _value) in &saved {
+        unsafe { std::env::remove_var(key) };
+    }
+    for key in &job.env_allowlist {
+        if let Some((_, value)) = saved
+            .iter()
+            .find(|(k, _)| k.to_string_lossy() == *key)
+        {
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+    for secret in ["RNX_MESH_TOKEN", "GITHUB_STEP_SUMMARY"] {
+        unsafe { std::env::remove_var(secret) };
+    }
+    let mut removed_lto: Vec<std::ffi::OsString> = Vec::new();
+    for (key, _) in &saved {
+        if key.to_string_lossy().starts_with("RNX_RUST_LTO") {
+            removed_lto.push(key.clone());
+        }
+    }
+    for key in &removed_lto {
+        unsafe { std::env::remove_var(&key) };
+    }
+    // Group the frozen membership by file (frozen order preserved) and
+    // run each file's subset in-process through the test harness.
+    let mut stream = String::new();
+    let mut current_file: Option<String> = None;
+    let mut current_names: Vec<String> = Vec::new();
+    let flush_file = |stream: &mut String, file: &str, names: &[String]| -> Result<(), String> {
+        let cfg = crate::CompileConfig::default();
+        let mut profiler = frontend::profiler::PassProfiler::disabled();
+        let (lowered, _p, _count) = crate::load_test_program_cfg_failure_skip_only(
+            &root,
+            None,
+            false,
+            1,
+            &cfg,
+            &[],
+            Some(file),
+            Some(names),
+        )
+        .map_err(|err| {
+            err.into_diags()
+                .iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })?;
+        let outcome = crate::run_test_harness_cfg(
+            lowered,
+            crate::TestBackend::Interpreter,
+            &cfg,
+            &mut profiler,
+        );
+        match outcome {
+            crate::TestOutcome::Completed { output, .. } => {
+                for line in output {
+                    stream.push_str(&line);
+                    stream.push('\n');
+                }
+                Ok(())
+            }
+            crate::TestOutcome::Compile(failure) => Err(
+                failure
+                    .into_diags()
+                    .iter()
+                    .map(|d| d.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+            crate::TestOutcome::Runtime(message) => Err(message),
+        }
+    };
+    for entry in &job.membership {
+        let Some((file, name)) = entry.split_once("::") else {
+            continue;
+        };
+        if current_file.as_deref() != Some(file) {
+            if let Some(prev) = current_file.take() {
+                flush_file(&mut stream, &prev, &current_names)?;
+                current_names.clear();
+            }
+            current_file = Some(file.to_string());
+        }
+        current_names.push(name.to_string());
+    }
+    if let Some(file) = current_file.take() {
+        flush_file(&mut stream, &file, &current_names)?;
+    }
+
+    // Restore the environment before storing the result.
+    for (key, _) in &saved {
+        unsafe { std::env::remove_var(key) };
+    }
+    for (key, value) in &saved {
+        unsafe { std::env::set_var(key, value) };
+    }
+    drop(_lock);
+
+    let (passed, failed, skipped) = count_stream_results(&stream);
+    let summary = shard_result_summary(passed, failed, skipped, 0);
+    let chunks = chunk_digests(stream.as_bytes());
+    for (index, digest) in chunks.iter().enumerate() {
+        let start = index * CHUNK_BYTES;
+        let end = (start + CHUNK_BYTES).min(stream.len());
+        cas.put(digest, stream[start..end].as_bytes())
+            .map_err(|e| format!("cannot store event chunk {digest}: {e}"))?;
+    }
+    Ok((
+        OutputFile {
+            rel_path: SHARD_EVENTS_REL_PATH.to_string(),
+            chunks,
+            size: stream.len() as u64,
+        },
+        summary,
+    ))
+}
+
+fn count_stream_results(stream: &str) -> (u32, u32, u32) {
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    let mut skipped = 0u32;
+    for line in stream.lines() {
+        let Some(value) = parse_event_json(line) else { continue };
+        match value.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+            "test_pass" => passed += 1,
+            "test_fail" => failed += 1,
+            "test_skip" => skipped += 1,
+            _ => {}
+        }
+    }
+    (passed, failed, skipped)
+}
+
+fn parse_event_json(line: &str) -> Option<serde_json::Value> {
+    let plain = crate::term::strip_ansi(line);
+    let json = plain.strip_prefix(crate::test_runner::EVENT_PREFIX)?;
+    serde_json::from_str(json).ok()
 }
 
 struct EvalTargetGuard {

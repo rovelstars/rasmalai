@@ -1,6 +1,6 @@
 use cli::mesh_proto::{
-    Action, FileInput, Frame, OutputFile, PROTO_VERSION, read_frame, sha256_hex,
-    toolchain_digest_for, write_frame,
+    Action, FileInput, Frame, OutputFile, TestJob, PROTO_VERSION, membership_digest_pocket,
+    read_frame, sha256_hex, toolchain_digest_for, write_frame,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, IsTerminal, Read, Write};
@@ -34,11 +34,14 @@ struct StatEntry {
 
 type Stats = BTreeMap<String, StatEntry>;
 
+#[derive(Clone)]
 struct Candidate {
     pkg: String,
     action: Action,
     blobs: HashMap<String, Arc<Vec<u8>>>,
     input_bytes: u64,
+    // Some(job) for a test shard (P2b part 2); None for a build product.
+    test_job: Option<TestJob>,
 }
 
 enum Conn {
@@ -629,7 +632,356 @@ fn build_candidate(
         },
         blobs,
         input_bytes,
+        test_job: None,
     })
+}
+
+// --- Test-shard planning (P2b part 2) -------------------------------------
+//
+// Rust port of the P2a pocket (compiler/selfhost/mesh/shard.rnx):
+// `sortFrozenMembers`, `serializeMembership`, `membershipDigest`,
+// `segmentMembers`, and the Range split of `planShards`. Duplication is
+// bounded to this section: the pocket stays the design source of truth,
+// this port is the dispatch source. Golden cross-checks pin the digest.
+
+/// Group consecutive serial tests in the same file into one segment;
+/// parallel tests are single-test segments (mirrors shard.rnx
+/// `segmentMembers` over the frozen sorted order).
+fn test_segments(members: &[cli::ListedTest]) -> Vec<Vec<cli::ListedTest>> {
+    let mut sorted = members.to_vec();
+    sorted.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.name.cmp(&b.name)));
+    let mut segments: Vec<Vec<cli::ListedTest>> = Vec::new();
+    for member in sorted {
+        if member.serial {
+            if let Some(last) = segments.last_mut() {
+                if last[0].serial && last[0].file == member.file {
+                    last.push(member);
+                    continue;
+                }
+            }
+        }
+        segments.push(vec![member]);
+    }
+    segments
+}
+
+/// Range split over whole segments, never cutting a serial segment
+/// (mirrors shard.rnx `planShards` Range mode).
+fn plan_range_shards(
+    members: &[cli::ListedTest],
+    partitions: u32,
+) -> Result<Vec<Vec<cli::ListedTest>>, String> {
+    if partitions < 1 {
+        return Err("partition count must be at least 1".to_string());
+    }
+    let segments = test_segments(members);
+    let total = members.len();
+    let mut buckets: Vec<Vec<cli::ListedTest>> = vec![Vec::new(); partitions as usize];
+    let mut current = 0usize;
+    let mut assigned = 0usize;
+    for segment in segments {
+        let mut target = ((current + 1) * total + partitions as usize - 1) / partitions as usize;
+        while current < partitions as usize - 1 && assigned >= target {
+            current += 1;
+            target = ((current + 1) * total + partitions as usize - 1) / partitions as usize;
+        }
+        assigned += segment.len();
+        buckets[current].extend(segment);
+    }
+    // Coverage: disjoint and exhaustive by construction (each member is
+    // pushed exactly once); verify against the frozen set.
+    let mut seen: Vec<String> = Vec::new();
+    for bucket in &buckets {
+        for member in bucket {
+            let key = format!("{}::{}", member.file, member.name);
+            if seen.contains(&key) {
+                return Err(format!("duplicate shard member: {key}"));
+            }
+            seen.push(key);
+        }
+    }
+    if seen.len() != total {
+        return Err("shard coverage is not exhaustive".to_string());
+    }
+    Ok(buckets)
+}
+
+/// Freeze the membership of `pkg_root` via `list_tests`, split it into
+/// `partitions` shards (Range mode), and build one dispatchable
+/// `Candidate` per shard. Est fields are 0 (unsized this slice).
+pub fn plan_test_jobs(
+    pkg_root: &Path,
+    target_triple: &str,
+    partitions: u32,
+    profile: &str,
+    base_id: u64,
+) -> Result<Vec<Candidate>, String> {
+    let config = frontend::project::ProjectConfig::load_from_dir(pkg_root)
+        .map_err(|e| format!("cannot load `{}`: {e}", pkg_root.display()))?
+        .ok_or_else(|| format!("{}: missing [project] section", pkg_root.display()))?;
+    let pkg = config.name.clone();
+    let manifest = std::fs::read_to_string(pkg_root.join(frontend::project::MANIFEST_FILE))
+        .map_err(|e| format!("cannot read manifest: {e}"))?;
+    let entry_path = config.main_path(pkg_root);
+    let entry_rel = entry_path
+        .strip_prefix(pkg_root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| entry_path.to_string_lossy().replace('\\', "/"));
+    let listed = cli::list_tests(pkg_root, None, false, &[])
+        .map_err(|diags| {
+            diags.first()
+                .map(|d| d.message.clone())
+                .unwrap_or_else(|| "list_tests failed".to_string())
+        })?;
+    if listed.is_empty() {
+        return Err(format!("no tests listed for `{pkg}`"));
+    }
+    // Freeze: sort by (file, name), dedupe by (file, name).
+    let mut frozen: Vec<cli::ListedTest> = listed;
+    frozen.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.name.cmp(&b.name)));
+    let mut seen_keys: Vec<String> = Vec::new();
+    frozen.retain(|m| {
+        let key = format!("{}::{}", m.file, m.name);
+        if seen_keys.contains(&key) {
+            false
+        } else {
+            seen_keys.push(key);
+            true
+        }
+    });
+    let shards = plan_range_shards(&frozen, partitions)?;
+    // Snapshot digest over the frozen source files (sorted by rel_path).
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    walk_test_files(pkg_root, pkg_root, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut snap_text = String::new();
+    let mut blobs: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
+    let mut input_bytes: u64 = 0;
+    let mut action_files: Vec<FileInput> = Vec::new();
+    for (rel, path) in &files {
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
+        let file_digest = sha256_hex(&bytes);
+        input_bytes += bytes.len() as u64;
+        snap_text.push_str(&format!("{rel}:{file_digest}\n"));
+        blobs.insert(file_digest.clone(), Arc::new(bytes));
+        action_files.push(FileInput {
+            rel_path: rel.clone(),
+            digest: file_digest,
+        });
+    }
+    let snapshot_digest = sha256_hex(snap_text.as_bytes());
+    let env_allowlist: Vec<String> = [
+        "CARGO_TARGET_DIR",
+        "NO_COLOR",
+        "RNX_CACHE_HOME",
+        "RNX_VENDOR_DIR",
+        "TMPDIR",
+    ]
+    .iter()
+    .map(|k| k.to_string())
+    .collect();
+    let mut candidates = Vec::with_capacity(shards.len());
+    for (shard_id, shard_members) in shards.into_iter().enumerate() {
+        let shard_membership: Vec<String> = shard_members
+            .iter()
+            .map(|m| format!("{}::{}", m.file, m.name))
+            .collect();
+        let serial_pinned: Vec<String> = shard_members
+            .iter()
+            .filter(|m| m.serial)
+            .map(|m| format!("{}::{}", m.file, m.name))
+            .collect();
+        let job = TestJob {
+            job_id: base_id + shard_id as u64,
+            shard_id: shard_id as u32,
+            total_shards: partitions,
+            partition: format!("range:{shard_id}/{partitions}"),
+            snapshot_digest: snapshot_digest.clone(),
+            // Digest of this shard's membership (worker recomputes it).
+            membership_digest: membership_digest_pocket(&pkg, &shard_membership),
+            membership: shard_membership,
+            serial_pinned,
+            sandbox_policy: "per-unit-tmp".to_string(),
+            profile: profile.to_string(),
+            filter: String::new(),
+            env_allowlist: env_allowlist.clone(),
+            tmpdir_rel: format!("tmp/mesh-{shard_id}"),
+            est_ram_mb: 0,
+            est_cpu_units: 0,
+            est_cost_ms: 0,
+        };
+        candidates.push(Candidate {
+            pkg: pkg.clone(),
+            action: Action {
+                id: job.job_id,
+                toolchain_digest: toolchain_digest_for(target_triple),
+                target_triple: target_triple.to_string(),
+                manifest: manifest.clone(),
+                entry_rel: entry_rel.clone(),
+                vendor_rel: None,
+                target_pkg: pkg.clone(),
+                files: action_files.clone(),
+            },
+            blobs: blobs.clone(),
+            input_bytes,
+            test_job: Some(job),
+        });
+    }
+    Ok(candidates)
+}
+
+/// Walk `dir` collecting files (rel paths with `/` separators), skipping
+/// `.rnx-cache` and `target` directories (tests/ and src/ included).
+fn walk_test_files(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if name != ".rnx-cache" && name != "target" {
+                walk_test_files(&path, base, out);
+            }
+        } else if meta.file_type().is_file() {
+            if let Ok(rel) = path.strip_prefix(base) {
+                out.push((rel.to_string_lossy().replace('\\', "/"), path));
+            }
+        }
+    }
+}
+
+/// Dispatch one test-shard candidate. An `infra` Result retries the
+/// shard once (evidence preserved); a second infra loss is an error.
+pub fn dispatch_test_shard(
+    nodes: &[SeenNode],
+    candidate: &Arc<Candidate>,
+    est_local_ms: u64,
+    speeds: &HashMap<String, f64>,
+    bw: f64,
+    token: Option<&str>,
+    insecure: bool,
+    peers: &DispatchPeers,
+) -> Result<(DispatchWin, u32), String> {
+    let mut infra_retries: u32 = 0;
+    for _attempt in 0..2 {
+        let outcome = dispatch_candidate(
+            nodes,
+            candidate,
+            est_local_ms,
+            speeds,
+            bw,
+            token,
+            insecure,
+            peers,
+            None,
+        );
+        match outcome.win {
+            Some(win) if !win.outputs.is_empty() => return Ok((win, infra_retries)),
+            Some(win) if _attempt == 0 => {
+                infra_retries += 1;
+                eprintln!("shard {} infra attempt outputs={}", candidate.pkg, win.outputs.len());
+            }
+            Some(_) => return Err(format!("shard {} infra lost after retry", candidate.pkg)),
+            None => return Err(format!("shard {} dispatch failed", candidate.pkg)),
+        }
+    }
+    Err(format!("shard {} dispatch exhausted", candidate.pkg))
+}
+
+/// One parsed test result from an event stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedTest {
+    pub file: String,
+    pub name: String,
+    pub status: cli::test_runner::Status,
+    pub ms: i64,
+    pub flaky: bool,
+}
+
+/// Merge per-shard event streams into frozen membership order.
+/// Infra attempts are retried by the dispatcher before this merge, so
+/// each stream contributes one attempt per test; `merge_attempt`
+/// semantics (fail->pass is flaky, pass->fail keeps pass) apply when a
+/// shard stream carries a rerun of the same test.
+pub fn merge_shard_streams(
+    frozen: &[(String, String)],
+    streams: &[(u32, Vec<u8>)],
+) -> Result<Vec<MergedTest>, String> {
+    let mut order: Vec<(u32, &Vec<u8>)> = streams.iter().map(|(id, bytes)| (*id, bytes)).collect();
+    order.sort_by_key(|(shard_id, _)| *shard_id);
+    let mut folded: Vec<MergedTest> = Vec::new();
+    for (_shard_id, bytes) in order {
+        let text = String::from_utf8_lossy(bytes);
+        for line in text.lines() {
+            let Some(value) = parse_event_json(line) else { continue };
+            let kind = value.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if kind != "test_pass" && kind != "test_fail" && kind != "test_skip" {
+                continue;
+            }
+            let file = value.get("file").and_then(|v| v.as_str()).unwrap_or("");
+            let name = value.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if file.is_empty() || name.is_empty() {
+                continue;
+            }
+            let status = match kind {
+                "test_pass" => cli::test_runner::Status::Pass,
+                "test_skip" => cli::test_runner::Status::Skip,
+                _ => cli::test_runner::Status::Fail,
+            };
+            let ns = value.get("ns").and_then(|v| v.as_i64()).unwrap_or(0);
+            let next = MergedTest {
+                file: file.to_string(),
+                name: name.to_string(),
+                status,
+                ms: ns / 1_000_000,
+                flaky: false,
+            };
+            if let Some(existing) = folded
+                .iter_mut()
+                .find(|r| r.file == next.file && r.name == next.name)
+            {
+                if next.status == cli::test_runner::Status::Pass
+                    && existing.status == cli::test_runner::Status::Fail
+                {
+                    existing.flaky = true;
+                }
+                if next.status == cli::test_runner::Status::Pass {
+                    existing.status = cli::test_runner::Status::Pass;
+                } else if existing.status != cli::test_runner::Status::Pass {
+                    existing.status = next.status;
+                }
+                existing.ms = next.ms;
+            } else {
+                folded.push(next);
+            }
+        }
+    }
+    let mut merged: Vec<MergedTest> = Vec::with_capacity(frozen.len());
+    for (file, name) in frozen {
+        match folded.iter().find(|r| &r.file == file && &r.name == name) {
+            Some(result) => merged.push(result.clone()),
+            None => return Err(format!("missing shard result: {file}::{name}")),
+        }
+    }
+    Ok(merged)
+}
+
+fn parse_event_json(line: &str) -> Option<serde_json::Value> {
+    let plain = cli::term::strip_ansi(line);
+    let json = plain.strip_prefix(cli::test_runner::EVENT_PREFIX)?;
+    serde_json::from_str(json).ok()
 }
 
 // Non-std packages reachable from the project manifest whose sources
@@ -1556,7 +1908,7 @@ fn execute_negotiated(
         &mut conn,
         &Frame::Run {
             action: candidate.action.clone(),
-            test_job: None,
+            test_job: candidate.test_job.clone(),
         },
         &[],
     ) {
@@ -1596,7 +1948,25 @@ fn execute_negotiated(
                     candidate.action.id
                 ));
             }
-            if status != "ok" {
+            if status == "infra" {
+                // Infra loss: no outputs; dispatch_test_shard retries once.
+                return Ok(ExecOk {
+                    attempt: AttemptOk {
+                        duration_ms,
+                        observed_ms: run_started.elapsed().as_millis() as u64,
+                        transferred: put_bytes,
+                    },
+                    outputs: Vec::new(),
+                    measured_bw: if started.elapsed().as_secs_f64() > 0.001 && put_bytes > 0 {
+                        (put_bytes as f64 / started.elapsed().as_secs_f64())
+                            .clamp(1_000_000.0, 500_000_000.0)
+                    } else {
+                        0.0
+                    },
+                    conn: Some(conn),
+                });
+            }
+            if status != "ok" && status != "shard" {
                 hard!(format!("worker reported status `{status}`: {stderr_tail}"));
             }
             (outputs, duration_ms)
@@ -2198,6 +2568,7 @@ mod tests {
             },
             blobs,
             input_bytes: 112,
+            test_job: None,
         }
     }
 
@@ -2207,6 +2578,326 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("create temp root");
         root
+    }
+
+    struct MapCas(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+
+    impl cli::mesh_proto::ChunkStore for MapCas {
+        fn have(&self, digest: &str) -> bool {
+            self.0.lock().unwrap().contains_key(digest)
+        }
+        fn get(&self, digest: &str) -> Option<Vec<u8>> {
+            self.0.lock().unwrap().get(digest).cloned()
+        }
+        fn put(&self, digest: &str, bytes: &[u8]) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(digest.to_string(), bytes.to_vec());
+            Ok(())
+        }
+        fn stats(&self) -> (u64, u64) {
+            let guard = self.0.lock().unwrap();
+            (guard.len() as u64, guard.values().map(|v| v.len() as u64).sum())
+        }
+    }
+
+    struct FakeTestWorker {
+        seen: SeenNode,
+        runs: Arc<Mutex<u32>>,
+        infra_first: bool,
+    }
+
+    fn spawn_test_worker(node_id: &str, name: &str, infra_first: bool) -> FakeTestWorker {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake test worker");
+        let port = listener.local_addr().expect("fake test worker addr").port();
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let runs: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+        let thread_store = store.clone();
+        let thread_runs = runs.clone();
+        let thread_id = node_id.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut conn) = stream else { continue };
+                let c_store = thread_store.clone();
+                let c_runs = thread_runs.clone();
+                let c_id = thread_id.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let (frame, _payload) = match read_frame(&mut conn) {
+                            Ok(pair) => pair,
+                            Err(_) => break,
+                        };
+                        match frame {
+                            Frame::Hello { .. } => {
+                                let ack = Frame::HelloAck {
+                                    node_id: c_id.clone(),
+                                    toolchain_digest: "fake".to_string(),
+                                    slots_total: 1,
+                                    storage: "ram".to_string(),
+                                };
+                                if write_frame(&mut conn, &ack, &[]).is_err() {
+                                    break;
+                                }
+                            }
+                            Frame::Have { digests } => {
+                                let missing: Vec<String> = digests
+                                    .into_iter()
+                                    .filter(|d| !c_store.lock().unwrap().contains_key(d))
+                                    .collect();
+                                if write_frame(&mut conn, &Frame::HaveAck { missing }, &[]).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Frame::Put { digest } => {
+                                c_store.lock().unwrap().insert(digest.clone(), _payload);
+                                let ack = Frame::PutAck {
+                                    ok: true,
+                                    error: None,
+                                };
+                                if write_frame(&mut conn, &ack, &[]).is_err() {
+                                    break;
+                                }
+                            }
+                            Frame::Get { digest } => {
+                                let bytes = c_store.lock().unwrap().get(&digest).cloned();
+                                match bytes {
+                                    Some(bytes) => {
+                                        let ack = Frame::GetAck { digest };
+                                        if write_frame(&mut conn, &ack, &bytes).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        let err = Frame::Error {
+                                            message: "chunk not found".to_string(),
+                                        };
+                                        if write_frame(&mut conn, &err, &[]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Frame::Run { action, test_job } => {
+                                let Some(job) = test_job else {
+                                    let _ = write_frame(
+                                        &mut conn,
+                                        &Frame::Error {
+                                            message: "Run without test_job".to_string(),
+                                        },
+                                        &[],
+                                    );
+                                    break;
+                                };
+                                *c_runs.lock().unwrap() += 1;
+                                let first = *c_runs.lock().unwrap() == 1;
+                                let ack = Frame::RunAck {
+                                    accepted: true,
+                                    reason: None,
+                                };
+                                if write_frame(&mut conn, &ack, &[]).is_err() {
+                                    break;
+                                }
+                                let result = if infra_first && first {
+                                    Frame::Result {
+                                        action_id: action.id,
+                                        status: "infra".to_string(),
+                                        outputs: Vec::new(),
+                                        duration_ms: 1,
+                                        stderr_tail: "boom".to_string(),
+                                    }
+                                } else {
+                                    let cas = MapCas(c_store.clone());
+                                    match cli::mesh_worker::execute_test_job(&action, &job, &cas) {
+                                        Ok((output, summary)) => Frame::Result {
+                                            action_id: action.id,
+                                            status: "shard".to_string(),
+                                            outputs: vec![output],
+                                            duration_ms: 1,
+                                            stderr_tail: summary,
+                                        },
+                                        Err(err) => {
+                                            eprintln!("fake worker infra: {err}");
+                                            Frame::Result {
+                                                action_id: action.id,
+                                                status: "infra".to_string(),
+                                                outputs: Vec::new(),
+                                                duration_ms: 1,
+                                                stderr_tail: err,
+                                            }
+                                        }
+                                    }
+                                };
+                                if write_frame(&mut conn, &result, &[]).is_err() {
+                                    break;
+                                }
+                            }
+                            Frame::Cancel { .. } => {}
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        let seen = SeenNode {
+            beacon: Beacon {
+                proto: PROTO_VERSION,
+                node_id: node_id.to_string(),
+                name: name.to_string(),
+                tcp_port: port,
+                cert_fp: String::new(),
+                toolchain_digest: String::new(),
+                slots_total: 1,
+                slots_free: 1,
+                ram_free_mb: 0,
+                cache_bytes: 0,
+                cache_chunks: 0,
+                host: String::new(),
+                targets: vec!["fake-target".to_string()],
+                storage: "ram".to_string(),
+                ts_ms: 0,
+                hmac: None,
+            },
+            addr: Some(SocketAddr::from(([127, 0, 0, 1], port))),
+            last_seen_ms: 0,
+            strikes: 0,
+        };
+        FakeTestWorker {
+            seen,
+            runs,
+            infra_first,
+        }
+    }
+
+    fn write_tiny_project(root: &Path) {
+        std::fs::create_dir_all(root.join("src")).expect("tiny src");
+        std::fs::create_dir_all(root.join("tests")).expect("tiny tests");
+        std::fs::write(
+            root.join(frontend::project::MANIFEST_FILE),
+            "export default {\n    project: {\n        name: \"tiny\",\n        version: \"0.1.0\"\n    },\n    entries: {\n        main: \"src/main.rnx\"\n    }\n}\n",
+        )
+        .expect("tiny manifest");
+        std::fs::write(root.join("src/main.rnx"), "fn Main(): Int { return 0; }\n")
+            .expect("tiny main");
+        std::fs::write(
+            root.join("tests/t1.rnx"),
+            "#[Serial]\ntest fn serial_first() {\n    assert(1 == 1, \"serial ok\");\n}\ntest fn pass_one() {\n    assert(2 + 2 == 4, \"math\");\n}\ntest fn pass_two() {\n    assert(\"a\" == \"a\", \"string\");\n}\ntest fn fail_one() {\n    assert(1 == 2, \"intentional failure\");\n}\n",
+        )
+        .expect("tiny tests");
+    }
+
+    #[test]
+    fn loopback_dispatch_runs_shard_through_test_worker() {
+        unsafe {
+            std::env::set_var(
+                "RNX_VENDOR_DIR",
+                std::env::current_dir()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("compiler/stdlib/src"),
+            )
+        };
+        let root = temp_root("tiny-loopback");
+        write_tiny_project(&root);
+        let candidates = plan_test_jobs(&root, &cli::mesh_proto::local_host_triple(), 2, "ci", 9000).unwrap();
+        assert_eq!(candidates.len(), 2, "two shards planned");
+        let worker = spawn_test_worker("test-node", "test-node", false);
+        let nodes = vec![worker.seen.clone()];
+        let peers = DispatchPeers::default();
+        let mut streams: Vec<(u32, Vec<u8>)> = Vec::new();
+        for candidate in &candidates {
+            let (win, infra_retries) = dispatch_test_shard(
+                &nodes,
+                &Arc::new(candidate.clone()),
+                400,
+                &HashMap::new(),
+                INIT_BW_BYTES_PER_SEC,
+                None,
+                true,
+                &peers,
+            )
+            .unwrap();
+            assert_eq!(infra_retries, 0);
+            let job = candidate.test_job.as_ref().unwrap();
+            assert_eq!(win.outputs.len(), 1);
+            assert_eq!(win.outputs[0].0, "shard-events");
+            streams.push((job.shard_id, win.outputs.into_iter().next().unwrap().1));
+        }
+        let frozen: Vec<(String, String)> = candidates
+            .iter()
+            .flat_map(|c| {
+                c.test_job
+                    .as_ref()
+                    .unwrap()
+                    .membership
+                    .iter()
+                    .map(|entry| {
+                        let (file, name) = entry.split_once("::").unwrap();
+                        (file.to_string(), name.to_string())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let merged = merge_shard_streams(&frozen, &streams).unwrap();
+        assert_eq!(merged.len(), 4);
+        assert_eq!(
+            merged.iter().filter(|r| r.status == cli::test_runner::Status::Pass).count(),
+            3,
+            "three passes"
+        );
+        assert_eq!(
+            merged.iter().filter(|r| r.status == cli::test_runner::Status::Fail).count(),
+            1,
+            "one failure"
+        );
+        assert!(
+            merged.iter().any(|r| r.name == "fail_one" && r.status == cli::test_runner::Status::Fail),
+            "fail_one is the failure"
+        );
+        assert!(merged.iter().any(|r| r.name == "serial_first"), "serial test ran");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn infra_first_attempt_retries_shard_once() {
+        unsafe {
+            std::env::set_var(
+                "RNX_VENDOR_DIR",
+                std::env::current_dir()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("compiler/stdlib/src"),
+            )
+        };
+        let root = temp_root("tiny-infra");
+        write_tiny_project(&root);
+        let candidates = plan_test_jobs(&root, &cli::mesh_proto::local_host_triple(), 1, "ci", 9100).unwrap();
+        assert_eq!(candidates.len(), 1);
+        let worker = spawn_test_worker("infra-node", "infra-node", true);
+        let nodes = vec![worker.seen.clone()];
+        let peers = DispatchPeers::default();
+        let (win, infra_retries) = dispatch_test_shard(
+            &nodes,
+            &Arc::new(candidates[0].clone()),
+            400,
+            &HashMap::new(),
+            INIT_BW_BYTES_PER_SEC,
+            None,
+            true,
+            &peers,
+        )
+        .unwrap();
+        assert_eq!(infra_retries, 1, "one infra retry preserved");
+        assert!(!win.outputs.is_empty(), "retry produced a stream");
+        assert_eq!(*worker.runs.lock().unwrap(), 2, "worker ran twice");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2283,6 +2974,105 @@ mod tests {
         let text = String::from_utf8_lossy(&sink);
         assert!(text.contains("@acme/widget"), "segment line: {text}");
         assert!(text.contains("fast-node"), "segment line: {text}");
+    }
+
+    #[test]
+    fn membership_digest_pocket_matches_p2a_golden() {
+        // Pocket serializeMembership: sort (file, name, pkg), "pkg\tfile\tname\n".
+        let digest = membership_digest_pocket(
+            "app",
+            &[
+                "tests/a.rnx::t1".to_string(),
+                "tests/a.rnx::t2".to_string(),
+                "tests/b.rnx::t1".to_string(),
+            ],
+        );
+        assert_eq!(
+            digest,
+            "209aebb73204782e3498b5702b768d9885ad1f6f84fbc9d453f9a60224b4786b"
+        );
+        // Order-independent: the port sorts before serializing.
+        let shuffled = membership_digest_pocket(
+            "app",
+            &[
+                "tests/b.rnx::t1".to_string(),
+                "tests/a.rnx::t2".to_string(),
+                "tests/a.rnx::t1".to_string(),
+            ],
+        );
+        assert_eq!(shuffled, digest);
+    }
+
+    fn listed(file: &str, name: &str, serial: bool) -> cli::ListedTest {
+        cli::ListedTest {
+            file: file.to_string(),
+            name: name.to_string(),
+            span: diagnostics::Span { start: 0, end: 0 },
+            ignored: false,
+            serial,
+            concurrent: !serial,
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn plan_range_never_cuts_serial_segment() {
+        let members = vec![
+            listed("tests/a.rnx", "t1", false),
+            listed("tests/a.rnx", "t2", true),
+            listed("tests/a.rnx", "t3", true),
+            listed("tests/a.rnx", "t4", true),
+            listed("tests/a.rnx", "t5", false),
+        ];
+        let shards = plan_range_shards(&members, 2).unwrap();
+        assert_eq!(shards.len(), 2);
+        let in_shard = |file: &str, name: &str| {
+            shards
+                .iter()
+                .position(|bucket| bucket.iter().any(|m| m.file == file && m.name == name))
+                .unwrap()
+        };
+        assert_eq!(in_shard("tests/a.rnx", "t2"), in_shard("tests/a.rnx", "t3"));
+        assert_eq!(in_shard("tests/a.rnx", "t3"), in_shard("tests/a.rnx", "t4"));
+        assert_eq!(
+            shards.iter().map(|b| b.len()).sum::<usize>(),
+            members.len(),
+            "disjoint and exhaustive"
+        );
+    }
+
+    fn event_line(kind: &str, file: &str, name: &str, ns: i64) -> String {
+        format!(
+            "{}{{\"kind\":\"{kind}\",\"file\":\"{file}\",\"name\":\"{name}\",\"ns\":{ns},\"message\":\"\"}}",
+            cli::test_runner::EVENT_PREFIX
+        )
+    }
+
+    #[test]
+    fn merge_shard_streams_orders_by_frozen_membership() {
+        let frozen: Vec<(String, String)> = vec![
+            ("tests/a.rnx".to_string(), "alpha".to_string()),
+            ("tests/a.rnx".to_string(), "beta".to_string()),
+            ("tests/b.rnx".to_string(), "gamma".to_string()),
+        ];
+        let shard0 = [
+            event_line("test_pass", "tests/a.rnx", "alpha", 20_000_000),
+            event_line("test_fail", "tests/a.rnx", "beta", 30_000_000),
+        ]
+        .join("\n")
+        + "\n";
+        let shard1 = event_line("test_pass", "tests/b.rnx", "gamma", 10_000_000) + "\n";
+        let merged = merge_shard_streams(
+            &frozen,
+            &[(0, shard0.into_bytes()), (1, shard1.into_bytes())],
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].name, "alpha");
+        assert_eq!(merged[1].name, "beta");
+        assert_eq!(merged[1].status, cli::test_runner::Status::Fail);
+        assert_eq!(merged[2].name, "gamma");
+        assert_eq!(merged[0].ms, 20);
     }
 
     #[test]

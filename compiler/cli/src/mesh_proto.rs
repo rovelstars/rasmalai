@@ -364,7 +364,32 @@ pub struct TestJob {
     pub est_cost_ms: u64,
 }
 
-// `Result.status` tag for a shard completion (a String, so no enum break).
+/// P2a `membershipDigest` (shard.rnx): sort by (file, name, pkg),
+/// serialize `"pkg\tfile\tname\n"` per member, sha256 hex. `membership`
+/// entries are packed `"file::name"` (pkg is the action's target_pkg).
+/// Golden cross-checks pin this against the pocket values.
+pub fn membership_digest_pocket(pkg: &str, membership: &[String]) -> String {
+    let mut parsed: Vec<(&str, &str)> = Vec::with_capacity(membership.len());
+    for entry in membership {
+        let Some((file, name)) = entry.split_once("::") else {
+            continue;
+        };
+        parsed.push((file, name));
+    }
+    parsed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    let mut text = String::new();
+    for (file, name) in parsed {
+        text.push_str(pkg);
+        text.push('\t');
+        text.push_str(file);
+        text.push('\t');
+        text.push_str(name);
+        text.push('\n');
+    }
+    sha256_hex(text.as_bytes())
+}
+
+/// `Result.status` tag for a shard completion (a String, so no enum break).
 pub const SHARD_STATUS: &str = "shard";
 // `OutputFile.rel_path` of the event-stream blob in a shard Result.
 pub const SHARD_EVENTS_REL_PATH: &str = "shard-events";
