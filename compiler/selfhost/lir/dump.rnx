@@ -1821,6 +1821,23 @@ fn pdParseClass(m: Module, t: String, errs: Array<String>): Void {
         parentVal = pdInt(parentTok);
     }
     let cd = new ClassDesc(clsName, structFlag, tpList, fieldList, fIndex, methMap, deinitVal, dtorVal, ifaceList, parentVal);
+    // Sentinels are plain Ints: the boxed Int? dtor/deinit/parent fields lose
+    // small values on read-back, so classDtorId and friends read these instead.
+    let deinitSent: Int = -1;
+    if deinitTok != "-1" && deinitTok.length() > 0 {
+        deinitSent = pdInt(deinitTok);
+    }
+    let dtorSent: Int = -1;
+    if dtorTok != "-1" && dtorTok.length() > 0 {
+        dtorSent = pdInt(dtorTok);
+    }
+    let parentSent: Int = -1;
+    if parentTok != "-1" && parentTok.length() > 0 {
+        parentSent = pdInt(parentTok);
+    }
+    cd.parentSentinel = parentSent;
+    cd.deinitSentinel = deinitSent;
+    cd.dtorSentinel = dtorSent;
     m.classes.push(cd);
     m.classIndex.set(clsName, clsIdx);
 }
